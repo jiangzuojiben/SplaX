@@ -1,0 +1,62 @@
+{
+  "name": "Retro Monolith Shrine (JSON)",
+  "default_res": 0.095,
+  "default_palette": "PICO-8",
+  "background": [0.09, 0.07, 0.14],
+  "solids": [
+    {
+      "name": "PedestalBase",
+      "shape": { "RoundBox": { "half_extents": [2.0, 0.22, 2.0], "radius": 0.06 } },
+      "op": "Union",
+      "pos": [0.0, -0.22, 0.0],
+      "color": [95, 87, 115],
+      "ramp_id": 2,
+      "kind_id": 1,
+      "footprint": "Square",
+      "color_noise": 0.10
+    },
+    {
+      "name": "PortalRing",
+      "shape": { "Torus": { "major_radius": 1.15, "minor_radius": 0.26 } },
+      "op": "Union",
+      "pos": [0.0, 1.35, 0.0],
+      "rot_deg": [90.0, 0.0, 0.0],
+      "color": [194, 195, 199],
+      "ramp_id": 2,
+      "kind_id": 3,
+      "footprint": "Chip",
+      "color_noise": 0.12
+    },
+    {
+      "name": "CoreOrb",
+      "shape": { "Sphere": { "radius": 0.46 } },
+      "op": "Union",
+      "pos": [0.0, 1.35, 0.0],
+      "color": [255, 119, 168],
+      "ramp_id": 5,
+      "kind_id": 4,
+      "footprint": "Diamond",
+      "anim_mode": "BobFloat",
+      "anim_speed": 2.2,
+      "anim_range": 0.14
+    }
+  ],
+  "emitters": [
+    {
+      "name": "PortalSparks",
+      "center": [0.0, 1.35, 0.0],
+      "half_extents": [0.85, 0.85, 0.35],
+      "count": 260,
+      "radius": 0.065,
+      "color": [41, 173, 255],
+      "color_alt": [255, 236, 39],
+      "ramp_id": 3,
+      "kind_id": 6,
+      "footprint": "Star",
+      "anim_mode": "OrbitSwirl",
+      "anim_speed": 1.2,
+      "anim_range": 0.9,
+      "seed": 777
+    }
+  ]
+}

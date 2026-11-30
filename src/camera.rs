@@ -1,0 +1,265 @@
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec3};
+#[cfg(test)]
+use glam::{Mat3, Vec2, Vec4};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ProjectionMode {
+    Perspective,
+    Orthographic,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct CameraUniform {
+    pub view: [[f32; 4]; 4],
+    pub proj: [[f32; 4]; 4],
+    pub view_proj: [[f32; 4]; 4],
+    /// [eye.x, eye.y, eye.z, elapsed_time]
+    pub eye_time: [f32; 4],
+    /// [virt_w, virt_h, focal_x_or_sx, focal_y_or_sy]
+    pub viewport_focal: [f32; 4],
+    /// [is_ortho, near, far, pixel_snap_enabled]
+    pub params: [f32; 4],
+}
+
+#[derive(Clone, Debug)]
+pub struct OrbitCamera {
+    pub target: Vec3,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub distance: f32,
+    pub fov_y_deg: f32,
+    pub ortho_half_height: f32,
+    pub near: f32,
+    pub far: f32,
+    pub projection: ProjectionMode,
+    pub pixel_snap: bool,
+    pub auto_turntable: bool,
+    pub turntable_speed: f32,
+}
+
+impl OrbitCamera {
+    pub fn new_isometric() -> Self {
+        Self {
+            target: Vec3::new(0.0, 0.35, 0.0),
+            yaw: std::f32::consts::FRAC_PI_4,
+            pitch: (1.0f32 / 2.0f32.sqrt()).atan(), // Classic 35.264 deg isometric angle
+            distance: 9.0,
+            fov_y_deg: 42.0,
+            ortho_half_height: 3.1,
+            near: 0.1,
+            far: 120.0,
+            projection: ProjectionMode::Orthographic,
+            pixel_snap: true,
+            auto_turntable: false,
+            turntable_speed: 0.45,
+        }
+    }
+
+    pub fn set_isometric_preset(&mut self) {
+        self.projection = ProjectionMode::Orthographic;
+        self.yaw = std::f32::consts::FRAC_PI_4;
+        self.pitch = (1.0f32 / 2.0f32.sqrt()).atan();
+        self.pixel_snap = true;
+    }
+
+    pub fn set_perspective_preset(&mut self) {
+        self.projection = ProjectionMode::Perspective;
+        self.fov_y_deg = 45.0;
+    }
+
+    pub fn frame_bounds(&mut self, center: Vec3, radius: f32) {
+        self.target = center;
+        let r = radius.max(0.6);
+        self.distance = r * 2.75;
+        self.ortho_half_height = r * 1.15;
+    }
+
+    pub fn orbit(&mut self, dx: f32, dy: f32) {
+        self.yaw -= dx * 0.0075;
+        self.pitch = (self.pitch + dy * 0.0075).clamp(-1.48, 1.48);
+    }
+
+    pub fn pan(&mut self, dx: f32, dy: f32, viewport_h: f32) {
+        let (_, right, up) = self.basis();
+        let world_per_px = match self.projection {
+            ProjectionMode::Orthographic => (2.0 * self.ortho_half_height) / viewport_h.max(1.0),
+            ProjectionMode::Perspective => {
+                (2.0 * self.distance * (self.fov_y_deg.to_radians() * 0.5).tan())
+                    / viewport_h.max(1.0)
+            }
+        };
+        self.target += (-right * dx + up * dy) * world_per_px;
+    }
+
+    pub fn zoom(&mut self, scroll_delta: f32) {
+        let factor = (1.0 - scroll_delta * 0.12).clamp(0.5, 1.8);
+        self.distance = (self.distance * factor).clamp(1.2, 80.0);
+        self.ortho_half_height = (self.ortho_half_height * factor).clamp(0.5, 35.0);
+    }
+
+    pub fn basis(&self) -> (Vec3, Vec3, Vec3) {
+        let cp = self.pitch.cos();
+        let sp = self.pitch.sin();
+        let cy = self.yaw.cos();
+        let sy = self.yaw.sin();
+        let forward_from_target = Vec3::new(cp * sy, sp, cp * cy).normalize();
+        let forward = -forward_from_target;
+        let right = forward.cross(Vec3::Y).normalize_or_zero();
+        let up = right.cross(forward).normalize_or_zero();
+        (forward, right, up)
+    }
+
+    #[allow(dead_code)]
+    pub fn eye_position(&self) -> Vec3 {
+        let (forward, _, _) = self.basis();
+        self.target - forward * self.distance
+    }
+
+    /// Build view matrix, optionally snapping camera translation to virtual pixel increments
+    /// in orthographic mode for zero sub-pixel shimmer during camera pans.
+    pub fn build_uniform(&self, virt_w: u32, virt_h: u32, elapsed_time: f32) -> CameraUniform {
+        let vw = virt_w.max(1) as f32;
+        let vh = virt_h.max(1) as f32;
+        let aspect = vw / vh;
+
+        let (_, right, up) = self.basis();
+        let mut target = self.target;
+
+        if self.projection == ProjectionMode::Orthographic && self.pixel_snap {
+            let world_per_px = (2.0 * self.ortho_half_height) / vh;
+            if world_per_px > 1e-6 {
+                let rx = target.dot(right);
+                let uy = target.dot(up);
+                let snap_rx = (rx / world_per_px).round() * world_per_px;
+                let snap_uy = (uy / world_per_px).round() * world_per_px;
+                target += right * (snap_rx - rx) + up * (snap_uy - uy);
+            }
+        }
+
+        let (forward, _, _) = self.basis();
+        let eye = target - forward * self.distance;
+        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+
+        let (proj, focal_x, focal_y, is_ortho) = match self.projection {
+            ProjectionMode::Perspective => {
+                let fov_rad = self.fov_y_deg.to_radians();
+                let proj = Mat4::perspective_rh(fov_rad, aspect, self.near, self.far);
+                let fy = 0.5 * vh / (fov_rad * 0.5).tan();
+                let fx = fy;
+                (proj, fx, fy, 0.0)
+            }
+            ProjectionMode::Orthographic => {
+                let hh = self.ortho_half_height;
+                let hw = hh * aspect;
+                let proj = Mat4::orthographic_rh(-hw, hw, -hh, hh, self.near, self.far);
+                let sx = vw / (2.0 * hw);
+                let sy = vh / (2.0 * hh);
+                (proj, sx, sy, 1.0)
+            }
+        };
+
+        let view_proj = proj * view;
+        CameraUniform {
+            view: view.to_cols_array_2d(),
+            proj: proj.to_cols_array_2d(),
+            view_proj: view_proj.to_cols_array_2d(),
+            eye_time: [eye.x, eye.y, eye.z, elapsed_time],
+            viewport_focal: [vw, vh, focal_x, focal_y],
+            params: [
+                is_ortho,
+                self.near,
+                self.far,
+                if self.pixel_snap { 1.0 } else { 0.0 },
+            ],
+        }
+    }
+
+    /// Reference CPU helper for 3D -> 2D covariance projection (used by unit tests & diagnostics).
+    #[cfg(test)]
+    pub fn project_cov_2d(
+        &self,
+        world_pos: Vec3,
+        cov3d: [f32; 6],
+        virt_w: u32,
+        virt_h: u32,
+    ) -> Option<(Vec2, [f32; 3], f32)> {
+        let u = self.build_uniform(virt_w, virt_h, 0.0);
+        let view = Mat4::from_cols_array_2d(&u.view);
+        let t = view * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        // Right-handed camera looks down -Z, so depth = -t.z
+        let depth = -t.z;
+        if depth <= self.near || depth >= self.far {
+            return None;
+        }
+        let fx = u.viewport_focal[2];
+        let fy = u.viewport_focal[3];
+        let is_ortho = u.params[0] > 0.5;
+
+        let sigma = Mat3::from_cols(
+            Vec3::new(cov3d[0], cov3d[1], cov3d[2]),
+            Vec3::new(cov3d[1], cov3d[3], cov3d[4]),
+            Vec3::new(cov3d[2], cov3d[4], cov3d[5]),
+        );
+        let w = Mat3::from_mat4(view);
+        let cov_view = w * sigma * w.transpose();
+
+        let (j0, j1) = if is_ortho {
+            (Vec3::new(fx, 0.0, 0.0), Vec3::new(0.0, fy, 0.0))
+        } else {
+            let inv_z = 1.0 / depth;
+            let inv_z2 = inv_z * inv_z;
+            // For RH view space where x_ndc ~ fx * t.x / (-t.z):
+            // d(x_px)/d(t.x) = fx / depth, d(x_px)/d(t.z) = fx * t.x / depth^2
+            (
+                Vec3::new(fx * inv_z, 0.0, fx * t.x * inv_z2),
+                Vec3::new(0.0, fy * inv_z, fy * t.y * inv_z2),
+            )
+        };
+
+        let a = j0.dot(cov_view * j0) + 0.3;
+        let b = j0.dot(cov_view * j1);
+        let c = j1.dot(cov_view * j1) + 0.3;
+
+        let vp = Mat4::from_cols_array_2d(&u.view_proj);
+        let clip = vp * Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        let ndc = clip.truncate() / clip.w;
+        let px = Vec2::new(
+            (ndc.x * 0.5 + 0.5) * virt_w as f32,
+            (0.5 - ndc.y * 0.5) * virt_h as f32,
+        );
+        Some((px, [a, b, c], depth))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::splat::types::{covariance_from_basis, tangent_basis};
+
+    #[test]
+    fn perspective_and_ortho_covariance_projection_are_positive_definite() {
+        let n = Vec3::new(0.2, 0.9, 0.3).normalize();
+        let (t1, t2) = tangent_basis(n);
+        let cov = covariance_from_basis(t1, t2, n, 0.15, 0.15, 0.04);
+
+        for mode in [ProjectionMode::Orthographic, ProjectionMode::Perspective] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = mode;
+            let (_, [a, b, c], depth) = cam
+                .project_cov_2d(Vec3::new(0.3, 0.4, -0.2), cov, 480, 270)
+                .expect("should be visible");
+            assert!(depth > 0.0);
+            let det = a * c - b * b;
+            assert!(det > 0.0, "mode={mode:?} det={det}");
+            // Verify inverse conic * cov2d == I
+            let inv_a = c / det;
+            let inv_b = -b / det;
+            let inv_c = a / det;
+            assert!((a * inv_a + b * inv_b - 1.0).abs() < 1e-4);
+            assert!((a * inv_b + b * inv_c).abs() < 1e-4);
+            assert!((b * inv_b + c * inv_c - 1.0).abs() < 1e-4);
+        }
+    }
+}
