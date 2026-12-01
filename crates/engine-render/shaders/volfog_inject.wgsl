@@ -1,0 +1,303 @@
+// Prepended with `common/volume_shadow.wgsl` + `common/volume_sample.wgsl`.
+// Phase 4 Global 80x45x64 Froxel Volumetric Fog Injection Pass (`@workgroup_size(8, 8, 4)`):
+// - Perspective Log-Z / Orthographic Linear-Z dual-projection froxel world reconstruction
+// - Height exponential falloff + animated 3D FBM wisp modulation
+// - Full Direct Sun scattering sampled against BOTH opaque 3DGS CSM Shadows AND Phase 3 4-Moment MBOIT VolShadows (God-Rays!)
+// - Full Clustered Local Light scattering (Point / Spot / Rect) + local volumetric shadows
+// - Indirect GI from Sky L2 SH + 32^3 Surfel Radiance Volume
+
+struct CameraUniform {
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    eye_time: vec4<f32>,
+    viewport_focal: vec4<f32>,
+    params: vec4<f32>,
+};
+
+struct GpuLight {
+    pos_inv_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+    dir_type_flags: vec4<f32>,
+    spot_params: vec4<f32>,
+};
+
+struct LightingUniform {
+    dir_shadow_vp: array<mat4x4<f32>, 2>,
+    dir_shadow_splits: vec4<f32>,
+    shadow_params: vec4<f32>,
+    shadow_flags: vec4<u32>,
+    shadow_tint_voxel: vec4<f32>,
+    ao_gi_params: vec4<f32>,
+    gi_weights: vec4<f32>,
+    gi_flags: vec4<u32>,
+    cluster_dims: vec4<u32>,
+    surfel_bounds: vec4<f32>,
+    sky_sh: array<vec4<f32>, 7>,
+    sky_zenith: vec4<f32>,
+    sky_horizon: vec4<f32>,
+    sky_ground: vec4<f32>,
+};
+
+struct VolFogUniform {
+    scatter_density: vec4<f32>, // xyz = linear scattering_color, w = base_density
+    height_aniso: vec4<f32>,    // x = height_falloff, y = base_height, z = anisotropy, w = max_distance
+    noise_time: vec4<f32>,      // x = noise_strength, y = ambient_intensity, z = time, w = near_plane
+    dims_flags: vec4<u32>,      // x = 80, y = 45, z = 64, w = flags (bit0=on, bit1=ortho, bit2=vol_shadows, bit3=csm)
+};
+
+// Group 0: Uniforms + 4/8 Storage Buffers
+@group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(1) var<uniform> fog_u: VolFogUniform;
+@group(0) @binding(2) var<uniform> light_u: LightingUniform;
+@group(0) @binding(3) var<uniform> vol_u: VolumePassUniform;
+@group(0) @binding(4) var<storage, read> lights: array<GpuLight>;
+@group(0) @binding(5) var<storage, read> cluster_counts: array<u32>;
+@group(0) @binding(6) var<storage, read> cluster_indices: array<u32>;
+@group(0) @binding(7) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
+
+// Group 1: 4/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
+@group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
+@group(1) @binding(1) var shadow_cmp_sampler: sampler_comparison;
+@group(1) @binding(2) var surfel_vol: texture_3d<f32>;
+@group(1) @binding(3) var vol_shadow_m0_atlas: texture_2d<f32>;
+@group(1) @binding(4) var vol_shadow_m14_atlas: texture_2d<f32>;
+@group(1) @binding(5) var linear_sampler: sampler;
+@group(1) @binding(6) var out_scatter_3d: texture_storage_3d<rgba16float, write>;
+
+fn fog_slice_depth(slice_frac: f32, near_p: f32, max_d: f32, is_ortho: bool) -> f32 {
+    if (is_ortho) {
+        return mix(near_p, max_d, slice_frac);
+    }
+    return near_p * pow(max(max_d / near_p, 1.01), slice_frac);
+}
+
+fn fog_reconstruct_world(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
+    let vw = cam.viewport_focal.x;
+    let vh = cam.viewport_focal.y;
+    let fx = max(cam.viewport_focal.z, 1e-4);
+    let fy = max(cam.viewport_focal.w, 1e-4);
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let is_ortho = cam.params.x > 0.5;
+
+    var vx: f32;
+    var vy: f32;
+    if (is_ortho) {
+        vx = ndc_x * (0.5 * vw / fx);
+        vy = ndc_y * (0.5 * vh / fy);
+    } else {
+        vx = (ndc_x * 0.5 * vw / fx) * linear_depth;
+        vy = (ndc_y * 0.5 * vh / fy) * linear_depth;
+    }
+    let view_p = vec3<f32>(vx, vy, -linear_depth);
+    let r = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let t = cam.view[3].xyz;
+    return transpose(r) * (view_p - t);
+}
+
+fn fog_sample_dir_csm_shadow(world_pos: vec3<f32>, linear_depth: f32) -> f32 {
+    if ((fog_u.dims_flags.w & 8u) == 0u || light_u.shadow_flags.x == 0u) {
+        return 1.0;
+    }
+    let cascade_count = light_u.shadow_flags.z;
+    let c_idx = select(0u, 1u, linear_depth > light_u.dir_shadow_splits.x && cascade_count > 1u);
+    let clip = light_u.dir_shadow_vp[c_idx] * vec4<f32>(world_pos, 1.0);
+    let ndc = clip.xyz / max(abs(clip.w), 1e-5);
+    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    let x_base = select(0.0, 0.5, c_idx > 0u);
+    let atlas_uv = vec2<f32>(x_base + uv.x * 0.5, uv.y);
+    let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.5, 0.0, 1.0);
+    return textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, atlas_uv, cmp_z);
+}
+
+fn fog_sample_vol_shadow(light_idx: u32, world_pos: vec3<f32>) -> f32 {
+    if ((fog_u.dims_flags.w & 4u) == 0u || (vol_u.counts.z & 4u) == 0u) {
+        return 1.0;
+    }
+    let slot_count = arrayLength(&vol_shadow_slots);
+    for (var i = 0u; i < min(slot_count, 14u); i = i + 1u) {
+        let sl = vol_shadow_slots[i];
+        if (sl.slot_meta.z == 0u || sl.slot_meta.x != light_idx) {
+            continue;
+        }
+        var uv = vec2<f32>(0.0);
+        var depth01 = 0.0;
+        if (sl.slot_meta.y == 2u) {
+            let dvec = world_pos - sl.light_pos_range.xyz;
+            let dist = length(dvec);
+            let range = max(sl.light_pos_range.w, 0.1);
+            if (dist >= range || dist < 1e-4) {
+                return 1.0;
+            }
+            uv = vol_oct_encode(dvec / dist);
+            depth01 = clamp(dist / range, 0.0, 1.0);
+        } else {
+            let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
+            if (abs(clip.w) < 1e-5) {
+                return 1.0;
+            }
+            let ndc = clip.xyz / clip.w;
+            uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+                continue;
+            }
+            depth01 = clamp(ndc.z, 0.0, 1.0);
+        }
+        let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+        let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+        if (m0.r < 1e-4 || depth01 <= m0.g) {
+            return 1.0;
+        }
+        if (depth01 >= m0.b) {
+            return exp(-m0.r);
+        }
+        let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+        return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+    }
+    return 1.0;
+}
+
+fn fog_cluster_id(uv: vec2<f32>, linear_depth: f32) -> u32 {
+    let nx = light_u.cluster_dims.x;
+    let ny = light_u.cluster_dims.y;
+    let nz = light_u.cluster_dims.z;
+    let cx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(nx)), nx - 1u);
+    let cy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(ny)), ny - 1u);
+    let near_p = max(cam.params.y, 0.05);
+    let far_p = max(cam.params.z, near_p + 1.0);
+    var cz_f: f32;
+    if (cam.params.x > 0.5) {
+        cz_f = clamp((linear_depth - near_p) / (far_p - near_p), 0.0, 0.9999) * f32(nz);
+    } else {
+        cz_f = clamp(log(max(linear_depth, near_p) / near_p) / log(far_p / near_p), 0.0, 0.9999) * f32(nz);
+    }
+    let cz = min(u32(cz_f), nz - 1u);
+    return (cz * ny + cy) * nx + cx;
+}
+
+@compute @workgroup_size(8, 8, 4)
+fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let fdims = fog_u.dims_flags.xyz;
+    if (gid.x >= fdims.x || gid.y >= fdims.y || gid.z >= fdims.z) {
+        return;
+    }
+
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(fdims.xy);
+    let slice_frac = (f32(gid.z) + 0.5) / f32(fdims.z);
+    let near_p = max(fog_u.noise_time.w, 0.05);
+    let max_d = max(fog_u.height_aniso.w, near_p + 2.0);
+    let is_ortho = (fog_u.dims_flags.w & 2u) != 0u;
+    let lin_z = fog_slice_depth(slice_frac, near_p, max_d, is_ortho);
+
+    let wpos = fog_reconstruct_world(uv, lin_z);
+    let base_density = max(fog_u.scatter_density.w, 0.0);
+    let height_falloff = max(fog_u.height_aniso.x, 0.0);
+    let base_height = fog_u.height_aniso.y;
+    let aniso = clamp(fog_u.height_aniso.z, -0.85, 0.85);
+    let noise_strength = clamp(fog_u.noise_time.x, 0.0, 1.0);
+    let ambient_int = max(fog_u.noise_time.y, 0.0);
+    let time = fog_u.noise_time.z;
+
+    let h_atten = exp(-max(wpos.y - base_height, 0.0) * height_falloff);
+    var noise_mod = 1.0;
+    if (noise_strength > 1e-3) {
+        let n = vol_fbm3(wpos * 0.35 + vec3<f32>(time * 0.14, -time * 0.04, time * 0.09), 2u);
+        noise_mod = mix(1.0, 0.40 + 1.15 * n, noise_strength);
+    }
+    let density = base_density * h_atten * noise_mod;
+    if (density <= 1e-5) {
+        textureStore(out_scatter_3d, vec3<i32>(gid), vec4<f32>(0.0));
+        return;
+    }
+
+    // View ray from camera toward froxel center
+    var rd: vec3<f32>;
+    if (is_ortho) {
+        rd = normalize(vec3<f32>(-cam.view[0].z, -cam.view[1].z, -cam.view[2].z));
+    } else {
+        rd = normalize(wpos - cam.eye_time.xyz);
+    }
+
+    var in_light = vec3<f32>(0.0);
+    let local_count = light_u.gi_flags.z;
+
+    // 1. Directional Sun + Opaque CSM Shadow + Phase 3 4-Moment MBOIT Volumetric Shadow (God-Rays!)
+    if (local_count < arrayLength(&lights)) {
+        let sun_l = lights[local_count];
+        if (sun_l.color_intensity.w > 1e-4) {
+            let sun_dir = normalize(sun_l.dir_type_flags.xyz);
+            let cos_t = dot(rd, sun_dir);
+            let phase = vol_eval_hg(cos_t, aniso) * 4.0;
+            let csm_vis = fog_sample_dir_csm_shadow(wpos, lin_z);
+            let vol_vis = fog_sample_vol_shadow(0xFFFFu, wpos);
+            in_light = in_light + sun_l.color_intensity.rgb * (csm_vis * vol_vis * phase);
+        }
+    }
+
+    // 2. Clustered Local Lights (Point / Spot / Rect) + Local Volumetric Shadows
+    if (local_count > 0u) {
+        let cid = fog_cluster_id(uv, lin_z);
+        let c_count = min(cluster_counts[cid], 32u);
+        let base_off = cid * 32u;
+        for (var k = 0u; k < c_count; k = k + 1u) {
+            let li = cluster_indices[base_off + k];
+            if (li >= local_count) {
+                continue;
+            }
+            let l = lights[li];
+            let to_l = l.pos_inv_radius.xyz - wpos;
+            let dist_sq = dot(to_l, to_l);
+            let inv_r = l.pos_inv_radius.w;
+            let dr2 = dist_sq * inv_r * inv_r;
+            if (dr2 >= 1.0) {
+                continue;
+            }
+            let dist = sqrt(max(dist_sq, 1e-4));
+            let l_dir = to_l / dist;
+            let win = max(1.0 - dr2 * dr2, 0.0);
+            var atten = (win * win) / (dist_sq + 0.25);
+
+            let packed = bitcast<u32>(l.dir_type_flags.w);
+            let l_kind = packed & 0xFu;
+            if (l_kind == 1u) {
+                let spot_dir = normalize(l.dir_type_flags.xyz);
+                let cd = dot(-l_dir, spot_dir);
+                let cone = clamp((cd - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
+                atten = atten * cone * cone;
+            } else if (l_kind == 2u) {
+                let rect_n = normalize(l.dir_type_flags.xyz);
+                atten = atten * clamp(dot(-l_dir, rect_n), 0.0, 1.0);
+            }
+            if (atten <= 1e-5) {
+                continue;
+            }
+            let l_vis = fog_sample_vol_shadow(li, wpos);
+            let phase = vol_eval_hg(dot(rd, l_dir), aniso) * 4.0;
+            in_light = in_light + l.color_intensity.rgb * (atten * l_vis * phase);
+        }
+    }
+
+    // 3. Ambient Sky L2 SH + 32^3 Surfel GI
+    let sky_int = light_u.sky_zenith.w * light_u.gi_weights.w;
+    var sky_amb = vec3<f32>(0.18, 0.22, 0.30);
+    if (sky_int > 1e-4) {
+        sky_amb = (light_u.sky_zenith.rgb * 0.35 + light_u.sky_horizon.rgb * 0.45 + light_u.sky_ground.rgb * 0.20) * sky_int;
+    }
+    var surfel_gi = vec3<f32>(0.0);
+    let grid_size = light_u.surfel_bounds.w;
+    if (grid_size > 1e-4) {
+        let suvw = (wpos - light_u.surfel_bounds.xyz) / grid_size;
+        if (all(suvw >= vec3<f32>(0.0)) && all(suvw <= vec3<f32>(1.0))) {
+            surfel_gi = textureSampleLevel(surfel_vol, linear_sampler, suvw, 2.0).rgb * light_u.gi_weights.x;
+        }
+    }
+    in_light = in_light + (sky_amb + surfel_gi) * ambient_int;
+
+    let scatter_rgb = in_light * fog_u.scatter_density.rgb * density;
+    textureStore(out_scatter_3d, vec3<i32>(gid), vec4<f32>(scatter_rgb, density));
+}

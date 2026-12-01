@@ -19,6 +19,9 @@ pub const MAX_VOL_SHADOW_SLOTS: usize = 14; // 1 tight Sun Ortho (256^2) + up to
 pub const VOL_SHADOW_ATLAS_W: u32 = 1024;
 pub const VOL_SHADOW_ATLAS_H: u32 = 512;
 pub const VOL_TILE_SIZE: u32 = 8;
+pub const VOLFOG_W: u32 = 80;
+pub const VOLFOG_H: u32 = 45;
+pub const VOLFOG_D: u32 = 64;
 
 /// Source type discriminant matching WGSL `VolumeInstanceGpu::meta_flags.x`.
 pub const VOL_SOURCE_PROCEDURAL: u32 = 0;
@@ -227,8 +230,62 @@ pub struct VolFogUniform {
     pub height_aniso: [f32; 4],
     /// `x = noise_strength`, `y = ambient_intensity`, `z = time`, `w = near_plane`.
     pub noise_time: [f32; 4],
-    /// `x = froxel_w`, `y = froxel_h`, `z = froxel_d`, `w = flags (bit0=enabled, bit1=is_ortho, bit2=vol_shadows)`.
+    /// `x = froxel_w`, `y = froxel_h`, `z = froxel_d`, `w = flags (bit0=enabled, bit1=is_ortho, bit2=vol_shadows, bit3=csm)`.
     pub dims_flags: [u32; 4],
+}
+
+impl VolFogUniform {
+    pub fn from_settings(
+        fog: &VolumetricFogSettings,
+        near_plane: f32,
+        is_ortho: bool,
+        vol_shadows_active: bool,
+        csm_shadows_active: bool,
+        time: f32,
+    ) -> Self {
+        let srgb_to_lin = |c: f32| {
+            let x = c.clamp(0.0, 1.0);
+            if x <= 0.04045 {
+                x / 12.92
+            } else {
+                ((x + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        let mut flags = 0u32;
+        if fog.enabled {
+            flags |= 1 << 0;
+        }
+        if is_ortho {
+            flags |= 1 << 1;
+        }
+        if vol_shadows_active {
+            flags |= 1 << 2;
+        }
+        if csm_shadows_active {
+            flags |= 1 << 3;
+        }
+        Self {
+            scatter_density: [
+                srgb_to_lin(fog.scattering_color[0]),
+                srgb_to_lin(fog.scattering_color[1]),
+                srgb_to_lin(fog.scattering_color[2]),
+                fog.density.clamp(0.0, 1.0),
+            ],
+            height_aniso: [
+                fog.height_falloff.clamp(0.0, 5.0),
+                fog.base_height,
+                fog.anisotropy.clamp(-0.85, 0.85),
+                fog.max_distance.clamp(4.0, 250.0),
+            ],
+            noise_time: [
+                fog.noise_strength.clamp(0.0, 1.0),
+                fog.ambient_intensity.clamp(0.0, 4.0),
+                time,
+                near_plane.max(0.05),
+            ],
+            dims_flags: [VOLFOG_W, VOLFOG_H, VOLFOG_D, flags],
+        }
+    }
 }
 
 /// Persistent GPU buffers holding active volume instances, packed sparse brick tables, and volumetric shadow slots.

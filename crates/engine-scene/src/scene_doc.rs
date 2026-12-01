@@ -33,6 +33,8 @@ use std::path::Path;
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SceneDoc {
     pub meta: SceneMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     pub entities: Vec<EntityBlueprint>,
 }
 
@@ -40,12 +42,14 @@ impl SceneDoc {
     pub fn from_world(world: &GameWorld) -> Self {
         Self {
             meta: world.meta.clone(),
+            volumetric_fog: world.volumetric_fog.clone(),
             entities: world.export_all_blueprints(),
         }
     }
 
     pub fn to_world(&self) -> GameWorld {
         let mut world = GameWorld::new(self.meta.clone());
+        world.volumetric_fog = self.volumetric_fog.clone();
         world.spawn_batch(self.entities.iter().cloned());
         world
     }
@@ -1102,6 +1106,9 @@ pub fn resolve_effective_render_settings(world: &GameWorld, base: &RenderSetting
         settings.sun_color_srgb = light.color;
         settings.relight_strength = light.intensity.clamp(0.0, 1.5);
         settings.ambient_strength = light.ambient.clamp(0.0, 1.0);
+    }
+    if let Some(ref fog) = world.volumetric_fog {
+        settings.volumetric_fog = fog.clone();
     }
     settings
 }

@@ -162,6 +162,7 @@ pub struct EntitySummary {
 /// hierarchy transform & activation propagation, and O(N) lossless Edit<->Play snapshot cloning.
 pub struct GameWorld {
     pub meta: SceneMeta,
+    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     pub ecs: hecs::World,
     id_to_entity: HashMap<EntityId, hecs::Entity>,
     order: Vec<EntityId>,
@@ -178,6 +179,7 @@ impl GameWorld {
     pub fn new(meta: SceneMeta) -> Self {
         Self {
             meta,
+            volumetric_fog: None,
             ecs: hecs::World::new(),
             id_to_entity: HashMap::new(),
             order: Vec::new(),
@@ -494,6 +496,7 @@ impl GameWorld {
     /// Exact lossless O(N) clone for Edit -> Play snapshotting.
     pub fn clone_snapshot(&self) -> Self {
         let mut cloned = Self::new(self.meta.clone());
+        cloned.volumetric_fog = self.volumetric_fog.clone();
         for bp in self.export_all_blueprints() {
             cloned.spawn_blueprint_deferred(bp);
         }
