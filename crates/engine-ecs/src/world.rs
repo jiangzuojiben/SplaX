@@ -76,6 +76,8 @@ pub struct EntityBlueprint {
     pub ability_system: Option<AbilitySystemComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume: Option<VolumeComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,6 +110,7 @@ impl Default for EntityBlueprint {
             camera: None,
             ability_system: None,
             script: None,
+            volume: None,
             components: Vec::new(),
         }
     }
@@ -138,6 +141,7 @@ pub struct EntityPatch {
     pub camera: Option<Option<CameraComp>>,
     pub ability_system: Option<Option<AbilitySystemComp>>,
     pub script: Option<Option<ScriptComp>>,
+    pub volume: Option<Option<VolumeComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -281,6 +285,9 @@ impl GameWorld {
         if let Some(sc) = bp.script {
             let _ = self.ecs.insert_one(e, sc);
         }
+        if let Some(vol) = bp.volume {
+            let _ = self.ecs.insert_one(e, vol);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -352,6 +359,7 @@ impl GameWorld {
         apply_opt_comp(&mut self.ecs, e, patch.camera);
         apply_opt_comp(&mut self.ecs, e, patch.ability_system);
         apply_opt_comp(&mut self.ecs, e, patch.script);
+        apply_opt_comp(&mut self.ecs, e, patch.volume);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -389,6 +397,7 @@ impl GameWorld {
             .ok()
             .map(|c| (*c).clone());
         let script = self.ecs.get::<&ScriptComp>(e).ok().map(|c| (*c).clone());
+        let volume = self.ecs.get::<&VolumeComp>(e).ok().map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -414,6 +423,7 @@ impl GameWorld {
             camera,
             ability_system,
             script,
+            volume,
             components: Vec::new(),
         })
     }
@@ -552,6 +562,9 @@ impl GameWorld {
         }
         if bp.script.is_some() {
             components.push("Script".to_string());
+        }
+        if bp.volume.is_some() {
+            components.push("Volume".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -748,7 +761,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 17);
+        assert_eq!(COMPONENT_REGISTRY.len(), 18);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);

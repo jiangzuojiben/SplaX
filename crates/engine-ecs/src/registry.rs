@@ -24,6 +24,7 @@ pub enum ComponentKind {
     Camera,
     AbilitySystem,
     Script,
+    Volume,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -58,6 +59,7 @@ pub enum ComponentData {
     Camera(CameraComp),
     AbilitySystem(AbilitySystemComp),
     Script(ScriptComp),
+    Volume(VolumeComp),
 }
 
 impl ComponentData {
@@ -80,6 +82,7 @@ impl ComponentData {
             ComponentData::Camera(_) => ComponentKind::Camera,
             ComponentData::AbilitySystem(_) => ComponentKind::AbilitySystem,
             ComponentData::Script(_) => ComponentKind::Script,
+            ComponentData::Volume(_) => ComponentKind::Volume,
         }
     }
 
@@ -112,6 +115,7 @@ impl ComponentData {
                 ComponentData::AbilitySystem(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0))
             }
             ComponentKind::Script => ComponentData::Script(ScriptComp::default()),
+            ComponentKind::Volume => ComponentData::Volume(VolumeComp::default()),
         }
     }
 }
@@ -238,6 +242,13 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "📜",
         triggers_asset_rebuild: false,
     },
+    ComponentMeta {
+        kind: ComponentKind::Volume,
+        type_id: "volume",
+        display_name: "Smolder Volume",
+        icon: "🌫",
+        triggers_asset_rebuild: false,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -302,6 +313,9 @@ impl EntityBlueprint {
         if let Some(ref c) = self.script {
             out.push(ComponentData::Script(c.clone()));
         }
+        if let Some(ref c) = self.volume {
+            out.push(ComponentData::Volume(c.clone()));
+        }
         out
     }
 
@@ -326,6 +340,7 @@ impl EntityBlueprint {
                 ComponentData::Camera(v) => self.camera = Some(v),
                 ComponentData::AbilitySystem(v) => self.ability_system = Some(v),
                 ComponentData::Script(v) => self.script = Some(v),
+                ComponentData::Volume(v) => self.volume = Some(v),
             }
         }
     }
@@ -353,6 +368,7 @@ impl EntityPatch {
             ComponentData::Camera(v) => p.camera = Some(Some(v)),
             ComponentData::AbilitySystem(v) => p.ability_system = Some(Some(v)),
             ComponentData::Script(v) => p.script = Some(Some(v)),
+            ComponentData::Volume(v) => p.volume = Some(Some(v)),
         }
         p
     }
@@ -378,6 +394,7 @@ impl EntityPatch {
             ComponentKind::Camera => p.camera = Some(None),
             ComponentKind::AbilitySystem => p.ability_system = Some(None),
             ComponentKind::Script => p.script = Some(None),
+            ComponentKind::Volume => p.volume = Some(None),
         }
         p
     }

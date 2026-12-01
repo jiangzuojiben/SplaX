@@ -845,7 +845,9 @@ fn apply_single_command(
                 || patch.spot_light.is_some()
                 || patch.rect_light.is_some()
                 || patch.sky_light.is_some()
-                || patch.camera.is_some();
+                || patch.camera.is_some()
+                || patch.volume.is_some();
+            let volume_changed = patch.volume.is_some();
             let gameplay_only_patch = !geometry_or_physics_changed
                 && !render_instance_changed
                 && !any_light_or_cam_changed
@@ -860,8 +862,12 @@ fn apply_single_command(
                 && !was_csg_child
                 && !is_csg_child
             {
-                // Pure Light / Camera entity edits: HierarchyStage only (zero rebake, zero MPM reset!)
-                DirtyFlags::TRANSFORMS
+                // Pure Light / Camera / Volume entity edits: HierarchyStage + O(1) Volume sync (zero rebake, zero MPM reset!)
+                if volume_changed {
+                    DirtyFlags::TRANSFORMS | DirtyFlags::VOLUMES
+                } else {
+                    DirtyFlags::TRANSFORMS
+                }
             } else if !geometry_or_physics_changed
                 && mat_only_gpu_update
                 && !non_mat_transform_or_parent
@@ -1115,6 +1121,8 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit AbilitySystem on #{}", id.0)
             } else if patch.script.is_some() {
                 format!("Edit Script on #{}", id.0)
+            } else if patch.volume.is_some() {
+                format!("Edit Volume on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {

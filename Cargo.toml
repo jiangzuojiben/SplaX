@@ -3,6 +3,7 @@ resolver = "2"
 members = [
     "crates/engine-core",
     "crates/engine-splat",
+    "crates/engine-volume",
     "crates/engine-gas",
     "crates/engine-ecs",
     "crates/engine-scene",
@@ -63,6 +64,7 @@ mlua = { version = "0.10", features = ["luau", "serialize"] }
 # Internal workspace crates
 engine-core = { path = "crates/engine-core" }
 engine-splat = { path = "crates/engine-splat" }
+engine-volume = { path = "crates/engine-volume" }
 engine-gas = { path = "crates/engine-gas" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }

@@ -898,3 +898,321 @@ impl Default for ScriptComp {
         }
     }
 }
+
+// ─────────────────────────── Smolder Real-Time Volumetric Framework ───────────────────────────
+
+pub use engine_core::render_settings::VolumeStylizeMode;
+pub use engine_volume::VolumePresetKind;
+
+/// Analytical shape primitive used by `VolumeSourceKind::Procedural`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeProceduralShape {
+    #[default]
+    Sphere = 0,
+    Box = 1,
+    Cylinder = 2,
+    Plume = 3,
+}
+
+impl VolumeProceduralShape {
+    pub const ALL: [VolumeProceduralShape; 4] = [
+        VolumeProceduralShape::Sphere,
+        VolumeProceduralShape::Box,
+        VolumeProceduralShape::Cylinder,
+        VolumeProceduralShape::Plume,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Sphere => "Sphere",
+            Self::Box => "Box",
+            Self::Cylinder => "Cylinder",
+            Self::Plume => "Rising Plume",
+        }
+    }
+}
+
+fn default_fbm_octaves() -> u32 {
+    3
+}
+fn default_fbm_scale() -> f32 {
+    3.5
+}
+fn default_edge_softness() -> f32 {
+    0.22
+}
+fn default_scroll_vel() -> [f32; 3] {
+    [0.0, -0.45, 0.0]
+}
+fn default_vol_fps() -> f32 {
+    12.0
+}
+fn default_sim_grid_res() -> u32 {
+    32
+}
+fn default_buoyancy() -> f32 {
+    2.4
+}
+fn default_vorticity() -> f32 {
+    1.8
+}
+fn default_dissipation() -> f32 {
+    0.96
+}
+fn default_emitter_radius() -> f32 {
+    0.22
+}
+fn default_mpm_splat_radius() -> f32 {
+    0.28
+}
+fn default_vol_albedo() -> [f32; 3] {
+    [0.86, 0.88, 0.92]
+}
+fn default_vol_density() -> f32 {
+    2.2
+}
+fn default_phase_fwd() -> f32 {
+    0.55
+}
+fn default_phase_back() -> f32 {
+    -0.20
+}
+fn default_phase_blend() -> f32 {
+    0.72
+}
+fn default_multi_scatter() -> f32 {
+    0.45
+}
+
+/// Data source driving a `VolumeComp` entity (Smolder unified 3-tier volume model).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum VolumeSourceKind {
+    /// Zero-asset analytical SDF + animated 3D FBM noise (instant editor drag-and-drop).
+    Procedural {
+        #[serde(default)]
+        shape: VolumeProceduralShape,
+        #[serde(default = "default_fbm_octaves")]
+        fbm_octaves: u32,
+        #[serde(default = "default_fbm_scale")]
+        fbm_scale: f32,
+        #[serde(default = "default_scroll_vel")]
+        scroll_vel: [f32; 3],
+        #[serde(default = "default_edge_softness")]
+        edge_softness: f32,
+    },
+    /// Smolder single-level sparse brick `.cvol` asset (external URI or built-in procedural preset cache).
+    SparseAsset {
+        /// Optional external `.cvol` path relative to workspace; if empty, uses cached `preset`.
+        #[serde(default)]
+        uri: String,
+        #[serde(default)]
+        preset: VolumePresetKind,
+        #[serde(default = "default_sim_grid_res")]
+        bake_res: u32,
+        #[serde(default = "default_vol_fps")]
+        frame_rate: f32,
+        #[serde(default = "default_true")]
+        looping: bool,
+        #[serde(default)]
+        playback_time: f32,
+    },
+    /// Real-time GPU 3D Eulerian smoke/fire fluid simulation slot (coupled with ForceFieldComp & colliders).
+    FluidSim {
+        #[serde(default = "default_sim_grid_res")]
+        grid_res: u32,
+        #[serde(default = "default_buoyancy")]
+        buoyancy: f32,
+        #[serde(default = "default_vorticity")]
+        vorticity: f32,
+        #[serde(default = "default_dissipation")]
+        dissipation: f32,
+        #[serde(default)]
+        fuel_rate: f32,
+        #[serde(default = "default_emitter_radius")]
+        emitter_radius: f32,
+    },
+    /// Real-time MLS-MPM live particle density/temperature splatting into a `DynamicVolumePool` slot.
+    MpmInject {
+        /// Optional entity tag filter (empty = inject all MPM particles inside volume bounds).
+        #[serde(default)]
+        source_tag: String,
+        #[serde(default = "default_mpm_splat_radius")]
+        splat_radius: f32,
+        #[serde(default = "default_one")]
+        inject_density: f32,
+    },
+}
+
+impl Default for VolumeSourceKind {
+    fn default() -> Self {
+        Self::Procedural {
+            shape: VolumeProceduralShape::Sphere,
+            fbm_octaves: default_fbm_octaves(),
+            fbm_scale: default_fbm_scale(),
+            scroll_vel: default_scroll_vel(),
+            edge_softness: default_edge_softness(),
+        }
+    }
+}
+
+/// First-class Smolder Volumetric Effect component (smoke, clouds, fire, toxic mist, live 3D fluid, MPM dust).
+/// Oriented bounding box spans local `[-0.5, 0.5]^3` scaled & rotated by the entity's `Transform`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VolumeComp {
+    #[serde(default)]
+    pub source: VolumeSourceKind,
+    /// Linear RGB scattering albedo.
+    #[serde(default = "default_vol_albedo")]
+    pub albedo: [f32; 3],
+    /// Extinction / density multiplier (world-unit optical depth scale).
+    #[serde(default = "default_vol_density")]
+    pub density_scale: f32,
+    /// Absorption fraction multiplier (`1.0` = neutral, `> 1.0` = darker soot).
+    #[serde(default = "default_one")]
+    pub absorption_scale: f32,
+    /// Linear RGB volumetric self-emission tint (toxic glow, magic mist).
+    #[serde(default)]
+    pub emissive_color: [f32; 3],
+    /// Self-emission intensity multiplier (drives Phase 4 Karis HDR Bloom).
+    #[serde(default)]
+    pub emissive_intensity: f32,
+    /// Peak physical blackbody temperature in Kelvin (e.g. `2600.0` for campfire, `4200.0` for explosion).
+    #[serde(default)]
+    pub blackbody_temp_k: f32,
+    /// Multiplier for blackbody thermal emission (`0.0` disables thermal flame emission).
+    #[serde(default)]
+    pub blackbody_intensity: f32,
+    /// Forward Henyey-Greenstein lobe `g` in `[-0.9, 0.9]` (positive = cloud silver-lining).
+    #[serde(default = "default_phase_fwd")]
+    pub phase_g_forward: f32,
+    /// Backward Henyey-Greenstein lobe `g` in `[-0.9, 0.9]` (negative = dense smoke backscatter).
+    #[serde(default = "default_phase_back")]
+    pub phase_g_back: f32,
+    /// Weight of forward lobe vs backward lobe in `[0, 1]`.
+    #[serde(default = "default_phase_blend")]
+    pub phase_lobe_blend: f32,
+    /// Multi-scattering octave energy preservation `[0, 1]` (prevents over-darkening in clouds/smoke).
+    #[serde(default = "default_multi_scatter")]
+    pub multi_scatter_strength: f32,
+    /// Whether this volume casts 4-Moment MBOIT volumetric shadows onto itself and 3DGS surfaces.
+    #[serde(default = "default_true")]
+    pub cast_volumetric_shadow: bool,
+    /// Whether this volume receives shadows from scene geometry & other volumes.
+    #[serde(default = "default_true")]
+    pub receive_shadows: bool,
+    /// Per-volume pixel-art / HD-2D stylization override.
+    #[serde(default)]
+    pub stylize_mode: VolumeStylizeMode,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for VolumeComp {
+    fn default() -> Self {
+        Self {
+            source: VolumeSourceKind::default(),
+            albedo: default_vol_albedo(),
+            density_scale: default_vol_density(),
+            absorption_scale: 1.0,
+            emissive_color: [0.0; 3],
+            emissive_intensity: 0.0,
+            blackbody_temp_k: 0.0,
+            blackbody_intensity: 0.0,
+            phase_g_forward: default_phase_fwd(),
+            phase_g_back: default_phase_back(),
+            phase_lobe_blend: default_phase_blend(),
+            multi_scatter_strength: default_multi_scatter(),
+            cast_volumetric_shadow: true,
+            receive_shadows: true,
+            stylize_mode: VolumeStylizeMode::SceneDefault,
+            enabled: true,
+        }
+    }
+}
+
+impl VolumeComp {
+    pub fn smoke_preset() -> Self {
+        Self {
+            source: VolumeSourceKind::SparseAsset {
+                uri: String::new(),
+                preset: VolumePresetKind::SmokePlume,
+                bake_res: 32,
+                frame_rate: 12.0,
+                looping: true,
+                playback_time: 0.0,
+            },
+            albedo: [0.78, 0.80, 0.84],
+            density_scale: 2.8,
+            absorption_scale: 1.15,
+            phase_g_forward: 0.45,
+            phase_g_back: -0.25,
+            phase_lobe_blend: 0.65,
+            ..Default::default()
+        }
+    }
+
+    pub fn fire_preset() -> Self {
+        Self {
+            source: VolumeSourceKind::SparseAsset {
+                uri: String::new(),
+                preset: VolumePresetKind::ExplosionFireball,
+                bake_res: 32,
+                frame_rate: 14.0,
+                looping: true,
+                playback_time: 0.0,
+            },
+            albedo: [0.32, 0.28, 0.26],
+            density_scale: 3.2,
+            absorption_scale: 1.4,
+            blackbody_temp_k: 3100.0,
+            blackbody_intensity: 2.6,
+            phase_g_forward: 0.40,
+            phase_g_back: -0.15,
+            phase_lobe_blend: 0.70,
+            ..Default::default()
+        }
+    }
+
+    pub fn cloud_preset() -> Self {
+        Self {
+            source: VolumeSourceKind::SparseAsset {
+                uri: String::new(),
+                preset: VolumePresetKind::CumulusCloud,
+                bake_res: 32,
+                frame_rate: 8.0,
+                looping: true,
+                playback_time: 0.0,
+            },
+            albedo: [0.96, 0.97, 1.0],
+            density_scale: 2.4,
+            absorption_scale: 0.85,
+            phase_g_forward: 0.72,
+            phase_g_back: -0.22,
+            phase_lobe_blend: 0.78,
+            multi_scatter_strength: 0.68,
+            ..Default::default()
+        }
+    }
+
+    pub fn fluid_sim_preset() -> Self {
+        Self {
+            source: VolumeSourceKind::FluidSim {
+                grid_res: 32,
+                buoyancy: 2.6,
+                vorticity: 2.0,
+                dissipation: 0.97,
+                fuel_rate: 0.8,
+                emitter_radius: 0.22,
+            },
+            albedo: [0.76, 0.78, 0.84],
+            density_scale: 3.0,
+            absorption_scale: 1.1,
+            blackbody_temp_k: 2600.0,
+            blackbody_intensity: 1.8,
+            ..Default::default()
+        }
+    }
+}

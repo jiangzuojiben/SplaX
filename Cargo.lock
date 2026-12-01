@@ -999,6 +999,7 @@ dependencies = [
  "engine-core",
  "engine-ecs",
  "engine-splat",
+ "engine-volume",
  "glam",
  "ron",
  "serde",
@@ -1039,6 +1040,7 @@ dependencies = [
  "engine-core",
  "engine-gas",
  "engine-splat",
+ "engine-volume",
  "glam",
  "hecs",
  "schemars",
@@ -1190,6 +1192,17 @@ dependencies = [
  "engine-core",
  "glam",
  "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-volume"
+version = "0.2.0"
+dependencies = [
+ "bytemuck",
+ "glam",
  "schemars",
  "serde",
  "serde_json",
