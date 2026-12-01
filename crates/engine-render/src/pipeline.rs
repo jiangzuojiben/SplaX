@@ -20,8 +20,12 @@ use crate::settings::{DebugView, GiTier, RenderSettings, SortMode, StyleUniform}
 use crate::targets::VirtualTargets;
 use crate::volume::{
     GpuVolumePool, SceneVolumeInput, TileSegmentGpu, VOL_SHADOW_ATLAS_H, VOL_SHADOW_ATLAS_W,
-    VOL_TILE_SIZE, VOLFOG_D, VOLFOG_H, VOLFOG_W, VolFogUniform, VolumePassUniform,
-    prepare_vol_shadow_slots,
+    VOL_SOURCE_DYNAMIC_SIM, VOL_TILE_SIZE, VOLFOG_D, VOLFOG_H, VOLFOG_W, VolFogUniform,
+    VolumePassUniform, prepare_vol_shadow_slots,
+};
+use crate::volume_sim::{
+    DynamicVolumePool, FluidForceGpu, FluidSimSlotGpu, MAX_SIM_SLOTS, SIM_ATLAS_DEPTH,
+    SIM_GRID_DIM, SIM_SLOT_FLUID, SIM_SLOT_INACTIVE, SIM_SLOT_MPM_INJECT,
 };
 use engine_core::camera::{CameraUniform, OrbitCamera};
 use engine_core::lighting::{MAX_LOCAL_LIGHTS, SceneLightingInput};
@@ -152,6 +156,13 @@ struct StaticPhysicalIds {
     volfog_buf: PhysicalId,
     volfog_scatter_3d: PhysicalId,
     volfog_integrated_3d: PhysicalId,
+    vol_sim_vel_a: PhysicalId,
+    vol_sim_vel_b: PhysicalId,
+    vol_sim_scalar_a: PhysicalId,
+    vol_sim_scalar_b: PhysicalId,
+    vol_sim_slots_buf: PhysicalId,
+    vol_sim_forces_buf: PhysicalId,
+    vol_sim_mpm_accum_buf: PhysicalId,
     output_view: PhysicalId,
     pool_active_splats: PhysicalId,
     pool_projected: PhysicalId,
@@ -203,6 +214,13 @@ impl StaticPhysicalIds {
             volfog_buf: PhysicalId::next(),
             volfog_scatter_3d: PhysicalId::next(),
             volfog_integrated_3d: PhysicalId::next(),
+            vol_sim_vel_a: PhysicalId::next(),
+            vol_sim_vel_b: PhysicalId::next(),
+            vol_sim_scalar_a: PhysicalId::next(),
+            vol_sim_scalar_b: PhysicalId::next(),
+            vol_sim_slots_buf: PhysicalId::next(),
+            vol_sim_forces_buf: PhysicalId::next(),
+            vol_sim_mpm_accum_buf: PhysicalId::next(),
             output_view: PhysicalId::next(),
             pool_active_splats: PhysicalId::next(),
             pool_projected: PhysicalId::next(),
@@ -284,6 +302,12 @@ struct FramePrep {
     vol_shadows_dirty: bool,
     vol_shadow_slot_count: u32,
     vol_shadow_max_res: u32,
+    sim_fluid_active: bool,
+    sim_mpm_active: bool,
+    sim_needs_clear: bool,
+    sim_in_ping: bool,
+    sim_after_fluid_ping: bool,
+    sim_final_ping: bool,
 }
 
 /// Immutable-during-execution pipelines, layouts, static LUTs, and uniform buffers.
@@ -330,6 +354,7 @@ struct StaticPipelines {
     volfog_scatter_3d_view: wgpu::TextureView,
     _volfog_integrated_3d_tex: wgpu::Texture,
     volfog_integrated_3d_view: wgpu::TextureView,
+    vol_sim: DynamicVolumePool,
 
     project_bgl: wgpu::BindGroupLayout,
     project_layout_key: LayoutKey,
@@ -452,6 +477,21 @@ struct StaticPipelines {
     volfog_integrate_bgl: wgpu::BindGroupLayout,
     volfog_integrate_layout_key: LayoutKey,
     volfog_integrate_pipeline: wgpu::ComputePipeline,
+
+    // Phase 5 Real-Time GPU 3D Fluid/Smoke Simulation & MLS-MPM Particle Injection pipelines
+    vol_fluid_bgl: wgpu::BindGroupLayout,
+    vol_fluid_layout_key: LayoutKey,
+    vol_fluid_clear_pipeline: wgpu::ComputePipeline,
+    vol_fluid_emit_pipeline: wgpu::ComputePipeline,
+    vol_fluid_div_pipeline: wgpu::ComputePipeline,
+    vol_fluid_jacobi_pipeline: wgpu::ComputePipeline,
+    vol_fluid_advect_pipeline: wgpu::ComputePipeline,
+
+    vol_mpm_bgl: wgpu::BindGroupLayout,
+    vol_mpm_layout_key: LayoutKey,
+    vol_mpm_clear_pipeline: wgpu::ComputePipeline,
+    vol_mpm_splat_pipeline: wgpu::ComputePipeline,
+    vol_mpm_resolve_pipeline: wgpu::ComputePipeline,
 }
 
 /// Pure WebGPU Pixel Gaussian Splat + UE 5.9 PBR Deferred Renderer powered by RenderGraph.
@@ -500,6 +540,10 @@ pub struct SplatRenderer {
     vol_shadows_never_rendered: bool,
     last_vol_shadow_signature: u64,
     last_vol_shadow_pass_ran: bool,
+    vol_sim_ping: bool,
+    vol_sim_needs_clear: bool,
+    vol_sim_step: u32,
+    pending_fluid_impulses: Vec<FluidForceGpu>,
 
     bound_pool_generation: u64,
     bound_padded_count: u32,
@@ -2165,6 +2209,110 @@ impl SplatRenderer {
                 compilation_options: Default::default(),
                 cache: None,
             });
+
+        // ─── Phase 5: Real-Time GPU 3D Fluid/Smoke Simulation & MLS-MPM Injection ──
+        let vol_sim = DynamicVolumePool::new(device);
+        let vol_fluid_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("volume_fluid_sim_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/volume_fluid_sim.wgsl").into(),
+            ),
+        });
+        let vol_fluid_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vol_fluid_bgl"),
+            entries: &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
+                tex_3d_filterable_entry(2, wgpu::ShaderStages::COMPUTE),
+                tex_3d_filterable_entry(3, wgpu::ShaderStages::COMPUTE),
+                sampler_filter_entry(4, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let vol_fluid_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vol_fluid_layout"),
+            bind_group_layouts: &[&vol_fluid_bgl],
+            push_constant_ranges: &[],
+        });
+        let make_fluid_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&vol_fluid_layout),
+                module: &vol_fluid_shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let vol_fluid_clear_pipeline = make_fluid_pipe("vol_fluid_clear", "cs_fluid_clear");
+        let vol_fluid_emit_pipeline = make_fluid_pipe("vol_fluid_emit", "cs_fluid_emit_forces");
+        let vol_fluid_div_pipeline = make_fluid_pipe("vol_fluid_div", "cs_fluid_divergence");
+        let vol_fluid_jacobi_pipeline = make_fluid_pipe("vol_fluid_jacobi", "cs_fluid_jacobi");
+        let vol_fluid_advect_pipeline = make_fluid_pipe("vol_fluid_advect", "cs_fluid_project_advect");
+
+        let vol_mpm_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("volume_mpm_inject_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(
+                include_str!("../shaders/volume_mpm_inject.wgsl").into(),
+            ),
+        });
+        let vol_mpm_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("vol_mpm_bgl"),
+            entries: &[
+                storage_entry(0, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(1, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(2, wgpu::ShaderStages::COMPUTE, false),
+                tex_3d_filterable_entry(3, wgpu::ShaderStages::COMPUTE),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::Rgba16Float,
+                        view_dimension: wgpu::TextureViewDimension::D3,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let vol_mpm_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("vol_mpm_layout"),
+            bind_group_layouts: &[&vol_mpm_bgl],
+            push_constant_ranges: &[],
+        });
+        let make_mpm_pipe = |label: &str, entry: &str| {
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some(label),
+                layout: Some(&vol_mpm_layout),
+                module: &vol_mpm_shader,
+                entry_point: Some(entry),
+                compilation_options: Default::default(),
+                cache: None,
+            })
+        };
+        let vol_mpm_clear_pipeline = make_mpm_pipe("vol_mpm_clear", "cs_mpm_vol_clear");
+        let vol_mpm_splat_pipeline = make_mpm_pipe("vol_mpm_splat", "cs_mpm_vol_splat");
+        let vol_mpm_resolve_pipeline = make_mpm_pipe("vol_mpm_resolve", "cs_mpm_vol_resolve");
+
         let vol_pool = GpuVolumePool::new(device);
 
         let retained_materials_cap = 256u32;
@@ -2229,6 +2377,7 @@ impl SplatRenderer {
                 volfog_scatter_3d_view,
                 _volfog_integrated_3d_tex: volfog_integrated_3d_tex,
                 volfog_integrated_3d_view,
+                vol_sim,
                 project_bgl,
                 project_layout_key: LayoutKey::next(),
                 project_pipeline,
@@ -2320,6 +2469,18 @@ impl SplatRenderer {
                 volfog_integrate_bgl,
                 volfog_integrate_layout_key: LayoutKey::next(),
                 volfog_integrate_pipeline,
+                vol_fluid_bgl,
+                vol_fluid_layout_key: LayoutKey::next(),
+                vol_fluid_clear_pipeline,
+                vol_fluid_emit_pipeline,
+                vol_fluid_div_pipeline,
+                vol_fluid_jacobi_pipeline,
+                vol_fluid_advect_pipeline,
+                vol_mpm_bgl,
+                vol_mpm_layout_key: LayoutKey::next(),
+                vol_mpm_clear_pipeline,
+                vol_mpm_splat_pipeline,
+                vol_mpm_resolve_pipeline,
             },
             virtual_w,
             virtual_h,
@@ -2356,6 +2517,10 @@ impl SplatRenderer {
             vol_shadows_never_rendered: true,
             last_vol_shadow_signature: 0,
             last_vol_shadow_pass_ran: false,
+            vol_sim_ping: false,
+            vol_sim_needs_clear: true,
+            vol_sim_step: 0,
+            pending_fluid_impulses: Vec::new(),
             bound_pool_generation: 0,
             bound_padded_count: 0,
             last_splat_counts: (0, 0),
@@ -2394,6 +2559,23 @@ impl SplatRenderer {
 
     pub fn last_vol_shadow_pass_ran(&self) -> bool {
         self.last_vol_shadow_pass_ran
+    }
+
+    /// Queue a one-shot world-space velocity impulse into any overlapping GPU 3D FluidSim volume.
+    pub fn push_fluid_impulse(&mut self, position: [f32; 3], direction: [f32; 3], radius: f32, strength: f32) {
+        self.pending_fluid_impulses.push(FluidForceGpu {
+            pos_radius: [position[0], position[1], position[2], radius.max(0.2)],
+            dir_strength: [direction[0], direction[1], direction[2], strength],
+            kind_pad: [3, 0, 0, 0],
+        });
+    }
+
+    /// Reset all 4 GPU 3D FluidSim / MpmInject volume slots to empty on Edit/Play rollback.
+    pub fn reset_volume_sim(&mut self) {
+        self.vol_sim_needs_clear = true;
+        self.vol_sim_step = 0;
+        self.vol_sim_ping = false;
+        self.pending_fluid_impulses.clear();
     }
 
     pub fn virtual_size(&self) -> (u32, u32) {
@@ -2669,6 +2851,88 @@ impl SplatRenderer {
             (Vec::new(), 0, 0)
         };
 
+        // Phase 5: Real-Time GPU 3D Fluid/Smoke Simulation & MLS-MPM Particle Volume Injection
+        let mut sim_slots = [FluidSimSlotGpu::default(); MAX_SIM_SLOTS];
+        let mut sim_fluid_active = false;
+        let mut sim_mpm_active = false;
+        let sim_in_ping = self.vol_sim_ping;
+        let mut sim_after_fluid_ping = sim_in_ping;
+        let mut sim_final_ping = sim_in_ping;
+        let mut sim_needs_clear = false;
+
+        if settings.volume.enabled && self.vol_pool.volume_count > 0 {
+            let mut sim_forces: Vec<FluidForceGpu> = self
+                .scene_volumes
+                .forces
+                .iter()
+                .copied()
+                .map(FluidForceGpu::from)
+                .collect();
+            sim_forces.extend(self.pending_fluid_impulses.drain(..));
+            let force_count = sim_forces.len().min(crate::volume_sim::MAX_SIM_FORCES) as u32;
+
+            for v in &self.scene_volumes.volumes {
+                if v.source_kind != VOL_SOURCE_DYNAMIC_SIM {
+                    continue;
+                }
+                let slot = (v.shape_or_sim_slot as usize).min(MAX_SIM_SLOTS - 1);
+                let det = v.model.determinant();
+                let inv = if det.abs() > 1e-8 {
+                    v.model.inverse()
+                } else {
+                    glam::Mat4::IDENTITY
+                };
+                let mode = if v.is_mpm_inject {
+                    sim_mpm_active = true;
+                    SIM_SLOT_MPM_INJECT
+                } else {
+                    sim_fluid_active = true;
+                    SIM_SLOT_FLUID
+                };
+                let meta_z = if v.is_mpm_inject {
+                    pool.splat_count
+                } else {
+                    force_count
+                };
+                sim_slots[slot] = FluidSimSlotGpu {
+                    local_to_world: v.model.to_cols_array_2d(),
+                    world_to_local: inv.to_cols_array_2d(),
+                    params_a: [
+                        dt.clamp(1.0 / 120.0, 1.0 / 24.0),
+                        v.sim_buoyancy,
+                        v.sim_vorticity,
+                        v.sim_dissipation,
+                    ],
+                    params_b: [
+                        v.sim_fuel_rate,
+                        v.sim_emitter_radius,
+                        v.mpm_splat_radius,
+                        v.mpm_inject_density,
+                    ],
+                    meta: [slot as u32, mode, meta_z, self.vol_sim_step],
+                };
+            }
+
+            if sim_fluid_active || sim_mpm_active {
+                self.res.vol_sim.upload_state(queue, &sim_slots, &sim_forces);
+                sim_needs_clear = self.vol_sim_needs_clear;
+                self.vol_sim_needs_clear = false;
+                self.vol_sim_step = self.vol_sim_step.wrapping_add(1);
+                if sim_fluid_active {
+                    sim_after_fluid_ping = !sim_in_ping;
+                }
+                sim_final_ping = if sim_mpm_active && pool.splat_count > 0 {
+                    !sim_after_fluid_ping
+                } else {
+                    sim_after_fluid_ping
+                };
+                self.vol_sim_ping = sim_final_ping;
+            }
+        } else {
+            self.pending_fluid_impulses.clear();
+        }
+        let _ = SIM_SLOT_INACTIVE;
+
         let vol_shadow_slot_count = vol_shadow_slots.len() as u32;
         let vol_shadows_dirty = vol_shadow_slot_count > 0
             && (vol_changed
@@ -2800,6 +3064,12 @@ impl SplatRenderer {
             vol_shadows_dirty,
             vol_shadow_slot_count,
             vol_shadow_max_res,
+            sim_fluid_active,
+            sim_mpm_active,
+            sim_needs_clear,
+            sim_in_ping,
+            sim_after_fluid_ping,
+            sim_final_ping,
         }
     }
 
@@ -3783,6 +4053,243 @@ impl SplatRenderer {
         if allow_extract && debug_view == DebugView::Shadows {
             graph.extract_texture(direct_hdr, EXTRACTION_DIRECT_HDR);
         }
+        // ─── Pass 3F: Phase 5 Real-Time GPU 3D Fluid/Smoke Sim & MLS-MPM Particle Injection ─
+        let sim_scalar_final_rg = if prep.sim_fluid_active || prep.sim_mpm_active {
+            let vel_a_rg = graph.import_texture(
+                "smolder_sim_vel_a",
+                ExternalTexture::view_only(
+                    &res.vol_sim.vel_a_view,
+                    res.ids.vol_sim_vel_a,
+                    SIM_GRID_DIM,
+                    SIM_GRID_DIM,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            );
+            let vel_b_rg = graph.import_texture(
+                "smolder_sim_vel_b",
+                ExternalTexture::view_only(
+                    &res.vol_sim.vel_b_view,
+                    res.ids.vol_sim_vel_b,
+                    SIM_GRID_DIM,
+                    SIM_GRID_DIM,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            );
+            let scalar_a_rg = graph.import_texture(
+                "smolder_sim_scalar_a",
+                ExternalTexture::view_only(
+                    &res.vol_sim.scalar_a_view,
+                    res.ids.vol_sim_scalar_a,
+                    SIM_GRID_DIM,
+                    SIM_GRID_DIM,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            );
+            let scalar_b_rg = graph.import_texture(
+                "smolder_sim_scalar_b",
+                ExternalTexture::view_only(
+                    &res.vol_sim.scalar_b_view,
+                    res.ids.vol_sim_scalar_b,
+                    SIM_GRID_DIM,
+                    SIM_GRID_DIM,
+                    wgpu::TextureFormat::Rgba16Float,
+                ),
+            );
+
+            let (vel_in_rg, vel_out_rg, sc_in_rg, sc_out_rg) = if prep.sim_in_ping {
+                (vel_b_rg, vel_a_rg, scalar_b_rg, scalar_a_rg)
+            } else {
+                (vel_a_rg, vel_b_rg, scalar_a_rg, scalar_b_rg)
+            };
+
+            if prep.sim_fluid_active {
+                let needs_clear = prep.sim_needs_clear;
+                graph.add_pass(
+                    "volume_fluid_sim_pass",
+                    RgPassFlags::NONE,
+                    |pb| {
+                        pb.storage_tex_write(vel_in_rg)
+                            .storage_tex_write(vel_out_rg)
+                            .storage_tex_write(sc_in_rg)
+                            .storage_tex_write(sc_out_rg);
+                    },
+                    move |ctx| {
+                        let mut make_bg = |vin: RgTextureId, sin: RgTextureId, vout: RgTextureId, sout: RgTextureId| {
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.vol_sim_slots_buf, 0),
+                                PhysicalBindingKey::buffer(res.ids.vol_sim_forces_buf, 0),
+                                ctx.resources.tex_binding_key(vin),
+                                ctx.resources.tex_binding_key(sin),
+                                PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                ctx.resources.tex_binding_key(vout),
+                                ctx.resources.tex_binding_key(sout),
+                            ];
+                            ctx.bind_cache.get_or_create(res.vol_fluid_layout_key, &keys, || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("vol_fluid_bg"),
+                                    layout: &res.vol_fluid_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: res.vol_sim.slots_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: res.vol_sim.forces_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vin)) },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(sin)) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
+                                        wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vout)) },
+                                        wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(sout)) },
+                                    ],
+                                })
+                            })
+                        };
+                        let bg_fwd = make_bg(vel_in_rg, sc_in_rg, vel_out_rg, sc_out_rg);
+                        let bg_rev = make_bg(vel_out_rg, sc_out_rg, vel_in_rg, sc_in_rg);
+                        let bg_jac_to_out = make_bg(vel_in_rg, sc_in_rg, vel_out_rg, sc_out_rg);
+                        let bg_jac_to_in = make_bg(vel_in_rg, sc_out_rg, vel_out_rg, sc_in_rg);
+                        let wg_x = SIM_GRID_DIM / 4;
+                        let wg_y = SIM_GRID_DIM / 4;
+                        let wg_z = SIM_ATLAS_DEPTH / 4;
+
+                        if needs_clear {
+                            let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("vol_fluid_clear_in"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_clear_pipeline);
+                            cp.set_bind_group(0, bg_rev.as_ref(), &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                        // Stage 1: Emit + Buoyancy + Fuel + ForceFields + Vorticity
+                        {
+                            let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("vol_fluid_emit_forces"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_emit_pipeline);
+                            cp.set_bind_group(0, bg_fwd.as_ref(), &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                        // Stage 2: Divergence
+                        {
+                            let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("vol_fluid_divergence"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_div_pipeline);
+                            cp.set_bind_group(0, bg_rev.as_ref(), &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                        // Stage 3: 4 Jacobi Pressure Projection Iterations
+                        for _ in 0..2 {
+                            {
+                                let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_fluid_jacobi_a"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&res.vol_fluid_jacobi_pipeline);
+                                cp.set_bind_group(0, bg_jac_to_out.as_ref(), &[]);
+                                cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                            }
+                            {
+                                let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_fluid_jacobi_b"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&res.vol_fluid_jacobi_pipeline);
+                                cp.set_bind_group(0, bg_jac_to_in.as_ref(), &[]);
+                                cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                            }
+                        }
+                        // Stage 4: Pressure Projection + Semi-Lagrangian Advection -> (vel_out, sc_out)
+                        {
+                            let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("vol_fluid_project_advect"),
+                                timestamp_writes: None,
+                            });
+                            cp.set_pipeline(&res.vol_fluid_advect_pipeline);
+                            cp.set_bind_group(0, bg_fwd.as_ref(), &[]);
+                            cp.dispatch_workgroups(wg_x, wg_y, wg_z);
+                        }
+                    },
+                );
+            }
+
+            if prep.sim_mpm_active && prep.splat_count > 0 {
+                if let Some(imp) = imported {
+                    let (mpm_sc_in, mpm_sc_out) = if prep.sim_after_fluid_ping {
+                        (scalar_b_rg, scalar_a_rg)
+                    } else {
+                        (scalar_a_rg, scalar_b_rg)
+                    };
+                    let splat_count = prep.splat_count;
+                    let clear_first = !prep.sim_fluid_active && prep.sim_needs_clear;
+                    graph.add_pass(
+                        "volume_mpm_inject_pass",
+                        RgPassFlags::NONE,
+                        |pb| {
+                            pb.read_buf(imp.active_splats)
+                                .sample_tex(mpm_sc_in)
+                                .storage_tex_write(mpm_sc_out);
+                            if clear_first {
+                                pb.storage_tex_write(vel_out_rg);
+                            }
+                        },
+                        move |ctx| {
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.vol_sim_slots_buf, 0),
+                                ctx.resources.buf_binding_key(imp.active_splats),
+                                PhysicalBindingKey::buffer(res.ids.vol_sim_mpm_accum_buf, 0),
+                                ctx.resources.tex_binding_key(mpm_sc_in),
+                                ctx.resources.tex_binding_key(mpm_sc_out),
+                            ];
+                            let bg = ctx.bind_cache.get_or_create(res.vol_mpm_layout_key, &keys, || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("vol_mpm_bg"),
+                                    layout: &res.vol_mpm_bgl,
+                                    entries: &[
+                                        wgpu::BindGroupEntry { binding: 0, resource: res.vol_sim.slots_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 1, resource: ctx.resources.buffer(imp.active_splats).as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 2, resource: res.vol_sim.mpm_accum_buf.as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(mpm_sc_in)) },
+                                        wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(mpm_sc_out)) },
+                                    ],
+                                })
+                            });
+                            {
+                                let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_mpm_clear"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&res.vol_mpm_clear_pipeline);
+                                cp.set_bind_group(0, bg.as_ref(), &[]);
+                                cp.dispatch_workgroups((SIM_GRID_DIM * SIM_GRID_DIM * SIM_ATLAS_DEPTH).div_ceil(64), 1, 1);
+                            }
+                            {
+                                let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_mpm_splat"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&res.vol_mpm_splat_pipeline);
+                                cp.set_bind_group(0, bg.as_ref(), &[]);
+                                cp.dispatch_workgroups(splat_count.div_ceil(64), 1, 1);
+                            }
+                            {
+                                let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_mpm_resolve"),
+                                    timestamp_writes: None,
+                                });
+                                cp.set_pipeline(&res.vol_mpm_resolve_pipeline);
+                                cp.set_bind_group(0, bg.as_ref(), &[]);
+                                cp.dispatch_workgroups(SIM_GRID_DIM / 4, SIM_GRID_DIM / 4, SIM_ATLAS_DEPTH / 4);
+                            }
+                        },
+                    );
+                }
+            }
+
+            Some(if prep.sim_final_ping { scalar_b_rg } else { scalar_a_rg })
+        } else {
+            None
+        };
+
         // ─── Pass 3G: Phase 3 Smolder 4-Moment MBOIT Volumetric Shadow Map Atlas (Dirty-Cached) ─
         let vol_gen = vol_pool.generation;
         let vol_shadow_slots_rg = graph.import_buffer(
@@ -3844,14 +4351,20 @@ impl SplatRenderer {
                         .read_buf(vol_shadow_slots_rg)
                         .storage_tex_write(vol_shadow_m0_rg)
                         .storage_tex_write(vol_shadow_m14_rg);
+                    if let Some(sim_rg) = sim_scalar_final_rg {
+                        pb.sample_tex(sim_rg);
+                    }
                 },
                 move |ctx| {
+                    let sim_key = sim_scalar_final_rg
+                        .map(|id| ctx.resources.tex_binding_key(id))
+                        .unwrap_or_else(|| PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0));
                     let keys = [
                         PhysicalBindingKey::buffer(res.ids.vol_pass_buf, 0),
                         ctx.resources.buf_binding_key(volumes_rg),
                         ctx.resources.buf_binding_key(sparse_rg),
                         ctx.resources.buf_binding_key(vol_shadow_slots_rg),
-                        PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0),
+                        sim_key,
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         ctx.resources.tex_binding_key(vol_shadow_m0_rg),
                         ctx.resources.tex_binding_key(vol_shadow_m14_rg),
@@ -3860,6 +4373,9 @@ impl SplatRenderer {
                         res.vol_shadow_gen_layout_key,
                         &keys,
                         || {
+                            let sim_view = sim_scalar_final_rg
+                                .map(|id| ctx.resources.texture_view(id))
+                                .unwrap_or(&res.vol_dummy_3d_view);
                             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("vol_shadow_gen_bg"),
                                 layout: &res.vol_shadow_gen_bgl,
@@ -3868,7 +4384,7 @@ impl SplatRenderer {
                                     wgpu::BindGroupEntry { binding: 1, resource: ctx.resources.buffer(volumes_rg).as_entire_binding() },
                                     wgpu::BindGroupEntry { binding: 2, resource: ctx.resources.buffer(sparse_rg).as_entire_binding() },
                                     wgpu::BindGroupEntry { binding: 3, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
-                                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(&res.vol_dummy_3d_view) },
+                                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(sim_view) },
                                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
                                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m0_rg)) },
                                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m14_rg)) },
@@ -4379,6 +4895,9 @@ impl SplatRenderer {
                     if let Some(fog_rg) = volfog_integrated_rg {
                         pb.sample_tex(fog_rg);
                     }
+                    if let Some(sim_rg) = sim_scalar_final_rg {
+                        pb.sample_tex(sim_rg);
+                    }
                 },
                 move |ctx| {
                     let keys0 = [
@@ -4414,6 +4933,9 @@ impl SplatRenderer {
                     let fog_key = volfog_integrated_rg
                         .map(|id| ctx.resources.tex_binding_key(id))
                         .unwrap_or_else(|| PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0));
+                    let sim_key = sim_scalar_final_rg
+                        .map(|id| ctx.resources.tex_binding_key(id))
+                        .unwrap_or_else(|| PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0));
                     let keys1 = [
                         ctx.resources.tex_binding_key(scene_hdr),
                         ctx.resources.tex_binding_key(gbuf.depth),
@@ -4423,13 +4945,16 @@ impl SplatRenderer {
                         ctx.resources.tex_binding_key(vol_shadow_m0_rg),
                         ctx.resources.tex_binding_key(vol_shadow_m14_rg),
                         fog_key,
-                        PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0),
+                        sim_key,
                         ctx.resources.tex_binding_key(vol_scene_hdr),
                         ctx.resources.tex_binding_key(smooth_vol_tex),
                         ctx.resources.tex_binding_key(vol_debug_tex),
                     ];
                     let bg1 = ctx.bind_cache.get_or_create(res.vol_raymarch_layout1_key, &keys1, || {
                         let fog_view = volfog_integrated_rg
+                            .map(|id| ctx.resources.texture_view(id))
+                            .unwrap_or(&res.vol_dummy_3d_view);
+                        let sim_view = sim_scalar_final_rg
                             .map(|id| ctx.resources.texture_view(id))
                             .unwrap_or(&res.vol_dummy_3d_view);
                         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -4444,7 +4969,7 @@ impl SplatRenderer {
                                 wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m0_rg)) },
                                 wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m14_rg)) },
                                 wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(fog_view) },
-                                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(&res.vol_dummy_3d_view) },
+                                wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(sim_view) },
                                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_scene_hdr)) },
                                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(smooth_vol_tex)) },
                                 wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_debug_tex)) },
@@ -5525,6 +6050,12 @@ impl SplatRenderer {
             vol_shadows_dirty: false,
             vol_shadow_slot_count: self.vol_pool.vol_shadow_slot_count,
             vol_shadow_max_res: 256,
+            sim_fluid_active: false,
+            sim_mpm_active: false,
+            sim_needs_clear: false,
+            sim_in_ping: self.vol_sim_ping,
+            sim_after_fluid_ping: self.vol_sim_ping,
+            sim_final_ping: self.vol_sim_ping,
         };
 
         let mut graph = RenderGraphBuilder::new();
@@ -7830,6 +8361,7 @@ mod tests {
                     VolumeStylizeMode::SmoothHdr,
                 ),
             ],
+            forces: Vec::new(),
             signature: 42,
         });
 
@@ -7988,6 +8520,7 @@ mod tests {
                 mpm_splat_radius: 0.1,
                 mpm_inject_density: 1.0,
             }],
+            forces: Vec::new(),
             signature: 0x3333_5555,
         };
 
@@ -8224,5 +8757,168 @@ mod tests {
             1,
         );
         assert_ne!(persp_fog_px, ortho_fog_px);
+    }
+
+    #[test]
+    fn phase5_realtime_fluid_sim_and_mpm_injection_60_frames_stable() {
+        use crate::volume::{SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_DYNAMIC_SIM};
+        use crate::volume_sim::SceneVolumeForce;
+        use engine_core::render_settings::VolumeStylizeMode;
+        use engine_gpu::context::GpuContext;
+        use engine_splat::baker::{bake_scene_script, preset_floating_island};
+
+        let gpu = GpuContext::new_headless().expect("Headless WebGPU adapter");
+        let palettes = engine_core::palette::builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.apply_hd2d_pbr_preset();
+        settings.pixel_scale = 2;
+
+        let world = bake_scene_script(&preset_floating_island(), None);
+        let mut pool = GpuSplatPool::new(&gpu.device, world.splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &world.splats);
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.frame_bounds(world.center(), world.radius());
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            192,
+            128,
+            settings.pixel_scale,
+            &palettes[0],
+            &settings,
+        );
+
+        let ctr = world.center() + glam::Vec3::new(0.0, 1.0, 0.0);
+        // Slot 0: Real-Time GPU 3D Fluid/Smoke Sim with Fuel Combustion + Wind ForceField
+        let fluid_vol = SceneVolumeItem {
+            entity_id: 501,
+            model: glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::new(2.8, 3.2, 2.8),
+                glam::Quat::IDENTITY,
+                ctr,
+            ),
+            source_kind: VOL_SOURCE_DYNAMIC_SIM,
+            shape_or_sim_slot: 0,
+            fbm_octaves: 2,
+            fbm_scale: 3.0,
+            scroll_vel: [0.0; 3],
+            edge_softness: 0.2,
+            albedo: [0.85, 0.88, 0.92],
+            density_scale: 3.5,
+            absorption_scale: 1.1,
+            emissive_color: [0.0; 3],
+            emissive_intensity: 0.0,
+            blackbody_temp_k: 2600.0,
+            blackbody_intensity: 1.8,
+            phase_g_forward: 0.55,
+            phase_g_back: -0.2,
+            phase_lobe_blend: 0.7,
+            multi_scatter_strength: 0.55,
+            cast_volumetric_shadow: true,
+            receive_shadows: true,
+            stylize_mode: VolumeStylizeMode::SceneDefault,
+            sparse_frame: None,
+            voxel_size_local: 1.0 / 32.0,
+            sim_buoyancy: 3.2,
+            sim_vorticity: 2.0,
+            sim_dissipation: 0.965,
+            sim_fuel_rate: 0.6,
+            sim_emitter_radius: 0.24,
+            is_mpm_inject: false,
+            mpm_splat_radius: 0.2,
+            mpm_inject_density: 1.0,
+        };
+        // Slot 1: MLS-MPM Particle Injection Volume wrapping the island splats
+        let mpm_vol = SceneVolumeItem {
+            entity_id: 502,
+            model: glam::Mat4::from_scale_rotation_translation(
+                glam::Vec3::new(4.0, 2.4, 4.0),
+                glam::Quat::IDENTITY,
+                world.center(),
+            ),
+            source_kind: VOL_SOURCE_DYNAMIC_SIM,
+            shape_or_sim_slot: 1,
+            albedo: [0.65, 0.85, 0.95],
+            density_scale: 2.0,
+            blackbody_temp_k: 0.0,
+            blackbody_intensity: 0.0,
+            is_mpm_inject: true,
+            mpm_splat_radius: 0.25,
+            mpm_inject_density: 1.2,
+            ..fluid_vol.clone()
+        };
+
+        renderer.set_scene_volumes(SceneVolumeInput {
+            volumes: vec![fluid_vol, mpm_vol],
+            forces: vec![SceneVolumeForce {
+                position: ctr.to_array(),
+                radius: 20.0,
+                direction: [1.0, 0.15, 0.0],
+                strength: 2.8,
+                kind: 0, // Wind
+            }],
+            signature: 0x5555_AAAA,
+        });
+
+        let mut frame1_px = Vec::new();
+        let mut frame60_px = Vec::new();
+        for f in 0..60u32 {
+            if f == 20 {
+                renderer.push_fluid_impulse(ctr.to_array(), [0.0, 1.0, 0.5], 2.5, 4.0);
+            }
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &world.splats,
+                &camera,
+                &settings,
+                (f as f32) * (1.0 / 60.0),
+                1,
+            );
+            if f == 0 {
+                let live = &renderer.last_graph_stats().live_pass_names;
+                assert!(
+                    live.contains(&"volume_fluid_sim_pass")
+                        && live.contains(&"volume_mpm_inject_pass"),
+                    "Phase 5 must execute volume_fluid_sim_pass + volume_mpm_inject_pass: {:?}",
+                    live
+                );
+                frame1_px = px;
+            } else if f == 59 {
+                frame60_px = px;
+            }
+        }
+
+        // Verify fluid evolved dramatically over 60 frames with zero corruption
+        assert_ne!(
+            frame1_px, frame60_px,
+            "Real-time 3D FluidSim plume must evolve & drift over 60 frames"
+        );
+        let lit_px = frame60_px
+            .chunks_exact(4)
+            .filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10)
+            .count();
+        assert!(
+            lit_px > 200,
+            "60-frame FluidSim + MpmInject must stay numerically stable and render cleanly ({lit_px} lit px)"
+        );
+
+        // Verify Edit/Play reset cleanly clears & restarts simulation
+        renderer.reset_volume_sim();
+        let (_, _, reset_px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        assert_ne!(frame60_px, reset_px, "reset_volume_sim must clear accumulated fluid state");
     }
 }

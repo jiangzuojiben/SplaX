@@ -1745,12 +1745,17 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         assembled.bounds_max,
                         &eff_settings,
                     ));
-                    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+                    let vol_input = engine_runtime::volume_sync::collect_scene_volumes(
                         &state.world,
                         &mut assets,
                         *time,
                         eff_settings.volume.use_mip1,
-                    ));
+                    );
+                    let has_dynamic_sim = vol_input
+                        .volumes
+                        .iter()
+                        .any(|v| v.source_kind == engine_render::volume::VOL_SOURCE_DYNAMIC_SIM);
+                    renderer.set_scene_volumes(vol_input);
                     let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shot_dummy"),
                         size: wgpu::Extent3d {
@@ -1766,8 +1771,18 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         view_formats: &[],
                     });
                     let view = dummy.create_view(&Default::default());
-                    // Warm 2 frames so auto-exposure / multi-bounce surfel GI converge
-                    for _ in 0..2 {
+                    // Warm frames so auto-exposure, Surfel GI, and any GPU 3D FluidSim plumes converge
+                    let warm_frames = if has_dynamic_sim {
+                        ((*time * 30.0).ceil() as u32).clamp(32, 90)
+                    } else {
+                        2
+                    };
+                    for fi in 0..warm_frames {
+                        let sim_t = if has_dynamic_sim {
+                            (fi as f32 + 1.0) * (1.0 / 30.0)
+                        } else {
+                            *time
+                        };
                         let mut encoder = gpu.device.create_command_encoder(&Default::default());
                         renderer.encode_frame(
                             &gpu.device,
@@ -1778,7 +1793,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             &assembled.local_splats,
                             &state.camera,
                             &eff_settings,
-                            *time,
+                            sim_t,
                         );
                         gpu.queue.submit(Some(encoder.finish()));
                     }

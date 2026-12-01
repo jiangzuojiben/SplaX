@@ -516,6 +516,7 @@ impl EngineHost {
             .truncate(self.pool.base_splat_count as usize);
         self.pool.set_use_live(false);
         self.mpm.clear_pending_impulse();
+        self.renderer.reset_volume_sim();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_reset = false;
         self.pending_step_ticks = 0;

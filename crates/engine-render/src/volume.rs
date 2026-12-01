@@ -2,6 +2,7 @@
 //! Volumetric Shadow Slot Allocation, and Global Froxel Volumetric Fog Uniforms.
 
 use crate::lighting::GpuLight;
+use crate::volume_sim::SceneVolumeForce;
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
     DebugView, RenderSettings, StylizationPipelineMode, VolumeSettings, VolumeStylizeMode,
@@ -82,6 +83,7 @@ pub struct SceneVolumeItem {
 #[derive(Clone, Debug, Default)]
 pub struct SceneVolumeInput {
     pub volumes: Vec<SceneVolumeItem>,
+    pub forces: Vec<SceneVolumeForce>,
     pub signature: u64,
 }
 

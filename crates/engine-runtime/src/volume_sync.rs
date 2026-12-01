@@ -3,13 +3,16 @@
 //! with deterministic content hashing so unchanged frames incur zero GPU buffer re-uploads.
 
 use engine_assets::asset_server::AssetServer;
-use engine_ecs::components::{GlobalTransform, VolumeComp, VolumeSourceKind};
+use engine_ecs::components::{
+    ForceFieldComp, ForceFieldKind, GlobalTransform, VolumeComp, VolumeSourceKind,
+};
 use engine_ecs::world::GameWorld;
 use engine_render::volume::{
     SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_DYNAMIC_SIM, VOL_SOURCE_PROCEDURAL,
     VOL_SOURCE_SPARSE_BRICK,
 };
-use glam::Mat4;
+use engine_render::volume_sim::SceneVolumeForce;
+use glam::{Mat4, Vec3};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
@@ -212,8 +215,55 @@ pub fn collect_scene_volumes(
         });
     }
 
+    // Collect active ForceFieldComp entities to couple Wind / Vortex / Radial forces into GPU FluidSim!
+    let mut forces = Vec::new();
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(ff) = world.ecs.get::<&ForceFieldComp>(e) else {
+            continue;
+        };
+        if !ff.enabled || ff.strength.abs() <= 1e-4 {
+            continue;
+        }
+        let model = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let pos = model.transform_point3(Vec3::ZERO);
+        let kind = match ff.kind {
+            ForceFieldKind::Wind => 0u32,
+            ForceFieldKind::RadialExplosion => 1u32,
+            ForceFieldKind::Vortex => 2u32,
+            ForceFieldKind::GravityZone => 0u32,
+        };
+        let dir = if matches!(ff.kind, ForceFieldKind::GravityZone) {
+            Vec3::new(0.0, -1.0, 0.0)
+        } else {
+            let d = Vec3::from_array(ff.direction);
+            if d.length_squared() > 1e-4 {
+                d.normalize()
+            } else {
+                Vec3::X
+            }
+        };
+        forces.push(SceneVolumeForce {
+            position: pos.to_array(),
+            radius: ff.radius.max(0.5),
+            direction: dir.to_array(),
+            strength: ff.strength,
+            kind,
+        });
+    }
+
     SceneVolumeInput {
         volumes,
+        forces,
         signature: hasher.finish(),
     }
 }
