@@ -264,7 +264,7 @@ fn cluster_index_for_world(uv: vec2<f32>, world_pos: vec3<f32>) -> u32 {
     return (cz * ny + cy) * nx + cx;
 }
 
-// Phase 3 4-Moment MBOIT Volumetric Shadow Lookup (returns 1.0 in Phase 2 when no slots active)
+// Phase 3 4-Moment MBOIT Volumetric Shadow Lookup (Two-Step Early-Out + Omni Octahedral)
 fn sample_vol_shadow_for_light(light_idx: u32, world_pos: vec3<f32>) -> f32 {
     if ((vol_u.counts.z & 4u) == 0u) {
         return 1.0;
@@ -282,17 +282,10 @@ fn sample_vol_shadow_for_light(light_idx: u32, world_pos: vec3<f32>) -> f32 {
             let dvec = world_pos - sl.light_pos_range.xyz;
             let dist = length(dvec);
             let range = max(sl.light_pos_range.w, 0.1);
-            if (dist >= range) {
+            if (dist >= range || dist < 1e-4) {
                 return 1.0;
             }
-            let n = dvec / max(dist, 1e-5);
-            let l1 = abs(n.x) + abs(n.y) + abs(n.z);
-            var oct = n.xz / max(l1, 1e-5);
-            if (n.y < 0.0) {
-                let sgn = vec2<f32>(select(-1.0, 1.0, oct.x >= 0.0), select(-1.0, 1.0, oct.y >= 0.0));
-                oct = (vec2<f32>(1.0) - abs(oct.yx)) * sgn;
-            }
-            uv = oct * 0.5 + vec2<f32>(0.5);
+            uv = vol_oct_encode(dvec / dist);
             depth01 = clamp(dist / range, 0.0, 1.0);
         } else {
             let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
@@ -306,31 +299,19 @@ fn sample_vol_shadow_for_light(light_idx: u32, world_pos: vec3<f32>) -> f32 {
             }
             depth01 = clamp(ndc.z, 0.0, 1.0);
         }
-        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(0.005), vec2<f32>(0.995)) * sl.atlas_rect.zw;
-        // Step 1: Two-step Early-Out on 0th moment (Smolder Slide 43)
-        let b0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0).r;
-        if (b0 < 1e-4) {
+        let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+        // Step 1: Two-step Early-Out on 0th moment + exact min_z/max_z bounds (Smolder Slide 43)
+        let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+        if (m0.r < 1e-4 || depth01 <= m0.g) {
             return 1.0;
         }
-        // Step 2: Hardware bilinear sample of 4 normalized power moments (no PCF needed!)
-        let b = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
-        // 4-Moment MBOIT transmittance bound (monotone Hamburger / Chebyshev-4 blend)
-        let z = depth01;
-        let mean = clamp(b.x, 0.0, 1.0);
-        let var_z = max(b.y - mean * mean, 1e-4);
-        let sigma = sqrt(var_z);
-        // Smooth moment CDF + higher-order skewness correction from b.z / b.w
-        let dz = z - mean;
-        let skew = clamp((b.z - 3.0 * mean * b.y + 2.0 * mean * mean * mean) / max(var_z * sigma, 1e-4), -2.0, 2.0);
-        let z_eff = (dz / max(sigma, 0.04)) - 0.12 * skew;
-        let cdf_gauss = 1.0 / (1.0 + exp(-1.7 * z_eff));
-        let cdf_cheb = select(
-            var_z / (var_z + dz * dz),
-            1.0 - var_z / (var_z + dz * dz),
-            dz >= 0.0
-        );
-        let frac = clamp(mix(cdf_gauss, cdf_cheb, 0.35), 0.0, 1.0);
-        return exp(-b0 * frac);
+        if (depth01 >= m0.b) {
+            return exp(-m0.r);
+        }
+        // Step 2: Hardware bilinear sample of 4 normalized power moments (zero PCF!)
+        let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+        return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
     }
     return 1.0;
 }
@@ -479,8 +460,8 @@ fn cs_volume_raymarch(
     let is_hd2d = (vol_u.counts.z & 8u) != 0u;
     let debug_view = vol_u.counts.w;
 
-    // Fast exit if tile has no overlapping volumes AND global fog is off
-    if (seg_count == 0u && !fog_enabled) {
+    // Fast exit if tile has no overlapping volumes AND global fog is off (except VolumeShadows debug view!)
+    if (seg_count == 0u && !fog_enabled && debug_view != 12u) {
         if (in_bounds) {
             textureStore(out_scene_hdr, ipx, scene_in);
             textureStore(out_smooth_vol, ipx, vec4<f32>(0.0, 0.0, 0.0, 1.0));
@@ -801,10 +782,15 @@ fn cs_volume_raymarch(
             let s_norm = f32(seg_count) / 7.0;
             dbg = vec3<f32>(s_norm, clamp(1.0 - abs(s_norm - 0.5) * 2.0, 0.0, 1.0) * select(0.0, 1.0, seg_count > 0u), select(0.0, 0.25, seg_count > 0u));
         } else if (debug_view == 12u) {
-            // VolumeShadows visualization (direct sun volumetric shadow transmittance on scene surface)
-            let surf_pos = ro + rd * pix_max_t;
-            let vs = sample_vol_shadow_for_light(0xFFFFu, surf_pos);
-            dbg = vec3<f32>(vs) * total_trans + scatter_pix * 0.25;
+            // VolumeShadows visualization (4-Moment MBOIT volumetric shadow transmittance on opaque scene + volume density tint)
+            if (raw_depth > 1e-4 && raw_depth < 900.0) {
+                let surf_pos = ro + rd * pix_max_t;
+                let vs = sample_vol_shadow_for_light(0xFFFFu, surf_pos);
+                let base_shadow = mix(vec3<f32>(0.12, 0.16, 0.42), vec3<f32>(0.96, 0.96, 0.94), vs);
+                dbg = base_shadow * total_trans + vec3<f32>(0.95, 0.65, 0.25) * (1.0 - total_trans) * 0.45;
+            } else {
+                dbg = vec3<f32>(0.08, 0.10, 0.16) + vec3<f32>(0.95, 0.65, 0.25) * (1.0 - total_trans) * 0.55;
+            }
         } else if (debug_view == 13u) {
             // VolumeAdaptiveGroups (Smolder Slide 93: Blue=Full, Green=Half, Red=Quarter)
             if (total_trans < 0.995) {

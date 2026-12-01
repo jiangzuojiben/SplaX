@@ -25,21 +25,6 @@ struct TileSegmentGpu {
     _pad1: u32,
 };
 
-struct VolumePassUniform {
-    params_a: vec4<f32>, // x = step_scale, y = time, z = adaptive_half_thresh, w = adaptive_quarter_thresh
-    params_b: vec4<f32>, // x = gi_intensity, y = fog_max_distance, z = fog_anisotropy, w = fog_ambient_intensity
-    counts: vec4<u32>,   // x = volume_count, y = max_steps, z = flags, w = debug_view
-    dims: vec4<u32>,     // x = virtual_w, y = virtual_h, z = tiles_x, w = tiles_y
-};
-
-struct VolShadowSlotGpu {
-    view_proj: mat4x4<f32>,
-    inv_view_proj: mat4x4<f32>,
-    atlas_rect: vec4<f32>,
-    light_pos_range: vec4<f32>,
-    slot_meta: vec4<u32>,
-};
-
 const VOL_SOURCE_PROCEDURAL: u32 = 0u;
 const VOL_SOURCE_SPARSE_BRICK: u32 = 1u;
 const VOL_SOURCE_DYNAMIC_SIM: u32 = 2u;

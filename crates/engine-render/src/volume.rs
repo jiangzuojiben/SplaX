@@ -1,17 +1,23 @@
 //! Smolder Volumetric Rendering GPU Data Structures, Unified Sparse Brick Pool,
 //! Volumetric Shadow Slot Allocation, and Global Froxel Volumetric Fog Uniforms.
 
+use crate::lighting::GpuLight;
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    DebugView, StylizationPipelineMode, VolumeSettings, VolumeStylizeMode, VolumetricFogSettings,
+    DebugView, RenderSettings, StylizationPipelineMode, VolumeSettings, VolumeStylizeMode,
+    VolumetricFogSettings,
 };
 use engine_volume::format::{BRICK_DATA_U32S_4BIT, SparseVolumeFrame};
 use glam::{Mat4, Vec3};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const MAX_GPU_VOLUMES: usize = 32;
-pub const MAX_VOL_SHADOW_SLOTS: usize = 14; // 2 Sun CSM + up to 12 local lights
+pub const MAX_VOL_SHADOW_SLOTS: usize = 14; // 1 tight Sun Ortho (256^2) + up to 13 local lights (128^2)
+pub const VOL_SHADOW_ATLAS_W: u32 = 1024;
+pub const VOL_SHADOW_ATLAS_H: u32 = 512;
 pub const VOL_TILE_SIZE: u32 = 8;
 
 /// Source type discriminant matching WGSL `VolumeInstanceGpu::meta_flags.x`.
@@ -463,16 +469,214 @@ impl GpuVolumePool {
     }
 
     pub fn upload_shadow_slots(&mut self, queue: &wgpu::Queue, slots: &[VolShadowSlotGpu]) {
+        let mut padded = [VolShadowSlotGpu::zeroed(); MAX_VOL_SHADOW_SLOTS];
         let n = slots.len().min(MAX_VOL_SHADOW_SLOTS);
+        padded[..n].copy_from_slice(&slots[..n]);
         self.vol_shadow_slot_count = n as u32;
-        if n > 0 {
-            queue.write_buffer(
-                &self.vol_shadow_slots_buf,
-                0,
-                bytemuck::cast_slice(&slots[..n]),
-            );
+        queue.write_buffer(&self.vol_shadow_slots_buf, 0, bytemuck::cast_slice(&padded));
+    }
+
+    pub fn last_signature(&self) -> u64 {
+        self.last_signature
+    }
+}
+
+/// Phase 3 Smolder Light-vs-Volume Culling & Volumetric Shadow Slot Allocation.
+/// Allocates:
+/// - Slot 0 (`256x256`): Tight Directional Sun orthographic volume shadow covering all shadow-casting volumes
+///   plus generous receiver depth beneath them.
+/// - Slots 1..13 (`128x128`): Spot perspective & Single-Pass Omni Point Octahedral shadows for local lights
+///   whose bounding spheres intersect at least one shadow-casting volume.
+/// Returns `(slots, max_slot_res, signature)`.
+pub fn prepare_vol_shadow_slots(
+    volumes: &[SceneVolumeItem],
+    gpu_lights: &[GpuLight],
+    local_light_count: u32,
+    settings: &RenderSettings,
+    volume_sig: u64,
+    elapsed_time: f32,
+) -> (Vec<VolShadowSlotGpu>, u32, u64) {
+    if !settings.volume.enabled || !settings.volume.volumetric_shadows || volumes.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    // Collect world bounding spheres & union AABB of all shadow-casting volumes
+    let mut casters: Vec<(Vec3, f32)> = Vec::new();
+    let mut union_min = Vec3::splat(f32::INFINITY);
+    let mut union_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut is_animated = false;
+
+    for v in volumes.iter().take(MAX_GPU_VOLUMES) {
+        if !v.cast_volumetric_shadow || v.density_scale <= 1e-4 {
+            continue;
+        }
+        if v.source_kind == VOL_SOURCE_DYNAMIC_SIM
+            || (v.source_kind == VOL_SOURCE_PROCEDURAL
+                && (v.scroll_vel[0].abs() + v.scroll_vel[1].abs() + v.scroll_vel[2].abs()) > 1e-4)
+        {
+            is_animated = true;
+        }
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for sx in [-0.5_f32, 0.5] {
+            for sy in [-0.5_f32, 0.5] {
+                for sz in [-0.5_f32, 0.5] {
+                    let wp = v.model.transform_point3(Vec3::new(sx, sy, sz));
+                    bmin = bmin.min(wp);
+                    bmax = bmax.max(wp);
+                }
+            }
+        }
+        let center = (bmin + bmax) * 0.5;
+        let radius = ((bmax - bmin) * 0.5).length().max(0.1);
+        casters.push((center, radius));
+        union_min = union_min.min(bmin);
+        union_max = union_max.max(bmax);
+    }
+
+    if casters.is_empty() {
+        return (Vec::new(), 0, 0);
+    }
+
+    let mut slots = Vec::with_capacity(MAX_VOL_SHADOW_SLOTS);
+    let mut max_res = 0u32;
+    let atlas_w = VOL_SHADOW_ATLAS_W as f32;
+    let atlas_h = VOL_SHADOW_ATLAS_H as f32;
+
+    // 1. Directional Sun tight Orthographic Volume Shadow Slot (256x256 at (0, 0))
+    let sun_strength = settings.relight_strength.max(0.0);
+    if sun_strength > 1e-4 {
+        let sun_dir = settings.sun_direction().normalize_or_zero();
+        let sun_dir = if sun_dir.length_squared() > 1e-4 {
+            sun_dir
+        } else {
+            Vec3::new(0.4, 0.8, 0.4).normalize()
+        };
+        let union_center = (union_min + union_max) * 0.5;
+        let union_radius = ((union_max - union_min) * 0.5).length().max(1.0);
+        let half_xy = (union_radius * 1.28).max(2.0);
+        // Extend depth generously backward & forward along sun_dir so both clouds AND distant ground receivers fit in [0, 1]
+        let depth_near_off = (union_radius * 1.4 + 4.0).max(6.0);
+        let depth_far = (depth_near_off + union_radius * 1.4 + 18.0).max(28.0);
+        let eye = union_center + sun_dir * depth_near_off;
+        let up = if sun_dir.y.abs() > 0.96 {
+            Vec3::X
+        } else {
+            Vec3::Y
+        };
+        let view = Mat4::look_at_rh(eye, union_center, up);
+        let proj = Mat4::orthographic_rh(-half_xy, half_xy, -half_xy, half_xy, 0.1, depth_far);
+        let vp = proj * view;
+        let inv_vp = vp.inverse();
+
+        let res = 256u32;
+        max_res = max_res.max(res);
+        slots.push(VolShadowSlotGpu {
+            view_proj: vp.to_cols_array_2d(),
+            inv_view_proj: inv_vp.to_cols_array_2d(),
+            atlas_rect: [0.0, 0.0, res as f32 / atlas_w, res as f32 / atlas_h],
+            light_pos_range: [sun_dir.x, sun_dir.y, sun_dir.z, depth_far],
+            meta: [0xFFFF, 0, 1, res],
+        });
+    }
+
+    // 2. Local Lights (Light-vs-Volume sphere intersection culling -> Spot Perspective or Single-Pass Omni Octahedral!)
+    let mut local_slot_k = 0u32;
+    let n_local = (local_light_count as usize).min(gpu_lights.len());
+    for (li, l) in gpu_lights.iter().take(n_local).enumerate() {
+        if slots.len() >= MAX_VOL_SHADOW_SLOTS {
+            break;
+        }
+        let inv_r = l.pos_inv_radius[3];
+        if inv_r <= 1e-4 {
+            continue;
+        }
+        let range = (1.0 / inv_r).clamp(0.25, 120.0);
+        let lpos = Vec3::new(l.pos_inv_radius[0], l.pos_inv_radius[1], l.pos_inv_radius[2]);
+        let packed = l.dir_type_flags[3].to_bits();
+        let kind = packed & 0xFu32;
+        if kind > 1 {
+            // Skip Rect area lights for volumetric shadow maps
+            continue;
+        }
+        // Light-vs-Volume Culling (Smolder Slide 39): skip lights that touch NO shadow-casting volume!
+        let touches_any = casters
+            .iter()
+            .any(|(c, r)| c.distance_squared(lpos) <= (range + *r) * (range + *r));
+        if !touches_any {
+            continue;
+        }
+
+        let res = 128u32;
+        let (px, py) = if local_slot_k < 12 {
+            let col = local_slot_k % 6;
+            let row = local_slot_k / 6;
+            (256 + col * 128, row * 128)
+        } else {
+            ((local_slot_k - 12) * 128, 256)
+        };
+        local_slot_k += 1;
+        max_res = max_res.max(res);
+        let atlas_rect = [
+            px as f32 / atlas_w,
+            py as f32 / atlas_h,
+            res as f32 / atlas_w,
+            res as f32 / atlas_h,
+        ];
+
+        if kind == 1 {
+            // Spot light perspective volumetric shadow
+            let dir = Vec3::new(
+                l.dir_type_flags[0],
+                l.dir_type_flags[1],
+                l.dir_type_flags[2],
+            )
+            .normalize_or_zero();
+            let dir = if dir.length_squared() > 1e-4 {
+                dir
+            } else {
+                Vec3::NEG_Y
+            };
+            let cos_outer = l.spot_params[0].clamp(-0.99, 0.99);
+            let fov_y = (2.0 * cos_outer.acos()).clamp(0.25, 2.75);
+            let up = if dir.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
+            let view = Mat4::look_at_rh(lpos, lpos + dir, up);
+            let proj = Mat4::perspective_rh(fov_y, 1.0, 0.1, range);
+            let vp = proj * view;
+            slots.push(VolShadowSlotGpu {
+                view_proj: vp.to_cols_array_2d(),
+                inv_view_proj: vp.inverse().to_cols_array_2d(),
+                atlas_rect,
+                light_pos_range: [lpos.x, lpos.y, lpos.z, range],
+                meta: [li as u32, 1, 1, res],
+            });
+        } else {
+            // Omni Point light -> Single-Pass Octahedral Shadow Map (Smolder Slide 45)
+            slots.push(VolShadowSlotGpu {
+                view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                inv_view_proj: Mat4::IDENTITY.to_cols_array_2d(),
+                atlas_rect,
+                light_pos_range: [lpos.x, lpos.y, lpos.z, range],
+                meta: [li as u32, 2, 1, res],
+            });
         }
     }
+
+    let mut hasher = DefaultHasher::new();
+    volume_sig.hash(&mut hasher);
+    slots.len().hash(&mut hasher);
+    for sl in &slots {
+        sl.meta.hash(&mut hasher);
+        for f in sl.light_pos_range {
+            ((f * 100.0) as i32).hash(&mut hasher);
+        }
+    }
+    if is_animated {
+        ((elapsed_time * 60.0) as u64).hash(&mut hasher);
+    }
+    let sig = hasher.finish();
+
+    (slots, max_res, sig)
 }
 
 #[cfg(test)]
