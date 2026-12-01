@@ -1,3 +1,5 @@
+use crate::gizmos::GizmoSystem;
+use crate::inspector::{InspectorUiState, draw_entity_inspector};
 use crate::viewport::EditorViewport;
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use engine_command::command::{
@@ -8,13 +10,14 @@ use engine_ecs::components::{
     ClothPinMode, ClothSheetComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp,
     MpmMaterialKind, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::SceneDoc;
 use engine_splat::scene_script::SolidNode;
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::types::{AnimMode, FootprintShape};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
@@ -62,6 +65,9 @@ pub struct EditorShell {
     dock_state: DockState<EditorTab>,
     pub selected_entity: Option<EntityId>,
     pub play_tool: PlayTool,
+    pub gizmos: GizmoSystem,
+    pub inspector_ui: InspectorUiState,
+    pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
 }
@@ -84,6 +90,9 @@ impl EditorShell {
             dock_state,
             selected_entity: None,
             play_tool: PlayTool::OrbitPick,
+            gizmos: GizmoSystem::default(),
+            inspector_ui: InspectorUiState::default(),
+            collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
         }
@@ -187,6 +196,15 @@ impl EditorShell {
                 }
 
                 ui.separator();
+                if ui
+                    .button(self.gizmos.visibility.label())
+                    .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
+                    .clicked()
+                {
+                    self.gizmos.visibility = self.gizmos.visibility.next();
+                }
+
+                ui.separator();
                 let (vw, vh) = host.renderer.virtual_size();
                 ui.label(format!(
                     "{:.1} FPS ({:.1} ms) | Splats: {} | Virt: {}x{} ({}x)",
@@ -221,6 +239,9 @@ impl EditorShell {
             viewport,
             selected_entity: &mut self.selected_entity,
             play_tool: self.play_tool,
+            gizmos: &mut self.gizmos,
+            inspector_ui: &mut self.inspector_ui,
+            collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
         };
@@ -239,6 +260,7 @@ impl EditorShell {
         out: EditorFrameOutput,
     ) {
         for (cmd, coalesce) in out.commands {
+            let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
             match host.execute_command(
                 device,
                 queue,
@@ -248,10 +270,12 @@ impl EditorShell {
             ) {
                 Ok(receipt) => {
                     if let Some(ent) = receipt.affected_entity {
-                        if host.state.world.export_blueprint(ent).is_some() {
+                        if host.state.world.export_blueprint(ent).is_none() {
+                            if self.selected_entity == Some(ent) {
+                                self.selected_entity = None;
+                            }
+                        } else if auto_select {
                             self.selected_entity = Some(ent);
-                        } else if self.selected_entity == Some(ent) {
-                            self.selected_entity = None;
                         }
                     }
                 }
@@ -330,6 +354,9 @@ struct StudioTabViewer<'a> {
     viewport: &'a EditorViewport,
     selected_entity: &'a mut Option<EntityId>,
     play_tool: PlayTool,
+    gizmos: &'a mut GizmoSystem,
+    inspector_ui: &'a mut InspectorUiState,
+    collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
 }
@@ -375,7 +402,20 @@ impl StudioTabViewer<'_> {
         let resp = ui.add(img);
         self.out.viewport_hovered = resp.hovered();
 
-        if resp.dragged_by(egui::PointerButton::Primary) {
+        // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles
+        let allow_translate_drag = !self.host.mode.is_playing() || self.play_tool == PlayTool::OrbitPick;
+        let gizmo_res = self.gizmos.draw_and_interact(
+            ui,
+            resp.rect,
+            &self.host.state.camera,
+            self.host.renderer.virtual_size(),
+            self.host.active_world(),
+            *self.selected_entity,
+            allow_translate_drag,
+            &mut self.out.commands,
+        );
+
+        if !gizmo_res.consumed_pointer && resp.dragged_by(egui::PointerButton::Primary) {
             let d = resp.drag_delta();
             self.host.state.camera.orbit(d.x, d.y);
         } else if resp.dragged_by(egui::PointerButton::Secondary)
@@ -392,7 +432,7 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        if resp.clicked_by(egui::PointerButton::Primary) {
+        if !gizmo_res.consumed_pointer && resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let rel = pos - resp.rect.min;
                 let u = (rel.x / avail.x.max(1.0)).clamp(0.0, 1.0);
@@ -432,6 +472,7 @@ impl StudioTabViewer<'_> {
                                             "{}_{id_hint}",
                                             if is_rigid { "ThrownCrate" } else { "ThrownJelly" }
                                         ),
+                                        active: true,
                                         tags: vec!["mpm".into(), "spawned".into()],
                                         transform: Transform {
                                             pos: spawn_p,
@@ -504,6 +545,27 @@ impl StudioTabViewer<'_> {
 
     fn ui_hierarchy(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
+            if ui.button("+ Empty").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            id: None,
+                            name: format!("Node_{id_hint}"),
+                            active: true,
+                            tags: vec![],
+                            transform: Transform::default(),
+                            parent: *self.selected_entity,
+                            solid: None,
+                            emitter: None,
+                            mpm_body: None,
+                            cloth: None,
+                            force_field: None,
+                        },
+                    },
+                    None,
+                ));
+            }
             if ui.button("+ Sphere").clicked() {
                 let id_hint = self.host.state.world.entity_count() as u16 + 10;
                 self.out.commands.push((
@@ -511,6 +573,7 @@ impl StudioTabViewer<'_> {
                         blueprint: EntityBlueprint {
                             id: None,
                             name: format!("ElasticSphere_{id_hint}"),
+                            active: true,
                             tags: vec!["solid".into(), "mpm".into()],
                             transform: Transform {
                                 pos: [0.0, 2.6, 0.0],
@@ -556,6 +619,7 @@ impl StudioTabViewer<'_> {
                         blueprint: EntityBlueprint {
                             id: None,
                             name: format!("RigidCrate_{id_hint}"),
+                            active: true,
                             tags: vec!["solid".into(), "rigid".into()],
                             transform: Transform {
                                 pos: [0.4, 2.8, 0.2],
@@ -603,6 +667,7 @@ impl StudioTabViewer<'_> {
                         blueprint: EntityBlueprint {
                             id: None,
                             name: "ClothBanner".into(),
+                            active: true,
                             tags: vec!["cloth".into()],
                             transform: Transform {
                                 pos: [0.0, 2.4, 0.0],
@@ -641,6 +706,7 @@ impl StudioTabViewer<'_> {
                         blueprint: EntityBlueprint {
                             id: None,
                             name: "WindField".into(),
+                            active: true,
                             tags: vec!["field".into()],
                             transform: Transform::default(),
                             parent: None,
@@ -713,167 +779,149 @@ impl StudioTabViewer<'_> {
 
         ui.separator();
         let entities = self.host.active_world().list_entities(None);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            for ent in entities {
-                let selected = *self.selected_entity == Some(ent.id);
-                let prefix = if ent.parent.is_some() { "  ↳ " } else { "" };
-                let label = format!("{prefix}#{} {}", ent.id.0, ent.name);
-                if ui.selectable_label(selected, label).clicked() {
-                    *self.selected_entity = Some(ent.id);
+        let mut by_id: HashMap<EntityId, EntitySummary> = HashMap::with_capacity(entities.len());
+        let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+        let mut roots: Vec<EntityId> = Vec::new();
+        for ent in entities {
+            let id = ent.id;
+            let parent = ent.parent;
+            by_id.insert(id, ent);
+            if let Some(pid) = parent {
+                children_map.entry(pid).or_default().push(id);
+            } else {
+                roots.push(id);
+            }
+        }
+        // Fallback: any node whose parent ID is missing becomes a root
+        for (&id, ent) in &by_id {
+            if let Some(pid) = ent.parent {
+                if !by_id.contains_key(&pid) {
+                    roots.push(id);
                 }
             }
-        });
+        }
+
+        let mut visited: HashSet<EntityId> = HashSet::new();
+        egui::ScrollArea::vertical()
+            .id_salt("hierarchy_tree_scroll")
+            .show(ui, |ui| {
+                for root_id in roots {
+                    self.draw_hierarchy_node(ui, root_id, 0, &by_id, &children_map, &mut visited);
+                }
+            });
     }
 
-    fn ui_inspector(&mut self, ui: &mut egui::Ui) {
-        let Some(sel_id) = *self.selected_entity else {
-            ui.label("Select an entity in Hierarchy or click inside the Viewport.");
+    fn draw_hierarchy_node(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        depth: usize,
+        by_id: &HashMap<EntityId, EntitySummary>,
+        children_map: &HashMap<EntityId, Vec<EntityId>>,
+        visited: &mut HashSet<EntityId>,
+    ) {
+        if depth > 32 || !visited.insert(id) {
+            return;
+        }
+        let Some(ent) = by_id.get(&id) else {
             return;
         };
-        let Some(bp) = self.host.state.world.export_blueprint(sel_id) else {
-            *self.selected_entity = None;
-            return;
-        };
+        let has_children = children_map
+            .get(&id)
+            .map(|v| !v.is_empty())
+            .unwrap_or(false);
+        let collapsed = self.collapsed_nodes.contains(&id);
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong(format!("Entity #{} — {}", sel_id.0, bp.name));
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("🗑 Delete").clicked() {
-                        self.out
-                            .commands
-                            .push((EngineCommand::DeleteEntity { id: sel_id }, None));
-                        *self.selected_entity = None;
-                    }
-                });
-            });
-            ui.separator();
-
-            // Transform editor (routed via CommandBus with slider coalescing!)
-            let mut tr = bp.transform;
-            let mut tr_changed = false;
-            ui.label("Transform");
-            ui.horizontal(|ui| {
-                ui.label("Pos");
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.pos[0]).speed(0.05)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.pos[1]).speed(0.05)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.pos[2]).speed(0.05)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label("Rot");
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.rot_deg[0]).speed(1.0)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.rot_deg[1]).speed(1.0)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.rot_deg[2]).speed(1.0)).changed();
-            });
-            ui.horizontal(|ui| {
-                ui.label("Scl");
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.scale[0]).speed(0.02)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.scale[1]).speed(0.02)).changed();
-                tr_changed |= ui.add(egui::DragValue::new(&mut tr.scale[2]).speed(0.02)).changed();
-            });
-            if tr_changed {
-                self.out.commands.push((
-                    EngineCommand::PatchEntity {
-                        id: sel_id,
-                        patch: EntityPatch {
-                            transform: Some(tr),
-                            ..Default::default()
-                        },
-                    },
-                    Some(format!("tr:{}", sel_id.0)),
-                ));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            if depth > 0 {
+                ui.add_space((depth as f32) * 14.0);
             }
 
-            ui.separator();
-            // MPM Body editor
-            let mut has_mpm = bp.mpm_body.is_some();
-            if ui.checkbox(&mut has_mpm, "MPM Physics Body").changed() {
-                let next = if has_mpm {
-                    Some(MpmBodyComp::default())
+            if has_children {
+                let arrow = if collapsed { "▸" } else { "▾" };
+                if ui.small_button(arrow).clicked() {
+                    if collapsed {
+                        self.collapsed_nodes.remove(&id);
+                    } else {
+                        self.collapsed_nodes.insert(id);
+                    }
+                }
+            } else {
+                ui.add_space(16.0);
+            }
+
+            // Inline Active toggle checkbox (Unity-style: dimmed if disabled by ancestor)
+            let mut active = ent.active;
+            let cb_resp = ui.add_enabled(
+                true,
+                egui::Checkbox::without_text(&mut active),
+            );
+            if cb_resp
+                .on_hover_text(if ent.active_in_hierarchy {
+                    "Active (click to disable node)"
+                } else if ent.active {
+                    "Self active, but disabled by inactive parent"
                 } else {
-                    None
-                };
+                    "Inactive (click to enable node)"
+                })
+                .changed()
+            {
                 self.out.commands.push((
                     EngineCommand::PatchEntity {
-                        id: sel_id,
+                        id,
                         patch: EntityPatch {
-                            mpm_body: Some(next),
+                            active: Some(active),
                             ..Default::default()
                         },
                     },
                     None,
                 ));
             }
-            if let Some(mut mpm) = bp.mpm_body.clone() {
-                let mut mpm_changed = false;
-                egui::ComboBox::from_label("Material")
-                    .selected_text(format!("{:?}", mpm.material))
-                    .show_ui(ui, |ui| {
-                        for mat in [
-                            MpmMaterialKind::Elastic,
-                            MpmMaterialKind::Fluid,
-                            MpmMaterialKind::Sand,
-                            MpmMaterialKind::Snow,
-                            MpmMaterialKind::DynamicRigid,
-                            MpmMaterialKind::KinematicRigid,
-                            MpmMaterialKind::Cloth,
-                        ] {
-                            if ui
-                                .selectable_value(&mut mpm.material, mat, format!("{mat:?}"))
-                                .changed()
-                            {
-                                mpm_changed = true;
-                            }
-                        }
-                    });
-                mpm_changed |= ui
-                    .add(egui::Slider::new(&mut mpm.youngs_modulus, 100.0..=20000.0).text("Young E"))
-                    .changed();
-                mpm_changed |= ui
-                    .add(egui::Slider::new(&mut mpm.density, 0.2..=5.0).text("Density"))
-                    .changed();
-                mpm_changed |= ui
-                    .checkbox(&mut mpm.fill_interior, "Volumetric Interior Fill")
-                    .changed();
-                if mpm_changed {
-                    self.out.commands.push((
-                        EngineCommand::PatchEntity {
-                            id: sel_id,
-                            patch: EntityPatch {
-                                mpm_body: Some(Some(mpm)),
-                                ..Default::default()
-                            },
-                        },
-                        Some(format!("mpm:{}", sel_id.0)),
-                    ));
-                }
+
+            let selected = *self.selected_entity == Some(id);
+            let mut text = egui::RichText::new(format!("#{} {}", id.0, ent.name));
+            if !ent.active_in_hierarchy {
+                text = text
+                    .italics()
+                    .color(egui::Color32::from_rgb(125, 130, 145));
+            }
+            if ui.selectable_label(selected, text).clicked() {
+                *self.selected_entity = Some(id);
             }
 
-            if let Some(mut ff) = bp.force_field.clone() {
-                ui.separator();
-                ui.label("Force Field");
-                let mut changed = false;
-                changed |= ui.checkbox(&mut ff.enabled, "Enabled").changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut ff.strength, -30.0..=30.0).text("Strength"))
-                    .changed();
-                changed |= ui
-                    .add(egui::Slider::new(&mut ff.radius, 0.5..=25.0).text("Radius"))
-                    .changed();
-                if changed {
-                    self.out.commands.push((
-                        EngineCommand::PatchEntity {
-                            id: sel_id,
-                            patch: EntityPatch {
-                                force_field: Some(Some(ff)),
-                                ..Default::default()
-                            },
-                        },
-                        Some(format!("ff:{}", sel_id.0)),
-                    ));
-                }
+            // Compact component badges on the right
+            let badges = component_badges(&ent.components);
+            if !badges.is_empty() {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.small(
+                        egui::RichText::new(badges).color(if ent.active_in_hierarchy {
+                            egui::Color32::from_rgb(140, 185, 225)
+                        } else {
+                            egui::Color32::from_rgb(100, 105, 118)
+                        }),
+                    );
+                });
             }
         });
+
+        if has_children && !collapsed {
+            if let Some(kids) = children_map.get(&id) {
+                for &kid in kids {
+                    self.draw_hierarchy_node(ui, kid, depth + 1, by_id, children_map, visited);
+                }
+            }
+        }
+    }
+
+    fn ui_inspector(&mut self, ui: &mut egui::Ui) {
+        draw_entity_inspector(
+            ui,
+            &self.host.state.world,
+            self.selected_entity,
+            self.inspector_ui,
+            &mut self.out.commands,
+        );
     }
 
     fn ui_style(&mut self, ui: &mut egui::Ui) {
@@ -1271,4 +1319,22 @@ impl StudioTabViewer<'_> {
                 }
             });
     }
+}
+
+fn component_badges(comps: &[String]) -> String {
+    let mut out = String::new();
+    for c in comps {
+        if c == "SdfSolid" {
+            out.push_str("◆ ");
+        } else if c == "ParticleEmitter" {
+            out.push_str("✦ ");
+        } else if c.starts_with("MpmBody") {
+            out.push_str("⚛ ");
+        } else if c == "ClothSheet" {
+            out.push_str("⚑ ");
+        } else if c == "ForceField" {
+            out.push_str("〰 ");
+        }
+    }
+    out.trim_end().to_string()
 }

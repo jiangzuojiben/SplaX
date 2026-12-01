@@ -120,9 +120,12 @@ pub fn build_mpm_world(world: &GameWorld, res_override: Option<f32>) -> MpmBuild
         }
     }
 
-    // Collect ForceFields & static/MPM emitters
+    // Collect ForceFields & static/MPM emitters (skipping inactive nodes)
     let mut mpm_emitters: Vec<(ParticleVolume, MpmBodyComp)> = Vec::new();
     for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
         let Some(e) = world.hecs_entity(id) else {
             continue;
         };
@@ -359,6 +362,9 @@ pub fn build_mpm_world(world: &GameWorld, res_override: Option<f32>) -> MpmBuild
 
     // 3. Bake Unified 2D Cloth Sheets (MPM grid coupled + Jacobi-XPBD + Pin mask)
     for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
         let Some(e) = world.hecs_entity(id) else {
             continue;
         };

@@ -11,6 +11,26 @@ pub struct EntityId(pub u64);
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct Name(pub String);
 
+/// Local activation state of a scene node (like Unity `GameObject.activeSelf`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct Active(pub bool);
+
+impl Default for Active {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+/// Hierarchy-cascaded activation state (`self.active && parent.effective_active`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct EffectiveActive(pub bool);
+
+impl Default for EffectiveActive {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct Tags(pub Vec<String>);
 

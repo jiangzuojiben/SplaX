@@ -57,6 +57,7 @@ impl SceneDoc {
             entities.push(EntityBlueprint {
                 id: Some(EntityId(next_id)),
                 name,
+                active: true,
                 tags: vec!["solid".to_string()],
                 transform: Transform {
                     pos: solid.pos,
@@ -82,6 +83,7 @@ impl SceneDoc {
             entities.push(EntityBlueprint {
                 id: Some(EntityId(next_id)),
                 name,
+                active: true,
                 tags: vec!["emitter".to_string()],
                 transform: Transform {
                     pos: em.center,
@@ -208,6 +210,9 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
         .collect();
     let mut emitters = Vec::new();
     for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
         if let Some(e) = world.hecs_entity(id) {
             if let Ok(em) = world.ecs.get::<&ParticleEmitterComp>(e) {
                 let mut vol = em.0.clone();
@@ -229,8 +234,11 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
     };
     let mut wb = bake_scene_script(&script, res_override);
 
-    // Also bake any 2D ClothSheet entities transformed by their GlobalTransform
+    // Also bake any active 2D ClothSheet entities transformed by their GlobalTransform
     for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
         let Some(e) = world.hecs_entity(id) else {
             continue;
         };
@@ -316,6 +324,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "StoneArenaFloor".into(),
+        active: true,
         tags: vec!["static".into(), "floor".into()],
         transform: Transform {
             pos: [0.0, -0.22, 0.0],
@@ -355,6 +364,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "ElasticJellyCube".into(),
+        active: true,
         tags: vec!["mpm".into(), "elastic".into()],
         transform: Transform {
             pos: [-1.7, 1.35, 0.4],
@@ -401,6 +411,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "DynamicRigidCrate".into(),
+        active: true,
         tags: vec!["mpm".into(), "rigid".into(), "dynamic".into()],
         transform: Transform {
             pos: [-0.45, 1.55, 0.55],
@@ -448,6 +459,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "KinematicSweeper".into(),
+        active: true,
         tags: vec!["mpm".into(), "rigid".into(), "kinematic".into()],
         transform: Transform {
             pos: [0.0, 0.38, -0.85],
@@ -494,6 +506,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "SandMound".into(),
+        active: true,
         tags: vec!["mpm".into(), "sand".into()],
         transform: Transform {
             pos: [0.85, 1.15, 0.55],
@@ -538,6 +551,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "Snowball".into(),
+        active: true,
         tags: vec!["mpm".into(), "snow".into(), "destructible".into()],
         transform: Transform {
             pos: [1.95, 1.45, -0.15],
@@ -584,6 +598,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "WaterSplash".into(),
+        active: true,
         tags: vec!["mpm".into(), "fluid".into()],
         transform: Transform {
             pos: [-0.45, 0.55, 0.55],
@@ -624,6 +639,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "ClothBanner".into(),
+        active: true,
         tags: vec!["mpm".into(), "cloth".into()],
         transform: Transform {
             pos: [-1.6, 2.15, -1.1],
@@ -658,6 +674,7 @@ pub fn preset_mpm_playground() -> GameWorld {
     world.spawn_blueprint(EntityBlueprint {
         id: None,
         name: "BreezeWind".into(),
+        active: true,
         tags: vec!["field".into(), "wind".into()],
         transform: Transform {
             pos: [-1.2, 2.0, -1.0],
@@ -680,12 +697,15 @@ pub fn preset_mpm_playground() -> GameWorld {
     world
 }
 
-/// Helper to read all SDF solids from a `GameWorld` with resolved world `GlobalTransform`.
+/// Helper to read all active SDF solids from a `GameWorld` with resolved world `GlobalTransform`.
 pub fn collect_world_solids(
     world: &GameWorld,
 ) -> Vec<(EntityId, String, engine_splat::scene_script::SolidNode)> {
     let mut out = Vec::new();
     for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
         if let Some(e) = world.hecs_entity(id) {
             if let Ok(solid) = world.ecs.get::<&SdfSolidComp>(e) {
                 let mut s = solid.0.clone();

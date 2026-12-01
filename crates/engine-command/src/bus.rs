@@ -667,7 +667,25 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::LoadPreset { name } => format!("Load Preset '{name}'"),
         EngineCommand::LoadSceneDoc { doc, .. } => format!("Load Scene '{}'", doc.meta.name),
         EngineCommand::SpawnEntity { blueprint } => format!("Spawn '{}'", blueprint.name),
-        EngineCommand::PatchEntity { id, .. } => format!("Patch Entity #{}", id.0),
+        EngineCommand::PatchEntity { id, patch } => {
+            if let Some(act) = patch.active {
+                format!("Set Active({act}) on #{}", id.0)
+            } else if patch.solid.is_some() {
+                format!("Edit SdfSolid on #{}", id.0)
+            } else if patch.emitter.is_some() {
+                format!("Edit Emitter on #{}", id.0)
+            } else if patch.mpm_body.is_some() {
+                format!("Edit MpmBody on #{}", id.0)
+            } else if patch.cloth.is_some() {
+                format!("Edit ClothSheet on #{}", id.0)
+            } else if patch.force_field.is_some() {
+                format!("Edit ForceField on #{}", id.0)
+            } else if patch.transform.is_some() {
+                format!("Transform Entity #{}", id.0)
+            } else {
+                format!("Patch Entity #{}", id.0)
+            }
+        }
         EngineCommand::DeleteEntity { id } => format!("Delete Entity #{}", id.0),
         EngineCommand::RebakeSdf { resolution } => format!("Rebake SDF (res={resolution:.3})"),
         EngineCommand::SetCamera { .. } => "Set Camera".to_string(),
@@ -716,6 +734,7 @@ mod tests {
         let bp = EntityBlueprint {
             id: None,
             name: "AgentOrb".into(),
+            active: true,
             tags: vec!["agent_created".into()],
             transform: Transform {
                 pos: [0.0, 2.5, 0.0],
@@ -845,5 +864,62 @@ mod tests {
         );
         assert!(failed.is_err());
         assert_eq!(state.pending_runtime_hooks.len(), hooks_before);
+    }
+
+    #[test]
+    fn patch_active_and_add_remove_component_undo_redo_roundtrip() {
+        use engine_ecs::components::{ForceFieldComp, ForceFieldKind};
+        use engine_ecs::world::EntityPatch;
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+        let target_id = state.world.entity_ids()[0];
+        let splats_before = state.baked_world.splats.len();
+
+        // Disable node -> splat count drops, active == false
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: target_id,
+                patch: EntityPatch {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert!(!state.world.is_effective_active(target_id));
+        assert!(state.baked_world.splats.len() < splats_before);
+
+        // Add ForceField component -> present
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: target_id,
+                patch: EntityPatch {
+                    force_field: Some(Some(ForceFieldComp {
+                        kind: ForceFieldKind::Wind,
+                        strength: 6.0,
+                        radius: 4.0,
+                        direction: [1.0, 0.0, 0.0],
+                        enabled: true,
+                    })),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_some());
+
+        // Undo 2 steps -> ForceField removed & node re-activated with original splats
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 2 }, None)
+            .unwrap();
+        assert!(state.world.is_effective_active(target_id));
+        assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_none());
+        assert_eq!(state.baked_world.splats.len(), splats_before);
     }
 }

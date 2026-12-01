@@ -144,6 +144,32 @@ impl OrbitCamera {
         }
     }
 
+    /// Project a 3D world position to normalized screen UV `(u, v) in [0, 1]^2` and linear camera depth,
+    /// using the exact same snapped `view` / `proj` matrices as `build_uniform`.
+    pub fn world_to_screen_uv(
+        &self,
+        world_pos: Vec3,
+        virt_w: u32,
+        virt_h: u32,
+    ) -> Option<(glam::Vec2, f32)> {
+        let u = self.build_uniform(virt_w, virt_h, 0.0);
+        let view = Mat4::from_cols_array_2d(&u.view);
+        let view_proj = Mat4::from_cols_array_2d(&u.view_proj);
+        let vpos = view * glam::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        let depth = -vpos.z;
+        if depth <= self.near * 0.5 || depth >= self.far {
+            return None;
+        }
+        let clip = view_proj * glam::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        if clip.w.abs() < 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        let uv_x = ndc.x * 0.5 + 0.5;
+        let uv_y = 0.5 - ndc.y * 0.5;
+        Some((glam::Vec2::new(uv_x, uv_y), depth))
+    }
+
     pub fn build_uniform(&self, virt_w: u32, virt_h: u32, elapsed_time: f32) -> CameraUniform {
         let vw = virt_w.max(1) as f32;
         let vh = virt_h.max(1) as f32;
@@ -276,6 +302,26 @@ mod tests {
             assert!((a * inv_a + b * inv_b - 1.0).abs() < 1e-4);
             assert!((a * inv_b + b * inv_c).abs() < 1e-4);
             assert!((b * inv_b + c * inv_c - 1.0).abs() < 1e-4);
+        }
+    }
+
+    #[test]
+    fn world_to_screen_uv_roundtrips_with_screen_uv_ray() {
+        for mode in [ProjectionMode::Orthographic, ProjectionMode::Perspective] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = mode;
+            cam.pixel_snap = false;
+            let p = Vec3::new(0.6, 0.4, -0.5);
+            let (uv, depth) = cam.world_to_screen_uv(p, 320, 200).expect("visible");
+            assert!(depth > 0.0);
+            let (ro, rd) = cam.screen_uv_ray(uv.x, uv.y, 320.0 / 200.0);
+            let to_p = p - ro;
+            let closest = ro + rd * to_p.dot(rd);
+            assert!(
+                (closest - p).length() < 1e-3,
+                "mode={mode:?} err={}",
+                (closest - p).length()
+            );
         }
     }
 }

@@ -1041,6 +1041,7 @@ dependencies = [
  "engine-runtime",
  "engine-scene",
  "engine-splat",
+ "glam",
  "log",
  "rfd",
  "wgpu",

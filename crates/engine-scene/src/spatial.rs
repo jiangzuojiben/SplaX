@@ -258,6 +258,7 @@ mod tests {
         let parent = world.spawn_blueprint(EntityBlueprint {
             id: None,
             name: "Mount".into(),
+            active: true,
             tags: vec![],
             transform: Transform {
                 pos: [5.0, 0.0, 0.0],
@@ -273,6 +274,7 @@ mod tests {
         let child = world.spawn_blueprint(EntityBlueprint {
             id: None,
             name: "MountedOrb".into(),
+            active: true,
             tags: vec![],
             transform: Transform {
                 pos: [0.0, 2.0, 0.0],
@@ -308,5 +310,20 @@ mod tests {
         let hit = raycast_world_sdf(&world, Vec3::new(5.0, 5.0, 0.0), Vec3::NEG_Y, 10.0);
         assert!(hit.hit, "Ray at parent+child world pos (5,2,0) must hit");
         assert_eq!(hit.entity_id, Some(child));
+
+        // Disabling parent cascades and removes child from both SDF raycast and baked world
+        world
+            .patch_entity(
+                parent,
+                engine_ecs::world::EntityPatch {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let miss = raycast_world_sdf(&world, Vec3::new(5.0, 5.0, 0.0), Vec3::NEG_Y, 10.0);
+        assert!(!miss.hit, "Inactive parent must exclude child from SDF raycast");
+        let wb = crate::scene_doc::bake_world(&world, Some(0.15));
+        assert!(wb.splats.is_empty(), "Inactive parent must exclude child from baked splats");
     }
 }

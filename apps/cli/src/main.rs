@@ -220,6 +220,11 @@ enum SceneAction {
     EntityGet { id: u64 },
     EntitySpawn { json_blueprint: String },
     EntityPatch { id: u64, json_patch: String },
+    EntityActive {
+        id: u64,
+        #[arg(action = clap::ArgAction::Set)]
+        active: bool,
+    },
     EntityDelete { id: u64 },
 }
 
@@ -687,6 +692,13 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     patch,
                 })
             }
+            SceneAction::EntityActive { id, active } => exec(EngineCommand::PatchEntity {
+                id: EntityId(*id),
+                patch: EntityPatch {
+                    active: Some(*active),
+                    ..Default::default()
+                },
+            }),
             SceneAction::EntityDelete { id } => exec(EngineCommand::DeleteEntity { id: EntityId(*id) }),
             SceneAction::Save { .. } => Err(CliErr::validation(
                 "Use Offline mode or Studio UI to save scene files to disk",
@@ -1074,6 +1086,24 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             EngineCommand::PatchEntity {
                                 id: EntityId(*id),
                                 patch,
+                            },
+                            None,
+                        )
+                        .map_err(CliErr::not_found)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+                }
+                SceneAction::EntityActive { id, active } => {
+                    let (receipt, _) = bus
+                        .execute(
+                            &mut state,
+                            CommandSource::Cli,
+                            EngineCommand::PatchEntity {
+                                id: EntityId(*id),
+                                patch: EntityPatch {
+                                    active: Some(*active),
+                                    ..Default::default()
+                                },
                             },
                             None,
                         )

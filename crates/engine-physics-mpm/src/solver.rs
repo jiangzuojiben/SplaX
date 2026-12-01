@@ -369,6 +369,9 @@ impl MpmSolver {
 
     pub fn world_has_mpm(world: &GameWorld) -> bool {
         for &id in world.entity_ids() {
+            if !world.is_effective_active(id) {
+                continue;
+            }
             if let Some(e) = world.hecs_entity(id) {
                 if world
                     .ecs

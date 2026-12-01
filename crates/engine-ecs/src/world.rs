@@ -23,12 +23,18 @@ impl Default for SceneMeta {
     }
 }
 
+fn default_active_true() -> bool {
+    true
+}
+
 /// Complete serializable blueprint for spawning/cloning/patching an ECS entity.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct EntityBlueprint {
     #[serde(default)]
     pub id: Option<EntityId>,
     pub name: String,
+    #[serde(default = "default_active_true")]
+    pub active: bool,
     #[serde(default)]
     pub tags: Vec<String>,
     #[serde(default)]
@@ -51,6 +57,7 @@ pub struct EntityBlueprint {
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct EntityPatch {
     pub name: Option<String>,
+    pub active: Option<bool>,
     pub tags: Option<Vec<String>>,
     pub transform: Option<Transform>,
     pub parent: Option<Option<EntityId>>,
@@ -66,6 +73,8 @@ pub struct EntityPatch {
 pub struct EntitySummary {
     pub id: EntityId,
     pub name: String,
+    pub active: bool,
+    pub active_in_hierarchy: bool,
     pub tags: Vec<String>,
     pub transform: Transform,
     pub parent: Option<EntityId>,
@@ -135,6 +144,8 @@ impl GameWorld {
         let e = self.ecs.spawn((
             id,
             Name(bp.name),
+            Active(bp.active),
+            EffectiveActive(bp.active),
             Tags(bp.tags),
             bp.transform,
             GlobalTransform(bp.transform.to_mat4()),
@@ -192,6 +203,9 @@ impl GameWorld {
 
         if let Some(name) = patch.name {
             let _ = self.ecs.insert_one(e, Name(name));
+        }
+        if let Some(active) = patch.active {
+            let _ = self.ecs.insert_one(e, Active(active));
         }
         if let Some(tags) = patch.tags {
             let _ = self.ecs.insert_one(e, Tags(tags));
@@ -282,6 +296,7 @@ impl GameWorld {
     pub fn export_blueprint(&self, id: EntityId) -> Option<EntityBlueprint> {
         let e = *self.id_to_entity.get(&id)?;
         let name = self.ecs.get::<&Name>(e).map(|n| n.0.clone()).unwrap_or_default();
+        let active = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
         let tags = self.ecs.get::<&Tags>(e).map(|t| t.0.clone()).unwrap_or_default();
         let transform = self.ecs.get::<&Transform>(e).map(|t| *t).unwrap_or_default();
         let parent = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
@@ -294,6 +309,7 @@ impl GameWorld {
         Some(EntityBlueprint {
             id: Some(id),
             name,
+            active,
             tags,
             transform,
             parent,
@@ -303,6 +319,48 @@ impl GameWorld {
             cloth,
             force_field,
         })
+    }
+
+    pub fn is_self_active(&self, id: EntityId) -> bool {
+        self.id_to_entity
+            .get(&id)
+            .and_then(|&e| self.ecs.get::<&Active>(e).ok().map(|a| a.0))
+            .unwrap_or(true)
+    }
+
+    pub fn is_effective_active(&self, id: EntityId) -> bool {
+        self.id_to_entity
+            .get(&id)
+            .and_then(|&e| self.ecs.get::<&EffectiveActive>(e).ok().map(|a| a.0))
+            .unwrap_or(true)
+    }
+
+    pub fn children_of(&self, id: EntityId) -> Vec<EntityId> {
+        self.id_to_entity
+            .get(&id)
+            .and_then(|&e| self.ecs.get::<&Children>(e).ok().map(|c| c.0.clone()))
+            .unwrap_or_default()
+    }
+
+    /// Returns true if `candidate` is `ancestor` itself or any descendant of `ancestor` (cycle guard).
+    pub fn is_same_or_descendant(&self, candidate: EntityId, ancestor: EntityId) -> bool {
+        if candidate == ancestor {
+            return true;
+        }
+        let mut cur = candidate;
+        for _ in 0..64 {
+            let Some(&e) = self.id_to_entity.get(&cur) else {
+                break;
+            };
+            let Ok(p) = self.ecs.get::<&Parent>(e) else {
+                break;
+            };
+            if p.0 == ancestor {
+                return true;
+            }
+            cur = p.0;
+        }
+        false
     }
 
     pub fn export_all_blueprints(&self) -> Vec<EntityBlueprint> {
@@ -352,9 +410,12 @@ impl GameWorld {
         if bp.force_field.is_some() {
             components.push("ForceField".to_string());
         }
+        let active_in_hierarchy = self.is_effective_active(id);
         Some(EntitySummary {
             id,
             name: bp.name,
+            active: bp.active,
+            active_in_hierarchy,
             tags: bp.tags,
             transform: bp.transform,
             parent: bp.parent,
@@ -382,10 +443,11 @@ impl GameWorld {
             .find(|s| s.kind_id == Some(kind_id))
     }
 
-    /// Recompute `Children` links and propagate `Transform` -> `GlobalTransform` top-down (cycle-safe).
+    /// Recompute `Children` links and propagate `Transform` -> `GlobalTransform` and `Active` -> `EffectiveActive` top-down (cycle-safe).
     pub fn rebuild_children_and_transforms(&mut self) {
         let mut child_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
         let mut local_map: HashMap<EntityId, Mat4> = HashMap::new();
+        let mut active_map: HashMap<EntityId, bool> = HashMap::new();
         let mut parent_map: HashMap<EntityId, EntityId> = HashMap::new();
 
         for &id in &self.order {
@@ -396,6 +458,8 @@ impl GameWorld {
                     .map(|t| t.to_mat4())
                     .unwrap_or(Mat4::IDENTITY);
                 local_map.insert(id, local);
+                let act = self.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+                active_map.insert(id, act);
                 if let Ok(p) = self.ecs.get::<&Parent>(e) {
                     if self.id_to_entity.contains_key(&p.0) && p.0 != id {
                         parent_map.insert(id, p.0);
@@ -406,6 +470,7 @@ impl GameWorld {
         }
 
         let mut global_map: HashMap<EntityId, Mat4> = HashMap::new();
+        let mut eff_active_map: HashMap<EntityId, bool> = HashMap::new();
         for &id in &self.order {
             let mut chain = vec![id];
             let mut cur = id;
@@ -419,18 +484,26 @@ impl GameWorld {
                 depth += 1;
             }
             let mut m = Mat4::IDENTITY;
+            let mut eff_active = true;
             for node in chain.into_iter().rev() {
                 if let Some(&lm) = local_map.get(&node) {
                     m *= lm;
                 }
+                if !active_map.get(&node).copied().unwrap_or(true) {
+                    eff_active = false;
+                }
             }
             global_map.insert(id, m);
+            eff_active_map.insert(id, eff_active);
         }
 
         for &id in &self.order {
             if let Some(&e) = self.id_to_entity.get(&id) {
                 if let Ok(mut g) = self.ecs.get::<&mut GlobalTransform>(e) {
                     g.0 = global_map.get(&id).copied().unwrap_or(Mat4::IDENTITY);
+                }
+                if let Ok(mut ea) = self.ecs.get::<&mut EffectiveActive>(e) {
+                    ea.0 = eff_active_map.get(&id).copied().unwrap_or(true);
                 }
                 if let Ok(mut ch) = self.ecs.get::<&mut Children>(e) {
                     ch.0 = child_map.remove(&id).unwrap_or_default();
@@ -451,6 +524,7 @@ mod tests {
         let parent = world.spawn_blueprint(EntityBlueprint {
             id: None,
             name: "Parent".into(),
+            active: true,
             tags: vec!["root".into()],
             transform: Transform {
                 pos: [2.0, 0.0, 0.0],
@@ -466,6 +540,7 @@ mod tests {
         let child = world.spawn_blueprint(EntityBlueprint {
             id: None,
             name: "Child".into(),
+            active: true,
             tags: vec!["prop".into()],
             transform: Transform {
                 pos: [0.0, 3.0, 0.0],
@@ -483,6 +558,33 @@ mod tests {
         let g = world.ecs.get::<&GlobalTransform>(ce).unwrap().0;
         let world_pos = g.transform_point3(Vec3::ZERO);
         assert!((world_pos - Vec3::new(2.0, 3.0, 0.0)).length() < 1e-5);
+
+        // Disabling parent cascades effective_active to child while preserving child.active == true
+        world
+            .patch_entity(
+                parent,
+                EntityPatch {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(!world.is_self_active(parent));
+        assert!(!world.is_effective_active(parent));
+        assert!(world.is_self_active(child));
+        assert!(!world.is_effective_active(child));
+
+        // Re-enabling parent restores child automatically
+        world
+            .patch_entity(
+                parent,
+                EntityPatch {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(world.is_effective_active(child));
 
         // Snapshot clone + mutate play copy without affecting edit world
         let mut play = world.clone_snapshot();
