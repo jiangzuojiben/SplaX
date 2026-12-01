@@ -15,6 +15,7 @@ bitflags! {
         const FRAME_CAMERA    = 1 << 5;
         const TRANSFORMS      = 1 << 6;
         const SYNC_INSTANCES  = 1 << 7;
+        const MATERIALS       = 1 << 8;
     }
 }
 
@@ -22,8 +23,10 @@ bitflags! {
 #[derive(Clone, Debug, Default)]
 pub struct DirtySet {
     pub flags: DirtyFlags,
-    /// Entity IDs whose Transform, Active, Parent, or external PixelMaterial changed (O(1) GPU instance sync).
+    /// Entity IDs whose Transform, Active, Parent, or GPU Material changed (O(1) GPU sync).
     pub dirty_instances: HashSet<u64>,
+    /// Entity IDs whose MaterialGpu slot changed (O(1) 64B GPU material write, zero CPU re-bake).
+    pub dirty_materials: HashSet<u64>,
     /// Entity IDs whose procedural geometry, asset reference, CSG children, or physics changed.
     pub dirty_assets: HashSet<u64>,
     /// True when full scene asset/instance topology must be re-assembled (Load / Spawn / Delete / Undo / Rebake).
@@ -41,6 +44,7 @@ impl DirtySet {
         Self {
             flags,
             dirty_instances: HashSet::new(),
+            dirty_materials: HashSet::new(),
             dirty_assets: HashSet::new(),
             full_asset_rebuild,
             physics_dirty,
@@ -50,6 +54,11 @@ impl DirtySet {
     pub fn mark_instance(&mut self, entity_id: u64) {
         self.flags |= DirtyFlags::SYNC_INSTANCES | DirtyFlags::TRANSFORMS;
         self.dirty_instances.insert(entity_id);
+    }
+
+    pub fn mark_material(&mut self, entity_id: u64) {
+        self.flags |= DirtyFlags::MATERIALS | DirtyFlags::SYNC_INSTANCES;
+        self.dirty_materials.insert(entity_id);
     }
 
     pub fn mark_asset(&mut self, entity_id: u64) {
@@ -68,6 +77,7 @@ impl DirtySet {
     pub fn merge(&mut self, other: &DirtySet) {
         self.flags |= other.flags;
         self.dirty_instances.extend(&other.dirty_instances);
+        self.dirty_materials.extend(&other.dirty_materials);
         self.dirty_assets.extend(&other.dirty_assets);
         self.full_asset_rebuild |= other.full_asset_rebuild;
         self.physics_dirty |= other.physics_dirty;
@@ -82,12 +92,21 @@ impl DirtySet {
     }
 
     pub fn needs_instance_sync(&self) -> bool {
-        !self.dirty_instances.is_empty() || self.flags.contains(DirtyFlags::SYNC_INSTANCES)
+        !self.dirty_instances.is_empty()
+            || !self.dirty_materials.is_empty()
+            || self
+                .flags
+                .intersects(DirtyFlags::SYNC_INSTANCES | DirtyFlags::MATERIALS)
+    }
+
+    pub fn needs_material_sync(&self) -> bool {
+        !self.dirty_materials.is_empty() || self.flags.contains(DirtyFlags::MATERIALS)
     }
 
     pub fn is_empty(&self) -> bool {
         self.flags.is_empty()
             && self.dirty_instances.is_empty()
+            && self.dirty_materials.is_empty()
             && self.dirty_assets.is_empty()
             && !self.full_asset_rebuild
             && !self.physics_dirty
@@ -96,6 +115,7 @@ impl DirtySet {
     pub fn clear(&mut self) {
         self.flags = DirtyFlags::NONE;
         self.dirty_instances.clear();
+        self.dirty_materials.clear();
         self.dirty_assets.clear();
         self.full_asset_rebuild = false;
         self.physics_dirty = false;

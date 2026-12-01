@@ -96,6 +96,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 color_noise: solid.color_noise,
                 outline_group_id: solid.kind_id,
                 tint_override: false,
+                ..Default::default()
             }),
             anim,
             ..Default::default()
@@ -143,6 +144,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 color_noise: 0.0,
                 outline_group_id: em.kind_id,
                 tint_override: false,
+                ..Default::default()
             }),
             anim,
             ..Default::default()
@@ -199,6 +201,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
             intensity: 0.92,
             ambient: 0.36,
             enabled: true,
+            ..Default::default()
         }),
         ..Default::default()
     });

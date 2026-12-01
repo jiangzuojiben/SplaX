@@ -1113,6 +1113,7 @@ dependencies = [
 name = "engine-render"
 version = "0.2.0"
 dependencies = [
+ "bitflags 2.13.2",
  "bytemuck",
  "engine-assets",
  "engine-core",

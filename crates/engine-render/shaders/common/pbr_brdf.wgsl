@@ -1,0 +1,305 @@
+// ═══════════════════════════════════════════════════════════════════════════════
+// Unreal Engine 5.9 Reference PBR Microfacet BRDF & G-Buffer Packing Library
+// Ported from UE 5.9: BRDF.ush, ShadingCommon.ush, ShadingModels.ush,
+// ShadingEnergyConservation.ush, DeferredShadingCommon.ush, OctahedralCommon.ush
+// ═══════════════════════════════════════════════════════════════════════════════
+
+const PI: f32 = 3.14159265359;
+const INV_PI: f32 = 0.31830988618;
+
+const SHADING_UNLIT: u32 = 0u;
+const SHADING_DEFAULT_LIT: u32 = 1u;
+const SHADING_SUBSURFACE: u32 = 2u;
+const SHADING_TWOSIDED_FOLIAGE: u32 = 3u;
+const SHADING_CLEAR_COAT: u32 = 4u;
+const SHADING_CLOTH: u32 = 5u;
+
+struct MaterialGpu {
+    base_color_opacity: vec4<f32>, // xyz = linear base_color, w = opacity
+    pbr_params: vec4<f32>,         // x = metallic, y = roughness, z = specular, w = ao
+    emissive_sss: vec4<f32>,       // xyz = HDR linear emissive, w = subsurface_opacity / fuzz
+    packed_ext: vec4<u32>,         // x = sss_rgb24 | shading_model:4 | palette_mode:2 | flags:2
+                                   // y = cc:8 | cc_rough:8 | footprint:4 | ramp_id:4 | shadow_flags:8
+                                   // z = outline_group_id:16 | ext_flags:16
+                                   // w = reserved
+};
+
+fn pbr_pow5(x: f32) -> f32 {
+    let x2 = x * x;
+    return x2 * x2 * x;
+}
+
+fn pbr_srgb_to_linear_u8(v: u32) -> f32 {
+    let s = f32(v & 0xFFu) / 255.0;
+    if (s <= 0.04045) {
+        return s / 12.92;
+    }
+    return pow((s + 0.055) / 1.055, 2.4);
+}
+
+fn unpack_material_sss_color(mat: MaterialGpu) -> vec3<f32> {
+    let bits = mat.packed_ext.x;
+    return vec3<f32>(
+        pbr_srgb_to_linear_u8(bits & 0xFFu),
+        pbr_srgb_to_linear_u8((bits >> 8u) & 0xFFu),
+        pbr_srgb_to_linear_u8((bits >> 16u) & 0xFFu)
+    );
+}
+
+fn unpack_material_shading_model(mat: MaterialGpu) -> u32 {
+    return (mat.packed_ext.x >> 24u) & 0xFu;
+}
+
+fn unpack_material_palette_mode(mat: MaterialGpu) -> u32 {
+    return (mat.packed_ext.x >> 28u) & 0x3u;
+}
+
+fn unpack_material_clear_coat(mat: MaterialGpu) -> vec2<f32> {
+    let cc = f32(mat.packed_ext.y & 0xFFu) / 255.0;
+    let cc_rough = max(f32((mat.packed_ext.y >> 8u) & 0xFFu) / 255.0, 0.02);
+    return vec2<f32>(cc, cc_rough);
+}
+
+// ─── Octahedral Unit Normal Encoding (UE 5.9 OctahedralCommon.ush:18-34) ──────
+
+fn oct_sign_not_zero(v: vec2<f32>) -> vec2<f32> {
+    return vec2<f32>(
+        select(-1.0, 1.0, v.x >= 0.0),
+        select(-1.0, 1.0, v.y >= 0.0)
+    );
+}
+
+fn encode_octahedral_normal(n_in: vec3<f32>) -> vec2<f32> {
+    let n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(n_in), dot(n_in, n_in) > 1e-6);
+    var p = n.xy / (abs(n.x) + abs(n.y) + abs(n.z));
+    if (n.z <= 0.0) {
+        p = (vec2<f32>(1.0) - abs(p.yx)) * oct_sign_not_zero(p);
+    }
+    return p;
+}
+
+fn decode_octahedral_normal(e: vec2<f32>) -> vec3<f32> {
+    var v = vec3<f32>(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+    if (v.z < 0.0) {
+        let folded = (vec2<f32>(1.0) - abs(v.yx)) * oct_sign_not_zero(v.xy);
+        v.x = folded.x;
+        v.y = folded.y;
+    }
+    return normalize(v);
+}
+
+// ─── Core Microfacet BRDF (UE 5.9 BRDF.ush & ShadingCommon.ush) ───────────────
+
+fn dielectric_specular_to_f0(specular: f32) -> f32 {
+    return 0.08 * specular;
+}
+
+// GGX / Trowbridge-Reitz NDF (BRDF.ush:311-315)
+fn d_ggx(a2: f32, NoH: f32) -> f32 {
+    let d = (NoH * a2 - NoH) * NoH + 1.0;
+    return a2 / max(PI * d * d, 1e-7);
+}
+
+// Heitz Correlated Smith-GGX Visibility Approximation (BRDF.ush:373-379)
+fn vis_smith_joint_approx(a2: f32, NoV: f32, NoL: f32) -> f32 {
+    let a = sqrt(a2);
+    let vis_v = NoL * (NoV * (1.0 - a) + a);
+    let vis_l = NoV * (NoL * (1.0 - a) + a);
+    return 0.5 / max(vis_v + vis_l, 1e-6);
+}
+
+// Schlick Fresnel with UE 5.9 micro-occlusion cavity F90 (BRDF.ush:403-410)
+fn f_schlick(f0: vec3<f32>, f90: f32, VoH: f32) -> vec3<f32> {
+    let fc = pbr_pow5(1.0 - VoH);
+    return vec3<f32>(f90) * fc + (1.0 - fc) * f0;
+}
+
+fn diffuse_lambert(diffuse_color: vec3<f32>) -> vec3<f32> {
+    return diffuse_color * INV_PI;
+}
+
+// UE 5.9 Energy-Preserving Oren-Nayar Diffuse (Portsmouth 2025, BRDF.ush:213-250)
+fn diffuse_eon(diffuse_color: vec3<f32>, roughness: f32, NoV: f32, NoL: f32, VoL: f32) -> vec3<f32> {
+    let r = clamp(roughness * 0.4, 0.0, 1.0);
+    let s = VoL - NoL * NoV;
+    let stinv = select(s, s / max(max(NoL, NoV), 1e-4), s > 0.0);
+    let af = 1.0 / (1.0 + (0.5 - 2.0 / (3.0 * PI)) * r);
+    let f_ss = diffuse_color * (af * INV_PI * (1.0 + r * stinv));
+    let g_v = 0.0571085289 * NoV + 0.491881867 * NoV * NoV - 0.332181442 * NoV * NoV * NoV + 0.0714429953 * NoV * NoV * NoV * NoV;
+    let g_l = 0.0571085289 * NoL + 0.491881867 * NoL * NoL - 0.332181442 * NoL * NoL * NoL + 0.0714429953 * NoL * NoL * NoL * NoL;
+    let e_v = af * (1.0 + r * g_v);
+    let e_l = af * (1.0 + r * g_l);
+    let avg_e = af * (1.0 + r * (2.0 / 3.0 - 28.0 / (15.0 * PI)));
+    let rho_ms = (diffuse_color * diffuse_color) * (avg_e / max(vec3<f32>(1.0) - diffuse_color * (1.0 - avg_e), vec3<f32>(1e-4)));
+    let f_ms = rho_ms * INV_PI * max(1.0 - e_v, 0.0) * max(1.0 - e_l, 0.0) / max(1.0 - avg_e, 1e-4);
+    return max(f_ss + f_ms, vec3<f32>(0.0));
+}
+
+// Inverted GGX & Cloth visibility for Velvet/Cloth fuzz (BRDF.ush:685-695)
+fn d_inv_ggx(a2: f32, NoH: f32) -> f32 {
+    let a = 4.0;
+    let d = (NoH - a2 * NoH) * NoH + a2;
+    return rcp_safe(PI * (1.0 + a * a2)) * (1.0 + a * exp(-d / max(a2, 1e-4)));
+}
+
+fn rcp_safe(x: f32) -> f32 {
+    return 1.0 / max(x, 1e-6);
+}
+
+fn vis_cloth(NoV: f32, NoL: f32) -> f32 {
+    return rcp_safe(4.0 * (NoL + NoV - NoL * NoV));
+}
+
+// Lazarov 2013 EnvBRDFApprox (LUT-free IBL specular split-sum fit, BRDF.ush:610-637)
+fn env_brdf_approx(f0: vec3<f32>, roughness: f32, NoV: f32) -> vec3<f32> {
+    let c0 = vec4<f32>(-1.0, -0.0275, -0.572, 0.022);
+    let c1 = vec4<f32>(1.0, 0.0425, 1.04, -0.04);
+    let r = roughness * c0 + c1;
+    let a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+    let ab = vec2<f32>(-1.04, 1.04) * a004 + r.zw;
+    let f90 = clamp(50.0 * f0.g, 0.0, 1.0);
+    return f0 * ab.x + vec3<f32>(f90) * ab.y;
+}
+
+// Multi-Scattering Energy Conservation (UE 5.9 ShadingEnergyConservationTemplate.ush)
+struct EnergyTerms {
+    w_multiscatter: vec3<f32>,
+    diffuse_preserve: f32,
+};
+
+fn compute_energy_conservation(f0: vec3<f32>, f90: f32, roughness: f32, NoV: f32) -> EnergyTerms {
+    let r = clamp(roughness, 0.04, 1.0);
+    let c = clamp(NoV, 1e-4, 1.0);
+    let e_dir = 1.0 - clamp(pow(r, c / max(r, 1e-4)) * ((r * c + 0.0266916) / (0.466495 + c)), 0.0, 0.999);
+    let ef = pbr_pow5(1.0 - c) * pow(2.36651 * pow(c, 4.7703 * r) + 0.0387332, r);
+    let w_ms = vec3<f32>(1.0) + f0 * ((1.0 - e_dir) / max(e_dir, 1e-4));
+    let e_spec = w_ms * (vec3<f32>(e_dir) * f0 + vec3<f32>(ef) * (vec3<f32>(f90) - f0));
+    let e_spec_lum = clamp(dot(e_spec, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
+    return EnergyTerms(w_ms, 1.0 - e_spec_lum);
+}
+
+// Jimenez 2016 Multi-Bounce AO (DeferredShadingCommon.ush:1452-1458)
+fn ao_multi_bounce(base_color: vec3<f32>, ao: f32) -> vec3<f32> {
+    let a = 2.0404 * base_color - vec3<f32>(0.3324);
+    let b = -4.7951 * base_color + vec3<f32>(0.6417);
+    let c = 2.7552 * base_color + vec3<f32>(0.6903);
+    return max(vec3<f32>(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+// ─── Unified UE 5.9 Shading Model Evaluator (non-fallthrough for WebGPU) ─────
+
+struct SurfacePbr {
+    base_color: vec3<f32>,
+    diffuse_color: vec3<f32>,
+    f0: vec3<f32>,
+    f90: f32,
+    metallic: f32,
+    roughness: f32,
+    ao: f32,
+    shading_model: u32,
+    clear_coat: f32,
+    clear_coat_roughness: f32,
+    subsurface_color: vec3<f32>,
+    subsurface_opacity: f32,
+};
+
+struct DirectLighting {
+    diffuse: vec3<f32>,
+    specular: vec3<f32>,
+    transmission: vec3<f32>,
+};
+
+fn build_surface_pbr(
+    albedo: vec3<f32>,
+    roughness_in: f32,
+    metallic_in: f32,
+    ao_in: f32,
+    shading_model: u32,
+    mat: MaterialGpu
+) -> SurfacePbr {
+    let metallic = clamp(metallic_in, 0.0, 1.0);
+    let roughness = clamp(roughness_in, 0.04, 1.0);
+    let specular = clamp(mat.pbr_params.z, 0.0, 1.0);
+    let f0_diel = vec3<f32>(dielectric_specular_to_f0(specular));
+    let f0 = mix(f0_diel, albedo, metallic);
+    let f90 = clamp(50.0 * f0.g, 0.0, 1.0);
+    let diffuse_color = albedo * (1.0 - metallic);
+    let cc = unpack_material_clear_coat(mat);
+    let sss_col = unpack_material_sss_color(mat);
+    return SurfacePbr(
+        albedo,
+        diffuse_color,
+        f0,
+        f90,
+        metallic,
+        roughness,
+        clamp(ao_in, 0.0, 1.0),
+        shading_model,
+        cc.x,
+        cc.y,
+        sss_col,
+        mat.emissive_sss.w
+    );
+}
+
+fn eval_ue5_direct_bxdf(s: SurfacePbr, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> DirectLighting {
+    if (s.shading_model == SHADING_UNLIT) {
+        return DirectLighting(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
+    }
+
+    let NoL_raw = dot(n, l);
+    let NoL = max(NoL_raw, 0.0);
+    let NoV = clamp(abs(dot(n, v)) + 1e-5, 1e-5, 1.0);
+    let VoL = dot(v, l);
+    let inv_len_h = inverseSqrt(max(2.0 + 2.0 * VoL, 1e-5));
+    let NoH = clamp((NoL + NoV) * inv_len_h, 0.0, 1.0);
+    let VoH = clamp(inv_len_h + inv_len_h * VoL, 0.0, 1.0);
+
+    let a = s.roughness * s.roughness;
+    let a2 = max(a * a, 1e-5);
+    let energy = compute_energy_conservation(s.f0, s.f90, s.roughness, NoV);
+
+    let base_diff = diffuse_eon(s.diffuse_color, s.roughness, NoV, NoL, VoL) * energy.diffuse_preserve;
+    let base_spec = (d_ggx(a2, NoH) * vis_smith_joint_approx(a2, NoV, NoL)) * f_schlick(s.f0, s.f90, VoH) * energy.w_multiscatter;
+
+    switch (s.shading_model) {
+        case SHADING_CLEAR_COAT: {
+            let cc = clamp(s.clear_coat, 0.0, 1.0);
+            let cc_a = s.clear_coat_roughness * s.clear_coat_roughness;
+            let cc_a2 = max(cc_a * cc_a, 1e-5);
+            let f_cc = f_schlick(vec3<f32>(0.04), 1.0, VoH);
+            let spec_cc = (d_ggx(cc_a2, NoH) * vis_smith_joint_approx(cc_a2, NoV, NoL)) * f_cc * cc;
+            let coat_atten = 1.0 - cc * f_cc.x;
+            return DirectLighting(
+                base_diff * NoL * coat_atten,
+                (base_spec * coat_atten * coat_atten + spec_cc) * NoL,
+                vec3<f32>(0.0)
+            );
+        }
+        case SHADING_SUBSURFACE: {
+            let opacity = clamp(s.subsurface_opacity, 0.0, 1.0);
+            let in_scatter = pow(clamp(dot(l, -v), 0.0, 1.0), 12.0) * mix(3.0, 0.1, opacity);
+            let wrapped = pow(clamp((NoL_raw + 0.5) / 1.5, 0.0, 1.0), 1.5) * (2.5 / 1.5);
+            let back_scatter = s.ao * mix(1.0, wrapped, opacity) * (0.5 * INV_PI);
+            let trans = s.subsurface_color * (in_scatter * 0.25 + back_scatter);
+            return DirectLighting(base_diff * NoL, base_spec * NoL, trans);
+        }
+        case SHADING_TWOSIDED_FOLIAGE: {
+            let wrap_nol = clamp((-NoL_raw + 0.5) / 2.25, 0.0, 1.0);
+            let scatter = d_ggx(0.36, clamp(-VoL, 0.0, 1.0));
+            let trans = s.subsurface_color * (wrap_nol * (0.25 + scatter * 0.35)) * s.subsurface_opacity;
+            return DirectLighting(base_diff * NoL, base_spec * NoL, trans);
+        }
+        case SHADING_CLOTH: {
+            let cloth_weight = clamp(s.subsurface_opacity, 0.0, 1.0);
+            let f_cloth = f_schlick(s.subsurface_color, 1.0, VoH);
+            let spec_cloth = (d_inv_ggx(a2, NoH) * vis_cloth(NoV, NoL)) * f_cloth;
+            let spec = mix(base_spec, spec_cloth, cloth_weight);
+            return DirectLighting(base_diff * NoL, spec * NoL, vec3<f32>(0.0));
+        }
+        default: {
+            // SHADING_DEFAULT_LIT
+            return DirectLighting(base_diff * NoL, base_spec * NoL, vec3<f32>(0.0));
+        }
+    }
+}

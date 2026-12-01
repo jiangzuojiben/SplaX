@@ -50,22 +50,6 @@ pub fn render_turnaround_contact_sheet(
     let cell_w = vw * settings.pixel_scale.max(1);
     let cell_h = vh * settings.pixel_scale.max(1);
 
-    let dummy = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("turnaround_dummy"),
-        size: wgpu::Extent3d {
-            width: cell_w,
-            height: cell_h,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: renderer.output_format(),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let dummy_view = dummy.create_view(&Default::default());
-
     let sheet_w = cell_w * cols;
     let sheet_h = cell_h * rows;
     let mut sheet = vec![20u8; (sheet_w * sheet_h * 4) as usize];
@@ -77,22 +61,17 @@ pub fn render_turnaround_contact_sheet(
         let mut cam = base_camera.clone();
         cam.yaw = base_camera.yaw + (i as f32 / angles as f32) * std::f32::consts::TAU;
 
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode_frame(
+        // Single RenderGraph execution directly to RGBA8 (zero dummy texture, zero double-resolve)
+        let (rw, rh, rgba) = renderer.render_frame_to_rgba8(
             device,
             queue,
-            &mut encoder,
-            &dummy_view,
             pool,
             cpu_splats,
             &cam,
             settings,
             elapsed_time,
+            settings.pixel_scale,
         );
-        queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::Maintain::Wait);
-
-        let (rw, rh, rgba) = renderer.render_resolved_rgba8(device, queue, settings.pixel_scale);
         let cx = (i % cols) * cell_w;
         let cy = (i / cols) * cell_h;
         let copy_w = rw.min(cell_w);
@@ -148,22 +127,6 @@ pub fn render_diagnostic_passes(
     let rw = vw * base_settings.pixel_scale.max(1);
     let rh = vh * base_settings.pixel_scale.max(1);
 
-    let dummy = device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("passes_dummy"),
-        size: wgpu::Extent3d {
-            width: rw,
-            height: rh,
-            depth_or_array_layers: 1,
-        },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: renderer.output_format(),
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-        view_formats: &[],
-    });
-    let dummy_view = dummy.create_view(&Default::default());
-
     let passes = [
         ("final", DebugView::Final),
         ("normals", DebugView::Normals),
@@ -175,26 +138,32 @@ pub fn render_diagnostic_passes(
     let mut quad = vec![0u8; (rw * 2 * rh * 2 * 4) as usize];
 
     for (idx, (label, dv)) in passes.iter().enumerate() {
-        let mut s = base_settings.clone();
-        s.debug_view = *dv;
-
-        let mut encoder = device.create_command_encoder(&Default::default());
-        renderer.encode_frame(
-            device,
-            queue,
-            &mut encoder,
-            &dummy_view,
-            pool,
-            cpu_splats,
-            camera,
-            &s,
-            elapsed_time,
-        );
-        queue.submit(Some(encoder.finish()));
-        device.poll(wgpu::Maintain::Wait);
+        let (ew, eh, rgba) = if idx == 0 {
+            // Project, sort & rasterize the virtual G-Buffer ONCE on the first diagnostic view
+            let mut s = base_settings.clone();
+            s.debug_view = *dv;
+            renderer.render_frame_to_rgba8(
+                device,
+                queue,
+                pool,
+                cpu_splats,
+                camera,
+                &s,
+                elapsed_time,
+                s.pixel_scale,
+            )
+        } else {
+            // Reuse extracted virtual MRTs for normals/depth/kind without re-rasterizing splats!
+            renderer.render_retained_debug_rgba8(
+                device,
+                queue,
+                base_settings,
+                *dv,
+                base_settings.pixel_scale,
+            )
+        };
 
         let out_file = out_dir.join(format!("{label}.png"));
-        let (ew, eh, rgba) = renderer.render_resolved_rgba8(device, queue, s.pixel_scale);
         image::save_buffer_with_format(
             &out_file,
             &rgba,

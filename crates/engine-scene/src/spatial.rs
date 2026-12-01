@@ -233,11 +233,13 @@ pub fn query_splats_aabb(world_buf: &WorldBuffer, min: Vec3, max: Vec3) -> AabbQ
     }
 }
 
-/// Instanced world-space AABB query over local-space splats + GPU instances (respecting Active & model matrix).
+/// Instanced world-space AABB query over local-space splats + GPU instances & materials
+/// (respecting Active, model matrix, and GPU-side `MaterialGpu` overrides).
 pub fn query_splats_aabb_instanced(
     splats: &[engine_splat::types::SplatGpu],
     instances: &[engine_splat::types::GpuInstance],
     splat_instance_ids: &[u32],
+    materials: &[engine_splat::types::MaterialGpu],
     min: Vec3,
     max: Vec3,
 ) -> AabbQueryResult {
@@ -256,10 +258,26 @@ pub fn query_splats_aabb_instanced(
                 if !inst.is_active() {
                     continue;
                 }
+                let mut mat_id = inst.material_id();
+                if (inst.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT) != 0
+                {
+                    mat_id += engine_splat::types::unpack_local_mat_slot(s.cov1_kind[3]) as u32;
+                }
+                if let Some(mat) = materials.get(mat_id as usize).or_else(|| materials.first()) {
+                    let ext_flags = (mat.packed_ext[2] >> 16) & 0xFFFF;
+                    if (ext_flags & engine_splat::types::MAT_EXT_OVERRIDE_META) != 0 {
+                        kind = (mat.packed_ext[2] & 0xFFFF) as u16;
+                        if (inst.entity_id_flags[2]
+                            & engine_splat::types::INSTANCE_FLAG_MAT_OVERRIDE)
+                            == 0
+                        {
+                            opacity = mat.base_color_opacity[3].clamp(0.0, 1.0);
+                        }
+                    }
+                }
                 if (inst.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_MAT_OVERRIDE) != 0
                 {
                     opacity = (opacity * inst.tint_material[3]).clamp(0.0, 1.0);
-                    kind = (inst.entity_id_flags[3] & 0xFFFF) as u16;
                 }
                 if !inst.is_world_space_live() {
                     let m = glam::Mat4::from_cols_array_2d(&inst.model);

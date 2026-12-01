@@ -217,43 +217,224 @@ fn default_opacity() -> f32 {
 fn default_outline_group() -> u16 {
     1
 }
+fn default_roughness() -> f32 {
+    0.55
+}
+fn default_specular() -> f32 {
+    0.5
+}
+fn default_ao() -> f32 {
+    1.0
+}
+fn default_cc_roughness() -> f32 {
+    0.1
+}
+fn default_sss_color() -> [u8; 3] {
+    [255, 180, 140]
+}
+fn default_sss_opacity() -> f32 {
+    0.5
+}
 
-/// Shared pixel-art surface material component usable by SDFs, imported `.ply`/`.splat` assets,
-/// Particle Volumes, and Cloth Sheets alike.
-#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
-pub struct PixelMaterialComp {
+/// Unreal Engine 5.9-inspired PBR shading model selector.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ShadingModel {
+    Unlit = 0,
+    #[default]
+    DefaultLit = 1,
+    Subsurface = 2,
+    TwoSidedFoliage = 3,
+    ClearCoat = 4,
+    Cloth = 5,
+}
+
+impl ShadingModel {
+    pub const ALL: [ShadingModel; 6] = [
+        ShadingModel::Unlit,
+        ShadingModel::DefaultLit,
+        ShadingModel::Subsurface,
+        ShadingModel::TwoSidedFoliage,
+        ShadingModel::ClearCoat,
+        ShadingModel::Cloth,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ShadingModel::Unlit => "Unlit",
+            ShadingModel::DefaultLit => "Default Lit",
+            ShadingModel::Subsurface => "Subsurface",
+            ShadingModel::TwoSidedFoliage => "Two-Sided Foliage",
+            ShadingModel::ClearCoat => "Clear Coat",
+            ShadingModel::Cloth => "Cloth (Fuzz)",
+        }
+    }
+}
+
+/// Per-material palette quantization policy inside `StylizedHdrToPixel` / `Hd2dPbr`.
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialPaletteMode {
+    #[default]
+    SceneDefault = 0,
+    ColorRamp = 1,
+    OklabPalette = 2,
+    TrueColor = 3,
+}
+
+impl MaterialPaletteMode {
+    pub const ALL: [MaterialPaletteMode; 4] = [
+        MaterialPaletteMode::SceneDefault,
+        MaterialPaletteMode::ColorRamp,
+        MaterialPaletteMode::OklabPalette,
+        MaterialPaletteMode::TrueColor,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            MaterialPaletteMode::SceneDefault => "Scene Default",
+            MaterialPaletteMode::ColorRamp => "Color Ramp (4-Step)",
+            MaterialPaletteMode::OklabPalette => "OKLab Palette",
+            MaterialPaletteMode::TrueColor => "True Color",
+        }
+    }
+}
+
+/// Unified PBR + Pixel-Art surface material component usable by SDFs, imported `.ply`/`.splat`
+/// assets, Particle Volumes, CSG children, and Cloth Sheets alike.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MaterialComp {
+    // --- Core Surface PBR (UE 5.9 parameterization) ---
+    #[serde(alias = "base_color")]
     pub color: [u8; 3],
     #[serde(default)]
     pub color_alt: Option<[u8; 3]>,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "default_roughness")]
+    pub roughness: f32,
+    #[serde(default = "default_specular")]
+    pub specular: f32,
+    #[serde(default = "default_ao")]
+    pub ao: f32,
+    #[serde(default)]
+    pub emissive_color: [f32; 3],
+    #[serde(default)]
+    pub emissive_intensity: f32,
+
+    // --- Extended UE 5.9 Shading Models ---
+    #[serde(default)]
+    pub shading_model: ShadingModel,
+    #[serde(default)]
+    pub clear_coat: f32,
+    #[serde(default = "default_cc_roughness")]
+    pub clear_coat_roughness: f32,
+    #[serde(default = "default_sss_color")]
+    pub subsurface_color: [u8; 3],
+    #[serde(default = "default_sss_opacity")]
+    pub subsurface_opacity: f32,
+
+    // --- Pixel-Art Stylization (100% preserved) ---
     #[serde(default)]
     pub ramp_id: u8,
     #[serde(default)]
     pub footprint: FootprintShape,
-    #[serde(default = "default_opacity")]
-    pub opacity: f32,
     #[serde(default)]
     pub color_noise: f32,
     /// Semantic outline group ID used for 1px pixel-art crease outlines (decoupled from picking!).
     #[serde(default = "default_outline_group")]
     pub outline_group_id: u16,
+    #[serde(default)]
+    pub palette_mode: MaterialPaletteMode,
+    /// Force crisp Bayer alpha & ignore global footprint override for this material.
+    #[serde(default)]
+    pub pixel_override: bool,
     /// For imported `.ply`/`.splat` assets with per-splat RGB, `false` preserves original colors
     /// while `true` overrides/tints them with `color`.
     #[serde(default)]
     pub tint_override: bool,
 }
 
-impl Default for PixelMaterialComp {
+/// Backwards-compatible alias for existing scene/inspector/API references.
+pub type PixelMaterialComp = MaterialComp;
+
+impl Default for MaterialComp {
     fn default() -> Self {
         Self {
             color: [160, 210, 255],
             color_alt: None,
+            opacity: default_opacity(),
+            metallic: 0.0,
+            roughness: default_roughness(),
+            specular: default_specular(),
+            ao: default_ao(),
+            emissive_color: [0.0, 0.0, 0.0],
+            emissive_intensity: 0.0,
+            shading_model: ShadingModel::DefaultLit,
+            clear_coat: 0.0,
+            clear_coat_roughness: default_cc_roughness(),
+            subsurface_color: default_sss_color(),
+            subsurface_opacity: default_sss_opacity(),
             ramp_id: 0,
             footprint: FootprintShape::HardDisc,
-            opacity: default_opacity(),
             color_noise: 0.06,
             outline_group_id: default_outline_group(),
+            palette_mode: MaterialPaletteMode::SceneDefault,
+            pixel_override: false,
             tint_override: false,
         }
+    }
+}
+
+impl MaterialComp {
+    /// Returns true ONLY when editing from `prev` to `self` requires CPU splat re-baking
+    /// (i.e. per-splat baked procedural color variation `color_alt` / `color_noise` changed,
+    /// or baked procedural base `color` changed when not using GPU tint override).
+    /// All PBR parameters, emissive, shading model, clearcoat, SSS, footprint, ramp,
+    /// outline group, opacity, and palette mode update in O(1) via `MaterialGpu` with ZERO rebake!
+    pub fn requires_cpu_rebake(&self, prev: &MaterialComp, is_external: bool) -> bool {
+        if is_external {
+            return false;
+        }
+        if self.color_alt != prev.color_alt
+            || self.color_noise.to_bits() != prev.color_noise.to_bits()
+        {
+            return true;
+        }
+        if self.color != prev.color && !self.tint_override {
+            return true;
+        }
+        false
+    }
+
+    /// Pack into the 64-byte `MaterialGpu` storage buffer entry.
+    pub fn to_gpu(&self, override_meta: bool) -> engine_splat::types::MaterialGpu {
+        engine_splat::types::MaterialGpu::from_params(
+            self.color,
+            self.opacity,
+            self.metallic,
+            self.roughness,
+            self.specular,
+            self.ao,
+            self.emissive_color,
+            self.emissive_intensity,
+            self.shading_model as u8,
+            self.clear_coat,
+            self.clear_coat_roughness,
+            self.subsurface_color,
+            self.subsurface_opacity,
+            self.footprint,
+            self.ramp_id,
+            self.outline_group_id,
+            self.palette_mode as u8,
+            self.pixel_override,
+            self.tint_override,
+            override_meta,
+        )
     }
 }
 
@@ -394,6 +575,19 @@ fn default_light_ambient() -> f32 {
     0.34
 }
 
+fn default_shadow_bias() -> f32 {
+    0.0025
+}
+fn default_normal_bias() -> f32 {
+    0.045
+}
+fn default_contact_len() -> f32 {
+    0.45
+}
+fn default_cascades() -> u8 {
+    2
+}
+
 /// First-class scene directional sun light. Light rays travel along the entity's local `-Z` axis
 /// (so `sun_dir` pointing toward the light source is local `+Z` transformed by `GlobalTransform`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -406,6 +600,16 @@ pub struct DirectionalLightComp {
     pub ambient: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
+    #[serde(default = "default_true")]
+    pub cast_shadows: bool,
+    #[serde(default = "default_shadow_bias")]
+    pub shadow_bias: f32,
+    #[serde(default = "default_normal_bias")]
+    pub normal_bias: f32,
+    #[serde(default = "default_contact_len")]
+    pub contact_shadow_length: f32,
+    #[serde(default = "default_cascades")]
+    pub cascade_count: u8,
 }
 
 impl Default for DirectionalLightComp {
@@ -414,6 +618,195 @@ impl Default for DirectionalLightComp {
             color: default_light_color(),
             intensity: default_light_intensity(),
             ambient: default_light_ambient(),
+            enabled: true,
+            cast_shadows: true,
+            shadow_bias: default_shadow_bias(),
+            normal_bias: default_normal_bias(),
+            contact_shadow_length: default_contact_len(),
+            cascade_count: default_cascades(),
+        }
+    }
+}
+
+fn default_point_intensity() -> f32 {
+    4.0
+}
+fn default_light_radius() -> f32 {
+    6.0
+}
+fn default_source_radius() -> f32 {
+    0.15
+}
+fn default_falloff_exp() -> f32 {
+    2.0
+}
+fn default_spot_inner() -> f32 {
+    18.0
+}
+fn default_spot_outer() -> f32 {
+    36.0
+}
+fn default_rect_dim() -> f32 {
+    1.2
+}
+
+/// Local omnidirectional point light (UE 5.9 inverse-square + smooth windowing & sphere horizon wrap).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct PointLightComp {
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_point_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_light_radius")]
+    pub radius: f32,
+    #[serde(default = "default_source_radius")]
+    pub source_radius: f32,
+    #[serde(default = "default_falloff_exp")]
+    pub falloff_exponent: f32,
+    #[serde(default = "default_true")]
+    pub use_inverse_squared: bool,
+    #[serde(default)]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for PointLightComp {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.85, 0.65],
+            intensity: default_point_intensity(),
+            radius: default_light_radius(),
+            source_radius: default_source_radius(),
+            falloff_exponent: default_falloff_exp(),
+            use_inverse_squared: true,
+            cast_shadows: false,
+            enabled: true,
+        }
+    }
+}
+
+/// Local directional spotlight shining along local `-Z` axis with smooth inner/outer cone attenuation.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SpotLightComp {
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_point_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_light_radius")]
+    pub radius: f32,
+    #[serde(default = "default_source_radius")]
+    pub source_radius: f32,
+    #[serde(default = "default_spot_inner")]
+    pub inner_cone_deg: f32,
+    #[serde(default = "default_spot_outer")]
+    pub outer_cone_deg: f32,
+    #[serde(default = "default_falloff_exp")]
+    pub falloff_exponent: f32,
+    #[serde(default = "default_true")]
+    pub use_inverse_squared: bool,
+    #[serde(default = "default_true")]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SpotLightComp {
+    fn default() -> Self {
+        Self {
+            color: [1.0, 0.94, 0.82],
+            intensity: 6.0,
+            radius: 10.0,
+            source_radius: default_source_radius(),
+            inner_cone_deg: default_spot_inner(),
+            outer_cone_deg: default_spot_outer(),
+            falloff_exponent: default_falloff_exp(),
+            use_inverse_squared: true,
+            cast_shadows: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Local rectangular area light shining along local `-Z` axis.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RectLightComp {
+    #[serde(default = "default_light_color")]
+    pub color: [f32; 3],
+    #[serde(default = "default_point_intensity")]
+    pub intensity: f32,
+    #[serde(default = "default_light_radius")]
+    pub radius: f32,
+    #[serde(default = "default_rect_dim")]
+    pub width: f32,
+    #[serde(default = "default_rect_dim")]
+    pub height: f32,
+    #[serde(default)]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for RectLightComp {
+    fn default() -> Self {
+        Self {
+            color: [0.92, 0.96, 1.0],
+            intensity: default_point_intensity(),
+            radius: 8.0,
+            width: default_rect_dim(),
+            height: default_rect_dim(),
+            cast_shadows: false,
+            enabled: true,
+        }
+    }
+}
+
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SkyLightMode {
+    #[default]
+    ThreeStopGradient,
+    ProceduralAtmosphere,
+}
+
+fn default_zenith() -> [f32; 3] {
+    [0.24, 0.44, 0.82]
+}
+fn default_horizon() -> [f32; 3] {
+    [0.62, 0.74, 0.92]
+}
+fn default_ground() -> [f32; 3] {
+    [0.18, 0.16, 0.22]
+}
+fn default_one() -> f32 {
+    1.0
+}
+
+/// Scene Sky Light driving Tier 1 L2 Spherical Harmonics diffuse IBL + pre-filtered GGX specular cubemap.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SkyLightComp {
+    #[serde(default)]
+    pub mode: SkyLightMode,
+    #[serde(default = "default_zenith")]
+    pub zenith_color: [f32; 3],
+    #[serde(default = "default_horizon")]
+    pub horizon_color: [f32; 3],
+    #[serde(default = "default_ground")]
+    pub ground_color: [f32; 3],
+    #[serde(default = "default_one")]
+    pub intensity: f32,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for SkyLightComp {
+    fn default() -> Self {
+        Self {
+            mode: SkyLightMode::ThreeStopGradient,
+            zenith_color: default_zenith(),
+            horizon_color: default_horizon(),
+            ground_color: default_ground(),
+            intensity: 1.0,
             enabled: true,
         }
     }

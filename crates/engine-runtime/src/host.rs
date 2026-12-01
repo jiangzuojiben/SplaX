@@ -21,7 +21,8 @@ use engine_render::observability::{render_diagnostic_passes, render_turnaround_c
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
-    SceneDoc, assemble_scene_instances, build_entity_gpu_instance, compute_instances_world_bounds,
+    SceneDoc, assemble_scene_instances, build_entity_gpu_instance_with_mat,
+    build_entity_material_gpu, collect_scene_lighting_input, compute_instances_world_bounds,
     resolve_active_directional_light, resolve_effective_render_settings,
     resolve_entity_local_asset, resolve_picked_entity, resolve_primary_camera,
     world_from_external_splat_file,
@@ -74,6 +75,8 @@ pub struct EngineHost {
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
     pub entity_to_instance: HashMap<EntityId, u32>,
+    /// Maps ECS `EntityId` -> slot index inside `pool.materials_buf` for O(1) zero-rebake PBR/pixel updates.
+    pub entity_to_material: HashMap<EntityId, u32>,
     /// Per-instance local-space AABBs matching `pool.instances_cpu` for O(instances) world-bounds refresh.
     instance_local_bounds: Vec<(Vec3, Vec3)>,
     /// Dedicated CPU mirror of `pool.rest_splats_buf` (decoupled from `state.baked_world` so
@@ -158,6 +161,7 @@ impl EngineHost {
             input: InputState::new(),
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
+            entity_to_material: HashMap::new(),
             instance_local_bounds: Vec::new(),
             pool_splats_cpu: Vec::new(),
             elapsed_anim: 0.0,
@@ -199,6 +203,7 @@ impl EngineHost {
 
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if MpmSolver::world_has_mpm(&self.state.world) {
+            self.entity_to_material.clear();
             self.instance_local_bounds.clear();
             let wb = self.mpm.rebuild_from_world_with_assets(
                 device,
@@ -230,6 +235,8 @@ impl EngineHost {
                 &assembled.splat_instance_ids,
                 &assembled.instances,
             );
+            self.pool
+                .upload_materials(device, queue, &assembled.materials);
             self.state.set_scene_metrics(
                 assembled.bounds_min,
                 assembled.bounds_max,
@@ -238,6 +245,7 @@ impl EngineHost {
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
+            self.entity_to_material = assembled.entity_to_material;
         }
         if self.mode.is_playing() {
             self.play_world = Some(clone_play_world_initialized(&self.state.world));
@@ -247,16 +255,43 @@ impl EngineHost {
         }
     }
 
-    /// O(1) GPU instance fast path: updates only changed 96B `GpuInstance` slots (Transform, Active,
-    /// external `PixelMaterialComp`) and refreshes world AABB in O(instances) with ZERO CPU re-baking
-    /// and ZERO splat buffer re-uploads!
+    /// O(1) GPU instance & material fast path: updates only changed 96B `GpuInstance` slots
+    /// (Transform, Active) and 64B `MaterialGpu` slots (PBR, Emissive, ShadingModel, Footprint,
+    /// Ramp, Outline Group) with ZERO CPU re-baking and ZERO splat buffer re-uploads!
     pub(crate) fn sync_instances_fast(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if MpmSolver::world_has_mpm(&self.state.world) || self.entity_to_instance.is_empty() {
             self.sync_world_to_gpu(device, queue);
             return;
         }
+        for (&eid, &mat_slot) in &self.entity_to_material {
+            if let Some(new_mat) = build_entity_material_gpu(&self.state.world, eid) {
+                let changed = self
+                    .pool
+                    .materials_cpu
+                    .get(mat_slot as usize)
+                    .map(|cur| *cur != new_mat)
+                    .unwrap_or(true);
+                if changed {
+                    self.pool.update_material_slot(queue, mat_slot, new_mat);
+                }
+            }
+        }
         for (&eid, &inst_idx) in &self.entity_to_instance {
-            if let Some(new_inst) = build_entity_gpu_instance(&self.state.world, eid) {
+            let (mat_id, per_splat_mat) = self
+                .pool
+                .instances_cpu
+                .get(inst_idx as usize)
+                .map(|cur| {
+                    (
+                        cur.material_id(),
+                        (cur.entity_id_flags[2] & engine_gpu::splat_pool::INSTANCE_FLAG_PER_SPLAT_MAT)
+                            != 0,
+                    )
+                })
+                .unwrap_or((0, false));
+            if let Some(new_inst) =
+                build_entity_gpu_instance_with_mat(&self.state.world, eid, mat_id, per_splat_mat)
+            {
                 let changed = self
                     .pool
                     .instances_cpu
@@ -753,15 +788,14 @@ impl EngineHost {
                     inst
                 };
 
+                if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
+                    new_inst.entity_id_flags[2] |=
+                        cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                }
+
                 if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                    new_inst = new_inst.with_material_override(
-                        m.color,
-                        m.ramp_id,
-                        m.footprint,
-                        m.outline_group_id,
-                        m.opacity_mult,
-                        true,
-                    );
+                    new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
                 }
 
                 let changed = self
@@ -809,14 +843,7 @@ impl EngineHost {
                     let mut inst = GpuInstance::from_transform(id.0, model, true);
                     if is_external {
                         if let Some(ref m) = ext_mat {
-                            inst = inst.with_material_override(
-                                m.color,
-                                m.ramp_id,
-                                m.footprint,
-                                m.outline_group_id,
-                                m.opacity,
-                                m.tint_override,
-                            );
+                            inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
                         }
                     }
                     overlay_instances.push(inst);
@@ -860,29 +887,43 @@ impl EngineHost {
                 &assembled.splat_instance_ids,
                 &assembled.instances,
             );
+            self.pool
+                .upload_materials(device, queue, &assembled.materials);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
+            self.entity_to_material = assembled.entity_to_material;
             self.pending_rest_to_live_copy = true;
         } else {
             // Mirror `sync_instances_fast`: diff ALL instanced entities so parent->child
             // transforms, active cascades, and live tint/flash overrides propagate in O(1)!
             for (&eid, &inst_idx) in &self.entity_to_instance {
-                if let Some(mut new_inst) = build_entity_gpu_instance(pw, eid) {
+                let (mat_id, per_splat_mat) = self
+                    .pool
+                    .instances_cpu
+                    .get(inst_idx as usize)
+                    .map(|cur| {
+                        (
+                            cur.entity_id_flags[3],
+                            (cur.entity_id_flags[2]
+                                & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                                != 0,
+                        )
+                    })
+                    .unwrap_or((
+                        self.entity_to_material.get(&eid).copied().unwrap_or(0),
+                        false,
+                    ));
+                if let Some(mut new_inst) =
+                    build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
+                {
                     let is_external = pw
                         .hecs_entity(eid)
                         .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
                         .unwrap_or(false);
                     if !is_external {
                         if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                            new_inst = new_inst.with_material_override(
-                                m.color,
-                                m.ramp_id,
-                                m.footprint,
-                                m.outline_group_id,
-                                m.opacity_mult,
-                                true,
-                            );
+                            new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
                         }
                     }
                     let changed = self
@@ -1263,7 +1304,18 @@ impl EngineHost {
         false
     }
 
-    /// Stage 6 (`RenderStage`): encode 4-pass WebGPU Pixel Gaussian Splat pipeline.
+    /// Collect live Point/Spot/Rect/Sky/Directional lighting + scene AABB and upload into `SplatRenderer`.
+    fn sync_scene_lighting(&mut self, eff_settings: &RenderSettings) {
+        let (bmin, bmax) = if !self.instance_local_bounds.is_empty() {
+            compute_instances_world_bounds(&self.pool.instances_cpu, &self.instance_local_bounds)
+        } else {
+            (self.state.baked_world.bounds_min, self.state.baked_world.bounds_max)
+        };
+        let input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
+        self.renderer.set_scene_lighting(input);
+    }
+
+    /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
     pub(crate) fn encode_render_stage(
         &mut self,
         device: &wgpu::Device,
@@ -1273,6 +1325,7 @@ impl EngineHost {
     ) {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
+        self.sync_scene_lighting(&eff_settings);
         self.renderer.encode_frame(
             device,
             queue,
@@ -1392,6 +1445,7 @@ impl EngineHost {
                             &self.pool_splats_cpu,
                             &self.pool.instances_cpu,
                             &self.pool.splat_instance_ids_cpu,
+                            &self.pool.materials_cpu,
                             Vec3::from(min),
                             Vec3::from(max),
                         );
@@ -1460,28 +1514,24 @@ impl EngineHost {
                 if let Some(dv) = req.pass {
                     self.state.settings.debug_view = dv;
                 }
-                let (vw, vh) = self.renderer.virtual_size();
+                self.flush_pending_gpu_state(device, queue);
                 let sc = req.scale.unwrap_or(self.state.settings.pixel_scale).clamp(1, 8);
-                let dummy = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("rpc_shot_dummy"),
-                    size: wgpu::Extent3d {
-                        width: vw * sc,
-                        height: vh * sc,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: self.renderer.output_format(),
-                    usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
-                    view_formats: &[],
-                });
-                let view = dummy.create_view(&Default::default());
-                let mut encoder = device.create_command_encoder(&Default::default());
-                self.encode_render_to_view(device, queue, &mut encoder, &view);
-                queue.submit(Some(encoder.finish()));
-                device.poll(wgpu::Maintain::Wait);
-                let export_res = self.renderer.export_png(device, queue, &req.out, sc);
+                let eff_cam = self.effective_camera();
+                let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                let export_res = self.renderer.export_frame_png(
+                    device,
+                    queue,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    self.elapsed_anim,
+                    sc,
+                    &req.out,
+                );
+                self.schedule.metrics.render_runs =
+                    self.schedule.metrics.render_runs.saturating_add(1);
                 self.state.settings.debug_view = old_view;
                 let (ew, eh) = export_res.map_err(|e| (-32000, e))?;
                 Ok(serde_json::json!({
@@ -1512,6 +1562,7 @@ impl EngineHost {
                     .map_err(|e| (-32602, format!("Invalid render_turn params: {e}")))?;
                 let eff_cam = self.effective_camera();
                 let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
                 let (sw, sh) = render_turnaround_contact_sheet(
                     device,
                     queue,
@@ -1551,6 +1602,7 @@ impl EngineHost {
                     .map_err(|e| (-32602, format!("Invalid render_passes params: {e}")))?;
                 let eff_cam = self.effective_camera();
                 let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
                 let files = render_diagnostic_passes(
                     device,
                     queue,
@@ -2887,6 +2939,7 @@ mod tests {
                         intensity: 1.15,
                         ambient: 0.25,
                         enabled: true,
+                        ..Default::default()
                     })),
                     ..Default::default()
                 },
@@ -3859,8 +3912,262 @@ mod tests {
             host.scripts.logs
         );
     }
+
+    #[test]
+    fn phase2_pbr_material_zero_rebake_and_all_shading_models_render() {
+        use engine_core::render_settings::FootprintShape;
+        use engine_ecs::components::{
+            MaterialComp, MaterialPaletteMode, ProceduralSdfComp, ShadingModel, Transform,
+        };
+        use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
+        use engine_gpu::context::GpuContext;
+        use engine_splat::sdf::{CsgOp, SdfShape};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+
+        let mut doc_world = GameWorld::new(SceneMeta {
+            name: "PbrZeroRebakeTest".into(),
+            default_res: 0.14,
+            ..Default::default()
+        });
+        let sphere_id = doc_world.spawn_blueprint(EntityBlueprint {
+            name: "PbrSphere".into(),
+            transform: Transform::default(),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.9 },
+                op: CsgOp::Union,
+                ..Default::default()
+            }),
+            material: Some(MaterialComp {
+                color: [220, 140, 80],
+                metallic: 0.1,
+                roughness: 0.6,
+                outline_group_id: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let doc = SceneDoc::from_world(&doc_world);
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::LoadSceneDoc { doc, reframe: true },
+            None,
+        )
+        .expect("LoadSceneDoc should succeed");
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+
+        let uploads_before = host.pool.splat_upload_count();
+        let mat_writes_before = host.pool.material_write_count();
+
+        // Cycle through all 6 UE 5.9 shading models + metallic/roughness/emissive/clearcoat/footprint
+        // and verify ZERO CPU rebake & ZERO splat re-upload while rendering cleanly!
+        for model in ShadingModel::ALL {
+            let new_mat = MaterialComp {
+                color: [220, 140, 80],
+                metallic: if model == ShadingModel::DefaultLit { 0.9 } else { 0.15 },
+                roughness: 0.25,
+                specular: 0.65,
+                ao: 0.9,
+                emissive_color: [0.3, 0.15, 0.05],
+                emissive_intensity: if model == ShadingModel::Unlit { 1.5 } else { 0.2 },
+                shading_model: model,
+                clear_coat: if model == ShadingModel::ClearCoat { 0.85 } else { 0.0 },
+                clear_coat_roughness: 0.08,
+                subsurface_color: [120, 240, 140],
+                subsurface_opacity: 0.6,
+                footprint: FootprintShape::Square,
+                ramp_id: 2,
+                outline_group_id: 7,
+                palette_mode: MaterialPaletteMode::TrueColor,
+                pixel_override: true,
+                ..Default::default()
+            };
+            host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: sphere_id,
+                    patch: EntityPatch {
+                        material: Some(Some(new_mat)),
+                        ..Default::default()
+                    },
+                },
+                Some("pbr_test"),
+            )
+            .expect("PatchEntity material should succeed");
+            host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+
+            let eff_cam = host.effective_camera();
+            let eff_settings = host.effective_render_settings();
+            let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &host.pool,
+                &host.pool_splats_cpu,
+                &eff_cam,
+                &eff_settings,
+                0.0,
+                1,
+            );
+            assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        }
+
+        assert_eq!(
+            host.pool.splat_upload_count(),
+            uploads_before,
+            "Editing PBR/pixel material fields must trigger ZERO splat re-uploads!"
+        );
+        assert!(
+            host.pool.material_write_count() >= mat_writes_before + 6,
+            "Each shading model update should write O(1) MaterialGpu slot"
+        );
+
+        // Exact 64-bit EntityId pick through RT5 (R32Uint instance_idx+1) must still resolve sphere_id!
+        let (vw, vh) = host.renderer.virtual_size();
+        let pick = host
+            .renderer
+            .pick_virtual_pixel(&gpu.device, &gpu.queue, vw / 2, vh / 2);
+        assert!(pick.hit);
+        assert_eq!(pick.entity_id, sphere_id.0);
+        assert_eq!(pick.kind_id, 7);
+    }
+
+    #[test]
+    fn phase5_pbr_hd2d_showcase_ron_loads_renders_all_presets_and_lights() {
+        use engine_command::command::RenderSettingsPatch;
+        use engine_core::render_settings::{StylizationPipelineMode, TonemapperKind};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let scene_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scenes")
+            .join("pbr_hd2d_showcase.ron");
+        assert!(
+            scene_path.exists(),
+            "Showcase scene must exist at {}",
+            scene_path.display()
+        );
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            480,
+            300,
+            Some(&scene_path),
+        );
+        assert_eq!(host.state.world.entity_count(), 15);
+        assert_eq!(host.mpm.cloth_sheet_count(), 1);
+        assert!(host.mpm.particle_count() > 300);
+
+        let eff = host.effective_render_settings();
+        let lighting = collect_scene_lighting_input(
+            host.active_world(),
+            host.state.baked_world.bounds_min,
+            host.state.baked_world.bounds_max,
+            &eff,
+        );
+        assert_eq!(
+            lighting.local_lights.len(),
+            3,
+            "Showcase scene must contain Point + Spot + Rect local lights"
+        );
+        assert!(lighting.sky.procedural_atmosphere && lighting.sky.enabled);
+
+        // Apply all 3 one-click style presets via CommandBus & render every mode cleanly
+        for (preset, expected_mode, expected_tm) in [
+            (
+                "stylized_pbr_pixel",
+                StylizationPipelineMode::StylizedHdrToPixel,
+                TonemapperKind::PbrNeutral,
+            ),
+            (
+                "hd2d_pbr",
+                StylizationPipelineMode::Hd2dPbr,
+                TonemapperKind::AcesFilmic,
+            ),
+            (
+                "true_color_pbr",
+                StylizationPipelineMode::Hd2dPbr,
+                TonemapperKind::AcesFilmic,
+            ),
+        ] {
+            host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SetRenderSettings {
+                    patch: RenderSettingsPatch {
+                        style_preset: Some(preset.to_string()),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .expect("SetRenderSettings preset should succeed");
+            assert_eq!(host.state.settings.pipeline_mode, expected_mode);
+            assert_eq!(host.state.settings.color.tonemapper, expected_tm);
+
+            host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+            let eff_cam = host.effective_camera();
+            let eff_settings = host.effective_render_settings();
+            host.sync_scene_lighting(&eff_settings);
+            let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &host.pool,
+                &host.pool_splats_cpu,
+                &eff_cam,
+                &eff_settings,
+                0.0,
+                1,
+            );
+            assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        }
+
+        // Undo reverts `true_color_pbr` back to `hd2d_pbr` (`pixel_scale = 2`)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Undo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        assert_eq!(host.state.settings.pixel_scale, 2);
+
+        // Step 4 live MPM physics ticks & confirm 0 NaNs + live render succeeds
+        host.enter_play();
+        host.pause_play();
+        host.step_sim(4, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0);
+        host.stop_play();
+    }
 }
 
+#[allow(dead_code)]
 struct PlayMaterialOverride {
     color: [u8; 3],
     ramp_id: u8,
