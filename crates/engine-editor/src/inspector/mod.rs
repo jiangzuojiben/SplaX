@@ -1,15 +1,39 @@
 pub mod components_ui;
 
 use engine_command::command::EngineCommand;
+use engine_core::camera::OrbitCamera;
 use engine_ecs::components::{EntityId, GlobalTransform};
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 
 /// Per-frame output returned by a component inspector body.
 #[derive(Default)]
 pub struct ComponentEditOut {
     pub patch: Option<EntityPatch>,
     pub coalesce_key: Option<String>,
+}
+
+/// Read-only viewport/scene context supplied to component inspectors each frame
+/// (used by `CameraInspector` for "Align to Viewport" and "Preview in Viewport").
+#[derive(Clone, Debug)]
+pub struct InspectorViewportContext {
+    pub editor_camera: OrbitCamera,
+    pub preview_game_camera: bool,
+    pub active_primary_camera_id: Option<EntityId>,
+    pub parent_global: Option<Mat4>,
+    pub active_in_hierarchy: bool,
+}
+
+impl Default for InspectorViewportContext {
+    fn default() -> Self {
+        Self {
+            editor_camera: OrbitCamera::new_isometric(),
+            preview_game_camera: false,
+            active_primary_camera_id: None,
+            parent_global: None,
+            active_in_hierarchy: true,
+        }
+    }
 }
 
 /// Persistent UI draft state for text fields and deferred high-cost particle-count sliders
@@ -22,6 +46,8 @@ pub struct InspectorUiState {
     pub emitter_count_draft: Option<usize>,
     pub cloth_cols_draft: Option<u32>,
     pub cloth_rows_draft: Option<u32>,
+    pub viewport_ctx: InspectorViewportContext,
+    pub pending_preview_game_camera: Option<bool>,
 }
 
 impl InspectorUiState {
@@ -30,7 +56,7 @@ impl InspectorUiState {
             self.editing_entity = Some(id);
             self.name_draft = bp.name.clone();
             self.new_tag_draft.clear();
-            self.emitter_count_draft = bp.emitter.as_ref().map(|e| e.count);
+            self.emitter_count_draft = bp.particle_volume.as_ref().map(|e| e.count);
             self.cloth_cols_draft = bp.cloth.as_ref().map(|c| c.cols);
             self.cloth_rows_draft = bp.cloth.as_ref().map(|c| c.rows);
         }
@@ -65,6 +91,9 @@ pub fn draw_entity_inspector(
     ui: &mut egui::Ui,
     world: &GameWorld,
     selected_entity: &mut Option<EntityId>,
+    editor_camera: &OrbitCamera,
+    preview_game_camera: &mut bool,
+    active_primary_camera_id: Option<EntityId>,
     ui_state: &mut InspectorUiState,
     commands_out: &mut Vec<(EngineCommand, Option<String>)>,
 ) {
@@ -72,7 +101,7 @@ pub fn draw_entity_inspector(
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
             ui.label("Select an entity in Hierarchy or click inside the Viewport.");
-            ui.small("Tip: Use [+ Add Component] to assemble SDF, Emitter, Cloth, MPM, or ForceField nodes.");
+            ui.small("Tip: Use [+ Add Component] to assemble SDF, Emitter, Cloth, MPM, Light, or Camera nodes.");
         });
         return;
     };
@@ -87,6 +116,19 @@ pub fn draw_entity_inspector(
     let world_pos = world
         .hecs_entity(sel_id)
         .and_then(|e| world.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0.transform_point3(Vec3::ZERO)));
+    let parent_global = bp.parent.and_then(|pid| {
+        world
+            .hecs_entity(pid)
+            .and_then(|pe| world.ecs.get::<&GlobalTransform>(pe).ok().map(|g| g.0))
+    });
+    ui_state.viewport_ctx = InspectorViewportContext {
+        editor_camera: editor_camera.clone(),
+        preview_game_camera: *preview_game_camera,
+        active_primary_camera_id,
+        parent_global,
+        active_in_hierarchy,
+    };
+    ui_state.pending_preview_game_camera = None;
 
     egui::ScrollArea::vertical()
         .id_salt("entity_inspector_scroll")
@@ -157,13 +199,8 @@ pub fn draw_entity_inspector(
                                 dup.id = None;
                                 dup.name = format!("{}_Copy", bp.name);
                                 dup.transform.pos[0] += 0.35;
-                                if let Some(ref mut s) = dup.solid {
-                                    s.pos = dup.transform.pos;
-                                    s.kind_id = (world.entity_count() as u16 + 15).min(60000);
-                                }
-                                if let Some(ref mut em) = dup.emitter {
-                                    em.center = dup.transform.pos;
-                                    em.kind_id = (world.entity_count() as u16 + 15).min(60000);
+                                if let Some(ref mut m) = dup.material {
+                                    m.outline_group_id = (world.entity_count() as u16 + 15).min(60000);
                                 }
                                 commands_out.push((
                                     EngineCommand::SpawnEntity { blueprint: dup },
@@ -373,6 +410,10 @@ pub fn draw_entity_inspector(
                 }
 
                 ui.add_space(4.0);
+            }
+
+            if let Some(next_preview) = ui_state.pending_preview_game_camera.take() {
+                *preview_game_camera = next_preview;
             }
 
             // ── 3. [+ Add Component] Menu ──

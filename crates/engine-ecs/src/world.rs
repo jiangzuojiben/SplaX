@@ -1,4 +1,5 @@
 use crate::components::*;
+use crate::registry::ComponentData;
 use glam::Mat4;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -27,7 +28,7 @@ fn default_active_true() -> bool {
     true
 }
 
-/// Complete serializable blueprint for spawning/cloning/patching an ECS entity.
+/// Complete serializable blueprint for spawning/cloning/patching an ECS entity using orthogonal components.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct EntityBlueprint {
     #[serde(default)]
@@ -41,16 +42,57 @@ pub struct EntityBlueprint {
     pub transform: Transform,
     #[serde(default)]
     pub parent: Option<EntityId>,
-    #[serde(default)]
-    pub solid: Option<engine_splat::scene_script::SolidNode>,
-    #[serde(default)]
-    pub emitter: Option<engine_splat::scene_script::ParticleVolume>,
-    #[serde(default)]
-    pub mpm_body: Option<MpmBodyComp>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splat_asset: Option<SplatAssetRefComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sdf: Option<ProceduralSdfComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub csg_group: Option<CsgGroupComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub particle_volume: Option<ParticleVolumeComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cloth: Option<ClothSheetComp>,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material: Option<PixelMaterialComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim: Option<ProceduralAnimComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mpm_body: Option<MpmBodyComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub force_field: Option<ForceFieldComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directional_light: Option<DirectionalLightComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub camera: Option<CameraComp>,
+    /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
+    /// either concise tagged `components: [...]` or flat typed fields interchangeably).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub components: Vec<ComponentData>,
+}
+
+impl Default for EntityBlueprint {
+    fn default() -> Self {
+        Self {
+            id: None,
+            name: "Entity".to_string(),
+            active: true,
+            tags: Vec::new(),
+            transform: Transform::default(),
+            parent: None,
+            splat_asset: None,
+            sdf: None,
+            csg_group: None,
+            particle_volume: None,
+            cloth: None,
+            material: None,
+            anim: None,
+            mpm_body: None,
+            force_field: None,
+            directional_light: None,
+            camera: None,
+            components: Vec::new(),
+        }
+    }
 }
 
 /// Partial update patch applied to an existing entity (used by CLI `entity patch` & Inspector).
@@ -61,11 +103,17 @@ pub struct EntityPatch {
     pub tags: Option<Vec<String>>,
     pub transform: Option<Transform>,
     pub parent: Option<Option<EntityId>>,
-    pub solid: Option<Option<engine_splat::scene_script::SolidNode>>,
-    pub emitter: Option<Option<engine_splat::scene_script::ParticleVolume>>,
-    pub mpm_body: Option<Option<MpmBodyComp>>,
+    pub splat_asset: Option<Option<SplatAssetRefComp>>,
+    pub sdf: Option<Option<ProceduralSdfComp>>,
+    pub csg_group: Option<Option<CsgGroupComp>>,
+    pub particle_volume: Option<Option<ParticleVolumeComp>>,
     pub cloth: Option<Option<ClothSheetComp>>,
+    pub material: Option<Option<PixelMaterialComp>>,
+    pub anim: Option<Option<ProceduralAnimComp>>,
+    pub mpm_body: Option<Option<MpmBodyComp>>,
     pub force_field: Option<Option<ForceFieldComp>>,
+    pub directional_light: Option<Option<DirectionalLightComp>>,
+    pub camera: Option<Option<CameraComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -83,7 +131,7 @@ pub struct EntitySummary {
 }
 
 /// Authoritative `hecs`-backed ECS world with stable persistent `EntityId` mapping,
-/// hierarchy transform propagation, and O(N) lossless Edit<->Play snapshot cloning.
+/// hierarchy transform & activation propagation, and O(N) lossless Edit<->Play snapshot cloning.
 pub struct GameWorld {
     pub meta: SceneMeta,
     pub ecs: hecs::World,
@@ -128,6 +176,10 @@ impl GameWorld {
     }
 
     fn spawn_blueprint_deferred(&mut self, mut bp: EntityBlueprint) -> EntityId {
+        if !bp.components.is_empty() {
+            let dyn_comps = std::mem::take(&mut bp.components);
+            bp.apply_components(dyn_comps);
+        }
         let id = match bp.id {
             Some(existing) if !self.id_to_entity.contains_key(&existing) => {
                 self.next_id = self.next_id.max(existing.0.saturating_add(1));
@@ -154,20 +206,38 @@ impl GameWorld {
         if let Some(p) = bp.parent {
             let _ = self.ecs.insert_one(e, Parent(p));
         }
-        if let Some(solid) = bp.solid {
-            let _ = self.ecs.insert_one(e, SdfSolidComp(solid));
+        if let Some(sa) = bp.splat_asset {
+            let _ = self.ecs.insert_one(e, sa);
         }
-        if let Some(emitter) = bp.emitter {
-            let _ = self.ecs.insert_one(e, ParticleEmitterComp(emitter));
+        if let Some(sdf) = bp.sdf {
+            let _ = self.ecs.insert_one(e, sdf);
         }
-        if let Some(mpm) = bp.mpm_body {
-            let _ = self.ecs.insert_one(e, mpm);
+        if let Some(cg) = bp.csg_group {
+            let _ = self.ecs.insert_one(e, cg);
+        }
+        if let Some(pv) = bp.particle_volume {
+            let _ = self.ecs.insert_one(e, pv);
         }
         if let Some(cloth) = bp.cloth {
             let _ = self.ecs.insert_one(e, cloth);
         }
+        if let Some(mat) = bp.material {
+            let _ = self.ecs.insert_one(e, mat);
+        }
+        if let Some(anim) = bp.anim {
+            let _ = self.ecs.insert_one(e, anim);
+        }
+        if let Some(mpm) = bp.mpm_body {
+            let _ = self.ecs.insert_one(e, mpm);
+        }
         if let Some(ff) = bp.force_field {
             let _ = self.ecs.insert_one(e, ff);
+        }
+        if let Some(dl) = bp.directional_light {
+            let _ = self.ecs.insert_one(e, dl);
+        }
+        if let Some(cam) = bp.camera {
+            let _ = self.ecs.insert_one(e, cam);
         }
 
         self.id_to_entity.insert(id, e);
@@ -181,7 +251,6 @@ impl GameWorld {
             let _ = self.ecs.despawn(e);
         }
         self.order.retain(|x| *x != id);
-        // Clean up orphaned Parent references pointing to the deleted entity
         let orphans: Vec<hecs::Entity> = self
             .order
             .iter()
@@ -212,82 +281,29 @@ impl GameWorld {
         }
         if let Some(tr) = patch.transform {
             let _ = self.ecs.insert_one(e, tr);
-            // Keep SdfSolidComp position/rotation/scale synchronized when transform is patched
-            if let Ok(mut solid) = self.ecs.get::<&mut SdfSolidComp>(e) {
-                solid.0.pos = tr.pos;
-                solid.0.rot_deg = tr.rot_deg;
-                solid.0.scale = tr.scale;
-            }
-            if let Ok(mut em) = self.ecs.get::<&mut ParticleEmitterComp>(e) {
-                em.0.center = tr.pos;
-            }
         }
         if let Some(parent_opt) = patch.parent {
             match parent_opt {
-                Some(p) if p != id => {
+                Some(p) if p != id && !self.is_same_or_descendant(p, id) => {
                     let _ = self.ecs.insert_one(e, Parent(p));
                 }
-                _ => {
+                None => {
                     let _ = self.ecs.remove_one::<Parent>(e);
                 }
+                _ => {}
             }
         }
-        if let Some(solid_opt) = patch.solid {
-            match solid_opt {
-                Some(s) => {
-                    let tr = Transform {
-                        pos: s.pos,
-                        rot_deg: s.rot_deg,
-                        scale: s.scale,
-                    };
-                    let _ = self.ecs.insert_one(e, tr);
-                    let _ = self.ecs.insert_one(e, SdfSolidComp(s));
-                }
-                None => {
-                    let _ = self.ecs.remove_one::<SdfSolidComp>(e);
-                }
-            }
-        }
-        if let Some(em_opt) = patch.emitter {
-            match em_opt {
-                Some(em) => {
-                    let _ = self.ecs.insert_one(e, ParticleEmitterComp(em));
-                }
-                None => {
-                    let _ = self.ecs.remove_one::<ParticleEmitterComp>(e);
-                }
-            }
-        }
-        if let Some(mpm_opt) = patch.mpm_body {
-            match mpm_opt {
-                Some(mpm) => {
-                    let _ = self.ecs.insert_one(e, mpm);
-                }
-                None => {
-                    let _ = self.ecs.remove_one::<MpmBodyComp>(e);
-                }
-            }
-        }
-        if let Some(cloth_opt) = patch.cloth {
-            match cloth_opt {
-                Some(c) => {
-                    let _ = self.ecs.insert_one(e, c);
-                }
-                None => {
-                    let _ = self.ecs.remove_one::<ClothSheetComp>(e);
-                }
-            }
-        }
-        if let Some(ff_opt) = patch.force_field {
-            match ff_opt {
-                Some(ff) => {
-                    let _ = self.ecs.insert_one(e, ff);
-                }
-                None => {
-                    let _ = self.ecs.remove_one::<ForceFieldComp>(e);
-                }
-            }
-        }
+        apply_opt_comp(&mut self.ecs, e, patch.splat_asset);
+        apply_opt_comp(&mut self.ecs, e, patch.sdf);
+        apply_opt_comp(&mut self.ecs, e, patch.csg_group);
+        apply_opt_comp(&mut self.ecs, e, patch.particle_volume);
+        apply_opt_comp(&mut self.ecs, e, patch.cloth);
+        apply_opt_comp(&mut self.ecs, e, patch.material);
+        apply_opt_comp(&mut self.ecs, e, patch.anim);
+        apply_opt_comp(&mut self.ecs, e, patch.mpm_body);
+        apply_opt_comp(&mut self.ecs, e, patch.force_field);
+        apply_opt_comp(&mut self.ecs, e, patch.directional_light);
+        apply_opt_comp(&mut self.ecs, e, patch.camera);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -300,11 +316,21 @@ impl GameWorld {
         let tags = self.ecs.get::<&Tags>(e).map(|t| t.0.clone()).unwrap_or_default();
         let transform = self.ecs.get::<&Transform>(e).map(|t| *t).unwrap_or_default();
         let parent = self.ecs.get::<&Parent>(e).ok().map(|p| p.0);
-        let solid = self.ecs.get::<&SdfSolidComp>(e).ok().map(|s| s.0.clone());
-        let emitter = self.ecs.get::<&ParticleEmitterComp>(e).ok().map(|em| em.0.clone());
-        let mpm_body = self.ecs.get::<&MpmBodyComp>(e).ok().map(|m| (*m).clone());
+        let splat_asset = self.ecs.get::<&SplatAssetRefComp>(e).ok().map(|c| (*c).clone());
+        let sdf = self.ecs.get::<&ProceduralSdfComp>(e).ok().map(|c| (*c).clone());
+        let csg_group = self.ecs.get::<&CsgGroupComp>(e).ok().map(|c| (*c).clone());
+        let particle_volume = self.ecs.get::<&ParticleVolumeComp>(e).ok().map(|c| (*c).clone());
         let cloth = self.ecs.get::<&ClothSheetComp>(e).ok().map(|c| (*c).clone());
-        let force_field = self.ecs.get::<&ForceFieldComp>(e).ok().map(|f| (*f).clone());
+        let material = self.ecs.get::<&PixelMaterialComp>(e).ok().map(|c| (*c).clone());
+        let anim = self.ecs.get::<&ProceduralAnimComp>(e).ok().map(|c| *c);
+        let mpm_body = self.ecs.get::<&MpmBodyComp>(e).ok().map(|c| (*c).clone());
+        let force_field = self.ecs.get::<&ForceFieldComp>(e).ok().map(|c| (*c).clone());
+        let directional_light = self
+            .ecs
+            .get::<&DirectionalLightComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let camera = self.ecs.get::<&CameraComp>(e).ok().map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -313,11 +339,18 @@ impl GameWorld {
             tags,
             transform,
             parent,
-            solid,
-            emitter,
-            mpm_body,
+            splat_asset,
+            sdf,
+            csg_group,
+            particle_volume,
             cloth,
+            material,
+            anim,
+            mpm_body,
             force_field,
+            directional_light,
+            camera,
+            components: Vec::new(),
         })
     }
 
@@ -340,6 +373,20 @@ impl GameWorld {
             .get(&id)
             .and_then(|&e| self.ecs.get::<&Children>(e).ok().map(|c| c.0.clone()))
             .unwrap_or_default()
+    }
+
+    pub fn parent_of(&self, id: EntityId) -> Option<EntityId> {
+        self.id_to_entity
+            .get(&id)
+            .and_then(|&e| self.ecs.get::<&Parent>(e).ok().map(|p| p.0))
+    }
+
+    /// Returns true if this entity's direct parent is a `CsgGroupComp` container.
+    pub fn has_csg_group_parent(&self, id: EntityId) -> bool {
+        self.parent_of(id)
+            .and_then(|pid| self.hecs_entity(pid))
+            .map(|pe| self.ecs.get::<&CsgGroupComp>(pe).is_ok())
+            .unwrap_or(false)
     }
 
     /// Returns true if `candidate` is `ancestor` itself or any descendant of `ancestor` (cycle guard).
@@ -391,25 +438,40 @@ impl GameWorld {
     pub fn entity_summary(&self, id: EntityId) -> Option<EntitySummary> {
         let bp = self.export_blueprint(id)?;
         let mut components = vec!["Transform".to_string()];
-        let mut kind_id = None;
-        if let Some(ref s) = bp.solid {
-            components.push("SdfSolid".to_string());
-            kind_id = Some(s.kind_id);
+        if bp.splat_asset.is_some() {
+            components.push("SplatAsset".to_string());
         }
-        if let Some(ref em) = bp.emitter {
-            components.push("ParticleEmitter".to_string());
-            kind_id = kind_id.or(Some(em.kind_id));
+        if bp.csg_group.is_some() {
+            components.push("CsgGroup".to_string());
+        }
+        if bp.sdf.is_some() {
+            components.push("ProceduralSdf".to_string());
+        }
+        if bp.particle_volume.is_some() {
+            components.push("ParticleVolume".to_string());
+        }
+        if bp.cloth.is_some() {
+            components.push("ClothSheet".to_string());
+        }
+        if bp.material.is_some() {
+            components.push("PixelMaterial".to_string());
+        }
+        if bp.anim.is_some() {
+            components.push("ProceduralAnim".to_string());
         }
         if let Some(ref m) = bp.mpm_body {
             components.push(format!("MpmBody({:?})", m.material));
         }
-        if let Some(ref c) = bp.cloth {
-            components.push("ClothSheet".to_string());
-            kind_id = kind_id.or(Some(c.kind_id));
-        }
         if bp.force_field.is_some() {
             components.push("ForceField".to_string());
         }
+        if bp.directional_light.is_some() {
+            components.push("DirectionalLight".to_string());
+        }
+        if bp.camera.is_some() {
+            components.push("Camera".to_string());
+        }
+        let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
         Some(EntitySummary {
             id,
@@ -513,6 +575,19 @@ impl GameWorld {
     }
 }
 
+fn apply_opt_comp<T: hecs::Component>(ecs: &mut hecs::World, e: hecs::Entity, opt: Option<Option<T>>) {
+    if let Some(inner) = opt {
+        match inner {
+            Some(val) => {
+                let _ = ecs.insert_one(e, val);
+            }
+            None => {
+                let _ = ecs.remove_one::<T>(e);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -522,36 +597,23 @@ mod tests {
     fn hierarchy_propagates_global_transform_and_snapshot_is_lossless() {
         let mut world = GameWorld::default();
         let parent = world.spawn_blueprint(EntityBlueprint {
-            id: None,
             name: "Parent".into(),
-            active: true,
             tags: vec!["root".into()],
             transform: Transform {
                 pos: [2.0, 0.0, 0.0],
                 ..Default::default()
             },
-            parent: None,
-            solid: None,
-            emitter: None,
-            mpm_body: None,
-            cloth: None,
-            force_field: None,
+            ..Default::default()
         });
         let child = world.spawn_blueprint(EntityBlueprint {
-            id: None,
             name: "Child".into(),
-            active: true,
             tags: vec!["prop".into()],
             transform: Transform {
                 pos: [0.0, 3.0, 0.0],
                 ..Default::default()
             },
             parent: Some(parent),
-            solid: None,
-            emitter: None,
-            mpm_body: None,
-            cloth: None,
-            force_field: None,
+            ..Default::default()
         });
 
         let ce = world.hecs_entity(child).unwrap();
@@ -559,7 +621,6 @@ mod tests {
         let world_pos = g.transform_point3(Vec3::ZERO);
         assert!((world_pos - Vec3::new(2.0, 3.0, 0.0)).length() < 1e-5);
 
-        // Disabling parent cascades effective_active to child while preserving child.active == true
         world
             .patch_entity(
                 parent,
@@ -574,7 +635,6 @@ mod tests {
         assert!(world.is_self_active(child));
         assert!(!world.is_effective_active(child));
 
-        // Re-enabling parent restores child automatically
         world
             .patch_entity(
                 parent,
@@ -586,7 +646,6 @@ mod tests {
             .unwrap();
         assert!(world.is_effective_active(child));
 
-        // Snapshot clone + mutate play copy without affecting edit world
         let mut play = world.clone_snapshot();
         play.patch_entity(
             child,
@@ -601,5 +660,56 @@ mod tests {
         .unwrap();
         assert_eq!(world.export_blueprint(child).unwrap().transform.pos, [0.0, 3.0, 0.0]);
         assert_eq!(play.export_blueprint(child).unwrap().transform.pos, [10.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn dynamic_component_registry_and_tagged_components_roundtrip() {
+        use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
+
+        assert_eq!(COMPONENT_REGISTRY.len(), 11);
+        for meta in COMPONENT_REGISTRY {
+            let def = ComponentData::default_for(meta.kind);
+            assert_eq!(def.kind(), meta.kind);
+            assert_eq!(component_meta(meta.kind).type_id, meta.type_id);
+            // Verify exact serde_json tag parity + deserialize roundtrip for every registered component!
+            let val = serde_json::to_value(&def).expect("serialize ComponentData");
+            assert_eq!(
+                val["type"].as_str(),
+                Some(meta.type_id),
+                "COMPONENT_REGISTRY type_id must match ComponentData serde tag for {:?}",
+                meta.kind
+            );
+            let rt: ComponentData =
+                serde_json::from_value(val).expect("deserialize ComponentData");
+            assert_eq!(rt.kind(), meta.kind);
+        }
+
+        // Verify JSON roundtrip of an EntityBlueprint authored with tagged `components: [...]`
+        let bp_json = serde_json::json!({
+            "name": "TaggedLightCam",
+            "components": [
+                { "type": "directional_light", "intensity": 1.1, "ambient": 0.28 },
+                { "type": "camera", "fov_y_deg": 45.0, "is_primary": true }
+            ]
+        });
+        let bp_parsed: EntityBlueprint =
+            serde_json::from_value(bp_json).expect("parse tagged EntityBlueprint");
+        let mut world = GameWorld::new(SceneMeta::default());
+        let id = world.spawn_blueprint(bp_parsed);
+        let exported = world.export_blueprint(id).unwrap();
+        assert!(exported.directional_light.is_some());
+        assert!(exported.camera.is_some());
+        assert!((exported.directional_light.as_ref().unwrap().intensity - 1.1).abs() < 1e-4);
+        assert!((exported.camera.as_ref().unwrap().fov_y_deg - 45.0).abs() < 1e-4);
+        let comps = exported.to_components();
+        assert_eq!(comps.len(), 2);
+        assert!(comps.iter().any(|c| c.kind() == ComponentKind::DirectionalLight));
+        assert!(comps.iter().any(|c| c.kind() == ComponentKind::Camera));
+
+        // Dynamic remove_component via EntityPatch
+        world
+            .patch_entity(id, EntityPatch::remove_component(ComponentKind::Camera))
+            .unwrap();
+        assert!(world.export_blueprint(id).unwrap().camera.is_none());
     }
 }

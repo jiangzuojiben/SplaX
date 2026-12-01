@@ -1,0 +1,280 @@
+use crate::components::*;
+use crate::world::{EntityBlueprint, EntityPatch};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Canonical enum of every attachable ECS component type registered in CodeClaw Engine.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ComponentKind {
+    SplatAssetRef,
+    ProceduralSdf,
+    CsgGroup,
+    ParticleVolume,
+    ClothSheet,
+    PixelMaterial,
+    ProceduralAnim,
+    MpmBody,
+    ForceField,
+    DirectionalLight,
+    Camera,
+}
+
+/// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
+#[derive(Copy, Clone, Debug)]
+pub struct ComponentMeta {
+    pub kind: ComponentKind,
+    pub type_id: &'static str,
+    pub display_name: &'static str,
+    pub icon: &'static str,
+    /// True if editing this component requires re-assembling geometry/physics assets (false = zero-rebake).
+    pub triggers_asset_rebuild: bool,
+}
+
+/// Tagged dynamic component payload enabling extensible scene serialization and uniform reflection.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ComponentData {
+    SplatAssetRef(SplatAssetRefComp),
+    ProceduralSdf(ProceduralSdfComp),
+    CsgGroup(CsgGroupComp),
+    ParticleVolume(ParticleVolumeComp),
+    ClothSheet(ClothSheetComp),
+    PixelMaterial(PixelMaterialComp),
+    ProceduralAnim(ProceduralAnimComp),
+    MpmBody(MpmBodyComp),
+    ForceField(ForceFieldComp),
+    DirectionalLight(DirectionalLightComp),
+    Camera(CameraComp),
+}
+
+impl ComponentData {
+    pub fn kind(&self) -> ComponentKind {
+        match self {
+            ComponentData::SplatAssetRef(_) => ComponentKind::SplatAssetRef,
+            ComponentData::ProceduralSdf(_) => ComponentKind::ProceduralSdf,
+            ComponentData::CsgGroup(_) => ComponentKind::CsgGroup,
+            ComponentData::ParticleVolume(_) => ComponentKind::ParticleVolume,
+            ComponentData::ClothSheet(_) => ComponentKind::ClothSheet,
+            ComponentData::PixelMaterial(_) => ComponentKind::PixelMaterial,
+            ComponentData::ProceduralAnim(_) => ComponentKind::ProceduralAnim,
+            ComponentData::MpmBody(_) => ComponentKind::MpmBody,
+            ComponentData::ForceField(_) => ComponentKind::ForceField,
+            ComponentData::DirectionalLight(_) => ComponentKind::DirectionalLight,
+            ComponentData::Camera(_) => ComponentKind::Camera,
+        }
+    }
+
+    pub fn default_for(kind: ComponentKind) -> Self {
+        match kind {
+            ComponentKind::SplatAssetRef => ComponentData::SplatAssetRef(SplatAssetRefComp::default()),
+            ComponentKind::ProceduralSdf => ComponentData::ProceduralSdf(ProceduralSdfComp::default()),
+            ComponentKind::CsgGroup => ComponentData::CsgGroup(CsgGroupComp::default()),
+            ComponentKind::ParticleVolume => ComponentData::ParticleVolume(ParticleVolumeComp::default()),
+            ComponentKind::ClothSheet => ComponentData::ClothSheet(ClothSheetComp::default()),
+            ComponentKind::PixelMaterial => ComponentData::PixelMaterial(PixelMaterialComp::default()),
+            ComponentKind::ProceduralAnim => ComponentData::ProceduralAnim(ProceduralAnimComp::default()),
+            ComponentKind::MpmBody => ComponentData::MpmBody(MpmBodyComp::default()),
+            ComponentKind::ForceField => ComponentData::ForceField(ForceFieldComp {
+                kind: ForceFieldKind::Wind,
+                strength: 6.0,
+                radius: 4.0,
+                direction: [1.0, 0.0, 0.0],
+                enabled: true,
+            }),
+            ComponentKind::DirectionalLight => {
+                ComponentData::DirectionalLight(DirectionalLightComp::default())
+            }
+            ComponentKind::Camera => ComponentData::Camera(CameraComp::default()),
+        }
+    }
+}
+
+/// Central static component registry providing single-source-of-truth reflection across ECS, CLI, and Editor.
+/// `type_id` matches the canonical `ComponentData` serde `"type"` tag verbatim.
+pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
+    ComponentMeta {
+        kind: ComponentKind::SplatAssetRef,
+        type_id: "splat_asset_ref",
+        display_name: "Splat Asset",
+        icon: "📦",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::ProceduralSdf,
+        type_id: "procedural_sdf",
+        display_name: "Procedural SDF",
+        icon: "◆",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::CsgGroup,
+        type_id: "csg_group",
+        display_name: "CSG Group",
+        icon: "🧩",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::ParticleVolume,
+        type_id: "particle_volume",
+        display_name: "Particle Volume",
+        icon: "✦",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::ClothSheet,
+        type_id: "cloth_sheet",
+        display_name: "Cloth Sheet",
+        icon: "⚑",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::PixelMaterial,
+        type_id: "pixel_material",
+        display_name: "Pixel Material",
+        icon: "🎨",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::ProceduralAnim,
+        type_id: "procedural_anim",
+        display_name: "Procedural Anim",
+        icon: "✨",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::MpmBody,
+        type_id: "mpm_body",
+        display_name: "MPM Physics Body",
+        icon: "⚛",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::ForceField,
+        type_id: "force_field",
+        display_name: "Force Field",
+        icon: "〰",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::DirectionalLight,
+        type_id: "directional_light",
+        display_name: "Directional Light",
+        icon: "☀",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::Camera,
+        type_id: "camera",
+        display_name: "Camera",
+        icon: "📷",
+        triggers_asset_rebuild: false,
+    },
+];
+
+pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
+    COMPONENT_REGISTRY
+        .iter()
+        .find(|m| m.kind == kind)
+        .expect("every ComponentKind must be registered in COMPONENT_REGISTRY")
+}
+
+impl EntityBlueprint {
+    /// Export all attached components as a clean tagged `Vec<ComponentData>`.
+    pub fn to_components(&self) -> Vec<ComponentData> {
+        let mut out = Vec::new();
+        if let Some(ref c) = self.splat_asset {
+            out.push(ComponentData::SplatAssetRef(c.clone()));
+        }
+        if let Some(ref c) = self.sdf {
+            out.push(ComponentData::ProceduralSdf(c.clone()));
+        }
+        if let Some(ref c) = self.csg_group {
+            out.push(ComponentData::CsgGroup(c.clone()));
+        }
+        if let Some(ref c) = self.particle_volume {
+            out.push(ComponentData::ParticleVolume(c.clone()));
+        }
+        if let Some(ref c) = self.cloth {
+            out.push(ComponentData::ClothSheet(c.clone()));
+        }
+        if let Some(ref c) = self.material {
+            out.push(ComponentData::PixelMaterial(c.clone()));
+        }
+        if let Some(c) = self.anim {
+            out.push(ComponentData::ProceduralAnim(c));
+        }
+        if let Some(ref c) = self.mpm_body {
+            out.push(ComponentData::MpmBody(c.clone()));
+        }
+        if let Some(ref c) = self.force_field {
+            out.push(ComponentData::ForceField(c.clone()));
+        }
+        if let Some(ref c) = self.directional_light {
+            out.push(ComponentData::DirectionalLight(c.clone()));
+        }
+        if let Some(ref c) = self.camera {
+            out.push(ComponentData::Camera(c.clone()));
+        }
+        out
+    }
+
+    /// Apply a list of tagged `ComponentData` items onto this blueprint (used for dynamic scene loading).
+    pub fn apply_components(&mut self, comps: impl IntoIterator<Item = ComponentData>) {
+        for c in comps {
+            match c {
+                ComponentData::SplatAssetRef(v) => self.splat_asset = Some(v),
+                ComponentData::ProceduralSdf(v) => self.sdf = Some(v),
+                ComponentData::CsgGroup(v) => self.csg_group = Some(v),
+                ComponentData::ParticleVolume(v) => self.particle_volume = Some(v),
+                ComponentData::ClothSheet(v) => self.cloth = Some(v),
+                ComponentData::PixelMaterial(v) => self.material = Some(v),
+                ComponentData::ProceduralAnim(v) => self.anim = Some(v),
+                ComponentData::MpmBody(v) => self.mpm_body = Some(v),
+                ComponentData::ForceField(v) => self.force_field = Some(v),
+                ComponentData::DirectionalLight(v) => self.directional_light = Some(v),
+                ComponentData::Camera(v) => self.camera = Some(v),
+            }
+        }
+    }
+}
+
+impl EntityPatch {
+    /// Construct an `EntityPatch` that sets one component dynamically via `ComponentData`.
+    pub fn set_component(data: ComponentData) -> Self {
+        let mut p = Self::default();
+        match data {
+            ComponentData::SplatAssetRef(v) => p.splat_asset = Some(Some(v)),
+            ComponentData::ProceduralSdf(v) => p.sdf = Some(Some(v)),
+            ComponentData::CsgGroup(v) => p.csg_group = Some(Some(v)),
+            ComponentData::ParticleVolume(v) => p.particle_volume = Some(Some(v)),
+            ComponentData::ClothSheet(v) => p.cloth = Some(Some(v)),
+            ComponentData::PixelMaterial(v) => p.material = Some(Some(v)),
+            ComponentData::ProceduralAnim(v) => p.anim = Some(Some(v)),
+            ComponentData::MpmBody(v) => p.mpm_body = Some(Some(v)),
+            ComponentData::ForceField(v) => p.force_field = Some(Some(v)),
+            ComponentData::DirectionalLight(v) => p.directional_light = Some(Some(v)),
+            ComponentData::Camera(v) => p.camera = Some(Some(v)),
+        }
+        p
+    }
+
+    /// Construct an `EntityPatch` that removes one component dynamically via `ComponentKind`.
+    pub fn remove_component(kind: ComponentKind) -> Self {
+        let mut p = Self::default();
+        match kind {
+            ComponentKind::SplatAssetRef => p.splat_asset = Some(None),
+            ComponentKind::ProceduralSdf => p.sdf = Some(None),
+            ComponentKind::CsgGroup => p.csg_group = Some(None),
+            ComponentKind::ParticleVolume => p.particle_volume = Some(None),
+            ComponentKind::ClothSheet => p.cloth = Some(None),
+            ComponentKind::PixelMaterial => p.material = Some(None),
+            ComponentKind::ProceduralAnim => p.anim = Some(None),
+            ComponentKind::MpmBody => p.mpm_body = Some(None),
+            ComponentKind::ForceField => p.force_field = Some(None),
+            ComponentKind::DirectionalLight => p.directional_light = Some(None),
+            ComponentKind::Camera => p.camera = Some(None),
+        }
+        p
+    }
+}

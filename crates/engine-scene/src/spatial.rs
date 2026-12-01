@@ -233,6 +233,71 @@ pub fn query_splats_aabb(world_buf: &WorldBuffer, min: Vec3, max: Vec3) -> AabbQ
     }
 }
 
+/// Instanced world-space AABB query over local-space splats + GPU instances (respecting Active & model matrix).
+pub fn query_splats_aabb_instanced(
+    splats: &[engine_splat::types::SplatGpu],
+    instances: &[engine_splat::types::GpuInstance],
+    splat_instance_ids: &[u32],
+    min: Vec3,
+    max: Vec3,
+) -> AabbQueryResult {
+    let bmin = min.min(max);
+    let bmax = min.max(max);
+    let mut count = 0usize;
+    let mut sum = Vec3::ZERO;
+    let mut kind_counts: BTreeMap<u16, usize> = BTreeMap::new();
+
+    for (idx, s) in splats.iter().enumerate() {
+        let mut opacity = s.pos_density[3];
+        let mut p = s.position();
+        let (mut kind, _, _) = unpack_kind_footprint(s.cov1_kind[3]);
+        if let Some(&inst_idx) = splat_instance_ids.get(idx) {
+            if let Some(inst) = instances.get(inst_idx as usize) {
+                if !inst.is_active() {
+                    continue;
+                }
+                if (inst.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_MAT_OVERRIDE) != 0
+                {
+                    opacity = (opacity * inst.tint_material[3]).clamp(0.0, 1.0);
+                    kind = (inst.entity_id_flags[3] & 0xFFFF) as u16;
+                }
+                if !inst.is_world_space_live() {
+                    let m = glam::Mat4::from_cols_array_2d(&inst.model);
+                    p = m.transform_point3(p);
+                }
+            }
+        }
+        if opacity <= 0.001 {
+            continue;
+        }
+        if p.x >= bmin.x
+            && p.x <= bmax.x
+            && p.y >= bmin.y
+            && p.y <= bmax.y
+            && p.z >= bmin.z
+            && p.z <= bmax.z
+        {
+            count += 1;
+            sum += p;
+            *kind_counts.entry(kind).or_insert(0) += 1;
+        }
+    }
+
+    let centroid = if count > 0 {
+        (sum / count as f32).to_array()
+    } else {
+        ((bmin + bmax) * 0.5).to_array()
+    };
+
+    AabbQueryResult {
+        min: bmin.to_array(),
+        max: bmax.to_array(),
+        splat_count: count,
+        centroid,
+        kind_counts,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -248,63 +313,36 @@ mod tests {
 
     #[test]
     fn parented_sdf_solid_raycasts_at_world_global_transform() {
-        use engine_ecs::components::Transform;
+        use engine_ecs::components::{PixelMaterialComp, ProceduralSdfComp, Transform};
         use engine_ecs::world::{EntityBlueprint, SceneMeta};
-        use engine_splat::scene_script::SolidNode;
         use engine_splat::sdf::SdfShape;
-        use engine_splat::types::{AnimMode, FootprintShape};
 
         let mut world = GameWorld::new(SceneMeta::default());
         let parent = world.spawn_blueprint(EntityBlueprint {
-            id: None,
             name: "Mount".into(),
-            active: true,
-            tags: vec![],
             transform: Transform {
                 pos: [5.0, 0.0, 0.0],
                 ..Default::default()
             },
-            parent: None,
-            solid: None,
-            emitter: None,
-            mpm_body: None,
-            cloth: None,
-            force_field: None,
+            ..Default::default()
         });
         let child = world.spawn_blueprint(EntityBlueprint {
-            id: None,
             name: "MountedOrb".into(),
-            active: true,
-            tags: vec![],
             transform: Transform {
                 pos: [0.0, 2.0, 0.0],
                 ..Default::default()
             },
             parent: Some(parent),
-            solid: Some(SolidNode {
-                name: "MountedOrb".into(),
+            sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.5 },
-                op: CsgOp::Union,
-                pos: [0.0, 2.0, 0.0],
-                rot_deg: [0.0; 3],
-                scale: [1.0; 3],
-                color: [255, 255, 255],
-                ramp_id: 0,
-                kind_id: 7,
-                footprint: FootprintShape::HardDisc,
-                density: 1.0,
-                anisotropy: 0.25,
-                splat_scale: 0.85,
-                jitter: 0.0,
-                color_noise: 0.0,
-                anim_mode: AnimMode::Static,
-                anim_speed: 0.0,
-                anim_range: 0.0,
+                ..Default::default()
             }),
-            emitter: None,
-            mpm_body: None,
-            cloth: None,
-            force_field: None,
+            material: Some(PixelMaterialComp {
+                color: [255, 255, 255],
+                outline_group_id: 7,
+                ..Default::default()
+            }),
+            ..Default::default()
         });
 
         let hit = raycast_world_sdf(&world, Vec3::new(5.0, 5.0, 0.0), Vec3::NEG_Y, 10.0);

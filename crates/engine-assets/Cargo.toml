@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 engine-core.workspace = true
 engine-splat.workspace = true
+engine-ecs.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 serde.workspace = true

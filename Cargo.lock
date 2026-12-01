@@ -979,6 +979,7 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "engine-core",
+ "engine-ecs",
  "engine-splat",
  "glam",
  "ron",
@@ -990,9 +991,9 @@ dependencies = [
 name = "engine-command"
 version = "0.2.0"
 dependencies = [
+ "engine-assets",
  "engine-core",
  "engine-ecs",
- "engine-render",
  "engine-scene",
  "engine-splat",
  "glam",
@@ -1022,6 +1023,7 @@ dependencies = [
  "hecs",
  "schemars",
  "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1064,6 +1066,7 @@ name = "engine-physics-mpm"
 version = "0.2.0"
 dependencies = [
  "bytemuck",
+ "engine-assets",
  "engine-core",
  "engine-ecs",
  "engine-gpu",
@@ -1120,6 +1123,7 @@ dependencies = [
 name = "engine-scene"
 version = "0.2.0"
 dependencies = [
+ "engine-assets",
  "engine-core",
  "engine-ecs",
  "engine-splat",

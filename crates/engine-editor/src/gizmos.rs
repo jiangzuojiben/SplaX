@@ -1,8 +1,9 @@
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
-    ClothPinMode, ClothSheetComp, EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform,
-    MpmBodyComp, MpmMaterialKind, Parent, ParticleEmitterComp, SdfSolidComp, Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
+    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent, ParticleVolumeComp,
+    ProceduralSdfComp, Transform,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
 use engine_splat::sdf::CsgOp;
@@ -73,6 +74,7 @@ impl GizmoSystem {
         world: &GameWorld,
         selected: Option<EntityId>,
         allow_translate_drag: bool,
+        skip_camera_entity: Option<EntityId>,
         commands_out: &mut Vec<(EngineCommand, Option<String>)>,
     ) -> GizmoFrameResult {
         if self.visibility == GizmoVisibility::Off {
@@ -112,10 +114,10 @@ impl GizmoSystem {
             }
 
             // Negative CSG cutters (Subtract / SmoothSubtract): visible wireframe in `All` mode or when selected
-            if let Ok(solid) = world.ecs.get::<&SdfSolidComp>(e) {
-                let is_sub = matches!(solid.0.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. });
+            if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
+                let is_sub = matches!(sdf.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. });
                 if is_sel || (self.visibility == GizmoVisibility::All && is_sub) {
-                    let ext = solid.0.shape.local_half_extents();
+                    let ext = sdf.shape.local_half_extents();
                     let col = if !active {
                         egui::Color32::from_rgba_unmultiplied(140, 145, 160, 130)
                     } else if is_sub {
@@ -132,8 +134,8 @@ impl GizmoSystem {
                 }
             }
 
-            // ParticleEmitter volume box (when selected, or faint in `All` mode)
-            if let Ok(em) = world.ecs.get::<&ParticleEmitterComp>(e) {
+            // ParticleVolume box (when selected, or faint in `All` mode)
+            if let Ok(pv) = world.ecs.get::<&ParticleVolumeComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
                     let col = if is_sel {
                         egui::Color32::from_rgb(80, 240, 255)
@@ -145,7 +147,7 @@ impl GizmoSystem {
                         &painter,
                         &proj,
                         tr_m,
-                        Vec3::from(em.0.half_extents),
+                        Vec3::from(pv.half_extents),
                         col,
                         if is_sel { 1.5 } else { 1.0 },
                     );
@@ -163,6 +165,22 @@ impl GizmoSystem {
             if let Ok(mpm) = world.ecs.get::<&MpmBodyComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
                     draw_mpm_gizmo(&painter, &proj, world_pos, &mpm, is_sel);
+                }
+            }
+
+            // DirectionalLightComp: golden sun disc + parallel light-travel rays along local -Z
+            if let Ok(dl) = world.ecs.get::<&DirectionalLightComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_directional_light_gizmo(&painter, &proj, global, &dl, is_sel, active);
+                }
+            }
+
+            // CameraComp: wireframe frustum pyramid (Perspective) or ortho view box along local -Z
+            if let Ok(cc) = world.ecs.get::<&CameraComp>(e) {
+                if skip_camera_entity != Some(id)
+                    && (is_sel || self.visibility == GizmoVisibility::All)
+                {
+                    draw_camera_frustum_gizmo(&painter, &proj, global, &cc, is_sel, active);
                 }
             }
         }
@@ -608,6 +626,144 @@ fn draw_mpm_gizmo(
             proj.arrow(painter, pos, pos - amp, col, 1.8);
         }
     }
+}
+
+fn draw_directional_light_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    light: &DirectionalLightComp,
+    selected: bool,
+    active: bool,
+) {
+    let origin = global.transform_point3(Vec3::ZERO);
+    let ray_dir = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    let ray_dir = if ray_dir.length_squared() > 1e-4 {
+        ray_dir
+    } else {
+        Vec3::NEG_Y
+    };
+    let right = global.transform_vector3(Vec3::X).normalize_or_zero();
+    let up = global.transform_vector3(Vec3::Y).normalize_or_zero();
+
+    let alpha = if !active || !light.enabled {
+        90
+    } else if selected {
+        255
+    } else {
+        175
+    };
+    let col = egui::Color32::from_rgba_unmultiplied(
+        (light.color[0].clamp(0.25, 1.0) * 255.0).round() as u8,
+        (light.color[1].clamp(0.25, 1.0) * 240.0).round() as u8,
+        (light.color[2].clamp(0.15, 1.0) * 210.0).round() as u8,
+        alpha,
+    );
+    let width = if selected { 2.0 } else { 1.2 };
+
+    if let Some(c2) = proj.project(origin) {
+        painter.circle_stroke(c2, if selected { 7.5 } else { 5.5 }, egui::Stroke::new(width, col));
+    }
+    let ray_len = 1.15;
+    let ring_r = 0.24;
+    proj.arrow(painter, origin, origin + ray_dir * ray_len, col, width);
+    for i in 0..4 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_2;
+        let off = (right * a.cos() + up * a.sin()) * ring_r;
+        proj.arrow(
+            painter,
+            origin + off,
+            origin + off + ray_dir * (ray_len * 0.78),
+            col,
+            width * 0.8,
+        );
+    }
+}
+
+fn draw_camera_frustum_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    cam: &CameraComp,
+    selected: bool,
+    active: bool,
+) {
+    let alpha = if !active {
+        80
+    } else if selected {
+        255
+    } else {
+        155
+    };
+    let col = if cam.is_primary {
+        egui::Color32::from_rgba_unmultiplied(90, 235, 255, alpha)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(185, 200, 225, alpha)
+    };
+    let width = if selected { 1.8 } else { 1.1 };
+
+    let aspect = 16.0 / 10.0;
+    let near_d = 0.28f32;
+    let far_d = 1.35f32;
+    let (nh, fh) = match cam.projection {
+        ProjectionMode::Orthographic => {
+            let h = (cam.ortho_half_height * 0.22).clamp(0.25, 0.9);
+            (h, h)
+        }
+        ProjectionMode::Perspective => {
+            let t = (cam.fov_y_deg.clamp(15.0, 100.0).to_radians() * 0.5).tan();
+            (near_d * t, far_d * t)
+        }
+    };
+    let nw = nh * aspect;
+    let fw = fh * aspect;
+
+    let origin = global.transform_point3(Vec3::ZERO);
+    // Construct an orthonormal unscaled basis via Gram-Schmidt so non-unit / sheared parent scale never distorts the wireframe!
+    let mut fwd = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    if fwd.length_squared() < 1e-4 {
+        fwd = Vec3::NEG_Z;
+    }
+    let mut up = global.transform_vector3(Vec3::Y).normalize_or_zero();
+    let mut right = fwd.cross(up).normalize_or_zero();
+    if right.length_squared() < 1e-4 {
+        right = fwd.cross(Vec3::X).normalize_or_zero();
+    }
+    up = right.cross(fwd).normalize_or_zero();
+    let unscaled = Mat4::from_cols(
+        right.extend(0.0),
+        up.extend(0.0),
+        (-fwd).extend(0.0),
+        origin.extend(1.0),
+    );
+    let corners_n = [
+        unscaled.transform_point3(Vec3::new(-nw, -nh, -near_d)),
+        unscaled.transform_point3(Vec3::new(nw, -nh, -near_d)),
+        unscaled.transform_point3(Vec3::new(nw, nh, -near_d)),
+        unscaled.transform_point3(Vec3::new(-nw, nh, -near_d)),
+    ];
+    let corners_f = [
+        unscaled.transform_point3(Vec3::new(-fw, -fh, -far_d)),
+        unscaled.transform_point3(Vec3::new(fw, -fh, -far_d)),
+        unscaled.transform_point3(Vec3::new(fw, fh, -far_d)),
+        unscaled.transform_point3(Vec3::new(-fw, fh, -far_d)),
+    ];
+
+    let stroke = egui::Stroke::new(width, col);
+    let thin_stroke = egui::Stroke::new(width * 0.75, col);
+    for i in 0..4 {
+        let j = (i + 1) % 4;
+        proj.line(painter, corners_n[i], corners_n[j], stroke);
+        proj.line(painter, corners_f[i], corners_f[j], stroke);
+        proj.line(painter, corners_n[i], corners_f[i], stroke);
+        proj.line(painter, origin, corners_n[i], thin_stroke);
+    }
+    // Up-indicator triangle on top edge of far plane
+    let top_l = unscaled.transform_point3(Vec3::new(-fw * 0.35, fh, -far_d));
+    let top_r = unscaled.transform_point3(Vec3::new(fw * 0.35, fh, -far_d));
+    let top_tip = unscaled.transform_point3(Vec3::new(0.0, fh + fh * 0.35, -far_d));
+    proj.line(painter, top_l, top_tip, stroke);
+    proj.line(painter, top_r, top_tip, stroke);
 }
 
 fn pointer_ray(camera: &OrbitCamera, rect: egui::Rect, pos: egui::Pos2) -> (Vec3, Vec3) {

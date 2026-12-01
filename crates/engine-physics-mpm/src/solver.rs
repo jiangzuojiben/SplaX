@@ -1,7 +1,9 @@
 use crate::builder::{
-    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmBuildOutput, SdfColliderGpu, build_mpm_world,
+    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmBuildOutput, SdfColliderGpu,
+    build_mpm_world_with_assets,
 };
 use bytemuck::{Pod, Zeroable};
+use engine_assets::asset_server::AssetServer;
 use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
 use engine_splat::types::WorldBuffer;
@@ -406,8 +408,26 @@ impl MpmSolver {
         res_override: Option<f32>,
         pool: &mut GpuSplatPool,
     ) -> WorldBuffer {
-        let built = build_mpm_world(world, res_override);
-        pool.upload_rest(device, queue, &built.world_buffer.splats);
+        self.rebuild_from_world_with_assets(device, queue, world, None, res_override, pool)
+    }
+
+    pub fn rebuild_from_world_with_assets(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &GameWorld,
+        assets: Option<&mut AssetServer>,
+        res_override: Option<f32>,
+        pool: &mut GpuSplatPool,
+    ) -> WorldBuffer {
+        let built = build_mpm_world_with_assets(world, assets, res_override);
+        pool.upload_rest_instanced(
+            device,
+            queue,
+            &built.world_buffer.splats,
+            &built.splat_instance_ids,
+            &built.instances,
+        );
         let wb = built.world_buffer.clone();
         self.upload_built(device, queue, built, pool);
         wb

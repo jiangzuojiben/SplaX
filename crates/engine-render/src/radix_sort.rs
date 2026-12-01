@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::camera::OrbitCamera;
-use engine_splat::types::SplatGpu;
+use engine_splat::types::{GpuInstance, SplatGpu};
 use glam::{Mat4, Vec4};
 
 pub const RADIX_BLOCK_SIZE: u32 = 256;
@@ -14,9 +14,11 @@ struct SortParams {
     hist_len: u32,
 }
 
-/// Fast O(N) 12-bit CPU Counting Sort (back-to-front).
+/// Fast O(N) 12-bit CPU Counting Sort (back-to-front), respecting GPU instance transforms and Active flags.
 pub fn cpu_counting_sort_back_to_front(
     splats: &[SplatGpu],
+    instances: &[GpuInstance],
+    splat_instance_ids: &[u32],
     camera: &OrbitCamera,
     virt_w: u32,
     virt_h: u32,
@@ -36,7 +38,19 @@ pub fn cpu_counting_sort_back_to_front(
         if s.pos_density[3] <= 0.001 {
             continue;
         }
-        let p = view * Vec4::new(s.pos_density[0], s.pos_density[1], s.pos_density[2], 1.0);
+        let mut world_p = Vec4::new(s.pos_density[0], s.pos_density[1], s.pos_density[2], 1.0);
+        if let Some(&inst_idx) = splat_instance_ids.get(idx) {
+            if let Some(inst) = instances.get(inst_idx as usize) {
+                if !inst.is_active() {
+                    continue;
+                }
+                if !inst.is_world_space_live() {
+                    let m = Mat4::from_cols_array_2d(&inst.model);
+                    world_p = m * world_p;
+                }
+            }
+        }
+        let p = view * world_p;
         let depth = -p.z;
         if depth <= near || depth >= camera.far {
             continue;

@@ -1,7 +1,7 @@
 use crate::command::{EngineCommand, EngineQuery};
 use engine_core::camera::OrbitCamera;
+use engine_core::render_settings::RenderSettings;
 use engine_ecs::components::MpmBodyComp;
-use engine_render::settings::RenderSettings;
 use engine_scene::scene_doc::SceneDoc;
 use schemars::schema_for;
 

@@ -51,6 +51,7 @@ impl PlayerState {
             surface_config.height,
             initial_scene.as_deref(),
         );
+        host.adopt_primary_camera();
         host.enter_play();
 
         let wake = Arc::new(move || {

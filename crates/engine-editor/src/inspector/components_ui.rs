@@ -1,22 +1,32 @@
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
+use engine_core::camera::ProjectionMode;
+use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
-    ClothPinMode, ClothSheetComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp,
-    MpmMaterialKind, Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId,
+    ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp,
+    PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
-use engine_splat::scene_script::{ParticleVolume, SolidNode};
+use engine_scene::scene_doc::{
+    camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
+};
 use engine_splat::sdf::{CsgOp, SdfShape};
-use engine_splat::types::{AnimMode, FootprintShape};
 use glam::Vec3;
 
 pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
     vec![
         Box::new(TransformInspector),
-        Box::new(SdfSolidInspector),
-        Box::new(ParticleEmitterInspector),
-        Box::new(MpmBodyInspector),
+        Box::new(SplatAssetRefInspector),
+        Box::new(CsgGroupInspector),
+        Box::new(ProceduralSdfInspector),
+        Box::new(ParticleVolumeInspector),
         Box::new(ClothSheetInspector),
+        Box::new(PixelMaterialInspector),
+        Box::new(ProceduralAnimInspector),
+        Box::new(MpmBodyInspector),
         Box::new(ForceFieldInspector),
+        Box::new(DirectionalLightInspector),
+        Box::new(CameraInspector),
     ]
 }
 
@@ -95,51 +105,32 @@ impl ComponentInspector for TransformInspector {
     }
 }
 
-// ─────────────────────────── 2. SDF Solid ───────────────────────────
+// ─────────────────────────── 2. Splat Asset Ref ───────────────────────────
 
-struct SdfSolidInspector;
+struct SplatAssetRefInspector;
 
-impl ComponentInspector for SdfSolidInspector {
+impl ComponentInspector for SplatAssetRefInspector {
     fn type_id(&self) -> &'static str {
-        "sdf_solid"
+        "splat_asset_ref"
     }
     fn title(&self) -> &'static str {
-        "SDF Solid"
+        "Splat Asset Ref"
     }
     fn icon(&self) -> &'static str {
-        "◆"
+        "📦"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.solid.is_some()
+        bp.splat_asset.is_some()
     }
-    fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
         EntityPatch {
-            solid: Some(Some(SolidNode {
-                name: bp.name.clone(),
-                shape: SdfShape::Sphere { radius: 0.45 },
-                op: CsgOp::Union,
-                pos: bp.transform.pos,
-                rot_deg: bp.transform.rot_deg,
-                scale: bp.transform.scale,
-                color: [100, 200, 255],
-                ramp_id: 3,
-                kind_id: next_kind_id,
-                footprint: FootprintShape::HardDisc,
-                density: 0.96,
-                anisotropy: 0.25,
-                splat_scale: 0.88,
-                jitter: 0.25,
-                color_noise: 0.06,
-                anim_mode: AnimMode::Static,
-                anim_speed: 0.0,
-                anim_range: 0.0,
-            })),
+            splat_asset: Some(Some(SplatAssetRefComp::default())),
             ..Default::default()
         }
     }
     fn remove(&self) -> EntityPatch {
         EntityPatch {
-            solid: Some(None),
+            splat_asset: Some(None),
             ..Default::default()
         }
     }
@@ -151,12 +142,155 @@ impl ComponentInspector for SdfSolidInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut s) = bp.solid.clone() else {
+        let Some(mut sa) = bp.splat_asset.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.label(format!("Asset ID: #{}", sa.asset.0));
+        if let Some(ref uri) = sa.source_uri {
+            ui.small(format!("URI: {uri}"));
+        } else {
+            ui.small("No external file attached");
+        }
+        if ui.button("📂 Browse .ply / .splat / .bin...").clicked() {
+            if let Some(p) = rfd::FileDialog::new()
+                .add_filter("Splat Assets", &["ply", "splat", "bin"])
+                .pick_file()
+            {
+                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                sa.source_uri = Some(p.display().to_string());
+                changed = true;
+            }
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    splat_asset: Some(Some(sa)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("sa:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 3. CSG Group ───────────────────────────
+
+struct CsgGroupInspector;
+
+impl ComponentInspector for CsgGroupInspector {
+    fn type_id(&self) -> &'static str {
+        "csg_group"
+    }
+    fn title(&self) -> &'static str {
+        "CSG Sculpt Group"
+    }
+    fn icon(&self) -> &'static str {
+        "🧩"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.csg_group.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            csg_group: Some(Some(CsgGroupComp { resolution: None })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            csg_group: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut cg) = bp.csg_group.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.small("Child ProceduralSdf nodes are jointly CSG-evaluated and cached as one group asset.");
+        let mut has_res = cg.resolution.is_some();
+        if ui.checkbox(&mut has_res, "Custom Resolution Override").changed() {
+            cg.resolution = if has_res { Some(0.11) } else { None };
+            changed = true;
+        }
+        if let Some(ref mut r) = cg.resolution {
+            changed |= ui
+                .add(egui::Slider::new(r, 0.05..=0.28).text("Group Res"))
+                .changed();
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    csg_group: Some(Some(cg)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("csg_group:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 4. Procedural SDF (Pure Geometry) ───────────────────────────
+
+struct ProceduralSdfInspector;
+
+impl ComponentInspector for ProceduralSdfInspector {
+    fn type_id(&self) -> &'static str {
+        "procedural_sdf"
+    }
+    fn title(&self) -> &'static str {
+        "Procedural SDF"
+    }
+    fn icon(&self) -> &'static str {
+        "◆"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.sdf.is_some()
+    }
+    fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+        let mut patch = EntityPatch {
+            sdf: Some(Some(ProceduralSdfComp::default())),
+            ..Default::default()
+        };
+        if bp.material.is_none() {
+            patch.material = Some(Some(PixelMaterialComp {
+                outline_group_id: next_kind_id,
+                ..Default::default()
+            }));
+        }
+        patch
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            sdf: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut s) = bp.sdf.clone() else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
 
-        // Shape variant selector
         let cur_shape_name = sdf_shape_label(&s.shape);
         let cur_ext = s.shape.local_half_extents();
         let approx_r = cur_ext.x.max(cur_ext.y).max(cur_ext.z).max(0.1);
@@ -212,7 +346,6 @@ impl ComponentInspector for SdfSolidInspector {
                 }
             });
 
-        // Shape parameters
         match &mut s.shape {
             SdfShape::Sphere { radius } => {
                 changed |= ui
@@ -279,7 +412,6 @@ impl ComponentInspector for SdfSolidInspector {
             }
         }
 
-        // CSG Operation
         ui.horizontal(|ui| {
             ui.label("CSG:");
             let op_name = csg_op_label(s.op);
@@ -316,32 +448,6 @@ impl ComponentInspector for SdfSolidInspector {
             }
         });
 
-        ui.separator();
-
-        // Appearance & Pixel-GS Baking Style
-        ui.horizontal(|ui| {
-            ui.label("Color:");
-            changed |= ui.color_edit_button_srgb(&mut s.color).changed();
-            ui.label("Ramp:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut s.ramp_id).range(0..=7))
-                .changed();
-            ui.label("Kind:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut s.kind_id).range(0..=65535))
-                .changed();
-        });
-
-        egui::ComboBox::from_id_salt(("solid_fp", id.0))
-            .selected_text(s.footprint.label())
-            .show_ui(ui, |ui| {
-                for fp in FootprintShape::ALL {
-                    changed |= ui
-                        .selectable_value(&mut s.footprint, fp, fp.label())
-                        .changed();
-                }
-            });
-
         changed |= ui
             .add(egui::Slider::new(&mut s.splat_scale, 0.3..=2.0).text("Splat Scale"))
             .changed();
@@ -349,30 +455,16 @@ impl ComponentInspector for SdfSolidInspector {
             .add(egui::Slider::new(&mut s.anisotropy, 0.05..=1.0).text("Anisotropy"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut s.density, 0.05..=1.0).text("Opacity"))
-            .changed();
-        changed |= ui
             .add(egui::Slider::new(&mut s.jitter, 0.0..=1.0).text("Jitter"))
             .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut s.color_noise, 0.0..=0.4).text("Color Noise"))
-            .changed();
-
-        // Procedural Animation
-        ui.collapsing("Procedural Animation", |ui| {
-            changed |= draw_anim_controls(ui, ("solid_anim", id.0), &mut s.anim_mode, &mut s.anim_speed, &mut s.anim_range);
-        });
 
         if changed {
-            s.pos = bp.transform.pos;
-            s.rot_deg = bp.transform.rot_deg;
-            s.scale = bp.transform.scale;
             ComponentEditOut {
                 patch: Some(EntityPatch {
-                    solid: Some(Some(s)),
+                    sdf: Some(Some(s)),
                     ..Default::default()
                 }),
-                coalesce_key: Some(format!("solid:{}", id.0)),
+                coalesce_key: Some(format!("sdf:{}", id.0)),
             }
         } else {
             ComponentEditOut::default()
@@ -380,48 +472,42 @@ impl ComponentInspector for SdfSolidInspector {
     }
 }
 
-// ─────────────────────────── 3. Particle Emitter ───────────────────────────
+// ─────────────────────────── 5. Particle Volume ───────────────────────────
 
-struct ParticleEmitterInspector;
+struct ParticleVolumeInspector;
 
-impl ComponentInspector for ParticleEmitterInspector {
+impl ComponentInspector for ParticleVolumeInspector {
     fn type_id(&self) -> &'static str {
-        "particle_emitter"
+        "particle_volume"
     }
     fn title(&self) -> &'static str {
-        "Particle Emitter"
+        "Particle Volume"
     }
     fn icon(&self) -> &'static str {
         "✦"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.emitter.is_some()
+        bp.particle_volume.is_some()
     }
     fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            emitter: Some(Some(ParticleVolume {
-                name: bp.name.clone(),
-                center: bp.transform.pos,
-                half_extents: [0.5, 0.35, 0.5],
-                count: 250,
-                radius: 0.08,
+        let mut patch = EntityPatch {
+            particle_volume: Some(Some(ParticleVolumeComp::default())),
+            ..Default::default()
+        };
+        if bp.material.is_none() {
+            patch.material = Some(Some(PixelMaterialComp {
                 color: [44, 232, 245],
                 color_alt: Some([0, 153, 219]),
                 ramp_id: 3,
-                kind_id: next_kind_id,
-                footprint: FootprintShape::HardDisc,
-                density: 0.95,
-                anim_mode: AnimMode::Static,
-                anim_speed: 0.0,
-                anim_range: 0.0,
-                seed: 42,
-            })),
-            ..Default::default()
+                outline_group_id: next_kind_id,
+                ..Default::default()
+            }));
         }
+        patch
     }
     fn remove(&self) -> EntityPatch {
         EntityPatch {
-            emitter: Some(None),
+            particle_volume: Some(None),
             ..Default::default()
         }
     }
@@ -433,88 +519,46 @@ impl ComponentInspector for ParticleEmitterInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut em) = bp.emitter.clone() else {
+        let Some(mut pv) = bp.particle_volume.clone() else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
 
         ui.horizontal(|ui| {
             ui.label("Half Ext");
-            changed |= drag_vec3_clamped(ui, &mut em.half_extents, 0.02, 0.02..=6.0);
+            changed |= drag_vec3_clamped(ui, &mut pv.half_extents, 0.02, 0.02..=6.0);
         });
 
         // Deferred particle count slider — commits & rebakes ONLY on drag release / focus loss!
-        let count_draft = ui_state.emitter_count_draft.get_or_insert(em.count);
-        let count_resp = ui.add(
-            egui::Slider::new(count_draft, 10..=4000)
-                .text("Count (release to rebake)"),
-        );
+        let count_draft = ui_state.emitter_count_draft.get_or_insert(pv.count);
+        let count_resp =
+            ui.add(egui::Slider::new(count_draft, 10..=4000).text("Count (release to rebake)"));
         if !count_resp.dragged() && !count_resp.has_focus() {
             if (count_resp.drag_stopped() || count_resp.lost_focus() || count_resp.clicked())
-                && *count_draft != em.count
+                && *count_draft != pv.count
             {
-                em.count = *count_draft;
+                pv.count = *count_draft;
                 changed = true;
-            } else if *count_draft != em.count && !count_resp.changed() {
-                *count_draft = em.count;
+            } else if *count_draft != pv.count && !count_resp.changed() {
+                *count_draft = pv.count;
             }
         }
 
         changed |= ui
-            .add(egui::Slider::new(&mut em.radius, 0.02..=0.5).text("Radius"))
+            .add(egui::Slider::new(&mut pv.radius, 0.02..=0.5).text("Radius"))
             .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut em.density, 0.05..=1.0).text("Opacity"))
-            .changed();
-
         ui.horizontal(|ui| {
-            ui.label("Color:");
-            changed |= ui.color_edit_button_srgb(&mut em.color).changed();
-            let mut has_alt = em.color_alt.is_some();
-            if ui.checkbox(&mut has_alt, "Alt").changed() {
-                em.color_alt = if has_alt { Some(em.color) } else { None };
-                changed = true;
-            }
-            if let Some(ref mut alt) = em.color_alt {
-                changed |= ui.color_edit_button_srgb(alt).changed();
-            }
-        });
-
-        ui.horizontal(|ui| {
-            ui.label("Ramp:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut em.ramp_id).range(0..=7))
-                .changed();
-            ui.label("Kind:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut em.kind_id).range(0..=65535))
-                .changed();
             ui.label("Seed:");
-            changed |= ui.add(egui::DragValue::new(&mut em.seed)).changed();
-        });
-
-        egui::ComboBox::from_id_salt(("em_fp", id.0))
-            .selected_text(em.footprint.label())
-            .show_ui(ui, |ui| {
-                for fp in FootprintShape::ALL {
-                    changed |= ui
-                        .selectable_value(&mut em.footprint, fp, fp.label())
-                        .changed();
-                }
-            });
-
-        ui.collapsing("Procedural Animation", |ui| {
-            changed |= draw_anim_controls(ui, ("em_anim", id.0), &mut em.anim_mode, &mut em.anim_speed, &mut em.anim_range);
+            changed |= ui.add(egui::DragValue::new(&mut pv.seed)).changed();
         });
 
         if changed {
-            em.center = bp.transform.pos;
             ComponentEditOut {
                 patch: Some(EntityPatch {
-                    emitter: Some(Some(em)),
+                    particle_volume: Some(Some(pv)),
                     ..Default::default()
                 }),
-                coalesce_key: Some(format!("emitter:{}", id.0)),
+                coalesce_key: Some(format!("pv:{}", id.0)),
             }
         } else {
             ComponentEditOut::default()
@@ -522,7 +566,317 @@ impl ComponentInspector for ParticleEmitterInspector {
     }
 }
 
-// ─────────────────────────── 4. MPM Physics Body ───────────────────────────
+// ─────────────────────────── 6. Cloth Sheet ───────────────────────────
+
+struct ClothSheetInspector;
+
+impl ComponentInspector for ClothSheetInspector {
+    fn type_id(&self) -> &'static str {
+        "cloth_sheet"
+    }
+    fn title(&self) -> &'static str {
+        "Cloth Sheet"
+    }
+    fn icon(&self) -> &'static str {
+        "⚑"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.cloth.is_some()
+    }
+    fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+        let mut patch = EntityPatch {
+            cloth: Some(Some(ClothSheetComp::default())),
+            ..Default::default()
+        };
+        if bp.material.is_none() {
+            patch.material = Some(Some(PixelMaterialComp {
+                color: [228, 59, 68],
+                ramp_id: 7,
+                footprint: FootprintShape::Square,
+                outline_group_id: next_kind_id,
+                ..Default::default()
+            }));
+        }
+        patch
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            cloth: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut c) = bp.cloth.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        let cols_draft = ui_state.cloth_cols_draft.get_or_insert(c.cols);
+        let cols_resp = ui.add(egui::Slider::new(cols_draft, 3..=36).text("Cols (release)"));
+        if !cols_resp.dragged() && !cols_resp.has_focus() {
+            if (cols_resp.drag_stopped() || cols_resp.lost_focus() || cols_resp.clicked())
+                && *cols_draft != c.cols
+            {
+                c.cols = *cols_draft;
+                changed = true;
+            } else if *cols_draft != c.cols && !cols_resp.changed() {
+                *cols_draft = c.cols;
+            }
+        }
+
+        let rows_draft = ui_state.cloth_rows_draft.get_or_insert(c.rows);
+        let rows_resp = ui.add(egui::Slider::new(rows_draft, 3..=36).text("Rows (release)"));
+        if !rows_resp.dragged() && !rows_resp.has_focus() {
+            if (rows_resp.drag_stopped() || rows_resp.lost_focus() || rows_resp.clicked())
+                && *rows_draft != c.rows
+            {
+                c.rows = *rows_draft;
+                changed = true;
+            } else if *rows_draft != c.rows && !rows_resp.changed() {
+                *rows_draft = c.rows;
+            }
+        }
+
+        changed |= ui
+            .add(egui::Slider::new(&mut c.spacing, 0.04..=0.35).text("Spacing"))
+            .changed();
+
+        egui::ComboBox::from_id_salt(("cloth_pin", id.0))
+            .selected_text(format!("{:?}", c.pin_mode))
+            .show_ui(ui, |ui| {
+                for pm in [
+                    ClothPinMode::None,
+                    ClothPinMode::TopEdge,
+                    ClothPinMode::TopCorners,
+                    ClothPinMode::LeftEdge,
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut c.pin_mode, pm, format!("{pm:?}"))
+                        .changed();
+                }
+            });
+
+        changed |= ui
+            .add(egui::Slider::new(&mut c.stretch_stiffness, 0.1..=1.0).text("Stretch"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut c.bend_stiffness, 0.0..=0.8).text("Bend"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut c.tear_stretch_ratio, 0.0..=5.0).text("Tear Ratio"))
+            .changed();
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    cloth: Some(Some(c)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("cloth:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 7. Pixel Material (Shared Across All Renderables!) ───────────────────────────
+
+struct PixelMaterialInspector;
+
+impl ComponentInspector for PixelMaterialInspector {
+    fn type_id(&self) -> &'static str {
+        "pixel_material"
+    }
+    fn title(&self) -> &'static str {
+        "Pixel Material"
+    }
+    fn icon(&self) -> &'static str {
+        "🎨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.material.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            material: Some(Some(PixelMaterialComp {
+                outline_group_id: next_kind_id,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            material: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut m) = bp.material.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label("Color:");
+            changed |= ui.color_edit_button_srgb(&mut m.color).changed();
+            let mut has_alt = m.color_alt.is_some();
+            if ui.checkbox(&mut has_alt, "Alt").changed() {
+                m.color_alt = if has_alt { Some(m.color) } else { None };
+                changed = true;
+            }
+            if let Some(ref mut alt) = m.color_alt {
+                changed |= ui.color_edit_button_srgb(alt).changed();
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Ramp:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut m.ramp_id).range(0..=7))
+                .changed();
+            ui.label("Outline ID:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut m.outline_group_id).range(0..=65535))
+                .changed();
+        });
+
+        egui::ComboBox::from_id_salt(("mat_fp", id.0))
+            .selected_text(m.footprint.label())
+            .show_ui(ui, |ui| {
+                for fp in FootprintShape::ALL {
+                    changed |= ui
+                        .selectable_value(&mut m.footprint, fp, fp.label())
+                        .changed();
+                }
+            });
+
+        changed |= ui
+            .add(egui::Slider::new(&mut m.opacity, 0.05..=1.0).text("Opacity"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text("Color Noise"))
+            .changed();
+
+        if bp.splat_asset.is_some() {
+            changed |= ui
+                .checkbox(&mut m.tint_override, "Override Imported RGB")
+                .changed();
+        }
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    material: Some(Some(m)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("mat:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 8. Procedural Animation (Shared!) ───────────────────────────
+
+struct ProceduralAnimInspector;
+
+impl ComponentInspector for ProceduralAnimInspector {
+    fn type_id(&self) -> &'static str {
+        "procedural_anim"
+    }
+    fn title(&self) -> &'static str {
+        "Procedural Anim"
+    }
+    fn icon(&self) -> &'static str {
+        "✨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.anim.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            anim: Some(Some(ProceduralAnimComp {
+                mode: AnimMode::BobFloat,
+                speed: 1.8,
+                range: 0.14,
+            })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            anim: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut a) = bp.anim else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        egui::ComboBox::from_id_salt(("proc_anim", id.0))
+            .selected_text(format!("{:?}", a.mode))
+            .show_ui(ui, |ui| {
+                for m in [
+                    AnimMode::Static,
+                    AnimMode::WindSway,
+                    AnimMode::BobFloat,
+                    AnimMode::WaterFall,
+                    AnimMode::OrbitSwirl,
+                    AnimMode::PulseBreath,
+                ] {
+                    changed |= ui
+                        .selectable_value(&mut a.mode, m, format!("{m:?}"))
+                        .changed();
+                }
+            });
+        if a.mode != AnimMode::Static {
+            changed |= ui
+                .add(egui::Slider::new(&mut a.speed, 0.0..=8.0).text("Speed"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut a.range, 0.0..=2.0).text("Range"))
+                .changed();
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    anim: Some(Some(a)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("anim:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 9. MPM Physics Body ───────────────────────────
 
 struct MpmBodyInspector;
 
@@ -662,154 +1016,7 @@ impl ComponentInspector for MpmBodyInspector {
     }
 }
 
-// ─────────────────────────── 5. Cloth Sheet ───────────────────────────
-
-struct ClothSheetInspector;
-
-impl ComponentInspector for ClothSheetInspector {
-    fn type_id(&self) -> &'static str {
-        "cloth_sheet"
-    }
-    fn title(&self) -> &'static str {
-        "Cloth Sheet"
-    }
-    fn icon(&self) -> &'static str {
-        "⚑"
-    }
-    fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.cloth.is_some()
-    }
-    fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            cloth: Some(Some(ClothSheetComp {
-                cols: 12,
-                rows: 9,
-                spacing: 0.11,
-                color: [228, 59, 68],
-                ramp_id: 7,
-                kind_id: next_kind_id,
-                footprint: FootprintShape::Square,
-                pin_mode: ClothPinMode::LeftEdge,
-                stretch_stiffness: 0.88,
-                bend_stiffness: 0.25,
-                tear_stretch_ratio: 2.4,
-            })),
-            ..Default::default()
-        }
-    }
-    fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            cloth: Some(None),
-            ..Default::default()
-        }
-    }
-    fn draw_body(
-        &self,
-        ui: &mut egui::Ui,
-        id: EntityId,
-        bp: &EntityBlueprint,
-        _world_pos: Option<Vec3>,
-        ui_state: &mut InspectorUiState,
-    ) -> ComponentEditOut {
-        let Some(mut c) = bp.cloth.clone() else {
-            return ComponentEditOut::default();
-        };
-        let mut changed = false;
-
-        // Deferred cols/rows sliders — commit & rebake only on release!
-        let cols_draft = ui_state.cloth_cols_draft.get_or_insert(c.cols);
-        let cols_resp = ui.add(egui::Slider::new(cols_draft, 3..=36).text("Cols (release)"));
-        if !cols_resp.dragged() && !cols_resp.has_focus() {
-            if (cols_resp.drag_stopped() || cols_resp.lost_focus() || cols_resp.clicked())
-                && *cols_draft != c.cols
-            {
-                c.cols = *cols_draft;
-                changed = true;
-            } else if *cols_draft != c.cols && !cols_resp.changed() {
-                *cols_draft = c.cols;
-            }
-        }
-
-        let rows_draft = ui_state.cloth_rows_draft.get_or_insert(c.rows);
-        let rows_resp = ui.add(egui::Slider::new(rows_draft, 3..=36).text("Rows (release)"));
-        if !rows_resp.dragged() && !rows_resp.has_focus() {
-            if (rows_resp.drag_stopped() || rows_resp.lost_focus() || rows_resp.clicked())
-                && *rows_draft != c.rows
-            {
-                c.rows = *rows_draft;
-                changed = true;
-            } else if *rows_draft != c.rows && !rows_resp.changed() {
-                *rows_draft = c.rows;
-            }
-        }
-
-        changed |= ui
-            .add(egui::Slider::new(&mut c.spacing, 0.04..=0.35).text("Spacing"))
-            .changed();
-
-        egui::ComboBox::from_id_salt(("cloth_pin", id.0))
-            .selected_text(format!("{:?}", c.pin_mode))
-            .show_ui(ui, |ui| {
-                for pm in [
-                    ClothPinMode::None,
-                    ClothPinMode::TopEdge,
-                    ClothPinMode::TopCorners,
-                    ClothPinMode::LeftEdge,
-                ] {
-                    changed |= ui
-                        .selectable_value(&mut c.pin_mode, pm, format!("{pm:?}"))
-                        .changed();
-                }
-            });
-
-        changed |= ui
-            .add(egui::Slider::new(&mut c.stretch_stiffness, 0.1..=1.0).text("Stretch"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut c.bend_stiffness, 0.0..=0.8).text("Bend"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut c.tear_stretch_ratio, 0.0..=5.0).text("Tear Ratio"))
-            .changed();
-
-        ui.horizontal(|ui| {
-            ui.label("Color:");
-            changed |= ui.color_edit_button_srgb(&mut c.color).changed();
-            ui.label("Ramp:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut c.ramp_id).range(0..=7))
-                .changed();
-            ui.label("Kind:");
-            changed |= ui
-                .add(egui::DragValue::new(&mut c.kind_id).range(0..=65535))
-                .changed();
-        });
-
-        egui::ComboBox::from_id_salt(("cloth_fp", id.0))
-            .selected_text(c.footprint.label())
-            .show_ui(ui, |ui| {
-                for fp in FootprintShape::ALL {
-                    changed |= ui
-                        .selectable_value(&mut c.footprint, fp, fp.label())
-                        .changed();
-                }
-            });
-
-        if changed {
-            ComponentEditOut {
-                patch: Some(EntityPatch {
-                    cloth: Some(Some(c)),
-                    ..Default::default()
-                }),
-                coalesce_key: Some(format!("cloth:{}", id.0)),
-            }
-        } else {
-            ComponentEditOut::default()
-        }
-    }
-}
-
-// ─────────────────────────── 6. Force Field ───────────────────────────
+// ─────────────────────────── 10. Force Field ───────────────────────────
 
 struct ForceFieldInspector;
 
@@ -899,6 +1106,263 @@ impl ComponentInspector for ForceFieldInspector {
     }
 }
 
+// ─────────────────────────── 11. Directional Light ───────────────────────────
+
+struct DirectionalLightInspector;
+
+impl ComponentInspector for DirectionalLightInspector {
+    fn type_id(&self) -> &'static str {
+        "directional_light"
+    }
+    fn title(&self) -> &'static str {
+        "Directional Light"
+    }
+    fn icon(&self) -> &'static str {
+        "☀"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.directional_light.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            directional_light: Some(Some(DirectionalLightComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            directional_light: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut dl) = bp.directional_light.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut light_changed = false;
+        let mut angle_changed = false;
+
+        light_changed |= ui.checkbox(&mut dl.enabled, "Enabled").changed();
+
+        let (mut az_deg, mut el_deg) = sun_angles_from_transform(&bp.transform);
+        angle_changed |= ui
+            .add(egui::Slider::new(&mut az_deg, -180.0..=180.0).text("Sun Azimuth °"))
+            .on_hover_text("Synced 2-way with Transform Y rotation")
+            .changed();
+        angle_changed |= ui
+            .add(egui::Slider::new(&mut el_deg, 5.0..=89.0).text("Sun Elevation °"))
+            .on_hover_text("Synced 2-way with Transform X rotation")
+            .changed();
+
+        light_changed |= ui
+            .add(egui::Slider::new(&mut dl.intensity, 0.0..=1.5).text("Relight Intensity"))
+            .changed();
+        light_changed |= ui
+            .add(egui::Slider::new(&mut dl.ambient, 0.0..=1.0).text("Ambient"))
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Tint:");
+            let mut rgb = [
+                (dl.color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (dl.color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (dl.color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            if ui.color_edit_button_srgb(&mut rgb).changed() {
+                dl.color = [
+                    rgb[0] as f32 / 255.0,
+                    rgb[1] as f32 / 255.0,
+                    rgb[2] as f32 / 255.0,
+                ];
+                light_changed = true;
+            }
+        });
+        let preview_tr = if angle_changed {
+            transform_with_sun_angles(&bp.transform, az_deg, el_deg)
+        } else {
+            bp.transform
+        };
+        let sun = preview_tr
+            .to_mat4()
+            .transform_vector3(Vec3::Z)
+            .normalize_or_zero();
+        ui.small(format!(
+            "Sun Dir: ({:.2}, {:.2}, {:.2})",
+            sun.x, sun.y, sun.z
+        ));
+
+        if light_changed || angle_changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    transform: if angle_changed { Some(preview_tr) } else { None },
+                    directional_light: if light_changed { Some(Some(dl)) } else { None },
+                    ..Default::default()
+                }),
+                coalesce_key: Some(if angle_changed && !light_changed {
+                    format!("dir_light_angle:{}", id.0)
+                } else {
+                    format!("dir_light:{}", id.0)
+                }),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 12. Camera ───────────────────────────
+
+struct CameraInspector;
+
+impl ComponentInspector for CameraInspector {
+    fn type_id(&self) -> &'static str {
+        "camera"
+    }
+    fn title(&self) -> &'static str {
+        "Camera"
+    }
+    fn icon(&self) -> &'static str {
+        "📷"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.camera.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            camera: Some(Some(CameraComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            camera: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut cam) = bp.camera.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut aligned_transform: Option<Transform> = None;
+
+        changed |= ui.checkbox(&mut cam.is_primary, "Primary Game Camera").changed();
+        ui.horizontal(|ui| {
+            ui.label("Projection:");
+            changed |= ui
+                .radio_value(&mut cam.projection, ProjectionMode::Orthographic, "Ortho")
+                .changed();
+            changed |= ui
+                .radio_value(&mut cam.projection, ProjectionMode::Perspective, "Persp")
+                .changed();
+        });
+        match cam.projection {
+            ProjectionMode::Orthographic => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut cam.ortho_half_height, 0.4..=25.0).text("Ortho Half-H"))
+                    .changed();
+            }
+            ProjectionMode::Perspective => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut cam.fov_y_deg, 18.0..=100.0).text("FOV Y °"))
+                    .changed();
+            }
+        }
+        changed |= ui
+            .add(egui::Slider::new(&mut cam.focus_distance, 0.5..=60.0).text("Focus Dist"))
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Clip:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cam.near)
+                        .speed(0.05)
+                        .range(0.01..=50.0)
+                        .prefix("Near:"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut cam.far)
+                        .speed(1.0)
+                        .range(2.0..=500.0)
+                        .prefix("Far:"),
+                )
+                .changed();
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            if ui
+                .button("📷 Align to Viewport")
+                .on_hover_text(
+                    "Copy the free Editor Viewport camera position, angle, and projection into this Camera entity",
+                )
+                .clicked()
+            {
+                let (tr, new_cam) = camera_transform_and_comp_from_orbit(
+                    &ui_state.viewport_ctx.editor_camera,
+                    &cam,
+                    ui_state.viewport_ctx.parent_global,
+                    bp.transform.scale,
+                );
+                aligned_transform = Some(tr);
+                cam = new_cam;
+                changed = true;
+            }
+
+            let is_this_previewed = ui_state.viewport_ctx.preview_game_camera
+                && ui_state.viewport_ctx.active_primary_camera_id == Some(id);
+            let is_active_primary = ui_state.viewport_ctx.active_in_hierarchy
+                && ui_state.viewport_ctx.active_primary_camera_id == Some(id);
+            if ui
+                .add_enabled(
+                    is_active_primary,
+                    egui::SelectableLabel::new(is_this_previewed, "👁 Preview"),
+                )
+                .on_hover_text(if is_active_primary {
+                    "Toggle live Viewport preview through this Camera entity"
+                } else {
+                    "Activate this entity and make it the active Primary Game Camera to preview"
+                })
+                .clicked()
+            {
+                ui_state.pending_preview_game_camera = Some(!is_this_previewed);
+            }
+        });
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    transform: aligned_transform,
+                    camera: Some(Some(cam)),
+                    ..Default::default()
+                }),
+                coalesce_key: if aligned_transform.is_some() {
+                    None
+                } else {
+                    Some(format!("cam_comp:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 // ─────────────────────────── Shared UI Helpers ───────────────────────────
 
 fn drag_vec3(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) -> bool {
@@ -941,41 +1405,6 @@ fn drag_vec3_clamped(
         )
         .changed();
     c
-}
-
-fn draw_anim_controls(
-    ui: &mut egui::Ui,
-    id_salt: (&str, u64),
-    mode: &mut AnimMode,
-    speed: &mut f32,
-    range: &mut f32,
-) -> bool {
-    let mut changed = false;
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(format!("{mode:?}"))
-        .show_ui(ui, |ui| {
-            for m in [
-                AnimMode::Static,
-                AnimMode::WindSway,
-                AnimMode::BobFloat,
-                AnimMode::WaterFall,
-                AnimMode::OrbitSwirl,
-                AnimMode::PulseBreath,
-            ] {
-                changed |= ui
-                    .selectable_value(mode, m, format!("{m:?}"))
-                    .changed();
-            }
-        });
-    if *mode != AnimMode::Static {
-        changed |= ui
-            .add(egui::Slider::new(speed, 0.0..=8.0).text("Speed"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(range, 0.0..=2.0).text("Range"))
-            .changed();
-    }
-    changed
 }
 
 fn sdf_shape_label(s: &SdfShape) -> &'static str {

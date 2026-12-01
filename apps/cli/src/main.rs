@@ -1,6 +1,7 @@
 mod rpc_client;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use engine_assets::asset_server::AssetServer;
 use engine_assets::loader::{load_asset_from_path, save_ink_raw_buffer};
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{
@@ -18,7 +19,10 @@ use engine_render::observability::{
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::{DebugView, DitherMode};
 use engine_runtime::ipc::discover_instances;
-use engine_scene::scene_doc::{SceneDoc, builtin_world_by_name};
+use engine_scene::scene_doc::{
+    SceneDoc, assemble_scene_instances, builtin_world_by_name, resolve_effective_render_settings,
+    resolve_picked_entity, world_from_external_splat_file,
+};
 use rpc_client::RpcClient;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -546,13 +550,9 @@ fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<Engi
             let doc = SceneDoc::load_from_path(p).map_err(CliErr::validation)?;
             return Ok(EngineState::from_world(doc.to_world()));
         }
-        let (wb, _) = load_asset_from_path(p, None).map_err(CliErr::internal)?;
-        let mut st = EngineState::new_default();
-        st.world.meta.name = wb.name.clone();
-        st.baked_world = wb;
-        st.camera
-            .frame_bounds(st.baked_world.center(), st.baked_world.radius());
-        return Ok(st);
+        let mut assets = AssetServer::new();
+        let world = world_from_external_splat_file(p, &mut assets).map_err(CliErr::internal)?;
+        return Ok(EngineState::from_world_and_assets(world, assets));
     }
 
     if let Some(name) = preset {
@@ -1009,7 +1009,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
         Commands::Runtime { action } => match action {
             RuntimeAction::Metrics => {
-                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                state.ensure_baked_world();
                 bus.query_cpu(&state, EngineQuery::RuntimeMetrics)
                     .map_err(CliErr::internal)
             }
@@ -1021,15 +1022,20 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Scene { action } => {
             let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
             match action {
-                SceneAction::Inspect => bus
-                    .query_cpu(&state, EngineQuery::SceneInspect)
-                    .map_err(CliErr::internal),
-                SceneAction::Validate => Ok(serde_json::json!({
-                    "valid": true,
-                    "scene": state.world.meta.name,
-                    "entities": state.world.entity_count(),
-                    "splats": state.baked_world.splats.len(),
-                })),
+                SceneAction::Inspect => {
+                    state.ensure_baked_world();
+                    bus.query_cpu(&state, EngineQuery::SceneInspect)
+                        .map_err(CliErr::internal)
+                }
+                SceneAction::Validate => {
+                    let splats = state.ensure_baked_world().splats.len();
+                    Ok(serde_json::json!({
+                        "valid": true,
+                        "scene": state.world.meta.name,
+                        "entities": state.world.entity_count(),
+                        "splats": splats,
+                    }))
+                }
                 SceneAction::Preset { name } => {
                     let (receipt, _) = bus
                         .execute(
@@ -1141,9 +1147,10 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             None,
                         )
                         .map_err(CliErr::validation)?;
+                    let splats = state.ensure_baked_world().splats.len();
                     Ok(serde_json::json!({
                         "receipt": receipt,
-                        "splats": state.baked_world.splats.len(),
+                        "splats": splats,
                     }))
                 }
                 SdfAction::Bake { res, out } => {
@@ -1155,6 +1162,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             None,
                         );
                     }
+                    state.ensure_baked_world();
                     save_ink_raw_buffer(out, &state.baked_world).map_err(CliErr::internal)?;
                     Ok(serde_json::json!({
                         "output": out.display().to_string(),
@@ -1173,6 +1181,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .query_cpu(&state, EngineQuery::CameraGet)
                     .map_err(CliErr::internal),
                 CameraAction::Frame => {
+                    state.ensure_baked_world();
                     let _ = bus.execute(&mut state, CommandSource::Cli, EngineCommand::FrameCamera, None);
                     bus.query_cpu(&state, EngineQuery::CameraGet).map_err(CliErr::internal)
                 }
@@ -1247,7 +1256,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         }
 
         Commands::Query { action } => {
-            let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+            let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
             match action {
                 QueryAction::Raycast {
                     ox,
@@ -1274,15 +1283,17 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     max_x,
                     max_y,
                     max_z,
-                } => bus
-                    .query_cpu(
+                } => {
+                    state.ensure_baked_world();
+                    bus.query_cpu(
                         &state,
                         EngineQuery::AabbQuery {
                             min: [*min_x, *min_y, *min_z],
                             max: [*max_x, *max_y, *max_z],
                         },
                     )
-                    .map_err(CliErr::internal),
+                    .map_err(CliErr::internal)
+                }
                 QueryAction::Entities { tag } => bus
                     .query_cpu(&state, EngineQuery::EntityList { tag: tag.clone() })
                     .map_err(CliErr::internal),
@@ -1297,8 +1308,27 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     let h = (*height).max(1);
                     let sc = (*scale).clamp(1, 8);
                     let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
-                    let mut pool = GpuSplatPool::new(&gpu.device, state.baked_world.splats.len());
-                    pool.upload_rest(&gpu.device, &gpu.queue, &state.baked_world.splats);
+                    let assembled = assemble_scene_instances(
+                        &state.world,
+                        &mut state.assets,
+                        Some(state.bake_resolution),
+                    );
+                    state.set_scene_metrics(
+                        assembled.bounds_min,
+                        assembled.bounds_max,
+                        assembled.local_splats.len(),
+                    );
+                    state
+                        .camera
+                        .frame_bounds(state.scene_center(), state.scene_radius());
+                    let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len());
+                    pool.upload_rest_instanced(
+                        &gpu.device,
+                        &gpu.queue,
+                        &assembled.local_splats,
+                        &assembled.splat_instance_ids,
+                        &assembled.instances,
+                    );
 
                     let mut settings = state.settings.clone();
                     settings.pixel_scale = sc;
@@ -1334,7 +1364,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &mut encoder,
                         &view,
                         &pool,
-                        &state.baked_world.splats,
+                        &assembled.local_splats,
                         &state.camera,
                         &settings,
                         0.0,
@@ -1344,7 +1374,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
                     let pick = renderer.pick_virtual_pixel(&gpu.device, &gpu.queue, x / sc, y / sc);
                     let matched = if pick.hit {
-                        state.world.find_by_kind_id(pick.kind_id)
+                        resolve_picked_entity(&state.world, pick.entity_id, pick.kind_id)
                     } else {
                         None
                     };
@@ -1379,6 +1409,10 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
         Commands::Render { action } => {
             let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+            state.ensure_baked_world();
+            state
+                .camera
+                .frame_bounds(state.baked_world.center(), state.baked_world.radius());
             let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
             let mut pool = GpuSplatPool::new(&gpu.device, state.baked_world.splats.len());
             pool.upload_rest(&gpu.device, &gpu.queue, &state.baked_world.splats);
@@ -1429,6 +1463,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     )
                     .map_err(CliErr::validation)?;
 
+                    let eff_settings =
+                        resolve_effective_render_settings(&state.world, &state.settings);
                     let mut renderer = SplatRenderer::new(
                         &gpu.device,
                         &gpu.queue,
@@ -1437,7 +1473,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         h,
                         sc,
                         state.active_palette(),
-                        &state.settings,
+                        &eff_settings,
                     );
                     let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shot_dummy"),
@@ -1463,7 +1499,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &pool,
                         &state.baked_world.splats,
                         &state.camera,
-                        &state.settings,
+                        &eff_settings,
                         *time,
                     );
                     gpu.queue.submit(Some(encoder.finish()));
@@ -1491,6 +1527,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 } => {
                     let sc = (*scale).clamp(1, 8);
                     state.settings.pixel_scale = sc;
+                    let eff_settings =
+                        resolve_effective_render_settings(&state.world, &state.settings);
                     let mut renderer = SplatRenderer::new(
                         &gpu.device,
                         &gpu.queue,
@@ -1499,7 +1537,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         (*tile_height).max(64),
                         sc,
                         state.active_palette(),
-                        &state.settings,
+                        &eff_settings,
                     );
                     let (sw, sh) = render_turnaround_contact_sheet(
                         &gpu.device,
@@ -1508,7 +1546,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &pool,
                         &state.baked_world.splats,
                         &state.camera,
-                        &state.settings,
+                        &eff_settings,
                         *angles,
                         *cols,
                         *tile_width,
@@ -1533,6 +1571,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 } => {
                     let sc = (*scale).clamp(1, 8);
                     state.settings.pixel_scale = sc;
+                    let eff_settings =
+                        resolve_effective_render_settings(&state.world, &state.settings);
                     let mut renderer = SplatRenderer::new(
                         &gpu.device,
                         &gpu.queue,
@@ -1541,7 +1581,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         (*height).max(64),
                         sc,
                         state.active_palette(),
-                        &state.settings,
+                        &eff_settings,
                     );
                     let files = render_diagnostic_passes(
                         &gpu.device,
@@ -1550,7 +1590,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &pool,
                         &state.baked_world.splats,
                         &state.camera,
-                        &state.settings,
+                        &eff_settings,
                         *width,
                         *height,
                         *time,
@@ -1567,10 +1607,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
             let mut pool = GpuSplatPool::new(&gpu.device, state.baked_world.splats.len().max(64));
             let mut solver = MpmSolver::new(&gpu.device);
-            state.baked_world = solver.rebuild_from_world(
+            state.baked_world = solver.rebuild_from_world_with_assets(
                 &gpu.device,
                 &gpu.queue,
                 &state.world,
+                Some(&mut state.assets),
                 Some(state.bake_resolution),
                 &mut pool,
             );
@@ -1689,6 +1730,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     if let Some(out) = out_png {
                         let sc = (*scale).clamp(1, 8);
                         state.settings.pixel_scale = sc;
+                        let eff_settings =
+                            resolve_effective_render_settings(&state.world, &state.settings);
                         let mut renderer = SplatRenderer::new(
                             &gpu.device,
                             &gpu.queue,
@@ -1697,7 +1740,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             (*height).max(64),
                             sc,
                             state.active_palette(),
-                            &state.settings,
+                            &eff_settings,
                         );
                         let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                             label: Some("cli_mpm_shot"),
@@ -1723,7 +1766,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             &pool,
                             &state.baked_world.splats,
                             &state.camera,
-                            &state.settings,
+                            &eff_settings,
                             (*frames as f32) * (*dt),
                         );
                         gpu.queue.submit(Some(enc.finish()));

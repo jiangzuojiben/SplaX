@@ -1,5 +1,5 @@
 /// Offscreen low-resolution virtual pixel canvas MRT targets.
-/// `COPY_SRC` is enabled on RT1 and RT2 so agents and the editor can run exact 1x1 GPU pixel picking.
+/// `COPY_SRC` is enabled on RT1, RT2, and RT3 so agents and the editor can run exact 1x1 GPU pixel picking.
 pub struct VirtualTargets {
     pub width: u32,
     pub height: u32,
@@ -9,12 +9,16 @@ pub struct VirtualTargets {
     pub normal_kind_view: wgpu::TextureView,
     pub depth_ramp_tex: wgpu::Texture,
     pub depth_ramp_view: wgpu::TextureView,
+    /// Exact 64-bit `EntityId` (`u32` lo, `u32` hi) written per-fragment for collision-free GPU picking.
+    pub entity_id_tex: wgpu::Texture,
+    pub entity_id_view: wgpu::TextureView,
 }
 
 impl VirtualTargets {
     pub const COLOR_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
     pub const NORMAL_KIND_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba16Float;
     pub const DEPTH_RAMP_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Float;
+    pub const ENTITY_ID_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg32Uint;
 
     pub fn new(device: &wgpu::Device, width: u32, height: u32) -> Self {
         let w = width.max(16);
@@ -47,6 +51,7 @@ impl VirtualTargets {
         let (normal_kind_tex, normal_kind_view) =
             make_tex("rt_normal_kind", Self::NORMAL_KIND_FORMAT);
         let (depth_ramp_tex, depth_ramp_view) = make_tex("rt_depth_ramp", Self::DEPTH_RAMP_FORMAT);
+        let (entity_id_tex, entity_id_view) = make_tex("rt_entity_id", Self::ENTITY_ID_FORMAT);
 
         Self {
             width: w,
@@ -57,6 +62,8 @@ impl VirtualTargets {
             normal_kind_view,
             depth_ramp_tex,
             depth_ramp_view,
+            entity_id_tex,
+            entity_id_view,
         }
     }
 }

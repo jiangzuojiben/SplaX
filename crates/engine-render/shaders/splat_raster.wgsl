@@ -14,6 +14,7 @@ struct StyleUniform {
     post_params: vec4<f32>,
     outline_color_norm: vec4<f32>,
     counts_debug: vec4<u32>,
+    sun_color: vec4<f32>,
 };
 
 struct ProjectedSplat {
@@ -22,6 +23,7 @@ struct ProjectedSplat {
     color_ramp: vec4<f32>,
     normal_meta: vec4<f32>,
     inv_axes: vec4<f32>,
+    entity_meta: vec4<u32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -39,12 +41,14 @@ struct VsOut {
     @location(3) normal_depth: vec4<f32>,
     @location(4) inv_axes: vec4<f32>,
     @location(5) @interpolate(flat) meta_bits: u32,
+    @location(6) @interpolate(flat) entity_id: vec2<u32>,
 };
 
 struct FsOut {
     @location(0) color_alpha: vec4<f32>,
     @location(1) normal_kind: vec4<f32>,
     @location(2) depth_ramp: vec2<f32>,
+    @location(3) entity_id: vec2<u32>,
 };
 
 const QUAD_CORNERS = array<vec2<f32>, 6>(
@@ -87,6 +91,7 @@ fn vs_main(
     out.normal_depth = vec4<f32>(p.normal_meta.xyz, p.center_depth_radius.z);
     out.inv_axes = p.inv_axes;
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
+    out.entity_id = p.entity_meta.xy;
     return out;
 }
 
@@ -161,5 +166,6 @@ fn fs_main(in: VsOut) -> FsOut {
     out.color_alpha = vec4<f32>(in.color_ramp.rgb, alpha);
     out.normal_kind = vec4<f32>(in.normal_depth.xyz, kind_id);
     out.depth_ramp = vec2<f32>(in.normal_depth.w, in.color_ramp.w);
+    out.entity_id = in.entity_id;
     return out;
 }

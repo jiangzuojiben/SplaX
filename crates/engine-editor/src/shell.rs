@@ -6,17 +6,16 @@ use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
 };
 use engine_core::camera::ProjectionMode;
+use engine_core::render_settings::FootprintShape;
 use engine_ecs::components::{
-    ClothPinMode, ClothSheetComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp,
-    MpmMaterialKind, Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
+    ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, ProceduralSdfComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
-use engine_scene::scene_doc::SceneDoc;
-use engine_splat::scene_script::SolidNode;
+use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
 use engine_splat::sdf::{CsgOp, SdfShape};
-use engine_splat::types::{AnimMode, FootprintShape};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -26,6 +25,7 @@ pub enum EditorTab {
     Hierarchy,
     Inspector,
     StyleAndPalette,
+    WorldSettings,
     ConsoleAndHistory,
 }
 
@@ -59,6 +59,7 @@ pub struct EditorFrameOutput {
     pub export_png_native: Option<PathBuf>,
     pub export_png_upscaled: Option<PathBuf>,
     pub viewport_hovered: bool,
+    pub focus_tab: Option<EditorTab>,
 }
 
 pub struct EditorShell {
@@ -79,7 +80,11 @@ impl EditorShell {
         let [_center, _right] = surface.split_right(
             NodeIndex::root(),
             0.74,
-            vec![EditorTab::Inspector, EditorTab::StyleAndPalette],
+            vec![
+                EditorTab::Inspector,
+                EditorTab::StyleAndPalette,
+                EditorTab::WorldSettings,
+            ],
         );
         let [center_left, _left] =
             surface.split_left(NodeIndex::root(), 0.22, vec![EditorTab::Hierarchy]);
@@ -196,15 +201,6 @@ impl EditorShell {
                 }
 
                 ui.separator();
-                if ui
-                    .button(self.gizmos.visibility.label())
-                    .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
-                    .clicked()
-                {
-                    self.gizmos.visibility = self.gizmos.visibility.next();
-                }
-
-                ui.separator();
                 let (vw, vh) = host.renderer.virtual_size();
                 ui.label(format!(
                     "{:.1} FPS ({:.1} ms) | Splats: {} | Virt: {}x{} ({}x)",
@@ -249,6 +245,12 @@ impl EditorShell {
             .style(Style::from_egui(ctx.style().as_ref()))
             .show(ctx, &mut viewer);
 
+        if let Some(tab) = out.focus_tab.take() {
+            if let Some(loc) = self.dock_state.find_tab(&tab) {
+                self.dock_state.set_active_tab(loc);
+            }
+        }
+
         out
     }
 
@@ -288,7 +290,9 @@ impl EditorShell {
         if let Some((vx, vy)) = out.pick_virtual_px {
             let pick = host.renderer.pick_virtual_pixel(device, queue, vx, vy);
             if pick.hit {
-                if let Some(ent) = host.active_world().find_by_kind_id(pick.kind_id) {
+                if let Some(ent) =
+                    resolve_picked_entity(host.active_world(), pick.entity_id, pick.kind_id)
+                {
                     self.selected_entity = Some(ent.id);
                     host.status_message = format!(
                         "Picked '{}' (Entity #{}, kind={}, depth={:.2})",
@@ -370,6 +374,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::Hierarchy => "Hierarchy".into(),
             EditorTab::Inspector => "Inspector".into(),
             EditorTab::StyleAndPalette => "Style & Palette".into(),
+            EditorTab::WorldSettings => "World Settings".into(),
             EditorTab::ConsoleAndHistory => "Console & History".into(),
         }
     }
@@ -380,6 +385,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
             EditorTab::Inspector => self.ui_inspector(ui),
             EditorTab::StyleAndPalette => self.ui_style(ui),
+            EditorTab::WorldSettings => self.ui_world_settings(ui),
             EditorTab::ConsoleAndHistory => self.ui_console(ui),
         }
     }
@@ -391,6 +397,140 @@ impl TabViewer for StudioTabViewer<'_> {
 
 impl StudioTabViewer<'_> {
     fn ui_viewport(&mut self, ui: &mut egui::Ui) {
+        let active_cam_id = self.host.active_primary_camera().map(|(_, id)| id);
+        let active_cam_name = active_cam_id.and_then(|cid| {
+            self.host
+                .active_world()
+                .entity_summary(cid)
+                .map(|s| s.name)
+        });
+        let has_game_cam = active_cam_id.is_some();
+        if !has_game_cam {
+            self.host.preview_game_camera = false;
+        }
+        let previewing_game_cam = self.host.preview_game_camera && has_game_cam;
+
+        // Compact single-row Viewport Header Bar (Editor Camera, Game Cam Preview, Gizmos, Debug View)
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 6.0;
+
+            let free_cam_enabled = !previewing_game_cam;
+            if ui
+                .add_enabled(
+                    free_cam_enabled,
+                    egui::SelectableLabel::new(
+                        self.host.state.camera.projection == ProjectionMode::Orthographic,
+                        "Ortho",
+                    ),
+                )
+                .on_hover_text("Editor Viewport free camera: Isometric Orthographic projection")
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetCameraPreset {
+                        preset: CameraPreset::Isometric,
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled(
+                    free_cam_enabled,
+                    egui::SelectableLabel::new(
+                        self.host.state.camera.projection == ProjectionMode::Perspective,
+                        "Persp",
+                    ),
+                )
+                .on_hover_text("Editor Viewport free camera: Perspective projection")
+                .clicked()
+            {
+                self.out.commands.push((
+                    EngineCommand::SetCameraPreset {
+                        preset: CameraPreset::Perspective,
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled(free_cam_enabled, egui::Button::new("⌖ Frame"))
+                .on_hover_text("Frame the Editor Viewport free camera to scene bounds")
+                .clicked()
+            {
+                self.out.commands.push((EngineCommand::FrameCamera, None));
+            }
+
+            ui.separator();
+
+            let game_cam_tip = match (active_cam_id, active_cam_name.as_deref()) {
+                (Some(cid), Some(name)) => {
+                    format!("Preview scene Camera entity #{} '{}' in Viewport", cid.0, name)
+                }
+                _ => "No active CameraComp entity in scene (click '+ Camera' in Hierarchy)".to_string(),
+            };
+            if ui
+                .add_enabled(
+                    has_game_cam,
+                    egui::SelectableLabel::new(previewing_game_cam, "📷 Game Cam"),
+                )
+                .on_hover_text(game_cam_tip)
+                .clicked()
+            {
+                self.host.preview_game_camera = !self.host.preview_game_camera;
+            }
+            if previewing_game_cam {
+                if let Some(cid) = active_cam_id {
+                    let badge = format!(
+                        "🔒 #{} {}",
+                        cid.0,
+                        active_cam_name.as_deref().unwrap_or("Camera")
+                    );
+                    if ui
+                        .small_button(
+                            egui::RichText::new(badge).color(egui::Color32::from_rgb(255, 210, 95)),
+                        )
+                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Inspector.")
+                        .clicked()
+                    {
+                        *self.selected_entity = Some(cid);
+                        self.out.focus_tab = Some(EditorTab::Inspector);
+                    }
+                }
+            }
+
+            ui.separator();
+
+            if ui
+                .button(self.gizmos.visibility.label())
+                .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
+                .clicked()
+            {
+                self.gizmos.visibility = self.gizmos.visibility.next();
+            }
+
+            let mut dv = self.host.state.settings.debug_view;
+            let mut dv_changed = false;
+            egui::ComboBox::from_id_salt("viewport_debug_view_combo")
+                .width(128.0)
+                .selected_text(dv.label())
+                .show_ui(ui, |ui| {
+                    for mode in DebugView::ALL {
+                        dv_changed |= ui.selectable_value(&mut dv, mode, mode.label()).changed();
+                    }
+                });
+            if dv_changed {
+                self.out.commands.push((
+                    EngineCommand::SetRenderSettings {
+                        patch: RenderSettingsPatch {
+                            debug_view: Some(dv),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+        });
+        ui.separator();
+
         let avail = ui.available_size();
         let ppp = ui.ctx().pixels_per_point();
         let phys_w = (avail.x * ppp).round().max(64.0) as u32;
@@ -404,28 +544,35 @@ impl StudioTabViewer<'_> {
 
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles
         let allow_translate_drag = !self.host.mode.is_playing() || self.play_tool == PlayTool::OrbitPick;
+        let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
+        let eff_cam = self.host.effective_camera();
         let gizmo_res = self.gizmos.draw_and_interact(
             ui,
             resp.rect,
-            &self.host.state.camera,
+            &eff_cam,
             self.host.renderer.virtual_size(),
             self.host.active_world(),
             *self.selected_entity,
             allow_translate_drag,
+            if previewing_game_cam { active_cam_id } else { None },
             &mut self.out.commands,
         );
 
-        if !gizmo_res.consumed_pointer && resp.dragged_by(egui::PointerButton::Primary) {
+        if !previewing_game_cam
+            && !gizmo_res.consumed_pointer
+            && resp.dragged_by(egui::PointerButton::Primary)
+        {
             let d = resp.drag_delta();
             self.host.state.camera.orbit(d.x, d.y);
-        } else if resp.dragged_by(egui::PointerButton::Secondary)
-            || resp.dragged_by(egui::PointerButton::Middle)
+        } else if !previewing_game_cam
+            && (resp.dragged_by(egui::PointerButton::Secondary)
+                || resp.dragged_by(egui::PointerButton::Middle))
         {
             let d = resp.drag_delta();
             self.host.state.camera.pan(d.x, d.y, avail.y.max(1.0));
         }
 
-        if resp.hovered() {
+        if !previewing_game_cam && resp.hovered() {
             let scroll = ui.input(|i| i.raw_scroll_delta.y);
             if scroll.abs() > 0.01 {
                 self.host.state.camera.zoom(scroll * 0.03);
@@ -439,7 +586,7 @@ impl StudioTabViewer<'_> {
                 let v = (rel.y / avail.y.max(1.0)).clamp(0.0, 1.0);
                 if self.host.mode.is_playing() && self.play_tool != PlayTool::OrbitPick {
                     let aspect = avail.x.max(1.0) / avail.y.max(1.0);
-                    let (ro, rd) = self.host.state.camera.screen_uv_ray(u, v, aspect);
+                    let (ro, rd) = eff_cam.screen_uv_ray(u, v, aspect);
                     // Intersect horizontal plane y = 0.65 (fallback to 4.5 units forward)
                     let t = if rd.y.abs() > 1e-4 {
                         let th = (0.65 - ro.y) / rd.y;
@@ -467,20 +614,16 @@ impl StudioTabViewer<'_> {
                             self.out.commands.push((
                                 EngineCommand::SpawnEntity {
                                     blueprint: EntityBlueprint {
-                                        id: None,
                                         name: format!(
                                             "{}_{id_hint}",
                                             if is_rigid { "ThrownCrate" } else { "ThrownJelly" }
                                         ),
-                                        active: true,
                                         tags: vec!["mpm".into(), "spawned".into()],
                                         transform: Transform {
                                             pos: spawn_p,
                                             ..Default::default()
                                         },
-                                        parent: None,
-                                        solid: Some(SolidNode {
-                                            name: format!("Thrown_{id_hint}"),
+                                        sdf: Some(ProceduralSdfComp {
                                             shape: if is_rigid {
                                                 SdfShape::RoundBox {
                                                     half_extents: [0.32, 0.32, 0.32],
@@ -490,31 +633,28 @@ impl StudioTabViewer<'_> {
                                                 SdfShape::Sphere { radius: 0.34 }
                                             },
                                             op: CsgOp::Union,
-                                            pos: spawn_p,
-                                            rot_deg: [0.0; 3],
-                                            scale: [1.0; 3],
+                                            res_override: None,
+                                            splat_scale: 0.90,
+                                            anisotropy: 0.25,
+                                            jitter: 0.2,
+                                        }),
+                                        material: Some(PixelMaterialComp {
                                             color: if is_rigid {
                                                 [184, 111, 80]
                                             } else {
                                                 [246, 117, 155]
                                             },
                                             ramp_id: if is_rigid { 4 } else { 5 },
-                                            kind_id: id_hint,
                                             footprint: if is_rigid {
                                                 FootprintShape::Square
                                             } else {
                                                 FootprintShape::HardDisc
                                             },
-                                            density: 0.98,
-                                            anisotropy: 0.25,
-                                            splat_scale: 0.90,
-                                            jitter: 0.2,
+                                            opacity: 0.98,
                                             color_noise: 0.08,
-                                            anim_mode: AnimMode::Static,
-                                            anim_speed: 0.0,
-                                            anim_range: 0.0,
+                                            outline_group_id: id_hint,
+                                            ..Default::default()
                                         }),
-                                        emitter: None,
                                         mpm_body: Some(MpmBodyComp {
                                             material: if is_rigid {
                                                 MpmMaterialKind::DynamicRigid
@@ -524,8 +664,7 @@ impl StudioTabViewer<'_> {
                                             initial_velocity: vel,
                                             ..Default::default()
                                         }),
-                                        cloth: None,
-                                        force_field: None,
+                                        ..Default::default()
                                     },
                                 },
                                 None,
@@ -550,17 +689,9 @@ impl StudioTabViewer<'_> {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            id: None,
                             name: format!("Node_{id_hint}"),
-                            active: true,
-                            tags: vec![],
-                            transform: Transform::default(),
                             parent: *self.selected_entity,
-                            solid: None,
-                            emitter: None,
-                            mpm_body: None,
-                            cloth: None,
-                            force_field: None,
+                            ..Default::default()
                         },
                     },
                     None,
@@ -571,42 +702,34 @@ impl StudioTabViewer<'_> {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            id: None,
                             name: format!("ElasticSphere_{id_hint}"),
-                            active: true,
-                            tags: vec!["solid".into(), "mpm".into()],
+                            tags: vec!["sdf".into(), "mpm".into()],
                             transform: Transform {
                                 pos: [0.0, 2.6, 0.0],
                                 ..Default::default()
                             },
-                            parent: None,
-                            solid: Some(SolidNode {
-                                name: format!("ElasticSphere_{id_hint}"),
+                            sdf: Some(ProceduralSdfComp {
                                 shape: SdfShape::Sphere { radius: 0.42 },
                                 op: CsgOp::Union,
-                                pos: [0.0, 2.6, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [1.0; 3],
+                                res_override: None,
+                                splat_scale: 0.88,
+                                anisotropy: 0.25,
+                                jitter: 0.25,
+                            }),
+                            material: Some(PixelMaterialComp {
                                 color: [255, 110, 150],
                                 ramp_id: 5,
-                                kind_id: id_hint,
                                 footprint: FootprintShape::HardDisc,
-                                density: 0.98,
-                                anisotropy: 0.25,
-                                splat_scale: 0.88,
-                                jitter: 0.25,
+                                opacity: 0.98,
                                 color_noise: 0.08,
-                                anim_mode: AnimMode::Static,
-                                anim_speed: 0.0,
-                                anim_range: 0.0,
+                                outline_group_id: id_hint,
+                                ..Default::default()
                             }),
-                            emitter: None,
                             mpm_body: Some(MpmBodyComp {
                                 material: MpmMaterialKind::Elastic,
                                 ..Default::default()
                             }),
-                            cloth: None,
-                            force_field: None,
+                            ..Default::default()
                         },
                     },
                     None,
@@ -617,45 +740,37 @@ impl StudioTabViewer<'_> {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            id: None,
                             name: format!("RigidCrate_{id_hint}"),
-                            active: true,
-                            tags: vec!["solid".into(), "rigid".into()],
+                            tags: vec!["sdf".into(), "rigid".into()],
                             transform: Transform {
                                 pos: [0.4, 2.8, 0.2],
                                 ..Default::default()
                             },
-                            parent: None,
-                            solid: Some(SolidNode {
-                                name: format!("RigidCrate_{id_hint}"),
+                            sdf: Some(ProceduralSdfComp {
                                 shape: SdfShape::RoundBox {
                                     half_extents: [0.35, 0.35, 0.35],
                                     radius: 0.04,
                                 },
                                 op: CsgOp::Union,
-                                pos: [0.4, 2.8, 0.2],
-                                rot_deg: [0.0; 3],
-                                scale: [1.0; 3],
+                                res_override: None,
+                                splat_scale: 0.88,
+                                anisotropy: 0.22,
+                                jitter: 0.2,
+                            }),
+                            material: Some(PixelMaterialComp {
                                 color: [184, 111, 80],
                                 ramp_id: 4,
-                                kind_id: id_hint,
                                 footprint: FootprintShape::Square,
-                                density: 0.98,
-                                anisotropy: 0.22,
-                                splat_scale: 0.88,
-                                jitter: 0.2,
+                                opacity: 0.98,
                                 color_noise: 0.08,
-                                anim_mode: AnimMode::Static,
-                                anim_speed: 0.0,
-                                anim_range: 0.0,
+                                outline_group_id: id_hint,
+                                ..Default::default()
                             }),
-                            emitter: None,
                             mpm_body: Some(MpmBodyComp {
                                 material: MpmMaterialKind::DynamicRigid,
                                 ..Default::default()
                             }),
-                            cloth: None,
-                            force_field: None,
+                            ..Default::default()
                         },
                     },
                     None,
@@ -665,36 +780,35 @@ impl StudioTabViewer<'_> {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            id: None,
                             name: "ClothBanner".into(),
-                            active: true,
                             tags: vec!["cloth".into()],
                             transform: Transform {
                                 pos: [0.0, 2.4, 0.0],
                                 ..Default::default()
                             },
-                            parent: None,
-                            solid: None,
-                            emitter: None,
-                            mpm_body: Some(MpmBodyComp {
-                                material: MpmMaterialKind::Cloth,
-                                fill_interior: false,
-                                ..Default::default()
-                            }),
                             cloth: Some(ClothSheetComp {
                                 cols: 14,
                                 rows: 10,
                                 spacing: 0.10,
-                                color: [228, 59, 68],
-                                ramp_id: 7,
-                                kind_id: 30,
-                                footprint: FootprintShape::Square,
                                 pin_mode: ClothPinMode::LeftEdge,
                                 stretch_stiffness: 0.88,
                                 bend_stiffness: 0.25,
                                 tear_stretch_ratio: 2.4,
                             }),
-                            force_field: None,
+                            material: Some(PixelMaterialComp {
+                                color: [228, 59, 68],
+                                ramp_id: 7,
+                                footprint: FootprintShape::Square,
+                                opacity: 0.98,
+                                outline_group_id: 30,
+                                ..Default::default()
+                            }),
+                            mpm_body: Some(MpmBodyComp {
+                                material: MpmMaterialKind::Cloth,
+                                fill_interior: false,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
                         },
                     },
                     None,
@@ -704,16 +818,8 @@ impl StudioTabViewer<'_> {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            id: None,
                             name: "WindField".into(),
-                            active: true,
                             tags: vec!["field".into()],
-                            transform: Transform::default(),
-                            parent: None,
-                            solid: None,
-                            emitter: None,
-                            mpm_body: None,
-                            cloth: None,
                             force_field: Some(ForceFieldComp {
                                 kind: ForceFieldKind::Wind,
                                 strength: 8.0,
@@ -721,6 +827,43 @@ impl StudioTabViewer<'_> {
                                 direction: [1.0, 0.1, 0.2],
                                 enabled: true,
                             }),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Light").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "DirectionalLight".into(),
+                            tags: vec!["light".into()],
+                            transform: Transform {
+                                pos: [2.5, 3.5, 2.0],
+                                rot_deg: [-42.0, 35.0, 0.0],
+                                scale: [1.0; 3],
+                            },
+                            directional_light: Some(DirectionalLightComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Camera").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "GameCamera".into(),
+                            tags: vec!["camera".into()],
+                            transform: Transform {
+                                pos: [5.5, 4.5, 5.5],
+                                rot_deg: [-32.0, 45.0, 0.0],
+                                scale: [1.0; 3],
+                            },
+                            camera: Some(CameraComp::default()),
+                            ..Default::default()
                         },
                     },
                     None,
@@ -915,10 +1058,14 @@ impl StudioTabViewer<'_> {
     }
 
     fn ui_inspector(&mut self, ui: &mut egui::Ui) {
+        let active_primary_cam_id = self.host.active_primary_camera().map(|(_, id)| id);
         draw_entity_inspector(
             ui,
             &self.host.state.world,
             self.selected_entity,
+            &self.host.state.camera,
+            &mut self.host.preview_game_camera,
+            active_primary_cam_id,
             self.inspector_ui,
             &mut self.out.commands,
         );
@@ -926,352 +1073,356 @@ impl StudioTabViewer<'_> {
 
     fn ui_style(&mut self, ui: &mut egui::Ui) {
         let mut s = self.host.state.settings.clone();
-        let mut res = self.host.state.bake_resolution;
 
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            ui.collapsing("SDF Baker", |ui| {
-                if ui
-                    .add(egui::Slider::new(&mut res, 0.05..=0.28).text("Bake Res"))
-                    .changed()
-                {
-                    self.host.state.bake_resolution = res;
-                }
-                if ui.button("Re-bake SDF World").clicked() {
-                    self.out
-                        .commands
-                        .push((EngineCommand::RebakeSdf { resolution: res }, None));
-                }
-            });
-
-            egui::CollapsingHeader::new("MPM Unified Physics")
-                .default_open(self.host.mpm.particle_count() > 0)
-                .show(ui, |ui| {
-                    ui.label(format!(
-                        "Particles: {} | Rigids: {} | Cloth: {} | Fields: {}",
-                        self.host.mpm.particle_count(),
-                        self.host.mpm.rigid_body_count(),
-                        self.host.mpm.cloth_sheet_count(),
-                        self.host.mpm.force_field_count(),
-                    ));
-                    ui.add(
-                        egui::Slider::new(&mut self.host.mpm.gravity[1], -25.0..=5.0)
-                            .text("Gravity Y"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.host.mpm.substeps_per_tick, 4..=24)
-                            .text("Substeps"),
-                    );
-                    ui.add(
-                        egui::Slider::new(&mut self.host.mpm.damping, 0.0..=4.0).text("Damping"),
-                    );
-                    if ui.button("💥 Trigger Center Impulse").clicked() {
-                        self.out.commands.push((
-                            EngineCommand::ApplyImpulse {
-                                pos: [0.0, 0.6, 0.2],
-                                impulse: [0.0, 5.5, 0.0],
-                                radius: 1.8,
-                            },
-                            None,
-                        ));
-                    }
-                });
-
-            egui::CollapsingHeader::new("Pixel Style & Footprints")
-                .default_open(true)
-                .show(ui, |ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut s.pixel_scale, 1..=8).text("Pixel Scale"))
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    pixel_scale: Some(s.pixel_scale),
-                                    ..Default::default()
+        egui::ScrollArea::vertical()
+            .id_salt("style_palette_scroll")
+            .show(ui, |ui| {
+                egui::CollapsingHeader::new("Pixel Style & Footprints")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut s.pixel_scale, 1..=8).text("Pixel Scale"))
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        pixel_scale: Some(s.pixel_scale),
+                                        ..Default::default()
+                                    },
                                 },
-                            },
-                            Some("style:pixel_scale".into()),
-                        ));
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut s.splat_scale, 0.4..=2.5).text("Splat Scale"))
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    splat_scale: Some(s.splat_scale),
-                                    ..Default::default()
+                                Some("style:pixel_scale".into()),
+                            ));
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut s.splat_scale, 0.4..=2.5).text("Splat Scale"))
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        splat_scale: Some(s.splat_scale),
+                                        ..Default::default()
+                                    },
                                 },
-                            },
-                            Some("style:splat_scale".into()),
-                        ));
-                    }
+                                Some("style:splat_scale".into()),
+                            ));
+                        }
 
-                    let fp_label = s
-                        .footprint_override
-                        .map(|f| f.label())
-                        .unwrap_or("Per-Splat (Baked)");
-                    let mut fp_changed = false;
-                    egui::ComboBox::from_label("Footprint")
-                        .selected_text(fp_label)
-                        .show_ui(ui, |ui| {
-                            fp_changed |= ui
-                                .selectable_value(&mut s.footprint_override, None, "Per-Splat (Baked)")
-                                .changed();
-                            for fp in FootprintShape::ALL {
+                        let fp_label = s
+                            .footprint_override
+                            .map(|f| f.label())
+                            .unwrap_or("Per-Splat (Baked)");
+                        let mut fp_changed = false;
+                        egui::ComboBox::from_label("Footprint")
+                            .selected_text(fp_label)
+                            .show_ui(ui, |ui| {
                                 fp_changed |= ui
-                                    .selectable_value(&mut s.footprint_override, Some(fp), fp.label())
+                                    .selectable_value(&mut s.footprint_override, None, "Per-Splat (Baked)")
                                     .changed();
+                                for fp in FootprintShape::ALL {
+                                    fp_changed |= ui
+                                        .selectable_value(&mut s.footprint_override, Some(fp), fp.label())
+                                        .changed();
+                                }
+                            });
+                        if fp_changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        footprint_override: Some(s.footprint_override),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        let mut dm_changed = false;
+                        egui::ComboBox::from_label("Dither")
+                            .selected_text(s.dither_mode.label())
+                            .show_ui(ui, |ui| {
+                                for dm in DitherMode::ALL {
+                                    dm_changed |=
+                                        ui.selectable_value(&mut s.dither_mode, dm, dm.label()).changed();
+                                }
+                            });
+                        if dm_changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        dither_mode: Some(s.dither_mode),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        if ui
+                            .add(egui::Slider::new(&mut s.dither_strength, 0.0..=1.5).text("Dither Str"))
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        dither_strength: Some(s.dither_strength),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:dither_str".into()),
+                            ));
+                        }
+
+                        if ui.checkbox(&mut s.outline_enabled, "1px Outlines").changed() {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        outline_enabled: Some(s.outline_enabled),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("Palette & Background")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let cur_name = self.host.state.active_palette().name.clone();
+                        let names: Vec<String> = self
+                            .host
+                            .state
+                            .palettes
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect();
+                        egui::ComboBox::from_label("Palette")
+                            .selected_text(cur_name)
+                            .show_ui(ui, |ui| {
+                                for name in names {
+                                    if ui
+                                        .selectable_label(
+                                            self.host.state.active_palette().name == name,
+                                            &name,
+                                        )
+                                        .clicked()
+                                    {
+                                        self.out
+                                            .commands
+                                            .push((EngineCommand::SelectPalette { name }, None));
+                                    }
+                                }
+                            });
+
+                        if ui
+                            .checkbox(&mut s.use_color_ramps, "Ink Studio 4-Step Ramps")
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        use_color_ramps: Some(s.use_color_ramps),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        ui.horizontal(|ui| {
+                            ui.label("Background:");
+                            let mut bg_rgb = [
+                                (s.background_srgb[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (s.background_srgb[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                                (s.background_srgb[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                            ];
+                            if ui.color_edit_button_srgb(&mut bg_rgb).changed() {
+                                self.out.commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            background_srgb: Some([
+                                                bg_rgb[0] as f32 / 255.0,
+                                                bg_rgb[1] as f32 / 255.0,
+                                                bg_rgb[2] as f32 / 255.0,
+                                            ]),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    Some("style:bg_color".into()),
+                                ));
                             }
                         });
-                    if fp_changed {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    footprint_override: Some(s.footprint_override),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
+                    });
 
-                    let mut dm_changed = false;
-                    egui::ComboBox::from_label("Dither")
-                        .selected_text(s.dither_mode.label())
-                        .show_ui(ui, |ui| {
-                            for dm in DitherMode::ALL {
-                                dm_changed |=
-                                    ui.selectable_value(&mut s.dither_mode, dm, dm.label()).changed();
-                            }
-                        });
-                    if dm_changed {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    dither_mode: Some(s.dither_mode),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-
-                    if ui
-                        .add(egui::Slider::new(&mut s.dither_strength, 0.0..=1.5).text("Dither Str"))
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    dither_strength: Some(s.dither_strength),
-                                    ..Default::default()
-                                },
-                            },
-                            Some("style:dither_str".into()),
-                        ));
-                    }
-
-                    if ui.checkbox(&mut s.outline_enabled, "1px Outlines").changed() {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    outline_enabled: Some(s.outline_enabled),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-                });
-
-            egui::CollapsingHeader::new("Palette & Live Sun")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let cur_name = self.host.state.active_palette().name.clone();
-                    let names: Vec<String> = self
-                        .host
-                        .state
-                        .palettes
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect();
-                    egui::ComboBox::from_label("Palette")
-                        .selected_text(cur_name)
-                        .show_ui(ui, |ui| {
-                            for name in names {
+                egui::CollapsingHeader::new("Scene Lighting")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if let Some((light_id, light_name, _)) =
+                            self.host.active_directional_light_entity()
+                        {
+                            ui.horizontal(|ui| {
+                                ui.label(format!("☀ Active Sun: #{} {}", light_id.0, light_name));
                                 if ui
-                                    .selectable_label(
-                                        self.host.state.active_palette().name == name,
-                                        &name,
-                                    )
+                                    .small_button("Select")
+                                    .on_hover_text("Select DirectionalLight entity to edit Azimuth, Elevation, Tint & Intensity in Inspector")
                                     .clicked()
                                 {
-                                    self.out
-                                        .commands
-                                        .push((EngineCommand::SelectPalette { name }, None));
+                                    *self.selected_entity = Some(light_id);
+                                    self.out.focus_tab = Some(EditorTab::Inspector);
+                                }
+                            });
+                            ui.small("Edit sun direction, tint, intensity & ambient on the DirectionalLight entity in Inspector.");
+                        } else {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(240, 195, 85),
+                                "⚠ No active DirectionalLight (using fallback lighting)",
+                            );
+                            if ui.button("+ Add SunLight").clicked() {
+                                self.out.commands.push((
+                                    EngineCommand::SpawnEntity {
+                                        blueprint: EntityBlueprint {
+                                            name: "SunLight".into(),
+                                            tags: vec!["light".into(), "sun".into()],
+                                            transform: Transform {
+                                                pos: [2.5, 3.5, 2.0],
+                                                rot_deg: [-54.0, 38.0, 0.0],
+                                                scale: [1.0; 3],
+                                            },
+                                            directional_light: Some(DirectionalLightComp {
+                                                color: [1.0, 1.0, 1.0],
+                                                intensity: 0.92,
+                                                ambient: 0.36,
+                                                enabled: true,
+                                            }),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                                self.out.focus_tab = Some(EditorTab::Inspector);
+                            }
+                        }
+                    });
+            });
+    }
+
+    fn ui_world_settings(&mut self, ui: &mut egui::Ui) {
+        let s = self.host.state.settings.clone();
+        let mut res = self.host.state.bake_resolution;
+
+        egui::ScrollArea::vertical()
+            .id_salt("world_settings_scroll")
+            .show(ui, |ui| {
+                egui::CollapsingHeader::new("MPM Unified Physics")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.label(format!(
+                            "Particles: {} | Rigids: {} | Cloth: {} | Fields: {}",
+                            self.host.mpm.particle_count(),
+                            self.host.mpm.rigid_body_count(),
+                            self.host.mpm.cloth_sheet_count(),
+                            self.host.mpm.force_field_count(),
+                        ));
+                        ui.add(
+                            egui::Slider::new(&mut self.host.mpm.gravity[1], -25.0..=5.0)
+                                .text("Gravity Y"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.host.mpm.substeps_per_tick, 4..=24)
+                                .text("Substeps"),
+                        );
+                        ui.add(
+                            egui::Slider::new(&mut self.host.mpm.damping, 0.0..=4.0)
+                                .text("Damping"),
+                        );
+                        if ui.button("💥 Trigger Center Impulse").clicked() {
+                            self.out.commands.push((
+                                EngineCommand::ApplyImpulse {
+                                    pos: [0.0, 0.6, 0.2],
+                                    impulse: [0.0, 5.5, 0.0],
+                                    radius: 1.8,
+                                },
+                                None,
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("SDF Baker")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut res, 0.05..=0.28).text("Bake Res"))
+                            .changed()
+                        {
+                            self.host.state.bake_resolution = res;
+                        }
+                        if ui.button("Re-bake SDF World").clicked() {
+                            self.out
+                                .commands
+                                .push((EngineCommand::RebakeSdf { resolution: res }, None));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("Render Pipeline & Export")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Sorter:");
+                            if ui
+                                .selectable_label(s.sort_mode == SortMode::GpuRadix, "GPU Radix")
+                                .clicked()
+                            {
+                                self.out.commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            sort_mode: Some(SortMode::GpuRadix),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+                            if ui
+                                .selectable_label(s.sort_mode == SortMode::CpuCounting, "CPU Counting")
+                                .clicked()
+                            {
+                                self.out.commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            sort_mode: Some(SortMode::CpuCounting),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+                        });
+
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            if ui.button("Export 1:1 PNG").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_file_name("pixel_gs_native.png")
+                                    .add_filter("PNG", &["png"])
+                                    .save_file()
+                                {
+                                    self.out.export_png_native = Some(p);
+                                }
+                            }
+                            if ui.button("Export Upscaled PNG").clicked() {
+                                if let Some(p) = rfd::FileDialog::new()
+                                    .set_file_name("pixel_gs_upscaled.png")
+                                    .add_filter("PNG", &["png"])
+                                    .save_file()
+                                {
+                                    self.out.export_png_upscaled = Some(p);
                                 }
                             }
                         });
-
-                    if ui
-                        .checkbox(&mut s.use_color_ramps, "Ink Studio 4-Step Ramps")
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    use_color_ramps: Some(s.use_color_ramps),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-
-                    if ui
-                        .add(egui::Slider::new(&mut s.sun_azimuth_deg, -180.0..=180.0).text("Sun Az"))
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    sun_azimuth_deg: Some(s.sun_azimuth_deg),
-                                    ..Default::default()
-                                },
-                            },
-                            Some("style:sun_az".into()),
-                        ));
-                    }
-                    if ui
-                        .add(egui::Slider::new(&mut s.sun_elevation_deg, 5.0..=89.0).text("Sun El"))
-                        .changed()
-                    {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    sun_elevation_deg: Some(s.sun_elevation_deg),
-                                    ..Default::default()
-                                },
-                            },
-                            Some("style:sun_el".into()),
-                        ));
-                    }
-                });
-
-            egui::CollapsingHeader::new("Camera, Pipeline & Export")
-                .default_open(true)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .selectable_label(
-                                self.host.state.camera.projection == ProjectionMode::Orthographic,
-                                "Isometric",
-                            )
-                            .clicked()
-                        {
-                            self.out.commands.push((
-                                EngineCommand::SetCameraPreset {
-                                    preset: CameraPreset::Isometric,
-                                },
-                                None,
-                            ));
-                        }
-                        if ui
-                            .selectable_label(
-                                self.host.state.camera.projection == ProjectionMode::Perspective,
-                                "Perspective",
-                            )
-                            .clicked()
-                        {
-                            self.out.commands.push((
-                                EngineCommand::SetCameraPreset {
-                                    preset: CameraPreset::Perspective,
-                                },
-                                None,
-                            ));
-                        }
-                        if ui.button("Frame").clicked() {
-                            self.out.commands.push((EngineCommand::FrameCamera, None));
-                        }
                     });
-
-                    ui.horizontal(|ui| {
-                        ui.label("Sorter:");
-                        if ui
-                            .selectable_label(s.sort_mode == SortMode::GpuRadix, "GPU Radix")
-                            .clicked()
-                        {
-                            self.out.commands.push((
-                                EngineCommand::SetRenderSettings {
-                                    patch: RenderSettingsPatch {
-                                        sort_mode: Some(SortMode::GpuRadix),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-                        if ui
-                            .selectable_label(s.sort_mode == SortMode::CpuCounting, "CPU Counting")
-                            .clicked()
-                        {
-                            self.out.commands.push((
-                                EngineCommand::SetRenderSettings {
-                                    patch: RenderSettingsPatch {
-                                        sort_mode: Some(SortMode::CpuCounting),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-                    });
-
-                    let mut dv_changed = false;
-                    egui::ComboBox::from_label("Debug View")
-                        .selected_text(s.debug_view.label())
-                        .show_ui(ui, |ui| {
-                            for dv in DebugView::ALL {
-                                dv_changed |=
-                                    ui.selectable_value(&mut s.debug_view, dv, dv.label()).changed();
-                            }
-                        });
-                    if dv_changed {
-                        self.out.commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    debug_view: Some(s.debug_view),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-
-                    ui.horizontal(|ui| {
-                        if ui.button("Export 1:1 PNG").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_file_name("pixel_gs_native.png")
-                                .add_filter("PNG", &["png"])
-                                .save_file()
-                            {
-                                self.out.export_png_native = Some(p);
-                            }
-                        }
-                        if ui.button("Export Upscaled PNG").clicked() {
-                            if let Some(p) = rfd::FileDialog::new()
-                                .set_file_name("pixel_gs_upscaled.png")
-                                .add_filter("PNG", &["png"])
-                                .save_file()
-                            {
-                                self.out.export_png_upscaled = Some(p);
-                            }
-                        }
-                    });
-                });
-        });
+            });
     }
 
     fn ui_console(&mut self, ui: &mut egui::Ui) {
@@ -1324,9 +1475,13 @@ impl StudioTabViewer<'_> {
 fn component_badges(comps: &[String]) -> String {
     let mut out = String::new();
     for c in comps {
-        if c == "SdfSolid" {
+        if c == "SplatAsset" {
+            out.push_str("📦 ");
+        } else if c == "CsgGroup" {
+            out.push_str("🧩 ");
+        } else if c == "ProceduralSdf" {
             out.push_str("◆ ");
-        } else if c == "ParticleEmitter" {
+        } else if c == "ParticleVolume" {
             out.push_str("✦ ");
         } else if c.starts_with("MpmBody") {
             out.push_str("⚛ ");
@@ -1334,6 +1489,10 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("⚑ ");
         } else if c == "ForceField" {
             out.push_str("〰 ");
+        } else if c == "DirectionalLight" {
+            out.push_str("☀ ");
+        } else if c == "Camera" {
+            out.push_str("📷 ");
         }
     }
     out.trim_end().to_string()

@@ -14,6 +14,7 @@ struct StyleUniform {
     post_params: vec4<f32>,        // x = dither_mode, y = dither_strength, z = outline_enabled, w = outline_depth_thresh
     outline_color_norm: vec4<f32>, // xyz = outline_color_linear, w = outline_normal_thresh
     counts_debug: vec4<u32>,       // z = debug_mode
+    sun_color: vec4<f32>,          // xyz = sun tint linear rgb
 };
 
 struct PaletteUniform {
@@ -217,11 +218,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let relight = style.sun_relight.w;
     let ambient = style.bg_ambient.w;
 
-    // Live Sun directional + hemisphere ambient illumination
+    // Live Sun directional (tinted by DirectionalLightComp::color) + hemisphere ambient illumination
     let ndotl = max(dot(n, sun_dir), 0.0);
     let hemi = mix(0.55, 1.05, n.y * 0.5 + 0.5);
-    let lit_factor = clamp(ambient * hemi + ndotl * (0.95 - ambient * 0.35), 0.08, 1.15);
-    let lit_rgb = mix(albedo, albedo * lit_factor, relight);
+    let lit_factor_rgb = clamp(
+        vec3<f32>(ambient * hemi) + style.sun_color.rgb * (ndotl * (0.95 - ambient * 0.35)),
+        vec3<f32>(0.08),
+        vec3<f32>(1.15)
+    );
+    let lit_rgb = mix(albedo, albedo * lit_factor_rgb, relight);
 
     // Palette resolve (Bypass / Ink-Studio Color Ramp / OKLab nearest swatch)
     var resolved: vec3<f32>;

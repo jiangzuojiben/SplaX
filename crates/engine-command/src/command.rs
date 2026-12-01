@@ -1,10 +1,11 @@
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
+use engine_core::render_settings::{
+    DebugView, DitherMode, FootprintShape, RenderSettings, SortMode,
+};
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
-use engine_render::settings::{DebugView, DitherMode, RenderSettings, SortMode};
 use engine_scene::scene_doc::SceneDoc;
-use engine_splat::types::FootprintShape;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 

@@ -20,6 +20,8 @@ struct StyleUniform {
     outline_color_norm: vec4<f32>,
     // x = total_splats, y = padded_splats, z = debug_mode, w = anim_enabled
     counts_debug: vec4<u32>,
+    // xyz = sun tint linear rgb, w = 1.0
+    sun_color: vec4<f32>,
 };
 
 struct SplatGpu {
@@ -29,12 +31,19 @@ struct SplatGpu {
     anim_extra: vec4<f32>,
 };
 
+struct GpuInstance {
+    model: mat4x4<f32>,
+    entity_id_flags: vec4<u32>,
+    tint_material: vec4<f32>,
+};
+
 struct ProjectedSplat {
     center_depth_radius: vec4<f32>,
     conic_opacity: vec4<f32>,
     color_ramp: vec4<f32>,
     normal_meta: vec4<f32>,
     inv_axes: vec4<f32>,
+    entity_meta: vec4<u32>,
 };
 
 struct DrawIndirectArgs {
@@ -51,6 +60,8 @@ struct DrawIndirectArgs {
 @group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
 @group(0) @binding(5) var<storage, read_write> sort_vals: array<u32>;
 @group(0) @binding(6) var<storage, read_write> draw_indirect: DrawIndirectArgs;
+@group(0) @binding(7) var<storage, read> instances: array<GpuInstance>;
+@group(0) @binding(8) var<storage, read> splat_instance_ids: array<u32>;
 
 fn srgb_to_linear_scalar(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -123,8 +134,21 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let s = raw_splats[idx];
+    let inst_idx = splat_instance_ids[idx];
+    let inst = instances[inst_idx];
+    let inst_flags = inst.entity_id_flags.z;
+    // Bit 0: INSTANCE_FLAG_ACTIVE — immediate zero-rebake GPU culling when entity is inactive!
+    if ((inst_flags & 1u) == 0u) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    var opacity = s.pos_density.w;
+    if ((inst_flags & 8u) != 0u) {
+        opacity = clamp(opacity * inst.tint_material.w, 0.0, 1.0);
+    }
     // NaN-safe cull for hidden volumetric interior MPM particles (density <= 0.001 or NaN)
-    if (!(s.pos_density.w > 0.001)) {
+    if (!(opacity > 0.001)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
@@ -140,7 +164,30 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         normal = normalize(normal);
     }
 
+    // Bit 1: INSTANCE_FLAG_WORLD_SPACE_LIVE — if clear, apply per-instance Local -> World affine transform on GPU!
+    let is_world_live = (inst_flags & 2u) != 0u;
     var world_pos = s.pos_density.xyz;
+    let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+    if (!is_world_live) {
+        world_pos = (inst.model * vec4<f32>(world_pos, 1.0)).xyz;
+        let cof0 = cross(a_mat[1], a_mat[2]);
+        let cof1 = cross(a_mat[2], a_mat[0]);
+        let cof2 = cross(a_mat[0], a_mat[1]);
+        let det_a = dot(a_mat[0], cof0);
+        var wn: vec3<f32>;
+        if (abs(det_a) > 1e-12) {
+            // Exact (A^-1)^T * n = cofactor(A) * n / det(A): preserves reflection sign and works at tiny scales!
+            wn = (mat3x3<f32>(cof0, cof1, cof2) * normal) / det_a;
+        } else {
+            wn = a_mat * normal;
+        }
+        if (dot(wn, wn) > 1e-12) {
+            normal = normalize(wn);
+        } else {
+            normal = vec3<f32>(0.0, 1.0, 0.0);
+        }
+    }
+
     if (style.counts_debug.w != 0u) {
         world_pos = evaluate_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
     }
@@ -179,12 +226,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let s2 = scale_mult * scale_mult;
 
-    // Reconstruct symmetric 3D covariance matrix
-    let sigma = mat3x3<f32>(
+    // Reconstruct symmetric 3D covariance matrix and transform by instance affine matrix if local-space
+    var sigma = mat3x3<f32>(
         vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
         vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
         vec3<f32>(s.cov0_color.z, s.cov1_kind.y,  s.cov1_kind.z)
-    ) * s2;
+    );
+    if (!is_world_live) {
+        sigma = a_mat * sigma * transpose(a_mat);
+    }
+    sigma = sigma * s2;
 
     let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
     let cov_view = w_rot * sigma * transpose(w_rot);
@@ -249,19 +300,38 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Unpack sRGB color + ramp_id
+    // Unpack sRGB color + ramp_id (+ optional GPU material override for external splat assets)
     let col_bits = bitcast<u32>(s.cov0_color.w);
-    let r = srgb_to_linear_scalar(f32(col_bits & 0xFFu) / 255.0);
-    let g = srgb_to_linear_scalar(f32((col_bits >> 8u) & 0xFFu) / 255.0);
-    let b_col = srgb_to_linear_scalar(f32((col_bits >> 16u) & 0xFFu) / 255.0);
-    let ramp_id = f32((col_bits >> 24u) & 0xFFu);
+    var r = srgb_to_linear_scalar(f32(col_bits & 0xFFu) / 255.0);
+    var g = srgb_to_linear_scalar(f32((col_bits >> 8u) & 0xFFu) / 255.0);
+    var b_col = srgb_to_linear_scalar(f32((col_bits >> 16u) & 0xFFu) / 255.0);
+    var ramp_id = f32((col_bits >> 24u) & 0xFFu);
+    var meta_bits = bitcast<u32>(s.cov1_kind.w);
+
+    if ((inst_flags & 8u) != 0u) {
+        let mat_packed = inst.entity_id_flags.w;
+        let ov_kind = mat_packed & 0xFFFFu;
+        let ov_fp = (mat_packed >> 16u) & 0xFFu;
+        let ov_ramp = (mat_packed >> 24u) & 0xFFu;
+        let orig_seed = (meta_bits >> 24u) & 0xFFu;
+        meta_bits = ov_kind | (ov_fp << 16u) | (orig_seed << 24u);
+        if ((inst_flags & 4u) != 0u) {
+            r = inst.tint_material.x;
+            g = inst.tint_material.y;
+            b_col = inst.tint_material.z;
+            ramp_id = f32(ov_ramp);
+        } else if (ov_ramp > 0u) {
+            ramp_id = f32(ov_ramp);
+        }
+    }
 
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
-        vec4<f32>(conic.x, conic.y, conic.z, s.pos_density.w),
+        vec4<f32>(conic.x, conic.y, conic.z, opacity),
         vec4<f32>(r, g, b_col, ramp_id),
-        vec4<f32>(normal.x, normal.y, normal.z, s.cov1_kind.w),
-        inv_axes
+        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(meta_bits)),
+        inv_axes,
+        vec4<u32>(inst.entity_id_flags.x, inst.entity_id_flags.y, 0u, 0u)
     );
 
     // 16-bit Back-to-Front depth key: farthest = 0, nearest = 65534, culled = 65535

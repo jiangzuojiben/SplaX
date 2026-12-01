@@ -1,11 +1,12 @@
 use crate::command::*;
+use engine_assets::asset_server::AssetServer;
 use engine_core::camera::OrbitCamera;
-use engine_core::dirty::DirtyFlags;
+use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
+use engine_core::render_settings::RenderSettings;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::GameWorld;
-use engine_render::settings::RenderSettings;
-use engine_scene::scene_doc::{SceneDoc, bake_world, builtin_world_by_name};
+use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, builtin_world_by_name};
 use engine_scene::spatial::{eval_world_sdf, query_splats_aabb, raycast_world_sdf};
 use engine_splat::types::WorldBuffer;
 use glam::Vec3;
@@ -20,9 +21,19 @@ pub enum RuntimeHook {
 }
 
 /// Authoritative engine document state mutated exclusively through `CommandBus`.
+/// Does NOT eagerly bake splats on mutations — emits fine-grained `DirtySet` consumed by `EngineSchedule`.
 pub struct EngineState {
     pub world: GameWorld,
+    pub assets: AssetServer,
+    /// On-demand world-space buffer for headless offline CLI (`ensure_baked_world`); NEVER eagerly baked by `CommandBus`!
     pub baked_world: WorldBuffer,
+    pub baked_world_stale: bool,
+    /// Fast-access scene bounds & splat count kept fresh by `EngineSchedule` (or `ensure_baked_world`).
+    pub bounds_min: Vec3,
+    pub bounds_max: Vec3,
+    pub splat_count_hint: usize,
+    /// Accumulated fine-grained dirty state awaiting reconciliation by `EngineSchedule`.
+    pub dirty: DirtySet,
     pub camera: OrbitCamera,
     pub settings: RenderSettings,
     pub palettes: Vec<PalettePreset>,
@@ -38,6 +49,10 @@ impl EngineState {
     }
 
     pub fn from_world(world: GameWorld) -> Self {
+        Self::from_world_and_assets(world, AssetServer::new())
+    }
+
+    pub fn from_world_and_assets(world: GameWorld, assets: AssetServer) -> Self {
         let palettes = builtin_palettes();
         let mut settings = RenderSettings::default();
         let bake_resolution = world.meta.default_res;
@@ -50,13 +65,32 @@ impl EngineState {
             .and_then(|n| palettes.iter().position(|p| p.name.eq_ignore_ascii_case(n)))
             .unwrap_or(0);
 
-        let baked_world = bake_world(&world, Some(bake_resolution));
+        let (bounds_min, bounds_max) = estimate_world_bounds_fast(&world, &assets);
+        let mut baked_world = WorldBuffer::from_splats(world.meta.name.clone(), Vec::new());
+        baked_world.bounds_min = bounds_min;
+        baked_world.bounds_max = bounds_max;
+        baked_world.background = world.meta.background;
+        baked_world.default_palette = world.meta.default_palette.clone();
+
         let mut camera = OrbitCamera::new_isometric();
-        camera.frame_bounds(baked_world.center(), baked_world.radius());
+        camera.frame_bounds(
+            (bounds_min + bounds_max) * 0.5,
+            ((bounds_max - bounds_min).length() * 0.5).max(0.5),
+        );
+
+        let mut dirty = DirtySet::default();
+        dirty.mark_full_rebuild();
+        dirty.flags |= DirtyFlags::UPDATE_PALETTE | DirtyFlags::FRAME_CAMERA;
 
         Self {
             world,
+            assets,
             baked_world,
+            baked_world_stale: true,
+            bounds_min,
+            bounds_max,
+            splat_count_hint: 0,
+            dirty,
             camera,
             settings,
             palettes,
@@ -70,8 +104,37 @@ impl EngineState {
         &self.palettes[self.selected_palette]
     }
 
+    pub fn scene_center(&self) -> Vec3 {
+        (self.bounds_min + self.bounds_max) * 0.5
+    }
+
+    pub fn scene_radius(&self) -> f32 {
+        ((self.bounds_max - self.bounds_min).length() * 0.5).max(0.5)
+    }
+
+    pub fn set_scene_metrics(&mut self, bounds_min: Vec3, bounds_max: Vec3, splat_count: usize) {
+        self.bounds_min = bounds_min;
+        self.bounds_max = bounds_max;
+        self.splat_count_hint = splat_count;
+        self.baked_world.bounds_min = bounds_min;
+        self.baked_world.bounds_max = bounds_max;
+    }
+
+    /// Lazily bake world-space `WorldBuffer` on demand (used ONLY by offline headless CLI commands).
+    pub fn ensure_baked_world(&mut self) -> &WorldBuffer {
+        if self.baked_world_stale {
+            self.rebake_now();
+        }
+        &self.baked_world
+    }
+
     pub fn rebake_now(&mut self) {
-        self.baked_world = bake_world(&self.world, Some(self.bake_resolution));
+        self.baked_world =
+            bake_world_with_assets(&self.world, &mut self.assets, Some(self.bake_resolution));
+        self.bounds_min = self.baked_world.bounds_min;
+        self.bounds_max = self.baked_world.bounds_max;
+        self.splat_count_hint = self.baked_world.splats.len();
+        self.baked_world_stale = false;
     }
 
     fn capture_undo_snapshot(&self) -> StateSnapshot {
@@ -85,6 +148,7 @@ impl EngineState {
         }
     }
 
+    /// Restores document state with ZERO synchronous CPU baking; emits full-rebuild dirty flags for `EngineSchedule`.
     fn restore_undo_snapshot(&mut self, snap: &StateSnapshot) -> DirtyFlags {
         self.world = snap.doc.to_world();
         self.camera = snap.camera.clone();
@@ -92,8 +156,87 @@ impl EngineState {
         self.palettes = snap.palettes.clone();
         self.selected_palette = snap.selected_palette.min(self.palettes.len().saturating_sub(1));
         self.bake_resolution = snap.bake_resolution;
-        self.rebake_now();
-        DirtyFlags::UPLOAD_WORLD | DirtyFlags::UPDATE_PALETTE | DirtyFlags::VIRTUAL_SIZE | DirtyFlags::REBUILD_MPM
+        self.baked_world_stale = true;
+        let (bmin, bmax) = estimate_world_bounds_fast(&self.world, &self.assets);
+        self.set_scene_metrics(bmin, bmax, self.splat_count_hint);
+        let flags = DirtyFlags::UPLOAD_WORLD
+            | DirtyFlags::UPDATE_PALETTE
+            | DirtyFlags::VIRTUAL_SIZE
+            | DirtyFlags::REBUILD_MPM;
+        self.dirty.mark_full_rebuild();
+        self.dirty.flags |= flags;
+        flags
+    }
+}
+
+/// Fast O(entities) analytic world AABB estimate (ZERO CPU voxel baking) used before first GPU sync.
+/// Honors cached `AssetServer` local bounds for `SplatAssetRefComp` and skips subtractive CSG solids.
+fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3, Vec3) {
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&engine_ecs::components::GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(glam::Mat4::IDENTITY);
+        if let Ok(aref) = world.ecs.get::<&engine_ecs::components::SplatAssetRefComp>(e) {
+            let cached = aref
+                .source_uri
+                .as_deref()
+                .and_then(|u| assets.get_by_uri(u))
+                .or_else(|| assets.get(aref.asset));
+            let (lmin, lmax) = cached
+                .map(|a| (a.bounds_min, a.bounds_max))
+                .unwrap_or((Vec3::splat(-1.0), Vec3::splat(1.0)));
+            for &x in &[lmin.x, lmax.x] {
+                for &y in &[lmin.y, lmax.y] {
+                    for &z in &[lmin.z, lmax.z] {
+                        let p = global.transform_point3(Vec3::new(x, y, z));
+                        bmin = bmin.min(p);
+                        bmax = bmax.max(p);
+                    }
+                }
+            }
+            continue;
+        }
+        let center = global.transform_point3(Vec3::ZERO);
+        let ext = if let Ok(sdf) = world.ecs.get::<&engine_ecs::components::ProceduralSdfComp>(e) {
+            if matches!(
+                sdf.op,
+                engine_splat::sdf::CsgOp::Subtract | engine_splat::sdf::CsgOp::SmoothSubtract { .. }
+            ) {
+                continue;
+            }
+            let s = Vec3::new(
+                global.x_axis.truncate().length(),
+                global.y_axis.truncate().length(),
+                global.z_axis.truncate().length(),
+            )
+            .max(Vec3::splat(0.05));
+            sdf.shape.local_half_extents() * s
+        } else if let Ok(pv) = world.ecs.get::<&engine_ecs::components::ParticleVolumeComp>(e) {
+            Vec3::from(pv.half_extents).abs().max(Vec3::splat(0.1))
+        } else if let Ok(cl) = world.ecs.get::<&engine_ecs::components::ClothSheetComp>(e) {
+            let w = (cl.cols.max(2) as f32) * cl.spacing * 0.5;
+            let h = (cl.rows.max(2) as f32) * cl.spacing * 0.5;
+            Vec3::new(w, h, 0.2)
+        } else {
+            continue;
+        };
+        bmin = bmin.min(center - ext);
+        bmax = bmax.max(center + ext);
+    }
+    if !bmin.is_finite() || !bmax.is_finite() {
+        (Vec3::splat(-1.0), Vec3::splat(1.0))
+    } else {
+        (bmin, bmax)
     }
 }
 
@@ -249,36 +392,63 @@ impl CommandBus {
 
         let before = state.capture_undo_snapshot();
         let hooks_len = state.pending_runtime_hooks.len();
-        let mut total_dirty = DirtyFlags::NONE;
+        let dirty_before = state.dirty.clone();
+        let stale_before = state.baked_world_stale;
+        let bmin_before = state.bounds_min;
+        let bmax_before = state.bounds_max;
+        let splat_hint_before = state.splat_count_hint;
+        let mut batch_dirty = DirtySet::default();
         let mut last_entity: Option<EntityId> = None;
         let mut mutates_state = false;
 
         for cmd in cmds {
             match apply_single_command(state, cmd) {
                 Ok((dirty, ent, undoable)) => {
-                    total_dirty |= dirty;
+                    batch_dirty.flags |= dirty;
+                    if dirty.contains(DirtyFlags::REBAKE_SDF) {
+                        batch_dirty.flags |= DirtyFlags::UPLOAD_WORLD | DirtyFlags::REBUILD_MPM;
+                        batch_dirty.full_asset_rebuild = true;
+                        batch_dirty.physics_dirty = true;
+                        if let Some(eid) = ent {
+                            batch_dirty.dirty_assets.insert(eid.0);
+                        }
+                    } else if dirty.contains(DirtyFlags::SYNC_INSTANCES) {
+                        if let Some(eid) = ent {
+                            batch_dirty.dirty_instances.insert(eid.0);
+                        }
+                    }
                     if ent.is_some() {
                         last_entity = ent;
                     }
                     mutates_state |= undoable;
                 }
                 Err(err) => {
-                    // Atomic rollback on batch failure (including any queued runtime/physics hooks)
+                    // Atomic rollback on batch failure (preserving exact GPU bounds, stale bit, hooks & dirty set)
                     state.pending_runtime_hooks.truncate(hooks_len);
                     let _ = state.restore_undo_snapshot(&before);
+                    state.dirty = dirty_before;
+                    state.baked_world_stale = stale_before;
+                    state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
                     return Err(err);
                 }
             }
         }
 
-        if total_dirty.contains(DirtyFlags::REBAKE_SDF) {
-            state.rebake_now();
-            total_dirty |= DirtyFlags::UPLOAD_WORLD | DirtyFlags::REBUILD_MPM;
+        let scene_changed = batch_dirty.needs_asset_sync() || batch_dirty.needs_instance_sync();
+        if scene_changed {
+            state.baked_world_stale = true;
         }
+        state.dirty.merge(&batch_dirty);
+
+        let total_dirty = batch_dirty.flags;
         if total_dirty.contains(DirtyFlags::FRAME_CAMERA) {
+            if scene_changed {
+                let (bmin, bmax) = estimate_world_bounds_fast(&state.world, &state.assets);
+                state.set_scene_metrics(bmin, bmax, state.splat_count_hint);
+            }
             state
                 .camera
-                .frame_bounds(state.baked_world.center(), state.baked_world.radius());
+                .frame_bounds(state.scene_center(), state.scene_radius());
         }
 
         let id = self.alloc_id();
@@ -437,9 +607,9 @@ impl CommandBus {
                 "meta": state.world.meta,
                 "entity_count": state.world.entity_count(),
                 "entities": state.world.list_entities(None),
-                "splat_count": state.baked_world.splats.len(),
-                "bounds_min": state.baked_world.bounds_min.to_array(),
-                "bounds_max": state.baked_world.bounds_max.to_array(),
+                "splat_count": state.splat_count_hint,
+                "bounds_min": state.bounds_min.to_array(),
+                "bounds_max": state.bounds_max.to_array(),
                 "bake_resolution": state.bake_resolution,
                 "palette": state.active_palette().name,
             })),
@@ -472,8 +642,18 @@ impl CommandBus {
                 serde_json::to_value(hit).map_err(|e| e.to_string())
             }
             EngineQuery::AabbQuery { min, max } => {
-                let res = query_splats_aabb(&state.baked_world, Vec3::from(min), Vec3::from(max));
-                serde_json::to_value(res).map_err(|e| e.to_string())
+                if state.baked_world_stale {
+                    let wb = engine_scene::scene_doc::bake_world(
+                        &state.world,
+                        Some(state.bake_resolution),
+                    );
+                    let res = query_splats_aabb(&wb, Vec3::from(min), Vec3::from(max));
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                } else {
+                    let res =
+                        query_splats_aabb(&state.baked_world, Vec3::from(min), Vec3::from(max));
+                    serde_json::to_value(res).map_err(|e| e.to_string())
+                }
             }
             EngineQuery::CameraGet => serde_json::to_value(&state.camera).map_err(|e| e.to_string()),
             EngineQuery::StyleGet => {
@@ -511,7 +691,7 @@ impl CommandBus {
                 Err("PickPixel requires GPU renderer context".to_string())
             }
             EngineQuery::RuntimeMetrics => Ok(serde_json::json!({
-                "splats": state.baked_world.splats.len(),
+                "splats": state.splat_count_hint,
                 "entities": state.world.entity_count(),
                 "pixel_scale": state.settings.pixel_scale,
             })),
@@ -566,18 +746,65 @@ fn apply_single_command(
         }
         EngineCommand::SpawnEntity { blueprint } => {
             let id = state.world.spawn_blueprint(blueprint);
-            Ok((DirtyFlags::REBAKE_SDF, Some(id), true))
+            let is_pure_non_geom = is_pure_light_or_camera_leaf(&state.world, id);
+            let dirty = if is_pure_non_geom {
+                DirtyFlags::TRANSFORMS
+            } else {
+                DirtyFlags::REBAKE_SDF
+            };
+            Ok((dirty, Some(id), true))
         }
         EngineCommand::PatchEntity { id, patch } => {
+            let was_csg_child = state.world.has_csg_group_parent(id);
+            let is_external = state
+                .world
+                .hecs_entity(id)
+                .map(|e| {
+                    state
+                        .world
+                        .ecs
+                        .get::<&engine_ecs::components::SplatAssetRefComp>(e)
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            let is_pure_light_or_cam = is_pure_light_or_camera_leaf(&state.world, id);
+            let geometry_or_physics_changed = patch.splat_asset.is_some()
+                || patch.sdf.is_some()
+                || patch.csg_group.is_some()
+                || patch.particle_volume.is_some()
+                || patch.cloth.is_some()
+                || patch.anim.is_some()
+                || patch.mpm_body.is_some()
+                || patch.force_field.is_some()
+                || (patch.material.is_some() && !is_external);
             state.world.patch_entity(id, patch)?;
-            Ok((DirtyFlags::REBAKE_SDF, Some(id), true))
+            let is_csg_child = state.world.has_csg_group_parent(id);
+            let dirty = if !geometry_or_physics_changed
+                && is_pure_light_or_cam
+                && !was_csg_child
+                && !is_csg_child
+            {
+                // Pure DirectionalLight / Camera entity edits: HierarchyStage only (zero rebake, zero MPM reset!)
+                DirtyFlags::TRANSFORMS
+            } else if !geometry_or_physics_changed && !was_csg_child && !is_csg_child {
+                DirtyFlags::SYNC_INSTANCES | DirtyFlags::TRANSFORMS
+            } else {
+                DirtyFlags::REBAKE_SDF
+            };
+            Ok((dirty, Some(id), true))
         }
         EngineCommand::DeleteEntity { id } => {
+            let is_pure_non_geom = is_pure_light_or_camera_leaf(&state.world, id);
             state
                 .world
                 .despawn(id)
                 .ok_or_else(|| format!("Entity {} not found", id.0))?;
-            Ok((DirtyFlags::REBAKE_SDF, Some(id), true))
+            let dirty = if is_pure_non_geom {
+                DirtyFlags::TRANSFORMS
+            } else {
+                DirtyFlags::REBAKE_SDF
+            };
+            Ok((dirty, Some(id), true))
         }
         EngineCommand::RebakeSdf { resolution } => {
             state.bake_resolution = resolution.clamp(0.035, 0.45);
@@ -662,6 +889,43 @@ fn apply_single_command(
     }
 }
 
+fn is_pure_light_or_camera_leaf(world: &GameWorld, id: EntityId) -> bool {
+    world
+        .hecs_entity(id)
+        .map(|e| {
+            let has_geom_or_phys = world
+                .ecs
+                .get::<&engine_ecs::components::ProceduralSdfComp>(e)
+                .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::SplatAssetRefComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::CsgGroupComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::ParticleVolumeComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::ClothSheetComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::MpmBodyComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::ForceFieldComp>(e)
+                    .is_ok();
+            !has_geom_or_phys && world.children_of(id).is_empty()
+        })
+        .unwrap_or(false)
+}
+
 fn command_label(cmd: &EngineCommand) -> String {
     match cmd {
         EngineCommand::LoadPreset { name } => format!("Load Preset '{name}'"),
@@ -670,16 +934,28 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::PatchEntity { id, patch } => {
             if let Some(act) = patch.active {
                 format!("Set Active({act}) on #{}", id.0)
-            } else if patch.solid.is_some() {
-                format!("Edit SdfSolid on #{}", id.0)
-            } else if patch.emitter.is_some() {
-                format!("Edit Emitter on #{}", id.0)
+            } else if patch.sdf.is_some() {
+                format!("Edit ProceduralSdf on #{}", id.0)
+            } else if patch.csg_group.is_some() {
+                format!("Edit CsgGroup on #{}", id.0)
+            } else if patch.splat_asset.is_some() {
+                format!("Edit SplatAsset on #{}", id.0)
+            } else if patch.particle_volume.is_some() {
+                format!("Edit ParticleVolume on #{}", id.0)
+            } else if patch.material.is_some() {
+                format!("Edit PixelMaterial on #{}", id.0)
+            } else if patch.anim.is_some() {
+                format!("Edit ProceduralAnim on #{}", id.0)
             } else if patch.mpm_body.is_some() {
                 format!("Edit MpmBody on #{}", id.0)
             } else if patch.cloth.is_some() {
                 format!("Edit ClothSheet on #{}", id.0)
             } else if patch.force_field.is_some() {
                 format!("Edit ForceField on #{}", id.0)
+            } else if patch.directional_light.is_some() {
+                format!("Edit DirectionalLight on #{}", id.0)
+            } else if patch.camera.is_some() {
+                format!("Edit Camera on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -707,11 +983,10 @@ fn command_label(cmd: &EngineCommand) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_ecs::components::Transform;
+    use engine_core::render_settings::FootprintShape;
+    use engine_ecs::components::{PixelMaterialComp, ProceduralSdfComp, Transform};
     use engine_ecs::world::EntityBlueprint;
-    use engine_splat::scene_script::SolidNode;
     use engine_splat::sdf::{CsgOp, SdfShape};
-    use engine_splat::types::{AnimMode, FootprintShape};
 
     #[test]
     fn command_bus_undo_redo_checkpoint_and_batch_atomicity() {
@@ -730,41 +1005,32 @@ mod tests {
         )
         .unwrap();
 
-        // Spawn a new entity
+        // Spawn a new entity using orthogonal components
         let bp = EntityBlueprint {
-            id: None,
             name: "AgentOrb".into(),
-            active: true,
             tags: vec!["agent_created".into()],
             transform: Transform {
                 pos: [0.0, 2.5, 0.0],
                 ..Default::default()
             },
-            parent: None,
-            solid: Some(SolidNode {
-                name: "AgentOrb".into(),
+            sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.4 },
                 op: CsgOp::Union,
-                pos: [0.0, 2.5, 0.0],
-                rot_deg: [0.0; 3],
-                scale: [1.0; 3],
+                res_override: None,
+                splat_scale: 0.85,
+                anisotropy: 0.25,
+                jitter: 0.2,
+            }),
+            material: Some(PixelMaterialComp {
                 color: [255, 80, 120],
                 ramp_id: 5,
-                kind_id: 42,
                 footprint: FootprintShape::Diamond,
-                density: 0.98,
-                anisotropy: 0.25,
-                splat_scale: 0.85,
-                jitter: 0.2,
+                opacity: 0.98,
                 color_noise: 0.05,
-                anim_mode: AnimMode::Static,
-                anim_speed: 0.0,
-                anim_range: 0.0,
+                outline_group_id: 42,
+                ..Default::default()
             }),
-            emitter: None,
-            mpm_body: None,
-            cloth: None,
-            force_field: None,
+            ..Default::default()
         };
         let (receipt, dirty) = bus
             .execute(
@@ -872,28 +1138,48 @@ mod tests {
         use engine_ecs::world::EntityPatch;
 
         let mut state = EngineState::new_default();
+        // Stage C: EngineState::new_default() does NOT eagerly bake splats!
+        assert_eq!(state.assets.bake_count(), 0);
+        let splats_before = state.ensure_baked_world().splats.len();
+        let bakes_before = state.assets.bake_count();
+        assert!(splats_before > 1000 && bakes_before > 0);
+        state.dirty.clear();
+
         let mut bus = CommandBus::new();
         let target_id = state.world.entity_ids()[0];
-        let splats_before = state.baked_world.splats.len();
 
-        // Disable node -> splat count drops, active == false
-        bus.execute(
-            &mut state,
-            CommandSource::Ui,
-            EngineCommand::PatchEntity {
-                id: target_id,
-                patch: EntityPatch {
-                    active: Some(false),
-                    ..Default::default()
+        // Disable root CSG group -> fine-grained dirty_instances only (zero CPU re-bake!), active == false
+        let (_receipt, dirty) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: target_id,
+                    patch: EntityPatch {
+                        active: Some(false),
+                        ..Default::default()
+                    },
                 },
-            },
-            None,
-        )
-        .unwrap();
+                None,
+            )
+            .unwrap();
         assert!(!state.world.is_effective_active(target_id));
-        assert!(state.baked_world.splats.len() < splats_before);
+        assert!(dirty.contains(DirtyFlags::SYNC_INSTANCES));
+        assert!(!dirty.contains(DirtyFlags::REBAKE_SDF));
+        assert!(state.dirty.dirty_instances.contains(&target_id.0));
+        assert!(!state.dirty.needs_asset_sync());
+        assert_eq!(state.assets.bake_count(), bakes_before);
+        let active_splats_after = engine_scene::scene_doc::bake_world_with_assets(
+            &state.world,
+            &mut state.assets,
+            Some(state.bake_resolution),
+        )
+        .splats
+        .len();
+        assert!(active_splats_after < splats_before);
+        assert_eq!(state.assets.bake_count(), bakes_before);
 
-        // Add ForceField component -> present
+        // Add ForceField component -> CommandBus emits DirtySet without synchronous baking!
         bus.execute(
             &mut state,
             CommandSource::Ui,
@@ -914,12 +1200,15 @@ mod tests {
         )
         .unwrap();
         assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_some());
+        assert!(state.dirty.needs_asset_sync());
+        assert_eq!(state.assets.bake_count(), bakes_before);
 
-        // Undo 2 steps -> ForceField removed & node re-activated with original splats
+        // Undo 2 steps -> ForceField removed & node re-activated, still 0 CPU rebakes (hits AssetServer cache!)
         bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 2 }, None)
             .unwrap();
         assert!(state.world.is_effective_active(target_id));
         assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_none());
-        assert_eq!(state.baked_world.splats.len(), splats_before);
+        assert_eq!(state.ensure_baked_world().splats.len(), splats_before);
+        assert_eq!(state.assets.bake_count(), bakes_before);
     }
 }

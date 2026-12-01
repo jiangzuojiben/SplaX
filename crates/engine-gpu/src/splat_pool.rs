@@ -1,8 +1,13 @@
 use bytemuck::{Pod, Zeroable};
+pub use engine_splat::types::{
+    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_TINT_OVERRIDE,
+    INSTANCE_FLAG_WORLD_SPACE_LIVE,
+};
 use engine_splat::types::{ProjectedSplat, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const POOL_BLOCK_ALIGN: u32 = 256;
+pub const INITIAL_INSTANCE_CAPACITY: u32 = 256;
 
 static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -21,15 +26,16 @@ pub struct DrawIndirectArgs {
 
 /// Centralized GPU storage pool shared zero-copy between `engine-physics-mpm` and `engine-render`.
 ///
-/// Maintains a Two-Tier Rest/Live snapshot architecture:
-/// - `rest_splats_buf`: Authoritative Edit-mode splat buffer (untouched during Play mode).
+/// Maintains a Two-Tier Rest/Live snapshot architecture plus GPU Instance table:
+/// - `rest_splats_buf`: Authoritative Edit-mode splat buffer (local space for instanced entities, untouched during Play).
 /// - `live_splats_buf`: Play-mode working buffer mutated in-place by MPM compute shaders.
-///
-/// Entering Play mode copies `rest -> live` entirely on the GPU (<0.5 ms); stopping Play
-/// switches `use_live = false` for O(1) instant lossless rollback.
+/// - `instances_buf`: Per-entity 96B `GpuInstance` transforms/visibility/exact `EntityId`s (updated in O(1) without re-baking).
+/// - `splat_instance_ids_buf`: Per-splat `u32` index mapping each splat to its `GpuInstance`.
 pub struct GpuSplatPool {
     pub rest_splats_buf: wgpu::Buffer,
     pub live_splats_buf: wgpu::Buffer,
+    pub splat_instance_ids_buf: wgpu::Buffer,
+    pub instances_buf: wgpu::Buffer,
     pub projected_buf: wgpu::Buffer,
     pub sort_keys_buf: wgpu::Buffer,
     pub sort_vals_buf: wgpu::Buffer,
@@ -38,10 +44,18 @@ pub struct GpuSplatPool {
     pub splat_count: u32,
     pub padded_count: u32,
     pub capacity_padded: u32,
+    pub instance_count: u32,
+    pub instance_capacity: u32,
     pub use_live: bool,
     /// Incremented whenever buffers reallocate OR active buffer toggles (`rest` <-> `live`),
     /// signaling downstream passes to refresh their cached BindGroups.
     pub generation: u64,
+    /// Lightweight CPU mirrors for `SortMode::CpuCounting` and fast single-instance updates.
+    pub instances_cpu: Vec<GpuInstance>,
+    pub splat_instance_ids_cpu: Vec<u32>,
+    /// Monotonic counter of full splat buffer uploads (used to assert zero-reupload on Transform/Active edits).
+    splat_upload_count: u64,
+    instance_write_count: u64,
 }
 
 impl GpuSplatPool {
@@ -52,7 +66,8 @@ impl GpuSplatPool {
 
     pub fn new(device: &wgpu::Device, initial_count: usize) -> Self {
         let padded = Self::padded_for(initial_count);
-        let (rest, live, proj, keys, vals) = allocate_buffers(device, padded);
+        let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
+        let instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
         let draw_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_draw_indirect"),
             size: std::mem::size_of::<DrawIndirectArgs>() as u64,
@@ -65,6 +80,8 @@ impl GpuSplatPool {
         Self {
             rest_splats_buf: rest,
             live_splats_buf: live,
+            splat_instance_ids_buf: inst_ids,
+            instances_buf,
             projected_buf: proj,
             sort_keys_buf: keys,
             sort_vals_buf: vals,
@@ -72,9 +89,23 @@ impl GpuSplatPool {
             splat_count: initial_count as u32,
             padded_count: padded,
             capacity_padded: padded,
+            instance_count: 1,
+            instance_capacity: INITIAL_INSTANCE_CAPACITY,
             use_live: false,
             generation: next_generation(),
+            instances_cpu: vec![GpuInstance::identity_live(0)],
+            splat_instance_ids_cpu: vec![0; initial_count],
+            splat_upload_count: 0,
+            instance_write_count: 0,
         }
+    }
+
+    pub fn splat_upload_count(&self) -> u64 {
+        self.splat_upload_count
+    }
+
+    pub fn instance_write_count(&self) -> u64 {
+        self.instance_write_count
     }
 
     /// Active splat buffer read by `engine-render::project_splats`.
@@ -94,22 +125,39 @@ impl GpuSplatPool {
         }
     }
 
-    /// Upload full rest-state splat slice (reallocating GPU buffers if capacity grows) and return its handle.
+    /// Upload full rest-state world-space splat slice with a single identity live instance
+    /// (backwards-compatible entry point for tests and world-space callers).
     pub fn upload_rest(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         splats: &[SplatGpu],
     ) -> SplatSliceHandle {
+        let inst_ids = vec![0u32; splats.len()];
+        let instances = [GpuInstance::identity_live(0)];
+        self.upload_rest_instanced(device, queue, splats, &inst_ids, &instances)
+    }
+
+    /// Upload local-space or world-space splats along with per-splat instance indices and the GPU instance table.
+    pub fn upload_rest_instanced(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        splat_instance_ids: &[u32],
+        instances: &[GpuInstance],
+    ) -> SplatSliceHandle {
+        debug_assert_eq!(splats.len(), splat_instance_ids.len());
         let padded = Self::padded_for(splats.len());
         self.splat_count = splats.len() as u32;
         self.padded_count = padded;
 
         let reallocated = padded > self.capacity_padded;
         if reallocated {
-            let (rest, live, proj, keys, vals) = allocate_buffers(device, padded);
+            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
             self.sort_keys_buf = keys;
             self.sort_vals_buf = vals;
@@ -123,13 +171,68 @@ impl GpuSplatPool {
             if !self.use_live || reallocated {
                 queue.write_buffer(&self.live_splats_buf, 0, bytes);
             }
+            queue.write_buffer(
+                &self.splat_instance_ids_buf,
+                0,
+                bytemuck::cast_slice(splat_instance_ids),
+            );
         }
+
+        self.splat_instance_ids_cpu.clear();
+        self.splat_instance_ids_cpu.extend_from_slice(splat_instance_ids);
+        self.upload_instances(device, queue, instances);
+        self.splat_upload_count = self.splat_upload_count.saturating_add(1);
 
         SplatSliceHandle {
             offset: 0,
             count: self.splat_count,
             generation: self.generation,
         }
+    }
+
+    /// Upload the full GPU instance table (reallocating only if instance count exceeds capacity).
+    pub fn upload_instances(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        instances: &[GpuInstance],
+    ) {
+        let fallback = [GpuInstance::identity_live(0)];
+        let effective: &[GpuInstance] = if instances.is_empty() {
+            &fallback
+        } else {
+            instances
+        };
+        let needed = effective.len() as u32;
+        if needed > self.instance_capacity {
+            let new_cap = needed.next_power_of_two().max(INITIAL_INSTANCE_CAPACITY);
+            self.instances_buf = allocate_instances_buffer(device, new_cap);
+            self.instance_capacity = new_cap;
+            self.generation = next_generation();
+        }
+        self.instance_count = needed;
+        queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(effective));
+        self.instances_cpu.clear();
+        self.instances_cpu.extend_from_slice(effective);
+        self.instance_write_count = self.instance_write_count.saturating_add(1);
+    }
+
+    /// O(1) single-instance GPU update (96 bytes): zero CPU re-bake, zero splat buffer re-upload!
+    pub fn update_single_instance(
+        &mut self,
+        queue: &wgpu::Queue,
+        instance_idx: u32,
+        instance: GpuInstance,
+    ) -> bool {
+        let idx = instance_idx as usize;
+        if idx >= self.instances_cpu.len() {
+            return false;
+        }
+        self.instances_cpu[idx] = instance;
+        let offset = (idx as u64) * std::mem::size_of::<GpuInstance>() as u64;
+        queue.write_buffer(&self.instances_buf, offset, bytemuck::bytes_of(&instance));
+        self.instance_write_count = self.instance_write_count.saturating_add(1);
+        true
     }
 
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
@@ -157,10 +260,25 @@ impl GpuSplatPool {
     }
 }
 
+fn allocate_instances_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    let cap = capacity.max(1) as usize;
+    let mut initial = vec![GpuInstance::zeroed(); cap];
+    initial[0] = GpuInstance::identity_live(0);
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("pool_gpu_instances"),
+            contents: bytemuck::cast_slice(&initial),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        },
+    )
+}
+
 fn allocate_buffers(
     device: &wgpu::Device,
     padded_n: u32,
 ) -> (
+    wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
@@ -185,6 +303,12 @@ fn allocate_buffers(
         usage: splat_usage,
         mapped_at_creation: false,
     });
+    let inst_ids = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pool_splat_instance_ids"),
+        size: n * 4,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    });
     let proj = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pool_projected_splats"),
         size: n * std::mem::size_of::<ProjectedSplat>() as u64,
@@ -203,5 +327,5 @@ fn allocate_buffers(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    (rest, live, proj, keys, vals)
+    (rest, live, inst_ids, proj, keys, vals)
 }

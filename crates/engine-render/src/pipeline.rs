@@ -16,6 +16,8 @@ use std::path::Path;
 pub struct PixelPickResult {
     pub pixel: [u32; 2],
     pub hit: bool,
+    /// Exact 64-bit ECS `EntityId` (0 if unset / legacy untagged buffer).
+    pub entity_id: u64,
     pub kind_id: u16,
     pub ramp_id: u8,
     pub linear_depth: f32,
@@ -196,6 +198,8 @@ impl SplatRenderer {
                 storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(5, wgpu::ShaderStages::COMPUTE, false),
                 storage_entry(6, wgpu::ShaderStages::COMPUTE, false),
+                storage_entry(7, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(8, wgpu::ShaderStages::COMPUTE, true),
             ],
         });
         let project_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -275,6 +279,11 @@ impl SplatRenderer {
                     }),
                     Some(wgpu::ColorTargetState {
                         format: VirtualTargets::DEPTH_RAMP_FORMAT,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    }),
+                    Some(wgpu::ColorTargetState {
+                        format: VirtualTargets::ENTITY_ID_FORMAT,
                         blend: None,
                         write_mask: wgpu::ColorWrites::ALL,
                     }),
@@ -464,6 +473,8 @@ impl SplatRenderer {
             &pool.sort_keys_buf,
             &pool.sort_vals_buf,
             &pool.draw_indirect_buf,
+            &pool.instances_buf,
+            &pool.splat_instance_ids_buf,
         ));
         self.raster_bg = Some(make_raster_bg(
             device,
@@ -526,6 +537,8 @@ impl SplatRenderer {
             SortMode::CpuCounting => {
                 let visible = cpu_counting_sort_back_to_front(
                     cpu_splats_for_cpu_sort,
+                    &pool.instances_cpu,
+                    &pool.splat_instance_ids_cpu,
                     camera,
                     vw,
                     vh,
@@ -591,6 +604,14 @@ impl SplatRenderer {
                                 b: 0.0,
                                 a: 0.0,
                             }),
+                            store: wgpu::StoreOp::Store,
+                        },
+                    }),
+                    Some(wgpu::RenderPassColorAttachment {
+                        view: &self.targets.entity_id_view,
+                        resolve_target: None,
+                        ops: wgpu::Operations {
+                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
                             store: wgpu::StoreOp::Store,
                         },
                     }),
@@ -760,7 +781,8 @@ impl SplatRenderer {
         Ok((out_w, out_h))
     }
 
-    /// 1x1 GPU pixel pick reading exact `(normal, kind_id)` from RT1 and `(depth, ramp_id)` from RT2.
+    /// 1x1 GPU pixel pick reading exact `(normal, kind_id)` from RT1, `(depth, ramp_id)` from RT2,
+    /// and exact 64-bit `EntityId` from RT3 (`Rg32Uint`).
     pub fn pick_virtual_pixel(
         &self,
         device: &wgpu::Device,
@@ -780,6 +802,12 @@ impl SplatRenderer {
         });
         let rb_dr = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pick_rb_dr"),
+            size: align,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rb_ent = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pick_rb_ent"),
             size: align,
             usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -826,16 +854,36 @@ impl SplatRenderer {
             },
             one,
         );
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.targets.entity_id_tex,
+                mip_level: 0,
+                origin,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &rb_ent,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT),
+                    rows_per_image: Some(1),
+                },
+            },
+            one,
+        );
         queue.submit(Some(encoder.finish()));
 
         let snk = rb_nk.slice(..);
         let sdr = rb_dr.slice(..);
+        let sent = rb_ent.slice(..);
         snk.map_async(wgpu::MapMode::Read, |_| {});
         sdr.map_async(wgpu::MapMode::Read, |_| {});
+        sent.map_async(wgpu::MapMode::Read, |_| {});
         device.poll(wgpu::Maintain::Wait);
 
         let nk_bytes = snk.get_mapped_range();
         let dr_bytes = sdr.get_mapped_range();
+        let ent_bytes = sent.get_mapped_range();
 
         let h0 = u16::from_le_bytes([nk_bytes[0], nk_bytes[1]]);
         let h1 = u16::from_le_bytes([nk_bytes[2], nk_bytes[3]]);
@@ -848,11 +896,15 @@ impl SplatRenderer {
 
         let depth = f32::from_le_bytes(dr_bytes[0..4].try_into().unwrap());
         let ramp_f = f32::from_le_bytes(dr_bytes[4..8].try_into().unwrap());
+        let ent_lo = u32::from_le_bytes(ent_bytes[0..4].try_into().unwrap());
+        let ent_hi = u32::from_le_bytes(ent_bytes[4..8].try_into().unwrap());
+        let entity_id = (ent_lo as u64) | ((ent_hi as u64) << 32);
 
-        let hit = depth < 500.0 && kind_f >= 0.5;
+        let hit = depth < 500.0 && (kind_f >= 0.5 || entity_id != 0);
         PixelPickResult {
             pixel: [x, y],
             hit,
+            entity_id: if hit { entity_id } else { 0 },
             kind_id: if hit { kind_f.round().max(0.0) as u16 } else { 0 },
             ramp_id: if hit { ramp_f.round().clamp(0.0, 255.0) as u8 } else { 0 },
             linear_depth: if hit { depth } else { 0.0 },
@@ -937,6 +989,8 @@ fn make_project_bg(
     keys: &wgpu::Buffer,
     vals: &wgpu::Buffer,
     indirect: &wgpu::Buffer,
+    instances: &wgpu::Buffer,
+    splat_inst_ids: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("project_bg"),
@@ -949,6 +1003,8 @@ fn make_project_bg(
             wgpu::BindGroupEntry { binding: 4, resource: keys.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 5, resource: vals.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 6, resource: indirect.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 7, resource: instances.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 8, resource: splat_inst_ids.as_entire_binding() },
         ],
     })
 }

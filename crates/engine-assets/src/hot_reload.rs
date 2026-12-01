@@ -41,7 +41,9 @@ impl SceneHotReloader {
         self.last_status = "Idle".to_string();
     }
 
-    pub fn poll(&mut self) -> Option<Result<SceneScript, String>> {
+    /// Return the watched path whenever its modification timestamp changes (works for both
+    /// modern orthogonal `SceneDoc` and legacy Ink Studio `SceneScript` files).
+    pub fn poll_changed_path(&mut self) -> Option<PathBuf> {
         if !self.enabled {
             return None;
         }
@@ -56,8 +58,12 @@ impl SceneHotReloader {
             return None;
         }
         self.last_modified = Some(mtime);
+        Some(path.clone())
+    }
 
-        match SceneScript::load_from_path(path) {
+    pub fn poll(&mut self) -> Option<Result<SceneScript, String>> {
+        let path = self.poll_changed_path()?;
+        match SceneScript::load_from_path(&path) {
             Ok(script) => {
                 self.last_status = format!("Hot-reloaded '{}'", script.name);
                 Some(Ok(script))

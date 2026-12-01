@@ -1,5 +1,6 @@
 use bytemuck::{Pod, Zeroable};
-use glam::{Mat3, Quat, Vec3};
+pub use engine_core::render_settings::{AnimMode, AssetId, FootprintShape};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -11,73 +12,6 @@ pub struct SplatSliceHandle {
     pub offset: u32,
     pub count: u32,
     pub generation: u64,
-}
-
-/// Footprint silhouette shape mapped through each splat's 2D projected covariance.
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
-pub enum FootprintShape {
-    #[default]
-    SoftGaussian = 0,
-    HardDisc = 1,
-    Square = 2,
-    Diamond = 3,
-    Chip = 4,
-    Cross = 5,
-    Star = 6,
-    Wedge = 7,
-}
-
-impl FootprintShape {
-    pub const ALL: [FootprintShape; 8] = [
-        FootprintShape::SoftGaussian,
-        FootprintShape::HardDisc,
-        FootprintShape::Square,
-        FootprintShape::Diamond,
-        FootprintShape::Chip,
-        FootprintShape::Cross,
-        FootprintShape::Star,
-        FootprintShape::Wedge,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            FootprintShape::SoftGaussian => "Soft Gaussian",
-            FootprintShape::HardDisc => "Hard Disc",
-            FootprintShape::Square => "Square Brick",
-            FootprintShape::Diamond => "Diamond",
-            FootprintShape::Chip => "Chipped Stone",
-            FootprintShape::Cross => "Cross",
-            FootprintShape::Star => "Star",
-            FootprintShape::Wedge => "Wedge",
-        }
-    }
-
-    pub fn from_u8(v: u8) -> Self {
-        match v & 7 {
-            0 => FootprintShape::SoftGaussian,
-            1 => FootprintShape::HardDisc,
-            2 => FootprintShape::Square,
-            3 => FootprintShape::Diamond,
-            4 => FootprintShape::Chip,
-            5 => FootprintShape::Cross,
-            6 => FootprintShape::Star,
-            _ => FootprintShape::Wedge,
-        }
-    }
-}
-
-/// GPU-evaluated procedural animation behavior stored per splat (Edit/ambient preview).
-#[repr(u8)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, Default)]
-pub enum AnimMode {
-    #[default]
-    Static = 0,
-    WindSway = 1,
-    BobFloat = 2,
-    WaterFall = 3,
-    OrbitSwirl = 4,
-    PulseBreath = 5,
 }
 
 /// Unified 64-byte (16 x f32) GPU splat structure aligned to WGSL vec4<f32> boundaries,
@@ -139,9 +73,141 @@ impl SplatGpu {
             self.cov1_kind[2],
         ]
     }
+
+    /// Transform a local-space splat into world space using affine matrix `model`:
+    /// `p' = M * p`, `Sigma' = A * Sigma * A^T`, `n' = normalize((A^{-1})^T * n)`.
+    pub fn transformed(&self, model: Mat4) -> Self {
+        let p = model.transform_point3(self.position());
+        let a = Mat3::from_mat4(model);
+        let c = self.cov3d();
+        let sigma = Mat3::from_cols(
+            Vec3::new(c[0], c[1], c[2]),
+            Vec3::new(c[1], c[3], c[4]),
+            Vec3::new(c[2], c[4], c[5]),
+        );
+        let s2 = a * sigma * a.transpose();
+        let (n, anim) = unpack_normal_anim(self.anim_extra[3]);
+        let n_mat = if a.determinant().abs() > 1e-6 {
+            a.inverse().transpose()
+        } else {
+            a
+        };
+        let n2 = (n_mat * n).normalize_or_zero();
+        let n2 = if n2.length_squared() > 1e-4 { n2 } else { Vec3::Y };
+        Self {
+            pos_density: [p.x, p.y, p.z, self.pos_density[3]],
+            cov0_color: [s2.x_axis.x, s2.x_axis.y, s2.x_axis.z, self.cov0_color[3]],
+            cov1_kind: [s2.y_axis.y, s2.y_axis.z, s2.z_axis.z, self.cov1_kind[3]],
+            anim_extra: [
+                self.anim_extra[0],
+                self.anim_extra[1],
+                self.anim_extra[2],
+                pack_normal_anim(n2, AnimMode::from_u8(anim)),
+            ],
+        }
+    }
 }
 
-/// Projected 2D screen-space splat written by project_splats.wgsl and consumed by splat_raster.wgsl.
+/// Bit flags packed into `GpuInstance::entity_id_flags[2]`.
+pub const INSTANCE_FLAG_ACTIVE: u32 = 1 << 0;
+pub const INSTANCE_FLAG_WORLD_SPACE_LIVE: u32 = 1 << 1;
+pub const INSTANCE_FLAG_TINT_OVERRIDE: u32 = 1 << 2;
+pub const INSTANCE_FLAG_MAT_OVERRIDE: u32 = 1 << 3;
+
+/// Per-entity GPU instance transform, visibility, exact `EntityId`, and optional material override (96B).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct GpuInstance {
+    /// Column-major 4x4 Local -> World affine transform (ignored when `INSTANCE_FLAG_WORLD_SPACE_LIVE` is set).
+    pub model: [[f32; 4]; 4],
+    /// `[entity_id_lo, entity_id_hi, flags, mat_packed(outline_group_id | footprint<<16 | ramp<<24)]`
+    pub entity_id_flags: [u32; 4],
+    /// `[tint_lin_r, tint_lin_g, tint_lin_b, opacity_mult]`
+    pub tint_material: [f32; 4],
+}
+
+impl GpuInstance {
+    /// Default pass-through identity instance for already-world-space splat buffers (MPM live / legacy callers).
+    pub fn identity_live(entity_id: u64) -> Self {
+        Self {
+            model: Mat4::IDENTITY.to_cols_array_2d(),
+            entity_id_flags: [
+                (entity_id & 0xFFFF_FFFF) as u32,
+                (entity_id >> 32) as u32,
+                INSTANCE_FLAG_ACTIVE | INSTANCE_FLAG_WORLD_SPACE_LIVE,
+                0,
+            ],
+            tint_material: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Construct a local-space GPU instance for an ECS entity.
+    pub fn from_transform(entity_id: u64, model: Mat4, active: bool) -> Self {
+        Self {
+            model: model.to_cols_array_2d(),
+            entity_id_flags: [
+                (entity_id & 0xFFFF_FFFF) as u32,
+                (entity_id >> 32) as u32,
+                if active { INSTANCE_FLAG_ACTIVE } else { 0 },
+                0,
+            ],
+            tint_material: [1.0, 1.0, 1.0, 1.0],
+        }
+    }
+
+    /// Attach GPU-side material override (used for external `.ply`/`.splat` assets with `PixelMaterialComp`).
+    pub fn with_material_override(
+        mut self,
+        color_srgb: [u8; 3],
+        ramp_id: u8,
+        footprint: FootprintShape,
+        outline_group_id: u16,
+        opacity: f32,
+        tint_override: bool,
+    ) -> Self {
+        self.entity_id_flags[2] |= INSTANCE_FLAG_MAT_OVERRIDE;
+        if tint_override {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_TINT_OVERRIDE;
+        }
+        self.entity_id_flags[3] = (outline_group_id as u32)
+            | ((footprint as u32) << 16)
+            | ((ramp_id as u32) << 24);
+        self.tint_material = [
+            srgb_u8_to_linear(color_srgb[0]),
+            srgb_u8_to_linear(color_srgb[1]),
+            srgb_u8_to_linear(color_srgb[2]),
+            opacity.clamp(0.0, 1.0),
+        ];
+        self
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_ACTIVE) != 0
+    }
+
+    #[inline]
+    pub fn is_world_space_live(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_WORLD_SPACE_LIVE) != 0
+    }
+
+    #[inline]
+    pub fn entity_id(&self) -> u64 {
+        (self.entity_id_flags[0] as u64) | ((self.entity_id_flags[1] as u64) << 32)
+    }
+}
+
+#[inline]
+pub fn srgb_u8_to_linear(c: u8) -> f32 {
+    let s = c as f32 / 255.0;
+    if s <= 0.04045 {
+        s / 12.92
+    } else {
+        ((s + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// Projected 2D screen-space splat written by project_splats.wgsl and consumed by splat_raster.wgsl (96B).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct ProjectedSplat {
@@ -150,6 +216,8 @@ pub struct ProjectedSplat {
     pub color_ramp: [f32; 4],
     pub normal_meta: [f32; 4],
     pub inv_axes: [f32; 4],
+    /// `[entity_id_lo, entity_id_hi, 0, 0]` for exact 64-bit GPU pixel picking.
+    pub entity_meta: [u32; 4],
 }
 
 #[inline]
@@ -314,7 +382,8 @@ mod tests {
     #[test]
     fn splat_gpu_is_64_bytes() {
         assert_eq!(std::mem::size_of::<SplatGpu>(), 64);
-        assert_eq!(std::mem::size_of::<ProjectedSplat>(), 80);
+        assert_eq!(std::mem::size_of::<ProjectedSplat>(), 96);
+        assert_eq!(std::mem::size_of::<GpuInstance>(), 96);
     }
 
     #[test]
