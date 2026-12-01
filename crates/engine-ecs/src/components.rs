@@ -988,7 +988,6 @@ fn default_multi_scatter() -> f32 {
 
 /// Data source driving a `VolumeComp` entity (Smolder unified 3-tier volume model).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
 pub enum VolumeSourceKind {
     /// Zero-asset analytical SDF + animated 3D FBM noise (instant editor drag-and-drop).
     Procedural {

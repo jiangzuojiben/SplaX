@@ -10,6 +10,7 @@ path = "src/main.rs"
 [dependencies]
 engine-core.workspace = true
 engine-splat.workspace = true
+engine-volume.workspace = true
 engine-gas.workspace = true
 engine-ecs.workspace = true
 engine-scene.workspace = true

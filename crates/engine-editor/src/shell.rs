@@ -13,7 +13,7 @@ use engine_core::render_settings::{
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
     ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, PointLightComp,
-    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, Transform,
+    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, Transform, VolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
@@ -931,6 +931,78 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui.button("+ Smoke").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "SmokePlume".into(),
+                            tags: vec!["volume".into(), "smoke".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.4, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [2.4, 2.8, 2.4],
+                            },
+                            volume: Some(VolumeComp::smoke_preset()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Fire").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "Fireball".into(),
+                            tags: vec!["volume".into(), "fire".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.2, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [2.0, 2.2, 2.0],
+                            },
+                            volume: Some(VolumeComp::fire_preset()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Cloud").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "CumulusCloud".into(),
+                            tags: vec!["volume".into(), "cloud".into()],
+                            transform: Transform {
+                                pos: [0.0, 2.6, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [3.2, 1.8, 2.4],
+                            },
+                            volume: Some(VolumeComp::cloud_preset()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Fluid Sim").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "FluidSmokeSim".into(),
+                            tags: vec!["volume".into(), "fluid".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.6, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [3.0, 3.0, 2.6],
+                            },
+                            volume: Some(VolumeComp::fluid_sim_preset()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             if ui.button("+ Camera").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
@@ -1656,6 +1728,71 @@ impl StudioTabViewer<'_> {
                                     },
                                 },
                                 Some("style:postfx".into()),
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("Volumetrics & Fog (Smolder)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut v = s.volume.clone();
+                        let mut f = s.volumetric_fog.clone();
+                        let mut v_changed = false;
+                        let mut f_changed = false;
+
+                        ui.strong("Smolder Local Volumes");
+                        v_changed |= ui.checkbox(&mut v.enabled, "Enable Volumes").changed();
+                        v_changed |= ui.checkbox(&mut v.volumetric_shadows, "4-Moment MBOIT Vol Shadows").changed();
+                        v_changed |= ui.checkbox(&mut v.adaptive_sampling, "4x4 Adaptive Sampling Groups").changed();
+                        v_changed |= ui.checkbox(&mut v.blue_noise_jitter, "Blue-Noise Ray Jitter").changed();
+                        v_changed |= ui.checkbox(&mut v.use_mip1, "Use Sparse Mip 1 (Half-Res)").changed();
+                        v_changed |= ui
+                            .add(egui::Slider::new(&mut v.step_scale, 0.4..=2.5).text("Step Scale"))
+                            .changed();
+                        v_changed |= ui
+                            .add(egui::Slider::new(&mut v.max_steps, 16..=128).text("Max Steps"))
+                            .changed();
+                        v_changed |= ui
+                            .add(egui::Slider::new(&mut v.gi_intensity, 0.0..=3.0).text("Surfel GI Int."))
+                            .changed();
+
+                        ui.separator();
+                        ui.strong("Global Froxel Fog (80x45x64)");
+                        f_changed |= ui.checkbox(&mut f.enabled, "Enable Volumetric Fog").changed();
+                        if f.enabled {
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.density, 0.0..=0.25).text("Density"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.height_falloff, 0.0..=2.0).text("Height Falloff"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.base_height, -4.0..=8.0).text("Base Height"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.anisotropy, -0.8..=0.85).text("Anisotropy g"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.max_distance, 8.0..=120.0).text("Max Distance"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.noise_strength, 0.0..=1.0).text("3D Wisp Noise"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.ambient_intensity, 0.0..=2.0).text("Ambient Int."))
+                                .changed();
+                        }
+
+                        if v_changed || f_changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        volume: if v_changed { Some(v) } else { None },
+                                        volumetric_fog: if f_changed { Some(f) } else { None },
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:volumetrics".into()),
                             ));
                         }
                     });

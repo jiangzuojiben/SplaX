@@ -671,6 +671,17 @@ impl CommandBus {
                 );
                 serde_json::to_value(hit).map_err(|e| e.to_string())
             }
+            EngineQuery::VolumeTransmittanceRay { from, to } => {
+                let (transmittance, optical_depth, hit_entity) = state
+                    .world
+                    .raycast_volume_transmittance(Vec3::from(from), Vec3::from(to));
+                Ok(serde_json::json!({
+                    "transmittance": transmittance,
+                    "optical_depth": optical_depth,
+                    "blocked": transmittance < 0.25,
+                    "hit_entity": hit_entity.map(|e| e.0),
+                }))
+            }
             EngineQuery::AabbQuery { min, max } => {
                 if state.baked_world_stale {
                     let wb = engine_scene::scene_doc::bake_world(

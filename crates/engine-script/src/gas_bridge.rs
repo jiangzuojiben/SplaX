@@ -2,14 +2,16 @@ use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
     AbilitySystemComp, EntityId, GlobalTransform, Name, ParticleVolumeComp, PixelMaterialComp,
-    ProceduralAnimComp, ScriptValue, Tags, Transform,
+    ProceduralAnimComp, ScriptValue, Tags, Transform, VolumeComp,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_ecs::world::{
+    EntityBlueprint, GameWorld, raycast_volumes_transmittance_cpu, sample_volumes_density_cpu,
+};
 use engine_gas::{
     DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEffectModifier,
     GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp, StackingPolicy,
 };
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +25,7 @@ pub struct FrameBridge {
     pub active: HashMap<EntityId, bool>,
     pub colors: HashMap<EntityId, ([u8; 3], u8)>,
     pub ascs: HashMap<EntityId, AbilitySystemComp>,
+    pub volumes: Vec<(EntityId, Mat4, VolumeComp)>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
     pub dt: f32,
@@ -45,17 +48,24 @@ impl FrameBridge {
         let mut active = HashMap::new();
         let mut colors = HashMap::new();
         let mut ascs = HashMap::new();
+        let mut volumes = Vec::new();
 
         for &id in world.entity_ids() {
             let Some(e) = world.hecs_entity(id) else {
                 continue;
             };
-            let pos = world
+            let model = world
                 .ecs
                 .get::<&GlobalTransform>(e)
-                .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
-                .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.pos))
-                .unwrap_or([0.0; 3]);
+                .map(|g| g.0)
+                .unwrap_or_else(|_| {
+                    world
+                        .ecs
+                        .get::<&Transform>(e)
+                        .map(|t| t.to_mat4())
+                        .unwrap_or(Mat4::IDENTITY)
+                });
+            let pos = model.transform_point3(Vec3::ZERO).to_array();
             positions.insert(id, pos);
             if let Ok(n) = world.ecs.get::<&Name>(e) {
                 names.insert(id, n.0.clone());
@@ -63,7 +73,8 @@ impl FrameBridge {
             if let Ok(t) = world.ecs.get::<&Tags>(e) {
                 entity_tags.insert(id, t.0.clone());
             }
-            active.insert(id, world.is_effective_active(id));
+            let is_act = world.is_effective_active(id);
+            active.insert(id, is_act);
             if let Ok(mat) = world.ecs.get::<&PixelMaterialComp>(e) {
                 colors.insert(id, (mat.color, mat.ramp_id));
             }
@@ -71,6 +82,13 @@ impl FrameBridge {
                 let mut copy = (*asc).clone();
                 copy.ensure_runtime_init();
                 ascs.insert(id, copy);
+            }
+            if is_act {
+                if let Ok(vc) = world.ecs.get::<&VolumeComp>(e) {
+                    if vc.enabled {
+                        volumes.push((id, model, (*vc).clone()));
+                    }
+                }
             }
         }
 
@@ -81,6 +99,7 @@ impl FrameBridge {
             active,
             colors,
             ascs,
+            volumes,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
             dt,
@@ -921,6 +940,150 @@ pub fn build_script_context(
         })?,
     )?;
     ctx.set("input", input_api)?;
+
+    // ── ctx.volume (Phase 6 Smolder Volumetric Gameplay & 007 Stealth LOS Query API) ──
+    let volume_api = lua.create_table()?;
+    volume_api.set(
+        "set_density",
+        lua.create_function(|lua, (eid, density): (u64, f32)| {
+            let d = finite_f32(density, 1.0).clamp(0.0, 20.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                for (vid, _, vc) in &mut br.volumes {
+                    if vid.0 == eid {
+                        vc.density_scale = d;
+                    }
+                }
+                br.commands.push(ScriptCommand::SetVolumeDensity {
+                    entity: EntityId(eid),
+                    density_scale: d,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    volume_api.set(
+        "set_emissive",
+        lua.create_function(|lua, (eid, rgb_val, intensity): (u64, Value, f32)| {
+            let c = parse_vec3(&rgb_val)?;
+            let color = [c[0].clamp(0.0, 10.0), c[1].clamp(0.0, 10.0), c[2].clamp(0.0, 10.0)];
+            let inten = finite_f32(intensity, 1.0).clamp(0.0, 50.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SetVolumeEmissive {
+                    entity: EntityId(eid),
+                    color,
+                    intensity: inten,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    volume_api.set(
+        "set_blackbody",
+        lua.create_function(|lua, (eid, temp_k, intensity): (u64, f32, f32)| {
+            let tk = finite_f32(temp_k, 0.0).clamp(0.0, 12000.0);
+            let inten = finite_f32(intensity, 0.0).clamp(0.0, 50.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SetVolumeBlackbody {
+                    entity: EntityId(eid),
+                    temp_k: tk,
+                    intensity: inten,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    volume_api.set(
+        "add_fluid_impulse",
+        lua.create_function(
+            |lua, (pos_val, dir_val, radius, strength): (Value, Value, f32, f32)| {
+                let pos = parse_vec3(&pos_val)?;
+                let dir = parse_vec3(&dir_val)?;
+                let rad = finite_f32(radius, 2.0).clamp(0.1, 40.0);
+                let strg = finite_f32(strength, 3.0).clamp(-50.0, 50.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AddFluidImpulse {
+                        pos,
+                        dir,
+                        radius: rad,
+                        strength: strg,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    volume_api.set(
+        "query_density",
+        lua.create_function(|lua, pos_val: Value| -> LuaResult<f32> {
+            let pos = Vec3::from(parse_vec3(&pos_val)?);
+            let d = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| sample_volumes_density_cpu(&b.borrow().volumes, pos))
+                .unwrap_or(0.0);
+            Ok(d)
+        })?,
+    )?;
+    volume_api.set(
+        "raycast_transmittance",
+        lua.create_function(
+            |lua, (from_val, to_val): (Value, Value)| -> LuaResult<(f32, f32, Option<u64>)> {
+                let from = Vec3::from(parse_vec3(&from_val)?);
+                let to = Vec3::from(parse_vec3(&to_val)?);
+                let res = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| raycast_volumes_transmittance_cpu(&b.borrow().volumes, from, to))
+                    .unwrap_or((1.0, 0.0, None));
+                Ok((res.0, res.1, res.2.map(|e| e.0)))
+            },
+        )?,
+    )?;
+    volume_api.set(
+        "spawn_smoke",
+        lua.create_function(
+            |lua,
+             (name, pos_val, scale_val, density, ttl): (
+                String,
+                Value,
+                Option<Value>,
+                Option<f32>,
+                Option<f32>,
+            )| {
+                let pos = parse_vec3(&pos_val)?;
+                let scale = match scale_val {
+                    Some(v) => parse_vec3(&v)?,
+                    None => [2.6, 2.2, 2.6],
+                };
+                let mut vc = VolumeComp::smoke_preset();
+                if let Some(d) = density {
+                    vc.density_scale = finite_f32(d, 3.2).clamp(0.0, 20.0);
+                }
+                let bp = EntityBlueprint {
+                    name,
+                    tags: vec!["volume".into(), "smoke".into()],
+                    transform: Transform {
+                        pos,
+                        rot_deg: [0.0; 3],
+                        scale,
+                    },
+                    volume: Some(vc.clone()),
+                    ..Default::default()
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    let model = bp.transform.to_mat4();
+                    // Immediately reflect in same-tick bridge volume list for instant LOS queries!
+                    br.volumes.push((EntityId(0), model, vc));
+                    br.commands.push(ScriptCommand::SpawnBlueprint {
+                        blueprint: bp,
+                        ttl: ttl.map(|t| finite_f32(t, 6.0).clamp(0.1, 120.0)),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("volume", volume_api)?;
 
     // ── Ability-specific APIs: ctx.task & ctx.commit_ability() ──
     if let Some(aid) = ability_id {

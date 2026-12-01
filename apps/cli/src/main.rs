@@ -170,6 +170,11 @@ enum Commands {
         #[command(subcommand)]
         action: AssetAction,
     },
+    /// Smolder sparse volume (.cvol) baking, inspection, and LOS transmittance raycasting
+    Volume {
+        #[command(subcommand)]
+        action: VolumeAction,
+    },
     /// Query or adjust camera parameters
     Camera {
         #[command(subcommand)]
@@ -330,6 +335,42 @@ enum ScriptAction {
 #[derive(Subcommand)]
 enum InstancesAction {
     List,
+}
+
+#[derive(Subcommand)]
+enum VolumeAction {
+    /// Bake a procedural preset or dense JSON grid into a Smolder 4-bit sparse .cvol binary asset
+    Bake {
+        /// Preset: smoke_plume | cumulus_cloud | explosion_fireball | toxic_mist
+        #[arg(long, default_value = "smoke_plume")]
+        preset: String,
+        /// Optional dense JSON volume input (overrides --preset)
+        #[arg(long)]
+        from_json: Option<PathBuf>,
+        /// Output .cvol binary path
+        #[arg(long)]
+        out: PathBuf,
+        /// Grid resolution per axis (16..=64)
+        #[arg(long, default_value_t = 32)]
+        res: u32,
+        /// Number of animated frames
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+        /// Playback FPS
+        #[arg(long, default_value_t = 12.0)]
+        fps: f32,
+    },
+    /// Inspect a .cvol binary asset (bricks, occupancy ratio, mip chain, GI occlusion grid)
+    Inspect {
+        path: PathBuf,
+    },
+    /// Evaluate Beer-Lambert line-of-sight transmittance across active volumes in the scene
+    Los {
+        #[arg(long, allow_hyphen_values = true)]
+        from: String,
+        #[arg(long, allow_hyphen_values = true)]
+        to: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1167,6 +1208,13 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             }),
         },
         Commands::Asset { .. } => dispatch_offline(cli),
+        Commands::Volume { action } => match action {
+            VolumeAction::Los { from, to } => query(EngineQuery::VolumeTransmittanceRay {
+                from: parse_cli_vec3(from)?,
+                to: parse_cli_vec3(to)?,
+            }),
+            _ => dispatch_offline(cli),
+        },
     }
 }
 
@@ -1185,6 +1233,118 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 "version": 1,
                 "note": "Pass --attach auto to query a live Studio/Player instance"
             })),
+        },
+
+        Commands::Volume { action } => match action {
+            VolumeAction::Bake {
+                preset,
+                from_json,
+                out,
+                res,
+                frames,
+                fps,
+            } => {
+                let asset = if let Some(json_path) = from_json {
+                    engine_volume::import_dense_json_volume(json_path, 0.02)
+                        .map_err(CliErr::validation)?
+                } else {
+                    let pk = match preset.trim().to_ascii_lowercase().as_str() {
+                        "smoke" | "smoke_plume" => engine_volume::VolumePresetKind::SmokePlume,
+                        "cloud" | "cumulus_cloud" => engine_volume::VolumePresetKind::CumulusCloud,
+                        "fire" | "explosion_fireball" => {
+                            engine_volume::VolumePresetKind::ExplosionFireball
+                        }
+                        "toxic" | "toxic_mist" => engine_volume::VolumePresetKind::ToxicMist,
+                        other => {
+                            return Err(CliErr::validation(format!(
+                                "Unknown volume preset '{other}' (expected smoke_plume | cumulus_cloud | explosion_fireball | toxic_mist)"
+                            )));
+                        }
+                    };
+                    engine_volume::bake_preset_volume(&engine_volume::VolumeBakeConfig {
+                        name: preset.clone(),
+                        preset: pk,
+                        resolution: (*res).clamp(16, 64),
+                        frames: (*frames).clamp(1, 64),
+                        frame_rate: (*fps).clamp(1.0, 60.0),
+                        empty_threshold: 0.02,
+                        generate_mip1: true,
+                    })
+                };
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let bytes = asset.to_bytes();
+                std::fs::write(out, &bytes)
+                    .map_err(|e| CliErr::internal(format!("Failed to write {}: {e}", out.display())))?;
+                let m0 = asset.mip(0).and_then(|m| m.frames.first());
+                Ok(serde_json::json!({
+                    "output": out.display().to_string(),
+                    "bytes": bytes.len(),
+                    "mips": asset.mips.len(),
+                    "frames": asset.frame_count(),
+                    "mip0_voxel_dims": m0.map(|f| f.voxel_dims),
+                    "mip0_brick_count": m0.map(|f| f.brick_count),
+                    "mip0_occupancy_ratio": m0.map(|f| {
+                        let total = (f.brick_dims[0] * f.brick_dims[1] * f.brick_dims[2]).max(1);
+                        f.brick_count as f32 / total as f32
+                    }),
+                }))
+            }
+            VolumeAction::Inspect { path } => {
+                if !path.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Volume asset not found: {}",
+                        path.display()
+                    )));
+                }
+                let bytes = std::fs::read(path)
+                    .map_err(|e| CliErr::internal(format!("Failed to read {}: {e}", path.display())))?;
+                let asset = engine_volume::VolumeAsset::from_bytes(&bytes)
+                    .map_err(CliErr::validation)?;
+                let mips_info: Vec<serde_json::Value> = asset
+                    .mips
+                    .iter()
+                    .enumerate()
+                    .map(|(mi, mip)| {
+                        let f0 = mip.frames.first();
+                        serde_json::json!({
+                            "mip": mi,
+                            "voxel_size": mip.voxel_size,
+                            "frames": mip.frames.len(),
+                            "voxel_dims": f0.map(|f| f.voxel_dims),
+                            "brick_dims": f0.map(|f| f.brick_dims),
+                            "brick_count": f0.map(|f| f.brick_count),
+                            "occupancy_ratio": f0.map(|f| {
+                                let total = (f.brick_dims[0] * f.brick_dims[1] * f.brick_dims[2]).max(1);
+                                f.brick_count as f32 / total as f32
+                            }),
+                            "gi_occ_dims": f0.map(|f| f.gi_occ_dims),
+                            "has_temperature": f0.map(|f| f.has_temperature),
+                        })
+                    })
+                    .collect();
+                Ok(serde_json::json!({
+                    "path": path.display().to_string(),
+                    "name": asset.name,
+                    "bytes": bytes.len(),
+                    "frame_rate": asset.frame_rate,
+                    "mips": mips_info,
+                }))
+            }
+            VolumeAction::Los { from, to } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::VolumeTransmittanceRay {
+                        from: parse_cli_vec3(from)?,
+                        to: parse_cli_vec3(to)?,
+                    },
+                )
+                .map_err(CliErr::validation)
+            }
         },
 
         Commands::Asset {
@@ -2536,6 +2696,20 @@ fn build_cli_gameplay_effect(
         gameplay_cues: cues.iter().map(GameplayTag::new).collect(),
         ..Default::default()
     })
+}
+
+fn parse_cli_vec3(s: &str) -> Result<[f32; 3], CliErr> {
+    let parts: Vec<f32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliErr::validation(format!("Expected 'x,y,z' floats, got '{s}'")))?;
+    if parts.len() != 3 || !parts.iter().all(|v| v.is_finite()) {
+        return Err(CliErr::validation(format!(
+            "Expected 3 finite comma-separated floats, got '{s}'"
+        )));
+    }
+    Ok([parts[0], parts[1], parts[2]])
 }
 
 fn parse_dither(s: &str) -> Option<DitherMode> {

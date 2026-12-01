@@ -95,14 +95,36 @@ pub enum ScriptCommand {
     EmitGameplayCue {
         cue: GameplayCueEvent,
     },
+    SetVolumeDensity {
+        entity: EntityId,
+        density_scale: f32,
+    },
+    SetVolumeEmissive {
+        entity: EntityId,
+        color: [f32; 3],
+        intensity: f32,
+    },
+    SetVolumeBlackbody {
+        entity: EntityId,
+        temp_k: f32,
+        intensity: f32,
+    },
+    AddFluidImpulse {
+        pos: [f32; 3],
+        dir: [f32; 3],
+        radius: f32,
+        strength: f32,
+    },
 }
 
 /// Aggregated side-effects returned by `LuauRuntime::step_tick` for `EngineHost` reconciliation.
 #[derive(Clone, Debug, Default)]
 pub struct ScriptStepOutput {
     pub impulses: Vec<([f32; 3], [f32; 3], f32)>,
+    pub fluid_impulses: Vec<([f32; 3], [f32; 3], f32, f32)>,
     pub cues: Vec<GameplayCueEvent>,
     pub dirty_instances: Vec<EntityId>,
     pub structure_changed: bool,
+    pub volumes_changed: bool,
     pub logs: Vec<ScriptLogEntry>,
 }

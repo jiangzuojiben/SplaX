@@ -119,6 +119,8 @@ pub struct RenderSettingsPatch {
     pub lighting: Option<LightingSettings>,
     pub color: Option<ColorManagementSettings>,
     pub post: Option<PostProcessSettings>,
+    pub volume: Option<engine_core::render_settings::VolumeSettings>,
+    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
 }
 
 impl RenderSettingsPatch {
@@ -221,6 +223,14 @@ impl RenderSettingsPatch {
         if let Some(ref v) = self.post {
             s.post = v.clone();
         }
+        if let Some(ref v) = self.volume {
+            s.volume = v.clone();
+            dirty.insert(DirtyFlags::VOLUMES);
+        }
+        if let Some(ref v) = self.volumetric_fog {
+            s.volumetric_fog = v.clone();
+            dirty.insert(DirtyFlags::VOLUMES);
+        }
         dirty
     }
 }
@@ -291,6 +301,7 @@ pub enum EngineQuery {
     EntityGet { id: EntityId },
     SdfEval { pos: [f32; 3] },
     Raycast { origin: [f32; 3], dir: [f32; 3], max_dist: f32 },
+    VolumeTransmittanceRay { from: [f32; 3], to: [f32; 3] },
     PickPixel { px: [u32; 2] },
     AabbQuery { min: [f32; 3], max: [f32; 3] },
     CameraGet,
