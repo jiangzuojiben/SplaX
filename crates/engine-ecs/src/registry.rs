@@ -18,6 +18,8 @@ pub enum ComponentKind {
     ForceField,
     DirectionalLight,
     Camera,
+    AbilitySystem,
+    Script,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -46,6 +48,8 @@ pub enum ComponentData {
     ForceField(ForceFieldComp),
     DirectionalLight(DirectionalLightComp),
     Camera(CameraComp),
+    AbilitySystem(AbilitySystemComp),
+    Script(ScriptComp),
 }
 
 impl ComponentData {
@@ -62,6 +66,8 @@ impl ComponentData {
             ComponentData::ForceField(_) => ComponentKind::ForceField,
             ComponentData::DirectionalLight(_) => ComponentKind::DirectionalLight,
             ComponentData::Camera(_) => ComponentKind::Camera,
+            ComponentData::AbilitySystem(_) => ComponentKind::AbilitySystem,
+            ComponentData::Script(_) => ComponentKind::Script,
         }
     }
 
@@ -86,6 +92,10 @@ impl ComponentData {
                 ComponentData::DirectionalLight(DirectionalLightComp::default())
             }
             ComponentKind::Camera => ComponentData::Camera(CameraComp::default()),
+            ComponentKind::AbilitySystem => {
+                ComponentData::AbilitySystem(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0))
+            }
+            ComponentKind::Script => ComponentData::Script(ScriptComp::default()),
         }
     }
 }
@@ -170,6 +180,20 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "📷",
         triggers_asset_rebuild: false,
     },
+    ComponentMeta {
+        kind: ComponentKind::AbilitySystem,
+        type_id: "ability_system",
+        display_name: "Ability System (GAS)",
+        icon: "⚡",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::Script,
+        type_id: "script",
+        display_name: "Luau Script",
+        icon: "📜",
+        triggers_asset_rebuild: false,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -216,6 +240,12 @@ impl EntityBlueprint {
         if let Some(ref c) = self.camera {
             out.push(ComponentData::Camera(c.clone()));
         }
+        if let Some(ref c) = self.ability_system {
+            out.push(ComponentData::AbilitySystem(c.clone()));
+        }
+        if let Some(ref c) = self.script {
+            out.push(ComponentData::Script(c.clone()));
+        }
         out
     }
 
@@ -234,6 +264,8 @@ impl EntityBlueprint {
                 ComponentData::ForceField(v) => self.force_field = Some(v),
                 ComponentData::DirectionalLight(v) => self.directional_light = Some(v),
                 ComponentData::Camera(v) => self.camera = Some(v),
+                ComponentData::AbilitySystem(v) => self.ability_system = Some(v),
+                ComponentData::Script(v) => self.script = Some(v),
             }
         }
     }
@@ -255,6 +287,8 @@ impl EntityPatch {
             ComponentData::ForceField(v) => p.force_field = Some(Some(v)),
             ComponentData::DirectionalLight(v) => p.directional_light = Some(Some(v)),
             ComponentData::Camera(v) => p.camera = Some(Some(v)),
+            ComponentData::AbilitySystem(v) => p.ability_system = Some(Some(v)),
+            ComponentData::Script(v) => p.script = Some(Some(v)),
         }
         p
     }
@@ -274,6 +308,8 @@ impl EntityPatch {
             ComponentKind::ForceField => p.force_field = Some(None),
             ComponentKind::DirectionalLight => p.directional_light = Some(None),
             ComponentKind::Camera => p.camera = Some(None),
+            ComponentKind::AbilitySystem => p.ability_system = Some(None),
+            ComponentKind::Script => p.script = Some(None),
         }
         p
     }

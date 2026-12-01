@@ -44,8 +44,10 @@ pub struct GpuSplatPool {
     pub splat_count: u32,
     pub padded_count: u32,
     pub capacity_padded: u32,
+    pub base_splat_count: u32,
     pub instance_count: u32,
     pub instance_capacity: u32,
+    pub base_instance_count: u32,
     pub use_live: bool,
     /// Incremented whenever buffers reallocate OR active buffer toggles (`rest` <-> `live`),
     /// signaling downstream passes to refresh their cached BindGroups.
@@ -89,8 +91,10 @@ impl GpuSplatPool {
             splat_count: initial_count as u32,
             padded_count: padded,
             capacity_padded: padded,
+            base_splat_count: initial_count as u32,
             instance_count: 1,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            base_instance_count: 1,
             use_live: false,
             generation: next_generation(),
             instances_cpu: vec![GpuInstance::identity_live(0)],
@@ -150,6 +154,7 @@ impl GpuSplatPool {
         debug_assert_eq!(splats.len(), splat_instance_ids.len());
         let padded = Self::padded_for(splats.len());
         self.splat_count = splats.len() as u32;
+        self.base_splat_count = self.splat_count;
         self.padded_count = padded;
 
         let reallocated = padded > self.capacity_padded;
@@ -181,6 +186,7 @@ impl GpuSplatPool {
         self.splat_instance_ids_cpu.clear();
         self.splat_instance_ids_cpu.extend_from_slice(splat_instance_ids);
         self.upload_instances(device, queue, instances);
+        self.base_instance_count = self.instance_count;
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
 
         SplatSliceHandle {
@@ -236,8 +242,9 @@ impl GpuSplatPool {
     }
 
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
+    /// Copies only `[0..base_splat_count]` so any dynamic Play-mode VFX overlay tail is preserved.
     pub fn copy_rest_to_live(&self, encoder: &mut wgpu::CommandEncoder) {
-        let byte_len = (self.splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let byte_len = (self.base_splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
         if byte_len > 0 {
             encoder.copy_buffer_to_buffer(
                 &self.rest_splats_buf,
@@ -247,6 +254,107 @@ impl GpuSplatPool {
                 byte_len,
             );
         }
+    }
+
+    /// Append or replace Play-mode dynamic overlay splats (e.g. Pixel-GS Cue VFX particle bursts)
+    /// directly after `[0..base_splat_count]` in `live_splats_buf` without touching or resetting
+    /// live MPM particles! If capacity grows, GPU `copy_buffer_to_buffer` preserves all live MPM data.
+    pub fn update_live_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlay_splats: &[SplatGpu],
+        overlay_inst_ids: &[u32],
+        overlay_instances: &[GpuInstance],
+    ) {
+        debug_assert_eq!(overlay_splats.len(), overlay_inst_ids.len());
+        let base_s = self.base_splat_count as usize;
+        let base_i = self.base_instance_count as usize;
+        let total_splats = base_s + overlay_splats.len();
+        let total_padded = Self::padded_for(total_splats);
+
+        if total_padded > self.capacity_padded {
+            let new_cap = total_padded.max(self.capacity_padded.saturating_add(1024));
+            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap);
+            if base_s > 0 {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pool_overlay_grow_copy"),
+                });
+                let splat_bytes = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
+                let id_bytes = (base_s as u64) * std::mem::size_of::<u32>() as u64;
+                enc.copy_buffer_to_buffer(&self.rest_splats_buf, 0, &rest, 0, splat_bytes);
+                enc.copy_buffer_to_buffer(&self.live_splats_buf, 0, &live, 0, splat_bytes);
+                enc.copy_buffer_to_buffer(&self.splat_instance_ids_buf, 0, &inst_ids, 0, id_bytes);
+                queue.submit(Some(enc.finish()));
+            }
+            self.rest_splats_buf = rest;
+            self.live_splats_buf = live;
+            self.splat_instance_ids_buf = inst_ids;
+            self.projected_buf = proj;
+            self.sort_keys_buf = keys;
+            self.sort_vals_buf = vals;
+            self.capacity_padded = new_cap;
+            self.generation = next_generation();
+        }
+
+        self.splat_count = total_splats as u32;
+        self.padded_count = total_padded;
+
+        if !overlay_splats.is_empty() {
+            let splat_off = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
+            let id_off = (base_s as u64) * std::mem::size_of::<u32>() as u64;
+            queue.write_buffer(
+                &self.live_splats_buf,
+                splat_off,
+                bytemuck::cast_slice(overlay_splats),
+            );
+            queue.write_buffer(
+                &self.splat_instance_ids_buf,
+                id_off,
+                bytemuck::cast_slice(overlay_inst_ids),
+            );
+        }
+
+        self.splat_instance_ids_cpu.truncate(base_s);
+        self.splat_instance_ids_cpu.extend_from_slice(overlay_inst_ids);
+
+        // Update instance table tail (preserving base [0..base_i] live overrides)
+        self.instances_cpu.truncate(base_i);
+        self.instances_cpu.extend_from_slice(overlay_instances);
+        let needed_insts = self.instances_cpu.len().max(1) as u32;
+        if needed_insts > self.instance_capacity {
+            let new_cap = needed_insts
+                .next_power_of_two()
+                .max(INITIAL_INSTANCE_CAPACITY);
+            self.instances_buf = allocate_instances_buffer(device, new_cap);
+            self.instance_capacity = new_cap;
+            self.generation = next_generation();
+            queue.write_buffer(
+                &self.instances_buf,
+                0,
+                bytemuck::cast_slice(&self.instances_cpu),
+            );
+        } else if !overlay_instances.is_empty() {
+            let off = (base_i as u64) * std::mem::size_of::<GpuInstance>() as u64;
+            queue.write_buffer(
+                &self.instances_buf,
+                off,
+                bytemuck::cast_slice(overlay_instances),
+            );
+        }
+        self.instance_count = needed_insts;
+        self.instance_write_count = self.instance_write_count.saturating_add(1);
+    }
+
+    /// Strip any Play-mode dynamic overlay tail and restore `splat_count` / `instance_count` to rest counts.
+    pub fn clear_live_overlay(&mut self) {
+        self.splat_count = self.base_splat_count;
+        self.padded_count = Self::padded_for(self.base_splat_count as usize);
+        self.instance_count = self.base_instance_count.max(1);
+        self.splat_instance_ids_cpu
+            .truncate(self.base_splat_count as usize);
+        self.instances_cpu
+            .truncate(self.base_instance_count.max(1) as usize);
     }
 
     pub fn reset_draw_indirect(&self, queue: &wgpu::Queue) {
@@ -306,7 +414,9 @@ fn allocate_buffers(
     let inst_ids = device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("pool_splat_instance_ids"),
         size: n * 4,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        usage: wgpu::BufferUsages::STORAGE
+            | wgpu::BufferUsages::COPY_DST
+            | wgpu::BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
     let proj = device.create_buffer(&wgpu::BufferDescriptor {

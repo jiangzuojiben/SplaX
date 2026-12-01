@@ -3,10 +3,12 @@ resolver = "2"
 members = [
     "crates/engine-core",
     "crates/engine-splat",
+    "crates/engine-gas",
     "crates/engine-ecs",
     "crates/engine-scene",
     "crates/engine-assets",
     "crates/engine-command",
+    "crates/engine-script",
     "crates/engine-gpu",
     "crates/engine-physics-mpm",
     "crates/engine-render",
@@ -55,13 +57,18 @@ clap = { version = "4.5", features = ["derive"] }
 tiny_http = "0.12"
 ureq = { version = "2.12", default-features = false, features = ["json"] }
 
+# Scripting (Luau vendored VM with sandbox & serde serialize)
+mlua = { version = "0.10", features = ["luau", "serialize"] }
+
 # Internal workspace crates
 engine-core = { path = "crates/engine-core" }
 engine-splat = { path = "crates/engine-splat" }
+engine-gas = { path = "crates/engine-gas" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
 engine-assets = { path = "crates/engine-assets" }
 engine-command = { path = "crates/engine-command" }
+engine-script = { path = "crates/engine-script" }
 engine-gpu = { path = "crates/engine-gpu" }
 engine-physics-mpm = { path = "crates/engine-physics-mpm" }
 engine-render = { path = "crates/engine-render" }

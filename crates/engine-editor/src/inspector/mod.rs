@@ -2,8 +2,9 @@ pub mod components_ui;
 
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{EntityId, GlobalTransform};
+use engine_ecs::components::{AbilitySystemComp, EntityId, GlobalTransform};
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
+use engine_gas::GasInspectSnapshot;
 use glam::{Mat4, Vec3};
 
 /// Per-frame output returned by a component inspector body.
@@ -14,7 +15,7 @@ pub struct ComponentEditOut {
 }
 
 /// Read-only viewport/scene context supplied to component inspectors each frame
-/// (used by `CameraInspector` for "Align to Viewport" and "Preview in Viewport").
+/// (used by `CameraInspector` for "Align to Viewport" and by `AbilitySystemInspector` for live Play debugging).
 #[derive(Clone, Debug)]
 pub struct InspectorViewportContext {
     pub editor_camera: OrbitCamera,
@@ -22,6 +23,8 @@ pub struct InspectorViewportContext {
     pub active_primary_camera_id: Option<EntityId>,
     pub parent_global: Option<Mat4>,
     pub active_in_hierarchy: bool,
+    pub is_playing: bool,
+    pub gas_snapshot: Option<GasInspectSnapshot>,
 }
 
 impl Default for InspectorViewportContext {
@@ -32,6 +35,8 @@ impl Default for InspectorViewportContext {
             active_primary_camera_id: None,
             parent_global: None,
             active_in_hierarchy: true,
+            is_playing: false,
+            gas_snapshot: None,
         }
     }
 }
@@ -43,11 +48,17 @@ pub struct InspectorUiState {
     pub editing_entity: Option<EntityId>,
     pub name_draft: String,
     pub new_tag_draft: String,
+    pub new_gas_tag_draft: String,
+    pub new_attr_name_draft: String,
+    pub new_attr_val_draft: f32,
+    pub new_param_name_draft: String,
+    pub new_param_val_draft: String,
     pub emitter_count_draft: Option<usize>,
     pub cloth_cols_draft: Option<u32>,
     pub cloth_rows_draft: Option<u32>,
     pub viewport_ctx: InspectorViewportContext,
     pub pending_preview_game_camera: Option<bool>,
+    pub pending_extra_commands: Vec<(EngineCommand, Option<String>)>,
 }
 
 impl InspectorUiState {
@@ -56,6 +67,11 @@ impl InspectorUiState {
             self.editing_entity = Some(id);
             self.name_draft = bp.name.clone();
             self.new_tag_draft.clear();
+            self.new_gas_tag_draft.clear();
+            self.new_attr_name_draft.clear();
+            self.new_attr_val_draft = 0.0;
+            self.new_param_name_draft.clear();
+            self.new_param_val_draft.clear();
             self.emitter_count_draft = bp.particle_volume.as_ref().map(|e| e.count);
             self.cloth_cols_draft = bp.cloth.as_ref().map(|c| c.cols);
             self.cloth_rows_draft = bp.cloth.as_ref().map(|c| c.rows);
@@ -72,6 +88,11 @@ pub trait ComponentInspector {
     fn icon(&self) -> &'static str;
     fn removable(&self) -> bool {
         true
+    }
+    /// Whether this component card exposes live Play-mode controls (such as GAS Live Debugger,
+    /// Script Hot-Reload, or Game Camera Preview) and handles `is_playing` gating internally.
+    fn interactive_in_play(&self) -> bool {
+        false
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool;
     fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch;
@@ -94,6 +115,7 @@ pub fn draw_entity_inspector(
     editor_camera: &OrbitCamera,
     preview_game_camera: &mut bool,
     active_primary_camera_id: Option<EntityId>,
+    is_playing: bool,
     ui_state: &mut InspectorUiState,
     commands_out: &mut Vec<(EngineCommand, Option<String>)>,
 ) {
@@ -101,7 +123,7 @@ pub fn draw_entity_inspector(
         ui.vertical_centered(|ui| {
             ui.add_space(16.0);
             ui.label("Select an entity in Hierarchy or click inside the Viewport.");
-            ui.small("Tip: Use [+ Add Component] to assemble SDF, Emitter, Cloth, MPM, Light, or Camera nodes.");
+            ui.small("Tip: Use [+ Add Component] to assemble SDF, MPM, Light, Camera, GAS, or Luau Script nodes.");
         });
         return;
     };
@@ -121,92 +143,121 @@ pub fn draw_entity_inspector(
             .hecs_entity(pid)
             .and_then(|pe| world.ecs.get::<&GlobalTransform>(pe).ok().map(|g| g.0))
     });
+    let gas_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&AbilitySystemComp>(e)
+            .ok()
+            .map(|asc| asc.inspect_snapshot())
+    });
     ui_state.viewport_ctx = InspectorViewportContext {
         editor_camera: editor_camera.clone(),
         preview_game_camera: *preview_game_camera,
         active_primary_camera_id,
         parent_global,
         active_in_hierarchy,
+        is_playing,
+        gas_snapshot,
     };
     ui_state.pending_preview_game_camera = None;
+    ui_state.pending_extra_commands.clear();
 
     egui::ScrollArea::vertical()
         .id_salt("entity_inspector_scroll")
         .show(ui, |ui| {
+            if is_playing {
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.colored_label(
+                            egui::Color32::from_rgb(90, 230, 120),
+                            "▶ PLAY MODE — Inspecting live simulation (Stop to edit scene)",
+                        );
+                    });
+                ui.add_space(4.0);
+            }
+
             // ── 1. Entity Header: [✓] Active | Name | #id | Duplicate | Delete ──
             egui::Frame::group(ui.style())
                 .inner_margin(egui::Margin::same(6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let mut active = bp.active;
-                        let active_resp = ui
-                            .checkbox(&mut active, "")
-                            .on_hover_text("Toggle Node Active (cascades to children)");
-                        if active_resp.changed() {
-                            commands_out.push((
-                                EngineCommand::PatchEntity {
-                                    id: sel_id,
-                                    patch: EntityPatch {
-                                        active: Some(active),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-
-                        // Sync name draft when not actively editing (e.g. after Undo/Redo)
-                        let name_id = ui.make_persistent_id(("entity_name_edit", sel_id.0));
-                        if !ui.memory(|m| m.has_focus(name_id)) && ui_state.name_draft != bp.name {
-                            ui_state.name_draft = bp.name.clone();
-                        }
-                        let name_resp = ui.add(
-                            egui::TextEdit::singleline(&mut ui_state.name_draft)
-                                .id(name_id)
-                                .desired_width(140.0),
-                        );
-                        if (name_resp.lost_focus()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter)))
-                            && ui_state.name_draft != bp.name
-                            && !ui_state.name_draft.trim().is_empty()
-                        {
-                            commands_out.push((
-                                EngineCommand::PatchEntity {
-                                    id: sel_id,
-                                    patch: EntityPatch {
-                                        name: Some(ui_state.name_draft.trim().to_string()),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-
-                        ui.weak(format!("#{}", sel_id.0));
-
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui.small_button("🗑").on_hover_text("Delete Entity").clicked() {
-                                commands_out
-                                    .push((EngineCommand::DeleteEntity { id: sel_id }, None));
-                                *selected_entity = None;
-                            }
-                            if ui
-                                .small_button("⧉")
-                                .on_hover_text("Duplicate Entity")
-                                .clicked()
-                            {
-                                let mut dup = bp.clone();
-                                dup.id = None;
-                                dup.name = format!("{}_Copy", bp.name);
-                                dup.transform.pos[0] += 0.35;
-                                if let Some(ref mut m) = dup.material {
-                                    m.outline_group_id = (world.entity_count() as u16 + 15).min(60000);
-                                }
+                    ui.add_enabled_ui(!is_playing, |ui| {
+                        ui.horizontal(|ui| {
+                            let mut active = bp.active;
+                            let active_resp = ui
+                                .checkbox(&mut active, "")
+                                .on_hover_text("Toggle Node Active (cascades to children)");
+                            if !is_playing && active_resp.changed() {
                                 commands_out.push((
-                                    EngineCommand::SpawnEntity { blueprint: dup },
+                                    EngineCommand::PatchEntity {
+                                        id: sel_id,
+                                        patch: EntityPatch {
+                                            active: Some(active),
+                                            ..Default::default()
+                                        },
+                                    },
                                     None,
                                 ));
                             }
+
+                            // Sync name draft when not actively editing (e.g. after Undo/Redo)
+                            let name_id = ui.make_persistent_id(("entity_name_edit", sel_id.0));
+                            if !ui.memory(|m| m.has_focus(name_id)) && ui_state.name_draft != bp.name {
+                                ui_state.name_draft = bp.name.clone();
+                            }
+                            let name_resp = ui.add(
+                                egui::TextEdit::singleline(&mut ui_state.name_draft)
+                                    .id(name_id)
+                                    .desired_width(140.0),
+                            );
+                            if !is_playing
+                                && (name_resp.lost_focus()
+                                    || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                                && ui_state.name_draft != bp.name
+                                && !ui_state.name_draft.trim().is_empty()
+                            {
+                                commands_out.push((
+                                    EngineCommand::PatchEntity {
+                                        id: sel_id,
+                                        patch: EntityPatch {
+                                            name: Some(ui_state.name_draft.trim().to_string()),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+
+                            ui.weak(format!("#{}", sel_id.0));
+
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if !is_playing
+                                    && ui.small_button("🗑").on_hover_text("Delete Entity").clicked()
+                                {
+                                    commands_out
+                                        .push((EngineCommand::DeleteEntity { id: sel_id }, None));
+                                    *selected_entity = None;
+                                }
+                                if !is_playing
+                                    && ui
+                                        .small_button("⧉")
+                                        .on_hover_text("Duplicate Entity")
+                                        .clicked()
+                                {
+                                    let mut dup = bp.clone();
+                                    dup.id = None;
+                                    dup.name = format!("{}_Copy", bp.name);
+                                    dup.transform.pos[0] += 0.35;
+                                    if let Some(ref mut m) = dup.material {
+                                        m.outline_group_id =
+                                            (world.entity_count() as u16 + 15).min(60000);
+                                    }
+                                    commands_out.push((
+                                        EngineCommand::SpawnEntity { blueprint: dup },
+                                        None,
+                                    ));
+                                }
+                            });
                         });
                     });
 
@@ -224,116 +275,123 @@ pub fn draw_entity_inspector(
 
                     ui.add_space(4.0);
 
-                    // Parent selector (cycle-safe!)
-                    ui.horizontal(|ui| {
-                        ui.label("Parent:");
-                        let parent_label = match bp.parent {
-                            Some(pid) => world
-                                .export_blueprint(pid)
-                                .map(|p| format!("#{} {}", pid.0, p.name))
-                                .unwrap_or_else(|| format!("#{}", pid.0)),
-                            None => "(Root)".to_string(),
-                        };
-                        let mut next_parent: Option<Option<EntityId>> = None;
-                        egui::ComboBox::from_id_salt(("parent_combo", sel_id.0))
-                            .selected_text(parent_label)
-                            .width(175.0)
-                            .show_ui(ui, |ui| {
-                                if ui
-                                    .selectable_label(bp.parent.is_none(), "(Root)")
-                                    .clicked()
-                                    && bp.parent.is_some()
-                                {
-                                    next_parent = Some(None);
-                                }
-                                for &cand in world.entity_ids() {
-                                    if world.is_same_or_descendant(cand, sel_id) {
-                                        continue;
+                    ui.add_enabled_ui(!is_playing, |ui| {
+                        // Parent selector (cycle-safe!)
+                        ui.horizontal(|ui| {
+                            ui.label("Parent:");
+                            let parent_label = match bp.parent {
+                                Some(pid) => world
+                                    .export_blueprint(pid)
+                                    .map(|p| format!("#{} {}", pid.0, p.name))
+                                    .unwrap_or_else(|| format!("#{}", pid.0)),
+                                None => "(Root)".to_string(),
+                            };
+                            let mut next_parent: Option<Option<EntityId>> = None;
+                            egui::ComboBox::from_id_salt(("parent_combo", sel_id.0))
+                                .selected_text(parent_label)
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    if ui
+                                        .selectable_label(bp.parent.is_none(), "(Root)")
+                                        .clicked()
+                                        && bp.parent.is_some()
+                                    {
+                                        next_parent = Some(None);
                                     }
-                                    if let Some(cbp) = world.export_blueprint(cand) {
-                                        let selected = bp.parent == Some(cand);
-                                        if ui
-                                            .selectable_label(
-                                                selected,
-                                                format!("#{} {}", cand.0, cbp.name),
-                                            )
-                                            .clicked()
-                                            && !selected
-                                        {
-                                            next_parent = Some(Some(cand));
+                                    for &cand in world.entity_ids() {
+                                        if world.is_same_or_descendant(cand, sel_id) {
+                                            continue;
+                                        }
+                                        if let Some(cbp) = world.export_blueprint(cand) {
+                                            let selected = bp.parent == Some(cand);
+                                            if ui
+                                                .selectable_label(
+                                                    selected,
+                                                    format!("#{} {}", cand.0, cbp.name),
+                                                )
+                                                .clicked()
+                                                && !selected
+                                            {
+                                                next_parent = Some(Some(cand));
+                                            }
                                         }
                                     }
-                                }
-                            });
-                        if let Some(p_opt) = next_parent {
-                            commands_out.push((
-                                EngineCommand::PatchEntity {
-                                    id: sel_id,
-                                    patch: EntityPatch {
-                                        parent: Some(p_opt),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-                    });
-
-                    // Tags bar (editable pills)
-                    ui.horizontal_wrapped(|ui| {
-                        ui.label("Tags:");
-                        let mut remove_idx: Option<usize> = None;
-                        for (idx, tag) in bp.tags.iter().enumerate() {
-                            if ui
-                                .small_button(format!("{tag} ×"))
-                                .on_hover_text("Click to remove tag")
-                                .clicked()
-                            {
-                                remove_idx = Some(idx);
-                            }
-                        }
-                        if let Some(idx) = remove_idx {
-                            let mut next_tags = bp.tags.clone();
-                            next_tags.remove(idx);
-                            commands_out.push((
-                                EngineCommand::PatchEntity {
-                                    id: sel_id,
-                                    patch: EntityPatch {
-                                        tags: Some(next_tags),
-                                        ..Default::default()
-                                    },
-                                },
-                                None,
-                            ));
-                        }
-                        let tag_resp = ui.add(
-                            egui::TextEdit::singleline(&mut ui_state.new_tag_draft)
-                                .hint_text("+ tag")
-                                .desired_width(64.0),
-                        );
-                        let add_clicked = ui.small_button("+").clicked();
-                        if (add_clicked
-                            || (tag_resp.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter))))
-                            && !ui_state.new_tag_draft.trim().is_empty()
-                        {
-                            let new_tag = ui_state.new_tag_draft.trim().to_string();
-                            ui_state.new_tag_draft.clear();
-                            if !bp.tags.iter().any(|t| t.eq_ignore_ascii_case(&new_tag)) {
-                                let mut next_tags = bp.tags.clone();
-                                next_tags.push(new_tag);
-                                commands_out.push((
-                                    EngineCommand::PatchEntity {
-                                        id: sel_id,
-                                        patch: EntityPatch {
-                                            tags: Some(next_tags),
-                                            ..Default::default()
+                                });
+                            if !is_playing {
+                                if let Some(p_opt) = next_parent {
+                                    commands_out.push((
+                                        EngineCommand::PatchEntity {
+                                            id: sel_id,
+                                            patch: EntityPatch {
+                                                parent: Some(p_opt),
+                                                ..Default::default()
+                                            },
                                         },
-                                    },
-                                    None,
-                                ));
+                                        None,
+                                    ));
+                                }
                             }
-                        }
+                        });
+
+                        // Tags bar (editable pills)
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Tags:");
+                            let mut remove_idx: Option<usize> = None;
+                            for (idx, tag) in bp.tags.iter().enumerate() {
+                                if ui
+                                    .small_button(format!("{tag} ×"))
+                                    .on_hover_text("Click to remove tag")
+                                    .clicked()
+                                {
+                                    remove_idx = Some(idx);
+                                }
+                            }
+                            if !is_playing {
+                                if let Some(idx) = remove_idx {
+                                    let mut next_tags = bp.tags.clone();
+                                    next_tags.remove(idx);
+                                    commands_out.push((
+                                        EngineCommand::PatchEntity {
+                                            id: sel_id,
+                                            patch: EntityPatch {
+                                                tags: Some(next_tags),
+                                                ..Default::default()
+                                            },
+                                        },
+                                        None,
+                                    ));
+                                }
+                            }
+                            let tag_resp = ui.add(
+                                egui::TextEdit::singleline(&mut ui_state.new_tag_draft)
+                                    .hint_text("+ tag")
+                                    .desired_width(64.0),
+                            );
+                            let add_clicked = ui.small_button("+").clicked();
+                            if !is_playing
+                                && (add_clicked
+                                    || (tag_resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))))
+                                && !ui_state.new_tag_draft.trim().is_empty()
+                            {
+                                let new_tag = ui_state.new_tag_draft.trim().to_string();
+                                ui_state.new_tag_draft.clear();
+                                if !bp.tags.iter().any(|t| t.eq_ignore_ascii_case(&new_tag)) {
+                                    let mut next_tags = bp.tags.clone();
+                                    next_tags.push(new_tag);
+                                    commands_out.push((
+                                        EngineCommand::PatchEntity {
+                                            id: sel_id,
+                                            patch: EntityPatch {
+                                                tags: Some(next_tags),
+                                                ..Default::default()
+                                            },
+                                        },
+                                        None,
+                                    ));
+                                }
+                            }
+                        });
                     });
                 });
 
@@ -377,7 +435,8 @@ pub fn draw_entity_inspector(
                                 state.toggle(ui);
                             }
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                if insp.removable()
+                                if !is_playing
+                                    && insp.removable()
                                     && ui
                                         .small_button("✕")
                                         .on_hover_text(format!("Remove {}", insp.title()))
@@ -390,23 +449,31 @@ pub fn draw_entity_inspector(
 
                         state.show_body_unindented(ui, |ui| {
                             ui.separator();
-                            edit_out = insp.draw_body(ui, sel_id, &bp, world_pos, ui_state);
+                            if is_playing && !insp.interactive_in_play() {
+                                ui.add_enabled_ui(false, |ui| {
+                                    let _ = insp.draw_body(ui, sel_id, &bp, world_pos, ui_state);
+                                });
+                            } else {
+                                edit_out = insp.draw_body(ui, sel_id, &bp, world_pos, ui_state);
+                            }
                         });
                     });
 
-                if remove_clicked {
-                    commands_out.push((
-                        EngineCommand::PatchEntity {
-                            id: sel_id,
-                            patch: insp.remove(),
-                        },
-                        None,
-                    ));
-                } else if let Some(patch) = edit_out.patch {
-                    commands_out.push((
-                        EngineCommand::PatchEntity { id: sel_id, patch },
-                        edit_out.coalesce_key,
-                    ));
+                if !is_playing {
+                    if remove_clicked {
+                        commands_out.push((
+                            EngineCommand::PatchEntity {
+                                id: sel_id,
+                                patch: insp.remove(),
+                            },
+                            None,
+                        ));
+                    } else if let Some(patch) = edit_out.patch {
+                        commands_out.push((
+                            EngineCommand::PatchEntity { id: sel_id, patch },
+                            edit_out.coalesce_key,
+                        ));
+                    }
                 }
 
                 ui.add_space(4.0);
@@ -415,9 +482,12 @@ pub fn draw_entity_inspector(
             if let Some(next_preview) = ui_state.pending_preview_game_camera.take() {
                 *preview_game_camera = next_preview;
             }
+            if !ui_state.pending_extra_commands.is_empty() {
+                commands_out.extend(ui_state.pending_extra_commands.drain(..));
+            }
 
-            // ── 3. [+ Add Component] Menu ──
-            if !missing_components.is_empty() {
+            // ── 3. [+ Add Component] Menu (Edit mode only) ──
+            if !is_playing && !missing_components.is_empty() {
                 ui.add_space(4.0);
                 let next_kind = (world.entity_count() as u16 + 20).min(60000);
                 ui.vertical_centered(|ui| {

@@ -15,6 +15,7 @@ use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
+use engine_script::ScriptLogLevel;
 use engine_splat::sdf::{CsgOp, SdfShape};
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -110,6 +111,13 @@ impl EditorShell {
         viewport: &EditorViewport,
     ) -> EditorFrameOutput {
         let mut out = EditorFrameOutput::default();
+
+        // Forward Play-mode keyboard input to `host.input` (clear immediately on Edit or text-box focus!)
+        if host.mode.is_playing() && !ctx.wants_keyboard_input() {
+            sync_egui_keys_to_input(ctx, &mut host.input);
+        } else {
+            host.input.clear_all();
+        }
 
         // Top Unity/Unreal-style Play/Pause/Step/Stop + Undo/Redo Toolbar
         egui::TopBottomPanel::top("editor_toolbar").show(ctx, |ui| {
@@ -542,8 +550,8 @@ impl StudioTabViewer<'_> {
         let resp = ui.add(img);
         self.out.viewport_hovered = resp.hovered();
 
-        // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles
-        let allow_translate_drag = !self.host.mode.is_playing() || self.play_tool == PlayTool::OrbitPick;
+        // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
+        let allow_translate_drag = !self.host.mode.is_playing();
         let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
         let eff_cam = self.host.effective_camera();
         let gizmo_res = self.gizmos.draw_and_interact(
@@ -683,7 +691,9 @@ impl StudioTabViewer<'_> {
     }
 
     fn ui_hierarchy(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        let is_playing = self.host.mode.is_playing();
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal_wrapped(|ui| {
             if ui.button("+ Empty").clicked() {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
@@ -869,6 +879,7 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            });
         });
 
         ui.separator();
@@ -908,6 +919,7 @@ impl StudioTabViewer<'_> {
                 ("Monolith", "retro_monolith"),
                 ("Footprints", "footprint_showcase"),
                 ("MPM 6-Mat", "mpm_playground"),
+                ("GAS Arena", "gas_arena"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -994,21 +1006,23 @@ impl StudioTabViewer<'_> {
                 ui.add_space(16.0);
             }
 
-            // Inline Active toggle checkbox (Unity-style: dimmed if disabled by ancestor)
+            // Inline Active toggle checkbox (Unity-style: disabled during Play to protect Edit snapshot)
+            let is_playing = self.host.mode.is_playing();
             let mut active = ent.active;
             let cb_resp = ui.add_enabled(
-                true,
+                !is_playing,
                 egui::Checkbox::without_text(&mut active),
             );
-            if cb_resp
-                .on_hover_text(if ent.active_in_hierarchy {
-                    "Active (click to disable node)"
-                } else if ent.active {
-                    "Self active, but disabled by inactive parent"
-                } else {
-                    "Inactive (click to enable node)"
-                })
-                .changed()
+            if !is_playing
+                && cb_resp
+                    .on_hover_text(if ent.active_in_hierarchy {
+                        "Active (click to disable node)"
+                    } else if ent.active {
+                        "Self active, but disabled by inactive parent"
+                    } else {
+                        "Inactive (click to enable node)"
+                    })
+                    .changed()
             {
                 self.out.commands.push((
                     EngineCommand::PatchEntity {
@@ -1059,16 +1073,21 @@ impl StudioTabViewer<'_> {
 
     fn ui_inspector(&mut self, ui: &mut egui::Ui) {
         let active_primary_cam_id = self.host.active_primary_camera().map(|(_, id)| id);
+        let is_playing = self.host.mode.is_playing();
+        let editor_cam = self.host.state.camera.clone();
+        let mut preview_cam = self.host.preview_game_camera;
         draw_entity_inspector(
             ui,
-            &self.host.state.world,
+            self.host.active_world(),
             self.selected_entity,
-            &self.host.state.camera,
-            &mut self.host.preview_game_camera,
+            &editor_cam,
+            &mut preview_cam,
             active_primary_cam_id,
+            is_playing,
             self.inspector_ui,
             &mut self.out.commands,
         );
+        self.host.preview_game_camera = preview_cam;
     }
 
     fn ui_style(&mut self, ui: &mut egui::Ui) {
@@ -1430,6 +1449,16 @@ impl StudioTabViewer<'_> {
             ui.checkbox(&mut self.host.reloader.enabled, "Hot-Reload");
             ui.label(&self.host.reloader.last_status);
             ui.separator();
+            if ui
+                .button("🔄 Reload Scripts")
+                .on_hover_text("Hot-reload all Luau scripts under scripts/")
+                .clicked()
+            {
+                self.out
+                    .commands
+                    .push((EngineCommand::ScriptReload { module: None }, None));
+            }
+            ui.separator();
             ui.add(egui::TextEdit::singleline(self.checkpoint_name).desired_width(110.0));
             if ui.button("Save Checkpoint").clicked() {
                 self.out.commands.push((
@@ -1451,6 +1480,7 @@ impl StudioTabViewer<'_> {
         ui.separator();
 
         egui::ScrollArea::vertical()
+            .id_salt("console_history_scroll")
             .stick_to_bottom(true)
             .show(ui, |ui| {
                 for entry in self.host.bus.recent_log() {
@@ -1468,8 +1498,124 @@ impl StudioTabViewer<'_> {
                         ui.label(format!("#{} {}", entry.id, entry.label));
                     });
                 }
+                if !self.host.scripts.logs.is_empty() {
+                    ui.separator();
+                    for log in &self.host.scripts.logs {
+                        let (tag, color) = match log.level {
+                            ScriptLogLevel::Info => {
+                                ("[Luau]", egui::Color32::from_rgb(105, 230, 145))
+                            }
+                            ScriptLogLevel::Warn => {
+                                ("[Luau Warn]", egui::Color32::from_rgb(245, 200, 75))
+                            }
+                            ScriptLogLevel::Error => {
+                                ("[Luau Error]", egui::Color32::from_rgb(250, 95, 95))
+                            }
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(color, tag);
+                            ui.weak(format!("[{}]", log.source));
+                            ui.label(&log.message);
+                        });
+                    }
+                }
             });
     }
+}
+
+const EGUI_KEY_MAP: &[(egui::Key, &str)] = &[
+    (egui::Key::Num0, "0"),
+    (egui::Key::Num1, "1"),
+    (egui::Key::Num2, "2"),
+    (egui::Key::Num3, "3"),
+    (egui::Key::Num4, "4"),
+    (egui::Key::Num5, "5"),
+    (egui::Key::Num6, "6"),
+    (egui::Key::Num7, "7"),
+    (egui::Key::Num8, "8"),
+    (egui::Key::Num9, "9"),
+    (egui::Key::A, "a"),
+    (egui::Key::B, "b"),
+    (egui::Key::C, "c"),
+    (egui::Key::D, "d"),
+    (egui::Key::E, "e"),
+    (egui::Key::F, "f"),
+    (egui::Key::G, "g"),
+    (egui::Key::H, "h"),
+    (egui::Key::I, "i"),
+    (egui::Key::J, "j"),
+    (egui::Key::K, "k"),
+    (egui::Key::L, "l"),
+    (egui::Key::M, "m"),
+    (egui::Key::N, "n"),
+    (egui::Key::O, "o"),
+    (egui::Key::P, "p"),
+    (egui::Key::Q, "q"),
+    (egui::Key::R, "r"),
+    (egui::Key::S, "s"),
+    (egui::Key::T, "t"),
+    (egui::Key::U, "u"),
+    (egui::Key::V, "v"),
+    (egui::Key::W, "w"),
+    (egui::Key::X, "x"),
+    (egui::Key::Y, "y"),
+    (egui::Key::Z, "z"),
+    (egui::Key::Space, "space"),
+    (egui::Key::Enter, "enter"),
+    (egui::Key::Escape, "escape"),
+    (egui::Key::Tab, "tab"),
+    (egui::Key::ArrowUp, "up"),
+    (egui::Key::ArrowDown, "down"),
+    (egui::Key::ArrowLeft, "left"),
+    (egui::Key::ArrowRight, "right"),
+];
+
+fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
+    EGUI_KEY_MAP
+        .iter()
+        .find(|&&(k, _)| k == key)
+        .map(|&(_, name)| name)
+}
+
+fn sync_egui_keys_to_input(ctx: &egui::Context, input: &mut engine_core::input::InputState) {
+    ctx.input(|i| {
+        if !i.focused {
+            input.clear_all();
+            return;
+        }
+        // Catch sub-frame fast taps (press + release within a single UI frame)
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                repeat: false,
+                ..
+            } = ev
+            {
+                if let Some(name) = egui_key_to_name(*key) {
+                    input.press_key(name);
+                }
+            }
+        }
+        // Reconcile held / released state (leaving `just_pressed` intact until next fixed tick)
+        for &(key, name) in EGUI_KEY_MAP {
+            if i.key_down(key) {
+                input.press_key(name);
+            } else if input.is_pressed(name) {
+                input.release_key(name);
+            }
+        }
+        if i.modifiers.shift {
+            input.press_key("shift");
+        } else if input.is_pressed("shift") {
+            input.release_key("shift");
+        }
+        if i.modifiers.ctrl {
+            input.press_key("ctrl");
+        } else if input.is_pressed("ctrl") {
+            input.release_key("ctrl");
+        }
+    });
 }
 
 fn component_badges(comps: &[String]) -> String {
@@ -1493,6 +1639,10 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("☀ ");
         } else if c == "Camera" {
             out.push_str("📷 ");
+        } else if c == "AbilitySystem" {
+            out.push_str("⚡ ");
+        } else if c == "Script" {
+            out.push_str("📜 ");
         }
     }
     out.trim_end().to_string()

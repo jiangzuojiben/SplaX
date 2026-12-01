@@ -469,3 +469,39 @@ impl Default for CameraComp {
         }
     }
 }
+
+// ─────────────────────────── Gameplay Framework: GAS & Luau Scripting ───────────────────────────
+
+pub use engine_gas::AbilitySystemComp;
+
+/// Typed parameter value exposed from a Luau `ScriptComp` to `.ron`/`.json` scenes and Studio Inspector.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ScriptValue {
+    Bool(bool),
+    Number(f64),
+    String(String),
+    Vec3([f32; 3]),
+}
+
+/// First-class Luau behavior script component attached to any ECS entity.
+/// Executed strictly during Play mode (sandboxing & hot-reload managed by `engine-script`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ScriptComp {
+    /// Script module path relative to project `scripts/` directory (e.g. `"behaviors/training_dummy"`).
+    pub script_path: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub params: std::collections::BTreeMap<String, ScriptValue>,
+}
+
+impl Default for ScriptComp {
+    fn default() -> Self {
+        Self {
+            script_path: "behaviors/default_actor".to_string(),
+            enabled: true,
+            params: std::collections::BTreeMap::new(),
+        }
+    }
+}

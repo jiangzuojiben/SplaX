@@ -12,6 +12,7 @@ use engine_splat::types::{
     tangent_basis, unpack_normal_anim,
 };
 use glam::{Mat4, Vec3};
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -61,6 +62,12 @@ pub struct MpmBuildOutput {
     /// Per-splat GPU instance indices (`WORLD_SPACE_LIVE | ACTIVE`, carrying exact `EntityId` for picking).
     pub splat_instance_ids: Vec<u32>,
     pub instances: Vec<GpuInstance>,
+    /// Mapping from `EntityId` to its GPU instance slot (covers BOTH static and MPM entities).
+    pub entity_to_instance: HashMap<EntityId, u32>,
+    /// Entities whose splats are simulated by GPU MPM (`WORLD_SPACE_LIVE` permanently).
+    pub mpm_entity_ids: HashSet<EntityId>,
+    /// Rest-pose `GlobalTransform` matrices for static non-MPM entities (enables delta-transform GPU moves in Play).
+    pub static_rest_models: HashMap<EntityId, Mat4>,
     pub pos_mass: Vec<[f32; 4]>,
     pub vel_jp: Vec<[f32; 4]>,
     pub deform_f: Vec<[f32; 4]>,
@@ -133,6 +140,9 @@ pub fn build_mpm_world_with_assets(
     let mut splats: Vec<SplatGpu> = Vec::with_capacity(8192);
     let mut instances: Vec<GpuInstance> = Vec::new();
     let mut splat_instance_ids: Vec<u32> = Vec::with_capacity(8192);
+    let mut entity_to_instance: HashMap<EntityId, u32> = HashMap::new();
+    let mut mpm_entity_ids: HashSet<EntityId> = HashSet::new();
+    let mut static_rest_models: HashMap<EntityId, Mat4> = HashMap::new();
 
     let mut mpm_sdf_entities: Vec<(EntityId, ProceduralSdfComp, MpmBodyComp)> = Vec::new();
     let mut mpm_emitter_entities: Vec<(EntityId, ParticleVolumeComp, MpmBodyComp)> = Vec::new();
@@ -192,6 +202,8 @@ pub fn build_mpm_world_with_assets(
                 if !asset.splats.is_empty() {
                     let inst_idx = instances.len() as u32;
                     instances.push(GpuInstance::identity_live(id.0));
+                    entity_to_instance.insert(id, inst_idx);
+                    static_rest_models.insert(id, model);
                     let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
                     for ls in &asset.splats {
                         let mut s = if is_identity { *ls } else { ls.transformed(model) };
@@ -324,6 +336,8 @@ pub fn build_mpm_world_with_assets(
 
         let inst_idx = instances.len() as u32;
         instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
         let is_rigid = matches!(
             mpm.material,
             MpmMaterialKind::DynamicRigid | MpmMaterialKind::KinematicRigid
@@ -422,6 +436,8 @@ pub fn build_mpm_world_with_assets(
         };
         let inst_idx = instances.len() as u32;
         instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
         let vol0 = (pv.radius * 1.4).powi(3).max(1e-5);
         let p_mass = mpm.density.max(0.1) * vol0 * 80.0;
         let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
@@ -464,6 +480,8 @@ pub fn build_mpm_world_with_assets(
         let sheet_id = cloth_sheets.len() as u32;
         let inst_idx = instances.len() as u32;
         instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
         let p_start = pb.pos_mass.len() as u32;
         let cols = cloth.cols.max(2);
         let rows = cloth.rows.max(2);
@@ -550,6 +568,8 @@ pub fn build_mpm_world_with_assets(
         };
         let inst_idx = instances.len() as u32;
         instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
         let is_rigid = matches!(
             mpm.material,
             MpmMaterialKind::DynamicRigid | MpmMaterialKind::KinematicRigid
@@ -666,6 +686,9 @@ pub fn build_mpm_world_with_assets(
         world_buffer: wb,
         splat_instance_ids,
         instances,
+        entity_to_instance,
+        mpm_entity_ids,
+        static_rest_models,
         pos_mass,
         vel_jp,
         deform_f,

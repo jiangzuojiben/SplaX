@@ -1,0 +1,960 @@
+use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
+use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_ecs::components::{
+    AbilitySystemComp, EntityId, GlobalTransform, Name, ParticleVolumeComp, PixelMaterialComp,
+    ProceduralAnimComp, ScriptValue, Tags, Transform,
+};
+use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gas::{
+    DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEffectModifier,
+    GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp, StackingPolicy,
+};
+use glam::Vec3;
+use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Per-step read/write bridge stored temporarily in `Lua::app_data` during Luau callbacks & coroutine resumes.
+/// Keeps `ctx` 100% safe across multi-frame `coroutine.yield()` boundaries with zero `unsafe` and zero dangling borrows.
+pub struct FrameBridge {
+    pub positions: HashMap<EntityId, [f32; 3]>,
+    pub names: HashMap<EntityId, String>,
+    pub entity_tags: HashMap<EntityId, Vec<String>>,
+    pub active: HashMap<EntityId, bool>,
+    pub colors: HashMap<EntityId, ([u8; 3], u8)>,
+    pub ascs: HashMap<EntityId, AbilitySystemComp>,
+    pub keys_pressed: HashSet<String>,
+    pub keys_just_pressed: HashSet<String>,
+    pub dt: f32,
+    pub sim_time: f32,
+    pub commands: Vec<ScriptCommand>,
+    pub logs: Vec<ScriptLogEntry>,
+}
+
+impl FrameBridge {
+    pub fn from_world(
+        world: &GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> Self {
+        let mut positions = HashMap::new();
+        let mut names = HashMap::new();
+        let mut entity_tags = HashMap::new();
+        let mut active = HashMap::new();
+        let mut colors = HashMap::new();
+        let mut ascs = HashMap::new();
+
+        for &id in world.entity_ids() {
+            let Some(e) = world.hecs_entity(id) else {
+                continue;
+            };
+            let pos = world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+                .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.pos))
+                .unwrap_or([0.0; 3]);
+            positions.insert(id, pos);
+            if let Ok(n) = world.ecs.get::<&Name>(e) {
+                names.insert(id, n.0.clone());
+            }
+            if let Ok(t) = world.ecs.get::<&Tags>(e) {
+                entity_tags.insert(id, t.0.clone());
+            }
+            active.insert(id, world.is_effective_active(id));
+            if let Ok(mat) = world.ecs.get::<&PixelMaterialComp>(e) {
+                colors.insert(id, (mat.color, mat.ramp_id));
+            }
+            if let Ok(asc) = world.ecs.get::<&AbilitySystemComp>(e) {
+                let mut copy = (*asc).clone();
+                copy.ensure_runtime_init();
+                ascs.insert(id, copy);
+            }
+        }
+
+        Self {
+            positions,
+            names,
+            entity_tags,
+            active,
+            colors,
+            ascs,
+            keys_pressed: keys_pressed.clone(),
+            keys_just_pressed: keys_just_pressed.clone(),
+            dt,
+            sim_time,
+            commands: Vec::new(),
+            logs: Vec::new(),
+        }
+    }
+}
+
+fn finite_f32(v: f32, default: f32) -> f32 {
+    if v.is_finite() { v } else { default }
+}
+
+/// Helper to read a finite `[f32; 3]` from a Luau array table `{x, y, z}` or `{x=..., y=..., z=...}`.
+pub fn parse_vec3(val: &Value) -> LuaResult<[f32; 3]> {
+    let Value::Table(tbl) = val else {
+        return Err(mlua::Error::runtime("Expected Vec3 table {x, y, z}"));
+    };
+    let x: f32 = tbl.get(1).or_else(|_| tbl.get("x")).unwrap_or(0.0);
+    let y: f32 = tbl.get(2).or_else(|_| tbl.get("y")).unwrap_or(0.0);
+    let z: f32 = tbl.get(3).or_else(|_| tbl.get("z")).unwrap_or(0.0);
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(mlua::Error::runtime("Vec3 components must be finite numbers"));
+    }
+    Ok([x, y, z])
+}
+
+pub fn parse_rgb(val: &Value) -> LuaResult<[u8; 3]> {
+    let v = parse_vec3(val)?;
+    Ok([
+        v[0].clamp(0.0, 255.0).round() as u8,
+        v[1].clamp(0.0, 255.0).round() as u8,
+        v[2].clamp(0.0, 255.0).round() as u8,
+    ])
+}
+
+pub fn vec3_to_table(lua: &Lua, v: [f32; 3]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.set(1, v[0])?;
+    t.set(2, v[1])?;
+    t.set(3, v[2])?;
+    Ok(t)
+}
+
+pub fn script_params_to_table(
+    lua: &Lua,
+    params: &BTreeMap<String, ScriptValue>,
+) -> LuaResult<Table> {
+    let tbl = lua.create_table()?;
+    for (k, v) in params {
+        match v {
+            ScriptValue::Bool(b) => tbl.set(k.as_str(), *b)?,
+            ScriptValue::Number(n) => tbl.set(k.as_str(), *n)?,
+            ScriptValue::String(s) => tbl.set(k.as_str(), s.as_str())?,
+            ScriptValue::Vec3(arr) => tbl.set(k.as_str(), vec3_to_table(lua, *arr)?)?,
+        }
+    }
+    Ok(tbl)
+}
+
+fn parse_string_vec(tbl: &Table, key: &str) -> Vec<GameplayTag> {
+    let Ok(sub) = tbl.get::<Table>(key) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for pair in sub.sequence_values::<String>() {
+        if let Ok(s) = pair {
+            if !s.trim().is_empty() {
+                out.push(GameplayTag::new(s));
+            }
+        }
+    }
+    out
+}
+
+/// Parse an ergonomic Luau `GameplayEffectSpec` table into a native `engine_gas::GameplayEffectDef`.
+pub fn parse_luau_effect_def(tbl: &Table) -> LuaResult<GameplayEffectDef> {
+    let id: String = tbl
+        .get("id")
+        .unwrap_or_else(|_| "GE.LuauDynamic".to_string());
+
+    // Respect explicit `policy` first; fall back to `duration` field when `policy` is absent
+    let duration_policy = if let Ok(p) = tbl.get::<Value>("policy") {
+        match p {
+            Value::String(s) => {
+                let st = s.to_str()?;
+                if st.eq_ignore_ascii_case("infinite") {
+                    DurationPolicy::Infinite
+                } else {
+                    DurationPolicy::Instant
+                }
+            }
+            Value::Table(pt) => {
+                let d: f32 = pt
+                    .get("Duration")
+                    .or_else(|_| pt.get("duration"))
+                    .unwrap_or(1.0);
+                if d.is_finite() && d > 0.0 {
+                    DurationPolicy::Duration(d)
+                } else {
+                    DurationPolicy::Instant
+                }
+            }
+            Value::Nil => {
+                if let Ok(dur) = tbl.get::<f32>("duration") {
+                    if dur.is_finite() && dur > 0.0 {
+                        DurationPolicy::Duration(dur)
+                    } else {
+                        DurationPolicy::Instant
+                    }
+                } else {
+                    DurationPolicy::Instant
+                }
+            }
+            _ => DurationPolicy::Instant,
+        }
+    } else if let Ok(dur) = tbl.get::<f32>("duration") {
+        if dur.is_finite() && dur > 0.0 {
+            DurationPolicy::Duration(dur)
+        } else {
+            DurationPolicy::Instant
+        }
+    } else {
+        DurationPolicy::Instant
+    };
+
+    let period: Option<f32> = tbl
+        .get::<f32>("period")
+        .ok()
+        .filter(|&p| p.is_finite() && p >= 1e-3);
+    let execute_periodic_on_apply: bool = tbl.get("execute_periodic_on_apply").unwrap_or(false);
+    let stacking = match tbl
+        .get::<String>("stacking")
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "aggregatebysource" | "aggregate_by_source" | "by_source" => {
+            StackingPolicy::AggregateBySource
+        }
+        "aggregatebytarget" | "aggregate_by_target" | "by_target" => {
+            StackingPolicy::AggregateByTarget
+        }
+        _ => StackingPolicy::None,
+    };
+    let max_stacks: u32 = tbl.get("max_stacks").unwrap_or(1).max(1);
+    let refresh_duration_on_stack: bool = tbl.get("refresh_duration_on_stack").unwrap_or(true);
+    let reset_period_on_stack: bool = tbl.get("reset_period_on_stack").unwrap_or(false);
+
+    let mut modifiers = Vec::new();
+    if let Ok(mods_tbl) = tbl.get::<Table>("modifiers") {
+        for item in mods_tbl.sequence_values::<Table>() {
+            let mt = item?;
+            let attribute: String = mt
+                .get("attr")
+                .or_else(|_| mt.get("attribute"))
+                .map_err(|_| mlua::Error::runtime("Modifier missing 'attr' field"))?;
+            let op_str: String = mt.get("op").unwrap_or_else(|_| "Add".to_string());
+            let op = match op_str.to_ascii_lowercase().as_str() {
+                "multiply" | "mul" => ModifierOp::Multiply,
+                "divide" | "div" => ModifierOp::Divide,
+                "override" | "set" => ModifierOp::Override,
+                _ => ModifierOp::Add,
+            };
+            let magnitude = if let Ok(fn_name) = mt.get::<String>("custom_calc") {
+                ModifierMagnitude::CustomCalc {
+                    function_name: fn_name,
+                    fallback: finite_f32(mt.get("value").unwrap_or(0.0), 0.0),
+                }
+            } else if let Ok(sbc_tag) = mt.get::<String>("set_by_caller") {
+                ModifierMagnitude::SetByCaller {
+                    tag: GameplayTag::new(sbc_tag),
+                    default_value: finite_f32(mt.get("value").unwrap_or(0.0), 0.0),
+                }
+            } else if let Ok(src_attr) = mt.get::<String>("source_attr") {
+                ModifierMagnitude::AttributeBased {
+                    source_attr: src_attr,
+                    coeff: finite_f32(mt.get("coeff").unwrap_or(1.0), 1.0),
+                    bias: finite_f32(mt.get("bias").unwrap_or(0.0), 0.0),
+                    use_target: mt.get("use_target").unwrap_or(false),
+                }
+            } else {
+                ModifierMagnitude::ScalableFloat {
+                    value: finite_f32(mt.get("value").unwrap_or(0.0), 0.0),
+                }
+            };
+            modifiers.push(GameplayEffectModifier {
+                attribute,
+                op,
+                magnitude,
+            });
+        }
+    }
+
+    let granted_tags = parse_string_vec(tbl, "granted_tags");
+    let asset_tags = parse_string_vec(tbl, "asset_tags");
+    let application_required_tags = parse_string_vec(tbl, "application_required_tags");
+    let application_blocked_tags = parse_string_vec(tbl, "application_blocked_tags");
+    let ongoing_required_tags = parse_string_vec(tbl, "ongoing_required_tags");
+    let remove_effects_with_tags = parse_string_vec(tbl, "remove_effects_with_tags");
+    let gameplay_cues = {
+        let mut c = parse_string_vec(tbl, "cues");
+        if c.is_empty() {
+            c = parse_string_vec(tbl, "gameplay_cues");
+        }
+        c
+    };
+
+    Ok(GameplayEffectDef {
+        id,
+        duration_policy,
+        period,
+        execute_periodic_on_apply,
+        stacking,
+        max_stacks,
+        refresh_duration_on_stack,
+        reset_period_on_stack,
+        modifiers,
+        granted_tags,
+        asset_tags,
+        application_required_tags,
+        application_blocked_tags,
+        ongoing_required_tags,
+        remove_effects_with_tags,
+        gameplay_cues,
+    })
+}
+
+/// Build the rich `ctx` table passed into Luau `ScriptComp` callbacks, `GameplayAbility` coroutines,
+/// and `GameplayCue` handlers. Dynamic frame fields (`dt`, `sim_time`) are served through a metatable
+/// `__index` directly from `FrameBridge` so suspended coroutines ALWAYS see fresh `dt` / `sim_time`!
+pub fn build_script_context(
+    lua: &Lua,
+    owner: EntityId,
+    target: Option<EntityId>,
+    ability_id: Option<&str>,
+    source_label: &str,
+    params: &BTreeMap<String, ScriptValue>,
+    task_factory: Option<&Function>,
+) -> LuaResult<Table> {
+    let ctx = lua.create_table()?;
+    ctx.set("owner", owner.0)?;
+    if let Some(tid) = target {
+        ctx.set("target", tid.0)?;
+    }
+    if let Some(aid) = ability_id {
+        ctx.set("ability_id", aid)?;
+    }
+    ctx.set("params", script_params_to_table(lua, params)?)?;
+
+    // Dynamic metatable for `ctx.dt` and `ctx.sim_time` so suspended coroutines never see stale frame times!
+    let mt = lua.create_table()?;
+    mt.set(
+        "__index",
+        lua.create_function(|lua, (_tbl, key): (Table, String)| -> LuaResult<Value> {
+            match key.as_str() {
+                "dt" => {
+                    let dt = lua
+                        .app_data_ref::<RefCell<FrameBridge>>()
+                        .map(|b| b.borrow().dt)
+                        .unwrap_or(1.0 / 60.0);
+                    Ok(Value::Number(dt as f64))
+                }
+                "sim_time" => {
+                    let st = lua
+                        .app_data_ref::<RefCell<FrameBridge>>()
+                        .map(|b| b.borrow().sim_time)
+                        .unwrap_or(0.0);
+                    Ok(Value::Number(st as f64))
+                }
+                _ => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    let _ = ctx.set_metatable(Some(mt));
+
+    // Logging helpers
+    let src_info = source_label.to_string();
+    ctx.set(
+        "log",
+        lua.create_function(move |lua, msg: String| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Info,
+                    source: src_info.clone(),
+                    message: msg,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    let src_warn = source_label.to_string();
+    ctx.set(
+        "warn",
+        lua.create_function(move |lua, msg: String| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Warn,
+                    source: src_warn.clone(),
+                    message: msg,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // Cue emitter: ctx.cue(tag, payload?)
+    ctx.set(
+        "cue",
+        lua.create_function(move |lua, (tag, payload_opt): (String, Option<Value>)| {
+            let (position, payload) = match payload_opt {
+                Some(ref val) => {
+                    let pos = if let Value::Table(ref t) = *val {
+                        t.get::<Value>("pos").ok().and_then(|pv| parse_vec3(&pv).ok())
+                    } else {
+                        None
+                    };
+                    let json = lua
+                        .from_value::<serde_json::Value>(val.clone())
+                        .unwrap_or(serde_json::Value::Null);
+                    (pos, json)
+                }
+                None => (None, serde_json::Value::Null),
+            };
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::EmitGameplayCue {
+                    cue: GameplayCueEvent {
+                        cue_tag: GameplayTag::new(tag),
+                        op: GameplayCueOp::Executed,
+                        source_entity: owner.0,
+                        target_entity: target.unwrap_or(owner).0,
+                        magnitude: 0.0,
+                        position,
+                        payload,
+                    },
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // ── ctx.world ──
+    let world_api = lua.create_table()?;
+    world_api.set(
+        "get_pos",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+            let pos = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().positions.get(&EntityId(eid)).copied());
+            match pos {
+                Some(p) => Ok(Value::Table(vec3_to_table(lua, p)?)),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    world_api.set(
+        "set_pos",
+        lua.create_function(|lua, (eid, v): (u64, Value)| {
+            let pos = parse_vec3(&v)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.positions.insert(EntityId(eid), pos);
+                br.commands.push(ScriptCommand::SetPosition {
+                    entity: EntityId(eid),
+                    pos,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    world_api.set(
+        "translate",
+        lua.create_function(|lua, (eid, v): (u64, Value)| {
+            let delta = parse_vec3(&v)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                if let Some(p) = br.positions.get_mut(&EntityId(eid)) {
+                    p[0] += delta[0];
+                    p[1] += delta[1];
+                    p[2] += delta[2];
+                }
+                br.commands.push(ScriptCommand::Translate {
+                    entity: EntityId(eid),
+                    delta,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    world_api.set(
+        "set_active",
+        lua.create_function(|lua, (eid, act): (u64, bool)| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.active.insert(EntityId(eid), act);
+                br.commands.push(ScriptCommand::SetActive {
+                    entity: EntityId(eid),
+                    active: act,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    world_api.set(
+        "get_color",
+        lua.create_function(|lua, eid: u64| -> LuaResult<(Value, Value)> {
+            let pair = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().colors.get(&EntityId(eid)).copied());
+            match pair {
+                Some((rgb, ramp)) => {
+                    let t = lua.create_table()?;
+                    t.set(1, rgb[0])?;
+                    t.set(2, rgb[1])?;
+                    t.set(3, rgb[2])?;
+                    Ok((Value::Table(t), Value::Integer(ramp as i32)))
+                }
+                None => Ok((Value::Nil, Value::Nil)),
+            }
+        })?,
+    )?;
+    world_api.set(
+        "set_color",
+        lua.create_function(|lua, (eid, rgb_val, ramp): (u64, Value, Option<u8>)| {
+            let color = parse_rgb(&rgb_val)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                let next_ramp = ramp.unwrap_or_else(|| {
+                    br.colors
+                        .get(&EntityId(eid))
+                        .map(|(_, r)| *r)
+                        .unwrap_or(0)
+                });
+                br.colors.insert(EntityId(eid), (color, next_ramp));
+                br.commands.push(ScriptCommand::SetMaterialColor {
+                    entity: EntityId(eid),
+                    color,
+                    ramp_id: ramp,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    world_api.set(
+        "flash_color",
+        lua.create_function(
+            |lua, (eid, rgb_val, duration, ramp): (u64, Value, Option<f32>, Option<u8>)| {
+                let color = parse_rgb(&rgb_val)?;
+                let dur = finite_f32(duration.unwrap_or(0.12), 0.12).clamp(0.016, 10.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::FlashMaterialColor {
+                            entity: EntityId(eid),
+                            color,
+                            ramp_id: ramp,
+                            duration: dur,
+                        });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    world_api.set(
+        "find_by_name",
+        lua.create_function(|lua, name: String| -> LuaResult<Option<u64>> {
+            let found = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                let br = b.borrow();
+                br.names
+                    .iter()
+                    .filter(|(id, n)| {
+                        br.active.get(id).copied().unwrap_or(true) && n.eq_ignore_ascii_case(&name)
+                    })
+                    .map(|(id, _)| id.0)
+                    .min()
+            });
+            Ok(found)
+        })?,
+    )?;
+    world_api.set(
+        "find_by_tag",
+        lua.create_function(|lua, tag: String| -> LuaResult<Table> {
+            let out = lua.create_table()?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let br = b.borrow();
+                let mut ids: Vec<u64> = br
+                    .entity_tags
+                    .iter()
+                    .filter(|(id, tags)| {
+                        br.active.get(id).copied().unwrap_or(true)
+                            && tags.iter().any(|t| t.eq_ignore_ascii_case(&tag))
+                    })
+                    .map(|(id, _)| id.0)
+                    .collect();
+                ids.sort_unstable();
+                for (i, id) in ids.into_iter().enumerate() {
+                    out.set(i + 1, id)?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    world_api.set(
+        "query_radius",
+        lua.create_function(
+            |lua, (origin_val, radius, exclude): (Value, f32, Option<u64>)| -> LuaResult<Table> {
+                let origin = Vec3::from(parse_vec3(&origin_val)?);
+                let r = finite_f32(radius, 0.0).max(0.0);
+                let r2 = r * r;
+                let out = lua.create_table()?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let br = b.borrow();
+                    let mut hits: Vec<(u64, f32)> = br
+                        .positions
+                        .iter()
+                        .filter(|&(id, _)| {
+                            exclude != Some(id.0) && br.active.get(id).copied().unwrap_or(true)
+                        })
+                        .filter_map(|(&id, &pos)| {
+                            let d2 = Vec3::from(pos).distance_squared(origin);
+                            if d2 <= r2 { Some((id.0, d2)) } else { None }
+                        })
+                        .collect();
+                    hits.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+                    for (i, (id, _)) in hits.into_iter().enumerate() {
+                        out.set(i + 1, id)?;
+                    }
+                }
+                Ok(out)
+            },
+        )?,
+    )?;
+    world_api.set(
+        "spawn_particle_burst",
+        lua.create_function(
+            |lua,
+             (name, pos_val, rgb_val, count, radius, ttl): (
+                String,
+                Value,
+                Value,
+                Option<usize>,
+                Option<f32>,
+                Option<f32>,
+            )| {
+                let pos = parse_vec3(&pos_val)?;
+                let color = parse_rgb(&rgb_val)?;
+                let c = count.unwrap_or(64).clamp(4, 1024);
+                let r = finite_f32(radius.unwrap_or(0.6), 0.6).clamp(0.1, 8.0);
+                let ttl_opt = ttl.map(|t| finite_f32(t, 0.35).clamp(0.02, 60.0));
+                let seed = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        let t_bits = (br.sim_time * 1000.0) as u32;
+                        1337u32
+                            .wrapping_add(t_bits)
+                            .wrapping_add((br.commands.len() as u32).wrapping_mul(97))
+                    })
+                    .unwrap_or(1337);
+                let bp = EntityBlueprint {
+                    name,
+                    tags: vec!["cue_vfx".into()],
+                    transform: Transform {
+                        pos,
+                        ..Default::default()
+                    },
+                    particle_volume: Some(ParticleVolumeComp {
+                        half_extents: [r, r * 0.6, r],
+                        count: c,
+                        radius: 0.08,
+                        seed,
+                    }),
+                    material: Some(PixelMaterialComp {
+                        color,
+                        ramp_id: 0,
+                        footprint: FootprintShape::HardDisc,
+                        opacity: 0.95,
+                        outline_group_id: 40000,
+                        ..Default::default()
+                    }),
+                    anim: Some(ProceduralAnimComp {
+                        mode: AnimMode::OrbitSwirl,
+                        speed: 3.5,
+                        range: 0.35,
+                    }),
+                    ..Default::default()
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SpawnBlueprint {
+                        blueprint: bp,
+                        ttl: ttl_opt,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    world_api.set(
+        "despawn",
+        lua.create_function(|lua, eid: u64| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::DespawnEntity {
+                    entity: EntityId(eid),
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("world", world_api)?;
+
+    // ── ctx.physics ──
+    let phys_api = lua.create_table()?;
+    phys_api.set(
+        "apply_impulse",
+        lua.create_function(|lua, (pos_v, imp_v, radius): (Value, Value, f32)| {
+            let pos = parse_vec3(&pos_v)?;
+            let impulse = parse_vec3(&imp_v)?;
+            let r = finite_f32(radius, 0.5).clamp(0.05, 50.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::ApplyImpulse {
+                    pos,
+                    impulse,
+                    radius: r,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("physics", phys_api)?;
+
+    // ── ctx.gas ──
+    let gas_api = lua.create_table()?;
+    gas_api.set(
+        "get_attr",
+        lua.create_function(|lua, (eid, attr): (u64, String)| -> LuaResult<Option<f32>> {
+            let v = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                b.borrow()
+                    .ascs
+                    .get(&EntityId(eid))
+                    .and_then(|asc| asc.attributes.get_current(&attr))
+            });
+            Ok(v)
+        })?,
+    )?;
+    gas_api.set(
+        "get_base_attr",
+        lua.create_function(|lua, (eid, attr): (u64, String)| -> LuaResult<Option<f32>> {
+            let v = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                b.borrow()
+                    .ascs
+                    .get(&EntityId(eid))
+                    .and_then(|asc| asc.attributes.get_base(&attr))
+            });
+            Ok(v)
+        })?,
+    )?;
+    gas_api.set(
+        "has_tag",
+        lua.create_function(|lua, (eid, tag): (u64, String)| -> LuaResult<bool> {
+            let gt = GameplayTag::new(tag);
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().ascs.get(&EntityId(eid)).map(|asc| asc.has_tag(&gt)))
+                .unwrap_or(false);
+            Ok(res)
+        })?,
+    )?;
+    gas_api.set(
+        "add_tag",
+        lua.create_function(|lua, (eid, tag): (u64, String)| {
+            let gt = GameplayTag::new(tag);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                if let Some(asc) = br.ascs.get_mut(&EntityId(eid)) {
+                    asc.add_loose_tag(&gt);
+                }
+                br.commands.push(ScriptCommand::AddLooseTag {
+                    entity: EntityId(eid),
+                    tag: gt,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    gas_api.set(
+        "remove_tag",
+        lua.create_function(|lua, (eid, tag): (u64, String)| {
+            let gt = GameplayTag::new(tag);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                if let Some(asc) = br.ascs.get_mut(&EntityId(eid)) {
+                    asc.remove_loose_tag(&gt);
+                }
+                br.commands.push(ScriptCommand::RemoveLooseTag {
+                    entity: EntityId(eid),
+                    tag: gt,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    gas_api.set(
+        "apply_effect",
+        lua.create_function(
+            move |lua, (target_id, ge_tbl, sbc_opt): (u64, Table, Option<Table>)| {
+                let def = parse_luau_effect_def(&ge_tbl)?;
+                let mut sbc = BTreeMap::new();
+                if let Some(st) = sbc_opt {
+                    for pair in st.pairs::<String, f32>() {
+                        if let Ok((k, v)) = pair {
+                            if v.is_finite() {
+                                sbc.insert(k, v);
+                            }
+                        }
+                    }
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    // Keep bridge ASC snapshot in sync for non-CustomCalc effects so subsequent
+                    // same-tick `get_attr`, `has_tag`, and `commit_ability` observe consistent state!
+                    let has_custom = def
+                        .modifiers
+                        .iter()
+                        .any(|m| matches!(m.magnitude, ModifierMagnitude::CustomCalc { .. }));
+                    if !has_custom {
+                        let src_attrs = br.ascs.get(&owner).map(|a| a.attributes.clone());
+                        if let Some(t_asc) = br.ascs.get_mut(&EntityId(target_id)) {
+                            t_asc.apply_effect(
+                                def.clone(),
+                                owner.0,
+                                target_id,
+                                src_attrs.as_ref(),
+                                sbc.clone(),
+                                &[],
+                            );
+                        }
+                    }
+                    br.commands.push(ScriptCommand::ApplyGameplayEffect {
+                        source: owner,
+                        target: EntityId(target_id),
+                        def,
+                        set_by_caller: sbc,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    gas_api.set(
+        "activate",
+        lua.create_function(|lua, (eid, ability_id, target_opt): (u64, String, Option<u64>)| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::TryActivateAbility {
+                        entity: EntityId(eid),
+                        ability_id,
+                        target: target_opt.map(EntityId),
+                    });
+            }
+            Ok(())
+        })?,
+    )?;
+    gas_api.set(
+        "cancel_with_tags",
+        lua.create_function(|lua, (eid, tags_tbl): (u64, Table)| {
+            let mut tags = Vec::new();
+            for s in tags_tbl.sequence_values::<String>() {
+                if let Ok(tag) = s {
+                    tags.push(GameplayTag::new(tag));
+                }
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::CancelAbilitiesWithTags {
+                        entity: EntityId(eid),
+                        tags,
+                    });
+            }
+            Ok(())
+        })?,
+    )?;
+    gas_api.set(
+        "send_event",
+        lua.create_function(
+            move |lua,
+                  (target_id, tag, mag_opt, payload_opt): (
+                u64,
+                String,
+                Option<f32>,
+                Option<Value>,
+            )| {
+                let payload = payload_opt
+                    .and_then(|v| lua.from_value::<serde_json::Value>(v).ok())
+                    .unwrap_or(serde_json::Value::Null);
+                let mag = finite_f32(mag_opt.unwrap_or(0.0), 0.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SendGameplayEvent {
+                        event: GameplayEvent {
+                            tag: GameplayTag::new(tag),
+                            instigator: owner.0,
+                            target: target_id,
+                            magnitude: mag,
+                            payload,
+                        },
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("gas", gas_api)?;
+
+    // ── ctx.input ──
+    let input_api = lua.create_table()?;
+    input_api.set(
+        "is_pressed",
+        lua.create_function(|lua, key: String| -> LuaResult<bool> {
+            let norm = key.to_ascii_lowercase();
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().keys_pressed.contains(&norm))
+                .unwrap_or(false);
+            Ok(res)
+        })?,
+    )?;
+    input_api.set(
+        "just_pressed",
+        lua.create_function(|lua, key: String| -> LuaResult<bool> {
+            let norm = key.to_ascii_lowercase();
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().keys_just_pressed.contains(&norm))
+                .unwrap_or(false);
+            Ok(res)
+        })?,
+    )?;
+    ctx.set("input", input_api)?;
+
+    // ── Ability-specific APIs: ctx.task & ctx.commit_ability() ──
+    if let Some(aid) = ability_id {
+        let aid_str = aid.to_string();
+        ctx.set(
+            "commit_ability",
+            lua.create_function(move |lua, ()| -> LuaResult<(bool, Option<String>)> {
+                let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                    return Ok((false, Some("No active FrameBridge".to_string())));
+                };
+                let mut br = b.borrow_mut();
+                let res = br
+                    .ascs
+                    .get_mut(&owner)
+                    .ok_or_else(|| "Owner has no AbilitySystemComp".to_string())
+                    .and_then(|asc| asc.commit_ability(&aid_str, owner.0));
+                match res {
+                    Ok(_) => {
+                        br.commands.push(ScriptCommand::CommitAbility {
+                            entity: owner,
+                            ability_id: aid_str.clone(),
+                        });
+                        Ok((true, None))
+                    }
+                    Err(reason) => Ok((false, Some(reason))),
+                }
+            })?,
+        )?;
+    }
+
+    if let Some(tf) = task_factory {
+        let task_api: Table = tf.call(())?;
+        ctx.set("task", task_api)?;
+    }
+
+    Ok(ctx)
+}

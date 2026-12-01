@@ -7,23 +7,30 @@ use engine_command::command::{CommandReceipt, CommandSource, EngineCommand, Engi
 use engine_core::camera::OrbitCamera;
 use engine_core::clock::FixedTimestep;
 use engine_core::dirty::{DirtyFlags, DirtySet};
+use engine_core::input::InputState;
 use engine_core::render_settings::RenderSettings;
-use engine_ecs::components::{DirectionalLightComp, EntityId};
+use engine_ecs::components::{
+    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, PixelMaterialComp,
+    SplatAssetRefComp,
+};
 use engine_ecs::world::GameWorld;
-use engine_gpu::splat_pool::GpuSplatPool;
+use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool, INSTANCE_FLAG_ACTIVE};
 use engine_physics_mpm::solver::MpmSolver;
 use engine_render::observability::{render_diagnostic_passes, render_turnaround_contact_sheet};
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
     SceneDoc, assemble_scene_instances, build_entity_gpu_instance, compute_instances_world_bounds,
-    resolve_active_directional_light, resolve_effective_render_settings, resolve_picked_entity,
-    resolve_primary_camera, world_from_external_splat_file,
+    resolve_active_directional_light, resolve_effective_render_settings,
+    resolve_entity_local_asset, resolve_picked_entity, resolve_primary_camera,
+    world_from_external_splat_file,
 };
 use engine_scene::spatial::query_splats_aabb_instanced;
+use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
 use engine_splat::types::SplatGpu;
-use glam::Vec3;
-use std::collections::HashMap;
+use glam::{Mat4, Vec3};
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -59,7 +66,11 @@ pub struct EngineHost {
     pub mpm: MpmSolver,
     pub renderer: SplatRenderer,
     pub reloader: SceneHotReloader,
-    /// Explicit 6-stage frame & reconciliation scheduler (`Command -> Hierarchy -> AssetSync -> InstanceSync -> Physics -> Render`).
+    /// Sandboxed Luau VM + Unreal GAS Coroutine AbilityTask runtime (Play mode only, clean rollback on Stop).
+    pub scripts: LuauRuntime,
+    /// Normalized keyboard input state fed by Studio/Player and exposed to Luau & GAS input bindings.
+    pub input: InputState,
+    /// Explicit 7-stage frame & reconciliation scheduler.
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
     pub entity_to_instance: HashMap<EntityId, u32>,
@@ -80,7 +91,9 @@ pub struct EngineHost {
     pub pending_step_ticks: u32,
     pub pending_step_dt: Option<f32>,
     pending_sim_ticks: u32,
+    pending_script_ticks: u32,
     pending_sim_dt: f32,
+    play_world_visuals_dirty: bool,
     last_viewport_size: (u32, u32),
 }
 
@@ -127,6 +140,10 @@ impl EngineHost {
             &state.settings,
         );
 
+        let mut scripts =
+            LuauRuntime::new(PathBuf::from("scripts")).expect("LuauRuntime initialization");
+        scripts.register_cue_handler_module("cues/combat_cues");
+
         let mut host = Self {
             state,
             play_world: None,
@@ -137,6 +154,8 @@ impl EngineHost {
             mpm,
             renderer,
             reloader,
+            scripts,
+            input: InputState::new(),
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
             instance_local_bounds: Vec::new(),
@@ -151,11 +170,13 @@ impl EngineHost {
             pending_step_ticks: 0,
             pending_step_dt: None,
             pending_sim_ticks: 0,
+            pending_script_ticks: 0,
             pending_sim_dt: 1.0 / 60.0,
+            play_world_visuals_dirty: false,
             last_viewport_size: (vw, vh),
         };
-        // Execute initial 4-stage sync (Command -> Hierarchy -> AssetSync -> InstanceSync) ONCE — zero double-baking!
-        host.run_sync_schedule(device, queue, None);
+        // Execute initial sync stages ONCE — zero double-baking!
+        let _ = host.run_sync_schedule(device, queue, None);
         host
     }
 
@@ -163,21 +184,21 @@ impl EngineHost {
         self.last_viewport_size
     }
 
-    /// Run Stages 1..4 of `EngineSchedule` (`Command -> Hierarchy -> AssetSync -> InstanceSync`).
+    /// Run Command/Sync stages of `EngineSchedule` (`Command -> Hierarchy -> AssetSync -> InstanceSync`).
     pub fn run_sync_schedule(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         extra_dirty: Option<DirtySet>,
-    ) {
+    ) -> Result<Option<String>, String> {
         let mut sched = std::mem::take(&mut self.schedule);
-        sched.run_sync_stages(self, device, queue, extra_dirty);
+        let res = sched.run_sync_stages(self, device, queue, extra_dirty);
         self.schedule = sched;
+        res
     }
 
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if MpmSolver::world_has_mpm(&self.state.world) {
-            self.entity_to_instance.clear();
             self.instance_local_bounds.clear();
             let wb = self.mpm.rebuild_from_world_with_assets(
                 device,
@@ -187,6 +208,11 @@ impl EngineHost {
                 Some(self.state.bake_resolution),
                 &mut self.pool,
             );
+            self.entity_to_instance = self
+                .mpm
+                .entity_to_instance()
+                .cloned()
+                .unwrap_or_default();
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
             self.pool_splats_cpu = wb.splats;
@@ -214,7 +240,8 @@ impl EngineHost {
             self.entity_to_instance = assembled.entity_to_instance;
         }
         if self.mode.is_playing() {
-            self.play_world = Some(self.state.world.clone_snapshot());
+            self.play_world = Some(clone_play_world_initialized(&self.state.world));
+            self.scripts.reset_for_play();
             self.pending_rest_to_live_copy = true;
             self.pending_mpm_reset = true;
         }
@@ -246,8 +273,106 @@ impl EngineHost {
         self.state
             .set_scene_metrics(bmin, bmax, self.pool_splats_cpu.len());
         if self.mode.is_playing() {
-            self.play_world = Some(self.state.world.clone_snapshot());
+            self.play_world = Some(clone_play_world_initialized(&self.state.world));
+            self.scripts.reset_for_play();
         }
+    }
+
+    /// Sync only non-visual DirectionalLight / Camera entities (and their parent rig transforms)
+    /// from `state.world` into `play_world` while preserving live GAS state, MPM particles,
+    /// gameplay entity transforms, and Luau coroutines.
+    pub(crate) fn sync_light_and_camera_to_play_world(&mut self) {
+        use engine_ecs::components::{Active, CameraComp, Parent, Transform};
+        use std::collections::HashSet;
+
+        let Some(ref mut pw) = self.play_world else {
+            self.play_world = Some(clone_play_world_initialized(&self.state.world));
+            return;
+        };
+
+        let mut target_ids: HashSet<EntityId> = HashSet::new();
+        for &eid in self.state.world.entity_ids() {
+            let Some(src_e) = self.state.world.hecs_entity(eid) else {
+                continue;
+            };
+            let is_light_or_cam = self
+                .state
+                .world
+                .ecs
+                .get::<&DirectionalLightComp>(src_e)
+                .is_ok()
+                || self.state.world.ecs.get::<&CameraComp>(src_e).is_ok()
+                || pw
+                    .hecs_entity(eid)
+                    .map(|dst_e| {
+                        pw.ecs.get::<&DirectionalLightComp>(dst_e).is_ok()
+                            || pw.ecs.get::<&CameraComp>(dst_e).is_ok()
+                    })
+                    .unwrap_or(false);
+            if is_light_or_cam {
+                let mut cur = Some(eid);
+                let mut depth = 0;
+                while let Some(cid) = cur {
+                    if depth > 32 || !target_ids.insert(cid) {
+                        break;
+                    }
+                    depth += 1;
+                    cur = self
+                        .state
+                        .world
+                        .hecs_entity(cid)
+                        .and_then(|ce| self.state.world.ecs.get::<&Parent>(ce).ok().map(|p| p.0));
+                }
+            }
+        }
+
+        for eid in target_ids {
+            let (Some(src_e), Some(dst_e)) = (
+                self.state.world.hecs_entity(eid),
+                pw.hecs_entity(eid),
+            ) else {
+                continue;
+            };
+            if let Ok(tr) = self.state.world.ecs.get::<&Transform>(src_e) {
+                let tr_val = *tr;
+                let _ = pw.ecs.insert_one(dst_e, tr_val);
+            }
+            if let Ok(act) = self.state.world.ecs.get::<&Active>(src_e) {
+                let act_val = *act;
+                let _ = pw.ecs.insert_one(dst_e, act_val);
+            }
+            let src_light = self
+                .state
+                .world
+                .ecs
+                .get::<&DirectionalLightComp>(src_e)
+                .ok()
+                .map(|c| (*c).clone());
+            match src_light {
+                Some(l) => {
+                    let _ = pw.ecs.insert_one(dst_e, l);
+                }
+                None => {
+                    let _ = pw.ecs.remove_one::<DirectionalLightComp>(dst_e);
+                }
+            }
+            let src_cam = self
+                .state
+                .world
+                .ecs
+                .get::<&CameraComp>(src_e)
+                .ok()
+                .map(|c| (*c).clone());
+            match src_cam {
+                Some(c) => {
+                    let _ = pw.ecs.insert_one(dst_e, c);
+                }
+                None => {
+                    let _ = pw.ecs.remove_one::<CameraComp>(dst_e);
+                }
+            }
+        }
+        pw.rebuild_children_and_transforms();
     }
 
     /// Returns active ECS world (`play_world` during Play, authoritative `state.world` during Edit).
@@ -311,14 +436,19 @@ impl EngineHost {
             self.mode = EngineMode::Play { paused: false };
             return;
         }
-        self.play_world = Some(self.state.world.clone_snapshot());
+        self.play_world = Some(clone_play_world_initialized(&self.state.world));
+        self.scripts.reset_for_play();
+        self.input.clear_all();
+        self.play_world_visuals_dirty = false;
         self.clock.reset();
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
         self.pending_mpm_reset = true;
         self.pending_sim_ticks = 0;
+        self.pending_script_ticks = 0;
         self.mode = EngineMode::Play { paused: false };
-        self.status_message = "Entered Play Mode (Rest -> Live GPU snapshot + MPM active)".to_string();
+        self.status_message =
+            "Entered Play Mode (Rest -> Live GPU snapshot + Luau/GAS + MPM active)".to_string();
     }
 
     pub fn pause_play(&mut self) {
@@ -340,12 +470,22 @@ impl EngineHost {
 
     pub fn stop_play(&mut self) {
         self.play_world = None;
+        self.scripts.reset_for_play();
+        self.input.clear_all();
+        if self.play_world_visuals_dirty {
+            self.state.dirty.full_asset_rebuild = true;
+            self.play_world_visuals_dirty = false;
+        }
+        self.pool.clear_live_overlay();
+        self.pool_splats_cpu
+            .truncate(self.pool.base_splat_count as usize);
         self.pool.set_use_live(false);
         self.mpm.clear_pending_impulse();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_reset = false;
         self.pending_step_ticks = 0;
         self.pending_sim_ticks = 0;
+        self.pending_script_ticks = 0;
         self.clock.reset();
         self.mode = EngineMode::Edit;
         self.status_message = "Stopped Play Mode — Restored Edit Snapshot".to_string();
@@ -366,7 +506,7 @@ impl EngineHost {
         }
         let st = load_scene_into_state(path, &mut self.reloader)?;
         self.state = st;
-        self.run_sync_schedule(device, queue, None);
+        let _ = self.run_sync_schedule(device, queue, None);
         self.status_message = format!(
             "Loaded '{}' ({} splats, {} MPM particles)",
             self.state.world.meta.name,
@@ -385,11 +525,16 @@ impl EngineHost {
         cmd: EngineCommand,
         coalesce_key: Option<&str>,
     ) -> Result<CommandReceipt, String> {
-        let (receipt, dirty) = self
+        let (mut receipt, dirty) = self
             .bus
             .execute(&mut self.state, source, cmd, coalesce_key)?;
-        self.reconcile_dirty(device, queue, dirty);
-        self.status_message = receipt.message.clone();
+        let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
+        if let Some(msg) = hook_msg {
+            receipt.message = msg.clone();
+            self.status_message = msg;
+        } else {
+            self.status_message = receipt.message.clone();
+        }
         Ok(receipt)
     }
 
@@ -401,11 +546,16 @@ impl EngineHost {
         label: impl Into<String>,
         cmds: Vec<EngineCommand>,
     ) -> Result<CommandReceipt, String> {
-        let (receipt, dirty) = self
+        let (mut receipt, dirty) = self
             .bus
             .execute_batch(&mut self.state, source, label, cmds)?;
-        self.reconcile_dirty(device, queue, dirty);
-        self.status_message = receipt.message.clone();
+        let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
+        if let Some(msg) = hook_msg {
+            receipt.message = msg.clone();
+            self.status_message = msg;
+        } else {
+            self.status_message = receipt.message.clone();
+        }
         Ok(receipt)
     }
 
@@ -414,13 +564,13 @@ impl EngineHost {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         dirty: DirtyFlags,
-    ) {
+    ) -> Result<Option<String>, String> {
         let extra = if dirty.is_empty() {
             None
         } else {
             Some(DirtySet::from_flags(dirty))
         };
-        self.run_sync_schedule(device, queue, extra);
+        self.run_sync_schedule(device, queue, extra)
     }
 
     /// Poll RON/JSON hot-reloader and advance animation/simulation clocks for the current frame.
@@ -491,13 +641,12 @@ impl EngineHost {
         };
 
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(fixed_ticks);
+        self.pending_script_ticks = self.pending_script_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
         fixed_ticks
     }
 
-    /// Promote queued `StepSim` ticks into `pending_sim_ticks` and advance the deterministic clock.
-    /// Called both by `tick_frame()` and synchronously before RPC render/stats queries so
-    /// back-to-back RPCs (`ApplyImpulse` -> `StepSim` -> `render_shot`/`physics_stats`) never race.
+    /// Promote queued `StepSim` ticks into `pending_sim_ticks` & `pending_script_ticks` and advance clock.
     fn promote_pending_step_ticks(&mut self) -> u32 {
         if self.pending_step_ticks == 0 {
             return 0;
@@ -508,15 +657,500 @@ impl EngineHost {
         let _ = self.clock.step_exact(n, step_dt);
         self.elapsed_anim = self.clock.sim_time * self.state.settings.anim_speed;
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(n);
+        self.pending_script_ticks = self.pending_script_ticks.saturating_add(n);
         self.pending_sim_dt = step_dt.unwrap_or(self.clock.fixed_dt);
         n
     }
 
+    /// Stage 2 (`ScriptAndGasStage`): advance Luau scripts, GAS active effects/tags, and coroutine
+    /// `AbilityTask`s by `pending_script_ticks`, feeding resulting impulses into `MpmSolver` BEFORE PhysicsStage.
+    pub(crate) fn run_script_and_gas_ticks(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) -> bool {
+        self.promote_pending_step_ticks();
+        if !self.mode.is_playing() || self.pending_script_ticks == 0 {
+            self.pending_script_ticks = 0;
+            return false;
+        }
+        let ticks = self.pending_script_ticks;
+        self.pending_script_ticks = 0;
+        let tick_dt = self.pending_sim_dt;
+        let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
+
+        let mut merged_out = ScriptStepOutput::default();
+        if let Some(mut pw) = self.play_world.take() {
+            for t in 0..ticks {
+                let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                let out = self.scripts.step_tick(
+                    &mut pw,
+                    tick_dt,
+                    step_time,
+                    &self.input.pressed,
+                    &self.input.just_pressed,
+                );
+                // Consume edge triggers after the first fixed tick so 1 keypress fires once
+                self.input.clear_edge_triggers();
+                merged_out.impulses.extend(out.impulses);
+                merged_out.cues.extend(out.cues);
+                merged_out.dirty_instances.extend(out.dirty_instances);
+                merged_out.structure_changed |= out.structure_changed;
+                merged_out.logs.extend(out.logs);
+            }
+            self.play_world = Some(pw);
+        }
+        self.apply_play_world_script_output(device, queue, &merged_out);
+        true
+    }
+
+    fn apply_play_world_script_output(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out: &ScriptStepOutput,
+    ) {
+        for &(pos, imp, rad) in &out.impulses {
+            self.mpm.queue_impulse(pos, imp, rad);
+        }
+        if out.dirty_instances.is_empty() && !out.structure_changed {
+            return;
+        }
+        let Some(ref pw) = self.play_world else {
+            return;
+        };
+        self.play_world_visuals_dirty = true;
+
+        if self.mpm.particle_count() > 0 {
+            // 1. O(1) GPU instance updates for ALL base entities (static & MPM):
+            //    supports hit-flash / shield tint overrides, Active visibility toggles,
+            //    and delta-transform moves on static entities with ZERO MPM reset!
+            for (&eid, &inst_idx) in &self.entity_to_instance {
+                let active = pw.is_effective_active(eid);
+                let mut new_inst = if !self.mpm.is_mpm_entity(eid) {
+                    let cur_model = pw
+                        .hecs_entity(eid)
+                        .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                        .unwrap_or(Mat4::IDENTITY);
+                    let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
+                    if !cur_model.abs_diff_eq(rest_model, 1e-4)
+                        && rest_model.determinant().abs() > 1e-8
+                    {
+                        let delta = cur_model * rest_model.inverse();
+                        GpuInstance::from_transform(eid.0, delta, active)
+                    } else {
+                        let mut inst = GpuInstance::identity_live(eid.0);
+                        if !active {
+                            inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                        }
+                        inst
+                    }
+                } else {
+                    let mut inst = GpuInstance::identity_live(eid.0);
+                    if !active {
+                        inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                    }
+                    inst
+                };
+
+                if let Some(m) = play_material_override(&self.state.world, pw, eid) {
+                    new_inst = new_inst.with_material_override(
+                        m.color,
+                        m.ramp_id,
+                        m.footprint,
+                        m.outline_group_id,
+                        m.opacity_mult,
+                        true,
+                    );
+                }
+
+                let changed = self
+                    .pool
+                    .instances_cpu
+                    .get(inst_idx as usize)
+                    .map(|cur| *cur != new_inst)
+                    .unwrap_or(true);
+                if changed {
+                    self.pool.update_single_instance(queue, inst_idx, new_inst);
+                }
+            }
+
+            // 2. Dynamic Play-mode overlay tail for runtime-spawned Pixel-GS VFX bursts / entities
+            //    (appended at `[base_splat_count..]` in `live_splats_buf` with ZERO MPM reset!).
+            let needs_overlay_sync = out.structure_changed
+                || out
+                    .dirty_instances
+                    .iter()
+                    .any(|id| !self.entity_to_instance.contains_key(id));
+            if needs_overlay_sync {
+                let res = self.state.bake_resolution.clamp(0.05, 0.35);
+                let base_i = self.pool.base_instance_count;
+                let mut overlay_splats: Vec<SplatGpu> = Vec::new();
+                let mut overlay_inst_ids: Vec<u32> = Vec::new();
+                let mut overlay_instances: Vec<GpuInstance> = Vec::new();
+                let mut overlay_world_cpu: Vec<SplatGpu> = Vec::new();
+
+                for &id in pw.entity_ids() {
+                    if self.entity_to_instance.contains_key(&id) || !pw.is_effective_active(id) {
+                        continue;
+                    }
+                    let Some((aid, model, ext_mat, is_external)) =
+                        resolve_entity_local_asset(pw, id, &mut self.state.assets, res)
+                    else {
+                        continue;
+                    };
+                    let Some(asset) = self.state.assets.get(aid) else {
+                        continue;
+                    };
+                    if asset.splats.is_empty() {
+                        continue;
+                    }
+                    let inst_slot = base_i + overlay_instances.len() as u32;
+                    let mut inst = GpuInstance::from_transform(id.0, model, true);
+                    if is_external {
+                        if let Some(ref m) = ext_mat {
+                            inst = inst.with_material_override(
+                                m.color,
+                                m.ramp_id,
+                                m.footprint,
+                                m.outline_group_id,
+                                m.opacity,
+                                m.tint_override,
+                            );
+                        }
+                    }
+                    overlay_instances.push(inst);
+                    let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+                    for &ls in &asset.splats {
+                        overlay_splats.push(ls);
+                        overlay_inst_ids.push(inst_slot);
+                        overlay_world_cpu.push(if is_identity { ls } else { ls.transformed(model) });
+                    }
+                }
+
+                self.pool.update_live_overlay(
+                    device,
+                    queue,
+                    &overlay_splats,
+                    &overlay_inst_ids,
+                    &overlay_instances,
+                );
+                self.pool_splats_cpu
+                    .truncate(self.pool.base_splat_count as usize);
+                self.pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
+            }
+            return;
+        }
+
+        // Non-MPM instanced scenes: update GPU instances directly from `play_world`!
+        let any_csg_child = out
+            .dirty_instances
+            .iter()
+            .any(|&eid| pw.has_csg_group_parent(eid));
+        if out.structure_changed || any_csg_child || self.entity_to_instance.is_empty() {
+            let assembled = assemble_scene_instances(
+                pw,
+                &mut self.state.assets,
+                Some(self.state.bake_resolution),
+            );
+            self.pool.upload_rest_instanced(
+                device,
+                queue,
+                &assembled.local_splats,
+                &assembled.splat_instance_ids,
+                &assembled.instances,
+            );
+            self.pool_splats_cpu = assembled.local_splats;
+            self.instance_local_bounds = assembled.instance_local_bounds;
+            self.entity_to_instance = assembled.entity_to_instance;
+            self.pending_rest_to_live_copy = true;
+        } else {
+            // Mirror `sync_instances_fast`: diff ALL instanced entities so parent->child
+            // transforms, active cascades, and live tint/flash overrides propagate in O(1)!
+            for (&eid, &inst_idx) in &self.entity_to_instance {
+                if let Some(mut new_inst) = build_entity_gpu_instance(pw, eid) {
+                    let is_external = pw
+                        .hecs_entity(eid)
+                        .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
+                        .unwrap_or(false);
+                    if !is_external {
+                        if let Some(m) = play_material_override(&self.state.world, pw, eid) {
+                            new_inst = new_inst.with_material_override(
+                                m.color,
+                                m.ramp_id,
+                                m.footprint,
+                                m.outline_group_id,
+                                m.opacity_mult,
+                                true,
+                            );
+                        }
+                    }
+                    let changed = self
+                        .pool
+                        .instances_cpu
+                        .get(inst_idx as usize)
+                        .map(|cur| *cur != new_inst)
+                        .unwrap_or(true);
+                    if changed {
+                        self.pool.update_single_instance(queue, inst_idx, new_inst);
+                    }
+                }
+            }
+        }
+    }
+
+    fn ensure_play_world_for_gas(&mut self) {
+        if !self.mode.is_playing() {
+            self.enter_play();
+            self.mode = EngineMode::Play { paused: true };
+        }
+    }
+
+    pub(crate) fn handle_gas_activate_ability(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        ability_id: &str,
+        target: Option<EntityId>,
+    ) -> Result<String, String> {
+        self.ensure_play_world_for_gas();
+        let sim_time = self.clock.sim_time;
+        let res = if let Some(mut pw) = self.play_world.take() {
+            let r = self
+                .scripts
+                .try_activate_ability(&mut pw, entity, ability_id, target, sim_time);
+            self.play_world = Some(pw);
+            r
+        } else {
+            Err("No active Play world".to_string())
+        };
+        match res {
+            Ok((handle, out)) => {
+                self.apply_play_world_script_output(device, queue, &out);
+                let msg = format!(
+                    "Activated '{ability_id}' on #{} (handle #{handle})",
+                    entity.0
+                );
+                self.status_message = msg.clone();
+                Ok(msg)
+            }
+            Err(err) => {
+                self.scripts
+                    .push_log(ScriptLogLevel::Warn, ability_id, err.clone());
+                self.status_message = format!("GAS Activate failed: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn handle_gas_cancel_abilities(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        tags: &[GameplayTag],
+    ) -> Result<String, String> {
+        self.ensure_play_world_for_gas();
+        let sim_time = self.clock.sim_time;
+        let (cnt, out) = if let Some(mut pw) = self.play_world.take() {
+            let valid = pw
+                .hecs_entity(entity)
+                .map(|e| pw.ecs.get::<&AbilitySystemComp>(e).is_ok())
+                .unwrap_or(false);
+            if !valid {
+                self.play_world = Some(pw);
+                let err = format!("Entity #{} not found or has no AbilitySystemComp", entity.0);
+                self.status_message = err.clone();
+                return Err(err);
+            }
+            let r = self
+                .scripts
+                .cancel_abilities_with_tags(&mut pw, entity, tags, sim_time);
+            self.play_world = Some(pw);
+            r
+        } else {
+            return Err("No active Play world".to_string());
+        };
+        self.apply_play_world_script_output(device, queue, &out);
+        let msg = format!("Cancelled {cnt} active ability(ies) on #{}", entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub(crate) fn handle_gas_apply_effect(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: EntityId,
+        target: EntityId,
+        effect: GameplayEffectDef,
+        set_by_caller: BTreeMap<String, f32>,
+    ) -> Result<String, String> {
+        self.ensure_play_world_for_gas();
+        let eff_id = effect.id.clone();
+        let sim_time = self.clock.sim_time;
+        let mut cancel_out = ScriptStepOutput::default();
+        let res = if let Some(mut pw) = self.play_world.take() {
+            let r = self.scripts.apply_effect_with_custom_calc(
+                &mut pw,
+                source,
+                target,
+                effect,
+                set_by_caller,
+            );
+            let canc_handles = pw
+                .hecs_entity(target)
+                .and_then(|e| {
+                    pw.ecs
+                        .get::<&mut AbilitySystemComp>(e)
+                        .ok()
+                        .map(|mut asc| asc.cancel_newly_blocked_abilities())
+                })
+                .unwrap_or_default();
+            if !canc_handles.is_empty() {
+                cancel_out = self
+                    .scripts
+                    .cancel_handles(&mut pw, target, &canc_handles, sim_time);
+            }
+            self.play_world = Some(pw);
+            r
+        } else {
+            Err("No active Play world".to_string())
+        };
+        self.apply_play_world_script_output(device, queue, &cancel_out);
+        match res {
+            Ok(r) if r.applied => {
+                let msg = format!("Applied GE '{eff_id}' -> #{} (stacks={})", target.0, r.stacks);
+                self.status_message = msg.clone();
+                Ok(msg)
+            }
+            Ok(r) => {
+                let reason = r.reason.unwrap_or_else(|| "tag mismatch".into());
+                let msg = format!("GE '{eff_id}' blocked: {reason}");
+                self.status_message = msg.clone();
+                Err(msg)
+            }
+            Err(err) => {
+                self.status_message = format!("GE '{eff_id}' error: {err}");
+                Err(err)
+            }
+        }
+    }
+
+    pub(crate) fn handle_gas_add_tag(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        tag: &GameplayTag,
+    ) -> Result<String, String> {
+        self.ensure_play_world_for_gas();
+        let sim_time = self.clock.sim_time;
+        let mut cancelled_count = 0usize;
+        let mut cancel_out = ScriptStepOutput::default();
+        if let Some(mut pw) = self.play_world.take() {
+            let e = match pw.hecs_entity(entity) {
+                Some(ent) => ent,
+                None => {
+                    self.play_world = Some(pw);
+                    let err = format!("Entity #{} not found", entity.0);
+                    self.status_message = err.clone();
+                    return Err(err);
+                }
+            };
+            let canc_opt = pw.ecs.get::<&mut AbilitySystemComp>(e).ok().map(|mut asc| {
+                asc.add_loose_tag(tag);
+                asc.cancel_newly_blocked_abilities()
+            });
+            let Some(canc) = canc_opt else {
+                self.play_world = Some(pw);
+                let err = format!("Entity #{} has no AbilitySystemComp", entity.0);
+                self.status_message = err.clone();
+                return Err(err);
+            };
+            cancelled_count = canc.len();
+            if !canc.is_empty() {
+                cancel_out = self.scripts.cancel_handles(&mut pw, entity, &canc, sim_time);
+            }
+            self.play_world = Some(pw);
+        }
+        self.apply_play_world_script_output(device, queue, &cancel_out);
+        let msg = if cancelled_count > 0 {
+            format!(
+                "Added tag '{}' on #{} (interrupted {cancelled_count} ability)",
+                tag.0, entity.0
+            )
+        } else {
+            format!("Added tag '{}' on #{}", tag.0, entity.0)
+        };
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub(crate) fn handle_gas_remove_tag(
+        &mut self,
+        entity: EntityId,
+        tag: &GameplayTag,
+    ) -> Result<String, String> {
+        self.ensure_play_world_for_gas();
+        let Some(ref pw) = self.play_world else {
+            return Err("No active Play world".to_string());
+        };
+        let e = pw
+            .hecs_entity(entity)
+            .ok_or_else(|| format!("Entity #{} not found", entity.0))?;
+        let mut asc = pw
+            .ecs
+            .get::<&mut AbilitySystemComp>(e)
+            .map_err(|_| format!("Entity #{} has no AbilitySystemComp", entity.0))?;
+        asc.remove_loose_tag(tag);
+        let msg = format!("Removed tag '{}' on #{}", tag.0, entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub(crate) fn handle_gas_send_event(&mut self, event: GameplayEvent) -> String {
+        self.ensure_play_world_for_gas();
+        let msg = format!("Queued GameplayEvent '{}' -> #{}", event.tag.0, event.target);
+        self.status_message = msg.clone();
+        self.scripts.send_gameplay_event(event);
+        msg
+    }
+
+    pub(crate) fn handle_script_reload(&mut self, module: Option<&str>) -> Result<String, String> {
+        let res = match module {
+            Some(m) => self
+                .scripts
+                .reload_module(m)
+                .map(|()| format!("Reloaded '{m}'")),
+            None => self
+                .scripts
+                .reload_all()
+                .map(|n| format!("Reloaded Luau script cache ({n} module(s))")),
+        };
+        match res {
+            Ok(msg) => {
+                self.status_message = msg.clone();
+                Ok(msg)
+            }
+            Err(err) => {
+                self.scripts
+                    .push_log(ScriptLogLevel::Error, "ScriptReload", err.clone());
+                self.status_message = format!("Script reload error: {err}");
+                Err(err)
+            }
+        }
+    }
+
     fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if !self.state.dirty.is_empty() || !self.state.pending_runtime_hooks.is_empty() {
-            self.run_sync_schedule(device, queue, None);
+            self.run_sync_stages_from_flush(device, queue);
         }
-        self.promote_pending_step_ticks();
+        if self.run_script_and_gas_ticks(device, queue) {
+            self.schedule.metrics.script_gas_runs =
+                self.schedule.metrics.script_gas_runs.saturating_add(1);
+        }
         if self.pending_mpm_reset {
             self.mpm.reset_to_rest(queue);
             self.pending_mpm_reset = false;
@@ -552,10 +1186,16 @@ impl EngineHost {
             self.schedule.metrics.physics_runs =
                 self.schedule.metrics.physics_runs.saturating_add(1);
             device.poll(wgpu::Maintain::Wait);
+        } else {
+            self.pending_sim_ticks = 0;
         }
     }
 
-    /// Stage 5 (`PhysicsStage`): encode rest->live copy & unified WGSL MPM substeps.
+    fn run_sync_stages_from_flush(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let _ = self.run_sync_schedule(device, queue, None);
+    }
+
+    /// Stage 6 (`PhysicsStage`): encode rest->live copy & unified WGSL MPM substeps.
     pub(crate) fn encode_physics_stage(
         &mut self,
         device: &wgpu::Device,
@@ -747,6 +1387,7 @@ impl EngineHost {
                         }))
                     }
                     EngineQuery::AabbQuery { min, max } => {
+                        self.flush_pending_gpu_state(device, queue);
                         let res = query_splats_aabb_instanced(
                             &self.pool_splats_cpu,
                             &self.pool.instances_cpu,
@@ -756,21 +1397,48 @@ impl EngineHost {
                         );
                         serde_json::to_value(res).map_err(|e| (-32603, e.to_string()))
                     }
-                    EngineQuery::RuntimeMetrics => Ok(serde_json::json!({
-                        "mode": self.mode.label(),
-                        "fps": self.fps_smooth,
-                        "frame_ms": self.frame_ms,
-                        "sim_ticks": self.clock.tick_count,
-                        "sim_time": self.clock.sim_time,
-                        "splats": self.pool.splat_count,
-                        "mpm_particles": self.mpm.particle_count(),
-                        "mpm_rigid_bodies": self.mpm.rigid_body_count(),
-                        "mpm_cloth_sheets": self.mpm.cloth_sheet_count(),
-                        "entities": self.active_world().entity_count(),
-                        "virtual_size": self.renderer.virtual_size(),
-                        "pixel_scale": self.state.settings.pixel_scale,
-                        "schedule": self.schedule.metrics,
-                    })),
+                    EngineQuery::RuntimeMetrics => {
+                        self.flush_pending_gpu_state(device, queue);
+                        Ok(serde_json::json!({
+                            "mode": self.mode.label(),
+                            "fps": self.fps_smooth,
+                            "frame_ms": self.frame_ms,
+                            "sim_ticks": self.clock.tick_count,
+                            "sim_time": self.clock.sim_time,
+                            "splats": self.pool.splat_count,
+                            "mpm_particles": self.mpm.particle_count(),
+                            "mpm_rigid_bodies": self.mpm.rigid_body_count(),
+                            "mpm_cloth_sheets": self.mpm.cloth_sheet_count(),
+                            "entities": self.active_world().entity_count(),
+                            "virtual_size": self.renderer.virtual_size(),
+                            "pixel_scale": self.state.settings.pixel_scale,
+                            "schedule": self.schedule.metrics,
+                            "script_tasks": self.scripts.running_task_count(),
+                            "script_logs": self.scripts.logs.len(),
+                        }))
+                    }
+                    EngineQuery::GasInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let e = world
+                            .hecs_entity(entity)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", entity.0)))?;
+                        let asc = world.ecs.get::<&AbilitySystemComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no AbilitySystemComp", entity.0),
+                            )
+                        })?;
+                        serde_json::to_value(asc.inspect_snapshot())
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::ScriptLogs { limit } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let max = limit.unwrap_or(64).min(256);
+                        let start = self.scripts.logs.len().saturating_sub(max);
+                        serde_json::to_value(&self.scripts.logs[start..])
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
                     other => self
                         .bus
                         .query_cpu(&self.state, other)
@@ -2325,4 +2993,936 @@ mod tests {
         assert!(resolved_nu.yaw.is_finite() && resolved_nu.pitch.is_finite());
         assert!((resolved_nu.eye_position() - expected_nu_eye).length() < 1e-3);
     }
+
+    #[test]
+    fn phase3_luau_gas_ability_mpm_impulse_schedule_and_stop_rollback() {
+        use engine_ecs::components::{
+            AbilitySystemComp, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, ProceduralSdfComp,
+            Transform,
+        };
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_gas::{
+            AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
+            ModifierMagnitude, ModifierOp,
+        };
+        use engine_splat::sdf::SdfShape;
+
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+
+        // Register a Luau coroutine GAS ability that waits 0.1s, commits cost+CD, fires an MPM shockwave, and damages nearby targets
+        host.scripts.register_inline_module(
+            "abilities/p3_slam",
+            r#"
+            local A = {}
+            function A.on_activate(ctx)
+                ctx.task.wait_delay(0.10)
+                if not ctx.commit_ability() then return end
+                local p = ctx.world.get_pos(ctx.owner)
+                ctx.physics.apply_impulse(p, { 0, 8.0, 0 }, 3.5)
+                local hits = ctx.world.query_radius(p, 3.5, ctx.owner)
+                for _, tid in ipairs(hits) do
+                    ctx.gas.apply_effect(tid, {
+                        id = "GE.P3Damage",
+                        policy = "Instant",
+                        modifiers = { { attr = "Health", op = "Add", value = -30.0 } },
+                    })
+                    ctx.gas.apply_effect(tid, {
+                        id = "GE.P3Stun",
+                        duration = 2.0,
+                        granted_tags = { "State.Debuff.Stun" },
+                    })
+                end
+            end
+            return A
+            "#,
+        );
+
+        let mut w = GameWorld::new(SceneMeta {
+            name: "Phase3GasMpmTest".into(),
+            default_res: 0.15,
+            ..Default::default()
+        });
+        let mut hero_asc = AbilitySystemComp::combat_starter(100.0, 60.0, 20.0);
+        hero_asc.grant_ability(AbilityDef {
+            id: "Ability.P3Slam".into(),
+            script_module: Some("abilities/p3_slam".into()),
+            input_key: Some("1".into()),
+            activation_blocked_tags: vec![GameplayTag::new("Cooldown.P3Slam")],
+            cost_effect: Some(GameplayEffectDef {
+                id: "GE.Cost".into(),
+                duration_policy: DurationPolicy::Instant,
+                modifiers: vec![GameplayEffectModifier {
+                    attribute: "Mana".into(),
+                    op: ModifierOp::Add,
+                    magnitude: ModifierMagnitude::ScalableFloat { value: -25.0 },
+                }],
+                ..Default::default()
+            }),
+            cooldown_effect: Some(GameplayEffectDef {
+                id: "GE.CD".into(),
+                duration_policy: DurationPolicy::Duration(3.0),
+                granted_tags: vec![GameplayTag::new("Cooldown.P3Slam")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let hero = w.spawn_blueprint(EntityBlueprint {
+            name: "Hero".into(),
+            transform: Transform {
+                pos: [0.0, 0.8, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.35 },
+                ..Default::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ability_system: Some(hero_asc),
+            ..Default::default()
+        });
+        let jelly = w.spawn_blueprint(EntityBlueprint {
+            name: "JellyTarget".into(),
+            transform: Transform {
+                pos: [1.0, 0.8, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.38 },
+                ..Default::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                fill_interior: true,
+                ..Default::default()
+            }),
+            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
+            ..Default::default()
+        });
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&w),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(host.mpm.particle_count() > 0);
+
+        // Enter Play, activate via GasActivateAbility command, step 15 frames (0.25s > 0.10s delay!)
+        host.enter_play();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.P3Slam".into(),
+                target: None,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(host.scripts.running_task_count(), 1);
+
+        host.step_sim(15, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(host.schedule.metrics.script_gas_runs > 0);
+        assert!(host.schedule.metrics.physics_runs > 0);
+        assert_eq!(host.scripts.running_task_count(), 0);
+
+        // Verify GAS state via live RPC query `GasInspect`
+        let hero_gas = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: hero }).unwrap(),
+            )
+            .unwrap();
+        let hero_mana = hero_gas["attributes"]["Mana"][0].as_f64().unwrap();
+        assert!((hero_mana - 35.0).abs() < 1e-2, "Expected Mana 60->35, got {hero_mana}");
+
+        let target_gas = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: jelly }).unwrap(),
+            )
+            .unwrap();
+        let target_hp = target_gas["attributes"]["Health"][0].as_f64().unwrap();
+        assert!((target_hp - 70.0).abs() < 1e-2, "Expected Target HP 100->70, got {target_hp}");
+
+        // Verify MPM particles accelerated cleanly from the Luau shockwave with 0 NaN
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0);
+        assert!(
+            stats.max_speed > 0.5,
+            "MPM particles should accelerate from Luau shockwave, max_speed={}",
+            stats.max_speed
+        );
+
+        // Stop Play -> full rollback of Play world, GAS attributes, tags, and Luau runtime!
+        host.stop_play();
+        let post_stop_hero = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: hero }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            (post_stop_hero["attributes"]["Mana"][0].as_f64().unwrap() - 60.0).abs() < 1e-2,
+            "Stop must restore Edit Mana=60"
+        );
+        let post_stop_target = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: jelly }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            (post_stop_target["attributes"]["Health"][0].as_f64().unwrap() - 100.0).abs() < 1e-2,
+            "Stop must restore Edit Health=100"
+        );
+    }
+
+    #[test]
+    fn phase3_rpc_error_propagation_parent_child_script_sync_and_input_key_activation() {
+        use engine_ecs::components::{
+            AbilitySystemComp, PixelMaterialComp, ProceduralSdfComp, ScriptComp, Transform,
+        };
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_gas::AbilityDef;
+        use engine_splat::sdf::SdfShape;
+        use std::collections::BTreeMap;
+
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+
+        host.scripts.register_inline_module(
+            "behaviors/move_parent",
+            r#"
+            local B = {}
+            function B.on_tick(ctx, dt)
+                ctx.world.translate(ctx.owner, { 2.0 * dt, 0, 0 })
+            end
+            return B
+            "#,
+        );
+        host.scripts.register_inline_module(
+            "abilities/key_ping",
+            r#"
+            local A = {}
+            function A.on_activate(ctx)
+                ctx.log("key1_fired")
+            end
+            return A
+            "#,
+        );
+
+        let mut w = GameWorld::new(SceneMeta {
+            name: "ParentChildScriptTest".into(),
+            default_res: 0.18,
+            ..Default::default()
+        });
+        let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
+        asc.grant_ability(AbilityDef {
+            id: "Ability.KeyPing".into(),
+            script_module: Some("abilities/key_ping".into()),
+            input_key: Some("1".into()),
+            ..Default::default()
+        });
+        let parent = w.spawn_blueprint(EntityBlueprint {
+            name: "RigRoot".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ability_system: Some(asc),
+            script: Some(ScriptComp {
+                script_path: "behaviors/move_parent".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        let child = w.spawn_blueprint(EntityBlueprint {
+            name: "ChildOrb".into(),
+            parent: Some(parent),
+            transform: Transform {
+                pos: [0.5, 0.0, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.3 },
+                ..Default::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ..Default::default()
+        });
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&w),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        let child_inst_idx = host.entity_to_instance[&child] as usize;
+        let orig_x = host.pool.instances_cpu[child_inst_idx].model[3][0];
+        assert!((orig_x - 0.5).abs() < 1e-4);
+
+        // 1. RPC error propagation for failing GasActivateAbility & ScriptReload
+        let bad_act = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::GasActivateAbility {
+                entity: parent,
+                ability_id: "Ability.DoesNotExist".into(),
+                target: None,
+            },
+            None,
+        );
+        assert!(bad_act.is_err(), "Missing ability must propagate Err to RPC/CLI");
+
+        let bad_reload = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::ScriptReload {
+                module: Some("behaviors/nonexistent_file".into()),
+            },
+            None,
+        );
+        assert!(bad_reload.is_err(), "Missing module reload must propagate Err");
+
+        // 2. InputState key press triggers input_key="1" ability + parent script moves child GPU instance!
+        host.input.press_key("1");
+        host.step_sim(1, Some(0.5));
+        let logs = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::ScriptLogs { limit: Some(16) }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            logs.as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["message"] == "key1_fired"),
+            "ScriptLogs RPC must flush queued ticks and observe input_key='1' log: {logs}"
+        );
+        let moved_x = host.pool.instances_cpu[child_inst_idx].model[3][0];
+        assert!(
+            (moved_x - 1.5).abs() < 1e-3,
+            "Parent script translate must propagate to Child GPU instance (0.5 + 1.0 = 1.5), got {moved_x}"
+        );
+
+        // 3. Batch [Stop, GasActivateAbility] restores Edit GPU visuals BEFORE re-entering Play!
+        host.execute_batch(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            "stop_and_reactivate",
+            vec![
+                EngineCommand::SetSimControl {
+                    control: engine_command::command::SimControl::Stop,
+                },
+                EngineCommand::GasActivateAbility {
+                    entity: parent,
+                    ability_id: "Ability.KeyPing".into(),
+                    target: None,
+                },
+            ],
+        )
+        .unwrap();
+        let restored_x = host.pool.instances_cpu[host.entity_to_instance[&child] as usize].model[3][0];
+        assert!(
+            (restored_x - 0.5).abs() < 1e-3,
+            "Stop in batch must restore Edit GPU instance back to 0.5, got {restored_x}"
+        );
+    }
+
+    #[test]
+    fn phase4_gas_arena_preset_all_three_abilities_and_training_dummy_script() {
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+        // Point scripts_root to workspace `scripts/` directory so real on-disk `.luau` files execute!
+        let ws_scripts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts");
+        host.scripts = LuauRuntime::new(&ws_scripts).expect("workspace LuauRuntime");
+        host.scripts.register_cue_handler_module("cues/combat_cues");
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "gas_arena".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(host.mpm.particle_count() > 0);
+        let hero = EntityId(2);
+        let dummy = EntityId(3);
+
+        host.enter_play();
+
+        // 1. Cast Ability.ArcaneShield (instant commit -> +35 Armor, 1.25x MoveSpeed, State.Buff.Shielded)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.ArcaneShield".into(),
+                target: None,
+            },
+            None,
+        )
+        .unwrap();
+        let hero_after_shield = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: hero }).unwrap(),
+            )
+            .unwrap();
+        let armor_cur = hero_after_shield["attributes"]["Armor"][1].as_f64().unwrap();
+        assert!(
+            (armor_cur - 45.0).abs() < 1e-2,
+            "Expected Armor 10+35=45, got {armor_cur}"
+        );
+
+        // 2. Cast Ability.FireDot -> ignites TrainingDummy with stacking periodic GE.Burn (-6 immediate + ticks!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.FireDot".into(),
+                target: Some(dummy),
+            },
+            None,
+        )
+        .unwrap();
+
+        // 3. Cast Ability.GravitySlam (0.22s coroutine charge -> commits -25 Mana -> MPM shockwave + SlamDamage + Stun!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.GravitySlam".into(),
+                target: None,
+            },
+            None,
+        )
+        .unwrap();
+
+        // Double-casting Ability.GravitySlam while already channeling must be rejected!
+        let double_cast_err = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.GravitySlam".into(),
+                target: None,
+            },
+            None,
+        );
+        assert!(
+            double_cast_err.is_err(),
+            "Double-casting Ability.GravitySlam mid-channel must be blocked"
+        );
+
+        // Step 36 frames (0.60s > 0.22s slam delay + 0.50s burn tick!)
+        host.step_sim(36, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let dummy_gas = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: dummy }).unwrap(),
+            )
+            .unwrap();
+        let dummy_hp = dummy_gas["attributes"]["Health"][0].as_f64().unwrap();
+        // Dummy started at 150 HP: Burn apply (-6) + Burn 0.5s tick (-6) + GravitySlam (-1.5*22 - 10 = -43) = 95 HP!
+        assert!(
+            dummy_hp < 105.0,
+            "Expected TrainingDummy HP to drop from GravitySlam + FireDot, got {dummy_hp}"
+        );
+        let dummy_tags = dummy_gas["active_tags"].as_array().unwrap();
+        assert!(
+            dummy_tags.iter().any(|t| t[0] == "State.Debuff.Burn"),
+            "TrainingDummy must have State.Debuff.Burn: {dummy_tags:?}"
+        );
+        assert!(
+            dummy_tags.iter().any(|t| t[0] == "State.Debuff.Stun"),
+            "TrainingDummy must have State.Debuff.Stun: {dummy_tags:?}"
+        );
+
+        // Verify Hero Mana (100 - 20 Shield - 15 Fire - 25 Slam = 40.0) & active cooldowns
+        let hero_gas = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: hero }).unwrap(),
+            )
+            .unwrap();
+        let hero_mana = hero_gas["attributes"]["Mana"][0].as_f64().unwrap();
+        assert!(
+            (hero_mana - 40.0).abs() < 1e-2,
+            "Expected Hero Mana 40.0, got {hero_mana}"
+        );
+
+        // Verify pure DirectionalLight edit during Play preserves live GAS state (no play_world wipe!)
+        let sun_id = EntityId(7);
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::PatchEntity {
+                id: sun_id,
+                patch: engine_ecs::world::EntityPatch {
+                    directional_light: Some(Some(DirectionalLightComp {
+                        intensity: 1.35,
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let hero_gas_after_light = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: hero }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            (hero_gas_after_light["attributes"]["Mana"][0].as_f64().unwrap() - 40.0).abs() < 1e-2,
+            "DirectionalLight edit during Play must preserve live GAS Mana"
+        );
+
+        // Verify null-payload Event.Combat.Hit succeeds cleanly in TrainingDummy.on_event!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasSendEvent {
+                event: engine_gas::GameplayEvent {
+                    tag: engine_gas::GameplayTag::new("Event.Combat.Hit"),
+                    instigator: hero.0,
+                    target: dummy.0,
+                    magnitude: 10.0,
+                    payload: serde_json::Value::Null,
+                },
+            },
+            None,
+        )
+        .unwrap();
+
+        // Trigger TrainingDummy low-HP emergency self-repair (<45 HP -> +50 HP + Cooldown.DummyRegen)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasApplyEffect {
+                source: hero,
+                target: dummy,
+                effect: engine_gas::GameplayEffectDef {
+                    id: "GE.TestDropToLowHp".into(),
+                    duration_policy: engine_gas::DurationPolicy::Instant,
+                    modifiers: vec![engine_gas::GameplayEffectModifier {
+                        attribute: "Health".into(),
+                        op: engine_gas::ModifierOp::Add,
+                        magnitude: engine_gas::ModifierMagnitude::ScalableFloat { value: -70.0 },
+                    }],
+                    ..Default::default()
+                },
+                set_by_caller: std::collections::BTreeMap::new(),
+            },
+            None,
+        )
+        .unwrap();
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let dummy_after_regen = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: dummy }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            dummy_after_regen["active_tags"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t[0] == "Cooldown.DummyRegen"),
+            "TrainingDummy low-HP emergency self-repair must trigger Cooldown.DummyRegen"
+        );
+
+        // Verify cues/combat_cues.luau [Cue] logs & TrainingDummy lifecycle logs actually fired
+        assert!(
+            host.scripts
+                .logs
+                .iter()
+                .any(|l| l.message.contains("[Cue] Shockwave impact")),
+            "Expected combat_cues.luau shockwave cue log: {:?}",
+            host.scripts.logs
+        );
+        assert!(
+            host.scripts
+                .logs
+                .iter()
+                .any(|l| l.message.contains("TrainingDummy #3 ready")),
+            "Expected TrainingDummy on_init log"
+        );
+        assert!(
+            host.scripts
+                .logs
+                .iter()
+                .any(|l| l.message.contains("emergency self-repair")),
+            "Expected TrainingDummy emergency self-repair log"
+        );
+
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0);
+        assert!(stats.max_speed > 0.5);
+
+        // Verify zero Luau runtime errors in script logs!
+        assert!(
+            !host
+                .scripts
+                .logs
+                .iter()
+                .any(|l| l.level == ScriptLogLevel::Error),
+            "Unexpected Luau errors in gas_arena: {:?}",
+            host.scripts.logs
+        );
+
+        // Stop -> full rollback to Edit baseline (Hero Mana=100, Dummy Health=150)
+        host.stop_play();
+        let edit_dummy = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::GasInspect { entity: dummy }).unwrap(),
+            )
+            .unwrap();
+        assert!((edit_dummy["attributes"]["Health"][0].as_f64().unwrap() - 150.0).abs() < 1e-2);
+    }
+
+    #[test]
+    fn mpm_play_cue_particle_burst_overlay_hit_flash_and_stop_rollback() {
+        use engine_gpu::splat_pool::{INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_TINT_OVERRIDE};
+
+        let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
+            return;
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            960,
+            600,
+            None,
+        );
+        let ws_scripts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts");
+        host.scripts = LuauRuntime::new(&ws_scripts).expect("workspace LuauRuntime");
+        host.scripts.register_cue_handler_module("cues/combat_cues");
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "gas_arena".into(),
+            },
+            None,
+        )
+        .unwrap();
+        assert!(host.mpm.particle_count() > 0);
+        let base_splats = host.pool.base_splat_count;
+        let hero = EntityId(2);
+        let dummy = EntityId(3);
+        let hero_slot = *host
+            .entity_to_instance
+            .get(&hero)
+            .expect("HeroKnight must have GPU instance slot in MPM scene") as usize;
+        let dummy_slot = *host
+            .entity_to_instance
+            .get(&dummy)
+            .expect("TrainingDummy must have GPU instance slot in MPM scene") as usize;
+
+        host.enter_play();
+
+        let tmp_base = std::env::temp_dir().join("codeclaw_mpm_vfx_base.png");
+        let tmp_vfx = std::env::var("CODECLAW_DUMP_VFX_PNG")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| std::env::temp_dir().join("codeclaw_mpm_vfx_burst.png"));
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": tmp_base, "scale": 3 }),
+        )
+        .unwrap();
+
+        // 1. Cast ArcaneShield -> spawns persistent CueShieldAura_2 overlay & applies cyan tint override on HeroKnight!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.ArcaneShield".into(),
+                target: None,
+            },
+            None,
+        )
+        .unwrap();
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(
+            host.pool.splat_count > base_splats,
+            "CueShieldAura_2 must append Pixel-GS overlay splats in MPM scene: splat_count={} base={base_splats}",
+            host.pool.splat_count
+        );
+        let hero_inst = host.pool.instances_cpu[hero_slot];
+        assert_ne!(
+            hero_inst.entity_id_flags[2] & (INSTANCE_FLAG_MAT_OVERRIDE | INSTANCE_FLAG_TINT_OVERRIDE),
+            0,
+            "HeroKnight must have GPU tint override active during ArcaneShield"
+        );
+
+        // 2. Cast GravitySlam -> step 15 frames (0.25s, right after 0.22s detonation, inside 0.14s white hit-flash!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::GasActivateAbility {
+                entity: hero,
+                ability_id: "Ability.GravitySlam".into(),
+                target: None,
+            },
+            None,
+        )
+        .unwrap();
+        host.step_sim(15, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let dummy_inst_flash = host.pool.instances_cpu[dummy_slot];
+        assert_ne!(
+            dummy_inst_flash.entity_id_flags[2] & INSTANCE_FLAG_TINT_OVERRIDE,
+            0,
+            "TrainingDummy must flash white via GPU tint override on Cue.Hit.Flash"
+        );
+        assert!(
+            (dummy_inst_flash.tint_material[0] - 1.0).abs() < 1e-3
+                && (dummy_inst_flash.tint_material[1] - 1.0).abs() < 1e-3
+                && (dummy_inst_flash.tint_material[2] - 1.0).abs() < 1e-3,
+            "Expected pure white [1,1,1] linear hit flash, got {:?}",
+            dummy_inst_flash.tint_material
+        );
+        let burst_splat_count = host.pool.splat_count;
+        assert!(
+            burst_splat_count >= base_splats + 150,
+            "Expected ShieldAura + Shockwave + HitSpark overlay splats (>= {}), got {burst_splat_count}",
+            base_splats + 150
+        );
+
+        // Verify full GPU render pipeline renders the live MPM + VFX overlay + white hit flash visibly!
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": tmp_vfx, "scale": 3 }),
+        )
+        .unwrap();
+        let diff = engine_render::observability::diff_png_files(&tmp_base, &tmp_vfx, None, 1.0, 100.0)
+            .expect("diff_png_files");
+        assert!(
+            diff.changed_pixels > 500,
+            "Expected visible Pixel-GS Cue VFX burst + hit-flash pixel delta (>500 px), got {}",
+            diff.changed_pixels
+        );
+        let _ = std::fs::remove_file(&tmp_base);
+        if std::env::var("CODECLAW_DUMP_VFX_PNG").is_err() {
+            let _ = std::fs::remove_file(&tmp_vfx);
+        }
+
+        // Verify live MPM simulation kept running with ZERO reset & ZERO NaNs!
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0);
+        assert!(stats.max_speed > 0.5);
+
+        // 3. Step 35 more frames (+0.58s) -> hit flash (0.14s) and shockwave/spark bursts (0.45s/0.25s) expire cleanly!
+        host.step_sim(35, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let dummy_inst_restored = host.pool.instances_cpu[dummy_slot];
+        assert_eq!(
+            dummy_inst_restored.entity_id_flags[2] & INSTANCE_FLAG_TINT_OVERRIDE,
+            0,
+            "TrainingDummy hit flash must expire and restore original un-overridden material"
+        );
+        assert!(
+            host.pool.splat_count < burst_splat_count,
+            "Auto-expiring TTL particle bursts must despawn and shrink overlay splat count ({} -> {})",
+            burst_splat_count,
+            host.pool.splat_count
+        );
+
+        // 4. Stop Play -> full GPU rollback to rest state (`base_splat_count`, zero lingering overrides)
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert_eq!(host.pool.splat_count, base_splats);
+        assert_eq!(
+            host.pool.instances_cpu[hero_slot].entity_id_flags[2] & INSTANCE_FLAG_TINT_OVERRIDE,
+            0
+        );
+        assert!(
+            !host
+                .scripts
+                .logs
+                .iter()
+                .any(|l| l.level == ScriptLogLevel::Error),
+            "Zero Luau errors expected: {:?}",
+            host.scripts.logs
+        );
+    }
+}
+
+struct PlayMaterialOverride {
+    color: [u8; 3],
+    ramp_id: u8,
+    footprint: engine_splat::types::FootprintShape,
+    outline_group_id: u16,
+    opacity_mult: f32,
+}
+
+/// Compare an entity's Play-mode `PixelMaterialComp` against its Edit rest baseline.
+/// Returns `Some(...)` only when runtime scripts/cues altered its color/ramp/material so GPU
+/// instancing can apply a zero-rebake, zero-MPM-reset `INSTANCE_FLAG_MAT_OVERRIDE | TINT_OVERRIDE`.
+fn play_material_override(
+    edit_world: &GameWorld,
+    play_world: &GameWorld,
+    id: EntityId,
+) -> Option<PlayMaterialOverride> {
+    let pe = play_world.hecs_entity(id)?;
+    let pm = play_world.ecs.get::<&PixelMaterialComp>(pe).ok()?;
+    let rest_mat = edit_world
+        .hecs_entity(id)
+        .and_then(|ee| edit_world.ecs.get::<&PixelMaterialComp>(ee).ok().map(|m| (*m).clone()));
+    if let Some(rm) = rest_mat {
+        if pm.color == rm.color
+            && pm.ramp_id == rm.ramp_id
+            && pm.footprint == rm.footprint
+            && pm.outline_group_id == rm.outline_group_id
+            && (pm.opacity - rm.opacity).abs() < 1e-4
+        {
+            return None;
+        }
+        let opacity_mult = if rm.opacity > 1e-4 {
+            (pm.opacity / rm.opacity).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        Some(PlayMaterialOverride {
+            color: pm.color,
+            ramp_id: pm.ramp_id,
+            footprint: pm.footprint,
+            outline_group_id: pm.outline_group_id,
+            opacity_mult,
+        })
+    } else {
+        Some(PlayMaterialOverride {
+            color: pm.color,
+            ramp_id: pm.ramp_id,
+            footprint: pm.footprint,
+            outline_group_id: pm.outline_group_id,
+            opacity_mult: 1.0,
+        })
+    }
+}
+
+/// Clone an Edit `GameWorld` into a Play snapshot with every `AbilitySystemComp` runtime-initialized.
+pub(crate) fn clone_play_world_initialized(world: &GameWorld) -> GameWorld {
+    let pw = world.clone_snapshot();
+    for &id in pw.entity_ids() {
+        if let Some(e) = pw.hecs_entity(id) {
+            if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
+                asc.ensure_runtime_init();
+            }
+        }
+    }
+    pw
 }

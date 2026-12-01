@@ -1,12 +1,15 @@
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
+use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId,
-    ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp,
-    PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
+    AbilitySystemComp, CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp,
+    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind,
+    ParticleVolumeComp, PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp, ScriptComp,
+    ScriptValue, SplatAssetRefComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gas::{AbilityDef, AbilitySpec, GameplayTag};
 use engine_scene::scene_doc::{
     camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
 };
@@ -27,6 +30,8 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(ForceFieldInspector),
         Box::new(DirectionalLightInspector),
         Box::new(CameraInspector),
+        Box::new(AbilitySystemInspector),
+        Box::new(ScriptInspector),
     ]
 }
 
@@ -1230,6 +1235,9 @@ impl ComponentInspector for CameraInspector {
     fn icon(&self) -> &'static str {
         "📷"
     }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
         bp.camera.is_some()
     }
@@ -1256,58 +1264,64 @@ impl ComponentInspector for CameraInspector {
         let Some(mut cam) = bp.camera.clone() else {
             return ComponentEditOut::default();
         };
+        let is_playing = ui_state.viewport_ctx.is_playing;
         let mut changed = false;
         let mut aligned_transform: Option<Transform> = None;
 
-        changed |= ui.checkbox(&mut cam.is_primary, "Primary Game Camera").changed();
-        ui.horizontal(|ui| {
-            ui.label("Projection:");
-            changed |= ui
-                .radio_value(&mut cam.projection, ProjectionMode::Orthographic, "Ortho")
-                .changed();
-            changed |= ui
-                .radio_value(&mut cam.projection, ProjectionMode::Perspective, "Persp")
-                .changed();
-        });
-        match cam.projection {
-            ProjectionMode::Orthographic => {
+        ui.add_enabled_ui(!is_playing, |ui| {
+            changed |= ui.checkbox(&mut cam.is_primary, "Primary Game Camera").changed();
+            ui.horizontal(|ui| {
+                ui.label("Projection:");
                 changed |= ui
-                    .add(egui::Slider::new(&mut cam.ortho_half_height, 0.4..=25.0).text("Ortho Half-H"))
+                    .radio_value(&mut cam.projection, ProjectionMode::Orthographic, "Ortho")
                     .changed();
-            }
-            ProjectionMode::Perspective => {
                 changed |= ui
-                    .add(egui::Slider::new(&mut cam.fov_y_deg, 18.0..=100.0).text("FOV Y °"))
+                    .radio_value(&mut cam.projection, ProjectionMode::Perspective, "Persp")
                     .changed();
+            });
+            match cam.projection {
+                ProjectionMode::Orthographic => {
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut cam.ortho_half_height, 0.4..=25.0)
+                                .text("Ortho Half-H"),
+                        )
+                        .changed();
+                }
+                ProjectionMode::Perspective => {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut cam.fov_y_deg, 18.0..=100.0).text("FOV Y °"))
+                        .changed();
+                }
             }
-        }
-        changed |= ui
-            .add(egui::Slider::new(&mut cam.focus_distance, 0.5..=60.0).text("Focus Dist"))
-            .changed();
-        ui.horizontal(|ui| {
-            ui.label("Clip:");
             changed |= ui
-                .add(
-                    egui::DragValue::new(&mut cam.near)
-                        .speed(0.05)
-                        .range(0.01..=50.0)
-                        .prefix("Near:"),
-                )
+                .add(egui::Slider::new(&mut cam.focus_distance, 0.5..=60.0).text("Focus Dist"))
                 .changed();
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut cam.far)
-                        .speed(1.0)
-                        .range(2.0..=500.0)
-                        .prefix("Far:"),
-                )
-                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Clip:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cam.near)
+                            .speed(0.05)
+                            .range(0.01..=50.0)
+                            .prefix("Near:"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cam.far)
+                            .speed(1.0)
+                            .range(2.0..=500.0)
+                            .prefix("Far:"),
+                    )
+                    .changed();
+            });
         });
 
         ui.add_space(4.0);
         ui.horizontal(|ui| {
             if ui
-                .button("📷 Align to Viewport")
+                .add_enabled(!is_playing, egui::Button::new("📷 Align to Viewport"))
                 .on_hover_text(
                     "Copy the free Editor Viewport camera position, angle, and projection into this Camera entity",
                 )
@@ -1344,7 +1358,7 @@ impl ComponentInspector for CameraInspector {
             }
         });
 
-        if changed {
+        if !is_playing && changed {
             ComponentEditOut {
                 patch: Some(EntityPatch {
                     transform: aligned_transform,
@@ -1356,6 +1370,590 @@ impl ComponentInspector for CameraInspector {
                 } else {
                     Some(format!("cam_comp:{}", id.0))
                 },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 13. Ability System (Unreal GAS) ───────────────────────────
+
+struct AbilitySystemInspector;
+
+impl ComponentInspector for AbilitySystemInspector {
+    fn type_id(&self) -> &'static str {
+        "ability_system"
+    }
+    fn title(&self) -> &'static str {
+        "Ability System (GAS)"
+    }
+    fn icon(&self) -> &'static str {
+        "⚡"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.ability_system.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            ability_system: Some(Some(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0))),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            ability_system: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut asc) = bp.ability_system.clone() else {
+            return ComponentEditOut::default();
+        };
+
+        // ── Live GAS Debugger (Play Mode) ──
+        if ui_state.viewport_ctx.is_playing {
+            if let Some(snap) = ui_state.viewport_ctx.gas_snapshot.clone() {
+                ui.colored_label(
+                    egui::Color32::from_rgb(110, 235, 145),
+                    "● Live GAS Debugger (Play Mode)",
+                );
+
+                // Health & Mana visual bars
+                if let (Some(&(_, hp)), Some(&(_, max_hp))) = (
+                    snap.attributes.get("Health"),
+                    snap.attributes.get("MaxHealth"),
+                ) {
+                    let frac = if max_hp > 1e-4 {
+                        (hp / max_hp).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    };
+                    let fill = if frac > 0.5 {
+                        egui::Color32::from_rgb(70, 205, 110)
+                    } else if frac > 0.25 {
+                        egui::Color32::from_rgb(235, 180, 60)
+                    } else {
+                        egui::Color32::from_rgb(235, 75, 75)
+                    };
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .fill(fill)
+                            .text(format!("HP: {:.1} / {:.1}", hp, max_hp)),
+                    );
+                }
+                if let (Some(&(_, mp)), Some(&(_, max_mp))) = (
+                    snap.attributes.get("Mana"),
+                    snap.attributes.get("MaxMana"),
+                ) {
+                    if max_mp > 0.0 {
+                        let frac = (mp / max_mp).clamp(0.0, 1.0);
+                        ui.add(
+                            egui::ProgressBar::new(frac)
+                                .fill(egui::Color32::from_rgb(65, 175, 240))
+                                .text(format!("MP: {:.1} / {:.1}", mp, max_mp)),
+                        );
+                    }
+                }
+
+                ui.add_space(4.0);
+                egui::Grid::new(("gas_live_attrs", id.0))
+                    .striped(true)
+                    .num_columns(3)
+                    .show(ui, |ui| {
+                        ui.strong("Attribute");
+                        ui.strong("Base");
+                        ui.strong("Current");
+                        ui.end_row();
+                        for (name, &(base, cur)) in &snap.attributes {
+                            ui.label(name);
+                            ui.label(format!("{base:.1}"));
+                            let delta = cur - base;
+                            let txt = if delta.abs() > 1e-3 {
+                                let col = if delta > 0.0 {
+                                    egui::Color32::from_rgb(100, 235, 140)
+                                } else {
+                                    egui::Color32::from_rgb(245, 110, 110)
+                                };
+                                egui::RichText::new(format!("{cur:.1} ({delta:+.1})")).color(col)
+                            } else {
+                                egui::RichText::new(format!("{cur:.1}"))
+                            };
+                            ui.label(txt);
+                            ui.end_row();
+                        }
+                    });
+
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.strong("Tags:");
+                    if snap.active_tags.is_empty() {
+                        ui.weak("(none)");
+                    } else {
+                        for (t, cnt) in &snap.active_tags {
+                            let col = if t.starts_with("State.Debuff") {
+                                egui::Color32::from_rgb(245, 110, 110)
+                            } else if t.starts_with("Cooldown") {
+                                egui::Color32::from_rgb(240, 195, 85)
+                            } else if t.starts_with("State.Buff") {
+                                egui::Color32::from_rgb(105, 225, 140)
+                            } else {
+                                egui::Color32::from_rgb(155, 195, 240)
+                            };
+                            ui.colored_label(col, format!("[{t} ×{cnt}]"));
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    let has_stun = snap
+                        .active_tags
+                        .iter()
+                        .any(|(t, _)| t == "State.Debuff.Stun");
+                    if ui
+                        .small_button("+ Loose Stun")
+                        .on_hover_text("Add loose State.Debuff.Stun tag to test ability interruption")
+                        .clicked()
+                    {
+                        ui_state.pending_extra_commands.push((
+                            EngineCommand::GasAddTag {
+                                entity: id,
+                                tag: GameplayTag::new("State.Debuff.Stun"),
+                            },
+                            None,
+                        ));
+                    }
+                    if has_stun
+                        && ui
+                            .small_button("- Loose Stun")
+                            .on_hover_text("Remove loose State.Debuff.Stun tag (GE-granted stuns expire with their effect)")
+                            .clicked()
+                    {
+                        ui_state.pending_extra_commands.push((
+                            EngineCommand::GasRemoveTag {
+                                entity: id,
+                                tag: GameplayTag::new("State.Debuff.Stun"),
+                            },
+                            None,
+                        ));
+                    }
+                });
+
+                if !snap.active_effects.is_empty() {
+                    ui.add_space(4.0);
+                    ui.strong("Active Effects:");
+                    for eff in &snap.active_effects {
+                        ui.horizontal(|ui| {
+                            let label = if eff.infinite {
+                                format!("{} (×{}, ∞)", eff.id, eff.stacks)
+                            } else {
+                                format!(
+                                    "{} (×{}, {:.1}s / {:.1}s)",
+                                    eff.id, eff.stacks, eff.remaining_duration, eff.total_duration
+                                )
+                            };
+                            ui.label(label);
+                            if eff.inhibited {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(190, 160, 90),
+                                    "[INHIBITED]",
+                                );
+                            }
+                        });
+                        if !eff.infinite && eff.total_duration > 1e-4 {
+                            let frac = (eff.remaining_duration / eff.total_duration).clamp(0.0, 1.0);
+                            ui.add(egui::ProgressBar::new(frac).desired_height(6.0));
+                        }
+                    }
+                }
+
+                if !snap.granted_abilities.is_empty() {
+                    ui.add_space(4.0);
+                    ui.strong("Granted Abilities:");
+                    for ab in &snap.granted_abilities {
+                        ui.horizontal(|ui| {
+                            if let Some(ref key) = ab.input_key {
+                                ui.colored_label(
+                                    egui::Color32::from_rgb(130, 210, 255),
+                                    format!("[{}]", key.to_ascii_uppercase()),
+                                );
+                            }
+                            ui.label(&ab.id);
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let btn = ui.add_enabled(
+                                        ab.can_activate,
+                                        egui::Button::new("▶ Activate").small(),
+                                    );
+                                    let tip = ab
+                                        .failure_reason
+                                        .as_deref()
+                                        .unwrap_or("Activate GameplayAbility now");
+                                    if btn.on_hover_text(tip).clicked() {
+                                        ui_state.pending_extra_commands.push((
+                                            EngineCommand::GasActivateAbility {
+                                                entity: id,
+                                                ability_id: ab.id.clone(),
+                                                target: None,
+                                            },
+                                            None,
+                                        ));
+                                    }
+                                },
+                            );
+                        });
+                        if ab.cooldown_remaining > 1e-3 && ab.cooldown_total > 1e-4 {
+                            let frac = (ab.cooldown_remaining / ab.cooldown_total).clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .fill(egui::Color32::from_rgb(235, 175, 65))
+                                    .desired_height(12.0)
+                                    .text(format!("CD {:.1}s", ab.cooldown_remaining)),
+                            );
+                        }
+                    }
+                }
+                return ComponentEditOut::default();
+            }
+        }
+
+        // ── Edit Mode Authoring UI ──
+        let mut changed = false;
+        ui.strong("Initial Attributes:");
+        let attr_names: Vec<String> = asc.attributes.attributes.keys().cloned().collect();
+        for name in attr_names {
+            if let Some(mut base_val) = asc.attributes.get_base(&name) {
+                ui.horizontal(|ui| {
+                    ui.label(&name);
+                    if ui
+                        .add(egui::DragValue::new(&mut base_val).speed(1.0))
+                        .changed()
+                    {
+                        asc.attributes.set_base(&name, base_val);
+                        changed = true;
+                    }
+                });
+            }
+        }
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_state.new_attr_name_draft)
+                    .hint_text("Attr name")
+                    .desired_width(90.0),
+            );
+            ui.add(egui::DragValue::new(&mut ui_state.new_attr_val_draft).speed(1.0));
+            if ui.small_button("+ Attr").clicked() {
+                let k = ui_state.new_attr_name_draft.trim().to_string();
+                if !k.is_empty() {
+                    asc.attributes.define(k, ui_state.new_attr_val_draft, None);
+                    ui_state.new_attr_name_draft.clear();
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal_wrapped(|ui| {
+            ui.strong("Initial Tags:");
+            let mut rm_idx = None;
+            for (idx, t) in asc.initial_tags.iter().enumerate() {
+                if ui.small_button(format!("{} ×", t.0)).clicked() {
+                    rm_idx = Some(idx);
+                }
+            }
+            if let Some(i) = rm_idx {
+                asc.initial_tags.remove(i);
+                changed = true;
+            }
+            ui.add(
+                egui::TextEdit::singleline(&mut ui_state.new_gas_tag_draft)
+                    .hint_text("State.Tag")
+                    .desired_width(84.0),
+            );
+            if ui.small_button("+").clicked() {
+                let t = ui_state.new_gas_tag_draft.trim().to_string();
+                if !t.is_empty() {
+                    asc.initial_tags.push(GameplayTag::new(t));
+                    ui_state.new_gas_tag_draft.clear();
+                    changed = true;
+                }
+            }
+        });
+
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.strong(format!("Granted Abilities ({}):", asc.granted_abilities.len()));
+            if ui.small_button("+ Ability").clicked() {
+                let mut idx = asc.granted_abilities.len() + 1;
+                while asc
+                    .granted_abilities
+                    .iter()
+                    .any(|s| s.def.id == format!("Ability.Custom_{idx}"))
+                {
+                    idx += 1;
+                }
+                asc.granted_abilities.push(AbilitySpec::new(AbilityDef {
+                    id: format!("Ability.Custom_{idx}"),
+                    script_module: Some("abilities/gravity_slam".into()),
+                    input_key: Some(idx.to_string()),
+                    ..Default::default()
+                }));
+                changed = true;
+            }
+        });
+        let mut rm_ab = None;
+        for (idx, spec) in asc.granted_abilities.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut spec.enabled, "").changed();
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut spec.def.id).desired_width(120.0))
+                    .changed();
+                let mut key_buf = spec.def.input_key.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut key_buf)
+                            .hint_text("Key")
+                            .desired_width(34.0),
+                    )
+                    .changed()
+                {
+                    spec.def.input_key = if key_buf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(key_buf.trim().to_string())
+                    };
+                    changed = true;
+                }
+                if ui.small_button("×").clicked() {
+                    rm_ab = Some(idx);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.weak("Luau:");
+                let mut mod_buf = spec.def.script_module.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut mod_buf)
+                            .hint_text("abilities/module")
+                            .desired_width(150.0),
+                    )
+                    .changed()
+                {
+                    spec.def.script_module = if mod_buf.trim().is_empty() {
+                        None
+                    } else {
+                        Some(mod_buf.trim().to_string())
+                    };
+                    changed = true;
+                }
+            });
+        }
+        if let Some(i) = rm_ab {
+            asc.granted_abilities.remove(i);
+            changed = true;
+        }
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    ability_system: Some(Some(asc)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("asc:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 14. Luau Script Component ───────────────────────────
+
+struct ScriptInspector;
+
+impl ComponentInspector for ScriptInspector {
+    fn type_id(&self) -> &'static str {
+        "script"
+    }
+    fn title(&self) -> &'static str {
+        "Luau Script"
+    }
+    fn icon(&self) -> &'static str {
+        "📜"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.script.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            script: Some(Some(ScriptComp {
+                script_path: "behaviors/training_dummy".into(),
+                enabled: true,
+                params: std::collections::BTreeMap::new(),
+            })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            script: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sc) = bp.script.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.add_enabled_ui(!is_playing, |ui| {
+                changed |= ui.checkbox(&mut sc.enabled, "Enabled").changed();
+            });
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("🔄 Hot Reload")
+                    .on_hover_text("Reload this Luau script module immediately")
+                    .clicked()
+                {
+                    ui_state.pending_extra_commands.push((
+                        EngineCommand::ScriptReload {
+                            module: Some(sc.script_path.clone()),
+                        },
+                        None,
+                    ));
+                }
+            });
+        });
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                ui.label("Module:");
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut sc.script_path).desired_width(140.0))
+                    .changed();
+                if ui
+                    .small_button("Browse...")
+                    .on_hover_text("Pick a .luau script under scripts/")
+                    .clicked()
+                {
+                    let mut dialog =
+                        rfd::FileDialog::new().add_filter("Luau Scripts", &["luau", "lua"]);
+                    if std::path::Path::new("scripts").is_dir() {
+                        dialog = dialog.set_directory("scripts");
+                    }
+                    if let Some(p) = dialog.pick_file() {
+                        let norm = p.to_string_lossy().replace('\\', "/");
+                        let lower = norm.to_ascii_lowercase();
+                        let rel = lower
+                            .find("/scripts/")
+                            .map(|idx| &norm[idx + "/scripts/".len()..])
+                            .unwrap_or(&norm);
+                        let trimmed = rel
+                            .strip_suffix(".luau")
+                            .or_else(|| rel.strip_suffix(".lua"))
+                            .unwrap_or(rel);
+                        sc.script_path = trimmed.to_string();
+                        changed = true;
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.strong("Exposed Params:");
+            let param_keys: Vec<String> = sc.params.keys().cloned().collect();
+            let mut rm_param: Option<String> = None;
+            for k in param_keys {
+                if let Some(val) = sc.params.get_mut(&k) {
+                    ui.horizontal(|ui| {
+                        ui.label(&k);
+                        match val {
+                            ScriptValue::Bool(b) => {
+                                changed |= ui.checkbox(b, "").changed();
+                            }
+                            ScriptValue::Number(n) => {
+                                changed |= ui.add(egui::DragValue::new(n).speed(0.1)).changed();
+                            }
+                            ScriptValue::String(s) => {
+                                changed |= ui
+                                    .add(egui::TextEdit::singleline(s).desired_width(100.0))
+                                    .changed();
+                            }
+                            ScriptValue::Vec3(v) => {
+                                changed |= drag_vec3(ui, v, 0.05);
+                            }
+                        }
+                        if ui.small_button("×").clicked() {
+                            rm_param = Some(k.clone());
+                        }
+                    });
+                }
+            }
+            if let Some(rm_k) = rm_param {
+                sc.params.remove(&rm_k);
+                changed = true;
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.new_param_name_draft)
+                        .hint_text("param")
+                        .desired_width(68.0),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.new_param_val_draft)
+                        .hint_text("val")
+                        .desired_width(64.0),
+                );
+                if ui.small_button("+ Param").clicked() {
+                    let k = ui_state.new_param_name_draft.trim().to_string();
+                    let raw = ui_state.new_param_val_draft.trim().to_string();
+                    if !k.is_empty() {
+                        let parsed = if raw.eq_ignore_ascii_case("true") {
+                            ScriptValue::Bool(true)
+                        } else if raw.eq_ignore_ascii_case("false") {
+                            ScriptValue::Bool(false)
+                        } else if let Ok(num) = raw.parse::<f64>() {
+                            ScriptValue::Number(num)
+                        } else {
+                            ScriptValue::String(raw)
+                        };
+                        sc.params.insert(k, parsed);
+                        ui_state.new_param_name_draft.clear();
+                        ui_state.new_param_val_draft.clear();
+                        changed = true;
+                    }
+                }
+            });
+        });
+
+        if !is_playing && changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    script: Some(Some(sc)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("script:{}", id.0)),
             }
         } else {
             ComponentEditOut::default()

@@ -8,8 +8,12 @@ use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch, SimControl,
 };
 use engine_command::schema::dump_schema;
-use engine_ecs::components::EntityId;
+use engine_ecs::components::{AbilitySystemComp, EntityId};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gas::{
+    DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent, GameplayTag,
+    ModifierMagnitude, ModifierOp,
+};
 use engine_gpu::context::GpuContext;
 use engine_gpu::splat_pool::GpuSplatPool;
 use engine_physics_mpm::solver::MpmSolver;
@@ -23,6 +27,7 @@ use engine_scene::scene_doc::{
     SceneDoc, assemble_scene_instances, builtin_world_by_name, resolve_effective_render_settings,
     resolve_picked_entity, world_from_external_splat_file,
 };
+use engine_script::LuauRuntime;
 use rpc_client::RpcClient;
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -203,6 +208,121 @@ enum Commands {
     Schema {
         #[command(subcommand)]
         action: SchemaAction,
+    },
+    /// Unreal-style Gameplay Ability System (GAS): inspect attributes/tags/effects, activate abilities, send events
+    Gas {
+        #[command(subcommand)]
+        action: GasAction,
+    },
+    /// Luau scripting runtime: syntax check, hot-reload, and script console logs
+    Script {
+        #[command(subcommand)]
+        action: ScriptAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum GasAction {
+    /// Inspect an entity's AttributeSet, active GameplayTags, active GameplayEffects & granted abilities
+    Inspect { entity_id: u64 },
+    /// Activate a granted GameplayAbility on an entity (in offline mode, steps `frames` ticks after activation)
+    Activate {
+        entity_id: u64,
+        ability_id: String,
+        #[arg(long)]
+        target: Option<u64>,
+        #[arg(long, default_value_t = 30)]
+        frames: u32,
+    },
+    /// Cancel active abilities matching a GameplayTag
+    Cancel { entity_id: u64, tag: String },
+    /// Add or remove a loose GameplayTag on an entity
+    Tag {
+        entity_id: u64,
+        /// Operation: add | remove
+        op: String,
+        tag: String,
+    },
+    /// Apply a GameplayEffect (from shorthand flags or full JSON/file) onto a target entity
+    ApplyEffect {
+        target_id: u64,
+        /// Source/instigator entity ID (defaults to `target_id` if omitted)
+        #[arg(long)]
+        source: Option<u64>,
+        /// Effect identifier (when building from shorthand flags)
+        #[arg(long, default_value = "GE.CliEffect")]
+        id: String,
+        /// Full `GameplayEffectDef` JSON string (mutually exclusive with `--effect-file`)
+        #[arg(long)]
+        effect_json: Option<String>,
+        /// Path to a JSON file containing a full `GameplayEffectDef`
+        #[arg(long)]
+        effect_file: Option<PathBuf>,
+        /// Attribute to modify (shorthand, e.g. Health, Mana, Armor, MoveSpeed)
+        #[arg(long)]
+        attr: Option<String>,
+        /// Modifier operation: add | multiply | divide | override
+        #[arg(long, default_value = "add")]
+        op: String,
+        /// Modifier scalar magnitude (shorthand, e.g. -25.0 or 1.25)
+        #[arg(long, allow_hyphen_values = true)]
+        value: Option<f32>,
+        /// Effect duration in seconds (omit for Instant; mutually exclusive with `--infinite`)
+        #[arg(long)]
+        duration: Option<f32>,
+        /// Make this an Infinite duration effect
+        #[arg(long, default_value_t = false)]
+        infinite: bool,
+        /// Optional periodic tick interval in seconds (for Duration/Infinite effects)
+        #[arg(long)]
+        period: Option<f32>,
+        /// Execute periodic tick immediately on application
+        #[arg(long, default_value_t = false)]
+        execute_on_apply: bool,
+        /// GameplayTag granted while effect is active (repeatable)
+        #[arg(long = "grant-tag")]
+        grant_tags: Vec<String>,
+        /// GameplayCue tag emitted by this effect (repeatable)
+        #[arg(long = "cue")]
+        cues: Vec<String>,
+        /// SetByCaller key=value override (repeatable, e.g. `--set-by-caller Data.Damage=-35`)
+        #[arg(long = "set-by-caller")]
+        set_by_caller: Vec<String>,
+        /// Offline mode: number of simulation ticks (1/60s) to step after applying the effect
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+    /// Send a GameplayEvent to wake waiting AbilityTask.wait_event coroutines or ScriptComp.on_event
+    Event {
+        target_id: u64,
+        tag: String,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        magnitude: f32,
+        /// Instigator entity ID (0 = system/CLI)
+        #[arg(long, default_value_t = 0)]
+        instigator: u64,
+        /// Optional JSON payload delivered to Luau `on_event` / `wait_event` (e.g. `'{"ability":"Ability.CliStrike"}'`)
+        #[arg(long)]
+        payload: Option<String>,
+        /// Offline mode: number of simulation ticks (1/60s) to step after queueing the event
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum ScriptAction {
+    /// Syntax-check a `.luau` script file offline without executing it
+    Check { path: PathBuf },
+    /// Hot-reload Luau scripts (all or a specific module) on a live instance
+    Reload {
+        #[arg(long)]
+        module: Option<String>,
+    },
+    /// Read recent Luau runtime log / error entries
+    Logs {
+        #[arg(long, default_value_t = 32)]
+        limit: usize,
     },
 }
 
@@ -921,6 +1041,110 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 )
                 .map_err(CliErr::from_rpc),
             RenderAction::Diff { .. } => dispatch_offline(cli),
+        },
+        Commands::Gas { action } => match action {
+            GasAction::Inspect { entity_id } => query(EngineQuery::GasInspect {
+                entity: EntityId(*entity_id),
+            }),
+            GasAction::Activate {
+                entity_id,
+                ability_id,
+                target,
+                ..
+            } => exec(EngineCommand::GasActivateAbility {
+                entity: EntityId(*entity_id),
+                ability_id: ability_id.clone(),
+                target: target.map(EntityId),
+            }),
+            GasAction::Cancel { entity_id, tag } => exec(EngineCommand::GasCancelAbilities {
+                entity: EntityId(*entity_id),
+                tags: vec![GameplayTag::new(tag)],
+            }),
+            GasAction::Tag { entity_id, op, tag } => {
+                if op.eq_ignore_ascii_case("add") {
+                    exec(EngineCommand::GasAddTag {
+                        entity: EntityId(*entity_id),
+                        tag: GameplayTag::new(tag),
+                    })
+                } else if op.eq_ignore_ascii_case("remove") || op.eq_ignore_ascii_case("rm") {
+                    exec(EngineCommand::GasRemoveTag {
+                        entity: EntityId(*entity_id),
+                        tag: GameplayTag::new(tag),
+                    })
+                } else {
+                    Err(CliErr::validation(format!(
+                        "Unknown gas tag operation '{op}' (expected 'add' or 'remove')"
+                    )))
+                }
+            }
+            GasAction::ApplyEffect {
+                target_id,
+                source,
+                id,
+                effect_json,
+                effect_file,
+                attr,
+                op,
+                value,
+                duration,
+                infinite,
+                period,
+                execute_on_apply,
+                grant_tags,
+                cues,
+                set_by_caller,
+                ..
+            } => {
+                let effect = build_cli_gameplay_effect(
+                    id,
+                    effect_json.as_deref(),
+                    effect_file.as_deref(),
+                    attr.as_deref(),
+                    op,
+                    *value,
+                    *duration,
+                    *infinite,
+                    *period,
+                    *execute_on_apply,
+                    grant_tags,
+                    cues,
+                )?;
+                let sbc = parse_set_by_caller_pairs(set_by_caller)?;
+                exec(EngineCommand::GasApplyEffect {
+                    source: EntityId(source.unwrap_or(*target_id)),
+                    target: EntityId(*target_id),
+                    effect,
+                    set_by_caller: sbc,
+                })
+            }
+            GasAction::Event {
+                target_id,
+                tag,
+                magnitude,
+                instigator,
+                payload,
+                ..
+            } => {
+                let parsed_payload = parse_optional_json_payload(payload.as_deref())?;
+                exec(EngineCommand::GasSendEvent {
+                    event: GameplayEvent {
+                        tag: GameplayTag::new(tag),
+                        instigator: *instigator,
+                        target: *target_id,
+                        magnitude: *magnitude,
+                        payload: parsed_payload,
+                    },
+                })
+            }
+        },
+        Commands::Script { action } => match action {
+            ScriptAction::Check { .. } => dispatch_offline(cli),
+            ScriptAction::Reload { module } => exec(EngineCommand::ScriptReload {
+                module: module.clone(),
+            }),
+            ScriptAction::Logs { limit } => query(EngineQuery::ScriptLogs {
+                limit: Some(*limit),
+            }),
         },
         Commands::Asset { .. } => dispatch_offline(cli),
     }
@@ -1791,6 +2015,247 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }
             }
         }
+
+        Commands::Gas { action } => {
+            let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+            match action {
+                GasAction::Inspect { entity_id } => bus
+                    .query_cpu(
+                        &state,
+                        EngineQuery::GasInspect {
+                            entity: EntityId(*entity_id),
+                        },
+                    )
+                    .map_err(CliErr::not_found),
+                GasAction::Activate {
+                    entity_id,
+                    ability_id,
+                    target,
+                    frames,
+                } => {
+                    let mut rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
+                    rt.register_cue_handler_module("cues/combat_cues");
+                    for &id in state.world.entity_ids() {
+                        if let Some(e) = state.world.hecs_entity(id) {
+                            if let Ok(mut asc) = state.world.ecs.get::<&mut AbilitySystemComp>(e) {
+                                asc.ensure_runtime_init();
+                            }
+                        }
+                    }
+                    let (handle, init_out) = rt
+                        .try_activate_ability(
+                            &mut state.world,
+                            EntityId(*entity_id),
+                            ability_id,
+                            target.map(EntityId),
+                            0.0,
+                        )
+                        .map_err(CliErr::validation)?;
+                    let mut total_impulses = init_out.impulses.len();
+                    let mut total_cues = init_out.cues.len();
+                    let dt = 1.0 / 60.0;
+                    let empty = std::collections::HashSet::new();
+                    for f in 0..*frames {
+                        let out = rt.step_tick(
+                            &mut state.world,
+                            dt,
+                            ((f + 1) as f32) * dt,
+                            &empty,
+                            &empty,
+                        );
+                        total_impulses += out.impulses.len();
+                        total_cues += out.cues.len();
+                    }
+                    let owner_snap = bus
+                        .query_cpu(
+                            &state,
+                            EngineQuery::GasInspect {
+                                entity: EntityId(*entity_id),
+                            },
+                        )
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(serde_json::json!({
+                        "activated": ability_id,
+                        "handle": handle,
+                        "frames_stepped": frames,
+                        "impulses_emitted": total_impulses,
+                        "cues_emitted": total_cues,
+                        "running_tasks": rt.running_task_count(),
+                        "owner_gas": owner_snap,
+                        "logs": rt.logs,
+                    }))
+                }
+                GasAction::ApplyEffect {
+                    target_id,
+                    source,
+                    id,
+                    effect_json,
+                    effect_file,
+                    attr,
+                    op,
+                    value,
+                    duration,
+                    infinite,
+                    period,
+                    execute_on_apply,
+                    grant_tags,
+                    cues,
+                    set_by_caller,
+                    frames,
+                } => {
+                    let effect = build_cli_gameplay_effect(
+                        id,
+                        effect_json.as_deref(),
+                        effect_file.as_deref(),
+                        attr.as_deref(),
+                        op,
+                        *value,
+                        *duration,
+                        *infinite,
+                        *period,
+                        *execute_on_apply,
+                        grant_tags,
+                        cues,
+                    )?;
+                    let effect_id = effect.id.clone();
+                    let sbc = parse_set_by_caller_pairs(set_by_caller)?;
+                    let src_id = EntityId(source.unwrap_or(*target_id));
+                    let dst_id = EntityId(*target_id);
+
+                    let mut rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
+                    rt.register_cue_handler_module("cues/combat_cues");
+                    for &eid in state.world.entity_ids() {
+                        if let Some(e) = state.world.hecs_entity(eid) {
+                            if let Ok(mut asc) = state.world.ecs.get::<&mut AbilitySystemComp>(e) {
+                                asc.ensure_runtime_init();
+                            }
+                        }
+                    }
+                    let res = rt
+                        .apply_effect_with_custom_calc(
+                            &mut state.world,
+                            src_id,
+                            dst_id,
+                            effect,
+                            sbc,
+                        )
+                        .map_err(CliErr::validation)?;
+                    let mut total_cues = res.cues.len();
+                    let dt = 1.0 / 60.0;
+                    let empty = std::collections::HashSet::new();
+                    for f in 0..*frames {
+                        let out = rt.step_tick(
+                            &mut state.world,
+                            dt,
+                            ((f + 1) as f32) * dt,
+                            &empty,
+                            &empty,
+                        );
+                        total_cues += out.cues.len();
+                    }
+                    let target_snap = bus
+                        .query_cpu(&state, EngineQuery::GasInspect { entity: dst_id })
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(serde_json::json!({
+                        "effect_id": effect_id,
+                        "applied": res.applied,
+                        "reason": res.reason,
+                        "handle": res.handle,
+                        "source": src_id.0,
+                        "target": dst_id.0,
+                        "frames_stepped": frames,
+                        "cues_emitted": total_cues,
+                        "target_gas": target_snap,
+                        "logs": rt.logs,
+                    }))
+                }
+                GasAction::Event {
+                    target_id,
+                    tag,
+                    magnitude,
+                    instigator,
+                    payload,
+                    frames,
+                } => {
+                    let parsed_payload = parse_optional_json_payload(payload.as_deref())?;
+                    let mut rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
+                    rt.register_cue_handler_module("cues/combat_cues");
+                    for &eid in state.world.entity_ids() {
+                        if let Some(e) = state.world.hecs_entity(eid) {
+                            if let Ok(mut asc) = state.world.ecs.get::<&mut AbilitySystemComp>(e) {
+                                asc.ensure_runtime_init();
+                            }
+                        }
+                    }
+                    rt.send_gameplay_event(GameplayEvent {
+                        tag: GameplayTag::new(tag),
+                        instigator: *instigator,
+                        target: *target_id,
+                        magnitude: *magnitude,
+                        payload: parsed_payload.clone(),
+                    });
+                    let step_n = (*frames).max(1);
+                    let dt = 1.0 / 60.0;
+                    let empty = std::collections::HashSet::new();
+                    let mut total_cues = 0usize;
+                    for f in 0..step_n {
+                        let out = rt.step_tick(
+                            &mut state.world,
+                            dt,
+                            ((f + 1) as f32) * dt,
+                            &empty,
+                            &empty,
+                        );
+                        total_cues += out.cues.len();
+                    }
+                    let target_snap = bus
+                        .query_cpu(
+                            &state,
+                            EngineQuery::GasInspect {
+                                entity: EntityId(*target_id),
+                            },
+                        )
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(serde_json::json!({
+                        "event_tag": tag,
+                        "instigator": instigator,
+                        "target": target_id,
+                        "magnitude": magnitude,
+                        "payload": parsed_payload,
+                        "frames_stepped": step_n,
+                        "cues_emitted": total_cues,
+                        "target_gas": target_snap,
+                        "logs": rt.logs,
+                    }))
+                }
+                GasAction::Cancel { .. } | GasAction::Tag { .. } => Err(CliErr::validation(
+                    "Live GAS tag/cancel mutations require `--attach auto` (or use `claw gas inspect` / `activate` / `apply-effect` / `event` offline)",
+                )),
+            }
+        }
+
+        Commands::Script { action } => match action {
+            ScriptAction::Check { path } => {
+                if !path.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Script file not found: {}",
+                        path.display()
+                    )));
+                }
+                let src = std::fs::read_to_string(path).map_err(|e| CliErr::internal(e.to_string()))?;
+                let rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
+                rt.check_syntax(&src, &path.display().to_string())
+                    .map_err(CliErr::validation)?;
+                Ok(serde_json::json!({
+                    "valid": true,
+                    "path": path.display().to_string(),
+                    "bytes": src.len(),
+                }))
+            }
+            ScriptAction::Reload { .. } | ScriptAction::Logs { .. } => Err(CliErr::validation(
+                "Script reload/logs require `--attach auto` on a running Studio or Player instance",
+            )),
+        },
     }
 }
 
@@ -1814,6 +2279,163 @@ fn read_jsonl_commands(file: &Path) -> Result<Vec<EngineCommand>, CliErr> {
         cmds.push(cmd);
     }
     Ok(cmds)
+}
+
+fn parse_optional_json_payload(payload: Option<&str>) -> Result<serde_json::Value, CliErr> {
+    match payload {
+        None => Ok(serde_json::Value::Null),
+        Some(raw) => serde_json::from_str(raw)
+            .map_err(|e| CliErr::validation(format!("Invalid --payload JSON: {e}"))),
+    }
+}
+
+fn parse_set_by_caller_pairs(
+    items: &[String],
+) -> Result<std::collections::BTreeMap<String, f32>, CliErr> {
+    let mut map = std::collections::BTreeMap::new();
+    for item in items {
+        let Some((k, v)) = item.split_once('=') else {
+            return Err(CliErr::validation(format!(
+                "Invalid --set-by-caller '{item}' (expected KEY=VALUE, e.g. Data.Damage=-30)"
+            )));
+        };
+        let key = k.trim();
+        if key.is_empty() {
+            return Err(CliErr::validation(format!(
+                "Empty key in --set-by-caller '{item}'"
+            )));
+        }
+        let val: f32 = v.trim().parse().map_err(|_| {
+            CliErr::validation(format!(
+                "Invalid float in --set-by-caller '{item}' (got '{}')",
+                v.trim()
+            ))
+        })?;
+        if !val.is_finite() {
+            return Err(CliErr::validation(format!(
+                "Non-finite float in --set-by-caller '{item}'"
+            )));
+        }
+        map.insert(key.to_string(), val);
+    }
+    Ok(map)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_gameplay_effect(
+    id: &str,
+    effect_json: Option<&str>,
+    effect_file: Option<&Path>,
+    attr: Option<&str>,
+    op: &str,
+    value: Option<f32>,
+    duration: Option<f32>,
+    infinite: bool,
+    period: Option<f32>,
+    execute_on_apply: bool,
+    grant_tags: &[String],
+    cues: &[String],
+) -> Result<GameplayEffectDef, CliErr> {
+    if effect_json.is_some() && effect_file.is_some() {
+        return Err(CliErr::validation(
+            "Pass either --effect-json or --effect-file, not both",
+        ));
+    }
+    if let Some(raw) = effect_json {
+        return serde_json::from_str::<GameplayEffectDef>(raw)
+            .map_err(|e| CliErr::validation(format!("Invalid --effect-json: {e}")));
+    }
+    if let Some(path) = effect_file {
+        if !path.exists() {
+            return Err(CliErr::not_found(format!(
+                "Effect JSON file not found: {}",
+                path.display()
+            )));
+        }
+        let text =
+            std::fs::read_to_string(path).map_err(|e| CliErr::internal(e.to_string()))?;
+        return serde_json::from_str::<GameplayEffectDef>(&text)
+            .map_err(|e| CliErr::validation(format!("Invalid --effect-file JSON: {e}")));
+    }
+
+    if infinite && duration.is_some() {
+        return Err(CliErr::validation(
+            "Pass either --duration or --infinite, not both",
+        ));
+    }
+    let duration_policy = if infinite {
+        DurationPolicy::Infinite
+    } else if let Some(d) = duration {
+        if !d.is_finite() || d <= 0.0 {
+            return Err(CliErr::validation(format!(
+                "--duration must be a positive finite number (got {d})"
+            )));
+        }
+        DurationPolicy::Duration(d)
+    } else {
+        DurationPolicy::Instant
+    };
+
+    if let Some(p) = period {
+        if !p.is_finite() || p < 1e-3 {
+            return Err(CliErr::validation(format!(
+                "--period must be a finite number >= 0.001 (got {p})"
+            )));
+        }
+    }
+
+    let mut modifiers = Vec::new();
+    if let Some(attr_name) = attr {
+        let trimmed = attr_name.trim();
+        if trimmed.is_empty() {
+            return Err(CliErr::validation("--attr must not be empty"));
+        }
+        let mag_val = value.ok_or_else(|| {
+            CliErr::validation("--value is required when --attr is specified")
+        })?;
+        if !mag_val.is_finite() {
+            return Err(CliErr::validation(format!(
+                "--value must be finite (got {mag_val})"
+            )));
+        }
+        let mod_op = match op.trim().to_ascii_lowercase().as_str() {
+            "add" => ModifierOp::Add,
+            "multiply" | "mul" => ModifierOp::Multiply,
+            "divide" | "div" => ModifierOp::Divide,
+            "override" | "set" => ModifierOp::Override,
+            other => {
+                return Err(CliErr::validation(format!(
+                    "Unknown --op '{other}' (expected add | multiply | divide | override)"
+                )));
+            }
+        };
+        modifiers.push(GameplayEffectModifier {
+            attribute: trimmed.to_string(),
+            op: mod_op,
+            magnitude: ModifierMagnitude::ScalableFloat { value: mag_val },
+        });
+    } else if value.is_some() {
+        return Err(CliErr::validation(
+            "--attr is required when --value is specified",
+        ));
+    }
+
+    if modifiers.is_empty() && grant_tags.is_empty() && cues.is_empty() {
+        return Err(CliErr::validation(
+            "Specify --effect-json, --effect-file, or at least one of --attr/--value, --grant-tag, or --cue",
+        ));
+    }
+
+    Ok(GameplayEffectDef {
+        id: id.to_string(),
+        duration_policy,
+        period,
+        execute_periodic_on_apply: execute_on_apply,
+        modifiers,
+        granted_tags: grant_tags.iter().map(GameplayTag::new).collect(),
+        gameplay_cues: cues.iter().map(GameplayTag::new).collect(),
+        ..Default::default()
+    })
 }
 
 fn parse_dither(s: &str) -> Option<DitherMode> {

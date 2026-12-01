@@ -997,6 +997,7 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
         "mpm_playground" | "mpm-playground" | "mpm" => return Some(preset_mpm_playground()),
+        "gas_arena" | "gas-arena" | "gas" | "gameplay" => return Some(preset_gas_arena()),
         _ => {}
     }
     let script = match lower.as_str() {
@@ -1365,6 +1366,373 @@ pub fn preset_mpm_playground() -> GameWorld {
             near: 0.1,
             far: 150.0,
             focus_distance: 10.5,
+            is_primary: true,
+        }),
+        ..Default::default()
+    });
+
+    world
+}
+
+/// Built-in Luau + Unreal GAS Gameplay Arena showcasing:
+/// - `#2 HeroKnight` (`AbilitySystemComp` with `Ability.GravitySlam [1]`, `Ability.FireDot [2]`, `Ability.ArcaneShield [3]`)
+/// - `#3 TrainingDummy` (`AbilitySystemComp` + `ScriptComp` `behaviors/training_dummy` auto-regen & hit events)
+/// - `#4..#6` Live WGSL MLS-MPM props (Jelly, Dynamic Crate, Sand) launched by Gravity Slam's shockwave!
+pub fn preset_gas_arena() -> GameWorld {
+    use engine_ecs::components::{AbilitySystemComp, ScriptComp, ScriptValue};
+    use engine_gas::{
+        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
+        ModifierMagnitude, ModifierOp,
+    };
+    use std::collections::BTreeMap;
+
+    let mut world = GameWorld::new(SceneMeta {
+        name: "Luau + GAS Gameplay Arena".to_string(),
+        default_res: 0.12,
+        default_palette: Some("Endesga-32".to_string()),
+        background: [0.08, 0.10, 0.19],
+    });
+
+    // 1. Static Stone Arena Floor
+    world.spawn_blueprint(EntityBlueprint {
+        name: "StoneArenaFloor".into(),
+        tags: vec!["static".into(), "floor".into()],
+        transform: Transform {
+            pos: [0.0, -0.22, 0.0],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundBox {
+                half_extents: [3.2, 0.20, 2.5],
+                radius: 0.05,
+            },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.9,
+            anisotropy: 0.22,
+            jitter: 0.2,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [86, 98, 128],
+            ramp_id: 2,
+            footprint: FootprintShape::Square,
+            opacity: 0.98,
+            color_noise: 0.08,
+            outline_group_id: 1,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 2. Hero Knight with 3 Luau GAS Abilities (Key 1 / 2 / 3)
+    let mut hero_asc = AbilitySystemComp::combat_starter(120.0, 100.0, 22.0);
+    hero_asc.attributes.set_base("Armor", 10.0);
+    hero_asc.initial_tags.push(GameplayTag::new("Faction.Player"));
+    hero_asc.grant_ability(AbilityDef {
+        id: "Ability.GravitySlam".into(),
+        script_module: Some("abilities/gravity_slam".into()),
+        input_key: Some("1".into()),
+        ability_tags: vec![GameplayTag::new("Ability.Combat.Slam")],
+        block_abilities_with_tags: vec![GameplayTag::new("Ability.Combat.Slam")],
+        activation_owned_tags: vec![GameplayTag::new("State.Action.Channeling")],
+        activation_blocked_tags: vec![
+            GameplayTag::new("State.Debuff.Stun"),
+            GameplayTag::new("Cooldown.GravitySlam"),
+        ],
+        cost_effect: Some(GameplayEffectDef {
+            id: "GE.SlamCost".into(),
+            duration_policy: DurationPolicy::Instant,
+            modifiers: vec![GameplayEffectModifier {
+                attribute: "Mana".into(),
+                op: ModifierOp::Add,
+                magnitude: ModifierMagnitude::ScalableFloat { value: -25.0 },
+            }],
+            ..Default::default()
+        }),
+        cooldown_effect: Some(GameplayEffectDef {
+            id: "GE.SlamCooldown".into(),
+            duration_policy: DurationPolicy::Duration(3.0),
+            granted_tags: vec![GameplayTag::new("Cooldown.GravitySlam")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    hero_asc.grant_ability(AbilityDef {
+        id: "Ability.FireDot".into(),
+        script_module: Some("abilities/fire_dot".into()),
+        input_key: Some("2".into()),
+        ability_tags: vec![GameplayTag::new("Ability.Combat.Fire")],
+        activation_blocked_tags: vec![
+            GameplayTag::new("State.Debuff.Stun"),
+            GameplayTag::new("Cooldown.FireDot"),
+        ],
+        cost_effect: Some(GameplayEffectDef {
+            id: "GE.FireCost".into(),
+            duration_policy: DurationPolicy::Instant,
+            modifiers: vec![GameplayEffectModifier {
+                attribute: "Mana".into(),
+                op: ModifierOp::Add,
+                magnitude: ModifierMagnitude::ScalableFloat { value: -15.0 },
+            }],
+            ..Default::default()
+        }),
+        cooldown_effect: Some(GameplayEffectDef {
+            id: "GE.FireCooldown".into(),
+            duration_policy: DurationPolicy::Duration(2.5),
+            granted_tags: vec![GameplayTag::new("Cooldown.FireDot")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    hero_asc.grant_ability(AbilityDef {
+        id: "Ability.ArcaneShield".into(),
+        script_module: Some("abilities/arcane_shield".into()),
+        input_key: Some("3".into()),
+        ability_tags: vec![GameplayTag::new("Ability.Defense.Shield")],
+        activation_blocked_tags: vec![
+            GameplayTag::new("State.Debuff.Stun"),
+            GameplayTag::new("Cooldown.ArcaneShield"),
+        ],
+        cost_effect: Some(GameplayEffectDef {
+            id: "GE.ShieldCost".into(),
+            duration_policy: DurationPolicy::Instant,
+            modifiers: vec![GameplayEffectModifier {
+                attribute: "Mana".into(),
+                op: ModifierOp::Add,
+                magnitude: ModifierMagnitude::ScalableFloat { value: -20.0 },
+            }],
+            ..Default::default()
+        }),
+        cooldown_effect: Some(GameplayEffectDef {
+            id: "GE.ShieldCooldown".into(),
+            duration_policy: DurationPolicy::Duration(4.0),
+            granted_tags: vec![GameplayTag::new("Cooldown.ArcaneShield")],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.spawn_blueprint(EntityBlueprint {
+        name: "HeroKnight".into(),
+        tags: vec!["hero".into(), "gas".into()],
+        transform: Transform {
+            pos: [-0.95, 0.56, 0.15],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::Capsule {
+                radius: 0.34,
+                half_height: 0.36,
+            },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.90,
+            anisotropy: 0.25,
+            jitter: 0.18,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [68, 198, 255],
+            ramp_id: 3,
+            footprint: FootprintShape::HardDisc,
+            opacity: 0.98,
+            color_noise: 0.06,
+            outline_group_id: 2,
+            ..Default::default()
+        }),
+        ability_system: Some(hero_asc),
+        ..Default::default()
+    });
+
+    // 3. Training Dummy (GAS Target + Luau auto-regen behavior script)
+    let mut dummy_asc = AbilitySystemComp::combat_starter(150.0, 0.0, 0.0);
+    dummy_asc.attributes.set_base("Armor", 15.0);
+    dummy_asc.initial_tags.push(GameplayTag::new("Faction.Target"));
+    world.spawn_blueprint(EntityBlueprint {
+        name: "TrainingDummy".into(),
+        tags: vec!["enemy".into(), "gas".into()],
+        transform: Transform {
+            pos: [1.15, 0.58, 0.15],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::Cylinder {
+                radius: 0.36,
+                half_height: 0.52,
+            },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.90,
+            anisotropy: 0.25,
+            jitter: 0.20,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [240, 118, 66],
+            ramp_id: 7,
+            footprint: FootprintShape::Square,
+            opacity: 0.98,
+            color_noise: 0.08,
+            outline_group_id: 3,
+            ..Default::default()
+        }),
+        ability_system: Some(dummy_asc),
+        script: Some(ScriptComp {
+            script_path: "behaviors/training_dummy".into(),
+            enabled: true,
+            params: BTreeMap::from([("regen_threshold".into(), ScriptValue::Number(45.0))]),
+        }),
+        ..Default::default()
+    });
+
+    // 4. Interactive MPM Elastic Jelly Cube (launched by Gravity Slam shockwave!)
+    world.spawn_blueprint(EntityBlueprint {
+        name: "ArenaJelly".into(),
+        tags: vec!["mpm".into(), "elastic".into()],
+        transform: Transform {
+            pos: [0.10, 0.72, -0.95],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundBox {
+                half_extents: [0.36, 0.36, 0.36],
+                radius: 0.05,
+            },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.90,
+            anisotropy: 0.25,
+            jitter: 0.18,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [246, 117, 155],
+            ramp_id: 5,
+            footprint: FootprintShape::HardDisc,
+            opacity: 0.98,
+            color_noise: 0.06,
+            outline_group_id: 4,
+            ..Default::default()
+        }),
+        mpm_body: Some(MpmBodyComp {
+            material: MpmMaterialKind::Elastic,
+            youngs_modulus: 900.0,
+            poissons_ratio: 0.30,
+            density: 1.0,
+            fill_interior: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 5. Interactive MPM Dynamic Rigid Crate
+    world.spawn_blueprint(EntityBlueprint {
+        name: "ArenaCrate".into(),
+        tags: vec!["mpm".into(), "rigid".into()],
+        transform: Transform {
+            pos: [0.15, 0.68, 1.10],
+            rot_deg: [0.0, 18.0, 0.0],
+            scale: [1.0; 3],
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundBox {
+                half_extents: [0.34, 0.34, 0.34],
+                radius: 0.04,
+            },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.90,
+            anisotropy: 0.24,
+            jitter: 0.15,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [184, 111, 80],
+            ramp_id: 4,
+            footprint: FootprintShape::Square,
+            opacity: 0.98,
+            color_noise: 0.08,
+            outline_group_id: 5,
+            ..Default::default()
+        }),
+        mpm_body: Some(MpmBodyComp {
+            material: MpmMaterialKind::DynamicRigid,
+            youngs_modulus: 1600.0,
+            poissons_ratio: 0.25,
+            density: 1.35,
+            fill_interior: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 6. Golden Sand Mound
+    world.spawn_blueprint(EntityBlueprint {
+        name: "ArenaSand".into(),
+        tags: vec!["mpm".into(), "sand".into()],
+        transform: Transform {
+            pos: [-0.25, 0.72, 0.90],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::Sphere { radius: 0.36 },
+            op: CsgOp::Union,
+            res_override: None,
+            splat_scale: 0.88,
+            anisotropy: 0.45,
+            jitter: 0.25,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [254, 174, 52],
+            ramp_id: 6,
+            footprint: FootprintShape::Chip,
+            opacity: 0.98,
+            color_noise: 0.10,
+            outline_group_id: 6,
+            ..Default::default()
+        }),
+        mpm_body: Some(MpmBodyComp {
+            material: MpmMaterialKind::Sand,
+            youngs_modulus: 1300.0,
+            poissons_ratio: 0.25,
+            density: 1.4,
+            friction_angle_deg: 36.0,
+            fill_interior: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 7. SunLight
+    world.spawn_blueprint(EntityBlueprint {
+        name: "SunLight".into(),
+        tags: vec!["light".into(), "sun".into()],
+        transform: Transform {
+            pos: [2.8, 3.8, 2.2],
+            rot_deg: [-44.0, 36.0, 0.0],
+            scale: [1.0; 3],
+        },
+        directional_light: Some(DirectionalLightComp {
+            color: [1.0, 0.96, 0.88],
+            intensity: 0.92,
+            ambient: 0.35,
+            enabled: true,
+        }),
+        ..Default::default()
+    });
+
+    // 8. MainCamera
+    world.spawn_blueprint(EntityBlueprint {
+        name: "MainCamera".into(),
+        tags: vec!["camera".into(), "main".into()],
+        transform: Transform {
+            pos: [6.2, 5.4, 6.2],
+            rot_deg: [-33.0, 45.0, 0.0],
+            scale: [1.0; 3],
+        },
+        camera: Some(CameraComp {
+            projection: engine_core::camera::ProjectionMode::Orthographic,
+            fov_y_deg: 38.0,
+            ortho_half_height: 3.1,
+            near: 0.1,
+            far: 150.0,
+            focus_distance: 10.0,
             is_primary: true,
         }),
         ..Default::default()

@@ -127,6 +127,7 @@ impl StudioState {
         match event {
             WindowEvent::CloseRequested => return true,
             WindowEvent::Resized(s) => self.resize(*s),
+            WindowEvent::Focused(false) => self.host.input.clear_all(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(path) => {
                 if let Err(err) = self.host.load_file(&self.gpu.device, &self.gpu.queue, path) {
@@ -158,7 +159,7 @@ impl StudioState {
                             cmd,
                             None,
                         );
-                    } else if *code == KeyCode::KeyR {
+                    } else if !self.host.mode.is_playing() && *code == KeyCode::KeyR {
                         let _ = self.host.execute_command(
                             &self.gpu.device,
                             &self.gpu.queue,

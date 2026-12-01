@@ -1,0 +1,555 @@
+pub mod commands;
+pub mod gas_bridge;
+pub mod reloader;
+pub mod tasks;
+pub mod vm;
+
+pub use commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
+pub use reloader::ScriptHotReloader;
+pub use tasks::{RunningAbilityTask, TaskWaitCondition};
+pub use vm::{LuauRuntime, normalize_module_name};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_ecs::components::{AbilitySystemComp, ScriptComp, ScriptValue, Transform};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_gas::{
+        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent,
+        GameplayTag, ModifierMagnitude, ModifierOp,
+    };
+    use std::collections::{BTreeMap, HashSet};
+
+    #[test]
+    fn luau_sandbox_blocks_unsafe_globals_and_interrupt_catches_infinite_loop() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.set_interrupt_limit(10_000);
+        rt.register_inline_module(
+            "test/sandbox_probe",
+            r#"
+            local M = {}
+            function M.on_init(ctx)
+                if io ~= nil or os ~= nil or dofile ~= nil then
+                    error("sandbox escaped!")
+                end
+                ctx.log("sandbox_ok")
+            end
+            return M
+            "#,
+        );
+        rt.register_inline_module(
+            "test/infinite_loop",
+            r#"
+            local M = {}
+            function M.on_init(ctx)
+                while true do end
+            end
+            return M
+            "#,
+        );
+
+        assert!(normalize_module_name("../secret").is_err());
+        assert!(normalize_module_name("C:/Windows/win.ini").is_err());
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(EntityBlueprint {
+            name: "SafeActor".into(),
+            script: Some(ScriptComp {
+                script_path: "test/sandbox_probe".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "RunawayActor".into(),
+            script: Some(ScriptComp {
+                script_path: "test/infinite_loop".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.0, &HashSet::new(), &HashSet::new());
+        assert!(out.logs.iter().any(|l| l.message == "sandbox_ok"));
+        assert!(
+            out.logs
+                .iter()
+                .any(|l| l.level == ScriptLogLevel::Error && l.message.contains("budget exceeded")),
+            "Infinite loop must be caught cleanly by set_interrupt watchdog, logs={:?}",
+            out.logs
+        );
+    }
+
+    #[test]
+    fn luau_ability_coroutine_wait_delay_commit_and_mpm_impulse() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.register_inline_module(
+            "abilities/test_slam",
+            r#"
+            local Ability = {}
+            function Ability.on_activate(ctx)
+                ctx.cue("Cue.Charge", { pos = ctx.world.get_pos(ctx.owner) })
+                ctx.task.wait_delay(0.25)
+                local ok = ctx.commit_ability()
+                if not ok then return end
+                local p = ctx.world.get_pos(ctx.owner)
+                ctx.physics.apply_impulse(p, { 0, 7.5, 0 }, 3.0)
+                local hits = ctx.world.query_radius(p, 3.0, ctx.owner)
+                for _, tid in ipairs(hits) do
+                    ctx.gas.apply_effect(tid, {
+                        id = "GE.SlamHit",
+                        policy = "Instant",
+                        modifiers = {
+                            { attr = "Health", op = "Add", source_attr = "AttackPower", coeff = -1.5, bias = -5.0 },
+                        },
+                    })
+                    ctx.gas.apply_effect(tid, {
+                        id = "GE.SlamStun",
+                        duration = 1.5,
+                        granted_tags = { "State.Debuff.Stun" },
+                    })
+                end
+            end
+            function Ability.on_end(ctx, cancelled)
+                ctx.log("slam_end:" .. tostring(cancelled))
+            end
+            return Ability
+            "#,
+        );
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut hero_asc = AbilitySystemComp::combat_starter(100.0, 60.0, 20.0);
+        hero_asc.grant_ability(AbilityDef {
+            id: "Ability.TestSlam".into(),
+            script_module: Some("abilities/test_slam".into()),
+            ability_tags: vec![GameplayTag::new("Ability.Combat.Slam")],
+            activation_owned_tags: vec![GameplayTag::new("State.Action.Channeling")],
+            activation_blocked_tags: vec![
+                GameplayTag::new("State.Debuff.Stun"),
+                GameplayTag::new("Cooldown.TestSlam"),
+            ],
+            cost_effect: Some(GameplayEffectDef {
+                id: "GE.SlamCost".into(),
+                duration_policy: DurationPolicy::Instant,
+                modifiers: vec![GameplayEffectModifier {
+                    attribute: "Mana".into(),
+                    op: ModifierOp::Add,
+                    magnitude: ModifierMagnitude::ScalableFloat { value: -25.0 },
+                }],
+                ..Default::default()
+            }),
+            cooldown_effect: Some(GameplayEffectDef {
+                id: "GE.SlamCD".into(),
+                duration_policy: DurationPolicy::Duration(3.0),
+                granted_tags: vec![GameplayTag::new("Cooldown.TestSlam")],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let hero = world.spawn_blueprint(EntityBlueprint {
+            name: "Hero".into(),
+            transform: Transform {
+                pos: [0.0, 0.5, 0.0],
+                ..Default::default()
+            },
+            ability_system: Some(hero_asc),
+            ..Default::default()
+        });
+        let dummy = world.spawn_blueprint(EntityBlueprint {
+            name: "Dummy".into(),
+            transform: Transform {
+                pos: [1.5, 0.5, 0.0],
+                ..Default::default()
+            },
+            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
+            ..Default::default()
+        });
+
+        // Activate -> yields on wait_delay(0.25), Mana NOT yet spent, Channeling tag IS active!
+        let (_, _) = rt
+            .try_activate_ability(&mut world, hero, "Ability.TestSlam", None, 0.0)
+            .expect("activate");
+        assert_eq!(rt.running_task_count(), 1);
+        {
+            let asc = world.ecs.get::<&AbilitySystemComp>(world.hecs_entity(hero).unwrap()).unwrap();
+            assert!(asc.has_tag(&GameplayTag::new("State.Action.Channeling")));
+            assert!((asc.attributes.get_base("Mana").unwrap() - 60.0).abs() < 1e-4);
+        }
+
+        // Step 10 frames (0.166s < 0.25s) -> still channeling
+        for i in 0..10 {
+            let out = rt.step_tick(&mut world, 1.0 / 60.0, i as f32 / 60.0, &HashSet::new(), &HashSet::new());
+            assert!(out.impulses.is_empty());
+        }
+        assert_eq!(rt.running_task_count(), 1);
+
+        // Step 10 more frames (total 0.333s > 0.25s) -> coroutine resumes, commits cost/CD, fires impulse & damages Dummy!
+        let mut total_impulses = 0;
+        let mut saw_end = false;
+        for i in 10..20 {
+            let out = rt.step_tick(&mut world, 1.0 / 60.0, i as f32 / 60.0, &HashSet::new(), &HashSet::new());
+            total_impulses += out.impulses.len();
+            if out.logs.iter().any(|l| l.message == "slam_end:false") {
+                saw_end = true;
+            }
+        }
+        assert_eq!(rt.running_task_count(), 0);
+        assert_eq!(total_impulses, 1);
+        assert!(saw_end);
+
+        // Verify Hero spent 25 Mana (60 -> 35), lost Channeling tag, and entered Cooldown.TestSlam
+        {
+            let asc = world.ecs.get::<&AbilitySystemComp>(world.hecs_entity(hero).unwrap()).unwrap();
+            assert!(!asc.has_tag(&GameplayTag::new("State.Action.Channeling")));
+            assert!(asc.has_tag(&GameplayTag::new("Cooldown.TestSlam")));
+            assert!((asc.attributes.get_base("Mana").unwrap() - 35.0).abs() < 1e-3);
+        }
+        // Verify Dummy took -1.5 * 20 - 5 = -35 damage (100 -> 65) and got Stunned!
+        {
+            let asc = world.ecs.get::<&AbilitySystemComp>(world.hecs_entity(dummy).unwrap()).unwrap();
+            assert!((asc.attributes.get_base("Health").unwrap() - 65.0).abs() < 1e-3);
+            assert!(asc.has_tag(&GameplayTag::new("State.Debuff.Stun")));
+        }
+    }
+
+    #[test]
+    fn luau_ability_coroutine_cancelled_by_stun_runs_on_end_cancelled() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.register_inline_module(
+            "abilities/channel_spell",
+            r#"
+            local Ability = {}
+            function Ability.on_activate(ctx)
+                ctx.task.wait_delay(2.0)
+                ctx.log("should_not_reach")
+            end
+            function Ability.on_end(ctx, cancelled)
+                ctx.log("ended_cancelled=" .. tostring(cancelled))
+            end
+            return Ability
+            "#,
+        );
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
+        asc.grant_ability(AbilityDef {
+            id: "Ability.Channel".into(),
+            script_module: Some("abilities/channel_spell".into()),
+            activation_owned_tags: vec![GameplayTag::new("State.Action.Channeling")],
+            activation_blocked_tags: vec![GameplayTag::new("State.Debuff.Stun")],
+            ..Default::default()
+        });
+        let hero = world.spawn_blueprint(EntityBlueprint {
+            name: "Caster".into(),
+            ability_system: Some(asc),
+            ..Default::default()
+        });
+
+        rt.try_activate_ability(&mut world, hero, "Ability.Channel", None, 0.0)
+            .expect("activate");
+        assert_eq!(rt.running_task_count(), 1);
+
+        // Apply Stun externally -> next tick must cancel the coroutine & call on_end(ctx, true)!
+        {
+            let mut a = world.ecs.get::<&mut AbilitySystemComp>(world.hecs_entity(hero).unwrap()).unwrap();
+            a.add_loose_tag(&GameplayTag::new("State.Debuff.Stun"));
+        }
+        let out = rt.step_tick(&mut world, 0.05, 0.05, &HashSet::new(), &HashSet::new());
+        assert_eq!(rt.running_task_count(), 0);
+        assert!(out.logs.iter().any(|l| l.message == "ended_cancelled=true"));
+        assert!(!out.logs.iter().any(|l| l.message == "should_not_reach"));
+        let a = world.ecs.get::<&AbilitySystemComp>(world.hecs_entity(hero).unwrap()).unwrap();
+        assert!(!a.has_tag(&GameplayTag::new("State.Action.Channeling")));
+    }
+
+    #[test]
+    fn luau_wait_event_and_custom_execution_calc_and_script_params() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime::new");
+        rt.register_inline_module(
+            "calcs/damage_calc",
+            r#"
+            local M = {}
+            function M.armor_mitigated(src, dst, sbc)
+                local raw = (src.AttackPower or 10) * (sbc["Data.Scale"] or 1.0)
+                local armor = dst.Armor or 0
+                local mitigated = raw * (100.0 / (100.0 + armor))
+                return -mitigated
+            end
+            return M
+            "#,
+        );
+        rt.register_inline_module(
+            "abilities/combo_wait",
+            r#"
+            local A = {}
+            function A.on_activate(ctx)
+                local ev = ctx.task.wait_event("Event.Combo.Confirm")
+                ctx.log("combo_mag=" .. tostring(ev.magnitude))
+            end
+            return A
+            "#,
+        );
+        rt.register_inline_module(
+            "behaviors/mover",
+            r#"
+            local B = {}
+            function B.on_tick(ctx, dt)
+                local spd = ctx.params.speed or 1.0
+                ctx.world.translate(ctx.owner, { spd * dt, 0, 0 })
+            end
+            return B
+            "#,
+        );
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut hero_asc = AbilitySystemComp::combat_starter(100.0, 50.0, 40.0);
+        hero_asc.grant_ability(AbilityDef {
+            id: "Ability.Combo".into(),
+            script_module: Some("abilities/combo_wait".into()),
+            ..Default::default()
+        });
+        let hero = world.spawn_blueprint(EntityBlueprint {
+            name: "Hero".into(),
+            ability_system: Some(hero_asc),
+            script: Some(ScriptComp {
+                script_path: "behaviors/mover".into(),
+                enabled: true,
+                params: BTreeMap::from([("speed".into(), ScriptValue::Number(2.0))]),
+            }),
+            ..Default::default()
+        });
+        let mut boss_asc = AbilitySystemComp::combat_starter(200.0, 0.0, 0.0);
+        boss_asc.attributes.set_base("Armor", 100.0); // 50% mitigation!
+        let boss = world.spawn_blueprint(EntityBlueprint {
+            name: "Boss".into(),
+            ability_system: Some(boss_asc),
+            ..Default::default()
+        });
+
+        // 1. Custom ExecutionCalculation: AttackPower=40 * Scale=2.0 = 80, Armor=100 -> -40 HP (200 -> 160)
+        let ge = GameplayEffectDef {
+            id: "GE.MitigatedHit".into(),
+            duration_policy: DurationPolicy::Instant,
+            modifiers: vec![GameplayEffectModifier {
+                attribute: "Health".into(),
+                op: ModifierOp::Add,
+                magnitude: ModifierMagnitude::CustomCalc {
+                    function_name: "calcs/damage_calc:armor_mitigated".into(),
+                    fallback: -1.0,
+                },
+            }],
+            ..Default::default()
+        };
+        let mut sbc = BTreeMap::new();
+        sbc.insert("Data.Scale".to_string(), 2.0);
+        rt.apply_effect_with_custom_calc(&mut world, hero, boss, ge, sbc)
+            .expect("custom calc apply");
+        {
+            let ba = world.ecs.get::<&AbilitySystemComp>(world.hecs_entity(boss).unwrap()).unwrap();
+            assert!((ba.attributes.get_base("Health").unwrap() - 160.0).abs() < 1e-3);
+        }
+
+        // 2. Coroutine wait_event + ScriptComp on_tick movement
+        rt.try_activate_ability(&mut world, hero, "Ability.Combo", None, 0.0)
+            .expect("combo activate");
+        rt.send_gameplay_event(GameplayEvent {
+            tag: GameplayTag::new("Event.Combo.Confirm"),
+            instigator: hero.0,
+            target: hero.0,
+            magnitude: 3.5,
+            payload: serde_json::json!({ "hit": 2 }),
+        });
+        let out = rt.step_tick(&mut world, 0.5, 0.5, &HashSet::new(), &HashSet::new());
+        assert_eq!(rt.running_task_count(), 0);
+        assert!(out.logs.iter().any(|l| l.message == "combo_mag=3.5"));
+        let tr = world.ecs.get::<&Transform>(world.hecs_entity(hero).unwrap()).unwrap();
+        assert!((tr.pos[0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn luau_disk_hot_reload_and_require_and_syntax_check() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codeclaw_luau_hotreload_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("behaviors")).unwrap();
+        std::fs::create_dir_all(tmp.join("lib")).unwrap();
+
+        std::fs::write(
+            tmp.join("lib/helper.luau"),
+            "return { mult = function(x) return x * 3 end }\n",
+        )
+        .unwrap();
+        let mod_file = tmp.join("behaviors/ticker.luau");
+        std::fs::write(
+            &mod_file,
+            r#"
+            local helper = require("lib/helper")
+            local M = {}
+            function M.on_tick(ctx, dt)
+                ctx.log("v1:" .. tostring(helper.mult(2)))
+            end
+            return M
+            "#,
+        )
+        .unwrap();
+
+        let mut rt = LuauRuntime::new(&tmp).expect("LuauRuntime");
+        assert!(rt.check_syntax("local x: number = 1 return x", "ok").is_ok());
+        assert!(rt.check_syntax("function broken(", "bad").is_err());
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(EntityBlueprint {
+            name: "Ticker".into(),
+            script: Some(ScriptComp {
+                script_path: "behaviors/ticker".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+
+        let out1 = rt.step_tick(&mut world, 0.016, 0.0, &HashSet::new(), &HashSet::new());
+        assert!(out1.logs.iter().any(|l| l.message == "v1:6"));
+
+        // Modify disk file & reload_module -> v2 runs immediately!
+        std::fs::write(
+            &mod_file,
+            r#"
+            local M = {}
+            function M.on_tick(ctx, dt)
+                ctx.log("v2:reloaded")
+            end
+            return M
+            "#,
+        )
+        .unwrap();
+        rt.reload_module("behaviors/ticker").expect("reload");
+        let out2 = rt.step_tick(&mut world, 0.016, 0.016, &HashSet::new(), &HashSet::new());
+        assert!(out2.logs.iter().any(|l| l.message == "v2:reloaded"));
+
+        // Verify hot-reloading a `require()`d helper module invalidates dependent callers!
+        std::fs::write(
+            &mod_file,
+            r#"
+            local helper = require("lib/helper")
+            local M = {}
+            function M.on_tick(ctx, dt)
+                ctx.log("helper_val:" .. tostring(helper.mult(2)))
+            end
+            return M
+            "#,
+        )
+        .unwrap();
+        rt.reload_module("behaviors/ticker").expect("reload ticker");
+        let out3 = rt.step_tick(&mut world, 0.016, 0.032, &HashSet::new(), &HashSet::new());
+        assert!(out3.logs.iter().any(|l| l.message == "helper_val:6"));
+
+        std::fs::write(
+            tmp.join("lib/helper.luau"),
+            "return { mult = function(x) return x * 10 end }\n",
+        )
+        .unwrap();
+        rt.reload_module("lib/helper").expect("reload helper");
+        let out4 = rt.step_tick(&mut world, 0.016, 0.048, &HashSet::new(), &HashSet::new());
+        assert!(
+            out4.logs.iter().any(|l| l.message == "helper_val:20"),
+            "Dependent caller must pick up reloaded helper! logs={:?}",
+            out4.logs
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn multi_entity_handle_isolation_fresh_sim_time_causal_on_end_and_wait_tag() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime");
+        rt.register_inline_module(
+            "abilities/multi_test",
+            r#"
+            local A = {}
+            function A.on_activate(ctx)
+                local t0 = ctx.sim_time
+                ctx.task.wait_tag_added(ctx.owner, "State.Ready")
+                local t1 = ctx.sim_time
+                ctx.gas.add_tag(ctx.owner, "State.PostActivate")
+                ctx.log(string.format("resumed:%.2f->%.2f", t0, t1))
+            end
+            function A.on_end(ctx, cancelled)
+                local saw_tag = ctx.gas.has_tag(ctx.owner, "State.PostActivate")
+                ctx.log("end:" .. tostring(cancelled) .. ":saw_post=" .. tostring(saw_tag))
+            end
+            return A
+            "#,
+        );
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let make_asc = || {
+            let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
+            asc.grant_ability(AbilityDef {
+                id: "Ability.Multi".into(),
+                script_module: Some("abilities/multi_test".into()),
+                ability_tags: vec![GameplayTag::new("Ability.Test")],
+                activation_blocked_tags: vec![GameplayTag::new("State.Debuff.Stun")],
+                ..Default::default()
+            });
+            asc
+        };
+        let ent_a = world.spawn_blueprint(EntityBlueprint {
+            name: "ActorA".into(),
+            ability_system: Some(make_asc()),
+            ..Default::default()
+        });
+        let ent_b = world.spawn_blueprint(EntityBlueprint {
+            name: "ActorB".into(),
+            ability_system: Some(make_asc()),
+            ..Default::default()
+        });
+
+        // Both actors get handle=1 on their own ASC!
+        let (h_a, _) = rt
+            .try_activate_ability(&mut world, ent_a, "Ability.Multi", None, 1.0)
+            .unwrap();
+        let (h_b, _) = rt
+            .try_activate_ability(&mut world, ent_b, "Ability.Multi", None, 1.0)
+            .unwrap();
+        assert_eq!(h_a, 1);
+        assert_eq!(h_b, 1);
+        assert_eq!(rt.running_task_count(), 2);
+
+        // Cancel ActorA ONLY -> ActorB's coroutine (also handle=1!) MUST remain alive!
+        let (cancelled_cnt, _) = rt.cancel_abilities_with_tags(
+            &mut world,
+            ent_a,
+            &[GameplayTag::new("Ability.Test")],
+            1.5,
+        );
+        assert_eq!(cancelled_cnt, 1);
+        assert_eq!(rt.running_task_count(), 1);
+
+        // Add State.Ready to ActorB at sim_time=2.50 -> ActorB resumes with fresh sim_time=2.50
+        // and its on_end observes State.PostActivate set by on_activate!
+        {
+            let mut asc_b = world
+                .ecs
+                .get::<&mut AbilitySystemComp>(world.hecs_entity(ent_b).unwrap())
+                .unwrap();
+            asc_b.add_loose_tag(&GameplayTag::new("State.Ready"));
+        }
+        let out = rt.step_tick(&mut world, 0.25, 2.50, &HashSet::new(), &HashSet::new());
+        assert_eq!(rt.running_task_count(), 0);
+        assert!(
+            out.logs.iter().any(|l| l.message == "resumed:1.00->2.50"),
+            "Expected fresh sim_time across coroutine yield, logs={:?}",
+            out.logs
+        );
+        assert!(
+            out.logs.iter().any(|l| l.message == "end:false:saw_post=true"),
+            "Expected on_end to observe on_activate commands causally, logs={:?}",
+            out.logs
+        );
+    }
+}

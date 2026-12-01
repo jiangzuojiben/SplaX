@@ -5,9 +5,11 @@ use engine_core::render_settings::{
 };
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_scene::scene_doc::SceneDoc;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -202,6 +204,38 @@ pub enum EngineCommand {
     SetSimControl { control: SimControl },
     StepSim { frames: u32, dt: Option<f32> },
     ApplyImpulse { pos: [f32; 3], impulse: [f32; 3], radius: f32 },
+    GasActivateAbility {
+        entity: EntityId,
+        ability_id: String,
+        #[serde(default)]
+        target: Option<EntityId>,
+    },
+    GasCancelAbilities {
+        entity: EntityId,
+        tags: Vec<GameplayTag>,
+    },
+    GasApplyEffect {
+        source: EntityId,
+        target: EntityId,
+        effect: GameplayEffectDef,
+        #[serde(default)]
+        set_by_caller: BTreeMap<String, f32>,
+    },
+    GasAddTag {
+        entity: EntityId,
+        tag: GameplayTag,
+    },
+    GasRemoveTag {
+        entity: EntityId,
+        tag: GameplayTag,
+    },
+    GasSendEvent {
+        event: GameplayEvent,
+    },
+    ScriptReload {
+        #[serde(default)]
+        module: Option<String>,
+    },
     Undo { steps: usize },
     Redo { steps: usize },
     Checkpoint { name: String },
@@ -225,6 +259,11 @@ pub enum EngineQuery {
     HistoryList,
     SchemaDump { target: String },
     RuntimeMetrics,
+    GasInspect { entity: EntityId },
+    ScriptLogs {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

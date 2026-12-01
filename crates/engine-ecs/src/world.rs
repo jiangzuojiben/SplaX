@@ -64,6 +64,10 @@ pub struct EntityBlueprint {
     pub directional_light: Option<DirectionalLightComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ability_system: Option<AbilitySystemComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script: Option<ScriptComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -90,6 +94,8 @@ impl Default for EntityBlueprint {
             force_field: None,
             directional_light: None,
             camera: None,
+            ability_system: None,
+            script: None,
             components: Vec::new(),
         }
     }
@@ -114,6 +120,8 @@ pub struct EntityPatch {
     pub force_field: Option<Option<ForceFieldComp>>,
     pub directional_light: Option<Option<DirectionalLightComp>>,
     pub camera: Option<Option<CameraComp>>,
+    pub ability_system: Option<Option<AbilitySystemComp>>,
+    pub script: Option<Option<ScriptComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -239,6 +247,12 @@ impl GameWorld {
         if let Some(cam) = bp.camera {
             let _ = self.ecs.insert_one(e, cam);
         }
+        if let Some(asc) = bp.ability_system {
+            let _ = self.ecs.insert_one(e, asc);
+        }
+        if let Some(sc) = bp.script {
+            let _ = self.ecs.insert_one(e, sc);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -304,6 +318,8 @@ impl GameWorld {
         apply_opt_comp(&mut self.ecs, e, patch.force_field);
         apply_opt_comp(&mut self.ecs, e, patch.directional_light);
         apply_opt_comp(&mut self.ecs, e, patch.camera);
+        apply_opt_comp(&mut self.ecs, e, patch.ability_system);
+        apply_opt_comp(&mut self.ecs, e, patch.script);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -331,6 +347,12 @@ impl GameWorld {
             .ok()
             .map(|c| (*c).clone());
         let camera = self.ecs.get::<&CameraComp>(e).ok().map(|c| (*c).clone());
+        let ability_system = self
+            .ecs
+            .get::<&AbilitySystemComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let script = self.ecs.get::<&ScriptComp>(e).ok().map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -350,6 +372,8 @@ impl GameWorld {
             force_field,
             directional_light,
             camera,
+            ability_system,
+            script,
             components: Vec::new(),
         })
     }
@@ -470,6 +494,12 @@ impl GameWorld {
         }
         if bp.camera.is_some() {
             components.push("Camera".to_string());
+        }
+        if bp.ability_system.is_some() {
+            components.push("AbilitySystem".to_string());
+        }
+        if bp.script.is_some() {
+            components.push("Script".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -666,7 +696,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 11);
+        assert_eq!(COMPONENT_REGISTRY.len(), 13);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);
@@ -711,5 +741,54 @@ mod tests {
             .patch_entity(id, EntityPatch::remove_component(ComponentKind::Camera))
             .unwrap();
         assert!(world.export_blueprint(id).unwrap().camera.is_none());
+    }
+
+    #[test]
+    fn ability_system_snapshot_isolation_and_serde_strips_runtime_state() {
+        use engine_gas::{DurationPolicy, GameplayEffectDef, GameplayTag};
+        use std::collections::BTreeMap;
+
+        let mut edit_world = GameWorld::new(SceneMeta::default());
+        let hero = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "Hero".into(),
+            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 50.0, 20.0)),
+            script: Some(ScriptComp::default()),
+            ..Default::default()
+        });
+
+        let play_world = edit_world.clone_snapshot();
+        {
+            let e = play_world.hecs_entity(hero).unwrap();
+            let mut asc = play_world.ecs.get::<&mut AbilitySystemComp>(e).unwrap();
+            asc.add_loose_tag(&GameplayTag::new("State.Debuff.Stun"));
+            asc.apply_effect(
+                GameplayEffectDef {
+                    id: "GE.TempBuff".into(),
+                    duration_policy: DurationPolicy::Duration(5.0),
+                    granted_tags: vec![GameplayTag::new("State.Buff.Haste")],
+                    ..Default::default()
+                },
+                hero.0,
+                hero.0,
+                None,
+                BTreeMap::new(),
+                &[],
+            );
+            assert!(asc.has_tag(&GameplayTag::new("State.Debuff.Stun")));
+            assert_eq!(asc.active_effects.len(), 1);
+        }
+
+        // Authoritative Edit world must remain completely untouched
+        let edit_asc = edit_world.export_blueprint(hero).unwrap().ability_system.unwrap();
+        assert!(!edit_asc.has_tag(&GameplayTag::new("State.Debuff.Stun")));
+        assert!(edit_asc.active_effects.is_empty());
+
+        // Serializing a blueprint with live Play state strips transient runtime fields via #[serde(skip)]
+        let play_bp = play_world.export_blueprint(hero).unwrap();
+        let json = serde_json::to_string(&play_bp).unwrap();
+        let rt: EntityBlueprint = serde_json::from_str(&json).unwrap();
+        let rt_asc = rt.ability_system.unwrap();
+        assert!(rt_asc.active_effects.is_empty());
+        assert!(rt_asc.active_abilities.is_empty());
     }
 }

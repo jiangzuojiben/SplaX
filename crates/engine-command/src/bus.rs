@@ -4,20 +4,50 @@ use engine_core::camera::OrbitCamera;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
 use engine_core::render_settings::RenderSettings;
-use engine_ecs::components::EntityId;
+use engine_ecs::components::{AbilitySystemComp, EntityId};
 use engine_ecs::world::GameWorld;
+use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, builtin_world_by_name};
 use engine_scene::spatial::{eval_world_sdf, query_splats_aabb, raycast_world_sdf};
 use engine_splat::types::WorldBuffer;
 use glam::Vec3;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
-/// Pending simulation/physics command forwarded to `engine-runtime` / `engine-physics-mpm`.
+/// Pending simulation/physics/GAS/script command forwarded to `engine-runtime`.
 #[derive(Clone, Debug)]
 pub enum RuntimeHook {
     SetSimControl(SimControl),
     StepSim { frames: u32, dt: Option<f32> },
     ApplyImpulse { pos: [f32; 3], impulse: [f32; 3], radius: f32 },
+    GasActivateAbility {
+        entity: EntityId,
+        ability_id: String,
+        target: Option<EntityId>,
+    },
+    GasCancelAbilities {
+        entity: EntityId,
+        tags: Vec<GameplayTag>,
+    },
+    GasApplyEffect {
+        source: EntityId,
+        target: EntityId,
+        effect: GameplayEffectDef,
+        set_by_caller: BTreeMap<String, f32>,
+    },
+    GasAddTag {
+        entity: EntityId,
+        tag: GameplayTag,
+    },
+    GasRemoveTag {
+        entity: EntityId,
+        tag: GameplayTag,
+    },
+    GasSendEvent {
+        event: GameplayEvent,
+    },
+    ScriptReload {
+        module: Option<String>,
+    },
 }
 
 /// Authoritative engine document state mutated exclusively through `CommandBus`.
@@ -695,6 +725,19 @@ impl CommandBus {
                 "entities": state.world.entity_count(),
                 "pixel_scale": state.settings.pixel_scale,
             })),
+            EngineQuery::GasInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let asc = state
+                    .world
+                    .ecs
+                    .get::<&AbilitySystemComp>(e)
+                    .map_err(|_| format!("Entity {} has no AbilitySystemComp", entity.0))?;
+                serde_json::to_value(asc.inspect_snapshot()).map_err(|e| e.to_string())
+            }
+            EngineQuery::ScriptLogs { .. } => Ok(serde_json::json!([])),
         }
     }
 }
@@ -777,9 +820,21 @@ fn apply_single_command(
                 || patch.mpm_body.is_some()
                 || patch.force_field.is_some()
                 || (patch.material.is_some() && !is_external);
+            let render_instance_changed = patch.transform.is_some()
+                || patch.active.is_some()
+                || patch.parent.is_some()
+                || (patch.material.is_some() && is_external);
+            let gameplay_only_patch = !geometry_or_physics_changed
+                && !render_instance_changed
+                && patch.directional_light.is_none()
+                && patch.camera.is_none()
+                && (patch.ability_system.is_some() || patch.script.is_some());
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
-            let dirty = if !geometry_or_physics_changed
+            let dirty = if gameplay_only_patch {
+                // Pure AbilitySystem / Script edit: ZERO rebake, ZERO GPU upload, ZERO MPM reset!
+                DirtyFlags::NONE
+            } else if !geometry_or_physics_changed
                 && is_pure_light_or_cam
                 && !was_csg_child
                 && !is_csg_child
@@ -880,6 +935,67 @@ fn apply_single_command(
             });
             Ok((DirtyFlags::NONE, None, false))
         }
+        EngineCommand::GasActivateAbility {
+            entity,
+            ability_id,
+            target,
+        } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasActivateAbility {
+                    entity,
+                    ability_id,
+                    target,
+                });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::GasCancelAbilities { entity, tags } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasCancelAbilities { entity, tags });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::GasApplyEffect {
+            source,
+            target,
+            effect,
+            set_by_caller,
+        } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasApplyEffect {
+                    source,
+                    target,
+                    effect,
+                    set_by_caller,
+                });
+            Ok((DirtyFlags::NONE, Some(target), false))
+        }
+        EngineCommand::GasAddTag { entity, tag } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasAddTag { entity, tag });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::GasRemoveTag { entity, tag } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasRemoveTag { entity, tag });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::GasSendEvent { event } => {
+            let tid = EntityId(event.target);
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::GasSendEvent { event });
+            Ok((DirtyFlags::NONE, Some(tid), false))
+        }
+        EngineCommand::ScriptReload { module } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::ScriptReload { module });
+            Ok((DirtyFlags::NONE, None, false))
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
@@ -956,6 +1072,10 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit DirectionalLight on #{}", id.0)
             } else if patch.camera.is_some() {
                 format!("Edit Camera on #{}", id.0)
+            } else if patch.ability_system.is_some() {
+                format!("Edit AbilitySystem on #{}", id.0)
+            } else if patch.script.is_some() {
+                format!("Edit Script on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -973,6 +1093,28 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::SetSimControl { control } => format!("Sim {control:?}"),
         EngineCommand::StepSim { frames, .. } => format!("Step Sim ({frames}f)"),
         EngineCommand::ApplyImpulse { .. } => "Apply Physics Impulse".to_string(),
+        EngineCommand::GasActivateAbility {
+            entity, ability_id, ..
+        } => format!("GAS Activate '{ability_id}' on #{}", entity.0),
+        EngineCommand::GasCancelAbilities { entity, .. } => {
+            format!("GAS Cancel Abilities on #{}", entity.0)
+        }
+        EngineCommand::GasApplyEffect { target, effect, .. } => {
+            format!("GAS Apply '{}' -> #{}", effect.id, target.0)
+        }
+        EngineCommand::GasAddTag { entity, tag } => {
+            format!("GAS +Tag '{}' on #{}", tag.0, entity.0)
+        }
+        EngineCommand::GasRemoveTag { entity, tag } => {
+            format!("GAS -Tag '{}' on #{}", tag.0, entity.0)
+        }
+        EngineCommand::GasSendEvent { event } => {
+            format!("GAS Event '{}' -> #{}", event.tag.0, event.target)
+        }
+        EngineCommand::ScriptReload { module } => match module {
+            Some(m) => format!("Script Reload '{m}'"),
+            None => "Script Reload All".to_string(),
+        },
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),
@@ -1210,5 +1352,39 @@ mod tests {
         assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_none());
         assert_eq!(state.ensure_baked_world().splats.len(), splats_before);
         assert_eq!(state.assets.bake_count(), bakes_before);
+    }
+
+    #[test]
+    fn patching_ability_system_or_script_triggers_zero_rebake_and_zero_instance_sync() {
+        use engine_ecs::components::{AbilitySystemComp, ScriptComp};
+        use engine_ecs::world::EntityPatch;
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+        state.dirty.clear();
+
+        // Patch a CSG-child SDF entity with AbilitySystemComp & ScriptComp -> DirtyFlags::NONE!
+        let csg_child_id = state.world.entity_ids()[1];
+        assert!(state.world.has_csg_group_parent(csg_child_id));
+        let (_r, dirty) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: csg_child_id,
+                    patch: EntityPatch {
+                        ability_system: Some(Some(AbilitySystemComp::combat_starter(
+                            100.0, 50.0, 15.0,
+                        ))),
+                        script: Some(Some(ScriptComp::default())),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty, DirtyFlags::NONE);
+        assert!(state.dirty.is_empty());
+        assert_eq!(state.assets.bake_count(), 0);
     }
 }

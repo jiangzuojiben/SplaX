@@ -4,10 +4,13 @@ use crate::builder::{
 };
 use bytemuck::{Pod, Zeroable};
 use engine_assets::asset_server::AssetServer;
+use engine_ecs::components::EntityId;
 use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
 use engine_splat::types::WorldBuffer;
+use glam::Mat4;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 const GRID_RES: u32 = 64;
@@ -356,6 +359,26 @@ impl MpmSolver {
     }
     pub fn collider_count(&self) -> u32 {
         self.num_colliders
+    }
+
+    /// Per-entity GPU instance slot map for the active MPM world (covers static AND MPM entities).
+    pub fn entity_to_instance(&self) -> Option<&HashMap<EntityId, u32>> {
+        self.rest_data.as_ref().map(|d| &d.entity_to_instance)
+    }
+
+    /// True if `id` is simulated by GPU MPM particles (`WORLD_SPACE_LIVE`).
+    pub fn is_mpm_entity(&self, id: EntityId) -> bool {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.mpm_entity_ids.contains(&id))
+            .unwrap_or(false)
+    }
+
+    /// Rest-pose `GlobalTransform` matrix of a static non-MPM entity inside an MPM world.
+    pub fn static_rest_model(&self, id: EntityId) -> Option<Mat4> {
+        self.rest_data
+            .as_ref()
+            .and_then(|d| d.static_rest_models.get(&id).copied())
     }
 
     pub fn clear(&mut self) {

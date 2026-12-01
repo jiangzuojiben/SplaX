@@ -10,10 +10,12 @@ path = "src/main.rs"
 [dependencies]
 engine-core.workspace = true
 engine-splat.workspace = true
+engine-gas.workspace = true
 engine-ecs.workspace = true
 engine-scene.workspace = true
 engine-assets.workspace = true
 engine-command.workspace = true
+engine-script.workspace = true
 engine-gpu.workspace = true
 engine-physics-mpm.workspace = true
 engine-render.workspace = true
