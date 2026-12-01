@@ -6,10 +6,14 @@ use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
 };
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::FootprintShape;
+use engine_core::render_settings::{
+    BloomSpace, ExposureMode, FootprintShape, GiTier, ShadowFilterMode, StylizationPipelineMode,
+    TonemapperKind, WorkingColorSpace,
+};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, ProceduralSdfComp, Transform,
+    ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, PointLightComp,
+    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
@@ -833,7 +837,7 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
-            if ui.button("+ Light").clicked() {
+            if ui.button("+ Sun").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
@@ -845,6 +849,72 @@ impl StudioTabViewer<'_> {
                                 scale: [1.0; 3],
                             },
                             directional_light: Some(DirectionalLightComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Point").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "PointLight".into(),
+                            tags: vec!["light".into(), "point".into()],
+                            transform: Transform {
+                                pos: [0.0, 2.2, 0.0],
+                                ..Default::default()
+                            },
+                            point_light: Some(PointLightComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Spot").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "SpotLight".into(),
+                            tags: vec!["light".into(), "spot".into()],
+                            transform: Transform {
+                                pos: [-1.8, 3.2, 1.8],
+                                rot_deg: [-55.0, -35.0, 0.0],
+                                scale: [1.0; 3],
+                            },
+                            spot_light: Some(SpotLightComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Rect").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "RectLight".into(),
+                            tags: vec!["light".into(), "rect".into()],
+                            transform: Transform {
+                                pos: [0.0, 2.8, 2.0],
+                                rot_deg: [-35.0, 0.0, 0.0],
+                                scale: [1.0; 3],
+                            },
+                            rect_light: Some(RectLightComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Sky").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "SkyLight".into(),
+                            tags: vec!["light".into(), "sky".into()],
+                            sky_light: Some(SkyLightComp::default()),
                             ..Default::default()
                         },
                     },
@@ -1295,6 +1365,7 @@ impl StudioTabViewer<'_> {
                                                 intensity: 0.92,
                                                 ambient: 0.36,
                                                 enabled: true,
+                                                ..Default::default()
                                             }),
                                             ..Default::default()
                                         },
@@ -1304,6 +1375,293 @@ impl StudioTabViewer<'_> {
                                 self.out.focus_tab = Some(EditorTab::Inspector);
                             }
                         }
+                    });
+
+                egui::CollapsingHeader::new("Pipeline Mode & 1-Click Presets")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let mut pm_changed = false;
+                        egui::ComboBox::from_label("Pipeline Mode")
+                            .selected_text(s.pipeline_mode.label())
+                            .show_ui(ui, |ui| {
+                                for m in StylizationPipelineMode::ALL {
+                                    pm_changed |= ui
+                                        .selectable_value(&mut s.pipeline_mode, m, m.label())
+                                        .changed();
+                                }
+                            });
+                        if pm_changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        pipeline_mode: Some(s.pipeline_mode),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+                        ui.horizontal_wrapped(|ui| {
+                            for (label, id) in [
+                                ("Stylized PBR Pixel", "stylized_pbr_pixel"),
+                                ("HD-2D PBR", "hd2d_pbr"),
+                                ("True-Color 3DGS PBR", "true_color_pbr"),
+                            ] {
+                                if ui.small_button(label).clicked() {
+                                    self.out.commands.push((
+                                        EngineCommand::SetRenderSettings {
+                                            patch: RenderSettingsPatch {
+                                                style_preset: Some(id.to_string()),
+                                                ..Default::default()
+                                            },
+                                        },
+                                        None,
+                                    ));
+                                }
+                            }
+                        });
+                    });
+
+                egui::CollapsingHeader::new("Shadows, Hybrid AO & Multi-Tier GI")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut l = s.lighting.clone();
+                        let mut changed = false;
+                        changed |= ui.checkbox(&mut l.shadows_enabled, "3DGS Shadows").changed();
+                        egui::ComboBox::from_label("Shadow Filter")
+                            .selected_text(l.shadow_filter.label())
+                            .show_ui(ui, |ui| {
+                                for sf in ShadowFilterMode::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut l.shadow_filter, sf, sf.label())
+                                        .changed();
+                                }
+                            });
+                        changed |= ui
+                            .checkbox(&mut l.contact_shadows, "Screen-Space Contact Shadows")
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut l.voxel_soft_shadow_strength, 0.0..=1.0)
+                                    .text("Voxel Soft Shadow"),
+                            )
+                            .changed();
+                        ui.separator();
+                        changed |= ui.checkbox(&mut l.ao_enabled, "Hybrid AO (Voxel + GTAO)").changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut l.gtao_radius, 0.1..=2.5).text("GTAO Radius"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut l.gtao_intensity, 0.0..=2.0).text("GTAO Int"))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut l.voxel_ao_intensity, 0.0..=2.0)
+                                    .text("Voxel AO Int"),
+                            )
+                            .changed();
+                        ui.separator();
+                        egui::ComboBox::from_label("GI Tier")
+                            .selected_text(l.gi_tier.label())
+                            .show_ui(ui, |ui| {
+                                for gt in GiTier::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut l.gi_tier, gt, gt.label())
+                                        .changed();
+                                }
+                            });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut l.surfel_gi_intensity, 0.0..=2.5)
+                                    .text("Surfel VCT GI"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut l.ssgi_intensity, 0.0..=2.5).text("Hi-Z SSGI"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut l.ssr_intensity, 0.0..=2.0).text("Hi-Z SSR"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut l.sky_intensity, 0.0..=2.5).text("Sky IBL"))
+                            .changed();
+                        if changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        lighting: Some(l),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:lighting".into()),
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("Color Management (UE 5.9 32^3 LUT)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut c = s.color.clone();
+                        let mut changed = false;
+                        egui::ComboBox::from_label("Working Space")
+                            .selected_text(c.working_space.label())
+                            .show_ui(ui, |ui| {
+                                for ws in WorkingColorSpace::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut c.working_space, ws, ws.label())
+                                        .changed();
+                                }
+                            });
+                        egui::ComboBox::from_label("Tonemapper")
+                            .selected_text(c.tonemapper.label())
+                            .show_ui(ui, |ui| {
+                                for tm in TonemapperKind::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut c.tonemapper, tm, tm.label())
+                                        .changed();
+                                }
+                            });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut c.white_temp_k, 2500.0..=11000.0)
+                                    .text("Temp (K)"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut c.white_tint, -1.0..=1.0).text("Tint"))
+                            .changed();
+                        if c.tonemapper == TonemapperKind::AcesFilmic {
+                            changed |= ui
+                                .add(egui::Slider::new(&mut c.film.slope, 0.4..=1.4).text("Film Slope"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut c.film.toe, 0.2..=0.9).text("Film Toe"))
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut c.film.shoulder, 0.1..=0.6)
+                                        .text("Film Shoulder"),
+                                )
+                                .changed();
+                        }
+                        if changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        color: Some(c),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:color".into()),
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("Post-Processing (EV100 & Bloom)")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let mut p = s.post.clone();
+                        let mut changed = false;
+                        egui::ComboBox::from_label("Exposure")
+                            .selected_text(p.exposure_mode.label())
+                            .show_ui(ui, |ui| {
+                                for em in ExposureMode::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut p.exposure_mode, em, em.label())
+                                        .changed();
+                                }
+                            });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut p.exposure_ev100, -4.0..=4.0)
+                                    .text("EV100 Comp"),
+                            )
+                            .changed();
+                        ui.separator();
+                        changed |= ui.checkbox(&mut p.bloom_enabled, "Karis Dual-Filter Bloom").changed();
+                        if p.bloom_enabled {
+                            egui::ComboBox::from_label("Bloom Space")
+                                .selected_text(p.bloom_space.label())
+                                .show_ui(ui, |ui| {
+                                    for bs in BloomSpace::ALL {
+                                        changed |= ui
+                                            .selectable_value(&mut p.bloom_space, bs, bs.label())
+                                            .changed();
+                                    }
+                                });
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.bloom_threshold, 0.2..=4.0)
+                                        .text("Threshold"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.bloom_intensity, 0.0..=1.5)
+                                        .text("Intensity"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.bloom_radius, 0.3..=2.5).text("Radius"))
+                                .changed();
+                        }
+                        ui.separator();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut p.vignette_intensity, 0.0..=1.0)
+                                    .text("Vignette"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut p.chromatic_aberration, 0.0..=2.5)
+                                    .text("Chromatic Ab."),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut p.sharpen_strength, 0.0..=1.0)
+                                    .text("Sharpen"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut p.film_grain, 0.0..=0.3).text("Film Grain"))
+                            .changed();
+                        changed |= ui.checkbox(&mut p.dither_8bit, "8-bit Triangular Dither").changed();
+                        if changed {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        post: Some(p),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:postfx".into()),
+                            ));
+                        }
+                    });
+
+                egui::CollapsingHeader::new("RenderGraph Diagnostics")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        let gs = self.host.renderer.last_graph_stats();
+                        let ps = self.host.renderer.last_pool_stats();
+                        let bc = self.host.renderer.bind_cache_stats();
+                        ui.small(format!(
+                            "Passes: {} live / {} culled (total {})",
+                            gs.live_passes, gs.culled_passes, gs.total_passes
+                        ));
+                        ui.small(format!(
+                            "Pool: {} tex ({} reused, {} aliased), {} buf",
+                            ps.pooled_textures,
+                            ps.textures_reused_this_frame,
+                            ps.textures_aliased_this_frame,
+                            ps.pooled_buffers
+                        ));
+                        ui.small(format!(
+                            "BindCache: {} entries | {} hits / {} misses",
+                            bc.entries, bc.hits, bc.misses
+                        ));
                     });
             });
     }

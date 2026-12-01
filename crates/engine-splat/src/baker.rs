@@ -222,7 +222,7 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
                         + (p.x * 0.7 + p.z * 0.5 + p.y * 0.3);
                     let seed = (rng.next_u32() & 0xFF) as u8;
 
-                    splats.push(SplatGpu::new(
+                    let mut sp = SplatGpu::new(
                         p,
                         node.density.clamp(0.05, 1.0),
                         cov,
@@ -236,7 +236,14 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
                         phase,
                         node.anim_speed,
                         node.anim_range,
-                    ));
+                    );
+                    sp.cov1_kind[3] = crate::types::pack_kind_footprint_mat(
+                        node.kind_id,
+                        node.footprint,
+                        seed,
+                        hit.node_idx as u16,
+                    );
+                    splats.push(sp);
                 }
             }
         }

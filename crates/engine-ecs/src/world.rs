@@ -63,6 +63,14 @@ pub struct EntityBlueprint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directional_light: Option<DirectionalLightComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub point_light: Option<PointLightComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spot_light: Option<SpotLightComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect_light: Option<RectLightComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sky_light: Option<SkyLightComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub camera: Option<CameraComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
@@ -89,6 +97,10 @@ impl Default for EntityBlueprint {
             mpm_body: None,
             force_field: None,
             directional_light: None,
+            point_light: None,
+            spot_light: None,
+            rect_light: None,
+            sky_light: None,
             camera: None,
             components: Vec::new(),
         }
@@ -113,6 +125,10 @@ pub struct EntityPatch {
     pub mpm_body: Option<Option<MpmBodyComp>>,
     pub force_field: Option<Option<ForceFieldComp>>,
     pub directional_light: Option<Option<DirectionalLightComp>>,
+    pub point_light: Option<Option<PointLightComp>>,
+    pub spot_light: Option<Option<SpotLightComp>>,
+    pub rect_light: Option<Option<RectLightComp>>,
+    pub sky_light: Option<Option<SkyLightComp>>,
     pub camera: Option<Option<CameraComp>>,
 }
 
@@ -236,6 +252,18 @@ impl GameWorld {
         if let Some(dl) = bp.directional_light {
             let _ = self.ecs.insert_one(e, dl);
         }
+        if let Some(pl) = bp.point_light {
+            let _ = self.ecs.insert_one(e, pl);
+        }
+        if let Some(sl) = bp.spot_light {
+            let _ = self.ecs.insert_one(e, sl);
+        }
+        if let Some(rl) = bp.rect_light {
+            let _ = self.ecs.insert_one(e, rl);
+        }
+        if let Some(sky) = bp.sky_light {
+            let _ = self.ecs.insert_one(e, sky);
+        }
         if let Some(cam) = bp.camera {
             let _ = self.ecs.insert_one(e, cam);
         }
@@ -303,6 +331,10 @@ impl GameWorld {
         apply_opt_comp(&mut self.ecs, e, patch.mpm_body);
         apply_opt_comp(&mut self.ecs, e, patch.force_field);
         apply_opt_comp(&mut self.ecs, e, patch.directional_light);
+        apply_opt_comp(&mut self.ecs, e, patch.point_light);
+        apply_opt_comp(&mut self.ecs, e, patch.spot_light);
+        apply_opt_comp(&mut self.ecs, e, patch.rect_light);
+        apply_opt_comp(&mut self.ecs, e, patch.sky_light);
         apply_opt_comp(&mut self.ecs, e, patch.camera);
 
         self.rebuild_children_and_transforms();
@@ -330,6 +362,10 @@ impl GameWorld {
             .get::<&DirectionalLightComp>(e)
             .ok()
             .map(|c| (*c).clone());
+        let point_light = self.ecs.get::<&PointLightComp>(e).ok().map(|c| (*c).clone());
+        let spot_light = self.ecs.get::<&SpotLightComp>(e).ok().map(|c| (*c).clone());
+        let rect_light = self.ecs.get::<&RectLightComp>(e).ok().map(|c| (*c).clone());
+        let sky_light = self.ecs.get::<&SkyLightComp>(e).ok().map(|c| (*c).clone());
         let camera = self.ecs.get::<&CameraComp>(e).ok().map(|c| (*c).clone());
 
         Some(EntityBlueprint {
@@ -349,6 +385,10 @@ impl GameWorld {
             mpm_body,
             force_field,
             directional_light,
+            point_light,
+            spot_light,
+            rect_light,
+            sky_light,
             camera,
             components: Vec::new(),
         })
@@ -467,6 +507,18 @@ impl GameWorld {
         }
         if bp.directional_light.is_some() {
             components.push("DirectionalLight".to_string());
+        }
+        if bp.point_light.is_some() {
+            components.push("PointLight".to_string());
+        }
+        if bp.spot_light.is_some() {
+            components.push("SpotLight".to_string());
+        }
+        if bp.rect_light.is_some() {
+            components.push("RectLight".to_string());
+        }
+        if bp.sky_light.is_some() {
+            components.push("SkyLight".to_string());
         }
         if bp.camera.is_some() {
             components.push("Camera".to_string());
@@ -666,7 +718,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 11);
+        assert_eq!(COMPONENT_REGISTRY.len(), 15);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);

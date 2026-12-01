@@ -1,0 +1,548 @@
+use bytemuck::{Pod, Zeroable};
+use engine_core::camera::OrbitCamera;
+use engine_core::lighting::{
+    LocalLightKind, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_TILES, SceneLightingInput,
+    compute_sky_l2_sh, srgb_f32_to_linear_clamped,
+};
+use engine_core::render_settings::RenderSettings;
+use glam::{Mat4, Vec3};
+
+pub const CLUSTER_X: u32 = 16;
+pub const CLUSTER_Y: u32 = 9;
+pub const CLUSTER_Z: u32 = 16;
+pub const CLUSTER_TOTAL: u32 = CLUSTER_X * CLUSTER_Y * CLUSTER_Z; // 2304
+pub const MAX_LIGHTS_PER_CLUSTER: u32 = 32;
+
+pub const SURFEL_GRID_DIM: u32 = 32;
+pub const SURFEL_GRID_VOXELS: u32 = SURFEL_GRID_DIM * SURFEL_GRID_DIM * SURFEL_GRID_DIM; // 32768
+pub const SURFEL_GRID_MIPS: u32 = 4; // 32 -> 16 -> 8 -> 4
+
+pub const SHADOW_ATLAS_SIZE: u32 = 2048;
+pub const SHADOW_ATLAS_COLS: u32 = 4;
+pub const SHADOW_ATLAS_TILE: u32 = SHADOW_ATLAS_SIZE / SHADOW_ATLAS_COLS; // 512
+
+/// 64-byte (`4 x vec4`) GPU local light (Point / Spot / Rect).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GpuLight {
+    /// `[pos.x, pos.y, pos.z, inv_radius]`
+    pub pos_inv_radius: [f32; 4],
+    /// `[lin_r * intensity, lin_g * intensity, lin_b * intensity, source_radius]`
+    pub color_intensity: [f32; 4],
+    /// `[dir.x, dir.y, dir.z, packed_bits(kind:4 | shadow_slot:8 | flags:4 | rect_w_q8:8 | rect_h_q8:8)]`
+    pub dir_type_flags: [f32; 4],
+    /// `[cos_outer, inv_cos_diff, falloff_exponent, use_inverse_squared]`
+    pub spot_params: [f32; 4],
+}
+
+/// 80-byte GPU shadow atlas slot descriptor (Spot = 1 slot, Point = 6 consecutive cube-face slots).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct ShadowSlotGpu {
+    pub view_proj: [[f32; 4]; 4],
+    /// `[u_min, v_min, u_size, v_size]` in normalized `[0, 1]` atlas UV coordinates.
+    pub atlas_uv_rect: [f32; 4],
+}
+
+/// Per-shadow-pass uniform pushed for each directional cascade or local shadow atlas tile.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct ShadowPassUniform {
+    pub light_vp: [[f32; 4]; 4],
+    pub light_view: [[f32; 4]; 4],
+    /// `[is_ortho, alpha_cutoff, splat_scale, viewport_px]`
+    pub params: [f32; 4],
+    /// `[fx_or_sx, fy_or_sy, near, far]`
+    pub proj_focal: [f32; 4],
+    /// `[total_splats, footprint_override, 0, 0]`
+    pub counts: [u32; 4],
+}
+
+/// Master Phase 3 lighting, shadow, AO, GI & Sky SH uniform buffer.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct LightingUniform {
+    /// 2 directional CSM cascade light-space `view_proj` matrices (Texel-Snapped Ortho).
+    pub dir_shadow_vp: [[[f32; 4]; 4]; 2],
+    /// `[cascade0_split_depth, cascade1_split_depth, c0_world_texel, c1_world_texel]`
+    pub dir_shadow_splits: [f32; 4],
+    /// `[depth_bias, normal_bias, alpha_cutoff, contact_shadow_length]`
+    pub shadow_params: [f32; 4],
+    /// `[shadows_enabled, filter_mode, cascade_count, contact_enabled]`
+    pub shadow_flags: [u32; 4],
+    /// `[shadow_tint_lin.rgb, voxel_soft_shadow_strength]`
+    pub shadow_tint_voxel: [f32; 4],
+    /// `[gtao_radius, gtao_intensity, voxel_ao_intensity, gi_bounce_saturation]`
+    pub ao_gi_params: [f32; 4],
+    /// `[surfel_gi_intensity, ssgi_intensity, ssr_intensity, sky_intensity]`
+    pub gi_weights: [f32; 4],
+    /// `[ao_enabled, gi_tier, local_light_count, active_shadow_slots]`
+    pub gi_flags: [u32; 4],
+    /// `[CLUSTER_X, CLUSTER_Y, CLUSTER_Z, MAX_LIGHTS_PER_CLUSTER]`
+    pub cluster_dims: [u32; 4],
+    /// `[surfel_grid_min.x, surfel_grid_min.y, surfel_grid_min.z, surfel_grid_size]`
+    pub surfel_bounds: [f32; 4],
+    /// UE 5.9 Sloan pre-convolved L2 Spherical Harmonics (`7 x vec4`).
+    pub sky_sh: [[f32; 4]; 7],
+    /// `[zenith_lin.rgb, sky_intensity]`
+    pub sky_zenith: [f32; 4],
+    /// `[horizon_lin.rgb, procedural_atmosphere]`
+    pub sky_horizon: [f32; 4],
+    /// `[ground_lin.rgb, frame_index]`
+    pub sky_ground: [f32; 4],
+}
+
+impl Default for LightingUniform {
+    fn default() -> Self {
+        Self::zeroed()
+    }
+}
+
+/// CPU-prepared shadow pass draw job for one cascade or one local shadow atlas tile.
+#[derive(Clone, Debug)]
+pub struct ShadowDrawJob {
+    pub viewport: [f32; 4], // [x, y, w, h]
+    pub uniform: ShadowPassUniform,
+}
+
+/// Complete CPU-prepared frame lighting state ready to upload to GPU buffers.
+pub struct PreparedFrameLighting {
+    pub uniform: LightingUniform,
+    pub gpu_lights: Vec<GpuLight>,
+    pub shadow_slots: Vec<ShadowSlotGpu>,
+    pub dir_jobs: Vec<ShadowDrawJob>,
+    pub local_jobs: Vec<ShadowDrawJob>,
+    /// Deterministic signature for dirty-flag shadow caching.
+    pub shadow_signature: u64,
+}
+
+/// Build an orthonormal light-space basis `(right, up, light_forward = -sun_dir)` and
+/// Texel-Snapped Orthographic projection covering a sphere of radius `half_extent` around `center`.
+pub fn build_texel_snapped_ortho_cascade(
+    sun_dir: Vec3,
+    center: Vec3,
+    half_extent: f32,
+    cascade_res: u32,
+) -> (Mat4, Mat4, f32, f32, f32) {
+    let dir_to_sun = sun_dir.normalize_or_zero();
+    let dir_to_sun = if dir_to_sun.length_squared() > 1e-4 {
+        dir_to_sun
+    } else {
+        Vec3::new(0.4, 0.8, 0.4).normalize()
+    };
+    let up_hint = if dir_to_sun.y.abs() > 0.96 {
+        Vec3::X
+    } else {
+        Vec3::Y
+    };
+
+    let r = half_extent.max(1.5);
+    let depth_pad = r * 2.5;
+    let raw_eye = center + dir_to_sun * depth_pad;
+    let raw_view = Mat4::look_at_rh(raw_eye, center, up_hint);
+
+    // Snap light-space XYZ of world origin to exact integer multiples of world_texel_size (anti-shimmer!)
+    let world_texel = (2.0 * r) / (cascade_res.max(64) as f32);
+    let origin_ls = raw_view.transform_point3(Vec3::ZERO);
+    let snapped_x = (origin_ls.x / world_texel).round() * world_texel;
+    let snapped_y = (origin_ls.y / world_texel).round() * world_texel;
+    let snapped_z = (origin_ls.z / world_texel).round() * world_texel;
+    let dx = snapped_x - origin_ls.x;
+    let dy = snapped_y - origin_ls.y;
+    let dz = snapped_z - origin_ls.z;
+
+    let snap_offset = Mat4::from_translation(Vec3::new(dx, dy, dz));
+    let view = snap_offset * raw_view;
+    let near = 0.1;
+    let far = depth_pad * 2.0 + r * 2.0;
+    let proj = Mat4::orthographic_rh(-r, r, -r, r, near, far);
+    let vp = proj * view;
+    let ortho_scale = (cascade_res.max(64) as f32) / (2.0 * r);
+    (vp, view, world_texel, ortho_scale, far)
+}
+
+/// Build all GPU lighting uniforms, local lights, Texel-Snapped CSM cascades, local shadow atlas
+/// jobs, and L2 SH sky coefficients for the current frame.
+pub fn prepare_frame_lighting(
+    input: &SceneLightingInput,
+    camera: &OrbitCamera,
+    settings: &RenderSettings,
+    total_splats: u32,
+    frame_index: u64,
+) -> PreparedFrameLighting {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    let sun_dir = settings.sun_direction();
+    let sun_lin = Vec3::new(
+        srgb_f32_to_linear_clamped(settings.sun_color_srgb[0]),
+        srgb_f32_to_linear_clamped(settings.sun_color_srgb[1]),
+        srgb_f32_to_linear_clamped(settings.sun_color_srgb[2]),
+    );
+
+    let bmin = Vec3::from(input.scene_bounds_min);
+    let bmax = Vec3::from(input.scene_bounds_max);
+    let scene_center = (bmin + bmax) * 0.5;
+    let scene_radius = ((bmax - bmin).length() * 0.5).clamp(2.0, 48.0);
+
+    // Surfel Radiance Volume bounds: slightly padded cube centered on the scene
+    let surfel_half = (scene_radius * 1.15).clamp(3.0, 32.0);
+    let surfel_size = surfel_half * 2.0;
+    let surfel_min = scene_center - Vec3::splat(surfel_half);
+
+    let cascade_res = settings.lighting.shadow_resolution.clamp(256, 2048);
+    let cascade_count = input.sun_cascade_count.clamp(1, 2);
+    let c0_radius = (scene_radius * 0.72).clamp(2.0, 18.0);
+    let c1_radius = (scene_radius * 1.35).max(c0_radius * 1.8);
+
+    // Center cascade 0 on camera target (clamped near scene) for maximum detail near the viewer
+    let focus = camera
+        .target
+        .clamp(scene_center - Vec3::splat(scene_radius), scene_center + Vec3::splat(scene_radius));
+    let (vp0, view0, texel0, sx0, far0) =
+        build_texel_snapped_ortho_cascade(sun_dir, focus, c0_radius, cascade_res);
+    let (vp1, view1, texel1, sx1, far1) =
+        build_texel_snapped_ortho_cascade(sun_dir, scene_center, c1_radius, cascade_res);
+
+    let fp_override = match settings.footprint_override {
+        None => 0u32,
+        Some(fp) => (fp as u32) + 1,
+    };
+
+    let mut dir_jobs = Vec::new();
+    let shadows_on = settings.lighting.shadows_enabled && input.sun_cast_shadows && total_splats > 0;
+    if shadows_on {
+        dir_jobs.push(ShadowDrawJob {
+            viewport: [0.0, 0.0, cascade_res as f32, cascade_res as f32],
+            uniform: ShadowPassUniform {
+                light_vp: vp0.to_cols_array_2d(),
+                light_view: view0.to_cols_array_2d(),
+                params: [
+                    1.0,
+                    settings.lighting.shadow_alpha_cutoff,
+                    settings.splat_scale,
+                    cascade_res as f32,
+                ],
+                proj_focal: [sx0, sx0, 0.1, far0],
+                counts: [total_splats, fp_override, 0, 0],
+            },
+        });
+        if cascade_count > 1 {
+            dir_jobs.push(ShadowDrawJob {
+                viewport: [
+                    cascade_res as f32,
+                    0.0,
+                    cascade_res as f32,
+                    cascade_res as f32,
+                ],
+                uniform: ShadowPassUniform {
+                    light_vp: vp1.to_cols_array_2d(),
+                    light_view: view1.to_cols_array_2d(),
+                    params: [
+                        1.0,
+                        settings.lighting.shadow_alpha_cutoff,
+                        settings.splat_scale,
+                        cascade_res as f32,
+                    ],
+                    proj_focal: [sx1, sx1, 0.1, far1],
+                    counts: [total_splats, fp_override, 0, 0],
+                },
+            });
+        }
+    }
+
+    // Pack local lights + allocate local Spot/Point shadow atlas tiles
+    let mut gpu_lights = Vec::with_capacity(input.local_lights.len().max(1));
+    let mut shadow_slots = Vec::with_capacity(MAX_LOCAL_SHADOW_TILES);
+    let mut local_jobs = Vec::new();
+    let mut next_macro_tile = 0u32;
+
+    for light in input.local_lights.iter().take(MAX_LOCAL_LIGHTS) {
+        let pos = Vec3::from(light.position);
+        let dir = Vec3::from(light.direction).normalize_or_zero();
+        let dir = if dir.length_squared() > 1e-4 {
+            dir
+        } else {
+            Vec3::NEG_Y
+        };
+        let radius = light.radius.max(0.05);
+        let col_lin = Vec3::new(
+            srgb_f32_to_linear_clamped(light.color_srgb[0]),
+            srgb_f32_to_linear_clamped(light.color_srgb[1]),
+            srgb_f32_to_linear_clamped(light.color_srgb[2]),
+        ) * light.intensity.max(0.0);
+
+        let outer_rad = light.outer_cone_deg.clamp(2.0, 89.0).to_radians();
+        let inner_rad = light
+            .inner_cone_deg
+            .clamp(1.0, light.outer_cone_deg.max(2.0) - 0.5)
+            .to_radians();
+        let cos_outer = outer_rad.cos();
+        let cos_inner = inner_rad.cos();
+        let inv_cos_diff = 1.0 / (cos_inner - cos_outer).max(1e-4);
+
+        let mut shadow_slot_id: u32 = 0xFF; // 255 = no shadow
+        if settings.lighting.shadows_enabled && light.cast_shadows && total_splats > 0 {
+            match light.kind {
+                LocalLightKind::Spot => {
+                    if (next_macro_tile as usize) < MAX_LOCAL_SHADOW_TILES
+                        && shadow_slots.len() < MAX_LOCAL_SHADOW_TILES
+                    {
+                        let tile_idx = next_macro_tile;
+                        next_macro_tile += 1;
+                        let tx = tile_idx % SHADOW_ATLAS_COLS;
+                        let ty = tile_idx / SHADOW_ATLAS_COLS;
+                        let px_x = (tx * SHADOW_ATLAS_TILE) as f32;
+                        let px_y = (ty * SHADOW_ATLAS_TILE) as f32;
+                        let tile_f = SHADOW_ATLAS_TILE as f32;
+                        let atlas_f = SHADOW_ATLAS_SIZE as f32;
+
+                        let up = if dir.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
+                        let l_view = Mat4::look_at_rh(pos, pos + dir, up);
+                        let fov_y = (outer_rad * 2.0).clamp(0.1, 2.9);
+                        let near = 0.08;
+                        let l_proj = Mat4::perspective_rh(fov_y, 1.0, near, radius);
+                        let l_vp = l_proj * l_view;
+                        let fy = 0.5 * tile_f / (fov_y * 0.5).tan();
+
+                        shadow_slot_id = shadow_slots.len() as u32;
+                        shadow_slots.push(ShadowSlotGpu {
+                            view_proj: l_vp.to_cols_array_2d(),
+                            atlas_uv_rect: [
+                                px_x / atlas_f,
+                                px_y / atlas_f,
+                                tile_f / atlas_f,
+                                tile_f / atlas_f,
+                            ],
+                        });
+                        local_jobs.push(ShadowDrawJob {
+                            viewport: [px_x, px_y, tile_f, tile_f],
+                            uniform: ShadowPassUniform {
+                                light_vp: l_vp.to_cols_array_2d(),
+                                light_view: l_view.to_cols_array_2d(),
+                                params: [
+                                    0.0,
+                                    settings.lighting.shadow_alpha_cutoff,
+                                    settings.splat_scale,
+                                    tile_f,
+                                ],
+                                proj_focal: [fy, fy, near, radius],
+                                counts: [total_splats, fp_override, 0, 0],
+                            },
+                        });
+                    }
+                }
+                LocalLightKind::Point => {
+                    // Allocate 6 cube-face 256x256 sub-tiles inside 2 macro 512x512 tiles (if room)
+                    if (next_macro_tile as usize) + 2 <= MAX_LOCAL_SHADOW_TILES
+                        && shadow_slots.len() + 6 <= MAX_LOCAL_SHADOW_TILES * 4
+                    {
+                        let base_macro = next_macro_tile;
+                        next_macro_tile += 2;
+                        shadow_slot_id = shadow_slots.len() as u32;
+
+                        let faces: [(Vec3, Vec3); 6] = [
+                            (Vec3::X, Vec3::NEG_Y),
+                            (Vec3::NEG_X, Vec3::NEG_Y),
+                            (Vec3::Y, Vec3::Z),
+                            (Vec3::NEG_Y, Vec3::NEG_Z),
+                            (Vec3::Z, Vec3::NEG_Y),
+                            (Vec3::NEG_Z, Vec3::NEG_Y),
+                        ];
+                        let sub_tile = SHADOW_ATLAS_TILE / 2; // 256
+                        let sub_f = sub_tile as f32;
+                        let atlas_f = SHADOW_ATLAS_SIZE as f32;
+                        let fov_y = std::f32::consts::FRAC_PI_2;
+                        let near = 0.08;
+                        let l_proj = Mat4::perspective_rh(fov_y, 1.0, near, radius);
+                        let fy = 0.5 * sub_f / (fov_y * 0.5).tan();
+
+                        for (fi, &(f_dir, f_up)) in faces.iter().enumerate() {
+                            let macro_tile = base_macro + (fi as u32 / 4);
+                            let sub_idx = (fi as u32) % 4;
+                            let mx = (macro_tile % SHADOW_ATLAS_COLS) * SHADOW_ATLAS_TILE;
+                            let my = (macro_tile / SHADOW_ATLAS_COLS) * SHADOW_ATLAS_TILE;
+                            let px_x = (mx + (sub_idx % 2) * sub_tile) as f32;
+                            let px_y = (my + (sub_idx / 2) * sub_tile) as f32;
+
+                            let l_view = Mat4::look_at_rh(pos, pos + f_dir, f_up);
+                            let l_vp = l_proj * l_view;
+                            shadow_slots.push(ShadowSlotGpu {
+                                view_proj: l_vp.to_cols_array_2d(),
+                                atlas_uv_rect: [
+                                    px_x / atlas_f,
+                                    px_y / atlas_f,
+                                    sub_f / atlas_f,
+                                    sub_f / atlas_f,
+                                ],
+                            });
+                            local_jobs.push(ShadowDrawJob {
+                                viewport: [px_x, px_y, sub_f, sub_f],
+                                uniform: ShadowPassUniform {
+                                    light_vp: l_vp.to_cols_array_2d(),
+                                    light_view: l_view.to_cols_array_2d(),
+                                    params: [
+                                        0.0,
+                                        settings.lighting.shadow_alpha_cutoff,
+                                        settings.splat_scale,
+                                        sub_f,
+                                    ],
+                                    proj_focal: [fy, fy, near, radius],
+                                    counts: [total_splats, fp_override, 0, 0],
+                                },
+                            });
+                        }
+                    }
+                }
+                LocalLightKind::Rect => {}
+            }
+        }
+
+        let rect_w_q = ((light.rect_width * 0.5).clamp(0.0, 12.7) * 20.0).round() as u32 & 0xFF;
+        let rect_h_q = ((light.rect_height * 0.5).clamp(0.0, 12.7) * 20.0).round() as u32 & 0xFF;
+        let packed_bits = ((light.kind as u32) & 0xF)
+            | ((shadow_slot_id & 0xFF) << 4)
+            | (rect_w_q << 16)
+            | (rect_h_q << 24);
+
+        gpu_lights.push(GpuLight {
+            pos_inv_radius: [pos.x, pos.y, pos.z, 1.0 / radius],
+            color_intensity: [col_lin.x, col_lin.y, col_lin.z, light.source_radius.max(0.0)],
+            dir_type_flags: [dir.x, dir.y, dir.z, f32::from_bits(packed_bits)],
+            spot_params: [
+                cos_outer,
+                inv_cos_diff,
+                light.falloff_exponent.max(0.25),
+                if light.use_inverse_squared { 1.0 } else { 0.0 },
+            ],
+        });
+    }
+
+    let local_light_count = gpu_lights.len() as u32;
+    if gpu_lights.is_empty() {
+        gpu_lights.push(GpuLight::default());
+    }
+    let active_shadow_slots = shadow_slots.len() as u32;
+    if shadow_slots.is_empty() {
+        shadow_slots.push(ShadowSlotGpu::default());
+    }
+
+    let sky_sh = compute_sky_l2_sh(&input.sky, sun_dir, sun_lin);
+    let zenith_lin = [
+        srgb_f32_to_linear_clamped(input.sky.zenith_srgb[0]),
+        srgb_f32_to_linear_clamped(input.sky.zenith_srgb[1]),
+        srgb_f32_to_linear_clamped(input.sky.zenith_srgb[2]),
+        if input.sky.enabled { input.sky.intensity } else { 0.0 },
+    ];
+    let horizon_lin = [
+        srgb_f32_to_linear_clamped(input.sky.horizon_srgb[0]),
+        srgb_f32_to_linear_clamped(input.sky.horizon_srgb[1]),
+        srgb_f32_to_linear_clamped(input.sky.horizon_srgb[2]),
+        if input.sky.procedural_atmosphere { 1.0 } else { 0.0 },
+    ];
+    let ground_lin = [
+        srgb_f32_to_linear_clamped(input.sky.ground_srgb[0]),
+        srgb_f32_to_linear_clamped(input.sky.ground_srgb[1]),
+        srgb_f32_to_linear_clamped(input.sky.ground_srgb[2]),
+        frame_index as f32,
+    ];
+
+    let shadow_tint_lin = [
+        srgb_f32_to_linear_clamped(settings.lighting.shadow_tint[0]),
+        srgb_f32_to_linear_clamped(settings.lighting.shadow_tint[1]),
+        srgb_f32_to_linear_clamped(settings.lighting.shadow_tint[2]),
+        settings.lighting.voxel_soft_shadow_strength.clamp(0.0, 1.0),
+    ];
+
+    // Cascade 0 split depth: roughly covers the front half around camera distance
+    let c0_split = (camera.distance + c0_radius * 0.75).max(camera.near + 2.0);
+    let c1_split = (camera.distance + c1_radius * 1.25).max(c0_split + 4.0);
+
+    let uniform = LightingUniform {
+        dir_shadow_vp: [vp0.to_cols_array_2d(), vp1.to_cols_array_2d()],
+        dir_shadow_splits: [c0_split, c1_split, texel0, texel1],
+        shadow_params: [
+            input.sun_shadow_bias,
+            input.sun_normal_bias,
+            settings.lighting.shadow_alpha_cutoff,
+            input.sun_contact_len,
+        ],
+        shadow_flags: [
+            if shadows_on { 1 } else { 0 },
+            settings.lighting.shadow_filter as u32,
+            cascade_count as u32,
+            if settings.lighting.contact_shadows { 1 } else { 0 },
+        ],
+        shadow_tint_voxel: shadow_tint_lin,
+        ao_gi_params: [
+            settings.lighting.gtao_radius.max(0.05),
+            settings.lighting.gtao_intensity.clamp(0.0, 2.0),
+            settings.lighting.voxel_ao_intensity.clamp(0.0, 2.0),
+            settings.lighting.gi_bounce_saturation.clamp(0.0, 2.5),
+        ],
+        gi_weights: [
+            settings.lighting.surfel_gi_intensity.clamp(0.0, 3.0),
+            settings.lighting.ssgi_intensity.clamp(0.0, 3.0),
+            settings.lighting.ssr_intensity.clamp(0.0, 2.0),
+            settings.lighting.sky_intensity.clamp(0.0, 3.0),
+        ],
+        gi_flags: [
+            if settings.lighting.ao_enabled { 1 } else { 0 },
+            settings.lighting.gi_tier as u32,
+            local_light_count,
+            active_shadow_slots,
+        ],
+        cluster_dims: [CLUSTER_X, CLUSTER_Y, CLUSTER_Z, MAX_LIGHTS_PER_CLUSTER],
+        surfel_bounds: [surfel_min.x, surfel_min.y, surfel_min.z, surfel_size],
+        sky_sh,
+        sky_zenith: zenith_lin,
+        sky_horizon: horizon_lin,
+        sky_ground: ground_lin,
+    };
+
+    let mut hasher = DefaultHasher::new();
+    for job in dir_jobs.iter().chain(local_jobs.iter()) {
+        bytemuck::bytes_of(&job.uniform).hash(&mut hasher);
+    }
+    let shadow_signature = hasher.finish();
+
+    PreparedFrameLighting {
+        uniform,
+        gpu_lights,
+        shadow_slots,
+        dir_jobs,
+        local_jobs,
+        shadow_signature,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_lighting_structs_match_wgsl_alignment() {
+        assert_eq!(std::mem::size_of::<GpuLight>(), 64);
+        assert_eq!(std::mem::size_of::<ShadowSlotGpu>(), 80);
+        assert_eq!(std::mem::size_of::<ShadowPassUniform>() % 16, 0);
+        assert_eq!(std::mem::size_of::<LightingUniform>() % 16, 0);
+    }
+
+    #[test]
+    fn texel_snapped_ortho_cascade_locks_world_grid() {
+        let sun = Vec3::new(0.4, 0.8, 0.4).normalize();
+        let (vp_a, _, texel_a, _, _) =
+            build_texel_snapped_ortho_cascade(sun, Vec3::ZERO, 8.0, 1024);
+        let (vp_b, _, texel_b, _, _) =
+            build_texel_snapped_ortho_cascade(sun, Vec3::new(0.001, 0.0, -0.001), 8.0, 1024);
+        assert!((texel_a - texel_b).abs() < 1e-6);
+        // A tiny sub-texel pan must produce the EXACT same quantized projection matrix!
+        let p = Vec3::new(1.5, 0.5, -2.0);
+        let ca = vp_a.project_point3(p);
+        let cb = vp_b.project_point3(p);
+        assert!(
+            (ca - cb).length() < 1e-5,
+            "Sub-texel camera shift must not drift shadow texels: {ca:?} vs {cb:?}"
+        );
+    }
+}

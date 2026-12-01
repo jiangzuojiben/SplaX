@@ -428,6 +428,7 @@ impl MpmSolver {
             &built.splat_instance_ids,
             &built.instances,
         );
+        pool.upload_materials(device, queue, &built.materials);
         let wb = built.world_buffer.clone();
         self.upload_built(device, queue, built, pool);
         wb

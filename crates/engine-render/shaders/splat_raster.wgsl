@@ -1,3 +1,6 @@
+// Prepended with `common/pbr_brdf.wgsl` (provides `encode_octahedral_normal`).
+// Writes the exact 32B/sample 7-RT Hybrid Material-ID Virtual G-Buffer.
+
 struct CameraUniform {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
@@ -23,7 +26,7 @@ struct ProjectedSplat {
     color_ramp: vec4<f32>,
     normal_meta: vec4<f32>,
     inv_axes: vec4<f32>,
-    entity_meta: vec4<u32>,
+    entity_meta: vec4<u32>, // [inst_idx+1, mat_id, pbr_packed, outline_group | flags]
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -41,14 +44,20 @@ struct VsOut {
     @location(3) normal_depth: vec4<f32>,
     @location(4) inv_axes: vec4<f32>,
     @location(5) @interpolate(flat) meta_bits: u32,
-    @location(6) @interpolate(flat) entity_id: vec2<u32>,
+    @location(6) @interpolate(flat) entity_meta: vec4<u32>,
 };
 
+// 7 Color Attachments, EXACT 32 bytes/sample under wgpu 24 Limits::default():
+// RT0 Rgba16Float (8B) + RT1 Rg16Float (4B) + RT2 R32Float (4B) + RT3 Rgba8Uint (4B)
+// + RT4 Rg16Uint (4B) + RT5 R32Uint (4B) + RT6 Rg16Float (4B) = 32B/sample!
 struct FsOut {
-    @location(0) color_alpha: vec4<f32>,
-    @location(1) normal_kind: vec4<f32>,
-    @location(2) depth_ramp: vec2<f32>,
-    @location(3) entity_id: vec2<u32>,
+    @location(0) gbuf_albedo: vec4<f32>,
+    @location(1) gbuf_normal: vec2<f32>,
+    @location(2) gbuf_depth: f32,
+    @location(3) gbuf_pbr: vec4<u32>,
+    @location(4) gbuf_mat_kind: vec2<u32>,
+    @location(5) gbuf_instance: u32,
+    @location(6) gbuf_velocity: vec2<f32>,
 };
 
 const QUAD_CORNERS = array<vec2<f32>, 6>(
@@ -91,7 +100,7 @@ fn vs_main(
     out.normal_depth = vec4<f32>(p.normal_meta.xyz, p.center_depth_radius.z);
     out.inv_axes = p.inv_axes;
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
-    out.entity_id = p.entity_meta.xy;
+    out.entity_meta = p.entity_meta;
     return out;
 }
 
@@ -112,25 +121,23 @@ fn fs_main(in: VsOut) -> FsOut {
     let conic = in.conic_opacity.xyz;
     let opacity = in.conic_opacity.w;
 
-    let kind_id = f32(in.meta_bits & 0xFFFFu);
     var footprint_id = (in.meta_bits >> 16u) & 7u;
     let seed = (in.meta_bits >> 24u) & 0xFFu;
+    let pixel_override = (in.entity_meta.w >> 18u) & 1u;
 
     let override_fp = u32(style.splat_params.y);
-    if (override_fp > 0u) {
+    if (override_fp > 0u && pixel_override == 0u) {
         footprint_id = (override_fp - 1u) & 7u;
     }
 
     var alpha = 0.0;
     if (footprint_id == 0u) {
-        // Classic Soft 2D Gaussian falloff
         let power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
         if (power < -4.2) {
             discard;
         }
         alpha = opacity * exp(power);
     } else {
-        // Project pixel offset into unit local ellipse UV [-1, 1] and sample 2D SDF Footprint Atlas
         let u_local = vec2<f32>(
             dot(d, in.inv_axes.xy),
             dot(d, in.inv_axes.zw)
@@ -138,7 +145,6 @@ fn fs_main(in: VsOut) -> FsOut {
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
             discard;
         }
-        // Atlas tiles cover local UV [-1.25, 1.25] -> [0, 1]
         let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
         let col = f32(footprint_id);
         let row = f32(seed & 3u);
@@ -151,21 +157,34 @@ fn fs_main(in: VsOut) -> FsOut {
         alpha = opacity * cov;
     }
 
-    let bayer_alpha = style.splat_params.w > 0.5;
+    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
     if (bayer_alpha) {
         let px = vec2<u32>(in.clip_pos.xy);
         if (alpha < bayer4x4(px)) {
             discard;
         }
         alpha = 1.0;
-    } else if (alpha < 0.06) {
+    } else if (alpha < 0.14) {
+        // Raised G-Buffer tail cutoff prevents faint SoftGaussian fringes from overwriting discrete normals/depth/material_id
         discard;
     }
 
+    let pbr = in.entity_meta.z;
+    let rough_u8 = pbr & 0xFFu;
+    let metal_u8 = (pbr >> 8u) & 0xFFu;
+    let ao_u8 = (pbr >> 16u) & 0xFFu;
+    let model_ramp_u8 = (pbr >> 24u) & 0xFFu;
+
+    let mat_id = in.entity_meta.y & 0xFFFFu;
+    let outline_group_id = in.entity_meta.w & 0xFFFFu;
+
     var out: FsOut;
-    out.color_alpha = vec4<f32>(in.color_ramp.rgb, alpha);
-    out.normal_kind = vec4<f32>(in.normal_depth.xyz, kind_id);
-    out.depth_ramp = vec2<f32>(in.normal_depth.w, in.color_ramp.w);
-    out.entity_id = in.entity_id;
+    out.gbuf_albedo = vec4<f32>(in.color_ramp.rgb, alpha);
+    out.gbuf_normal = encode_octahedral_normal(in.normal_depth.xyz);
+    out.gbuf_depth = in.normal_depth.w;
+    out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
+    out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
+    out.gbuf_instance = in.entity_meta.x;
+    out.gbuf_velocity = vec2<f32>(0.0, 0.0);
     return out;
 }

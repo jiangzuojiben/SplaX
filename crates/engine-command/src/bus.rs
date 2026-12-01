@@ -768,6 +768,24 @@ fn apply_single_command(
                 })
                 .unwrap_or(false);
             let is_pure_light_or_cam = is_pure_light_or_camera_leaf(&state.world, id);
+            let prev_mat = state.world.hecs_entity(id).and_then(|e| {
+                state
+                    .world
+                    .ecs
+                    .get::<&engine_ecs::components::PixelMaterialComp>(e)
+                    .ok()
+                    .map(|m| (*m).clone())
+            });
+            let mat_only_gpu_update = match (&patch.material, &prev_mat) {
+                (Some(Some(new_m)), Some(old_m)) => !new_m.requires_cpu_rebake(old_m, is_external),
+                (Some(Some(_)), None) => is_external,
+                (Some(None), _) => is_external,
+                (None, _) => false,
+            };
+            let material_needs_rebake = patch.material.is_some() && !mat_only_gpu_update;
+            let non_mat_transform_or_parent = patch.transform.is_some()
+                || patch.active.is_some()
+                || patch.parent.is_some();
             let geometry_or_physics_changed = patch.splat_asset.is_some()
                 || patch.sdf.is_some()
                 || patch.csg_group.is_some()
@@ -776,7 +794,7 @@ fn apply_single_command(
                 || patch.anim.is_some()
                 || patch.mpm_body.is_some()
                 || patch.force_field.is_some()
-                || (patch.material.is_some() && !is_external);
+                || material_needs_rebake;
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
             let dirty = if !geometry_or_physics_changed
@@ -784,10 +802,20 @@ fn apply_single_command(
                 && !was_csg_child
                 && !is_csg_child
             {
-                // Pure DirectionalLight / Camera entity edits: HierarchyStage only (zero rebake, zero MPM reset!)
+                // Pure Light / Camera entity edits: HierarchyStage only (zero rebake, zero MPM reset!)
                 DirtyFlags::TRANSFORMS
+            } else if !geometry_or_physics_changed
+                && mat_only_gpu_update
+                && !non_mat_transform_or_parent
+            {
+                // Pure GPU material update (even on CSG children!): O(1) 64B MaterialGpu write, zero CPU rebake!
+                DirtyFlags::MATERIALS | DirtyFlags::SYNC_INSTANCES
             } else if !geometry_or_physics_changed && !was_csg_child && !is_csg_child {
-                DirtyFlags::SYNC_INSTANCES | DirtyFlags::TRANSFORMS
+                let mut f = DirtyFlags::SYNC_INSTANCES | DirtyFlags::TRANSFORMS;
+                if mat_only_gpu_update {
+                    f |= DirtyFlags::MATERIALS;
+                }
+                f
             } else {
                 DirtyFlags::REBAKE_SDF
             };
@@ -954,6 +982,14 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit ForceField on #{}", id.0)
             } else if patch.directional_light.is_some() {
                 format!("Edit DirectionalLight on #{}", id.0)
+            } else if patch.point_light.is_some() {
+                format!("Edit PointLight on #{}", id.0)
+            } else if patch.spot_light.is_some() {
+                format!("Edit SpotLight on #{}", id.0)
+            } else if patch.rect_light.is_some() {
+                format!("Edit RectLight on #{}", id.0)
+            } else if patch.sky_light.is_some() {
+                format!("Edit SkyLight on #{}", id.0)
             } else if patch.camera.is_some() {
                 format!("Edit Camera on #{}", id.0)
             } else if patch.transform.is_some() {

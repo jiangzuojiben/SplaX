@@ -7,8 +7,8 @@ use engine_core::render_settings::{AnimMode, AssetId, FootprintShape, RenderSett
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId,
     ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Name,
-    ParticleVolumeComp, PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp,
-    SplatAssetRefComp, Transform,
+    ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp,
+    RectLightComp, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::{
@@ -211,13 +211,12 @@ fn hash_f32(h: &mut DefaultHasher, v: f32) {
     v.to_bits().hash(h);
 }
 fn hash_mat(h: &mut DefaultHasher, mat: &PixelMaterialComp) {
+    // Only hash CPU-baked procedural color variation fields.
+    // All PBR params, footprint, ramp_id, outline_group_id, opacity, and emissive live in
+    // MaterialGpu[] and update on GPU in O(1) without invalidating the AssetServer cache!
     mat.color.hash(h);
     mat.color_alt.hash(h);
-    mat.ramp_id.hash(h);
-    (mat.footprint as u8).hash(h);
-    hash_f32(h, mat.opacity);
     hash_f32(h, mat.color_noise);
-    mat.outline_group_id.hash(h);
 }
 fn hash_anim(h: &mut DefaultHasher, anim: &ProceduralAnimComp) {
     (anim.mode as u8).hash(h);
@@ -539,8 +538,10 @@ pub struct AssembledScene {
     pub local_splats: Vec<SplatGpu>,
     pub splat_instance_ids: Vec<u32>,
     pub instances: Vec<GpuInstance>,
+    pub materials: Vec<engine_splat::types::MaterialGpu>,
     pub instance_local_bounds: Vec<(Vec3, Vec3)>,
     pub entity_to_instance: HashMap<EntityId, u32>,
+    pub entity_to_material: HashMap<EntityId, u32>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -583,9 +584,39 @@ pub fn compute_instances_world_bounds(
     }
 }
 
+/// Build the 64B `MaterialGpu` for an ECS entity (returns default PBR/pixel material if none attached).
+pub fn build_entity_material_gpu(
+    world: &GameWorld,
+    id: EntityId,
+) -> Option<engine_splat::types::MaterialGpu> {
+    let e = world.hecs_entity(id)?;
+    let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
+    let mat = world
+        .ecs
+        .get::<&PixelMaterialComp>(e)
+        .ok()
+        .map(|m| (*m).clone());
+    match mat {
+        Some(m) => Some(m.to_gpu(true)),
+        None => Some(engine_splat::types::MaterialGpu::default()),
+    }
+    .map(|mut gpu| {
+        if is_external && world.ecs.get::<&PixelMaterialComp>(e).is_err() {
+            // Preserve raw external .ply/.splat baked colors/meta when no MaterialComp is attached
+            gpu.packed_ext[2] &= 0xFFFF;
+        }
+        gpu
+    })
+}
+
 /// Build the 96B `GpuInstance` for an ECS entity (capturing `GlobalTransform`, `EffectiveActive`,
-/// exact 64-bit `EntityId`, and GPU-side `PixelMaterialComp` override for external `.ply`/`.splat` assets).
-pub fn build_entity_gpu_instance(world: &GameWorld, id: EntityId) -> Option<GpuInstance> {
+/// exact 64-bit `EntityId`, base `material_id`, and GPU-side tint/opacity override).
+pub fn build_entity_gpu_instance_with_mat(
+    world: &GameWorld,
+    id: EntityId,
+    material_id: u32,
+    per_splat_mat: bool,
+) -> Option<GpuInstance> {
     let e = world.hecs_entity(id)?;
     let mut global = world
         .ecs
@@ -601,21 +632,20 @@ pub fn build_entity_gpu_instance(world: &GameWorld, id: EntityId) -> Option<GpuI
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }
     let active = world.is_effective_active(id);
-    let mut inst = GpuInstance::from_transform(id.0, global, active);
+    let mut inst = GpuInstance::from_transform(id.0, global, active)
+        .with_material_id(material_id, per_splat_mat);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     if is_external {
         if let Ok(m) = world.ecs.get::<&PixelMaterialComp>(e) {
-            inst = inst.with_material_override(
-                m.color,
-                m.ramp_id,
-                m.footprint,
-                m.outline_group_id,
-                m.opacity,
-                m.tint_override,
-            );
+            inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
         }
     }
     Some(inst)
+}
+
+/// Backwards-compatible helper building a `GpuInstance` with `material_id = 0`.
+pub fn build_entity_gpu_instance(world: &GameWorld, id: EntityId) -> Option<GpuInstance> {
+    build_entity_gpu_instance_with_mat(world, id, 0, false)
 }
 
 /// Transform a local AABB by an affine matrix (8-corner conservative world bounds in O(1)).
@@ -647,8 +677,10 @@ pub fn assemble_scene_instances(
     let mut local_splats = Vec::with_capacity(8192);
     let mut splat_instance_ids = Vec::with_capacity(8192);
     let mut instances = Vec::new();
+    let mut materials = vec![engine_splat::types::MaterialGpu::default()];
     let mut instance_local_bounds = Vec::new();
     let mut entity_to_instance = HashMap::new();
+    let mut entity_to_material = HashMap::new();
 
     for &id in world.entity_ids() {
         let Some((aid, _model, _ext_mat, _is_external)) =
@@ -662,7 +694,44 @@ pub fn assemble_scene_instances(
         if asset.splats.is_empty() {
             continue;
         }
-        let Some(inst) = build_entity_gpu_instance(world, id) else {
+
+        let is_csg = world
+            .hecs_entity(id)
+            .map(|e| world.ecs.get::<&CsgGroupComp>(e).is_ok())
+            .unwrap_or(false);
+
+        let (mat_base, per_splat_mat) = if is_csg {
+            let base = materials.len() as u32;
+            for &cid in world.entity_ids() {
+                if world.parent_of(cid) != Some(id) || !world.is_self_active(cid) {
+                    continue;
+                }
+                let Some(ce) = world.hecs_entity(cid) else {
+                    continue;
+                };
+                if world.ecs.get::<&ProceduralSdfComp>(ce).is_err() {
+                    continue;
+                }
+                let slot = materials.len() as u32;
+                let mat_gpu = build_entity_material_gpu(world, cid)
+                    .unwrap_or_default();
+                materials.push(mat_gpu);
+                entity_to_material.insert(cid, slot);
+            }
+            if materials.len() as u32 == base {
+                (0u32, false)
+            } else {
+                (base, true)
+            }
+        } else {
+            let slot = materials.len() as u32;
+            let mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
+            materials.push(mat_gpu);
+            entity_to_material.insert(id, slot);
+            (slot, false)
+        };
+
+        let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
             continue;
         };
         let inst_idx = instances.len() as u32;
@@ -681,8 +750,10 @@ pub fn assemble_scene_instances(
         local_splats,
         splat_instance_ids,
         instances,
+        materials,
         instance_local_bounds,
         entity_to_instance,
+        entity_to_material,
         bounds_min,
         bounds_max,
     }
@@ -780,6 +851,168 @@ pub fn sun_angles_from_transform(tr: &Transform) -> (f32, f32) {
         tr.rot_deg[1]
     };
     (azimuth_deg, elevation_deg)
+}
+
+/// Collect all active local lights (`PointLightComp`, `SpotLightComp`, `RectLightComp`),
+/// active `SkyLightComp`, and `DirectionalLightComp` shadow parameters into a single renderer DTO.
+pub fn collect_scene_lighting_input(
+    world: &GameWorld,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+    settings: &RenderSettings,
+) -> engine_core::lighting::SceneLightingInput {
+    use engine_core::lighting::{
+        LocalLightKind, MAX_LOCAL_LIGHTS, SceneLightingInput, SceneLocalLight, SceneSkyLight,
+    };
+
+    let mut out = SceneLightingInput {
+        local_lights: Vec::new(),
+        sky: SceneSkyLight {
+            zenith_srgb: [
+                (settings.background_srgb[0] * 1.4 + 0.12).min(1.0),
+                (settings.background_srgb[1] * 1.5 + 0.16).min(1.0),
+                (settings.background_srgb[2] * 1.6 + 0.22).min(1.0),
+            ],
+            horizon_srgb: [
+                (settings.background_srgb[0] * 1.6 + 0.28).min(1.0),
+                (settings.background_srgb[1] * 1.6 + 0.30).min(1.0),
+                (settings.background_srgb[2] * 1.6 + 0.36).min(1.0),
+            ],
+            ground_srgb: [
+                (settings.background_srgb[0] * 0.7 + 0.06).min(1.0),
+                (settings.background_srgb[1] * 0.7 + 0.06).min(1.0),
+                (settings.background_srgb[2] * 0.7 + 0.08).min(1.0),
+            ],
+            intensity: settings.lighting.sky_intensity,
+            procedural_atmosphere: false,
+            enabled: true,
+        },
+        scene_bounds_min: bounds_min.to_array(),
+        scene_bounds_max: bounds_max.to_array(),
+        sun_cast_shadows: settings.lighting.shadows_enabled,
+        sun_shadow_bias: settings.lighting.shadow_bias,
+        sun_normal_bias: settings.lighting.shadow_normal_bias,
+        sun_contact_len: settings.lighting.contact_shadow_length,
+        sun_cascade_count: 2,
+    };
+
+    if let Some((_, _, dl)) = resolve_active_directional_light_with_id(world) {
+        out.sun_cast_shadows = settings.lighting.shadows_enabled && dl.cast_shadows;
+        out.sun_shadow_bias = dl.shadow_bias;
+        out.sun_normal_bias = dl.normal_bias;
+        out.sun_contact_len = dl.contact_shadow_length;
+        out.sun_cascade_count = dl.cascade_count.clamp(1, 2);
+    }
+
+    let mut found_sky = false;
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let world_pos = global.transform_point3(Vec3::ZERO);
+        // Light emission forward direction is local -Z
+        let emit_dir = {
+            let d = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+            if d.length_squared() > 1e-4 {
+                d
+            } else {
+                Vec3::NEG_Y
+            }
+        };
+
+        if !found_sky {
+            if let Ok(sky) = world.ecs.get::<&SkyLightComp>(e) {
+                found_sky = true;
+                out.sky = SceneSkyLight {
+                    zenith_srgb: sky.zenith_color,
+                    horizon_srgb: sky.horizon_color,
+                    ground_srgb: sky.ground_color,
+                    intensity: sky.intensity * settings.lighting.sky_intensity,
+                    procedural_atmosphere: sky.mode == SkyLightMode::ProceduralAtmosphere,
+                    enabled: sky.enabled,
+                };
+            }
+        }
+
+        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+            if let Ok(pl) = world.ecs.get::<&PointLightComp>(e) {
+                if pl.enabled && pl.intensity > 0.0 && pl.radius > 0.01 {
+                    out.local_lights.push(SceneLocalLight {
+                        kind: LocalLightKind::Point,
+                        position: world_pos.to_array(),
+                        direction: emit_dir.to_array(),
+                        color_srgb: pl.color,
+                        intensity: pl.intensity,
+                        radius: pl.radius,
+                        source_radius: pl.source_radius,
+                        inner_cone_deg: 0.0,
+                        outer_cone_deg: 0.0,
+                        falloff_exponent: pl.falloff_exponent,
+                        use_inverse_squared: pl.use_inverse_squared,
+                        rect_width: 0.0,
+                        rect_height: 0.0,
+                        cast_shadows: settings.lighting.shadows_enabled && pl.cast_shadows,
+                    });
+                }
+            }
+        }
+
+        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+            if let Ok(sl) = world.ecs.get::<&SpotLightComp>(e) {
+                if sl.enabled && sl.intensity > 0.0 && sl.radius > 0.01 {
+                    out.local_lights.push(SceneLocalLight {
+                        kind: LocalLightKind::Spot,
+                        position: world_pos.to_array(),
+                        direction: emit_dir.to_array(),
+                        color_srgb: sl.color,
+                        intensity: sl.intensity,
+                        radius: sl.radius,
+                        source_radius: sl.source_radius,
+                        inner_cone_deg: sl.inner_cone_deg.clamp(1.0, 88.0),
+                        outer_cone_deg: sl.outer_cone_deg.clamp(2.0, 89.0),
+                        falloff_exponent: sl.falloff_exponent,
+                        use_inverse_squared: sl.use_inverse_squared,
+                        rect_width: 0.0,
+                        rect_height: 0.0,
+                        cast_shadows: settings.lighting.shadows_enabled && sl.cast_shadows,
+                    });
+                }
+            }
+        }
+
+        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+            if let Ok(rl) = world.ecs.get::<&RectLightComp>(e) {
+                if rl.enabled && rl.intensity > 0.0 && rl.radius > 0.01 {
+                    out.local_lights.push(SceneLocalLight {
+                        kind: LocalLightKind::Rect,
+                        position: world_pos.to_array(),
+                        direction: emit_dir.to_array(),
+                        color_srgb: rl.color,
+                        intensity: rl.intensity,
+                        radius: rl.radius,
+                        source_radius: 0.5 * rl.width.max(rl.height),
+                        inner_cone_deg: 0.0,
+                        outer_cone_deg: 89.0,
+                        falloff_exponent: 2.0,
+                        use_inverse_squared: true,
+                        rect_width: rl.width.max(0.05),
+                        rect_height: rl.height.max(0.05),
+                        cast_shadows: false,
+                    });
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Produce an updated `Transform` whose local `+Z` sun direction matches `(azimuth_deg, elevation_deg)`
@@ -1345,6 +1578,7 @@ pub fn preset_mpm_playground() -> GameWorld {
             intensity: 0.92,
             ambient: 0.34,
             enabled: true,
+            ..Default::default()
         }),
         ..Default::default()
     });

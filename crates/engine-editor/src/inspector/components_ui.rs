@@ -3,8 +3,10 @@ use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId,
-    ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp,
-    PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
+    ForceFieldComp, ForceFieldKind, MaterialPaletteMode, MpmBodyComp, MpmMaterialKind,
+    ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp,
+    RectLightComp, ShadingModel, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp,
+    Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_scene::scene_doc::{
@@ -26,6 +28,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(MpmBodyInspector),
         Box::new(ForceFieldInspector),
         Box::new(DirectionalLightInspector),
+        Box::new(PointLightInspector),
+        Box::new(SpotLightInspector),
+        Box::new(RectLightInspector),
+        Box::new(SkyLightInspector),
         Box::new(CameraInspector),
     ]
 }
@@ -696,7 +702,7 @@ impl ComponentInspector for PixelMaterialInspector {
         "pixel_material"
     }
     fn title(&self) -> &'static str {
-        "Pixel Material"
+        "PBR / Pixel Material"
     }
     fn icon(&self) -> &'static str {
         "🎨"
@@ -732,8 +738,10 @@ impl ComponentInspector for PixelMaterialInspector {
         };
         let mut changed = false;
 
+        // ─── Group 1: UE 5.9 Surface PBR ───────────────────────────
+        ui.strong("Surface PBR (Zero-Rebake Live)");
         ui.horizontal(|ui| {
-            ui.label("Color:");
+            ui.label("Base Color:");
             changed |= ui.color_edit_button_srgb(&mut m.color).changed();
             let mut has_alt = m.color_alt.is_some();
             if ui.checkbox(&mut has_alt, "Alt").changed() {
@@ -744,6 +752,103 @@ impl ComponentInspector for PixelMaterialInspector {
                 changed |= ui.color_edit_button_srgb(alt).changed();
             }
         });
+        changed |= ui
+            .add(egui::Slider::new(&mut m.metallic, 0.0..=1.0).text("Metallic"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut m.roughness, 0.04..=1.0).text("Roughness"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut m.specular, 0.0..=1.0).text("Specular"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut m.ao, 0.0..=1.0).text("Material AO"))
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Emissive:");
+            let mut em_rgb = [
+                (m.emissive_color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (m.emissive_color[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                (m.emissive_color[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+            ];
+            if ui.color_edit_button_srgb(&mut em_rgb).changed() {
+                m.emissive_color = [
+                    em_rgb[0] as f32 / 255.0,
+                    em_rgb[1] as f32 / 255.0,
+                    em_rgb[2] as f32 / 255.0,
+                ];
+                changed = true;
+            }
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut m.emissive_intensity)
+                        .speed(0.1)
+                        .range(0.0..=50.0)
+                        .prefix("Int:"),
+                )
+                .changed();
+        });
+
+        // ─── Group 2: UE 5.9 Shading Model ─────────────────────────
+        ui.separator();
+        ui.strong("Shading Model");
+        egui::ComboBox::from_id_salt(("mat_sm", id.0))
+            .selected_text(m.shading_model.label())
+            .show_ui(ui, |ui| {
+                for sm in ShadingModel::ALL {
+                    changed |= ui
+                        .selectable_value(&mut m.shading_model, sm, sm.label())
+                        .changed();
+                }
+            });
+        match m.shading_model {
+            ShadingModel::ClearCoat => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.clear_coat, 0.0..=1.0).text("Clear Coat"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.clear_coat_roughness, 0.02..=1.0)
+                            .text("Coat Rough"),
+                    )
+                    .changed();
+            }
+            ShadingModel::Subsurface
+            | ShadingModel::TwoSidedFoliage
+            | ShadingModel::Cloth => {
+                let lbl = if m.shading_model == ShadingModel::Cloth {
+                    "Fuzz Color:"
+                } else {
+                    "Subsurface:"
+                };
+                ui.horizontal(|ui| {
+                    ui.label(lbl);
+                    changed |= ui.color_edit_button_srgb(&mut m.subsurface_color).changed();
+                });
+                let op_lbl = if m.shading_model == ShadingModel::Cloth {
+                    "Cloth Weight"
+                } else {
+                    "SSS Opacity"
+                };
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.subsurface_opacity, 0.0..=1.0).text(op_lbl))
+                    .changed();
+            }
+            _ => {}
+        }
+
+        // ─── Group 3: Pixel Stylization ────────────────────────────
+        ui.separator();
+        ui.strong("Pixel Stylization");
+        egui::ComboBox::from_id_salt(("mat_pal_mode", id.0))
+            .selected_text(m.palette_mode.label())
+            .show_ui(ui, |ui| {
+                for pm in MaterialPaletteMode::ALL {
+                    changed |= ui
+                        .selectable_value(&mut m.palette_mode, pm, pm.label())
+                        .changed();
+                }
+            });
 
         ui.horizontal(|ui| {
             ui.label("Ramp:");
@@ -1183,6 +1288,24 @@ impl ComponentInspector for DirectionalLightInspector {
                 light_changed = true;
             }
         });
+        light_changed |= ui.checkbox(&mut dl.cast_shadows, "Cast Shadows (CSM)").changed();
+        if dl.cast_shadows {
+            light_changed |= ui
+                .add(egui::Slider::new(&mut dl.cascade_count, 1..=2).text("Cascades"))
+                .changed();
+            light_changed |= ui
+                .add(egui::Slider::new(&mut dl.shadow_bias, 0.0..=0.02).text("Depth Bias"))
+                .changed();
+            light_changed |= ui
+                .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=0.25).text("Normal Bias"))
+                .changed();
+            light_changed |= ui
+                .add(
+                    egui::Slider::new(&mut dl.contact_shadow_length, 0.0..=1.5)
+                        .text("Contact Len"),
+                )
+                .changed();
+        }
         let preview_tr = if angle_changed {
             transform_with_sun_angles(&bp.transform, az_deg, el_deg)
         } else {
@@ -1209,6 +1332,305 @@ impl ComponentInspector for DirectionalLightInspector {
                 } else {
                     format!("dir_light:{}", id.0)
                 }),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 11b. Point Light ───────────────────────────
+
+struct PointLightInspector;
+
+impl ComponentInspector for PointLightInspector {
+    fn type_id(&self) -> &'static str {
+        "point_light"
+    }
+    fn title(&self) -> &'static str {
+        "Point Light"
+    }
+    fn icon(&self) -> &'static str {
+        "💡"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.point_light.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            point_light: Some(Some(PointLightComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            point_light: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut pl) = bp.point_light.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut pl.enabled, "Enabled").changed();
+        changed |= edit_rgb_f32(ui, "Color:", &mut pl.color);
+        changed |= ui
+            .add(egui::Slider::new(&mut pl.intensity, 0.0..=60.0).text("Intensity"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut pl.radius, 0.2..=40.0).text("Atten Radius"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut pl.source_radius, 0.0..=2.0).text("Source Radius"))
+            .changed();
+        changed |= ui
+            .checkbox(&mut pl.use_inverse_squared, "Inverse-Squared Falloff")
+            .changed();
+        if !pl.use_inverse_squared {
+            changed |= ui
+                .add(egui::Slider::new(&mut pl.falloff_exponent, 0.5..=8.0).text("Falloff Exp"))
+                .changed();
+        }
+        changed |= ui
+            .checkbox(&mut pl.cast_shadows, "Cast Cube Shadows (Atlas)")
+            .changed();
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    point_light: Some(Some(pl)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("point_light:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 11c. Spot Light ───────────────────────────
+
+struct SpotLightInspector;
+
+impl ComponentInspector for SpotLightInspector {
+    fn type_id(&self) -> &'static str {
+        "spot_light"
+    }
+    fn title(&self) -> &'static str {
+        "Spot Light"
+    }
+    fn icon(&self) -> &'static str {
+        "🔦"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.spot_light.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            spot_light: Some(Some(SpotLightComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            spot_light: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sl) = bp.spot_light.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut sl.enabled, "Enabled").changed();
+        changed |= edit_rgb_f32(ui, "Color:", &mut sl.color);
+        changed |= ui
+            .add(egui::Slider::new(&mut sl.intensity, 0.0..=80.0).text("Intensity"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sl.radius, 0.5..=50.0).text("Range"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sl.inner_cone_deg, 1.0..=80.0).text("Inner Cone °"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sl.outer_cone_deg, 2.0..=88.0).text("Outer Cone °"))
+            .changed();
+        if sl.inner_cone_deg > sl.outer_cone_deg - 0.5 {
+            sl.outer_cone_deg = (sl.inner_cone_deg + 0.5).min(88.0);
+        }
+        changed |= ui
+            .add(egui::Slider::new(&mut sl.source_radius, 0.0..=2.0).text("Source Radius"))
+            .changed();
+        changed |= ui
+            .checkbox(&mut sl.cast_shadows, "Cast Spot Shadow (Atlas)")
+            .changed();
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    spot_light: Some(Some(sl)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("spot_light:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 11d. Rect Area Light ───────────────────────────
+
+struct RectLightInspector;
+
+impl ComponentInspector for RectLightInspector {
+    fn type_id(&self) -> &'static str {
+        "rect_light"
+    }
+    fn title(&self) -> &'static str {
+        "Rect Area Light"
+    }
+    fn icon(&self) -> &'static str {
+        "▭"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.rect_light.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            rect_light: Some(Some(RectLightComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            rect_light: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut rl) = bp.rect_light.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut rl.enabled, "Enabled").changed();
+        changed |= edit_rgb_f32(ui, "Color:", &mut rl.color);
+        changed |= ui
+            .add(egui::Slider::new(&mut rl.intensity, 0.0..=50.0).text("Intensity"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut rl.radius, 0.5..=40.0).text("Range"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut rl.width, 0.1..=10.0).text("Width"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut rl.height, 0.1..=10.0).text("Height"))
+            .changed();
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    rect_light: Some(Some(rl)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("rect_light:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 11e. Sky Light (IBL / L2 SH) ───────────────────────────
+
+struct SkyLightInspector;
+
+impl ComponentInspector for SkyLightInspector {
+    fn type_id(&self) -> &'static str {
+        "sky_light"
+    }
+    fn title(&self) -> &'static str {
+        "Sky Light (L2 SH + IBL)"
+    }
+    fn icon(&self) -> &'static str {
+        "☁"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.sky_light.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            sky_light: Some(Some(SkyLightComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            sky_light: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sky) = bp.sky_light.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut sky.enabled, "Enabled").changed();
+        egui::ComboBox::from_id_salt(("sky_mode", id.0))
+            .selected_text(format!("{:?}", sky.mode))
+            .show_ui(ui, |ui| {
+                for m in [SkyLightMode::ThreeStopGradient, SkyLightMode::ProceduralAtmosphere] {
+                    changed |= ui
+                        .selectable_value(&mut sky.mode, m, format!("{m:?}"))
+                        .changed();
+                }
+            });
+        changed |= ui
+            .add(egui::Slider::new(&mut sky.intensity, 0.0..=3.0).text("Intensity"))
+            .changed();
+        changed |= edit_rgb_f32(ui, "Zenith:", &mut sky.zenith_color);
+        changed |= edit_rgb_f32(ui, "Horizon:", &mut sky.horizon_color);
+        changed |= edit_rgb_f32(ui, "Ground:", &mut sky.ground_color);
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    sky_light: Some(Some(sky)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("sky_light:{}", id.0)),
             }
         } else {
             ComponentEditOut::default()
@@ -1364,6 +1786,27 @@ impl ComponentInspector for CameraInspector {
 }
 
 // ─────────────────────────── Shared UI Helpers ───────────────────────────
+
+fn edit_rgb_f32(ui: &mut egui::Ui, label: &str, col: &mut [f32; 3]) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label(label);
+        let mut rgb = [
+            (col[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (col[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+            (col[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+        ];
+        if ui.color_edit_button_srgb(&mut rgb).changed() {
+            *col = [
+                rgb[0] as f32 / 255.0,
+                rgb[1] as f32 / 255.0,
+                rgb[2] as f32 / 255.0,
+            ];
+            changed = true;
+        }
+    });
+    changed
+}
 
 fn drag_vec3(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) -> bool {
     let mut c = false;

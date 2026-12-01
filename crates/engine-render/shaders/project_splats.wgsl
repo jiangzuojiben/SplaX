@@ -1,3 +1,5 @@
+// Prepended with `common/pbr_brdf.wgsl` (provides `MaterialGpu` and constants).
+
 struct CameraUniform {
     view: mat4x4<f32>,
     proj: mat4x4<f32>,
@@ -33,8 +35,8 @@ struct SplatGpu {
 
 struct GpuInstance {
     model: mat4x4<f32>,
-    entity_id_flags: vec4<u32>,
-    tint_material: vec4<f32>,
+    entity_id_flags: vec4<u32>, // [ent_lo, ent_hi, flags, base_material_id]
+    tint_material: vec4<f32>,   // [tint_lin_r, tint_lin_g, tint_lin_b, opacity_mult]
 };
 
 struct ProjectedSplat {
@@ -43,6 +45,7 @@ struct ProjectedSplat {
     color_ramp: vec4<f32>,
     normal_meta: vec4<f32>,
     inv_axes: vec4<f32>,
+    // x = instance_idx + 1, y = material_id, z = pbr_packed_u32, w = outline_group_id | (palette_mode<<16) | (pixel_override<<18)
     entity_meta: vec4<u32>,
 };
 
@@ -55,6 +58,7 @@ struct DrawIndirectArgs {
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
+// 8/8 storage buffers (exact WebGPU Limits::default() budget)
 @group(0) @binding(2) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(3) var<storage, read_write> projected: array<ProjectedSplat>;
 @group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
@@ -62,6 +66,7 @@ struct DrawIndirectArgs {
 @group(0) @binding(6) var<storage, read_write> draw_indirect: DrawIndirectArgs;
 @group(0) @binding(7) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(8) var<storage, read> splat_instance_ids: array<u32>;
+@group(0) @binding(9) var<storage, read> materials: array<MaterialGpu>;
 
 fn srgb_to_linear_scalar(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -85,29 +90,24 @@ fn evaluate_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: 
     let w = t * speed + phase;
     switch (anim_mode) {
         case 1u: {
-            // WindSway: gentle horizontal breeze
             return pos + vec3<f32>(sin(w) * range, cos(w * 0.7) * range * 0.25, cos(w * 0.85) * range * 0.7);
         }
         case 2u: {
-            // BobFloat: vertical floating sine wave
             return pos + vec3<f32>(0.0, sin(w) * range, 0.0);
         }
         case 3u: {
-            // WaterFall: continuous wrapping downward flow
             let cycle = fract(phase * 0.15915494 + t * speed * 0.35);
             let dy = (0.5 - cycle) * range;
             let flutter = sin(w * 3.0) * 0.03;
             return vec3<f32>(pos.x + flutter, pos.y + dy, pos.z + cos(w * 2.5) * 0.03);
         }
         case 4u: {
-            // OrbitSwirl: rotate around world Y axis
             let a = t * speed;
             let c = cos(a);
             let s = sin(a);
             return vec3<f32>(pos.x * c - pos.z * s, pos.y + sin(w) * 0.05, pos.x * s + pos.z * c);
         }
         case 5u: {
-            // PulseBreath: radial micro-vibration
             return pos + vec3<f32>(0.0, sin(w) * range * 0.6, 0.0);
         }
         default: {
@@ -125,7 +125,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let total_n = style.counts_debug.x;
-    // Default sentinel for culled / padding slots: sorts to the very end (key = 65535)
     sort_keys[idx] = 65535u;
     sort_vals[idx] = idx;
 
@@ -137,21 +136,41 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inst_idx = splat_instance_ids[idx];
     let inst = instances[inst_idx];
     let inst_flags = inst.entity_id_flags.z;
-    // Bit 0: INSTANCE_FLAG_ACTIVE — immediate zero-rebake GPU culling when entity is inactive!
+    // Bit 0: INSTANCE_FLAG_ACTIVE
     if ((inst_flags & 1u) == 0u) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
+    // Resolve MaterialGpu slot once per splat (O(1) live PBR & pixel overrides)
+    var meta_bits = bitcast<u32>(s.cov1_kind.w);
+    var mat_id = inst.entity_id_flags.w;
+    if ((inst_flags & 16u) != 0u) {
+        let local_slot = ((meta_bits >> 19u) & 0x1Fu) | (((meta_bits >> 26u) & 0x3Fu) << 5u);
+        mat_id = mat_id + local_slot;
+    }
+    let mat_len = arrayLength(&materials);
+    if (mat_id >= mat_len) {
+        mat_id = 0u;
+    }
+    let mat = materials[mat_id];
+    let mat_flags = (mat.packed_ext.x >> 30u) & 0x3u;
+    let mat_ext_flags = (mat.packed_ext.z >> 16u) & 0xFFFFu;
+    let override_meta = (mat_ext_flags & 1u) != 0u;
+    let pixel_override = mat_flags & 1u;
+    let mat_tint_override = (mat_flags & 2u) != 0u;
+
     var opacity = s.pos_density.w;
     if ((inst_flags & 8u) != 0u) {
         opacity = clamp(opacity * inst.tint_material.w, 0.0, 1.0);
+    } else if (override_meta) {
+        opacity = clamp(mat.base_color_opacity.w, 0.0, 1.0);
     }
-    // NaN-safe cull for hidden volumetric interior MPM particles (density <= 0.001 or NaN)
     if (!(opacity > 0.001)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
+
     let normal_anim_bits = bitcast<u32>(s.anim_extra.w);
     let nx = unpack_snorm8(normal_anim_bits & 0xFFu);
     let ny = unpack_snorm8((normal_anim_bits >> 8u) & 0xFFu);
@@ -164,7 +183,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         normal = normalize(normal);
     }
 
-    // Bit 1: INSTANCE_FLAG_WORLD_SPACE_LIVE — if clear, apply per-instance Local -> World affine transform on GPU!
     let is_world_live = (inst_flags & 2u) != 0u;
     var world_pos = s.pos_density.xyz;
     let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
@@ -176,7 +194,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let det_a = dot(a_mat[0], cof0);
         var wn: vec3<f32>;
         if (abs(det_a) > 1e-12) {
-            // Exact (A^-1)^T * n = cofactor(A) * n / det(A): preserves reflection sign and works at tiny scales!
             wn = (mat3x3<f32>(cof0, cof1, cof2) * normal) / det_a;
         } else {
             wn = a_mat * normal;
@@ -226,7 +243,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let s2 = scale_mult * scale_mult;
 
-    // Reconstruct symmetric 3D covariance matrix and transform by instance affine matrix if local-space
     var sigma = mat3x3<f32>(
         vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
         vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
@@ -252,7 +268,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         j1 = vec3<f32>(0.0, fy * inv_z, fy * view_pos.y * inv_z2);
     }
 
-    // Screen-space 2D covariance in virtual pixel units (+0.28 low-pass filter for pixel stability)
     let a = dot(j0, cov_view * j0) + 0.28;
     let b = dot(j0, cov_view * j1);
     let c = dot(j1, cov_view * j1) + 0.28;
@@ -265,7 +280,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let inv_det = 1.0 / det;
     let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
 
-    // Eigenvalues & eigenvectors of 2D covariance for tight quad radius and local footprint UV basis
     let mid = 0.5 * (a + c);
     let disc = sqrt(max(0.1, mid * mid - det));
     let lambda1 = max(0.1, mid + disc);
@@ -280,7 +294,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
-    // Inverse principal axes scaled by 1 / (2.0 * sigma) to map pixel offset -> unit [-1, 1] footprint space
     let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
     let inv_s2 = 1.0 / max(1.85 * sqrt(lambda2), 0.5);
     let inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
@@ -293,48 +306,62 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         center_px = floor(center_px) + vec2<f32>(0.5, 0.5);
     }
 
-    // Frustum reject in screen pixel space
     if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
         center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
 
-    // Unpack sRGB color + ramp_id (+ optional GPU material override for external splat assets)
+    // Unpack baked sRGB color + ramp_id, then apply live MaterialGpu / instance overrides
     let col_bits = bitcast<u32>(s.cov0_color.w);
     var r = srgb_to_linear_scalar(f32(col_bits & 0xFFu) / 255.0);
     var g = srgb_to_linear_scalar(f32((col_bits >> 8u) & 0xFFu) / 255.0);
     var b_col = srgb_to_linear_scalar(f32((col_bits >> 16u) & 0xFFu) / 255.0);
-    var ramp_id = f32((col_bits >> 24u) & 0xFFu);
-    var meta_bits = bitcast<u32>(s.cov1_kind.w);
+    var ramp_u = (col_bits >> 24u) & 0xFu;
 
-    if ((inst_flags & 8u) != 0u) {
-        let mat_packed = inst.entity_id_flags.w;
-        let ov_kind = mat_packed & 0xFFFFu;
-        let ov_fp = (mat_packed >> 16u) & 0xFFu;
-        let ov_ramp = (mat_packed >> 24u) & 0xFFu;
-        let orig_seed = (meta_bits >> 24u) & 0xFFu;
-        meta_bits = ov_kind | (ov_fp << 16u) | (orig_seed << 24u);
-        if ((inst_flags & 4u) != 0u) {
-            r = inst.tint_material.x;
-            g = inst.tint_material.y;
-            b_col = inst.tint_material.z;
-            ramp_id = f32(ov_ramp);
-        } else if (ov_ramp > 0u) {
-            ramp_id = f32(ov_ramp);
+    var outline_group_u = meta_bits & 0xFFFFu;
+    var footprint_u = (meta_bits >> 16u) & 7u;
+    let seed_row = (meta_bits >> 24u) & 3u;
+
+    if (override_meta) {
+        outline_group_u = mat.packed_ext.z & 0xFFFFu;
+        footprint_u = (mat.packed_ext.y >> 16u) & 7u;
+        let ov_ramp = (mat.packed_ext.y >> 20u) & 0xFu;
+        if (ov_ramp > 0u || (inst_flags & 8u) == 0u) {
+            ramp_u = ov_ramp;
         }
     }
+    if ((inst_flags & 4u) != 0u) {
+        r = inst.tint_material.x;
+        g = inst.tint_material.y;
+        b_col = inst.tint_material.z;
+    } else if (mat_tint_override) {
+        r = mat.base_color_opacity.x;
+        g = mat.base_color_opacity.y;
+        b_col = mat.base_color_opacity.z;
+    }
+
+    let packed_raster_meta = outline_group_u | (footprint_u << 16u) | (seed_row << 24u);
+
+    // Pack PBR attributes into 1 u32 for zero-MaterialGpu-lookup fragment G-Buffer write
+    let rough_u8 = u32(round(clamp(mat.pbr_params.y, 0.04, 1.0) * 255.0)) & 0xFFu;
+    let metal_u8 = u32(round(clamp(mat.pbr_params.x, 0.0, 1.0) * 255.0)) & 0xFFu;
+    let ao_u8 = u32(round(clamp(mat.pbr_params.w, 0.0, 1.0) * 255.0)) & 0xFFu;
+    let shading_model = unpack_material_shading_model(mat) & 0xFu;
+    let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
+    let model_ramp_u8 = shading_model | ((ramp_u & 0xFu) << 4u);
+    let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
+    let outline_flags = (outline_group_u & 0xFFFFu) | (palette_mode << 16u) | (pixel_override << 18u);
 
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
         vec4<f32>(conic.x, conic.y, conic.z, opacity),
-        vec4<f32>(r, g, b_col, ramp_id),
-        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(meta_bits)),
+        vec4<f32>(r, g, b_col, f32(ramp_u)),
+        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
         inv_axes,
-        vec4<u32>(inst.entity_id_flags.x, inst.entity_id_flags.y, 0u, 0u)
+        vec4<u32>(inst_idx + 1u, mat_id, pbr_packed, outline_flags)
     );
 
-    // 16-bit Back-to-Front depth key: farthest = 0, nearest = 65534, culled = 65535
     let depth_norm = clamp((depth - near) / max(far - near, 1e-4), 0.0, 1.0);
     let key = u32((1.0 - depth_norm) * 65534.0);
     sort_keys[idx] = key;

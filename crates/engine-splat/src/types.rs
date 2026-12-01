@@ -113,14 +113,137 @@ pub const INSTANCE_FLAG_ACTIVE: u32 = 1 << 0;
 pub const INSTANCE_FLAG_WORLD_SPACE_LIVE: u32 = 1 << 1;
 pub const INSTANCE_FLAG_TINT_OVERRIDE: u32 = 1 << 2;
 pub const INSTANCE_FLAG_MAT_OVERRIDE: u32 = 1 << 3;
+/// When set, each splat adds its 11-bit `local_mat_slot` packed in `cov1_kind.w` to `GpuInstance::material_id`.
+pub const INSTANCE_FLAG_PER_SPLAT_MAT: u32 = 1 << 4;
 
-/// Per-entity GPU instance transform, visibility, exact `EntityId`, and optional material override (96B).
+/// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
+pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
+pub const MAT_FLAG_TINT_OVERRIDE: u32 = 1 << 1;
+
+/// Extended flags packed into `MaterialGpu::packed_ext[2]` bits 16..31.
+pub const MAT_EXT_OVERRIDE_META: u32 = 1 << 0;
+
+/// 64-byte (`4 x vec4`) GPU PBR + Pixel-Art material table entry (`materials: array<MaterialGpu>`).
+/// Edited in O(1) via `queue.write_buffer` with ZERO CPU splat re-baking or re-upload!
+#[repr(C)]
+#[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
+pub struct MaterialGpu {
+    /// `[base_lin_r, base_lin_g, base_lin_b, opacity]`
+    pub base_color_opacity: [f32; 4],
+    /// `[metallic, roughness, specular, ao]`
+    pub pbr_params: [f32; 4],
+    /// `[emissive_lin_r, emissive_lin_g, emissive_lin_b, subsurface_opacity_or_fuzz]`
+    pub emissive_sss: [f32; 4],
+    /// `[0]`: `sss_rgb24 | (shading_model:4 << 24) | (palette_mode:2 << 28) | (flags:2 << 30)`
+    /// `[1]`: `cc_u8 | (cc_rough_u8 << 8) | (footprint:4 << 16) | (ramp_id:4 << 20) | (shadow_flags:8 << 24)`
+    /// `[2]`: `outline_group_id:16 | (ext_flags:16 << 16)`
+    /// `[3]`: reserved
+    pub packed_ext: [u32; 4],
+}
+
+impl Default for MaterialGpu {
+    fn default() -> Self {
+        Self::from_params(
+            [160, 210, 255],
+            0.96,
+            0.0,
+            0.55,
+            0.5,
+            1.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            1, // DefaultLit
+            0.0,
+            0.1,
+            [255, 180, 140],
+            0.5,
+            FootprintShape::HardDisc,
+            0,
+            1,
+            0, // SceneDefault
+            false,
+            false,
+            false,
+        )
+    }
+}
+
+impl MaterialGpu {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_params(
+        color_srgb: [u8; 3],
+        opacity: f32,
+        metallic: f32,
+        roughness: f32,
+        specular: f32,
+        ao: f32,
+        emissive_color: [f32; 3],
+        emissive_intensity: f32,
+        shading_model: u8,
+        clear_coat: f32,
+        clear_coat_roughness: f32,
+        subsurface_color: [u8; 3],
+        subsurface_opacity: f32,
+        footprint: FootprintShape,
+        ramp_id: u8,
+        outline_group_id: u16,
+        palette_mode: u8,
+        pixel_override: bool,
+        tint_override: bool,
+        override_meta: bool,
+    ) -> Self {
+        let flags = (if pixel_override { MAT_FLAG_PIXEL_OVERRIDE } else { 0 })
+            | (if tint_override { MAT_FLAG_TINT_OVERRIDE } else { 0 });
+        let sss_rgb24 = (subsurface_color[0] as u32)
+            | ((subsurface_color[1] as u32) << 8)
+            | ((subsurface_color[2] as u32) << 16);
+        let p0 = sss_rgb24
+            | (((shading_model as u32) & 0xF) << 24)
+            | (((palette_mode as u32) & 0x3) << 28)
+            | ((flags & 0x3) << 30);
+
+        let cc_u8 = (clear_coat.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let cc_rough_u8 = (clear_coat_roughness.clamp(0.02, 1.0) * 255.0).round() as u32;
+        let p1 = cc_u8
+            | (cc_rough_u8 << 8)
+            | (((footprint as u32) & 0xF) << 16)
+            | (((ramp_id as u32) & 0xF) << 20);
+
+        let ext_flags = if override_meta { MAT_EXT_OVERRIDE_META } else { 0 };
+        let p2 = (outline_group_id as u32) | ((ext_flags & 0xFFFF) << 16);
+
+        let em_scale = emissive_intensity.max(0.0);
+        Self {
+            base_color_opacity: [
+                srgb_u8_to_linear(color_srgb[0]),
+                srgb_u8_to_linear(color_srgb[1]),
+                srgb_u8_to_linear(color_srgb[2]),
+                opacity.clamp(0.0, 1.0),
+            ],
+            pbr_params: [
+                metallic.clamp(0.0, 1.0),
+                roughness.clamp(0.04, 1.0),
+                specular.clamp(0.0, 1.0),
+                ao.clamp(0.0, 1.0),
+            ],
+            emissive_sss: [
+                emissive_color[0].max(0.0) * em_scale,
+                emissive_color[1].max(0.0) * em_scale,
+                emissive_color[2].max(0.0) * em_scale,
+                subsurface_opacity.clamp(0.0, 1.0),
+            ],
+            packed_ext: [p0, p1, p2, 0],
+        }
+    }
+}
+
+/// Per-entity GPU instance transform, visibility, exact `EntityId`, and base `material_id` (96B).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Pod, Zeroable)]
 pub struct GpuInstance {
     /// Column-major 4x4 Local -> World affine transform (ignored when `INSTANCE_FLAG_WORLD_SPACE_LIVE` is set).
     pub model: [[f32; 4]; 4],
-    /// `[entity_id_lo, entity_id_hi, flags, mat_packed(outline_group_id | footprint<<16 | ramp<<24)]`
+    /// `[entity_id_lo, entity_id_hi, flags, material_id]`
     pub entity_id_flags: [u32; 4],
     /// `[tint_lin_r, tint_lin_g, tint_lin_b, opacity_mult]`
     pub tint_material: [f32; 4],
@@ -155,13 +278,19 @@ impl GpuInstance {
         }
     }
 
-    /// Attach GPU-side material override (used for external `.ply`/`.splat` assets with `PixelMaterialComp`).
-    pub fn with_material_override(
+    /// Assign base `material_id` slot inside `GpuSplatPool::materials_buf`.
+    pub fn with_material_id(mut self, material_id: u32, per_splat_mat: bool) -> Self {
+        self.entity_id_flags[3] = material_id;
+        if per_splat_mat {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_PER_SPLAT_MAT;
+        }
+        self
+    }
+
+    /// Attach GPU-side tint & opacity override on this instance (referencing `material_id` for full PBR/pixel overrides).
+    pub fn with_tint_override(
         mut self,
         color_srgb: [u8; 3],
-        ramp_id: u8,
-        footprint: FootprintShape,
-        outline_group_id: u16,
         opacity: f32,
         tint_override: bool,
     ) -> Self {
@@ -169,9 +298,6 @@ impl GpuInstance {
         if tint_override {
             self.entity_id_flags[2] |= INSTANCE_FLAG_TINT_OVERRIDE;
         }
-        self.entity_id_flags[3] = (outline_group_id as u32)
-            | ((footprint as u32) << 16)
-            | ((ramp_id as u32) << 24);
         self.tint_material = [
             srgb_u8_to_linear(color_srgb[0]),
             srgb_u8_to_linear(color_srgb[1]),
@@ -179,6 +305,11 @@ impl GpuInstance {
             opacity.clamp(0.0, 1.0),
         ];
         self
+    }
+
+    #[inline]
+    pub fn material_id(&self) -> u32 {
+        self.entity_id_flags[3]
     }
 
     #[inline]
@@ -244,7 +375,28 @@ pub fn unpack_rgb_ramp(v: f32) -> ([u8; 3], u8) {
 
 #[inline]
 pub fn pack_kind_footprint(kind_id: u16, footprint: FootprintShape, seed: u8) -> f32 {
-    let bits = (kind_id as u32) | ((footprint as u32) << 16) | ((seed as u32) << 24);
+    pack_kind_footprint_mat(kind_id, footprint, seed, 0)
+}
+
+/// Pack `kind_id` (16b), `footprint` (3b @ 16..19), `seed_row` (2b @ 24..26), and 11-bit
+/// `local_mat_slot` (5b @ 19..24 | 6b @ 26..32) into a single `f32` word (100% backwards-compatible
+/// with legacy splats where unused bits are 0 -> `local_mat_slot == 0`).
+#[inline]
+pub fn pack_kind_footprint_mat(
+    kind_id: u16,
+    footprint: FootprintShape,
+    seed: u8,
+    local_mat_slot: u16,
+) -> f32 {
+    let fp = (footprint as u32) & 0x7;
+    let seed_row = (seed as u32) & 0x3;
+    let lo5 = (local_mat_slot as u32) & 0x1F;
+    let hi6 = ((local_mat_slot as u32) >> 5) & 0x3F;
+    let bits = (kind_id as u32)
+        | (fp << 16)
+        | (lo5 << 19)
+        | (seed_row << 24)
+        | (hi6 << 26);
     f32::from_bits(bits)
 }
 
@@ -253,9 +405,15 @@ pub fn unpack_kind_footprint(v: f32) -> (u16, FootprintShape, u8) {
     let bits = v.to_bits();
     (
         (bits & 0xFFFF) as u16,
-        FootprintShape::from_u8(((bits >> 16) & 0xFF) as u8),
-        ((bits >> 24) & 0xFF) as u8,
+        FootprintShape::from_u8(((bits >> 16) & 0x7) as u8),
+        ((bits >> 24) & 0x3) as u8,
     )
+}
+
+#[inline]
+pub fn unpack_local_mat_slot(v: f32) -> u16 {
+    let bits = v.to_bits();
+    (((bits >> 19) & 0x1F) | (((bits >> 26) & 0x3F) << 5)) as u16
 }
 
 #[inline]
@@ -382,8 +540,19 @@ mod tests {
     #[test]
     fn splat_gpu_is_64_bytes() {
         assert_eq!(std::mem::size_of::<SplatGpu>(), 64);
+        assert_eq!(std::mem::size_of::<MaterialGpu>(), 64);
         assert_eq!(std::mem::size_of::<ProjectedSplat>(), 96);
         assert_eq!(std::mem::size_of::<GpuInstance>(), 96);
+    }
+
+    #[test]
+    fn pack_kind_footprint_mat_roundtrip() {
+        let w = pack_kind_footprint_mat(42, FootprintShape::Star, 3, 1337);
+        let (k, fp, seed) = unpack_kind_footprint(w);
+        assert_eq!(k, 42);
+        assert_eq!(fp, FootprintShape::Star);
+        assert_eq!(seed, 3);
+        assert_eq!(unpack_local_mat_slot(w), 1337);
     }
 
     #[test]

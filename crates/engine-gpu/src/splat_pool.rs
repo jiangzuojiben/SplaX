@@ -1,13 +1,14 @@
 use bytemuck::{Pod, Zeroable};
 pub use engine_splat::types::{
-    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_TINT_OVERRIDE,
-    INSTANCE_FLAG_WORLD_SPACE_LIVE,
+    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_PER_SPLAT_MAT,
+    INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu,
 };
 use engine_splat::types::{ProjectedSplat, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const POOL_BLOCK_ALIGN: u32 = 256;
 pub const INITIAL_INSTANCE_CAPACITY: u32 = 256;
+pub const INITIAL_MATERIAL_CAPACITY: u32 = 256;
 
 static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -36,6 +37,7 @@ pub struct GpuSplatPool {
     pub live_splats_buf: wgpu::Buffer,
     pub splat_instance_ids_buf: wgpu::Buffer,
     pub instances_buf: wgpu::Buffer,
+    pub materials_buf: wgpu::Buffer,
     pub projected_buf: wgpu::Buffer,
     pub sort_keys_buf: wgpu::Buffer,
     pub sort_vals_buf: wgpu::Buffer,
@@ -46,16 +48,20 @@ pub struct GpuSplatPool {
     pub capacity_padded: u32,
     pub instance_count: u32,
     pub instance_capacity: u32,
+    pub material_count: u32,
+    pub material_capacity: u32,
     pub use_live: bool,
     /// Incremented whenever buffers reallocate OR active buffer toggles (`rest` <-> `live`),
     /// signaling downstream passes to refresh their cached BindGroups.
     pub generation: u64,
-    /// Lightweight CPU mirrors for `SortMode::CpuCounting` and fast single-instance updates.
+    /// Lightweight CPU mirrors for `SortMode::CpuCounting` and fast single-instance/material updates.
     pub instances_cpu: Vec<GpuInstance>,
+    pub materials_cpu: Vec<MaterialGpu>,
     pub splat_instance_ids_cpu: Vec<u32>,
-    /// Monotonic counter of full splat buffer uploads (used to assert zero-reupload on Transform/Active edits).
+    /// Monotonic counters (used to assert zero-reupload on Transform/Active/Material edits).
     splat_upload_count: u64,
     instance_write_count: u64,
+    material_write_count: u64,
 }
 
 impl GpuSplatPool {
@@ -68,6 +74,7 @@ impl GpuSplatPool {
         let padded = Self::padded_for(initial_count);
         let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
         let instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
+        let materials_buf = allocate_materials_buffer(device, INITIAL_MATERIAL_CAPACITY);
         let draw_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_draw_indirect"),
             size: std::mem::size_of::<DrawIndirectArgs>() as u64,
@@ -82,6 +89,7 @@ impl GpuSplatPool {
             live_splats_buf: live,
             splat_instance_ids_buf: inst_ids,
             instances_buf,
+            materials_buf,
             projected_buf: proj,
             sort_keys_buf: keys,
             sort_vals_buf: vals,
@@ -91,12 +99,16 @@ impl GpuSplatPool {
             capacity_padded: padded,
             instance_count: 1,
             instance_capacity: INITIAL_INSTANCE_CAPACITY,
+            material_count: 1,
+            material_capacity: INITIAL_MATERIAL_CAPACITY,
             use_live: false,
             generation: next_generation(),
             instances_cpu: vec![GpuInstance::identity_live(0)],
+            materials_cpu: vec![MaterialGpu::default()],
             splat_instance_ids_cpu: vec![0; initial_count],
             splat_upload_count: 0,
             instance_write_count: 0,
+            material_write_count: 0,
         }
     }
 
@@ -106,6 +118,10 @@ impl GpuSplatPool {
 
     pub fn instance_write_count(&self) -> u64 {
         self.instance_write_count
+    }
+
+    pub fn material_write_count(&self) -> u64 {
+        self.material_write_count
     }
 
     /// Active splat buffer read by `engine-render::project_splats`.
@@ -235,6 +251,51 @@ impl GpuSplatPool {
         true
     }
 
+    /// Upload the full GPU material table (`MaterialGpu[]`, 64B/entry).
+    pub fn upload_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        materials: &[MaterialGpu],
+    ) {
+        let fallback = [MaterialGpu::default()];
+        let effective: &[MaterialGpu] = if materials.is_empty() {
+            &fallback
+        } else {
+            materials
+        };
+        let needed = effective.len() as u32;
+        if needed > self.material_capacity {
+            let new_cap = needed.next_power_of_two().max(INITIAL_MATERIAL_CAPACITY);
+            self.materials_buf = allocate_materials_buffer(device, new_cap);
+            self.material_capacity = new_cap;
+            self.generation = next_generation();
+        }
+        self.material_count = needed;
+        queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(effective));
+        self.materials_cpu.clear();
+        self.materials_cpu.extend_from_slice(effective);
+        self.material_write_count = self.material_write_count.saturating_add(1);
+    }
+
+    /// O(1) single-material GPU update (64 bytes): zero CPU re-bake, zero splat buffer re-upload!
+    pub fn update_material_slot(
+        &mut self,
+        queue: &wgpu::Queue,
+        slot: u32,
+        material: MaterialGpu,
+    ) -> bool {
+        let idx = slot as usize;
+        if idx >= self.materials_cpu.len() {
+            return false;
+        }
+        self.materials_cpu[idx] = material;
+        let offset = (idx as u64) * std::mem::size_of::<MaterialGpu>() as u64;
+        queue.write_buffer(&self.materials_buf, offset, bytemuck::bytes_of(&material));
+        self.material_write_count = self.material_write_count.saturating_add(1);
+        true
+    }
+
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
     pub fn copy_rest_to_live(&self, encoder: &mut wgpu::CommandEncoder) {
         let byte_len = (self.splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
@@ -258,6 +319,19 @@ impl GpuSplatPool {
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
     }
+}
+
+fn allocate_materials_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    let cap = capacity.max(1) as usize;
+    let initial = vec![MaterialGpu::default(); cap];
+    wgpu::util::DeviceExt::create_buffer_init(
+        device,
+        &wgpu::util::BufferInitDescriptor {
+            label: Some("pool_gpu_materials"),
+            contents: bytemuck::cast_slice(&initial),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        },
+    )
 }
 
 fn allocate_instances_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {

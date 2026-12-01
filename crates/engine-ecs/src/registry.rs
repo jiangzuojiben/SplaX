@@ -17,6 +17,10 @@ pub enum ComponentKind {
     MpmBody,
     ForceField,
     DirectionalLight,
+    PointLight,
+    SpotLight,
+    RectLight,
+    SkyLight,
     Camera,
 }
 
@@ -45,6 +49,10 @@ pub enum ComponentData {
     MpmBody(MpmBodyComp),
     ForceField(ForceFieldComp),
     DirectionalLight(DirectionalLightComp),
+    PointLight(PointLightComp),
+    SpotLight(SpotLightComp),
+    RectLight(RectLightComp),
+    SkyLight(SkyLightComp),
     Camera(CameraComp),
 }
 
@@ -61,6 +69,10 @@ impl ComponentData {
             ComponentData::MpmBody(_) => ComponentKind::MpmBody,
             ComponentData::ForceField(_) => ComponentKind::ForceField,
             ComponentData::DirectionalLight(_) => ComponentKind::DirectionalLight,
+            ComponentData::PointLight(_) => ComponentKind::PointLight,
+            ComponentData::SpotLight(_) => ComponentKind::SpotLight,
+            ComponentData::RectLight(_) => ComponentKind::RectLight,
+            ComponentData::SkyLight(_) => ComponentKind::SkyLight,
             ComponentData::Camera(_) => ComponentKind::Camera,
         }
     }
@@ -85,6 +97,10 @@ impl ComponentData {
             ComponentKind::DirectionalLight => {
                 ComponentData::DirectionalLight(DirectionalLightComp::default())
             }
+            ComponentKind::PointLight => ComponentData::PointLight(PointLightComp::default()),
+            ComponentKind::SpotLight => ComponentData::SpotLight(SpotLightComp::default()),
+            ComponentKind::RectLight => ComponentData::RectLight(RectLightComp::default()),
+            ComponentKind::SkyLight => ComponentData::SkyLight(SkyLightComp::default()),
             ComponentKind::Camera => ComponentData::Camera(CameraComp::default()),
         }
     }
@@ -164,6 +180,34 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         triggers_asset_rebuild: false,
     },
     ComponentMeta {
+        kind: ComponentKind::PointLight,
+        type_id: "point_light",
+        display_name: "Point Light",
+        icon: "💡",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::SpotLight,
+        type_id: "spot_light",
+        display_name: "Spot Light",
+        icon: "🔦",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::RectLight,
+        type_id: "rect_light",
+        display_name: "Rect Light",
+        icon: "▭",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::SkyLight,
+        type_id: "sky_light",
+        display_name: "Sky Light",
+        icon: "☁",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
         kind: ComponentKind::Camera,
         type_id: "camera",
         display_name: "Camera",
@@ -213,6 +257,18 @@ impl EntityBlueprint {
         if let Some(ref c) = self.directional_light {
             out.push(ComponentData::DirectionalLight(c.clone()));
         }
+        if let Some(ref c) = self.point_light {
+            out.push(ComponentData::PointLight(c.clone()));
+        }
+        if let Some(ref c) = self.spot_light {
+            out.push(ComponentData::SpotLight(c.clone()));
+        }
+        if let Some(ref c) = self.rect_light {
+            out.push(ComponentData::RectLight(c.clone()));
+        }
+        if let Some(ref c) = self.sky_light {
+            out.push(ComponentData::SkyLight(c.clone()));
+        }
         if let Some(ref c) = self.camera {
             out.push(ComponentData::Camera(c.clone()));
         }
@@ -233,6 +289,10 @@ impl EntityBlueprint {
                 ComponentData::MpmBody(v) => self.mpm_body = Some(v),
                 ComponentData::ForceField(v) => self.force_field = Some(v),
                 ComponentData::DirectionalLight(v) => self.directional_light = Some(v),
+                ComponentData::PointLight(v) => self.point_light = Some(v),
+                ComponentData::SpotLight(v) => self.spot_light = Some(v),
+                ComponentData::RectLight(v) => self.rect_light = Some(v),
+                ComponentData::SkyLight(v) => self.sky_light = Some(v),
                 ComponentData::Camera(v) => self.camera = Some(v),
             }
         }
@@ -254,6 +314,10 @@ impl EntityPatch {
             ComponentData::MpmBody(v) => p.mpm_body = Some(Some(v)),
             ComponentData::ForceField(v) => p.force_field = Some(Some(v)),
             ComponentData::DirectionalLight(v) => p.directional_light = Some(Some(v)),
+            ComponentData::PointLight(v) => p.point_light = Some(Some(v)),
+            ComponentData::SpotLight(v) => p.spot_light = Some(Some(v)),
+            ComponentData::RectLight(v) => p.rect_light = Some(Some(v)),
+            ComponentData::SkyLight(v) => p.sky_light = Some(Some(v)),
             ComponentData::Camera(v) => p.camera = Some(Some(v)),
         }
         p
@@ -273,6 +337,10 @@ impl EntityPatch {
             ComponentKind::MpmBody => p.mpm_body = Some(None),
             ComponentKind::ForceField => p.force_field = Some(None),
             ComponentKind::DirectionalLight => p.directional_light = Some(None),
+            ComponentKind::PointLight => p.point_light = Some(None),
+            ComponentKind::SpotLight => p.spot_light = Some(None),
+            ComponentKind::RectLight => p.rect_light = Some(None),
+            ComponentKind::SkyLight => p.sky_light = Some(None),
             ComponentKind::Camera => p.camera = Some(None),
         }
         p

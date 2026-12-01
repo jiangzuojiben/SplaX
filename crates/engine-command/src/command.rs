@@ -1,7 +1,8 @@
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
-    DebugView, DitherMode, FootprintShape, RenderSettings, SortMode,
+    ColorManagementSettings, DebugView, DitherMode, FootprintShape, LightingSettings,
+    PostProcessSettings, RenderSettings, SortMode, StylizationPipelineMode,
 };
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
@@ -88,6 +89,9 @@ impl CameraPatch {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettingsPatch {
+    /// Optional 1-click preset applied before individual overrides (`"stylized_pbr_pixel"`, `"hd2d_pbr"`, `"true_color_pbr"`).
+    pub style_preset: Option<String>,
+    pub pipeline_mode: Option<StylizationPipelineMode>,
     pub pixel_scale: Option<u32>,
     pub sort_mode: Option<SortMode>,
     pub splat_scale: Option<f32>,
@@ -103,17 +107,41 @@ pub struct RenderSettingsPatch {
     pub outline_color_srgb: Option<[f32; 3]>,
     pub sun_azimuth_deg: Option<f32>,
     pub sun_elevation_deg: Option<f32>,
+    pub sun_color_srgb: Option<[f32; 3]>,
     pub relight_strength: Option<f32>,
     pub ambient_strength: Option<f32>,
     pub background_srgb: Option<[f32; 3]>,
     pub animate: Option<bool>,
     pub anim_speed: Option<f32>,
     pub debug_view: Option<DebugView>,
+    pub lighting: Option<LightingSettings>,
+    pub color: Option<ColorManagementSettings>,
+    pub post: Option<PostProcessSettings>,
 }
 
 impl RenderSettingsPatch {
     pub fn apply_to(&self, s: &mut RenderSettings) -> DirtyFlags {
         let mut dirty = DirtyFlags::NONE;
+        if let Some(ref preset) = self.style_preset {
+            match preset.as_str() {
+                "stylized_pbr_pixel" | "stylized" => {
+                    s.apply_stylized_pbr_pixel_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                "hd2d_pbr" | "hd2d" => {
+                    s.apply_hd2d_pbr_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                "true_color_pbr" | "true_color" => {
+                    s.apply_true_color_pbr_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                _ => {}
+            }
+        }
+        if let Some(v) = self.pipeline_mode {
+            s.pipeline_mode = v;
+        }
         if let Some(v) = self.pixel_scale {
             s.pixel_scale = v.clamp(1, 8);
             dirty |= DirtyFlags::VIRTUAL_SIZE;
@@ -161,6 +189,9 @@ impl RenderSettingsPatch {
         if let Some(v) = self.sun_elevation_deg {
             s.sun_elevation_deg = v.clamp(1.0, 89.5);
         }
+        if let Some(v) = self.sun_color_srgb {
+            s.sun_color_srgb = v;
+        }
         if let Some(v) = self.relight_strength {
             s.relight_strength = v.clamp(0.0, 1.0);
         }
@@ -178,6 +209,15 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.debug_view {
             s.debug_view = v;
+        }
+        if let Some(ref v) = self.lighting {
+            s.lighting = v.clone();
+        }
+        if let Some(ref v) = self.color {
+            s.color = v.clone();
+        }
+        if let Some(ref v) = self.post {
+            s.post = v.clone();
         }
         dirty
     }

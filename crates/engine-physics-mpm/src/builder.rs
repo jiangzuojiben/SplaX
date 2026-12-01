@@ -4,12 +4,13 @@ use engine_ecs::components::*;
 use engine_ecs::world::GameWorld;
 pub use engine_scene::scene_doc::preset_mpm_playground;
 use engine_scene::scene_doc::{
-    apply_pixel_material_to_external_splat, collect_world_solids, resolve_entity_local_asset,
+    apply_pixel_material_to_external_splat, build_entity_material_gpu, collect_world_solids,
+    resolve_entity_local_asset,
 };
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::types::{
-    AnimMode, GpuInstance, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis,
-    tangent_basis, unpack_normal_anim,
+    AnimMode, GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds,
+    covariance_from_basis, tangent_basis, unpack_normal_anim,
 };
 use glam::{Mat4, Vec3};
 use std::collections::hash_map::DefaultHasher;
@@ -61,6 +62,7 @@ pub struct MpmBuildOutput {
     /// Per-splat GPU instance indices (`WORLD_SPACE_LIVE | ACTIVE`, carrying exact `EntityId` for picking).
     pub splat_instance_ids: Vec<u32>,
     pub instances: Vec<GpuInstance>,
+    pub materials: Vec<MaterialGpu>,
     pub pos_mass: Vec<[f32; 4]>,
     pub vel_jp: Vec<[f32; 4]>,
     pub deform_f: Vec<[f32; 4]>,
@@ -628,6 +630,53 @@ pub fn build_mpm_world_with_assets(
         instances.push(GpuInstance::identity_live(0));
     }
 
+    // Build GPU PBR material table for every MPM and static instance in this world
+    let mut materials = vec![MaterialGpu::default()];
+    for inst in &mut instances {
+        let eid = EntityId(inst.entity_id());
+        if eid.0 == 0 {
+            continue;
+        }
+        let is_csg = world
+            .hecs_entity(eid)
+            .map(|e| world.ecs.get::<&CsgGroupComp>(e).is_ok())
+            .unwrap_or(false);
+        if is_csg {
+            let base = materials.len() as u32;
+            for &cid in world.entity_ids() {
+                if world.parent_of(cid) != Some(eid) || !world.is_effective_active(cid) {
+                    continue;
+                }
+                let Some(ce) = world.hecs_entity(cid) else {
+                    continue;
+                };
+                if world.ecs.get::<&ProceduralSdfComp>(ce).is_err() {
+                    continue;
+                }
+                materials.push(build_entity_material_gpu(world, cid).unwrap_or_default());
+            }
+            if materials.len() as u32 > base {
+                *inst = inst.with_material_id(base, true);
+            }
+        } else {
+            let slot = materials.len() as u32;
+            let mut m = build_entity_material_gpu(world, eid).unwrap_or_default();
+            // External `.ply`/`.splat` MPM entities already applied `apply_pixel_material_to_external_splat`
+            // (preserving per-splat opacity variation); keep `override_meta` enabled for procedural
+            // entities (SDF, ParticleVolume, Cloth) so live Footprint/Ramp/Outline/Opacity edits take effect
+            // without invalidating AssetServer's procedural cache!
+            let is_external = world
+                .hecs_entity(eid)
+                .map(|e| world.ecs.get::<&SplatAssetRefComp>(e).is_ok())
+                .unwrap_or(false);
+            if is_external {
+                m.packed_ext[2] &= 0xFFFF;
+            }
+            materials.push(m);
+            *inst = inst.with_material_id(slot, false);
+        }
+    }
+
     let (bmin, bmax) = compute_bounds(&splats);
     let mut wb = WorldBuffer::from_splats(world.meta.name.clone(), splats);
     wb.bounds_min = bmin;
@@ -666,6 +715,7 @@ pub fn build_mpm_world_with_assets(
         world_buffer: wb,
         splat_instance_ids,
         instances,
+        materials,
         pos_mass,
         vel_jp,
         deform_f,
@@ -811,6 +861,7 @@ mod tests {
                 opacity: 0.5,
                 outline_group_id: 7,
                 tint_override: true,
+                ..Default::default()
             }),
             mpm_body: Some(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
@@ -834,5 +885,67 @@ mod tests {
         let (kind_id, footprint, _seed) = unpack_kind_footprint(s.cov1_kind[3]);
         assert_eq!(kind_id, 7);
         assert_eq!(footprint, FootprintShape::Square);
+    }
+
+    #[test]
+    fn mpm_procedural_particle_volume_keeps_live_override_meta_for_footprint_edits() {
+        let mut assets = AssetServer::new();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let id = world.spawn_blueprint(EntityBlueprint {
+            name: "WaterSplash".into(),
+            particle_volume: Some(ParticleVolumeComp {
+                half_extents: [0.5, 0.3, 0.5],
+                count: 64,
+                radius: 0.09,
+                seed: 42,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [44, 232, 245],
+                ramp_id: 3,
+                footprint: FootprintShape::HardDisc,
+                opacity: 0.95,
+                outline_group_id: 7,
+                ..Default::default()
+            }),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Fluid,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        // Warm AssetServer cache with initial HardDisc footprint
+        let _initial = build_mpm_world_with_assets(&world, Some(&mut assets), None);
+
+        // Live edit footprint/ramp/outline/opacity (does not invalidate AssetServer cache)
+        {
+            let e = world.hecs_entity(id).unwrap();
+            let mut m = world.ecs.get::<&mut PixelMaterialComp>(e).unwrap();
+            m.footprint = FootprintShape::Square;
+            m.ramp_id = 6;
+            m.outline_group_id = 12;
+            m.opacity = 0.6;
+        }
+        let updated = build_mpm_world_with_assets(&world, Some(&mut assets), None);
+        let inst = updated
+            .instances
+            .iter()
+            .find(|i| i.entity_id() == id.0)
+            .expect("WaterSplash instance");
+        let mat_gpu = updated.materials[inst.material_id() as usize];
+        // Bit 16 of packed_ext[2] is `override_meta` — must remain 1 so GPU uses live Footprint/Ramp/Outline/Opacity!
+        assert_ne!(
+            (mat_gpu.packed_ext[2] >> 16) & 1,
+            0,
+            "procedural MPM entity must keep override_meta enabled"
+        );
+        assert_eq!(
+            (mat_gpu.packed_ext[1] >> 16) & 7,
+            FootprintShape::Square as u32
+        );
+        assert_eq!((mat_gpu.packed_ext[1] >> 20) & 0xF, 6);
+        assert_eq!(mat_gpu.packed_ext[2] & 0xFFFF, 12);
+        assert!((mat_gpu.base_color_opacity[3] - 0.6).abs() < 1e-4);
     }
 }

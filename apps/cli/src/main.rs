@@ -20,8 +20,9 @@ use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::{DebugView, DitherMode};
 use engine_runtime::ipc::discover_instances;
 use engine_scene::scene_doc::{
-    SceneDoc, assemble_scene_instances, builtin_world_by_name, resolve_effective_render_settings,
-    resolve_picked_entity, world_from_external_splat_file,
+    SceneDoc, assemble_scene_instances, builtin_world_by_name, collect_scene_lighting_input,
+    resolve_effective_render_settings, resolve_picked_entity, resolve_primary_camera,
+    world_from_external_splat_file,
 };
 use rpc_client::RpcClient;
 use serde::Serialize;
@@ -318,6 +319,10 @@ enum CliPass {
     Kind,
     MpmVel,
     MpmStress,
+    Shadows,
+    Ao,
+    IndirectGi,
+    Reflections,
 }
 
 impl From<CliPass> for DebugView {
@@ -330,6 +335,10 @@ impl From<CliPass> for DebugView {
             CliPass::Kind => DebugView::KindId,
             CliPass::MpmVel => DebugView::MpmVelocity,
             CliPass::MpmStress => DebugView::MpmStress,
+            CliPass::Shadows => DebugView::Shadows,
+            CliPass::Ao => DebugView::Ao,
+            CliPass::IndirectGi => DebugView::IndirectGi,
+            CliPass::Reflections => DebugView::Reflections,
         }
     }
 }
@@ -353,6 +362,9 @@ enum RenderAction {
         palette: Option<String>,
         #[arg(long)]
         dither: Option<String>,
+        /// Optional render style preset: stylized | hd2d | true_color
+        #[arg(long)]
+        style_preset: Option<String>,
     },
     Turn {
         #[arg(long, default_value = "turnaround.png")]
@@ -1329,6 +1341,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &assembled.splat_instance_ids,
                         &assembled.instances,
                     );
+                    pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
 
                     let mut settings = state.settings.clone();
                     settings.pixel_scale = sc;
@@ -1409,13 +1422,30 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
         Commands::Render { action } => {
             let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
-            state.ensure_baked_world();
-            state
-                .camera
-                .frame_bounds(state.baked_world.center(), state.baked_world.radius());
+            let mut assets = AssetServer::new();
+            let assembled = assemble_scene_instances(&state.world, &mut assets, None);
+            state.set_scene_metrics(
+                assembled.bounds_min,
+                assembled.bounds_max,
+                assembled.local_splats.len(),
+            );
+            if let Some((scene_cam, _)) = resolve_primary_camera(&state.world, &state.camera) {
+                state.camera = scene_cam;
+            } else {
+                state
+                    .camera
+                    .frame_bounds(state.scene_center(), state.scene_radius());
+            }
             let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
-            let mut pool = GpuSplatPool::new(&gpu.device, state.baked_world.splats.len());
-            pool.upload_rest(&gpu.device, &gpu.queue, &state.baked_world.splats);
+            let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len());
+            pool.upload_rest_instanced(
+                &gpu.device,
+                &gpu.queue,
+                &assembled.local_splats,
+                &assembled.splat_instance_ids,
+                &assembled.instances,
+            );
+            pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
 
             match action {
                 RenderAction::Shot {
@@ -1427,6 +1457,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     pass,
                     palette,
                     dither,
+                    style_preset,
                 } => {
                     let w = (*width).max(1);
                     let h = (*height).max(1);
@@ -1453,6 +1484,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         CommandSource::Cli,
                         EngineCommand::SetRenderSettings {
                             patch: RenderSettingsPatch {
+                                style_preset: style_preset.clone(),
                                 pixel_scale: Some(sc),
                                 debug_view: Some((*pass).into()),
                                 dither_mode,
@@ -1475,6 +1507,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         state.active_palette(),
                         &eff_settings,
                     );
+                    renderer.set_scene_lighting(collect_scene_lighting_input(
+                        &state.world,
+                        assembled.bounds_min,
+                        assembled.bounds_max,
+                        &eff_settings,
+                    ));
                     let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shot_dummy"),
                         size: wgpu::Extent3d {
@@ -1490,19 +1528,22 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         view_formats: &[],
                     });
                     let view = dummy.create_view(&Default::default());
-                    let mut encoder = gpu.device.create_command_encoder(&Default::default());
-                    renderer.encode_frame(
-                        &gpu.device,
-                        &gpu.queue,
-                        &mut encoder,
-                        &view,
-                        &pool,
-                        &state.baked_world.splats,
-                        &state.camera,
-                        &eff_settings,
-                        *time,
-                    );
-                    gpu.queue.submit(Some(encoder.finish()));
+                    // Warm 2 frames so auto-exposure / multi-bounce surfel GI converge
+                    for _ in 0..2 {
+                        let mut encoder = gpu.device.create_command_encoder(&Default::default());
+                        renderer.encode_frame(
+                            &gpu.device,
+                            &gpu.queue,
+                            &mut encoder,
+                            &view,
+                            &pool,
+                            &assembled.local_splats,
+                            &state.camera,
+                            &eff_settings,
+                            *time,
+                        );
+                        gpu.queue.submit(Some(encoder.finish()));
+                    }
                     gpu.device.poll(wgpu::Maintain::Wait);
 
                     let (ew, eh) = renderer
@@ -1510,7 +1551,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .map_err(CliErr::internal)?;
                     Ok(serde_json::json!({
                         "scene": state.world.meta.name,
-                        "splats": state.baked_world.splats.len(),
+                        "splats": assembled.local_splats.len(),
                         "output": out.display().to_string(),
                         "width": ew,
                         "height": eh,
@@ -1539,12 +1580,18 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         state.active_palette(),
                         &eff_settings,
                     );
+                    renderer.set_scene_lighting(collect_scene_lighting_input(
+                        &state.world,
+                        assembled.bounds_min,
+                        assembled.bounds_max,
+                        &eff_settings,
+                    ));
                     let (sw, sh) = render_turnaround_contact_sheet(
                         &gpu.device,
                         &gpu.queue,
                         &mut renderer,
                         &pool,
-                        &state.baked_world.splats,
+                        &assembled.local_splats,
                         &state.camera,
                         &eff_settings,
                         *angles,
@@ -1583,12 +1630,18 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         state.active_palette(),
                         &eff_settings,
                     );
+                    renderer.set_scene_lighting(collect_scene_lighting_input(
+                        &state.world,
+                        assembled.bounds_min,
+                        assembled.bounds_max,
+                        &eff_settings,
+                    ));
                     let files = render_diagnostic_passes(
                         &gpu.device,
                         &gpu.queue,
                         &mut renderer,
                         &pool,
-                        &state.baked_world.splats,
+                        &assembled.local_splats,
                         &state.camera,
                         &eff_settings,
                         *width,
@@ -1742,6 +1795,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             state.active_palette(),
                             &eff_settings,
                         );
+                        renderer.set_scene_lighting(collect_scene_lighting_input(
+                            &state.world,
+                            state.baked_world.bounds_min,
+                            state.baked_world.bounds_max,
+                            &eff_settings,
+                        ));
                         let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                             label: Some("cli_mpm_shot"),
                             size: wgpu::Extent3d {
