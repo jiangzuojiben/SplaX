@@ -1,0 +1,357 @@
+use engine_command::command::{CommandSource, EngineCommand};
+use engine_editor::shell::EditorShell;
+use engine_editor::viewport::EditorViewport;
+use engine_gpu::context::GpuContext;
+use engine_runtime::host::EngineHost;
+use engine_runtime::ipc::IpcServer;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Instant;
+use winit::application::ApplicationHandler;
+use winit::dpi::PhysicalSize;
+use winit::event::{ElementState, KeyEvent, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
+use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::window::{Window, WindowId};
+
+#[derive(Debug)]
+enum AppEvent {
+    RpcWakeup,
+}
+
+struct StudioState {
+    window: Arc<Window>,
+    gpu: GpuContext,
+    surface: wgpu::Surface<'static>,
+    surface_config: wgpu::SurfaceConfiguration,
+
+    host: EngineHost,
+    ipc: Option<IpcServer>,
+    last_ipc_scene_name: String,
+    editor: EditorShell,
+    viewport: EditorViewport,
+
+    egui_ctx: egui::Context,
+    egui_state: egui_winit::State,
+    egui_renderer: egui_wgpu::Renderer,
+
+    modifiers: ModifiersState,
+    last_frame: Instant,
+}
+
+impl StudioState {
+    fn new(
+        window: Arc<Window>,
+        initial_scene: Option<PathBuf>,
+        proxy: EventLoopProxy<AppEvent>,
+    ) -> Self {
+        let size = window.inner_size();
+        let (gpu, surface, surface_config) =
+            GpuContext::new_windowed(window.clone(), size.width, size.height)
+                .expect("Failed to initialize windowed GPU context");
+
+        // Studio renders 3D scene into EditorViewport::FORMAT (Rgba8UnormSrgb), composited by egui
+        let host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            EditorViewport::FORMAT,
+            size.width,
+            size.height,
+            initial_scene.as_deref(),
+        );
+
+        let wake_fn = Arc::new(move || {
+            let _ = proxy.send_event(AppEvent::RpcWakeup);
+        });
+        let ipc = match IpcServer::start("studio", &host.state.world.meta.name, wake_fn, true) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                log::warn!("IPC server unavailable: {e}");
+                None
+            }
+        };
+        let endpoint = ipc
+            .as_ref()
+            .map(|s| s.descriptor.endpoint.clone())
+            .unwrap_or_default();
+
+        let egui_ctx = egui::Context::default();
+        let egui_state = egui_winit::State::new(
+            egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &window,
+            Some(window.scale_factor() as f32),
+            None,
+            None,
+        );
+        let mut egui_renderer =
+            egui_wgpu::Renderer::new(&gpu.device, surface_config.format, None, 1, false);
+        let viewport = EditorViewport::new(
+            &gpu.device,
+            &mut egui_renderer,
+            size.width / 2,
+            size.height / 2,
+        );
+        let editor = EditorShell::new(endpoint);
+
+        let last_ipc_scene_name = host.state.world.meta.name.clone();
+        Self {
+            window,
+            gpu,
+            surface,
+            surface_config,
+            host,
+            ipc,
+            last_ipc_scene_name,
+            editor,
+            viewport,
+            egui_ctx,
+            egui_state,
+            egui_renderer,
+            modifiers: ModifiersState::empty(),
+            last_frame: Instant::now(),
+        }
+    }
+
+    fn resize(&mut self, new_size: PhysicalSize<u32>) {
+        if new_size.width == 0 || new_size.height == 0 {
+            return;
+        }
+        self.surface_config.width = new_size.width;
+        self.surface_config.height = new_size.height;
+        self.surface.configure(&self.gpu.device, &self.surface_config);
+    }
+
+    fn handle_event(&mut self, event: &WindowEvent) -> bool {
+        let _ = self.egui_state.on_window_event(&self.window, event);
+        match event {
+            WindowEvent::CloseRequested => return true,
+            WindowEvent::Resized(s) => self.resize(*s),
+            WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
+            WindowEvent::DroppedFile(path) => {
+                if let Err(err) = self.host.load_file(&self.gpu.device, &self.gpu.queue, path) {
+                    self.host.status_message = err;
+                } else if let Some(ref mut ipc) = self.ipc {
+                    ipc.update_scene_name(&self.host.state.world.meta.name);
+                }
+            }
+            WindowEvent::KeyboardInput {
+                event:
+                    KeyEvent {
+                        state: ElementState::Pressed,
+                        physical_key: PhysicalKey::Code(code),
+                        ..
+                    },
+                ..
+            } => {
+                if !self.egui_ctx.wants_keyboard_input() {
+                    if self.modifiers.control_key() && *code == KeyCode::KeyZ {
+                        let cmd = if self.modifiers.shift_key() {
+                            EngineCommand::Redo { steps: 1 }
+                        } else {
+                            EngineCommand::Undo { steps: 1 }
+                        };
+                        let _ = self.host.execute_command(
+                            &self.gpu.device,
+                            &self.gpu.queue,
+                            CommandSource::Ui,
+                            cmd,
+                            None,
+                        );
+                    } else if *code == KeyCode::KeyR {
+                        let _ = self.host.execute_command(
+                            &self.gpu.device,
+                            &self.gpu.queue,
+                            CommandSource::Ui,
+                            EngineCommand::FrameCamera,
+                            None,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    fn render_frame(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32();
+        self.last_frame = now;
+
+        // Drain live Agent/CLI JSON-RPC requests safely on the main thread
+        if let Some(ref ipc) = self.ipc {
+            self.host
+                .drain_rpc(&self.gpu.device, &self.gpu.queue, &ipc.rx, 16);
+        }
+
+        let _ticks = self.host.tick_frame(
+            &self.gpu.device,
+            &self.gpu.queue,
+            dt,
+            self.viewport.width,
+            self.viewport.height,
+        );
+
+        let output = match self.surface.get_current_texture() {
+            Ok(frame) => frame,
+            Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
+                self.surface.configure(&self.gpu.device, &self.surface_config);
+                return;
+            }
+            Err(_) => return,
+        };
+        let swap_view = output
+            .texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+
+        let mut encoder = self
+            .gpu
+            .device
+            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("studio_frame_encoder"),
+            });
+
+        // 1. Render 3D Pixel-GS scene into offscreen EditorViewport texture (Nearest-sampled by egui)
+        self.host.encode_render_to_view(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &self.viewport.view,
+        );
+
+        // 2. Run egui_dock IDE layout & composite onto swapchain
+        let raw_input = self.egui_state.take_egui_input(&self.window);
+        let mut editor_out = Default::default();
+        let full_output = self.egui_ctx.run(raw_input, |ctx| {
+            editor_out = self.editor.draw(ctx, &mut self.host, &self.viewport);
+        });
+        self.egui_state
+            .handle_platform_output(&self.window, full_output.platform_output);
+        let tris = self
+            .egui_ctx
+            .tessellate(full_output.shapes, full_output.pixels_per_point);
+        for (id, delta) in &full_output.textures_delta.set {
+            self.egui_renderer
+                .update_texture(&self.gpu.device, &self.gpu.queue, *id, delta);
+        }
+        let screen_desc = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: [self.surface_config.width, self.surface_config.height],
+            pixels_per_point: full_output.pixels_per_point,
+        };
+        self.egui_renderer.update_buffers(
+            &self.gpu.device,
+            &self.gpu.queue,
+            &mut encoder,
+            &tris,
+            &screen_desc,
+        );
+        {
+            let rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_dock_composite"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &swap_view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            self.egui_renderer
+                .render(&mut rpass.forget_lifetime(), &tris, &screen_desc);
+        }
+        for id in &full_output.textures_delta.free {
+            self.egui_renderer.free_texture(id);
+        }
+
+        self.gpu.queue.submit(Some(encoder.finish()));
+        output.present();
+
+        // 3. Apply docked viewport resize & CommandBus actions cleanly after present
+        if let Some((w, h)) = editor_out.desired_viewport_size {
+            self.viewport
+                .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
+        }
+        self.editor
+            .apply_output(&self.gpu.device, &self.gpu.queue, &mut self.host, editor_out);
+        if self.host.state.world.meta.name != self.last_ipc_scene_name {
+            self.last_ipc_scene_name = self.host.state.world.meta.name.clone();
+            if let Some(ref mut ipc) = self.ipc {
+                ipc.update_scene_name(&self.last_ipc_scene_name);
+            }
+        }
+    }
+}
+
+struct StudioApp {
+    initial_scene: Option<PathBuf>,
+    proxy: EventLoopProxy<AppEvent>,
+    state: Option<StudioState>,
+}
+
+impl ApplicationHandler<AppEvent> for StudioApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.state.is_some() {
+            return;
+        }
+        let attrs = Window::default_attributes()
+            .with_title("CodeClaw Studio — Agent-Native Pixel Gaussian Splat Engine")
+            .with_inner_size(PhysicalSize::new(1440, 860));
+        let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
+        self.state = Some(StudioState::new(
+            window,
+            self.initial_scene.clone(),
+            self.proxy.clone(),
+        ));
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, _event: AppEvent) {
+        if let Some(ref st) = self.state {
+            st.window.request_redraw();
+        }
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(state) = self.state.as_mut() else {
+            return;
+        };
+        if matches!(event, WindowEvent::RedrawRequested) {
+            state.render_frame();
+            return;
+        }
+        if state.handle_event(&event) {
+            event_loop.exit();
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(ref state) = self.state {
+            state.window.request_redraw();
+        }
+    }
+}
+
+fn main() {
+    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let initial_scene = std::env::args().nth(1).map(PathBuf::from);
+    let event_loop = EventLoop::<AppEvent>::with_user_event()
+        .build()
+        .expect("EventLoop");
+    event_loop.set_control_flow(ControlFlow::Poll);
+    let proxy = event_loop.create_proxy();
+    let mut app = StudioApp {
+        initial_scene,
+        proxy,
+        state: None,
+    };
+    event_loop.run_app(&mut app).expect("run_app");
+}

@@ -1,0 +1,39 @@
+use crate::command::{EngineCommand, EngineQuery};
+use engine_core::camera::OrbitCamera;
+use engine_ecs::components::MpmBodyComp;
+use engine_render::settings::RenderSettings;
+use engine_scene::scene_doc::SceneDoc;
+use schemars::schema_for;
+
+/// Dump machine-readable JSON Schema for agent self-discovery (`claw schema dump`).
+pub fn dump_schema(target: &str) -> serde_json::Value {
+    match target.to_ascii_lowercase().as_str() {
+        "commands" | "command" => serde_json::to_value(schema_for!(EngineCommand)).unwrap(),
+        "queries" | "query" => serde_json::to_value(schema_for!(EngineQuery)).unwrap(),
+        "scene" => serde_json::to_value(schema_for!(SceneDoc)).unwrap(),
+        "settings" | "style" => serde_json::to_value(schema_for!(RenderSettings)).unwrap(),
+        "camera" => serde_json::to_value(schema_for!(OrbitCamera)).unwrap(),
+        "mpm" | "physics" => serde_json::to_value(schema_for!(MpmBodyComp)).unwrap(),
+        _ => serde_json::json!({
+            "commands": schema_for!(EngineCommand),
+            "queries": schema_for!(EngineQuery),
+            "scene": schema_for!(SceneDoc),
+            "settings": schema_for!(RenderSettings),
+            "camera": schema_for!(OrbitCamera),
+            "mpm_body": schema_for!(MpmBodyComp),
+        }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn schema_dump_produces_valid_json_objects() {
+        for target in ["commands", "queries", "scene", "settings", "camera", "mpm", "all"] {
+            let v = dump_schema(target);
+            assert!(v.is_object(), "schema for {target} should be object");
+        }
+    }
+}

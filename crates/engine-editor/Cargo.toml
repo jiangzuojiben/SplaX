@@ -1,0 +1,22 @@
+[package]
+name = "engine-editor"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-splat.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+engine-assets.workspace = true
+engine-command.workspace = true
+engine-gpu.workspace = true
+engine-physics-mpm.workspace = true
+engine-render.workspace = true
+engine-runtime.workspace = true
+wgpu.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui_dock.workspace = true
+rfd.workspace = true
+log.workspace = true

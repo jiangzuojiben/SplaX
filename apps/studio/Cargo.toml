@@ -1,0 +1,27 @@
+[package]
+name = "claw-studio"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "claw-studio"
+path = "src/main.rs"
+
+[dependencies]
+engine-core.workspace = true
+engine-splat.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+engine-assets.workspace = true
+engine-command.workspace = true
+engine-gpu.workspace = true
+engine-render.workspace = true
+engine-runtime.workspace = true
+engine-editor.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+log.workspace = true
+env_logger.workspace = true

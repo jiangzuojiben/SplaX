@@ -1,0 +1,245 @@
+use engine_core::camera::{OrbitCamera, ProjectionMode};
+use engine_core::dirty::DirtyFlags;
+use engine_ecs::components::EntityId;
+use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_render::settings::{DebugView, DitherMode, RenderSettings, SortMode};
+use engine_scene::scene_doc::SceneDoc;
+use engine_splat::types::FootprintShape;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandSource {
+    Ui,
+    Cli,
+    Rpc,
+    Replay,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CameraPreset {
+    Isometric,
+    Perspective,
+    Front,
+    Top,
+    Side,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum SimControl {
+    Edit,
+    Play,
+    Pause,
+    Stop,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct CameraPatch {
+    pub target: Option<[f32; 3]>,
+    pub yaw: Option<f32>,
+    pub pitch: Option<f32>,
+    pub distance: Option<f32>,
+    pub fov_y_deg: Option<f32>,
+    pub ortho_half_height: Option<f32>,
+    pub projection: Option<ProjectionMode>,
+    pub pixel_snap: Option<bool>,
+    pub auto_turntable: Option<bool>,
+    pub turntable_speed: Option<f32>,
+}
+
+impl CameraPatch {
+    pub fn apply_to(&self, cam: &mut OrbitCamera) {
+        if let Some(t) = self.target {
+            cam.target = glam::Vec3::from(t);
+        }
+        if let Some(y) = self.yaw {
+            cam.yaw = y;
+        }
+        if let Some(p) = self.pitch {
+            cam.pitch = p.clamp(-1.48, 1.48);
+        }
+        if let Some(d) = self.distance {
+            cam.distance = d.clamp(0.5, 120.0);
+        }
+        if let Some(fov) = self.fov_y_deg {
+            cam.fov_y_deg = fov.clamp(10.0, 120.0);
+        }
+        if let Some(hh) = self.ortho_half_height {
+            cam.ortho_half_height = hh.clamp(0.2, 60.0);
+        }
+        if let Some(proj) = self.projection {
+            cam.projection = proj;
+        }
+        if let Some(snap) = self.pixel_snap {
+            cam.pixel_snap = snap;
+        }
+        if let Some(tt) = self.auto_turntable {
+            cam.auto_turntable = tt;
+        }
+        if let Some(spd) = self.turntable_speed {
+            cam.turntable_speed = spd;
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct RenderSettingsPatch {
+    pub pixel_scale: Option<u32>,
+    pub sort_mode: Option<SortMode>,
+    pub splat_scale: Option<f32>,
+    pub footprint_override: Option<Option<FootprintShape>>,
+    pub footprint_softness: Option<f32>,
+    pub bayer_alpha_dither: Option<bool>,
+    pub use_color_ramps: Option<bool>,
+    pub dither_mode: Option<DitherMode>,
+    pub dither_strength: Option<f32>,
+    pub outline_enabled: Option<bool>,
+    pub outline_depth_thresh: Option<f32>,
+    pub outline_normal_thresh: Option<f32>,
+    pub outline_color_srgb: Option<[f32; 3]>,
+    pub sun_azimuth_deg: Option<f32>,
+    pub sun_elevation_deg: Option<f32>,
+    pub relight_strength: Option<f32>,
+    pub ambient_strength: Option<f32>,
+    pub background_srgb: Option<[f32; 3]>,
+    pub animate: Option<bool>,
+    pub anim_speed: Option<f32>,
+    pub debug_view: Option<DebugView>,
+}
+
+impl RenderSettingsPatch {
+    pub fn apply_to(&self, s: &mut RenderSettings) -> DirtyFlags {
+        let mut dirty = DirtyFlags::NONE;
+        if let Some(v) = self.pixel_scale {
+            s.pixel_scale = v.clamp(1, 8);
+            dirty |= DirtyFlags::VIRTUAL_SIZE;
+        }
+        if let Some(v) = self.sort_mode {
+            s.sort_mode = v;
+        }
+        if let Some(v) = self.splat_scale {
+            s.splat_scale = v.clamp(0.1, 5.0);
+        }
+        if let Some(v) = self.footprint_override {
+            s.footprint_override = v;
+        }
+        if let Some(v) = self.footprint_softness {
+            s.footprint_softness = v.clamp(0.005, 0.5);
+        }
+        if let Some(v) = self.bayer_alpha_dither {
+            s.bayer_alpha_dither = v;
+        }
+        if let Some(v) = self.use_color_ramps {
+            s.use_color_ramps = v;
+            dirty |= DirtyFlags::UPDATE_PALETTE;
+        }
+        if let Some(v) = self.dither_mode {
+            s.dither_mode = v;
+        }
+        if let Some(v) = self.dither_strength {
+            s.dither_strength = v.clamp(0.0, 2.0);
+        }
+        if let Some(v) = self.outline_enabled {
+            s.outline_enabled = v;
+        }
+        if let Some(v) = self.outline_depth_thresh {
+            s.outline_depth_thresh = v.clamp(0.01, 10.0);
+        }
+        if let Some(v) = self.outline_normal_thresh {
+            s.outline_normal_thresh = v.clamp(-1.0, 1.0);
+        }
+        if let Some(v) = self.outline_color_srgb {
+            s.outline_color_srgb = v;
+        }
+        if let Some(v) = self.sun_azimuth_deg {
+            s.sun_azimuth_deg = v;
+        }
+        if let Some(v) = self.sun_elevation_deg {
+            s.sun_elevation_deg = v.clamp(1.0, 89.5);
+        }
+        if let Some(v) = self.relight_strength {
+            s.relight_strength = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.ambient_strength {
+            s.ambient_strength = v.clamp(0.0, 1.0);
+        }
+        if let Some(v) = self.background_srgb {
+            s.background_srgb = v;
+        }
+        if let Some(v) = self.animate {
+            s.animate = v;
+        }
+        if let Some(v) = self.anim_speed {
+            s.anim_speed = v.clamp(0.0, 10.0);
+        }
+        if let Some(v) = self.debug_view {
+            s.debug_view = v;
+        }
+        dirty
+    }
+}
+
+/// Unified typed mutation command shared by egui Studio UI, offline CLI, and live JSON-RPC IPC.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineCommand {
+    LoadPreset { name: String },
+    LoadSceneDoc { doc: SceneDoc, reframe: bool },
+    SpawnEntity { blueprint: EntityBlueprint },
+    PatchEntity { id: EntityId, patch: EntityPatch },
+    DeleteEntity { id: EntityId },
+    RebakeSdf { resolution: f32 },
+    SetCamera { patch: CameraPatch },
+    SetCameraPreset { preset: CameraPreset },
+    FrameCamera,
+    SetRenderSettings { patch: RenderSettingsPatch },
+    SelectPalette { name: String },
+    SetPaletteSwatch { index: usize, rgb: [u8; 3] },
+    SetSimControl { control: SimControl },
+    StepSim { frames: u32, dt: Option<f32> },
+    ApplyImpulse { pos: [f32; 3], impulse: [f32; 3], radius: f32 },
+    Undo { steps: usize },
+    Redo { steps: usize },
+    Checkpoint { name: String },
+    Rollback { name: String },
+}
+
+/// Unified read-only query enum shared across CLI and live JSON-RPC IPC.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum EngineQuery {
+    SceneInspect,
+    EntityList { tag: Option<String> },
+    EntityGet { id: EntityId },
+    SdfEval { pos: [f32; 3] },
+    Raycast { origin: [f32; 3], dir: [f32; 3], max_dist: f32 },
+    PickPixel { px: [u32; 2] },
+    AabbQuery { min: [f32; 3], max: [f32; 3] },
+    CameraGet,
+    StyleGet,
+    PaletteList,
+    HistoryList,
+    SchemaDump { target: String },
+    RuntimeMetrics,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct CommandReceipt {
+    pub command_id: u64,
+    pub source: CommandSource,
+    pub label: String,
+    pub dirty_bits: u32,
+    pub affected_entity: Option<EntityId>,
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct HistoryEntryInfo {
+    pub id: u64,
+    pub source: CommandSource,
+    pub label: String,
+    pub undoable: bool,
+}

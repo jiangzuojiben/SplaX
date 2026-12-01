@@ -1,0 +1,273 @@
+struct CameraUniform {
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    eye_time: vec4<f32>,       // xyz = eye, w = elapsed_time
+    viewport_focal: vec4<f32>, // xy = virt_w, virt_h; zw = focal_x/sx, focal_y/sy
+    params: vec4<f32>,         // x = is_ortho, y = near, z = far, w = pixel_snap
+};
+
+struct StyleUniform {
+    // x = splat_scale_mult, y = footprint_override (0=per-splat, 1..8=forced), z = softness, w = bayer_alpha_dither
+    splat_params: vec4<f32>,
+    // xyz = sun_dir (normalized), w = relight_strength
+    sun_relight: vec4<f32>,
+    // xyz = background linear rgb, w = ambient_strength
+    bg_ambient: vec4<f32>,
+    // x = dither_mode, y = dither_strength, z = outline_enabled, w = outline_depth_thresh
+    post_params: vec4<f32>,
+    // xyz = outline_color linear rgb, w = outline_normal_thresh
+    outline_color_norm: vec4<f32>,
+    // x = total_splats, y = padded_splats, z = debug_mode, w = anim_enabled
+    counts_debug: vec4<u32>,
+};
+
+struct SplatGpu {
+    pos_density: vec4<f32>,
+    cov0_color: vec4<f32>,
+    cov1_kind: vec4<f32>,
+    anim_extra: vec4<f32>,
+};
+
+struct ProjectedSplat {
+    center_depth_radius: vec4<f32>,
+    conic_opacity: vec4<f32>,
+    color_ramp: vec4<f32>,
+    normal_meta: vec4<f32>,
+    inv_axes: vec4<f32>,
+};
+
+struct DrawIndirectArgs {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+};
+
+@group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(1) var<uniform> style: StyleUniform;
+@group(0) @binding(2) var<storage, read> raw_splats: array<SplatGpu>;
+@group(0) @binding(3) var<storage, read_write> projected: array<ProjectedSplat>;
+@group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
+@group(0) @binding(5) var<storage, read_write> sort_vals: array<u32>;
+@group(0) @binding(6) var<storage, read_write> draw_indirect: DrawIndirectArgs;
+
+fn srgb_to_linear_scalar(s: f32) -> f32 {
+    if (s <= 0.04045) {
+        return s / 12.92;
+    }
+    return pow((s + 0.055) / 1.055, 2.4);
+}
+
+fn unpack_snorm8(byte_val: u32) -> f32 {
+    let signed_val = i32(byte_val << 24u) >> 24;
+    return clamp(f32(signed_val) / 127.0, -1.0, 1.0);
+}
+
+fn evaluate_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: f32) -> vec3<f32> {
+    let phase = anim_extra.x;
+    let speed = anim_extra.y;
+    let range = anim_extra.z;
+    if (anim_mode == 0u || speed == 0.0 || range == 0.0) {
+        return pos;
+    }
+    let w = t * speed + phase;
+    switch (anim_mode) {
+        case 1u: {
+            // WindSway: gentle horizontal breeze
+            return pos + vec3<f32>(sin(w) * range, cos(w * 0.7) * range * 0.25, cos(w * 0.85) * range * 0.7);
+        }
+        case 2u: {
+            // BobFloat: vertical floating sine wave
+            return pos + vec3<f32>(0.0, sin(w) * range, 0.0);
+        }
+        case 3u: {
+            // WaterFall: continuous wrapping downward flow
+            let cycle = fract(phase * 0.15915494 + t * speed * 0.35);
+            let dy = (0.5 - cycle) * range;
+            let flutter = sin(w * 3.0) * 0.03;
+            return vec3<f32>(pos.x + flutter, pos.y + dy, pos.z + cos(w * 2.5) * 0.03);
+        }
+        case 4u: {
+            // OrbitSwirl: rotate around world Y axis
+            let a = t * speed;
+            let c = cos(a);
+            let s = sin(a);
+            return vec3<f32>(pos.x * c - pos.z * s, pos.y + sin(w) * 0.05, pos.x * s + pos.z * c);
+        }
+        case 5u: {
+            // PulseBreath: radial micro-vibration
+            return pos + vec3<f32>(0.0, sin(w) * range * 0.6, 0.0);
+        }
+        default: {
+            return pos;
+        }
+    }
+}
+
+@compute @workgroup_size(256)
+fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    let padded_n = style.counts_debug.y;
+    if (idx >= padded_n) {
+        return;
+    }
+
+    let total_n = style.counts_debug.x;
+    // Default sentinel for culled / padding slots: sorts to the very end (key = 65535)
+    sort_keys[idx] = 65535u;
+    sort_vals[idx] = idx;
+
+    if (idx >= total_n) {
+        return;
+    }
+
+    let s = raw_splats[idx];
+    // NaN-safe cull for hidden volumetric interior MPM particles (density <= 0.001 or NaN)
+    if (!(s.pos_density.w > 0.001)) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let normal_anim_bits = bitcast<u32>(s.anim_extra.w);
+    let nx = unpack_snorm8(normal_anim_bits & 0xFFu);
+    let ny = unpack_snorm8((normal_anim_bits >> 8u) & 0xFFu);
+    let nz = unpack_snorm8((normal_anim_bits >> 16u) & 0xFFu);
+    let anim_mode = (normal_anim_bits >> 24u) & 0xFFu;
+    var normal = vec3<f32>(nx, ny, nz);
+    if (dot(normal, normal) < 1e-4) {
+        normal = vec3<f32>(0.0, 1.0, 0.0);
+    } else {
+        normal = normalize(normal);
+    }
+
+    var world_pos = s.pos_density.xyz;
+    if (style.counts_debug.w != 0u) {
+        world_pos = evaluate_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
+    }
+
+    let view_pos = cam.view * vec4<f32>(world_pos, 1.0);
+    let depth = -view_pos.z;
+    let near = cam.params.y;
+    let far = cam.params.z;
+    if (!(depth > near && depth < far)) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let clip = cam.proj * view_pos;
+    if (abs(clip.w) < 1e-6) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let ndc = clip.xyz / clip.w;
+    if (ndc.x < -1.35 || ndc.x > 1.35 || ndc.y < -1.35 || ndc.y > 1.35 || ndc.z < 0.0 || ndc.z > 1.0) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let vw = cam.viewport_focal.x;
+    let vh = cam.viewport_focal.y;
+    let fx = cam.viewport_focal.z;
+    let fy = cam.viewport_focal.w;
+    let is_ortho = cam.params.x > 0.5;
+    let pixel_snap = cam.params.w > 0.5;
+
+    var scale_mult = style.splat_params.x;
+    if (style.counts_debug.w != 0u && anim_mode == 5u) {
+        let pulse = 1.0 + sin(cam.eye_time.w * s.anim_extra.y + s.anim_extra.x) * 0.18;
+        scale_mult *= pulse;
+    }
+    let s2 = scale_mult * scale_mult;
+
+    // Reconstruct symmetric 3D covariance matrix
+    let sigma = mat3x3<f32>(
+        vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
+        vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
+        vec3<f32>(s.cov0_color.z, s.cov1_kind.y,  s.cov1_kind.z)
+    ) * s2;
+
+    let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let cov_view = w_rot * sigma * transpose(w_rot);
+
+    var j0: vec3<f32>;
+    var j1: vec3<f32>;
+    if (is_ortho) {
+        j0 = vec3<f32>(fx, 0.0, 0.0);
+        j1 = vec3<f32>(0.0, fy, 0.0);
+    } else {
+        let inv_z = 1.0 / depth;
+        let inv_z2 = inv_z * inv_z;
+        j0 = vec3<f32>(fx * inv_z, 0.0, fx * view_pos.x * inv_z2);
+        j1 = vec3<f32>(0.0, fy * inv_z, fy * view_pos.y * inv_z2);
+    }
+
+    // Screen-space 2D covariance in virtual pixel units (+0.28 low-pass filter for pixel stability)
+    let a = dot(j0, cov_view * j0) + 0.28;
+    let b = dot(j0, cov_view * j1);
+    let c = dot(j1, cov_view * j1) + 0.28;
+    let det = a * c - b * b;
+    if (det <= 1e-6) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let inv_det = 1.0 / det;
+    let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
+
+    // Eigenvalues & eigenvectors of 2D covariance for tight quad radius and local footprint UV basis
+    let mid = 0.5 * (a + c);
+    let disc = sqrt(max(0.1, mid * mid - det));
+    let lambda1 = max(0.1, mid + disc);
+    let lambda2 = max(0.1, mid - disc);
+    let radius_px = clamp(ceil(2.6 * sqrt(lambda1)), 1.0, 96.0);
+
+    var eig_v1 = vec2<f32>(1.0, 0.0);
+    if (abs(b) > 1e-5) {
+        eig_v1 = normalize(vec2<f32>(lambda1 - c, b));
+    } else if (c > a) {
+        eig_v1 = vec2<f32>(0.0, 1.0);
+    }
+    let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
+
+    // Inverse principal axes scaled by 1 / (2.0 * sigma) to map pixel offset -> unit [-1, 1] footprint space
+    let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
+    let inv_s2 = 1.0 / max(1.85 * sqrt(lambda2), 0.5);
+    let inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
+
+    var center_px = vec2<f32>(
+        (ndc.x * 0.5 + 0.5) * vw,
+        (0.5 - ndc.y * 0.5) * vh
+    );
+    if (pixel_snap) {
+        center_px = floor(center_px) + vec2<f32>(0.5, 0.5);
+    }
+
+    // Frustum reject in screen pixel space
+    if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
+        center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    // Unpack sRGB color + ramp_id
+    let col_bits = bitcast<u32>(s.cov0_color.w);
+    let r = srgb_to_linear_scalar(f32(col_bits & 0xFFu) / 255.0);
+    let g = srgb_to_linear_scalar(f32((col_bits >> 8u) & 0xFFu) / 255.0);
+    let b_col = srgb_to_linear_scalar(f32((col_bits >> 16u) & 0xFFu) / 255.0);
+    let ramp_id = f32((col_bits >> 24u) & 0xFFu);
+
+    projected[idx] = ProjectedSplat(
+        vec4<f32>(center_px.x, center_px.y, depth, radius_px),
+        vec4<f32>(conic.x, conic.y, conic.z, s.pos_density.w),
+        vec4<f32>(r, g, b_col, ramp_id),
+        vec4<f32>(normal.x, normal.y, normal.z, s.cov1_kind.w),
+        inv_axes
+    );
+
+    // 16-bit Back-to-Front depth key: farthest = 0, nearest = 65534, culled = 65535
+    let depth_norm = clamp((depth - near) / max(far - near, 1e-4), 0.0, 1.0);
+    let key = u32((1.0 - depth_norm) * 65534.0);
+    sort_keys[idx] = key;
+    sort_vals[idx] = idx;
+    atomicAdd(&draw_indirect.instance_count, 1u);
+}

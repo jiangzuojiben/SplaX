@@ -1,0 +1,12 @@
+[package]
+name = "engine-gpu"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-splat.workspace = true
+wgpu.workspace = true
+bytemuck.workspace = true
+pollster.workspace = true
+log.workspace = true

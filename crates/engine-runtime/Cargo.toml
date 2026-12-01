@@ -1,0 +1,25 @@
+[package]
+name = "engine-runtime"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-splat.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+engine-assets.workspace = true
+engine-command.workspace = true
+engine-gpu.workspace = true
+engine-physics-mpm.workspace = true
+engine-render.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+crossbeam-channel.workspace = true
+tiny_http.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+
+[dev-dependencies]
+ureq.workspace = true

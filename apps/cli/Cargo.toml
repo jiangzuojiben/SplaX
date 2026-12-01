@@ -1,0 +1,28 @@
+[package]
+name = "claw"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "claw"
+path = "src/main.rs"
+
+[dependencies]
+engine-core.workspace = true
+engine-splat.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+engine-assets.workspace = true
+engine-command.workspace = true
+engine-gpu.workspace = true
+engine-physics-mpm.workspace = true
+engine-render.workspace = true
+engine-runtime.workspace = true
+wgpu.workspace = true
+glam.workspace = true
+clap.workspace = true
+ureq.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+log.workspace = true
+env_logger.workspace = true
