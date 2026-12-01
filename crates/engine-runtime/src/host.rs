@@ -1313,6 +1313,27 @@ impl EngineHost {
         };
         let input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
         self.renderer.set_scene_lighting(input);
+        let elapsed = if self.mode.is_playing() {
+            self.clock.sim_time as f32
+        } else {
+            self.elapsed_anim
+        };
+        let vol_input = if let Some(ref pw) = self.play_world {
+            crate::volume_sync::collect_scene_volumes(
+                pw,
+                &mut self.state.assets,
+                elapsed,
+                eff_settings.volume.use_mip1,
+            )
+        } else {
+            crate::volume_sync::collect_scene_volumes(
+                &self.state.world,
+                &mut self.state.assets,
+                elapsed,
+                eff_settings.volume.use_mip1,
+            )
+        };
+        self.renderer.set_scene_volumes(vol_input);
     }
 
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.

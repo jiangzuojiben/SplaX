@@ -215,9 +215,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
 
     let exp_mult = max(exposure_state[0].x, 1e-4);
-    let hdr_exposed = max(textureLoad(scene_hdr, px, 0).rgb * exp_mult, vec3<f32>(0.0));
+    let scene_sample = textureLoad(scene_hdr, px, 0);
+    let hdr_exposed = max(scene_sample.rgb * exp_mult, vec3<f32>(0.0));
     let alb_a = textureLoad(gbuf_albedo, px, 0);
     let is_fg = alb_a.a >= 0.08;
+    let has_pix_vol = (!is_fg) && (scene_sample.a >= 0.06);
 
     let is_hd2d = comp_u.flags.x == 1u;
     let outline_on = style.post_params.z > 0.5;
@@ -227,9 +229,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dither_strength = style.post_params.y;
     let dither_val = sample_dither(px, dither_mode);
 
-    // Background pixel: crisp 1px outer silhouette if touching foreground
+    // Background pixel: crisp 1px outer silhouette if touching foreground (unless occluded by dense pixelized volume)
     if (!is_fg) {
-        if (outline_on) {
+        if (outline_on && scene_sample.a < 0.35) {
             for (var i = 0; i < 4; i = i + 1) {
                 let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
                 if (textureLoad(gbuf_albedo, np, 0).a >= 0.20) {
@@ -240,7 +242,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (is_hd2d) {
             return vec4<f32>(hdr_exposed, 1.0);
         }
-        return vec4<f32>(sample_color_lut_3d(hdr_exposed), 1.0);
+        let sdr_bg = sample_color_lut_3d(hdr_exposed);
+        if (has_pix_vol) {
+            if (palette.header.y != 0u) {
+                return vec4<f32>(max(sdr_bg + vec3<f32>(dither_val * dither_strength * 0.04), vec3<f32>(0.0)), 1.0);
+            }
+            return vec4<f32>(match_palette_oklab(sdr_bg, dither_val * dither_strength * 0.13), 1.0);
+        }
+        return vec4<f32>(sdr_bg, 1.0);
     }
 
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;

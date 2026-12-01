@@ -1,0 +1,490 @@
+//! Smolder Volumetric Rendering GPU Data Structures, Unified Sparse Brick Pool,
+//! Volumetric Shadow Slot Allocation, and Global Froxel Volumetric Fog Uniforms.
+
+use bytemuck::{Pod, Zeroable};
+use engine_core::render_settings::{
+    DebugView, StylizationPipelineMode, VolumeSettings, VolumeStylizeMode, VolumetricFogSettings,
+};
+use engine_volume::format::{BRICK_DATA_U32S_4BIT, SparseVolumeFrame};
+use glam::{Mat4, Vec3};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+pub const MAX_GPU_VOLUMES: usize = 32;
+pub const MAX_VOL_SHADOW_SLOTS: usize = 14; // 2 Sun CSM + up to 12 local lights
+pub const VOL_TILE_SIZE: u32 = 8;
+
+/// Source type discriminant matching WGSL `VolumeInstanceGpu::meta_flags.x`.
+pub const VOL_SOURCE_PROCEDURAL: u32 = 0;
+pub const VOL_SOURCE_SPARSE_BRICK: u32 = 1;
+pub const VOL_SOURCE_DYNAMIC_SIM: u32 = 2;
+
+/// Volume flags in `VolumeInstanceGpu::meta_flags.z` upper 16 bits.
+pub const VOL_FLAG_CAST_SHADOW: u32 = 1 << 0;
+pub const VOL_FLAG_RECEIVE_SHADOW: u32 = 1 << 1;
+pub const VOL_FLAG_HAS_TEMP: u32 = 1 << 2;
+
+static NEXT_VOL_GEN: AtomicU64 = AtomicU64::new(1);
+fn next_vol_gen() -> u64 {
+    NEXT_VOL_GEN.fetch_add(1, Ordering::Relaxed)
+}
+
+/// CPU-collected volume entry submitted per frame to `SplatRenderer::set_scene_volumes`.
+#[derive(Clone, Debug)]
+pub struct SceneVolumeItem {
+    pub entity_id: u64,
+    pub model: Mat4,
+    pub source_kind: u32,
+    /// Procedural shape ID (`0..3`) or `DynamicVolumePool` slot (`0..3`).
+    pub shape_or_sim_slot: u32,
+    pub fbm_octaves: u32,
+    pub fbm_scale: f32,
+    pub scroll_vel: [f32; 3],
+    pub edge_softness: f32,
+    pub albedo: [f32; 3],
+    pub density_scale: f32,
+    pub absorption_scale: f32,
+    pub emissive_color: [f32; 3],
+    pub emissive_intensity: f32,
+    pub blackbody_temp_k: f32,
+    pub blackbody_intensity: f32,
+    pub phase_g_forward: f32,
+    pub phase_g_back: f32,
+    pub phase_lobe_blend: f32,
+    pub multi_scatter_strength: f32,
+    pub cast_volumetric_shadow: bool,
+    pub receive_shadows: bool,
+    pub stylize_mode: VolumeStylizeMode,
+    /// Optional sparse brick frame for `VOL_SOURCE_SPARSE_BRICK`.
+    pub sparse_frame: Option<Arc<SparseVolumeFrame>>,
+    pub voxel_size_local: f32,
+    /// Optional fluid sim parameters for Phase 5.
+    pub sim_buoyancy: f32,
+    pub sim_vorticity: f32,
+    pub sim_dissipation: f32,
+    pub sim_fuel_rate: f32,
+    pub sim_emitter_radius: f32,
+    /// Optional MPM particle injection parameters for Phase 5.
+    pub is_mpm_inject: bool,
+    pub mpm_splat_radius: f32,
+    pub mpm_inject_density: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct SceneVolumeInput {
+    pub volumes: Vec<SceneVolumeItem>,
+    pub signature: u64,
+}
+
+/// 288-byte GPU volume descriptor (18 x vec4, 16-byte aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolumeInstanceGpu {
+    pub world_to_local: [[f32; 4]; 4],
+    pub local_to_world: [[f32; 4]; 4],
+    /// `xyz = linear albedo`, `w = density_scale`.
+    pub albedo_density: [f32; 4],
+    /// `xyz = linear emissive * intensity`, `w = absorption_scale`.
+    pub emissive_absorb: [f32; 4],
+    /// `x = g_fwd`, `y = g_back`, `z = lobe_blend`, `w = multi_scatter_strength`.
+    pub phase_params: [f32; 4],
+    /// `x = blackbody_temp_k`, `y = blackbody_intensity`, `z = fbm_scale`, `w = edge_softness`.
+    pub blackbody_proc: [f32; 4],
+    /// `xyz = scroll_vel`, `w = world_voxel_step`.
+    pub scroll_step: [f32; 4],
+    /// `x = source_kind`, `y = shape_or_sim_slot`, `z = fbm_octaves | (stylize_mode << 8) | (flags << 16)`, `w = brick_count`.
+    pub meta_flags: [u32; 4],
+    /// Offsets (in `u32` words) inside unified `vol_sparse_u32`:
+    /// `x = bitmask_off`, `y = indirection_off`, `z = gi_occ_off`, `w = brick_meta_off`.
+    pub sparse_offsets: [u32; 4],
+    /// `x = voxel_dims.x`, `y = voxel_dims.y`, `z = voxel_dims.z`, `w = brick_data_off`.
+    pub grid_dims_a: [u32; 4],
+    /// `x = brick_dims.x`, `y = brick_dims.y`, `z = brick_dims.z`, `w = bmx | (bmy << 10) | (bmz << 20)`.
+    pub grid_dims_b: [u32; 4],
+    /// `x = gi_occ_dims.x`, `y = gi_occ_dims.y`, `z = gi_occ_dims.z`, `w = sim_slot_or_pad`.
+    pub gi_occ_dims: [u32; 4],
+}
+
+/// 32-byte per-tile (8x8 virtual pixel) Smolder Segment Culling output.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct TileSegmentGpu {
+    /// 4 x 8-bit volume indices (`0xFF` = empty slot).
+    pub vol_indices: u32,
+    /// Bits `0..28`: 7 x 4-bit active volume masks; bits `28..31`: `seg_count` (0..=7).
+    pub seg_masks: u32,
+    /// 8 x f16 segment boundary depths packed as 4 x u32 (`pack2x16float`).
+    pub seg_depths: [u32; 4],
+    pub _pad: [u32; 2],
+}
+
+/// 64-byte uniform controlling `volume_cull_segments` and `volume_raymarch`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolumePassUniform {
+    /// `x = step_scale`, `y = time`, `z = adaptive_half_thresh`, `w = adaptive_quarter_thresh`.
+    pub params_a: [f32; 4],
+    /// `x = gi_intensity`, `y = fog_max_distance`, `z = fog_anisotropy`, `w = fog_ambient_intensity`.
+    pub params_b: [f32; 4],
+    /// `x = volume_count`, `y = max_steps`, `z = flags`, `w = debug_view`.
+    pub counts: [u32; 4],
+    /// `x = virtual_w`, `y = virtual_h`, `z = tiles_x`, `w = tiles_y`.
+    pub dims: [u32; 4],
+}
+
+pub const VOL_PASS_FLAG_BLUE_NOISE: u32 = 1 << 0;
+pub const VOL_PASS_FLAG_ADAPTIVE: u32 = 1 << 1;
+pub const VOL_PASS_FLAG_VOL_SHADOWS: u32 = 1 << 2;
+pub const VOL_PASS_FLAG_HD2D_MODE: u32 = 1 << 3;
+pub const VOL_PASS_FLAG_FOG_ENABLED: u32 = 1 << 4;
+
+impl VolumePassUniform {
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_settings(
+        vol_cfg: &VolumeSettings,
+        fog_cfg: &VolumetricFogSettings,
+        pipeline_mode: StylizationPipelineMode,
+        debug_view: DebugView,
+        volume_count: u32,
+        vol_shadow_slot_count: u32,
+        virtual_w: u32,
+        virtual_h: u32,
+        time: f32,
+    ) -> Self {
+        let mut flags = 0u32;
+        if vol_cfg.blue_noise_jitter {
+            flags |= VOL_PASS_FLAG_BLUE_NOISE;
+        }
+        if vol_cfg.adaptive_sampling {
+            flags |= VOL_PASS_FLAG_ADAPTIVE;
+        }
+        if vol_cfg.volumetric_shadows && vol_shadow_slot_count > 0 {
+            flags |= VOL_PASS_FLAG_VOL_SHADOWS;
+        }
+        if pipeline_mode == StylizationPipelineMode::Hd2dPbr {
+            flags |= VOL_PASS_FLAG_HD2D_MODE;
+        }
+        if fog_cfg.enabled {
+            flags |= VOL_PASS_FLAG_FOG_ENABLED;
+        }
+        Self {
+            params_a: [
+                vol_cfg.step_scale.clamp(0.25, 3.0),
+                time,
+                vol_cfg.adaptive_half_threshold.clamp(0.05, 0.95),
+                vol_cfg.adaptive_quarter_threshold.clamp(0.02, 0.85),
+            ],
+            params_b: [
+                vol_cfg.gi_intensity.clamp(0.0, 4.0),
+                fog_cfg.max_distance.clamp(4.0, 250.0),
+                fog_cfg.anisotropy.clamp(-0.85, 0.85),
+                fog_cfg.ambient_intensity.clamp(0.0, 4.0),
+            ],
+            counts: [
+                volume_count,
+                vol_cfg.max_steps.clamp(16, 160),
+                flags,
+                debug_view as u32,
+            ],
+            dims: [
+                virtual_w,
+                virtual_h,
+                virtual_w.div_ceil(VOL_TILE_SIZE).max(1),
+                virtual_h.div_ceil(VOL_TILE_SIZE).max(1),
+            ],
+        }
+    }
+}
+
+/// 112-byte Volumetric Shadow Slot descriptor for Phase 3 4-Moment MBOIT Atlas.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolShadowSlotGpu {
+    pub view_proj: [[f32; 4]; 4],
+    pub inv_view_proj: [[f32; 4]; 4],
+    /// `xy = atlas uv_min`, `zw = atlas uv_size`.
+    pub atlas_rect: [f32; 4],
+    /// `xyz = light world pos (or sun dir for ortho)`, `w = light range (or ortho depth)`.
+    pub light_pos_range: [f32; 4],
+    /// `x = light_index (0xFFFF = sun_c0, 0xFFFE = sun_c1)`, `y = proj_kind (0=ortho, 1=spot, 2=omni_oct)`,
+    /// `z = active (0/1)`, `w = slot_res_px`.
+    pub meta: [u32; 4],
+}
+
+/// 64-byte Global Froxel Volumetric Fog Uniform (Phase 4).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolFogUniform {
+    /// `xyz = linear scattering_color`, `w = base_density`.
+    pub scatter_density: [f32; 4],
+    /// `x = height_falloff`, `y = base_height`, `z = anisotropy`, `w = max_distance`.
+    pub height_aniso: [f32; 4],
+    /// `x = noise_strength`, `y = ambient_intensity`, `z = time`, `w = near_plane`.
+    pub noise_time: [f32; 4],
+    /// `x = froxel_w`, `y = froxel_h`, `z = froxel_d`, `w = flags (bit0=enabled, bit1=is_ortho, bit2=vol_shadows)`.
+    pub dims_flags: [u32; 4],
+}
+
+/// Persistent GPU buffers holding active volume instances, packed sparse brick tables, and volumetric shadow slots.
+pub struct GpuVolumePool {
+    pub volumes_buf: wgpu::Buffer,
+    pub volumes_capacity: usize,
+    pub volume_count: u32,
+
+    pub sparse_u32_buf: wgpu::Buffer,
+    pub sparse_u32_capacity: usize,
+
+    pub vol_shadow_slots_buf: wgpu::Buffer,
+    pub vol_shadow_slot_count: u32,
+
+    pub generation: u64,
+    last_signature: u64,
+}
+
+impl GpuVolumePool {
+    pub fn new(device: &wgpu::Device) -> Self {
+        let volumes_capacity = MAX_GPU_VOLUMES;
+        let volumes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smolder_volumes_buf"),
+            size: (volumes_capacity * std::mem::size_of::<VolumeInstanceGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sparse_u32_capacity = 4096usize;
+        let sparse_u32_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smolder_sparse_u32_buf"),
+            size: (sparse_u32_capacity * 4) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vol_shadow_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smolder_vol_shadow_slots_buf"),
+            size: (MAX_VOL_SHADOW_SLOTS * std::mem::size_of::<VolShadowSlotGpu>()) as u64,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        Self {
+            volumes_buf,
+            volumes_capacity,
+            volume_count: 0,
+            sparse_u32_buf,
+            sparse_u32_capacity,
+            vol_shadow_slots_buf,
+            vol_shadow_slot_count: 0,
+            generation: next_vol_gen(),
+            last_signature: u64::MAX,
+        }
+    }
+
+    /// Pack all active `SceneVolumeItem`s + sparse `.cvol` frames into GPU buffers.
+    /// Returns `true` if data changed (useful for dirty-caching volumetric shadows).
+    pub fn sync_volumes(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        input: &SceneVolumeInput,
+    ) -> bool {
+        if input.signature == self.last_signature && input.volumes.len() == self.volume_count as usize
+        {
+            return false;
+        }
+        self.last_signature = input.signature;
+
+        let count = input.volumes.len().min(MAX_GPU_VOLUMES);
+        self.volume_count = count as u32;
+        if count == 0 {
+            return true;
+        }
+
+        let mut gpu_vols = Vec::with_capacity(count);
+        let mut sparse_u32 = Vec::<u32>::with_capacity(1024);
+        // Reserve word 0 as safe zero sentinel
+        sparse_u32.push(0u32);
+
+        for item in input.volumes.iter().take(count) {
+            let det = item.model.determinant();
+            let inv = if det.abs() > 1e-8 {
+                item.model.inverse()
+            } else {
+                Mat4::IDENTITY
+            };
+            let sx = Vec3::new(
+                item.model.x_axis.x,
+                item.model.x_axis.y,
+                item.model.x_axis.z,
+            )
+            .length()
+            .max(0.05);
+            let sy = Vec3::new(
+                item.model.y_axis.x,
+                item.model.y_axis.y,
+                item.model.y_axis.z,
+            )
+            .length()
+            .max(0.05);
+            let sz = Vec3::new(
+                item.model.z_axis.x,
+                item.model.z_axis.y,
+                item.model.z_axis.z,
+            )
+            .length()
+            .max(0.05);
+            let min_scale = sx.min(sy).min(sz);
+            let world_step = (min_scale * item.voxel_size_local.clamp(0.01, 0.25)).max(0.02);
+
+            let mut flags = 0u32;
+            if item.cast_volumetric_shadow {
+                flags |= VOL_FLAG_CAST_SHADOW;
+            }
+            if item.receive_shadows {
+                flags |= VOL_FLAG_RECEIVE_SHADOW;
+            }
+
+            let mut bitmask_off = 0u32;
+            let mut indirection_off = 0u32;
+            let mut gi_occ_off = 0u32;
+            let mut brick_meta_off = 0u32;
+            let mut brick_data_off = 0u32;
+            let mut brick_count = 0u32;
+            let mut vdims = [1u32, 1, 1];
+            let mut bdims = [1u32, 1, 1];
+            let mut bmdims = [1u32, 1, 1];
+            let mut gdims = [1u32, 1, 1];
+
+            if item.source_kind == VOL_SOURCE_SPARSE_BRICK {
+                if let Some(ref sp) = item.sparse_frame {
+                    if sp.has_temperature {
+                        flags |= VOL_FLAG_HAS_TEMP;
+                    }
+                    brick_count = sp.brick_count;
+                    vdims = sp.voxel_dims;
+                    bdims = sp.brick_dims;
+                    bmdims = sp.bitmask_dims;
+                    gdims = sp.gi_occ_dims;
+
+                    bitmask_off = sparse_u32.len() as u32;
+                    sparse_u32.extend_from_slice(&sp.bitmask_grid);
+
+                    indirection_off = sparse_u32.len() as u32;
+                    sparse_u32.extend_from_slice(&sp.indirection_grid);
+
+                    gi_occ_off = sparse_u32.len() as u32;
+                    sparse_u32.extend_from_slice(&sp.gi_occlusion_u32_words());
+
+                    brick_meta_off = sparse_u32.len() as u32;
+                    for m in &sp.brick_meta {
+                        sparse_u32.push(m.density_min_max);
+                        sparse_u32.push(m.temp_min_max);
+                    }
+
+                    brick_data_off = sparse_u32.len() as u32;
+                    sparse_u32.extend_from_slice(&sp.brick_data);
+                    debug_assert!(
+                        sp.brick_data.len()
+                            >= (sp.brick_count as usize) * BRICK_DATA_U32S_4BIT
+                    );
+                }
+            } else if item.source_kind == VOL_SOURCE_DYNAMIC_SIM {
+                // Dynamic sim always has temperature/fuel channel in Rg16Float 3D texture
+                flags |= VOL_FLAG_HAS_TEMP;
+                vdims = [32, 32, 32];
+                bdims = [8, 8, 8];
+                bmdims = [2, 2, 4];
+                gdims = [1, 1, 1];
+            }
+
+            let packed_meta_z = (item.fbm_octaves & 0xFF)
+                | (((item.stylize_mode as u32) & 0xFF) << 8)
+                | (flags << 16);
+            let packed_bm_dims =
+                (bmdims[0] & 0x3FF) | ((bmdims[1] & 0x3FF) << 10) | ((bmdims[2] & 0x3FF) << 20);
+
+            gpu_vols.push(VolumeInstanceGpu {
+                world_to_local: inv.to_cols_array_2d(),
+                local_to_world: item.model.to_cols_array_2d(),
+                albedo_density: [
+                    item.albedo[0].clamp(0.0, 1.0),
+                    item.albedo[1].clamp(0.0, 1.0),
+                    item.albedo[2].clamp(0.0, 1.0),
+                    item.density_scale.max(0.0),
+                ],
+                emissive_absorb: [
+                    item.emissive_color[0].max(0.0) * item.emissive_intensity.max(0.0),
+                    item.emissive_color[1].max(0.0) * item.emissive_intensity.max(0.0),
+                    item.emissive_color[2].max(0.0) * item.emissive_intensity.max(0.0),
+                    item.absorption_scale.clamp(0.05, 8.0),
+                ],
+                phase_params: [
+                    item.phase_g_forward.clamp(-0.9, 0.9),
+                    item.phase_g_back.clamp(-0.9, 0.9),
+                    item.phase_lobe_blend.clamp(0.0, 1.0),
+                    item.multi_scatter_strength.clamp(0.0, 1.0),
+                ],
+                blackbody_proc: [
+                    item.blackbody_temp_k.max(0.0),
+                    item.blackbody_intensity.max(0.0),
+                    item.fbm_scale.max(0.0),
+                    item.edge_softness.clamp(0.02, 0.5),
+                ],
+                scroll_step: [
+                    item.scroll_vel[0],
+                    item.scroll_vel[1],
+                    item.scroll_vel[2],
+                    world_step,
+                ],
+                meta_flags: [
+                    item.source_kind,
+                    item.shape_or_sim_slot,
+                    packed_meta_z,
+                    brick_count,
+                ],
+                sparse_offsets: [bitmask_off, indirection_off, gi_occ_off, brick_meta_off],
+                grid_dims_a: [vdims[0], vdims[1], vdims[2], brick_data_off],
+                grid_dims_b: [bdims[0], bdims[1], bdims[2], packed_bm_dims],
+                gi_occ_dims: [gdims[0], gdims[1], gdims[2], item.shape_or_sim_slot],
+            });
+        }
+
+        if sparse_u32.len() > self.sparse_u32_capacity {
+            let new_cap = sparse_u32.len().next_power_of_two().max(4096);
+            self.sparse_u32_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("smolder_sparse_u32_buf"),
+                size: (new_cap * 4) as u64,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.sparse_u32_capacity = new_cap;
+            self.generation = next_vol_gen();
+        }
+
+        queue.write_buffer(&self.volumes_buf, 0, bytemuck::cast_slice(&gpu_vols));
+        queue.write_buffer(&self.sparse_u32_buf, 0, bytemuck::cast_slice(&sparse_u32));
+        true
+    }
+
+    pub fn upload_shadow_slots(&mut self, queue: &wgpu::Queue, slots: &[VolShadowSlotGpu]) {
+        let n = slots.len().min(MAX_VOL_SHADOW_SLOTS);
+        self.vol_shadow_slot_count = n as u32;
+        if n > 0 {
+            queue.write_buffer(
+                &self.vol_shadow_slots_buf,
+                0,
+                bytemuck::cast_slice(&slots[..n]),
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gpu_volume_structs_match_wgsl_16byte_alignment() {
+        assert_eq!(std::mem::size_of::<VolumeInstanceGpu>(), 288);
+        assert_eq!(std::mem::size_of::<TileSegmentGpu>(), 32);
+        assert_eq!(std::mem::size_of::<VolumePassUniform>(), 64);
+        assert_eq!(std::mem::size_of::<VolShadowSlotGpu>(), 176);
+        assert_eq!(std::mem::size_of::<VolFogUniform>(), 64);
+    }
+}

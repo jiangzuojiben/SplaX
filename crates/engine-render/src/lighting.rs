@@ -419,9 +419,20 @@ pub fn prepare_frame_lighting(
     }
 
     let local_light_count = gpu_lights.len() as u32;
-    if gpu_lights.is_empty() {
-        gpu_lights.push(GpuLight::default());
-    }
+    // Append Directional Sun sentinel at `lights[local_light_count]` so Smolder Volume & Froxel Fog
+    // shaders can read Sun direction + linear radiance directly alongside Clustered Local Lights!
+    let sun_strength = settings.relight_strength.max(0.0);
+    gpu_lights.push(GpuLight {
+        pos_inv_radius: [0.0, 0.0, 0.0, 0.0],
+        color_intensity: [
+            sun_lin.x * sun_strength * 2.4,
+            sun_lin.y * sun_strength * 2.4,
+            sun_lin.z * sun_strength * 2.4,
+            sun_strength,
+        ],
+        dir_type_flags: [sun_dir.x, sun_dir.y, sun_dir.z, f32::from_bits(3u32)],
+        spot_params: [0.0; 4],
+    });
     let active_shadow_slots = shadow_slots.len() as u32;
     if shadow_slots.is_empty() {
         shadow_slots.push(ShadowSlotGpu::default());

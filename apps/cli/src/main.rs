@@ -443,6 +443,10 @@ enum CliPass {
     Ao,
     IndirectGi,
     Reflections,
+    VolumeSegments,
+    VolumeShadows,
+    VolumeGroups,
+    VolumeDensity,
 }
 
 impl From<CliPass> for DebugView {
@@ -459,6 +463,10 @@ impl From<CliPass> for DebugView {
             CliPass::Ao => DebugView::Ao,
             CliPass::IndirectGi => DebugView::IndirectGi,
             CliPass::Reflections => DebugView::Reflections,
+            CliPass::VolumeSegments => DebugView::VolumeSegments,
+            CliPass::VolumeShadows => DebugView::VolumeShadows,
+            CliPass::VolumeGroups => DebugView::VolumeAdaptiveGroups,
+            CliPass::VolumeDensity => DebugView::VolumeDensity,
         }
     }
 }
@@ -1737,6 +1745,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         assembled.bounds_max,
                         &eff_settings,
                     ));
+                    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+                        &state.world,
+                        &mut assets,
+                        *time,
+                        eff_settings.volume.use_mip1,
+                    ));
                     let dummy = gpu.device.create_texture(&wgpu::TextureDescriptor {
                         label: Some("shot_dummy"),
                         size: wgpu::Extent3d {
@@ -1810,6 +1824,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         assembled.bounds_max,
                         &eff_settings,
                     ));
+                    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+                        &state.world,
+                        &mut assets,
+                        *time,
+                        eff_settings.volume.use_mip1,
+                    ));
                     let (sw, sh) = render_turnaround_contact_sheet(
                         &gpu.device,
                         &gpu.queue,
@@ -1859,6 +1879,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         assembled.bounds_min,
                         assembled.bounds_max,
                         &eff_settings,
+                    ));
+                    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+                        &state.world,
+                        &mut assets,
+                        *time,
+                        eff_settings.volume.use_mip1,
                     ));
                     let files = render_diagnostic_passes(
                         &gpu.device,
