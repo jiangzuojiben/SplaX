@@ -1,9 +1,13 @@
 pub mod components_ui;
 
 use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
+use engine_chemistry::ChemistryInspectSnapshot;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{AbilitySystemComp, EntityId, GlobalTransform};
+use engine_destruct::DestructInspectSnapshot;
+use engine_ecs::components::{
+    AbilitySystemComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp, GlobalTransform,
+};
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_gas::GasInspectSnapshot;
 use glam::{Mat4, Vec3};
@@ -27,6 +31,8 @@ pub struct InspectorViewportContext {
     pub is_playing: bool,
     pub gas_snapshot: Option<GasInspectSnapshot>,
     pub anim_snapshot: Option<AnimInspectSnapshot>,
+    pub chem_snapshot: Option<ChemistryInspectSnapshot>,
+    pub destruct_snapshot: Option<DestructInspectSnapshot>,
     /// Scene skeleton catalog `(entity_id, name, bone_and_socket_names)` for `BoneSocketInspector`.
     pub skeleton_entities: Vec<(EntityId, String, Vec<String>)>,
     /// Nearest ancestor entity with `SkeletonComp` for the currently selected entity (for `(Auto Ancestor)`).
@@ -44,6 +50,8 @@ impl Default for InspectorViewportContext {
             is_playing: false,
             gas_snapshot: None,
             anim_snapshot: None,
+            chem_snapshot: None,
+            destruct_snapshot: None,
             skeleton_entities: Vec::new(),
             ancestor_skeleton_id: None,
         }
@@ -56,6 +64,7 @@ impl Default for InspectorViewportContext {
 pub struct InspectorUiState {
     pub editing_entity: Option<EntityId>,
     pub name_draft: String,
+    pub pcg_recipe_name_draft: String,
     pub new_tag_draft: String,
     pub new_gas_tag_draft: String,
     pub new_attr_name_draft: String,
@@ -75,6 +84,11 @@ impl InspectorUiState {
         if self.editing_entity != Some(id) {
             self.editing_entity = Some(id);
             self.name_draft = bp.name.clone();
+            self.pcg_recipe_name_draft = bp
+                .pcg_world
+                .as_ref()
+                .map(|p| p.recipe.name.clone())
+                .unwrap_or_default();
             self.new_tag_draft.clear();
             self.new_gas_tag_draft.clear();
             self.new_attr_name_draft.clear();
@@ -167,6 +181,20 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|ap| ap.inspect_snapshot(sk_ref.as_deref()))
     });
+    let chem_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&EnvironmentFieldComp>(e)
+            .ok()
+            .map(|ef| ef.inspect_snapshot())
+    });
+    let destruct_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&DestructibleVoxelComp>(e)
+            .ok()
+            .map(|dv| dv.inspect_snapshot())
+    });
     let mut skeleton_entities = Vec::new();
     for &eid in world.entity_ids() {
         if let Some(e) = world.hecs_entity(eid) {
@@ -211,6 +239,8 @@ pub fn draw_entity_inspector(
         is_playing,
         gas_snapshot,
         anim_snapshot,
+        chem_snapshot,
+        destruct_snapshot,
         skeleton_entities,
         ancestor_skeleton_id,
     };

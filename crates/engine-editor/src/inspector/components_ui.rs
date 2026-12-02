@@ -1,8 +1,11 @@
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
+use crate::living_world_tools::{CHEM_BRUSH_ELEMENTS, element_label, element_ring_color};
 use engine_anim::{AnimParamValue, AnimPlayerComp, BoneDef, BoneSocketComp, SkeletonComp, SkeletonRig};
+use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
     AbilitySystemComp, CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp,
     DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MaterialPaletteMode,
@@ -12,6 +15,7 @@ use engine_ecs::components::{
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{AbilityDef, AbilitySpec, GameplayTag};
+use engine_pcg::{PcgNode, PcgWorldComp, default_whittaker_palette};
 use engine_scene::scene_doc::{
     camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
 };
@@ -43,6 +47,9 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(AnimPlayerInspector),
         Box::new(BoneSocketInspector),
         Box::new(TerrainInspector),
+        Box::new(PcgWorldInspector),
+        Box::new(EnvironmentFieldInspector),
+        Box::new(DestructibleVoxelInspector),
     ]
 }
 
@@ -3329,6 +3336,718 @@ impl ComponentInspector for TerrainInspector {
                     None
                 } else {
                     Some(format!("terrain:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 23. PCG World (Procedural Recipe Compiler) ───────────────────────────
+
+struct PcgWorldInspector;
+
+impl ComponentInspector for PcgWorldInspector {
+    fn type_id(&self) -> &'static str {
+        "pcg_world"
+    }
+    fn title(&self) -> &'static str {
+        "PCG World"
+    }
+    fn icon(&self) -> &'static str {
+        "🌍"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.pcg_world.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            pcg_world: Some(Some(PcgWorldComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            pcg_world: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut pcg) = bp.pcg_world.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+        let mut discrete_edit = false;
+
+        // Recipe Name (commit on focus loss / Enter)
+        ui.horizontal(|ui| {
+            ui.label("Recipe:");
+            let name_id = ui.make_persistent_id(("pcg_recipe_name", id.0));
+            if !ui.memory(|m| m.has_focus(name_id))
+                && ui_state.pcg_recipe_name_draft != pcg.recipe.name
+            {
+                ui_state.pcg_recipe_name_draft = pcg.recipe.name.clone();
+            }
+            let resp = ui.add(
+                egui::TextEdit::singleline(&mut ui_state.pcg_recipe_name_draft)
+                    .id(name_id)
+                    .desired_width(150.0),
+            );
+            if (resp.lost_focus() || ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                && !ui_state.pcg_recipe_name_draft.trim().is_empty()
+                && ui_state.pcg_recipe_name_draft.trim() != pcg.recipe.name
+            {
+                pcg.recipe.name = ui_state.pcg_recipe_name_draft.trim().to_string();
+                changed = true;
+                discrete_edit = true;
+            }
+        });
+
+        // Seed + Zone coordinate controls
+        ui.horizontal(|ui| {
+            ui.label("Seed:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut pcg.recipe.seed).speed(1))
+                .changed();
+            ui.label("Zone:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut pcg.recipe.zone.qx)
+                        .speed(1)
+                        .range(-4096..=4096)
+                        .prefix("X:"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut pcg.recipe.zone.qz)
+                        .speed(1)
+                        .range(-4096..=4096)
+                        .prefix("Z:"),
+                )
+                .changed();
+        });
+
+        // Climate / Biome / Grammar summary counts
+        let climate_nodes = pcg
+            .recipe
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, PcgNode::ClimateAndBiomes { .. }))
+            .count();
+        let grammar_rules: usize = pcg
+            .recipe
+            .nodes
+            .iter()
+            .map(|n| match n {
+                PcgNode::LandmarkGrammar { rules } => rules.len(),
+                _ => 0,
+            })
+            .sum();
+        let biome_count = default_whittaker_palette().len();
+        let river_nodes = pcg
+            .recipe
+            .nodes
+            .iter()
+            .filter(|n| matches!(n, PcgNode::WatershedRiver { .. }))
+            .count();
+
+        ui.small(format!(
+            "Grid: {}x{} ({:.2}m) | Nodes: {} | Climate: {} | Biomes: {} | Rivers: {} | Rules: {}",
+            pcg.recipe.grid_x,
+            pcg.recipe.grid_z,
+            pcg.recipe.cell_size,
+            pcg.recipe.nodes.len(),
+            climate_nodes,
+            biome_count,
+            river_nodes,
+            grammar_rules,
+        ));
+        if pcg.last_compiled_hash != 0 {
+            ui.weak(format!("Compiled Hash: 0x{:016X}", pcg.last_compiled_hash));
+        }
+
+        ui.horizontal(|ui| {
+            if ui
+                .checkbox(&mut pcg.auto_compile_on_load, "Auto-Compile on Load")
+                .changed()
+            {
+                changed = true;
+                discrete_edit = true;
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("🌍 Recompile World")
+                .on_hover_text(
+                    "Deterministically compile this PCG recipe into Terrain, Chemistry Field, and Destructible Landmarks",
+                )
+                .clicked()
+                && !is_playing
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::PcgCompileWorld {
+                        recipe: pcg.recipe.sanitized(),
+                        seed_chemistry: true,
+                        replace_world: true,
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .small_button("+ Additive Compile")
+                .on_hover_text("Compile recipe into the existing scene without clearing other entities")
+                .clicked()
+                && !is_playing
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::PcgCompileWorld {
+                        recipe: pcg.recipe.sanitized(),
+                        seed_chemistry: true,
+                        replace_world: false,
+                    },
+                    None,
+                ));
+            }
+        });
+
+        if changed {
+            pcg.recipe = pcg.recipe.sanitized();
+            pcg.reset_runtime_state();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    pcg_world: Some(Some(pcg)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_edit {
+                    None
+                } else {
+                    Some(format!("pcg_world:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 24. Environment Field (Elemental Chemistry) ───────────────────────────
+
+struct EnvironmentFieldInspector;
+
+impl ComponentInspector for EnvironmentFieldInspector {
+    fn type_id(&self) -> &'static str {
+        "environment_field"
+    }
+    fn title(&self) -> &'static str {
+        "Environment Field"
+    }
+    fn icon(&self) -> &'static str {
+        "🔥"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.environment_field.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            environment_field: Some(Some(EnvironmentFieldComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            environment_field: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut ef) = bp.environment_field.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let snap = ui_state
+            .viewport_ctx
+            .chem_snapshot
+            .clone()
+            .unwrap_or_else(|| ef.inspect_snapshot());
+
+        let mut changed = false;
+        let mut discrete_edit = false;
+
+        // Grid dimensions & temperature stats
+        ui.small(format!(
+            "Grid: {}x{} ({:.2}m cell, {:.1}x{:.1}m) | Steps: {} | Overrides: {}",
+            snap.grid_x,
+            snap.grid_z,
+            snap.cell_size,
+            snap.world_size[0],
+            snap.world_size[1],
+            snap.step_count,
+            snap.sparse_override_count,
+        ));
+        ui.small(format!(
+            "Temp: [{:.1}°C, {:.1}°C] (avg {:.1}°C) | Max Updraft: {:.2}",
+            snap.min_temp_c, snap.max_temp_c, snap.avg_temp_c, snap.max_updraft_y,
+        ));
+
+        // Active elemental cell counters
+        ui.horizontal_wrapped(|ui| {
+            ui.colored_label(
+                element_ring_color(ElementKind::Fire),
+                format!("🔥 Burn: {}", snap.active_burn_cells),
+            );
+            ui.colored_label(
+                egui::Color32::from_rgb(175, 170, 175),
+                format!("⬛ Char: {}", snap.charred_cells),
+            );
+            ui.colored_label(
+                element_ring_color(ElementKind::Water),
+                format!("💧 Wet: {}", snap.wet_cells),
+            );
+            ui.colored_label(
+                element_ring_color(ElementKind::Frost),
+                format!("❄ Frost: {}", snap.frozen_cells),
+            );
+            ui.colored_label(
+                element_ring_color(ElementKind::Electricity),
+                format!("⚡ Charge: {}", snap.charged_cells),
+            );
+            ui.colored_label(
+                element_ring_color(ElementKind::Oil),
+                format!("🛢 Oil: {}", snap.oil_cells),
+            );
+        });
+
+        ui.separator();
+
+        // Edit-mode configuration (Enable toggle + Wind XZ sliders)
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                if ui.checkbox(&mut ef.enabled, "Enabled").changed() {
+                    changed = true;
+                    discrete_edit = true;
+                }
+                if ui
+                    .checkbox(&mut ef.seed_from_scene_terrain, "Seed from Terrain")
+                    .changed()
+                {
+                    changed = true;
+                    discrete_edit = true;
+                }
+            });
+
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut ef.config.base_wind_xz[0], -10.0..=10.0)
+                        .text("Wind X")
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut ef.config.base_wind_xz[1], -10.0..=10.0)
+                        .text("Wind Z")
+                        .clamping(egui::SliderClamping::Always),
+                )
+                .changed();
+
+            egui::CollapsingHeader::new("Field Dimensions & Rates")
+                .id_salt(("env_field_rates", id.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Grid:");
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut ef.config.grid_x)
+                                    .speed(1)
+                                    .range(8..=256)
+                                    .prefix("X:"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut ef.config.grid_z)
+                                    .speed(1)
+                                    .range(8..=256)
+                                    .prefix("Z:"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::DragValue::new(&mut ef.config.cell_size)
+                                    .speed(0.01)
+                                    .range(0.08..=2.0)
+                                    .prefix("Cell:"),
+                            )
+                            .changed();
+                    });
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut ef.config.fire_spread_rate, 0.0..=4.0)
+                                .text("Fire Spread"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut ef.config.wind_advection, 0.0..=2.5)
+                                .text("Wind Advect"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut ef.config.cooling_rate, 0.02..=2.0)
+                                .text("Cooling"),
+                        )
+                        .changed();
+                    changed |= ui
+                        .add(
+                            egui::Slider::new(&mut ef.config.ecology_regrowth_rate, 0.0..=0.5)
+                                .text("Regrowth"),
+                        )
+                        .changed();
+                });
+        });
+
+        ui.separator();
+
+        // Live Simulation & Quick Element Test Inject (works in BOTH Edit and Play mode!)
+        let edit_persistent = !is_playing;
+        let center_xz = world_pos
+            .filter(|p| p.is_finite())
+            .map(|p| [p.x, p.z])
+            .unwrap_or([0.0, 0.0]);
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("⏭ Step 10 Ticks")
+                .on_hover_text("Advance cellular chemistry simulation by 10 ticks")
+                .clicked()
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::ChemistryStep {
+                        steps: 10,
+                        dt: None,
+                        edit_persistent,
+                    },
+                    None,
+                ));
+            }
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.small("Quick Inject:");
+            for el in CHEM_BRUSH_ELEMENTS {
+                if ui
+                    .small_button(
+                        egui::RichText::new(element_label(el)).color(element_ring_color(el)),
+                    )
+                    .on_hover_text(format!(
+                        "Test-inject {:?} at ({:.1}, {:.1}) radius=1.5",
+                        el, center_xz[0], center_xz[1]
+                    ))
+                    .clicked()
+                {
+                    ui_state.pending_extra_commands.push((
+                        EngineCommand::ChemistryInject {
+                            entity: Some(id),
+                            pos_xz: center_xz,
+                            radius: 1.5,
+                            element: el,
+                            strength: 1.2,
+                            edit_persistent,
+                        },
+                        None,
+                    ));
+                }
+            }
+        });
+
+        if !is_playing && changed {
+            ef.config = ef.config.sanitized();
+            ef.reset_runtime_state();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    environment_field: Some(Some(ef)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_edit {
+                    None
+                } else {
+                    Some(format!("env_field:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 25. Destructible Voxel (Teardown-Style Fracture) ───────────────────────────
+
+struct DestructibleVoxelInspector;
+
+fn voxel_recipe_kind_label(recipe: &VoxelRecipe) -> &'static str {
+    match recipe {
+        VoxelRecipe::Watchtower { .. } => "Watchtower",
+        VoxelRecipe::WoodenBridge { .. } => "WoodenBridge",
+        VoxelRecipe::StoneWall { .. } => "StoneWall",
+        VoxelRecipe::CrateStack { .. } => "CrateStack",
+        VoxelRecipe::OilBarrel { .. } => "OilBarrel",
+        VoxelRecipe::FromSdf { .. } => "FromSdf",
+        VoxelRecipe::Custom { .. } => "Custom",
+    }
+}
+
+fn anchor_policy_label(policy: &AnchorPolicy) -> &'static str {
+    match policy {
+        AnchorPolicy::BottomLayer => "BottomLayer",
+        AnchorPolicy::NoneFreeFloating => "NoneFreeFloating",
+        AnchorPolicy::ExplicitCoords { .. } => "ExplicitCoords",
+    }
+}
+
+impl ComponentInspector for DestructibleVoxelInspector {
+    fn type_id(&self) -> &'static str {
+        "destructible_voxel"
+    }
+    fn title(&self) -> &'static str {
+        "Destructible Voxel"
+    }
+    fn icon(&self) -> &'static str {
+        "🧱"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.destructible_voxel.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+        let mut comp = DestructibleVoxelComp::default();
+        comp.outline_group_id = next_kind_id;
+        EntityPatch {
+            destructible_voxel: Some(Some(comp)),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            destructible_voxel: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut dv) = bp.destructible_voxel.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let snap = ui_state
+            .viewport_ctx
+            .destruct_snapshot
+            .clone()
+            .unwrap_or_else(|| dv.inspect_snapshot());
+
+        let mut changed = false;
+        let mut discrete_edit = false;
+
+        // Recipe selector & dimensions
+        let cur_recipe = voxel_recipe_kind_label(&dv.recipe);
+        ui.horizontal(|ui| {
+            ui.label("Recipe:");
+            egui::ComboBox::from_id_salt(("destruct_recipe_combo", id.0))
+                .selected_text(cur_recipe)
+                .width(135.0)
+                .show_ui(ui, |ui| {
+                    for name in [
+                        "Watchtower",
+                        "WoodenBridge",
+                        "StoneWall",
+                        "CrateStack",
+                        "OilBarrel",
+                    ] {
+                        if ui.selectable_label(cur_recipe == name, name).clicked()
+                            && cur_recipe != name
+                        {
+                            dv.recipe = match name {
+                                "Watchtower" => VoxelRecipe::Watchtower {
+                                    width: 10,
+                                    height: 16,
+                                    depth: 10,
+                                },
+                                "WoodenBridge" => VoxelRecipe::WoodenBridge {
+                                    length: 18,
+                                    width: 4,
+                                    thickness: 2,
+                                    pillar_height: 4,
+                                },
+                                "StoneWall" => VoxelRecipe::StoneWall {
+                                    width: 14,
+                                    height: 8,
+                                    depth: 3,
+                                    arch_opening: true,
+                                },
+                                "CrateStack" => VoxelRecipe::CrateStack {
+                                    width: 6,
+                                    height: 6,
+                                    depth: 6,
+                                },
+                                _ => VoxelRecipe::OilBarrel {
+                                    radius_vox: 2,
+                                    height: 6,
+                                },
+                            };
+                            dv.sparse_overrides.clear();
+                            changed = true;
+                            discrete_edit = true;
+                        }
+                    }
+                });
+            ui.weak(format!(
+                "{}x{}x{}",
+                snap.dims[0], snap.dims[1], snap.dims[2]
+            ));
+        });
+
+        // Solid voxel stats & Structural Integrity progress bar (0%..100%)
+        ui.small(format!(
+            "Solid Voxels: {} / {} | Mass: {:.1} | Gen: {} | Overrides: {}",
+            snap.current_solid_count,
+            snap.initial_solid_count,
+            snap.total_mass,
+            snap.generation,
+            snap.override_count,
+        ));
+
+        let integrity = if snap.integrity.is_finite() {
+            snap.integrity.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let bar_color = if integrity > 0.65 {
+            egui::Color32::from_rgb(80, 210, 120)
+        } else if integrity > 0.30 {
+            egui::Color32::from_rgb(245, 185, 65)
+        } else {
+            egui::Color32::from_rgb(235, 80, 75)
+        };
+        ui.add(
+            egui::ProgressBar::new(integrity)
+                .text(format!("Structural Integrity: {:.0}%", integrity * 100.0))
+                .fill(bar_color),
+        );
+
+        ui.separator();
+
+        // Voxel size
+        changed |= ui
+            .add(
+                egui::Slider::new(&mut dv.voxel_size, 0.04..=1.0)
+                    .text("Voxel Size")
+                    .clamping(egui::SliderClamping::Always),
+            )
+            .changed();
+
+        // Anchor Policy selector
+        let cur_anchor = anchor_policy_label(&dv.anchor_policy);
+        ui.horizontal(|ui| {
+            ui.label("Anchor Policy:");
+            egui::ComboBox::from_id_salt(("destruct_anchor_combo", id.0))
+                .selected_text(cur_anchor)
+                .width(145.0)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(cur_anchor == "BottomLayer", "BottomLayer")
+                        .clicked()
+                        && cur_anchor != "BottomLayer"
+                    {
+                        dv.anchor_policy = AnchorPolicy::BottomLayer;
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                    if ui
+                        .selectable_label(cur_anchor == "NoneFreeFloating", "NoneFreeFloating")
+                        .clicked()
+                        && cur_anchor != "NoneFreeFloating"
+                    {
+                        dv.anchor_policy = AnchorPolicy::NoneFreeFloating;
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                    if ui
+                        .selectable_label(cur_anchor == "ExplicitCoords", "ExplicitCoords")
+                        .clicked()
+                        && cur_anchor != "ExplicitCoords"
+                    {
+                        dv.anchor_policy = AnchorPolicy::ExplicitCoords {
+                            coords: vec![[0, 0, 0]],
+                        };
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                });
+        });
+
+        // Micro-debris threshold
+        let mut micro = dv.micro_debris_threshold.min(64) as u32;
+        if ui
+            .add(egui::Slider::new(&mut micro, 0..=64).text("Micro-Debris Thresh"))
+            .changed()
+        {
+            dv.micro_debris_threshold = micro as usize;
+            changed = true;
+        }
+
+        // Reset Voxels button
+        ui.horizontal(|ui| {
+            if ui
+                .button("🔄 Reset Voxels")
+                .on_hover_text("Clear all carved damage overrides and restore intact recipe voxels")
+                .clicked()
+                && !is_playing
+            {
+                ui_state
+                    .pending_extra_commands
+                    .push((EngineCommand::DestructReset { entity: id }, None));
+            }
+        });
+
+        if changed {
+            dv.voxel_size = sanitize_voxel_size(dv.voxel_size);
+            dv.reset_runtime_state();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    destructible_voxel: Some(Some(dv)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_edit {
+                    None
+                } else {
+                    Some(format!("destruct_vox:{}", id.0))
                 },
             }
         } else {
