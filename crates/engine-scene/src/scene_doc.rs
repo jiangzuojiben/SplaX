@@ -624,6 +624,9 @@ pub fn resolve_entity_terrain_chunks(
     })
 }
 
+/// Default GPU `ChemistrySurface` reactivity bitmask: burn/char (`bit 0`), frost (`bit 1`), charge (`bit 2`).
+pub const CHEM_REACTIVITY_ALL: u32 = 0b111;
+
 /// Per-entity GPU `ChemistrySurface` binding produced during scene/MPM assembly for
 /// `TerrainComp` and `DestructibleVoxelComp` entities so `chemistry_surface.wgsl` overlays
 /// live burn/char/frost/charge tints with 0 extra Storage Buffers on `project_splats.wgsl`.
@@ -1833,9 +1836,24 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
     bake_world_with_assets(world, &mut tmp_assets, res_override)
 }
 
+/// Canonical list of built-in scene preset names accepted by `builtin_world_by_name`.
+pub const BUILTIN_PRESETS: &[&str] = &[
+    "living_world",
+    "terrain_valley",
+    "anim_showcase",
+    "gas_arena",
+    "mpm_playground",
+    "floating_island",
+    "retro_monolith",
+    "footprint_showcase",
+];
+
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "living_world" | "living-world" | "living" => {
+            return Some(crate::living_world_preset::living_world_preset_world())
+        }
         "mpm_playground" | "mpm-playground" | "mpm" => return Some(preset_mpm_playground()),
         "gas_arena" | "gas-arena" | "gas" | "gameplay" => return Some(preset_gas_arena()),
         "anim_showcase" | "anim-showcase" | "anim" | "animation" => {
