@@ -1,6 +1,7 @@
 pub mod components_ui;
 
 use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
+use engine_assets::codecs::{AssetFormat, GltfExportMode};
 use engine_chemistry::ChemistryInspectSnapshot;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
@@ -11,6 +12,7 @@ use engine_ecs::components::{
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_gas::GasInspectSnapshot;
 use glam::{Mat4, Vec3};
+use std::path::PathBuf;
 
 /// Per-frame output returned by a component inspector body.
 #[derive(Default)]
@@ -77,6 +79,12 @@ pub struct InspectorUiState {
     pub viewport_ctx: InspectorViewportContext,
     pub pending_preview_game_camera: Option<bool>,
     pub pending_extra_commands: Vec<(EngineCommand, Option<String>)>,
+    /// Optional 3D/3DGS export request emitted by `SplatAssetRefInspector` or `DestructibleVoxelInspector`:
+    /// `(path, entity_filter, explicit_format, explicit_gltf_mode)`.
+    pub pending_export_asset:
+        Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, Option<GltfExportMode>)>,
+    /// Optional non-fatal status/error message emitted by inspector file actions.
+    pub pending_status_message: Option<String>,
 }
 
 impl InspectorUiState {

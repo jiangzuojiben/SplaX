@@ -1012,12 +1012,17 @@ dependencies = [
 name = "engine-assets"
 version = "0.2.0"
 dependencies = [
+ "base64 0.22.1",
  "bytemuck",
  "engine-core",
+ "engine-destruct",
  "engine-ecs",
  "engine-splat",
+ "flate2",
  "glam",
+ "image",
  "ron",
+ "schemars",
  "serde",
  "serde_json",
 ]

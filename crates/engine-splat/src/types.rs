@@ -484,6 +484,186 @@ pub fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
     (t1, t2)
 }
 
+/// Decompose a 3×3 symmetric positive-semidefinite covariance matrix (`[c00, c01, c02, c11, c12, c22]`)
+/// into a right-handed unit quaternion `Quat` and positive principal axis semi-scales `Vec3`
+/// such that `covariance_from_quat_scale(q, scale) ≈ cov`.
+///
+/// Uses fixed-iteration cyclic Jacobi eigendecomposition (deterministic, NaN/Inf-guarded,
+/// right-handed determinant enforced).
+pub fn decompose_covariance_jacobi(cov: [f32; 6]) -> (Quat, Vec3) {
+    let clean = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
+    let mut a = [
+        [clean(cov[0], 1e-4), clean(cov[1], 0.0), clean(cov[2], 0.0)],
+        [clean(cov[1], 0.0), clean(cov[3], 1e-4), clean(cov[4], 0.0)],
+        [clean(cov[2], 0.0), clean(cov[4], 0.0), clean(cov[5], 1e-4)],
+    ];
+    // Eigenvector columns stored as rows-of-columns: v[row][col]
+    let mut v = [[1.0f64, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    let mut ad = [
+        [a[0][0] as f64, a[0][1] as f64, a[0][2] as f64],
+        [a[1][0] as f64, a[1][1] as f64, a[1][2] as f64],
+        [a[2][0] as f64, a[2][1] as f64, a[2][2] as f64],
+    ];
+    let _ = &mut a;
+
+    const PAIRS: [(usize, usize); 3] = [(0, 1), (0, 2), (1, 2)];
+    for _sweep in 0..12 {
+        let mut max_off = 0.0f64;
+        for &(p, q) in &PAIRS {
+            let apq = ad[p][q];
+            if apq.abs() > max_off {
+                max_off = apq.abs();
+            }
+            if apq.abs() < 1e-13 {
+                continue;
+            }
+            let app = ad[p][p];
+            let aqq = ad[q][q];
+            let tau = (aqq - app) / (2.0 * apq);
+            let t = if tau >= 0.0 {
+                1.0 / (tau + (1.0 + tau * tau).sqrt())
+            } else {
+                -1.0 / (-tau + (1.0 + tau * tau).sqrt())
+            };
+            let c = 1.0 / (1.0 + t * t).sqrt();
+            let s = t * c;
+
+            // Update diagonal & off-diagonal of symmetric matrix `ad`
+            ad[p][p] = app - t * apq;
+            ad[q][q] = aqq + t * apq;
+            ad[p][q] = 0.0;
+            ad[q][p] = 0.0;
+
+            let r = 3 - p - q;
+            let arp = ad[r][p];
+            let arq = ad[r][q];
+            ad[r][p] = c * arp - s * arq;
+            ad[p][r] = ad[r][p];
+            ad[r][q] = s * arp + c * arq;
+            ad[q][r] = ad[r][q];
+
+            // Accumulate eigenvectors
+            for row in &mut v {
+                let vp = row[p];
+                let vq = row[q];
+                row[p] = c * vp - s * vq;
+                row[q] = s * vp + c * vq;
+            }
+        }
+        if max_off < 1e-12 {
+            break;
+        }
+    }
+
+    // Extract eigenvalues & orthonormal columns, enforcing right-handed det == +1
+    let mut cols = [
+        Vec3::new(v[0][0] as f32, v[1][0] as f32, v[2][0] as f32).normalize_or_zero(),
+        Vec3::new(v[0][1] as f32, v[1][1] as f32, v[2][1] as f32).normalize_or_zero(),
+        Vec3::new(v[0][2] as f32, v[1][2] as f32, v[2][2] as f32).normalize_or_zero(),
+    ];
+    let lambdas = [
+        (ad[0][0] as f32).clamp(1e-8, 1e4),
+        (ad[1][1] as f32).clamp(1e-8, 1e4),
+        (ad[2][2] as f32).clamp(1e-8, 1e4),
+    ];
+
+    // Fallback if degenerate
+    if cols[0].length_squared() < 0.5 || cols[1].length_squared() < 0.5 {
+        return (
+            Quat::IDENTITY,
+            Vec3::new(lambdas[0].sqrt(), lambdas[1].sqrt(), lambdas[2].sqrt()),
+        );
+    }
+    // Re-orthogonalize & enforce right-handed basis (det = +1)
+    let c0 = cols[0].normalize();
+    let c1 = (cols[1] - c0 * cols[1].dot(c0)).normalize_or_zero();
+    let c1 = if c1.length_squared() > 0.5 {
+        c1
+    } else {
+        tangent_basis(c0).0
+    };
+    let mut c2 = c0.cross(c1).normalize_or_zero();
+    if c2.dot(cols[2]) < 0.0 {
+        // Flip sign of column 2 keeps `c2 * c2^T` identical in covariance while preserving det = +1!
+        c2 = c0.cross(c1).normalize();
+    }
+    cols[0] = c0;
+    cols[1] = c1;
+    cols[2] = c2;
+
+    let rot = Mat3::from_cols(cols[0], cols[1], cols[2]);
+    let mut q = Quat::from_mat3(&rot).normalize();
+    if !q.is_finite() {
+        q = Quat::IDENTITY;
+    } else if q.w < 0.0 {
+        q = -q;
+    }
+    let scale = Vec3::new(
+        lambdas[0].sqrt().clamp(1e-4, 100.0),
+        lambdas[1].sqrt().clamp(1e-4, 100.0),
+        lambdas[2].sqrt().clamp(1e-4, 100.0),
+    );
+    (q, scale)
+}
+
+/// Spread the lower 10 bits of `v` so each bit occupies every 3rd bit position (for 3D Morton Z-order).
+#[inline]
+fn part1by2_10(v: u32) -> u32 {
+    let mut x = v & 0x0000_03ff;
+    x = (x | (x << 16)) & 0x0300_00ff;
+    x = (x | (x << 8)) & 0x0300_f00f;
+    x = (x | (x << 4)) & 0x030c_30c3;
+    x = (x | (x << 2)) & 0x0924_9249;
+    x
+}
+
+/// 30-bit 3D Morton Z-order code for `(x, y, z)` in `0..1024`.
+#[inline]
+pub fn morton_code_3d(x: u32, y: u32, z: u32) -> u32 {
+    part1by2_10(x) | (part1by2_10(y) << 1) | (part1by2_10(z) << 2)
+}
+
+/// Sort `splats` in-place by 3D Morton Z-order curve over their AABB to maximize spatial coherence
+/// for PlayCanvas `.compressed.ply` 256-splat chunk quantization and Niantic `.spz` GZip compression.
+pub fn sort_splats_morton(splats: &mut [SplatGpu]) {
+    if splats.len() <= 1 {
+        return;
+    }
+    let (bmin, bmax) = compute_bounds(splats);
+    let extent = (bmax - bmin).max(Vec3::splat(1e-5));
+    let inv = Vec3::new(1023.0 / extent.x, 1023.0 / extent.y, 1023.0 / extent.z);
+
+    let mut keyed: Vec<(u32, usize)> = splats
+        .iter()
+        .enumerate()
+        .map(|(idx, s)| {
+            let p = s.position();
+            let qx = if p.x.is_finite() {
+                ((p.x - bmin.x) * inv.x).clamp(0.0, 1023.0) as u32
+            } else {
+                0
+            };
+            let qy = if p.y.is_finite() {
+                ((p.y - bmin.y) * inv.y).clamp(0.0, 1023.0) as u32
+            } else {
+                0
+            };
+            let qz = if p.z.is_finite() {
+                ((p.z - bmin.z) * inv.z).clamp(0.0, 1023.0) as u32
+            } else {
+                0
+            };
+            (morton_code_3d(qx, qy, qz), idx)
+        })
+        .collect();
+
+    keyed.sort_unstable_by_key(|&(code, idx)| (code, idx));
+    let original: Vec<SplatGpu> = splats.to_vec();
+    for (dst, &(_, src_idx)) in keyed.iter().enumerate() {
+        splats[dst] = original[src_idx];
+    }
+}
+
 /// Baked or loaded scene buffer ready for GPU upload.
 #[derive(Clone, Debug)]
 pub struct WorldBuffer {
@@ -576,5 +756,43 @@ mod tests {
         let det = m.determinant();
         let expected = 0.12f32.powi(4) * 0.03f32.powi(2);
         assert!((det - expected).abs() < 1e-7, "det={det} expected={expected}");
+    }
+
+    #[test]
+    fn cov_jacobi_roundtrip_and_morton_ordering() {
+        let cases = [
+            (
+                Quat::from_euler(glam::EulerRot::YXZ, 0.7, -0.45, 1.15).normalize(),
+                Vec3::new(0.24, 0.08, 0.025),
+            ),
+            (
+                Quat::from_axis_angle(Vec3::new(1.0, 2.0, -3.0).normalize(), 2.1),
+                Vec3::new(0.55, 0.55, 0.015),
+            ),
+            (Quat::IDENTITY, Vec3::new(0.1, 0.1, 0.1)),
+        ];
+        for (q_in, s_in) in cases {
+            let cov = covariance_from_quat_scale(q_in, s_in);
+            let (q_out, s_out) = decompose_covariance_jacobi(cov);
+            let cov2 = covariance_from_quat_scale(q_out, s_out);
+            let det = Mat3::from_quat(q_out).determinant();
+            assert!((det - 1.0).abs() < 1e-4, "must be right-handed det=+1, got {det}");
+            for i in 0..6 {
+                assert!(
+                    (cov[i] - cov2[i]).abs() < 1e-5,
+                    "cov[{i}] mismatch: in={} out={}",
+                    cov[i],
+                    cov2[i]
+                );
+            }
+        }
+
+        // Degenerate / NaN inputs never panic and stay finite
+        let (qd, sd) = decompose_covariance_jacobi([f32::NAN, 0.0, 0.0, -1.0, f32::INFINITY, 0.0]);
+        assert!(qd.is_finite() && sd.is_finite() && sd.min_element() > 0.0);
+
+        // Morton sorting places spatially adjacent points next to each other
+        assert!(morton_code_3d(0, 0, 0) < morton_code_3d(1, 0, 0));
+        assert!(morton_code_3d(1, 1, 1) < morton_code_3d(512, 512, 512));
     }
 }

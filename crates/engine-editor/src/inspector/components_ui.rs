@@ -163,35 +163,153 @@ impl ComponentInspector for SplatAssetRefInspector {
         id: EntityId,
         bp: &EntityBlueprint,
         _world_pos: Option<Vec3>,
-        _ui_state: &mut InspectorUiState,
+        ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
         let Some(mut sa) = bp.splat_asset.clone() else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let mut discrete = false;
+        let mut mat_footprint_override: Option<FootprintShape> = None;
         ui.label(format!("Asset ID: #{}", sa.asset.0));
         if let Some(ref uri) = sa.source_uri {
             ui.small(format!("URI: {uri}"));
         } else {
             ui.small("No external file attached");
         }
-        if ui.button("📂 Browse .ply / .splat / .bin...").clicked() {
-            if let Some(p) = rfd::FileDialog::new()
-                .add_filter("Splat Assets", &["ply", "splat", "bin"])
-                .pick_file()
+        ui.horizontal(|ui| {
+            if ui
+                .button("📂 Browse 3D / 3DGS...")
+                .on_hover_text("Attach .glb, .gltf, .obj, .vox, .spz, .compressed.ply, .ply, .splat, or .bin")
+                .clicked()
             {
-                sa.asset = engine_core::render_settings::AssetId::INVALID;
-                sa.source_uri = Some(p.display().to_string());
-                changed = true;
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "3D & 3DGS Assets",
+                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
+                    )
+                    .pick_file()
+                {
+                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    sa.source_uri = Some(p.display().to_string());
+                    changed = true;
+                    discrete = true;
+                }
             }
+            ui.menu_button("💾 Export ▾", |ui| {
+                use engine_assets::codecs::{AssetFormat, GltfExportMode};
+                let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
+                    ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
+                    ("Niantic SPZ v3 (.spz)", AssetFormat::Spz, None, "spz", "Niantic SPZ (.spz)"),
+                    ("PlayCanvas Compressed PLY (.compressed.ply)", AssetFormat::CompressedPly, None, "compressed.ply", "Compressed PLY (.compressed.ply)"),
+                    ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
+                    ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
+                    ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
+                    ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
+                    ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
+                    ("CodeClaw / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
+                ];
+                for &(label, fmt, gmode, ext, filter_label) in choices {
+                    if ui.button(label).clicked() {
+                        ui.close_menu();
+                        let primary_ext = ext.rsplit('.').next().unwrap_or(ext);
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(format!("{}.{ext}", bp.name))
+                            .add_filter(filter_label, &[primary_ext])
+                            .save_file()
+                        {
+                            ui_state.pending_export_asset = Some((p, Some(id), Some(fmt), gmode));
+                        }
+                    }
+                }
+            });
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            let mut has_res = sa.import_res.is_some();
+            if ui
+                .checkbox(&mut has_res, "Import Res")
+                .on_hover_text("Override sampling spacing for triangle meshes (.glb/.obj) and .vox models")
+                .changed()
+            {
+                sa.import_res = if has_res { Some(0.08) } else { None };
+                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                changed = true;
+                discrete = true;
+            }
+            if let Some(ref mut r) = sa.import_res {
+                if ui
+                    .add(
+                        egui::DragValue::new(r)
+                            .speed(0.005)
+                            .range(0.01..=2.0)
+                            .fixed_decimals(3),
+                    )
+                    .changed()
+                {
+                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    changed = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            let mut has_cap = sa.max_splats.is_some();
+            if ui
+                .checkbox(&mut has_cap, "Max Splats")
+                .on_hover_text("Limit maximum splats generated when sampling dense triangle meshes")
+                .changed()
+            {
+                sa.max_splats = if has_cap { Some(50_000) } else { None };
+                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                changed = true;
+                discrete = true;
+            }
+            if let Some(ref mut cap) = sa.max_splats {
+                if ui
+                    .add(egui::DragValue::new(cap).speed(500.0).range(256..=500_000))
+                    .changed()
+                {
+                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    changed = true;
+                }
+            }
+        });
+        if ui
+            .checkbox(&mut sa.stylize_pixel, "Stylize Pixel (HardDisc)")
+            .on_hover_text("Apply Ink/CodeClaw crisp pixel-art disc footprints when importing triangle meshes")
+            .changed()
+        {
+            sa.asset = engine_core::render_settings::AssetId::INVALID;
+            mat_footprint_override = Some(if sa.stylize_pixel {
+                FootprintShape::HardDisc
+            } else {
+                FootprintShape::SoftGaussian
+            });
+            changed = true;
+            discrete = true;
         }
+
         if changed {
+            let synced_mat = mat_footprint_override.and_then(|fp| {
+                bp.material.clone().map(|mut m| {
+                    m.footprint = fp;
+                    Some(m)
+                })
+            });
             ComponentEditOut {
                 patch: Some(EntityPatch {
                     splat_asset: Some(Some(sa)),
+                    material: synced_mat,
                     ..Default::default()
                 }),
-                coalesce_key: Some(format!("sa:{}", id.0)),
+                coalesce_key: if discrete {
+                    None
+                } else {
+                    Some(format!("sa:{}", id.0))
+                },
             }
         } else {
             ComponentEditOut::default()
@@ -4022,8 +4140,8 @@ impl ComponentInspector for DestructibleVoxelInspector {
             changed = true;
         }
 
-        // Reset Voxels button
-        ui.horizontal(|ui| {
+        // Reset Voxels + MagicaVoxel .vox Bidirectional Interop buttons
+        ui.horizontal_wrapped(|ui| {
             if ui
                 .button("🔄 Reset Voxels")
                 .on_hover_text("Clear all carved damage overrides and restore intact recipe voxels")
@@ -4033,6 +4151,56 @@ impl ComponentInspector for DestructibleVoxelInspector {
                 ui_state
                     .pending_extra_commands
                     .push((EngineCommand::DestructReset { entity: id }, None));
+            }
+            if ui
+                .add_enabled(!is_playing, egui::Button::new("📥 Import .vox..."))
+                .on_hover_text("Load a MagicaVoxel .vox model directly into this destructible voxel grid")
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("MagicaVoxel (.vox)", &["vox"])
+                    .pick_file()
+                {
+                    match std::fs::read(&p)
+                        .map_err(|e| format!("Failed to read .vox: {e}"))
+                        .and_then(|bytes| {
+                            engine_assets::codecs::vox_codec::decode_vox_to_destructible(
+                                &bytes,
+                                dv.voxel_size,
+                            )
+                        }) {
+                        Ok(imported) => {
+                            dv.recipe = imported.recipe;
+                            dv.sparse_overrides.clear();
+                            changed = true;
+                            discrete_edit = true;
+                            ui_state.pending_status_message = Some(format!(
+                                "Imported MagicaVoxel '{}' into destructible grid",
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("model.vox")
+                            ));
+                        }
+                        Err(err) => {
+                            ui_state.pending_status_message = Some(err);
+                        }
+                    }
+                }
+            }
+            if ui
+                .button("📤 Export .vox...")
+                .on_hover_text("Losslessly export this destructible voxel grid to MagicaVoxel .vox")
+                .clicked()
+            {
+                if let Some(mut p) = rfd::FileDialog::new()
+                    .set_file_name(format!("{}.vox", bp.name))
+                    .add_filter("MagicaVoxel (.vox)", &["vox"])
+                    .save_file()
+                {
+                    if p.extension().is_none() {
+                        p.set_extension("vox");
+                    }
+                    ui_state.pending_export_asset =
+                        Some((p, Some(id), Some(engine_assets::codecs::AssetFormat::Vox), None));
+                }
             }
         });
 

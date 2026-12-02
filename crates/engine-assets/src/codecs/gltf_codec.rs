@@ -1,0 +1,1122 @@
+//! Pure-Rust glTF 2.0 / GLB bidirectional codec with Khronos `KHR_gaussian_splatting`,
+//! `KHR_gaussian_splatting_compression_spz`, and standard PBR `TRIANGLES` mesh support.
+
+use crate::codecs::mesh_to_splats::{
+    MeshPrimitive, TextureImage, bake_mesh_primitives_to_splats, linear_to_srgb_u8,
+    splats_to_export_mesh, srgb_u8_to_linear,
+};
+use crate::codecs::spz_codec::{decode_spz, encode_spz};
+use crate::codecs::{
+    AssetExportOptions, AssetImportOptions, CoordSystem, GltfExportMode, MAX_IMPORT_SPLATS,
+    splat_from_gaussian, splat_to_gaussian,
+};
+use base64::Engine as _;
+use engine_splat::types::{FootprintShape, SplatGpu, WorldBuffer};
+use glam::{Mat4, Quat, Vec2, Vec3};
+use serde_json::{Value, json};
+use std::path::Path;
+
+const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
+const GLB_VERSION_2: u32 = 2;
+const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
+const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
+const SH_C0: f32 = 0.28209479177387814;
+
+/// Decode a binary `.glb` (glTF 2.0) buffer into a `WorldBuffer`.
+/// Automatically detects `KHR_gaussian_splatting` / `KHR_gaussian_splatting_compression_spz`
+/// primitives OR samples standard `TRIANGLES` meshes (with node transforms & PNG textures).
+pub fn decode_glb(
+    name: impl Into<String>,
+    bytes: &[u8],
+    opts: &AssetImportOptions,
+) -> Result<WorldBuffer, String> {
+    if bytes.len() < 20 {
+        return Err("GLB file too small (< 20 bytes)".to_string());
+    }
+    let magic = u32::from_le_bytes(bytes[0..4].try_into().unwrap());
+    if magic != GLB_MAGIC {
+        return Err(format!("Invalid GLB magic 0x{magic:08X} (expected 'glTF')"));
+    }
+    let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+    if version != GLB_VERSION_2 {
+        return Err(format!("Unsupported glTF version {version} (expected 2)"));
+    }
+    let total_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+    if total_len > bytes.len() || total_len < 20 {
+        return Err(format!(
+            "GLB header length {total_len} invalid for buffer of {} bytes",
+            bytes.len()
+        ));
+    }
+
+    let mut cur = 12usize;
+    let mut json_slice: Option<&[u8]> = None;
+    let mut bin_slice: Option<&[u8]> = None;
+
+    while cur + 8 <= total_len {
+        let chunk_len = u32::from_le_bytes(bytes[cur..cur + 4].try_into().unwrap()) as usize;
+        let chunk_type = u32::from_le_bytes(bytes[cur + 4..cur + 8].try_into().unwrap());
+        cur += 8;
+        if cur.checked_add(chunk_len).map(|e| e > total_len).unwrap_or(true) {
+            return Err("GLB chunk extends past end of file".to_string());
+        }
+        let data = &bytes[cur..cur + chunk_len];
+        match chunk_type {
+            CHUNK_JSON if json_slice.is_none() => json_slice = Some(data),
+            CHUNK_BIN if bin_slice.is_none() => bin_slice = Some(data),
+            _ => {}
+        }
+        cur += chunk_len;
+    }
+
+    let json_bytes = json_slice.ok_or("GLB missing JSON chunk")?;
+    let root: Value = serde_json::from_slice(json_bytes)
+        .map_err(|e| format!("Invalid GLB JSON chunk: {e}"))?;
+    decode_gltf_document(name, &root, bin_slice, opts)
+}
+
+/// Decode a JSON `.gltf` buffer (supporting data-URI base64 buffers and relative external `.bin` files).
+pub fn decode_gltf(
+    name: impl Into<String>,
+    bytes: &[u8],
+    opts: &AssetImportOptions,
+) -> Result<WorldBuffer, String> {
+    let root: Value =
+        serde_json::from_slice(bytes).map_err(|e| format!("Invalid .gltf JSON: {e}"))?;
+    decode_gltf_document(name, &root, None, opts)
+}
+
+fn resolve_gltf_buffers(
+    root: &Value,
+    glb_bin: Option<&[u8]>,
+    base_dir: Option<&Path>,
+) -> Result<Vec<Vec<u8>>, String> {
+    let Some(arr) = root.get("buffers").and_then(|v| v.as_array()) else {
+        return Ok(glb_bin.map(|b| vec![b.to_vec()]).unwrap_or_default());
+    };
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, buf) in arr.iter().enumerate() {
+        if let Some(uri) = buf.get("uri").and_then(|u| u.as_str()) {
+            if let Some(b64_part) = uri.split_once(";base64,").map(|(_, d)| d) {
+                let decoded = base64::engine::general_purpose::STANDARD
+                    .decode(b64_part.trim())
+                    .map_err(|e| format!("Invalid base64 glTF buffer[{idx}]: {e}"))?;
+                out.push(decoded);
+            } else if let Some(dir) = base_dir {
+                let p = dir.join(uri);
+                let data = std::fs::read(&p)
+                    .map_err(|e| format!("Failed to read external glTF buffer '{}': {e}", p.display()))?;
+                out.push(data);
+            } else {
+                return Err(format!(
+                    "Cannot resolve external glTF buffer URI '{uri}' without base directory"
+                ));
+            }
+        } else if idx == 0 {
+            if let Some(b) = glb_bin {
+                out.push(b.to_vec());
+            } else {
+                return Err("glTF buffer[0] omits uri without GLB BIN chunk".to_string());
+            }
+        } else {
+            return Err(format!("glTF buffer[{idx}] missing uri"));
+        }
+    }
+    Ok(out)
+}
+
+fn decode_gltf_document(
+    name: impl Into<String>,
+    root: &Value,
+    glb_bin: Option<&[u8]>,
+    opts: &AssetImportOptions,
+) -> Result<WorldBuffer, String> {
+    let name_str = name.into();
+    let buffers = resolve_gltf_buffers(root, glb_bin, opts.base_dir.as_deref())?;
+    let buffer_views = root
+        .get("bufferViews")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let accessors = root
+        .get("accessors")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let meshes = root
+        .get("meshes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let materials = root
+        .get("materials")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let nodes = root
+        .get("nodes")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+
+    // Pre-decode any PNG textures referenced by materials
+    let textures = load_gltf_png_textures(root, &buffers, &buffer_views, opts.base_dir.as_deref());
+
+    // Traverse scene graph to collect `(mesh_index, world_transform)` pairs
+    let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
+    if !nodes.is_empty() {
+        let root_indices: Vec<usize> = if let Some(scenes) = root.get("scenes").and_then(|v| v.as_array()) {
+            let scene_idx = root.get("scene").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+            scenes
+                .get(scene_idx)
+                .and_then(|sc| sc.get("nodes"))
+                .and_then(|n| n.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().map(|u| u as usize))
+                        .collect()
+                })
+                .unwrap_or_else(|| (0..nodes.len()).collect())
+        } else {
+            (0..nodes.len()).collect()
+        };
+
+        let mut visits = 0u32;
+        for ridx in root_indices {
+            traverse_gltf_node(&nodes, ridx, Mat4::IDENTITY, 0, &mut visits, &mut mesh_instances);
+        }
+    }
+    if mesh_instances.is_empty() {
+        for m_idx in 0..meshes.len() {
+            mesh_instances.push((m_idx, Mat4::IDENTITY));
+        }
+    }
+
+    let mut direct_splats: Vec<SplatGpu> = Vec::new();
+    let mut mesh_primitives: Vec<MeshPrimitive> = Vec::new();
+
+    for (mesh_idx, world_m) in mesh_instances {
+        let Some(mesh) = meshes.get(mesh_idx) else {
+            continue;
+        };
+        let Some(prims) = mesh.get("primitives").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        for prim in prims {
+            // 1. Check `KHR_gaussian_splatting_compression_spz` extension first!
+            if let Some(spz_ext) = prim
+                .get("extensions")
+                .and_then(|e| e.get("KHR_gaussian_splatting_compression_spz"))
+                .or_else(|| {
+                    prim.get("extensions")
+                        .and_then(|e| e.get("KHR_gaussian_splatting"))
+                        .and_then(|g| g.get("extensions"))
+                        .and_then(|e| e.get("KHR_gaussian_splatting_compression_spz"))
+                })
+            {
+                if let Some(bv_idx) = spz_ext.get("bufferView").and_then(|v| v.as_u64()) {
+                    let slice = get_buffer_view_slice(&buffers, &buffer_views, bv_idx as usize)?;
+                    let wb = decode_spz(&name_str, slice, CoordSystem::CodeClawYUp)?;
+                    if direct_splats.len().saturating_add(wb.splats.len()) > MAX_IMPORT_SPLATS {
+                        return Err(format!(
+                            "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
+                        ));
+                    }
+                    for s in wb.splats {
+                        direct_splats.push(s.transformed(world_m));
+                    }
+                    continue;
+                }
+            }
+
+            // 2. Check `KHR_gaussian_splatting` point primitive (formal or draft attribute names)
+            let attrs = prim.get("attributes").and_then(|v| v.as_object());
+            let has_gs_ext = prim
+                .get("extensions")
+                .and_then(|e| e.get("KHR_gaussian_splatting"))
+                .is_some();
+            let has_gs_attrs = attrs
+                .map(|a| {
+                    a.contains_key("KHR_gaussian_splatting:SCALE")
+                        || a.contains_key("_SCALE")
+                        || a.contains_key("KHR_gaussian_splatting:ROTATION")
+                        || a.contains_key("_ROTATION")
+                })
+                .unwrap_or(false);
+
+            if has_gs_ext || has_gs_attrs {
+                let parsed = decode_gltf_gaussian_primitive(
+                    prim,
+                    &buffers,
+                    &buffer_views,
+                    &accessors,
+                    world_m,
+                )?;
+                if direct_splats.len().saturating_add(parsed.len()) > MAX_IMPORT_SPLATS {
+                    return Err(format!(
+                        "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
+                    ));
+                }
+                direct_splats.extend(parsed);
+                continue;
+            }
+
+            // 3. Standard TRIANGLES (mode == 4 or omitted)
+            let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
+            if mode == 4 {
+                if let Some(mp) = decode_gltf_triangle_primitive(
+                    prim,
+                    &buffers,
+                    &buffer_views,
+                    &accessors,
+                    &materials,
+                    &textures,
+                    world_m,
+                )? {
+                    mesh_primitives.push(mp);
+                }
+            } else if mode == 0 {
+                // Plain POINTS fallback (no KHR_gaussian_splatting): import as small colored splats
+                let parsed = decode_gltf_gaussian_primitive(
+                    prim,
+                    &buffers,
+                    &buffer_views,
+                    &accessors,
+                    world_m,
+                )?;
+                if direct_splats.len().saturating_add(parsed.len()) > MAX_IMPORT_SPLATS {
+                    return Err(format!(
+                        "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
+                    ));
+                }
+                direct_splats.extend(parsed);
+            }
+        }
+    }
+
+    if !mesh_primitives.is_empty() {
+        let sampled = bake_mesh_primitives_to_splats(&name_str, &mesh_primitives, opts)?;
+        direct_splats.extend(sampled.splats);
+    }
+
+    if direct_splats.is_empty() {
+        return Err("glTF/GLB contained no importable Gaussian splats or triangle meshes".to_string());
+    }
+    Ok(WorldBuffer::from_splats(name_str, direct_splats))
+}
+
+fn traverse_gltf_node(
+    nodes: &[Value],
+    idx: usize,
+    parent_m: Mat4,
+    depth: u32,
+    visits: &mut u32,
+    out: &mut Vec<(usize, Mat4)>,
+) {
+    if depth > 64 || *visits >= 65_536 {
+        return;
+    }
+    *visits += 1;
+    let Some(node) = nodes.get(idx) else {
+        return;
+    };
+    let local = parse_gltf_node_matrix(node);
+    let world = parent_m * local;
+    if let Some(m_idx) = node.get("mesh").and_then(|v| v.as_u64()) {
+        out.push((m_idx as usize, world));
+    }
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+        for ch in children {
+            if let Some(ci) = ch.as_u64() {
+                traverse_gltf_node(nodes, ci as usize, world, depth + 1, visits, out);
+            }
+        }
+    }
+}
+
+fn parse_gltf_node_matrix(node: &Value) -> Mat4 {
+    if let Some(arr) = node.get("matrix").and_then(|v| v.as_array()) {
+        if arr.len() == 16 {
+            let mut m = [0.0f32; 16];
+            for (i, v) in arr.iter().enumerate() {
+                m[i] = v.as_f64().unwrap_or(0.0) as f32;
+            }
+            let mat = Mat4::from_cols_array(&m);
+            if mat.is_finite() {
+                return mat;
+            }
+        }
+    }
+    let t = node
+        .get("translation")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ZERO);
+    let r = node
+        .get("rotation")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 4)
+        .map(|a| {
+            crate::codecs::safe_normalize_quat(Quat::from_xyzw(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+                a[3].as_f64().unwrap_or(1.0) as f32,
+            ))
+        })
+        .unwrap_or(Quat::IDENTITY);
+    let s = node
+        .get("scale")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(1.0) as f32,
+                a[1].as_f64().unwrap_or(1.0) as f32,
+                a[2].as_f64().unwrap_or(1.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ONE);
+    Mat4::from_scale_rotation_translation(s, r, t)
+}
+
+fn load_gltf_png_textures(
+    root: &Value,
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    base_dir: Option<&Path>,
+) -> Vec<Option<TextureImage>> {
+    let Some(images_val) = root.get("images").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let decoded_images: Vec<Option<TextureImage>> = images_val
+        .iter()
+        .map(|img| {
+            let raw_bytes: Option<Vec<u8>> = if let Some(bv_idx) = img.get("bufferView").and_then(|v| v.as_u64()) {
+                get_buffer_view_slice(buffers, buffer_views, bv_idx as usize)
+                    .ok()
+                    .map(|s| s.to_vec())
+            } else if let Some(uri) = img.get("uri").and_then(|v| v.as_str()) {
+                if let Some((_, b64)) = uri.split_once(";base64,") {
+                    base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
+                } else {
+                    base_dir.and_then(|d| std::fs::read(d.join(uri)).ok())
+                }
+            } else {
+                None
+            };
+            raw_bytes.and_then(|b| TextureImage::from_png_bytes(&b).ok())
+        })
+        .collect();
+
+    // Per glTF 2.0 spec, `material.baseColorTexture.index` indexes `root["textures"]`,
+    // whose `source` field indexes `root["images"]`. Fall back to direct image indexing
+    // only if `textures` is absent.
+    if let Some(tex_arr) = root.get("textures").and_then(|v| v.as_array()) {
+        tex_arr
+            .iter()
+            .map(|tex| {
+                tex.get("source")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|img_idx| decoded_images.get(img_idx as usize))
+                    .and_then(|opt| opt.clone())
+            })
+            .collect()
+    } else {
+        decoded_images
+    }
+}
+
+fn get_buffer_view_slice<'a>(
+    buffers: &'a [Vec<u8>],
+    buffer_views: &[Value],
+    bv_idx: usize,
+) -> Result<&'a [u8], String> {
+    let bv = buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView[{bv_idx}] out of bounds"))?;
+    let buf_idx = bv
+        .get("buffer")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF bufferView missing buffer")? as usize;
+    let buf = buffers
+        .get(buf_idx)
+        .ok_or_else(|| format!("glTF buffer[{buf_idx}] out of bounds"))?;
+    let offset = bv.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let len = bv
+        .get("byteLength")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF bufferView missing byteLength")? as usize;
+    let end = offset
+        .checked_add(len)
+        .ok_or("glTF bufferView byte range overflow")?;
+    if end > buf.len() {
+        return Err(format!(
+            "glTF bufferView[{bv_idx}] range {offset}..{end} exceeds buffer len {}",
+            buf.len()
+        ));
+    }
+    Ok(&buf[offset..end])
+}
+
+fn read_accessor_f32_vecs<const N: usize>(
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    acc_idx: usize,
+) -> Result<Vec<[f32; N]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor[{acc_idx}] out of bounds"))?;
+    let count = acc
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing count")? as usize;
+    if count > MAX_IMPORT_SPLATS {
+        return Err(format!(
+            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_IMPORT_SPLATS}"
+        ));
+    }
+    let comp_type = acc
+        .get("componentType")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing componentType")? as u32;
+    let normalized = acc
+        .get("normalized")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let acc_type = acc
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or("glTF accessor missing type")?;
+    let comps = match acc_type {
+        "SCALAR" => 1usize,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        other => return Err(format!("Unsupported glTF accessor type '{other}'")),
+    };
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing bufferView")? as usize;
+    let bv = buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView[{bv_idx}] out of bounds"))?;
+    let slice = get_buffer_view_slice(buffers, buffer_views, bv_idx)?;
+    let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let elem_sz = match comp_type {
+        5120 | 5121 => 1usize,
+        5122 | 5123 => 2usize,
+        5125 | 5126 => 4usize,
+        other => return Err(format!("Unsupported glTF componentType {other}")),
+    };
+    let tight_stride = comps * elem_sz;
+    let stride = bv
+        .get("byteStride")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as usize)
+        .unwrap_or(tight_stride)
+        .max(tight_stride);
+
+    if count > 0 {
+        let last_off = (count - 1)
+            .checked_mul(stride)
+            .and_then(|o| acc_off.checked_add(o))
+            .and_then(|o| o.checked_add(tight_stride))
+            .ok_or("glTF accessor byte range overflow")?;
+        if last_off > slice.len() {
+            return Err("glTF accessor payload truncated".to_string());
+        }
+    }
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = acc_off + i * stride;
+        let mut item = [0.0f32; N];
+        for c in 0..N.min(comps) {
+            let off = base + c * elem_sz;
+            item[c] = match comp_type {
+                5126 => f32::from_le_bytes(slice[off..off + 4].try_into().unwrap()),
+                5121 => {
+                    let v = slice[off] as f32;
+                    if normalized { v / 255.0 } else { v }
+                }
+                5120 => {
+                    let v = (slice[off] as i8) as f32;
+                    if normalized { (v / 127.0).max(-1.0) } else { v }
+                }
+                5123 => {
+                    let v = u16::from_le_bytes(slice[off..off + 2].try_into().unwrap()) as f32;
+                    if normalized { v / 65535.0 } else { v }
+                }
+                5122 => {
+                    let v = i16::from_le_bytes(slice[off..off + 2].try_into().unwrap()) as f32;
+                    if normalized { (v / 32767.0).max(-1.0) } else { v }
+                }
+                5125 => u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()) as f32,
+                _ => 0.0,
+            };
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
+fn read_accessor_indices(
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    acc_idx: usize,
+) -> Result<Vec<u32>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF index accessor[{acc_idx}] out of bounds"))?;
+    let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    if count > MAX_IMPORT_SPLATS * 6 {
+        return Err(format!("glTF index count {count} exceeds safety cap"));
+    }
+    let comp_type = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF index accessor missing bufferView")? as usize;
+    let slice = get_buffer_view_slice(buffers, buffer_views, bv_idx)?;
+    let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let elem_sz = match comp_type {
+        5121 => 1usize,
+        5123 => 2usize,
+        5125 => 4usize,
+        other => return Err(format!("Unsupported glTF index componentType {other}")),
+    };
+    let end = count
+        .checked_mul(elem_sz)
+        .and_then(|n| acc_off.checked_add(n))
+        .ok_or("glTF index buffer range overflow")?;
+    if end > slice.len() {
+        return Err("glTF index buffer truncated".to_string());
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let off = acc_off + i * elem_sz;
+        let idx = match comp_type {
+            5121 => slice[off] as u32,
+            5123 => u16::from_le_bytes(slice[off..off + 2].try_into().unwrap()) as u32,
+            5125 => u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()),
+            _ => 0,
+        };
+        out.push(idx);
+    }
+    Ok(out)
+}
+
+fn decode_gltf_gaussian_primitive(
+    prim: &Value,
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    world_m: Mat4,
+) -> Result<Vec<SplatGpu>, String> {
+    let attrs = prim
+        .get("attributes")
+        .and_then(|v| v.as_object())
+        .ok_or("glTF Gaussian primitive missing attributes")?;
+    let get_attr = |names: &[&str]| -> Option<usize> {
+        for &n in names {
+            if let Some(idx) = attrs.get(n).and_then(|v| v.as_u64()) {
+                return Some(idx as usize);
+            }
+        }
+        None
+    };
+
+    let pos_idx = get_attr(&["POSITION"]).ok_or("glTF Gaussian primitive missing POSITION")?;
+    let positions = read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, pos_idx)?;
+    let n = positions.len();
+
+    let rotations = get_attr(&["KHR_gaussian_splatting:ROTATION", "_ROTATION"])
+        .map(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i))
+        .transpose()?;
+    let scales = get_attr(&["KHR_gaussian_splatting:SCALE", "_SCALE"])
+        .map(|i| read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, i))
+        .transpose()?;
+    let opacities = get_attr(&["KHR_gaussian_splatting:OPACITY", "_OPACITY"])
+        .map(|i| read_accessor_f32_vecs::<1>(buffers, buffer_views, accessors, i))
+        .transpose()?;
+    let sh0 = get_attr(&[
+        "KHR_gaussian_splatting:SH_DEGREE_0_COEF_0",
+        "_SH_DEGREE_0_COEF_0",
+    ])
+    .map(|i| read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, i))
+    .transpose()?;
+    let colors = get_attr(&["COLOR_0"])
+        .map(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i))
+        .transpose()?;
+
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let pos = Vec3::from(positions[i]);
+        let quat = rotations
+            .as_ref()
+            .and_then(|r| r.get(i))
+            .map(|q| crate::codecs::safe_normalize_quat(Quat::from_xyzw(q[0], q[1], q[2], q[3])))
+            .unwrap_or(Quat::IDENTITY);
+        let scale = scales
+            .as_ref()
+            .and_then(|s| s.get(i))
+            .map(|sv| Vec3::new(sv[0].exp(), sv[1].exp(), sv[2].exp()))
+            .unwrap_or(Vec3::splat(0.04));
+        let opacity = opacities
+            .as_ref()
+            .and_then(|o| o.get(i))
+            .map(|ov| {
+                // Ratified KHR_gaussian_splatting stores linear [0,1] OR logit; detect logit cleanly
+                let v = ov[0];
+                if (0.0..=1.0).contains(&v) {
+                    v
+                } else {
+                    1.0 / (1.0 + (-v).exp())
+                }
+            })
+            .unwrap_or(0.95);
+        let rgb = if let Some(dc) = sh0.as_ref().and_then(|v| v.get(i)) {
+            [
+                ((0.5 + SH_C0 * dc[0]).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((0.5 + SH_C0 * dc[1]).clamp(0.0, 1.0) * 255.0).round() as u8,
+                ((0.5 + SH_C0 * dc[2]).clamp(0.0, 1.0) * 255.0).round() as u8,
+            ]
+        } else if let Some(c) = colors.as_ref().and_then(|v| v.get(i)) {
+            [
+                linear_to_srgb_u8(c[0]),
+                linear_to_srgb_u8(c[1]),
+                linear_to_srgb_u8(c[2]),
+            ]
+        } else {
+            [210, 210, 210]
+        };
+
+        let s = splat_from_gaussian(
+            pos,
+            scale,
+            quat,
+            rgb,
+            opacity,
+            FootprintShape::SoftGaussian,
+            (i & 0xFF) as u8,
+        );
+        out.push(s.transformed(world_m));
+    }
+    Ok(out)
+}
+
+fn decode_gltf_triangle_primitive(
+    prim: &Value,
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    materials: &[Value],
+    textures: &[Option<TextureImage>],
+    world_m: Mat4,
+) -> Result<Option<MeshPrimitive>, String> {
+    let Some(attrs) = prim.get("attributes").and_then(|v| v.as_object()) else {
+        return Ok(None);
+    };
+    let Some(pos_idx) = attrs.get("POSITION").and_then(|v| v.as_u64()) else {
+        return Ok(None);
+    };
+    let raw_pos = read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, pos_idx as usize)?;
+    if raw_pos.is_empty() {
+        return Ok(None);
+    }
+
+    let n_mat = {
+        let a = glam::Mat3::from_mat4(world_m);
+        if a.determinant().abs() > 1e-6 {
+            a.inverse().transpose()
+        } else {
+            a
+        }
+    };
+    let positions: Vec<Vec3> = raw_pos
+        .iter()
+        .map(|p| world_m.transform_point3(Vec3::from(*p)))
+        .collect();
+    let normals: Vec<Vec3> = attrs
+        .get("NORMAL")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, i as usize).ok())
+        .map(|ns| {
+            ns.iter()
+                .map(|n| (n_mat * Vec3::from(*n)).normalize_or_zero())
+                .collect()
+        })
+        .unwrap_or_default();
+    let uvs: Vec<Vec2> = attrs
+        .get("TEXCOORD_0")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_f32_vecs::<2>(buffers, buffer_views, accessors, i as usize).ok())
+        .map(|us| us.iter().map(|u| Vec2::new(u[0], u[1])).collect())
+        .unwrap_or_default();
+    let colors: Vec<[f32; 4]> = attrs
+        .get("COLOR_0")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| {
+            let acc_type = accessors
+                .get(i as usize)
+                .and_then(|a| a.get("type"))
+                .and_then(|t| t.as_str())
+                .unwrap_or("VEC4");
+            let mut cs = read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok()?;
+            for c in &mut cs {
+                c[0] = linear_to_srgb_u8(c[0]) as f32 / 255.0;
+                c[1] = linear_to_srgb_u8(c[1]) as f32 / 255.0;
+                c[2] = linear_to_srgb_u8(c[2]) as f32 / 255.0;
+                if acc_type == "VEC3" {
+                    c[3] = 1.0;
+                }
+            }
+            Some(cs)
+        })
+        .unwrap_or_default();
+
+    let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+        read_accessor_indices(buffers, buffer_views, accessors, idx_acc as usize)?
+    } else {
+        (0..positions.len() as u32).collect()
+    };
+
+    let mut base_color = [1.0f32; 4];
+    let mut texture: Option<TextureImage> = None;
+    if let Some(mat_idx) = prim.get("material").and_then(|v| v.as_u64()) {
+        if let Some(mat) = materials.get(mat_idx as usize) {
+            if let Some(pbr) = mat.get("pbrMetallicRoughness") {
+                if let Some(bcf) = pbr.get("baseColorFactor").and_then(|v| v.as_array()) {
+                    if bcf.len() == 4 {
+                        base_color = [
+                            linear_to_srgb_u8(bcf[0].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            linear_to_srgb_u8(bcf[1].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            linear_to_srgb_u8(bcf[2].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            bcf[3].as_f64().unwrap_or(1.0) as f32,
+                        ];
+                    }
+                }
+                if let Some(tex_idx) = pbr
+                    .get("baseColorTexture")
+                    .and_then(|t| t.get("index"))
+                    .and_then(|v| v.as_u64())
+                {
+                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
+                        texture = Some(img.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(Some(MeshPrimitive {
+        positions,
+        normals,
+        uvs,
+        colors,
+        indices,
+        base_color,
+        texture,
+    }))
+}
+
+/// Build glTF JSON + raw BIN payload for any of the 3 export modes.
+fn build_gltf_json_and_bin(
+    splats: &[SplatGpu],
+    opts: &AssetExportOptions,
+) -> Result<(Value, Vec<u8>), String> {
+    let mut bin: Vec<u8> = Vec::new();
+    let pad4 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+
+    match opts.gltf_mode {
+        GltfExportMode::TriangleMesh => {
+            let mesh = splats_to_export_mesh(splats, CoordSystem::CodeClawYUp);
+            let pos_off = 0usize;
+            let pos_bytes: &[u8] = bytemuck::cast_slice(&mesh.positions);
+            bin.extend_from_slice(pos_bytes);
+            pad4(&mut bin);
+
+            let nrm_off = bin.len();
+            let nrm_bytes: &[u8] = bytemuck::cast_slice(&mesh.normals);
+            bin.extend_from_slice(nrm_bytes);
+            pad4(&mut bin);
+
+            let col_off = bin.len();
+            let col_bytes: &[u8] = bytemuck::cast_slice(&mesh.colors_rgba);
+            bin.extend_from_slice(col_bytes);
+            pad4(&mut bin);
+
+            let idx_off = bin.len();
+            let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+            bin.extend_from_slice(idx_bytes);
+            pad4(&mut bin);
+
+            let root = json!({
+                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0, "name": "CodeClawExport" }],
+                "materials": [{
+                    "name": "CodeClawVertexColorPBR",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                        "metallicFactor": 0.05,
+                        "roughnessFactor": 0.78
+                    },
+                    "doubleSided": true
+                }],
+                "meshes": [{
+                    "name": "CodeClawMesh",
+                    "primitives": [{
+                        "mode": 4,
+                        "material": 0,
+                        "indices": 3,
+                        "attributes": {
+                            "POSITION": 0,
+                            "NORMAL": 1,
+                            "COLOR_0": 2
+                        }
+                    }]
+                }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len(), "target": 34962 },
+                    { "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len(), "target": 34962 },
+                    { "buffer": 0, "byteOffset": col_off, "byteLength": col_bytes.len(), "target": 34962 },
+                    { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len(), "target": 34963 }
+                ],
+                "accessors": [
+                    {
+                        "bufferView": 0, "componentType": 5126, "count": mesh.positions.len(), "type": "VEC3",
+                        "min": mesh.min_pos, "max": mesh.max_pos
+                    },
+                    { "bufferView": 1, "componentType": 5126, "count": mesh.normals.len(), "type": "VEC3" },
+                    { "bufferView": 2, "componentType": 5126, "count": mesh.colors_rgba.len(), "type": "VEC4" },
+                    { "bufferView": 3, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" }
+                ]
+            });
+            Ok((root, bin))
+        }
+        GltfExportMode::GaussianSplat => {
+            let n = splats.len();
+            let mut positions: Vec<[f32; 3]> = Vec::with_capacity(n);
+            let mut colors: Vec<[f32; 4]> = Vec::with_capacity(n);
+            let mut rotations: Vec<[f32; 4]> = Vec::with_capacity(n);
+            let mut scales: Vec<[f32; 3]> = Vec::with_capacity(n);
+            let mut opacities: Vec<f32> = Vec::with_capacity(n);
+            let mut sh0: Vec<[f32; 3]> = Vec::with_capacity(n);
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+
+            for s in splats {
+                let (pos, sc, q, rgb, op) = splat_to_gaussian(s, CoordSystem::CodeClawYUp);
+                bmin = bmin.min(pos);
+                bmax = bmax.max(pos);
+                positions.push(pos.to_array());
+                colors.push([
+                    srgb_u8_to_linear(rgb[0]),
+                    srgb_u8_to_linear(rgb[1]),
+                    srgb_u8_to_linear(rgb[2]),
+                    op,
+                ]);
+                rotations.push([q.x, q.y, q.z, q.w]);
+                scales.push([sc.x.max(1e-5).ln(), sc.y.max(1e-5).ln(), sc.z.max(1e-5).ln()]);
+                opacities.push(op);
+                sh0.push([
+                    (rgb[0] as f32 / 255.0 - 0.5) / SH_C0,
+                    (rgb[1] as f32 / 255.0 - 0.5) / SH_C0,
+                    (rgb[2] as f32 / 255.0 - 0.5) / SH_C0,
+                ]);
+            }
+
+            let push_slice = |bin: &mut Vec<u8>, data: &[u8]| -> (usize, usize) {
+                let off = bin.len();
+                bin.extend_from_slice(data);
+                while !bin.len().is_multiple_of(4) {
+                    bin.push(0);
+                }
+                (off, data.len())
+            };
+
+            let (p_off, p_len) = push_slice(&mut bin, bytemuck::cast_slice(&positions));
+            let (c_off, c_len) = push_slice(&mut bin, bytemuck::cast_slice(&colors));
+            let (r_off, r_len) = push_slice(&mut bin, bytemuck::cast_slice(&rotations));
+            let (s_off, s_len) = push_slice(&mut bin, bytemuck::cast_slice(&scales));
+            let (o_off, o_len) = push_slice(&mut bin, bytemuck::cast_slice(&opacities));
+            let (sh_off, sh_len) = push_slice(&mut bin, bytemuck::cast_slice(&sh0));
+
+            let root = json!({
+                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "extensionsUsed": ["KHR_gaussian_splatting"],
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0, "name": "CodeClawGaussianSplats" }],
+                "meshes": [{
+                    "name": "GaussianSplatField",
+                    "primitives": [{
+                        "mode": 0,
+                        "attributes": {
+                            "POSITION": 0,
+                            "COLOR_0": 1,
+                            "KHR_gaussian_splatting:ROTATION": 2,
+                            "KHR_gaussian_splatting:SCALE": 3,
+                            "KHR_gaussian_splatting:OPACITY": 4,
+                            "KHR_gaussian_splatting:SH_DEGREE_0_COEF_0": 5
+                        },
+                        "extensions": {
+                            "KHR_gaussian_splatting": {
+                                "kernel": "ellipse",
+                                "colorSpace": "srgb_rec709_display",
+                                "sortingMethod": "cameraDistance",
+                                "projection": "perspective"
+                            }
+                        }
+                    }]
+                }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": p_off, "byteLength": p_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": c_off, "byteLength": c_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": r_off, "byteLength": r_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": s_off, "byteLength": s_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": o_off, "byteLength": o_len, "target": 34962 },
+                    { "buffer": 0, "byteOffset": sh_off, "byteLength": sh_len, "target": 34962 }
+                ],
+                "accessors": [
+                    {
+                        "bufferView": 0, "componentType": 5126, "count": n, "type": "VEC3",
+                        "min": if bmin.is_finite() { bmin.to_array() } else { [0.0; 3] },
+                        "max": if bmax.is_finite() { bmax.to_array() } else { [0.0; 3] }
+                    },
+                    { "bufferView": 1, "componentType": 5126, "count": n, "type": "VEC4" },
+                    { "bufferView": 2, "componentType": 5126, "count": n, "type": "VEC4" },
+                    { "bufferView": 3, "componentType": 5126, "count": n, "type": "VEC3" },
+                    { "bufferView": 4, "componentType": 5126, "count": n, "type": "SCALAR" },
+                    { "bufferView": 5, "componentType": 5126, "count": n, "type": "VEC3" }
+                ]
+            });
+            Ok((root, bin))
+        }
+        GltfExportMode::GaussianSplatSpz => {
+            // Embed compressed Niantic SPZ v3 stream directly inside GLB BIN bufferView!
+            let spz_bytes = encode_spz(
+                splats,
+                opts.spz_version.clamp(2, 3),
+                opts.spz_fractional_bits,
+                CoordSystem::CodeClawYUp,
+                opts.morton_sort,
+            )?;
+            let spz_len = spz_bytes.len();
+            bin.extend_from_slice(&spz_bytes);
+            pad4(&mut bin);
+
+            let (bmin, bmax) = engine_splat::types::compute_bounds(splats);
+            let root = json!({
+                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "extensionsUsed": [
+                    "KHR_gaussian_splatting",
+                    "KHR_gaussian_splatting_compression_spz"
+                ],
+                "extensionsRequired": [
+                    "KHR_gaussian_splatting_compression_spz"
+                ],
+                "scene": 0,
+                "scenes": [{ "nodes": [0] }],
+                "nodes": [{ "mesh": 0, "name": "CodeClawSpzSplats" }],
+                "meshes": [{
+                    "name": "GaussianSplatSpzField",
+                    "primitives": [{
+                        "mode": 0,
+                        "attributes": {},
+                        "extensions": {
+                            "KHR_gaussian_splatting": {
+                                "kernel": "ellipse",
+                                "colorSpace": "srgb_rec709_display",
+                                "extensions": {
+                                    "KHR_gaussian_splatting_compression_spz": {
+                                        "bufferView": 0,
+                                        "boundsMin": bmin.to_array(),
+                                        "boundsMax": bmax.to_array(),
+                                        "count": splats.len()
+                                    }
+                                }
+                            },
+                            "KHR_gaussian_splatting_compression_spz": {
+                                "bufferView": 0
+                            }
+                        }
+                    }]
+                }],
+                "buffers": [{ "byteLength": bin.len() }],
+                "bufferViews": [
+                    { "buffer": 0, "byteOffset": 0, "byteLength": spz_len }
+                ]
+            });
+            Ok((root, bin))
+        }
+    }
+}
+
+/// Encode `splats` as a single self-contained binary `.glb` file (glTF 2.0).
+pub fn encode_glb(splats: &[SplatGpu], opts: &AssetExportOptions) -> Result<Vec<u8>, String> {
+    let (root, bin) = build_gltf_json_and_bin(splats, opts)?;
+    let mut json_bytes =
+        serde_json::to_vec(&root).map_err(|e| format!("Failed to serialize GLB JSON: {e}"))?;
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let mut bin_padded = bin;
+    while !bin_padded.len().is_multiple_of(4) {
+        bin_padded.push(0);
+    }
+
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_padded.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+
+    out.extend_from_slice(&(bin_padded.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+    out.extend_from_slice(&bin_padded);
+
+    Ok(out)
+}
+
+/// Encode `splats` as a self-contained JSON `.gltf` with base64-embedded data URI buffer.
+pub fn encode_gltf_embedded(
+    splats: &[SplatGpu],
+    opts: &AssetExportOptions,
+) -> Result<Vec<u8>, String> {
+    let (mut root, bin) = build_gltf_json_and_bin(splats, opts)?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+    let data_uri = format!("data:application/octet-stream;base64,{b64}");
+    if let Some(buf0) = root
+        .get_mut("buffers")
+        .and_then(|v| v.as_array_mut())
+        .and_then(|a| a.first_mut())
+        .and_then(|o| o.as_object_mut())
+    {
+        buf0.insert("uri".to_string(), Value::String(data_uri));
+    }
+    serde_json::to_vec_pretty(&root).map_err(|e| format!("Failed to serialize .gltf JSON: {e}"))
+}

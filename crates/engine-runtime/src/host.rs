@@ -5,6 +5,10 @@ use engine_anim::{
     skeleton::{extract_world_quat, quat_to_euler_deg},
 };
 use engine_assets::asset_server::AssetServer;
+use engine_assets::codecs::{
+    AssetExportOptions, AssetFileStats, AssetFormat, AssetImportOptions, GltfExportMode,
+    export_splats_to_path, vox_codec,
+};
 use engine_assets::hot_reload::SceneHotReloader;
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{CommandReceipt, CommandSource, EngineCommand, EngineQuery};
@@ -42,10 +46,10 @@ use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SceneDoc, SkinnedSplatBinding, TerrainTrailBinding,
     assemble_scene_instances, build_entity_gpu_instance_with_mat, build_entity_material_gpu,
-    collect_scene_lighting_input, compute_instances_world_bounds, resolve_active_directional_light,
-    resolve_effective_render_settings, resolve_entity_destruct_bricks, resolve_entity_local_asset,
-    resolve_entity_terrain_chunks, resolve_picked_entity, resolve_primary_camera,
-    world_from_external_splat_file,
+    collect_scene_lighting_input, collect_world_export_splats, compute_instances_world_bounds,
+    resolve_active_directional_light, resolve_effective_render_settings,
+    resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
+    resolve_picked_entity, resolve_primary_camera, world_from_external_splat_file,
 };
 use engine_scene::spatial::query_splats_aabb_instanced;
 use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
@@ -932,6 +936,238 @@ impl EngineHost {
             self.mpm.particle_count(),
         );
         Ok(())
+    }
+
+    /// Export the current active scene (or a single entity/subtree) to any supported standard 3D
+    /// or compressed 3DGS format (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`, `.compressed.ply`,
+    /// `.ply`, `.splat`, `.bin`). Single-entity `DestructibleVoxelComp` `.vox` exports preserve
+    /// the exact voxel grid & material palette losslessly.
+    pub fn export_asset_from_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out_path: &Path,
+        entity: Option<EntityId>,
+        opts: &AssetExportOptions,
+        res_override: Option<f32>,
+    ) -> Result<AssetFileStats, String> {
+        self.flush_pending_gpu_state(device, queue);
+
+        if let Some(eid) = entity {
+            if self.active_world().hecs_entity(eid).is_none() {
+                return Err(format!("Entity {} not found", eid.0));
+            }
+        }
+
+        // Lossless fast-path: exporting a single active DestructibleVoxelComp leaf entity directly to `.vox`
+        if opts.format == AssetFormat::Vox {
+            if let Some(eid) = entity {
+                let maybe_vol = {
+                    let world = self.active_world();
+                    let has_active_descendants = world.entity_ids().iter().any(|&id| {
+                        id != eid
+                            && world.is_same_or_descendant(id, eid)
+                            && world.is_effective_active(id)
+                    });
+                    if world.is_effective_active(eid) && !has_active_descendants {
+                        world.hecs_entity(eid).and_then(|e| {
+                            world.ecs.get::<&DestructibleVoxelComp>(e).ok().map(|dv| {
+                                let mut cloned = (*dv).clone();
+                                cloned.ensure_volume().clone()
+                            })
+                        })
+                    } else {
+                        None
+                    }
+                };
+                if let Some(vol) = maybe_vol {
+                    let bytes = vox_codec::encode_voxel_volume_to_vox(&vol)?;
+                    if let Some(parent) = out_path.parent() {
+                        if !parent.as_os_str().is_empty() {
+                            std::fs::create_dir_all(parent).map_err(|e| {
+                                format!("Failed to create export dir '{}': {e}", parent.display())
+                            })?;
+                        }
+                    }
+                    std::fs::write(out_path, &bytes).map_err(|e| {
+                        format!("Failed to write .vox export '{}': {e}", out_path.display())
+                    })?;
+                    let solid = vol.solid_count();
+                    let raw_64b = solid.saturating_mul(64);
+                    let file_bytes = bytes.len();
+                    let ratio = if file_bytes > 0 {
+                        raw_64b as f32 / file_bytes as f32
+                    } else {
+                        0.0
+                    };
+                    let half_x = vol.dims[0] as f32 * vol.voxel_size * 0.5;
+                    let half_z = vol.dims[2] as f32 * vol.voxel_size * 0.5;
+                    let height = vol.dims[1] as f32 * vol.voxel_size;
+                    let stats = AssetFileStats {
+                        path: out_path.display().to_string(),
+                        format: AssetFormat::Vox,
+                        format_label: AssetFormat::Vox.label().to_string(),
+                        splat_count: solid,
+                        file_bytes,
+                        raw_64b_bytes: raw_64b,
+                        compression_ratio: ratio,
+                        bytes_per_splat: file_bytes as f32 / solid.max(1) as f32,
+                        bounds_min: [-half_x, 0.0, -half_z],
+                        bounds_max: [half_x, height, half_z],
+                    };
+                    self.status_message = format!(
+                        "Exported lossless .vox ({} voxels, {} bytes)",
+                        stats.splat_count, stats.file_bytes
+                    );
+                    return Ok(stats);
+                }
+            }
+        }
+
+        // Borrow world cleanly without conflicting with &mut self.state.assets
+        let wb = if let Some(ref pw) = self.play_world {
+            collect_world_export_splats(pw, &mut self.state.assets, entity, res_override)
+        } else {
+            collect_world_export_splats(
+                &self.state.world,
+                &mut self.state.assets,
+                entity,
+                res_override,
+            )
+        };
+        if wb.splats.is_empty() {
+            return Err("No active splats found to export".to_string());
+        }
+        let stats = export_splats_to_path(out_path, &wb.splats, opts)?;
+        self.status_message = format!(
+            "Exported {} ({} splats, {:.1} KB, {:.2}x vs raw)",
+            stats.format_label,
+            stats.splat_count,
+            stats.file_bytes as f32 / 1024.0,
+            stats.compression_ratio,
+        );
+        Ok(stats)
+    }
+
+    /// Import an external 3D / compressed 3DGS asset into the current Edit scene as a new
+    /// Undo/Redo-safe ECS entity via `CommandBus::execute(EngineCommand::SpawnEntity)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn import_asset_into_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: CommandSource,
+        path: &Path,
+        name_override: Option<String>,
+        as_destructible: bool,
+        import_opts: &AssetImportOptions,
+        transform: Transform,
+    ) -> Result<(EntityId, String, usize, AssetFormat), String> {
+        if self.mode.is_playing() {
+            return Err("Stop Play mode before importing assets into Edit scene".to_string());
+        }
+        let fmt = AssetFormat::from_path(path).ok_or_else(|| {
+            format!(
+                "Unsupported 3D asset extension for '{}'. Supported: .glb, .gltf, .obj, .vox, .spz, .compressed.ply, .ply, .splat, .bin",
+                path.display()
+            )
+        })?;
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ImportedAsset")
+            .to_string();
+        let entity_name = name_override
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(stem);
+
+        if as_destructible {
+            if fmt != AssetFormat::Vox {
+                return Err(format!(
+                    "--as-destructible / as_destructible currently requires a MagicaVoxel .vox file (got {})",
+                    fmt.label()
+                ));
+            }
+            let bytes = std::fs::read(path)
+                .map_err(|e| format!("Failed to read .vox '{}': {e}", path.display()))?;
+            let voxel_size = import_opts.res.unwrap_or(0.18);
+            let mut dv = vox_codec::decode_vox_to_destructible(&bytes, voxel_size)?;
+            let solid_count = dv.ensure_volume().solid_count();
+            let blueprint = EntityBlueprint {
+                name: entity_name.clone(),
+                active: true,
+                tags: vec![
+                    "imported".to_string(),
+                    "destructible".to_string(),
+                    "vox".to_string(),
+                ],
+                transform,
+                destructible_voxel: Some(dv),
+                ..Default::default()
+            };
+            let receipt = self.execute_command(
+                device,
+                queue,
+                source,
+                EngineCommand::SpawnEntity { blueprint },
+                None,
+            )?;
+            let eid = receipt
+                .affected_entity
+                .ok_or("SpawnEntity did not return an EntityId")?;
+            return Ok((eid, entity_name, solid_count, fmt));
+        }
+
+        let aid = self.state.assets.load_file_with_options(path, import_opts)?;
+        let (splat_count, uri) = self
+            .state
+            .assets
+            .get(aid)
+            .map(|a| (a.splats.len(), a.source_uri.clone()))
+            .unwrap_or((0, Some(path.to_string_lossy().replace('\\', "/"))));
+        let is_stylized_mesh = matches!(
+            fmt,
+            AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Obj | AssetFormat::Vox
+        ) && import_opts.stylize_pixel;
+
+        let blueprint = EntityBlueprint {
+            name: entity_name.clone(),
+            active: true,
+            tags: vec!["imported".to_string(), "splat_asset".to_string()],
+            transform,
+            splat_asset: Some(SplatAssetRefComp {
+                asset: aid,
+                source_uri: uri,
+                import_res: import_opts.res,
+                max_splats: Some(import_opts.max_splats),
+                stylize_pixel: import_opts.stylize_pixel,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [255, 255, 255],
+                ramp_id: 0,
+                footprint: if is_stylized_mesh {
+                    engine_core::render_settings::FootprintShape::HardDisc
+                } else {
+                    engine_core::render_settings::FootprintShape::SoftGaussian
+                },
+                opacity: 1.0,
+                outline_group_id: 1,
+                tint_override: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let receipt = self.execute_command(
+            device,
+            queue,
+            source,
+            EngineCommand::SpawnEntity { blueprint },
+            None,
+        )?;
+        let eid = receipt
+            .affected_entity
+            .ok_or("SpawnEntity did not return an EntityId")?;
+        Ok((eid, entity_name, splat_count, fmt))
     }
 
     /// Execute one command through `CommandBus` and immediately reconcile dirty GPU/runtime flags.
@@ -4108,7 +4344,9 @@ impl EngineHost {
                     "engine.render_passes",
                     "engine.physics_stats",
                     "engine.terrain_export_heightmap",
-                    "engine.chem_export_heatmap"
+                    "engine.chem_export_heatmap",
+                    "engine.asset_export",
+                    "engine.asset_import"
                 ]
             })),
             "engine.physics_stats" => {
@@ -4578,6 +4816,150 @@ impl EngineHost {
                     "wet_cells": snap.wet_cells,
                     "frozen_cells": snap.frozen_cells,
                     "charged_cells": snap.charged_cells,
+                }))
+            }
+            "engine.asset_export" => {
+                #[derive(serde::Deserialize)]
+                struct ExportReq {
+                    out: PathBuf,
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                    #[serde(default)]
+                    format: Option<String>,
+                    #[serde(default)]
+                    gltf_mode: Option<String>,
+                    #[serde(default)]
+                    spz_version: Option<u32>,
+                    #[serde(default)]
+                    morton_sort: Option<bool>,
+                    #[serde(default)]
+                    vox_voxel_size: Option<f32>,
+                    #[serde(default)]
+                    res: Option<f32>,
+                }
+                let req: ExportReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid asset_export params: {e}")))?;
+                let fmt = if let Some(ref f) = req.format {
+                    AssetFormat::from_str_name(f)
+                        .ok_or_else(|| (-32602, format!("Unknown asset export format '{f}'")))?
+                } else {
+                    AssetFormat::from_path(&req.out).ok_or_else(|| {
+                        (
+                            -32602,
+                            format!(
+                                "Cannot infer export format from '{}'; pass `format` explicitly",
+                                req.out.display()
+                            ),
+                        )
+                    })?
+                };
+                let gltf_mode = match req
+                    .gltf_mode
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref()
+                {
+                    None | Some("mesh") | Some("triangle_mesh") | Some("triangles") => {
+                        GltfExportMode::TriangleMesh
+                    }
+                    Some("gaussian") | Some("gaussian_splat") | Some("khr") => {
+                        GltfExportMode::GaussianSplat
+                    }
+                    Some("gaussian-spz")
+                    | Some("gaussian_splat_spz")
+                    | Some("spz")
+                    | Some("khr_spz") => GltfExportMode::GaussianSplatSpz,
+                    Some(other) => {
+                        return Err((
+                            -32602,
+                            format!(
+                                "Unknown gltf_mode '{other}' (expected mesh, gaussian, or gaussian-spz)"
+                            ),
+                        ));
+                    }
+                };
+                let mut export_opts = AssetExportOptions {
+                    format: fmt,
+                    gltf_mode,
+                    ..AssetExportOptions::default()
+                };
+                if let Some(v) = req.spz_version {
+                    export_opts.spz_version = v;
+                }
+                if let Some(m) = req.morton_sort {
+                    export_opts.morton_sort = m;
+                }
+                if let Some(vs) = req.vox_voxel_size {
+                    export_opts.vox_voxel_size = Some(vs);
+                }
+                let stats = self
+                    .export_asset_from_scene(
+                        device,
+                        queue,
+                        &req.out,
+                        req.entity,
+                        &export_opts,
+                        req.res,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(stats).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.asset_import" => {
+                #[derive(serde::Deserialize)]
+                struct ImportReq {
+                    path: PathBuf,
+                    #[serde(default)]
+                    name: Option<String>,
+                    #[serde(default)]
+                    as_destructible: bool,
+                    #[serde(default)]
+                    res: Option<f32>,
+                    #[serde(default)]
+                    max_splats: Option<u32>,
+                    #[serde(default)]
+                    stylize_pixel: Option<bool>,
+                    #[serde(default)]
+                    pos: Option<[f32; 3]>,
+                    #[serde(default)]
+                    rot_deg: Option<[f32; 3]>,
+                    #[serde(default)]
+                    scale: Option<[f32; 3]>,
+                }
+                let req: ImportReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid asset_import params: {e}")))?;
+                let mut import_opts = AssetImportOptions::default();
+                import_opts.res = req.res;
+                if let Some(ms) = req.max_splats {
+                    import_opts.max_splats = ms;
+                }
+                if let Some(sp) = req.stylize_pixel {
+                    import_opts.stylize_pixel = sp;
+                }
+                let tr = Transform {
+                    pos: req.pos.unwrap_or([0.0, 0.0, 0.0]),
+                    rot_deg: req.rot_deg.unwrap_or([0.0, 0.0, 0.0]),
+                    scale: req.scale.unwrap_or([1.0, 1.0, 1.0]),
+                };
+                let (eid, name, count, fmt) = self
+                    .import_asset_into_scene(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        &req.path,
+                        req.name,
+                        req.as_destructible,
+                        &import_opts,
+                        tr,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "entity_id": eid,
+                    "name": name,
+                    "splat_count": count,
+                    "as_destructible": req.as_destructible,
+                    "format": fmt,
+                    "format_label": fmt.label(),
+                    "path": req.path.display().to_string(),
                 }))
             }
             _ => Err((-32601, format!("Method '{method}' not found"))),
@@ -5552,6 +5934,7 @@ mod tests {
             splat_asset: Some(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://tiny_scale.splat".into()),
+                ..Default::default()
             }),
             ..Default::default()
         });
@@ -5809,6 +6192,7 @@ mod tests {
             splat_asset: Some(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://imported_jelly.ply".into()),
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [240, 90, 130],
@@ -5918,6 +6302,7 @@ mod tests {
             splat_asset: Some(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://large_ext_prop.ply".into()),
+                ..Default::default()
             }),
             ..Default::default()
         });
@@ -9730,6 +10115,318 @@ return M
 
         host.stop_play();
         host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    }
+
+    #[test]
+    fn rpc_asset_export_and_import_roundtrip_with_undo() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        // Load floating_island preset
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::LoadPreset {
+                name: "floating_island".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+
+        let disc = host
+            .handle_rpc(&gpu.device, &gpu.queue, "rpc.discover", serde_json::Value::Null)
+            .unwrap();
+        let methods = disc["methods"].as_array().unwrap();
+        assert!(methods.iter().any(|m| m == "engine.asset_export"));
+        assert!(methods.iter().any(|m| m == "engine.asset_import"));
+
+        let dir = std::env::temp_dir().join("codeclaw_phase2_rpc_interop");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Export full scene to .spz, .compressed.ply, .glb (mesh + gaussian-spz)
+        let spz_path = dir.join("island.spz");
+        let spz_res = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": spz_path }),
+            )
+            .unwrap();
+        assert!(spz_res["splat_count"].as_u64().unwrap() > 100);
+        assert!(spz_res["compression_ratio"].as_f64().unwrap() > 3.0);
+
+        let cply_path = dir.join("island.compressed.ply");
+        let cply_res = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": cply_path }),
+            )
+            .unwrap();
+        assert!(cply_res["splat_count"].as_u64().unwrap() > 100);
+
+        let glb_spz_path = dir.join("island_spz.glb");
+        let glb_res = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": glb_spz_path, "gltf_mode": "gaussian-spz" }),
+            )
+            .unwrap();
+        assert!(glb_res["splat_count"].as_u64().unwrap() > 100);
+
+        // 2. Import the .spz back into the scene via engine.asset_import (Undo/Redo-safe!)
+        let count_before = host.state.world.entity_count();
+        let imp = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_import",
+                serde_json::json!({
+                    "path": spz_path,
+                    "name": "ReimportedIsland",
+                    "pos": [4.0, 0.0, 0.0]
+                }),
+            )
+            .unwrap();
+        assert_eq!(imp["name"], "ReimportedIsland");
+        assert_eq!(host.state.world.entity_count(), count_before + 1);
+
+        // 3. Undo & Redo must cleanly remove and restore the imported entity!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Undo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        assert_eq!(host.state.world.entity_count(), count_before);
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Redo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        assert_eq!(host.state.world.entity_count(), count_before + 1);
+
+        // 4. Non-existent entity ID export returns explicit "Entity ... not found"
+        let missing_err = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": dir.join("missing.spz"), "entity": EntityId(999_999) }),
+            )
+            .unwrap_err();
+        assert!(
+            missing_err.1.contains("Entity 999999 not found"),
+            "unexpected error: {}",
+            missing_err.1
+        );
+
+        // 5. Importing while in Play mode must be rejected cleanly
+        host.enter_play();
+        let play_imp_err = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_import",
+                serde_json::json!({ "path": spz_path }),
+            )
+            .unwrap_err();
+        assert!(play_imp_err.1.contains("Stop Play mode"));
+        host.stop_play();
+
+        // 6. Legacy SplatAssetRefComp JSON/RON without new fields defaults stylize_pixel to true
+        let legacy: SplatAssetRefComp =
+            serde_json::from_str(r#"{"asset":0,"source_uri":"legacy.ply"}"#).unwrap();
+        assert!(legacy.stylize_pixel);
+        assert!(legacy.import_res.is_none());
+        assert!(legacy.max_splats.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rpc_vox_lossless_export_import_destructible_blast_and_stop_rollback() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+
+        // Spawn a small destructible crate stack
+        let dv = DestructibleVoxelComp::new(
+            engine_destruct::VoxelRecipe::CrateStack {
+                width: 6,
+                height: 6,
+                depth: 6,
+            },
+            0.20,
+        );
+        let receipt = host
+            .execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "SourceCrate".to_string(),
+                        destructible_voxel: Some(dv),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let src_id = receipt.affected_entity.unwrap();
+
+        let dir = std::env::temp_dir().join("codeclaw_phase2_vox_destruct");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vox_path = dir.join("crate.vox");
+
+        // Lossless .vox export of the DestructibleVoxelComp entity
+        let exp = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": vox_path, "entity": src_id }),
+            )
+            .unwrap();
+        let exported_voxels = exp["splat_count"].as_u64().unwrap();
+        assert!(exported_voxels >= 100);
+
+        // Re-import as a brand new DestructibleVoxelComp entity!
+        let imp = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_import",
+                serde_json::json!({
+                    "path": vox_path,
+                    "name": "ImportedVoxCrate",
+                    "as_destructible": true,
+                    "res": 0.20,
+                    "pos": [3.0, 0.0, 0.0]
+                }),
+            )
+            .unwrap();
+        assert_eq!(imp["as_destructible"], true);
+        assert_eq!(imp["splat_count"].as_u64().unwrap(), exported_voxels);
+        let imp_id: EntityId = serde_json::from_value(imp["entity_id"].clone()).unwrap();
+
+        // Enter Play mode, blast the imported .vox destructible, verify voxels removed, then Stop rollback!
+        host.enter_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let play_before = {
+            let pw = host.active_world();
+            let e = pw.hecs_entity(imp_id).unwrap();
+            pw.ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert_eq!(play_before as u64, exported_voxels);
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::DestructBlast {
+                entity: Some(imp_id),
+                world_center: [3.0, 0.6, 0.0],
+                radius: 0.65,
+                power: 5.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .unwrap();
+        let play_after = {
+            let pw = host.active_world();
+            let e = pw.hecs_entity(imp_id).unwrap();
+            pw.ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert!(
+            play_after < play_before,
+            "Blast should remove voxels from imported .vox destructible ({play_after} < {play_before})"
+        );
+
+        // Stop Play -> Edit snapshot must be 100% untouched!
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let edit_restored = {
+            let ew = host.active_world();
+            let e = ew.hecs_entity(imp_id).unwrap();
+            ew.ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert_eq!(edit_restored, play_before);
+
+        // Inactive DestructibleVoxelComp entity must NOT bypass active check on .vox export
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::PatchEntity {
+                id: imp_id,
+                patch: engine_ecs::world::EntityPatch {
+                    active: Some(false),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let inactive_err = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.asset_export",
+                serde_json::json!({ "out": dir.join("hidden.vox"), "entity": imp_id }),
+            )
+            .unwrap_err();
+        assert!(
+            inactive_err.1.contains("No active splats"),
+            "inactive .vox export should fail consistently, got: {}",
+            inactive_err.1
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

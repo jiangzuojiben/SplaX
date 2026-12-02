@@ -1,0 +1,1266 @@
+pub mod compressed_ply;
+pub mod gltf_codec;
+pub mod mesh_to_splats;
+pub mod obj_codec;
+pub mod ply_codec;
+pub mod spz_codec;
+pub mod vox_codec;
+
+use engine_splat::types::{
+    AnimMode, FootprintShape, SplatGpu, WorldBuffer, compute_bounds, covariance_from_quat_scale,
+    decompose_covariance_jacobi,
+};
+use glam::{Mat3, Quat, Vec3};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+/// Hard upper bound on imported splats to prevent OOM attacks from malformed headers.
+pub const MAX_IMPORT_SPLATS: usize = 5_000_000;
+
+/// Supported standard 3D & 3DGS interchange formats.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AssetFormat {
+    Ply,
+    CompressedPly,
+    Spz,
+    DotSplat,
+    InkRaw,
+    Glb,
+    Gltf,
+    Obj,
+    Vox,
+}
+
+impl AssetFormat {
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let fname = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if fname.ends_with(".compressed.ply") {
+            return Some(AssetFormat::CompressedPly);
+        }
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        Self::from_str_name(&ext)
+    }
+
+    pub fn from_str_name(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "ply" => Some(AssetFormat::Ply),
+            "compressed.ply" | "compressed-ply" | "compressed_ply" | "cply" => {
+                Some(AssetFormat::CompressedPly)
+            }
+            "spz" | "gsz" => Some(AssetFormat::Spz),
+            "splat" | "dot-splat" | "dot_splat" => Some(AssetFormat::DotSplat),
+            "bin" | "f32" | "ink" | "raw" => Some(AssetFormat::InkRaw),
+            "glb" => Some(AssetFormat::Glb),
+            "gltf" => Some(AssetFormat::Gltf),
+            "obj" => Some(AssetFormat::Obj),
+            "vox" => Some(AssetFormat::Vox),
+            _ => None,
+        }
+    }
+
+    pub fn extension(self) -> &'static str {
+        match self {
+            AssetFormat::Ply => "ply",
+            AssetFormat::CompressedPly => "compressed.ply",
+            AssetFormat::Spz => "spz",
+            AssetFormat::DotSplat => "splat",
+            AssetFormat::InkRaw => "bin",
+            AssetFormat::Glb => "glb",
+            AssetFormat::Gltf => "gltf",
+            AssetFormat::Obj => "obj",
+            AssetFormat::Vox => "vox",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AssetFormat::Ply => "3DGS PLY",
+            AssetFormat::CompressedPly => "PlayCanvas Compressed PLY",
+            AssetFormat::Spz => "Niantic SPZ",
+            AssetFormat::DotSplat => "Antimatter15 .splat",
+            AssetFormat::InkRaw => "CodeClaw/Ink 64B Raw",
+            AssetFormat::Glb => "glTF 2.0 Binary (.glb)",
+            AssetFormat::Gltf => "glTF 2.0 (.gltf)",
+            AssetFormat::Obj => "Wavefront OBJ",
+            AssetFormat::Vox => "MagicaVoxel VOX",
+        }
+    }
+}
+
+/// Coordinate system convention for external 3D / 3DGS assets.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSystem {
+    /// Automatic per-format default: `OpenCvYDown` for PLY/.splat/SPZ, `CodeClawYUp` for glTF/OBJ/VOX.
+    #[default]
+    Auto,
+    /// Right-handed Y-up, -Z forward (CodeClaw / glTF / OBJ).
+    CodeClawYUp,
+    /// Right-handed Y-down, +Z forward (COLMAP / 3DGS PLY / Scaniverse SPZ).
+    OpenCvYDown,
+}
+
+impl CoordSystem {
+    pub fn resolve_for(self, format: AssetFormat) -> Self {
+        match self {
+            CoordSystem::Auto => match format {
+                AssetFormat::Ply | AssetFormat::CompressedPly | AssetFormat::Spz | AssetFormat::DotSplat => {
+                    CoordSystem::OpenCvYDown
+                }
+                AssetFormat::Glb
+                | AssetFormat::Gltf
+                | AssetFormat::Obj
+                | AssetFormat::Vox
+                | AssetFormat::InkRaw => CoordSystem::CodeClawYUp,
+            },
+            other => other,
+        }
+    }
+}
+
+/// glTF 2.0 / GLB export representation mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GltfExportMode {
+    /// Export each splat as a lightweight normal-aligned micro-mesh (8 triangles/splat) with
+    /// vertex colors + PBR material so Blender / Unity / Godot / OS viewers render out-of-the-box.
+    #[default]
+    TriangleMesh,
+    /// Export ratified Khronos `KHR_gaussian_splatting` `POINTS` primitive with `COLOR_0` fallback.
+    GaussianSplat,
+    /// Export `KHR_gaussian_splatting` + `KHR_gaussian_splatting_compression_spz` (embedded SPZ v3 stream).
+    GaussianSplatSpz,
+}
+
+/// Options controlling external 3D / 3DGS import & mesh-to-splat baking.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AssetImportOptions {
+    /// Optional target sampling spacing (in asset units) for triangle meshes & `.vox` voxels.
+    #[serde(default)]
+    pub res: Option<f32>,
+    /// Upper cap on splats generated when sampling dense meshes (default 50,000).
+    #[serde(default = "default_max_mesh_splats")]
+    pub max_splats: u32,
+    /// When true, applies CodeClaw/Ink stylized pixel-art disc footprint (`HardDisc`) on sampled meshes.
+    #[serde(default = "default_true")]
+    pub stylize_pixel: bool,
+    /// Coordinate convention override (`Auto` picks the spec default for each format).
+    #[serde(default)]
+    pub coord_system: CoordSystem,
+    /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
+    #[serde(skip)]
+    pub base_dir: Option<std::path::PathBuf>,
+}
+
+fn default_max_mesh_splats() -> u32 {
+    50_000
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AssetImportOptions {
+    fn default() -> Self {
+        Self {
+            res: None,
+            max_splats: default_max_mesh_splats(),
+            stylize_pixel: true,
+            coord_system: CoordSystem::Auto,
+            base_dir: None,
+        }
+    }
+}
+
+impl AssetImportOptions {
+    pub fn sanitized(&self) -> Self {
+        Self {
+            res: self.res.and_then(|v| {
+                if v.is_finite() && v > 0.0 {
+                    Some(v.clamp(0.005, 4.0))
+                } else {
+                    None
+                }
+            }),
+            max_splats: self.max_splats.clamp(64, MAX_IMPORT_SPLATS as u32),
+            stylize_pixel: self.stylize_pixel,
+            coord_system: self.coord_system,
+            base_dir: self.base_dir.clone(),
+        }
+    }
+
+    pub fn cache_hash(&self) -> u64 {
+        let s = self.sanitized();
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mix = |h: &mut u64, v: u64| {
+            *h ^= v;
+            *h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        };
+        mix(&mut h, s.res.map(|v| v.to_bits() as u64).unwrap_or(0));
+        mix(&mut h, s.max_splats as u64);
+        mix(&mut h, u64::from(s.stylize_pixel));
+        mix(
+            &mut h,
+            match s.coord_system {
+                CoordSystem::Auto => 0,
+                CoordSystem::CodeClawYUp => 1,
+                CoordSystem::OpenCvYDown => 2,
+            },
+        );
+        h
+    }
+}
+
+/// Options controlling standard 3D / compressed 3DGS asset export.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AssetExportOptions {
+    pub format: AssetFormat,
+    /// SPZ version (`2` = 3-byte rotation, `3` = 4-byte Smallest Three rotation; default `3`).
+    #[serde(default = "default_spz_version")]
+    pub spz_version: u32,
+    /// SPZ fixed-point fractional bits (default `12`, ~0.24 mm precision).
+    #[serde(default = "default_spz_frac_bits")]
+    pub spz_fractional_bits: u8,
+    /// glTF/GLB export mode (`TriangleMesh`, `GaussianSplat`, or `GaussianSplatSpz`).
+    #[serde(default)]
+    pub gltf_mode: GltfExportMode,
+    /// Sort splats by 3D Morton Z-order before `.compressed.ply` / `.spz` encoding (default `true`).
+    #[serde(default = "default_true")]
+    pub morton_sort: bool,
+    /// Coordinate convention override (`Auto` picks the spec default for each format).
+    #[serde(default)]
+    pub coord_system: CoordSystem,
+    /// Optional voxel size for `.vox` splat voxelization (`None` = auto-fit to <= 126³).
+    #[serde(default)]
+    pub vox_voxel_size: Option<f32>,
+}
+
+fn default_spz_version() -> u32 {
+    3
+}
+fn default_spz_frac_bits() -> u8 {
+    12
+}
+
+impl Default for AssetExportOptions {
+    fn default() -> Self {
+        Self {
+            format: AssetFormat::Glb,
+            spz_version: default_spz_version(),
+            spz_fractional_bits: default_spz_frac_bits(),
+            gltf_mode: GltfExportMode::TriangleMesh,
+            morton_sort: true,
+            coord_system: CoordSystem::Auto,
+            vox_voxel_size: None,
+        }
+    }
+}
+
+/// Structured inspection summary returned by `inspect_asset_file` & `claw asset stats`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct AssetFileStats {
+    pub path: String,
+    pub format: AssetFormat,
+    pub format_label: String,
+    pub splat_count: usize,
+    pub file_bytes: usize,
+    pub raw_64b_bytes: usize,
+    pub compression_ratio: f32,
+    pub bytes_per_splat: f32,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+}
+
+/// Exact coordinate involution between CodeClaw Y-up and OpenCV Y-down (+Z forward).
+#[inline]
+pub fn convert_pos(p: Vec3, coord: CoordSystem) -> Vec3 {
+    match coord {
+        CoordSystem::OpenCvYDown => Vec3::new(p.x, -p.y, -p.z),
+        CoordSystem::CodeClawYUp | CoordSystem::Auto => p,
+    }
+}
+
+/// Safe quaternion normalization that never panics on zero or non-finite untrusted inputs.
+#[inline]
+pub fn safe_normalize_quat(q: Quat) -> Quat {
+    let len_sq = q.length_squared();
+    if q.is_finite() && len_sq.is_finite() && len_sq > 1e-12 {
+        q / len_sq.sqrt()
+    } else {
+        Quat::IDENTITY
+    }
+}
+
+/// Exact quaternion conjugation for `C = diag(1, -1, -1)` (its own inverse!).
+#[inline]
+pub fn convert_quat(q: Quat, coord: CoordSystem) -> Quat {
+    let qn = safe_normalize_quat(q);
+    let out = match coord {
+        CoordSystem::OpenCvYDown => safe_normalize_quat(Quat::from_xyzw(qn.x, -qn.y, -qn.z, qn.w)),
+        CoordSystem::CodeClawYUp | CoordSystem::Auto => qn,
+    };
+    if out.w < 0.0 { -out } else { out }
+}
+
+/// Compute surface-aligned normal from the shortest principal axis of `(quat, scale)`.
+#[inline]
+pub fn shortest_axis_normal(quat: Quat, scale: Vec3) -> Vec3 {
+    let m = Mat3::from_quat(quat);
+    let n = if scale.x <= scale.y && scale.x <= scale.z {
+        m.x_axis
+    } else if scale.y <= scale.z {
+        m.y_axis
+    } else {
+        m.z_axis
+    };
+    let n = n.normalize_or_zero();
+    if n.length_squared() > 1e-4 { n } else { Vec3::Y }
+}
+
+/// Construct a sanitized `SplatGpu` from canonical 3DGS attributes in CodeClaw Y-up space.
+#[inline]
+pub fn splat_from_gaussian(
+    pos: Vec3,
+    scale: Vec3,
+    quat: Quat,
+    rgb: [u8; 3],
+    opacity: f32,
+    footprint: FootprintShape,
+    seed: u8,
+) -> SplatGpu {
+    let p = Vec3::new(
+        if pos.x.is_finite() { pos.x } else { 0.0 },
+        if pos.y.is_finite() { pos.y } else { 0.0 },
+        if pos.z.is_finite() { pos.z } else { 0.0 },
+    );
+    let s = Vec3::new(
+        if scale.x.is_finite() { scale.x.abs() } else { 0.04 },
+        if scale.y.is_finite() { scale.y.abs() } else { 0.04 },
+        if scale.z.is_finite() { scale.z.abs() } else { 0.04 },
+    )
+    .clamp(Vec3::splat(1e-4), Vec3::splat(20.0));
+    let q = if quat.is_finite() && quat.length_squared() > 1e-8 {
+        quat.normalize()
+    } else {
+        Quat::IDENTITY
+    };
+    let op = if opacity.is_finite() {
+        opacity.clamp(0.01, 1.0)
+    } else {
+        0.95
+    };
+    let cov = covariance_from_quat_scale(q, s);
+    let normal = shortest_axis_normal(q, s);
+    SplatGpu::new(
+        p,
+        op,
+        cov,
+        rgb,
+        0,
+        1,
+        footprint,
+        seed,
+        normal,
+        AnimMode::Static,
+        0.0,
+        0.0,
+        0.0,
+    )
+}
+
+/// Extract canonical 3DGS `(pos, scale, quat, rgb, opacity)` from a `SplatGpu` in target coordinate space.
+#[inline]
+pub fn splat_to_gaussian(s: &SplatGpu, coord: CoordSystem) -> (Vec3, Vec3, Quat, [u8; 3], f32) {
+    let (q_local, scale) = decompose_covariance_jacobi(s.cov3d());
+    let pos = convert_pos(s.position(), coord);
+    let quat = convert_quat(q_local, coord);
+    let (rgb, _) = engine_splat::types::unpack_rgb_ramp(s.cov0_color[3]);
+    let op = if s.pos_density[3].is_finite() {
+        s.pos_density[3].clamp(0.005, 0.9999)
+    } else {
+        0.95
+    };
+    (pos, scale, quat, rgb, op)
+}
+
+/// Import any supported external 3D or 3DGS file from disk into a `WorldBuffer`.
+pub fn import_splats_from_path(
+    path: &Path,
+    opts: &AssetImportOptions,
+) -> Result<(WorldBuffer, AssetFormat), String> {
+    let bytes = std::fs::read(path)
+        .map_err(|e| format!("Failed to read asset '{}': {e}", path.display()))?;
+    let mut format = AssetFormat::from_path(path).ok_or_else(|| {
+        format!(
+            "Unsupported 3D asset extension on '{}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .glb, .gltf, .obj, .vox",
+            path.display()
+        )
+    })?;
+    let name = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Imported Asset");
+    let mut resolved_opts = opts.sanitized();
+    if resolved_opts.base_dir.is_none() {
+        resolved_opts.base_dir = path.parent().map(|p| p.to_path_buf());
+    }
+    let (mut wb, actual_fmt) = import_splats_from_bytes(name, &bytes, format, &resolved_opts)?;
+    format = actual_fmt;
+    wb.source_path = Some(path.to_path_buf());
+    Ok((wb, format))
+}
+
+/// Import any supported external 3D or 3DGS byte slice into a `WorldBuffer`.
+pub fn import_splats_from_bytes(
+    name: &str,
+    bytes: &[u8],
+    format: AssetFormat,
+    opts: &AssetImportOptions,
+) -> Result<(WorldBuffer, AssetFormat), String> {
+    let s_opts = opts.sanitized();
+    match format {
+        AssetFormat::Ply | AssetFormat::CompressedPly => {
+            if compressed_ply::is_compressed_ply(bytes) {
+                let wb = compressed_ply::decode_compressed_ply(
+                    name,
+                    bytes,
+                    s_opts.coord_system.resolve_for(AssetFormat::CompressedPly),
+                )?;
+                Ok((wb, AssetFormat::CompressedPly))
+            } else {
+                let wb = ply_codec::decode_3dgs_ply(
+                    name,
+                    bytes,
+                    s_opts.coord_system.resolve_for(AssetFormat::Ply),
+                )?;
+                Ok((wb, AssetFormat::Ply))
+            }
+        }
+        AssetFormat::Spz => {
+            let wb = spz_codec::decode_spz(
+                name,
+                bytes,
+                s_opts.coord_system.resolve_for(AssetFormat::Spz),
+            )?;
+            Ok((wb, AssetFormat::Spz))
+        }
+        AssetFormat::DotSplat => {
+            let wb = ply_codec::decode_dot_splat(
+                name,
+                bytes,
+                s_opts.coord_system.resolve_for(AssetFormat::DotSplat),
+            )?;
+            Ok((wb, AssetFormat::DotSplat))
+        }
+        AssetFormat::InkRaw => {
+            let wb = crate::loader::parse_ink_raw_bytes(name, bytes)?;
+            Ok((wb, AssetFormat::InkRaw))
+        }
+        AssetFormat::Glb => {
+            let wb = gltf_codec::decode_glb(name, bytes, &s_opts)?;
+            Ok((wb, AssetFormat::Glb))
+        }
+        AssetFormat::Gltf => {
+            let wb = gltf_codec::decode_gltf(name, bytes, &s_opts)?;
+            Ok((wb, AssetFormat::Gltf))
+        }
+        AssetFormat::Obj => {
+            let wb = obj_codec::decode_obj(name, bytes, &s_opts)?;
+            Ok((wb, AssetFormat::Obj))
+        }
+        AssetFormat::Vox => {
+            let wb = vox_codec::decode_vox_to_splats(name, bytes, &s_opts)?;
+            Ok((wb, AssetFormat::Vox))
+        }
+    }
+}
+
+/// Export a slice of `SplatGpu` into bytes in the requested standard 3D or compressed 3DGS format.
+pub fn export_splats_to_bytes(
+    splats: &[SplatGpu],
+    opts: &AssetExportOptions,
+) -> Result<Vec<u8>, String> {
+    if splats.is_empty() {
+        return Err("Cannot export 0 splats".to_string());
+    }
+    let coord = opts.coord_system.resolve_for(opts.format);
+    match opts.format {
+        AssetFormat::Ply => Ok(ply_codec::encode_3dgs_ply(splats, coord)),
+        AssetFormat::CompressedPly => {
+            compressed_ply::encode_compressed_ply(splats, coord, opts.morton_sort)
+        }
+        AssetFormat::Spz => spz_codec::encode_spz(
+            splats,
+            opts.spz_version,
+            opts.spz_fractional_bits,
+            coord,
+            opts.morton_sort,
+        ),
+        AssetFormat::DotSplat => Ok(ply_codec::encode_dot_splat(splats, coord)),
+        AssetFormat::InkRaw => Ok(bytemuck::cast_slice(splats).to_vec()),
+        AssetFormat::Glb => gltf_codec::encode_glb(splats, opts),
+        AssetFormat::Gltf => gltf_codec::encode_gltf_embedded(splats, opts),
+        AssetFormat::Obj => Ok(obj_codec::encode_obj(splats, coord)),
+        AssetFormat::Vox => vox_codec::encode_splats_to_vox(splats, opts.vox_voxel_size),
+    }
+}
+
+/// Export `splats` directly to disk (creating parent directories automatically).
+pub fn export_splats_to_path(
+    path: &Path,
+    splats: &[SplatGpu],
+    opts: &AssetExportOptions,
+) -> Result<AssetFileStats, String> {
+    let bytes = export_splats_to_bytes(splats, opts)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create export directory '{}': {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|e| format!("Failed to write exported asset '{}': {e}", path.display()))?;
+    let (bmin, bmax) = compute_bounds(splats);
+    let raw_64b = splats.len().saturating_mul(64);
+    let file_bytes = bytes.len();
+    let ratio = if file_bytes > 0 {
+        raw_64b as f32 / file_bytes as f32
+    } else {
+        0.0
+    };
+    Ok(AssetFileStats {
+        path: path.display().to_string(),
+        format: opts.format,
+        format_label: opts.format.label().to_string(),
+        splat_count: splats.len(),
+        file_bytes,
+        raw_64b_bytes: raw_64b,
+        compression_ratio: ratio,
+        bytes_per_splat: file_bytes as f32 / (splats.len().max(1) as f32),
+        bounds_min: bmin.to_array(),
+        bounds_max: bmax.to_array(),
+    })
+}
+
+/// Inspect any supported external 3D or 3DGS asset file on disk.
+pub fn inspect_asset_file(path: &Path, opts: &AssetImportOptions) -> Result<AssetFileStats, String> {
+    let file_bytes = std::fs::metadata(path)
+        .map_err(|e| format!("Failed to stat '{}': {e}", path.display()))?
+        .len() as usize;
+    let (wb, fmt) = import_splats_from_path(path, opts)?;
+    let raw_64b = wb.splats.len().saturating_mul(64);
+    let ratio = if file_bytes > 0 {
+        raw_64b as f32 / file_bytes as f32
+    } else {
+        0.0
+    };
+    Ok(AssetFileStats {
+        path: path.display().to_string(),
+        format: fmt,
+        format_label: fmt.label().to_string(),
+        splat_count: wb.splats.len(),
+        file_bytes,
+        raw_64b_bytes: raw_64b,
+        compression_ratio: ratio,
+        bytes_per_splat: file_bytes as f32 / (wb.splats.len().max(1) as f32),
+        bounds_min: wb.bounds_min.to_array(),
+        bounds_max: wb.bounds_max.to_array(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset_server::AssetServer;
+    use engine_destruct::{VoxelMaterialKind, VoxelVolume};
+    use engine_splat::types::unpack_rgb_ramp;
+
+    fn sample_cloud(n: usize) -> Vec<SplatGpu> {
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let t = i as f32 / (n.max(1) as f32);
+            let angle = t * std::f32::consts::TAU * 6.0;
+            let pos = Vec3::new(angle.cos() * (0.4 + t * 1.2), t * 2.0 - 1.0, angle.sin() * (0.4 + t * 1.2));
+            let scale = Vec3::new(0.03 + (i % 5) as f32 * 0.008, 0.05, 0.015);
+            let quat = Quat::from_euler(glam::EulerRot::YXZ, angle * 0.5, 0.35, -0.2).normalize();
+            let rgb = [
+                ((t * 200.0) as u8).saturating_add(40),
+                (((1.0 - t) * 180.0) as u8).saturating_add(50),
+                (((i * 37) % 200) as u8).saturating_add(30),
+            ];
+            let alpha = 0.65 + (i % 7) as f32 * 0.05;
+            out.push(splat_from_gaussian(
+                pos,
+                scale,
+                quat,
+                rgb,
+                alpha,
+                FootprintShape::SoftGaussian,
+                (i & 0xFF) as u8,
+            ));
+        }
+        out
+    }
+
+    fn splat_pos(s: &SplatGpu) -> Vec3 {
+        Vec3::new(s.pos_density[0], s.pos_density[1], s.pos_density[2])
+    }
+
+    #[test]
+    fn spz_v2_and_v3_roundtrip_and_compression_ratio() {
+        let src = sample_cloud(1024);
+        for ver in [2u32, 3u32] {
+            let opts = AssetExportOptions {
+                format: AssetFormat::Spz,
+                spz_version: ver,
+                spz_fractional_bits: 12,
+                morton_sort: true,
+                ..AssetExportOptions::default()
+            };
+            let bytes = export_splats_to_bytes(&src, &opts).unwrap();
+            let raw_64b = src.len() * 64;
+            let ratio = raw_64b as f32 / bytes.len() as f32;
+            assert!(
+                ratio >= 4.0,
+                "SPZ v{ver} high-entropy compression ratio {ratio:.2}x expected >= 4.0x ({} vs {} bytes)",
+                bytes.len(),
+                raw_64b
+            );
+            let (decoded, fmt) = import_splats_from_bytes(
+                "test.spz",
+                &bytes,
+                AssetFormat::Spz,
+                &AssetImportOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(fmt, AssetFormat::Spz);
+            assert_eq!(decoded.splats.len(), src.len());
+            // Bounds must match closely after Morton sort + 24-bit fixed point quantization
+            assert!((decoded.bounds_min - compute_bounds(&src).0).length() < 0.01);
+            assert!((decoded.bounds_max - compute_bounds(&src).1).length() < 0.01);
+            // Verify finite covariance & non-trivial alpha
+            for s in &decoded.splats {
+                assert!(s.pos_density[0].is_finite() && s.pos_density[3] > 0.1);
+                assert!(s.cov0_color[0].is_finite() && s.cov0_color[0] > 0.0);
+            }
+        }
+        // Coherent grid (like a baked Pixel-GS surface) should compress >= 6.0x vs 64B raw!
+        let mut grid = Vec::with_capacity(2048);
+        for ix in 0..32 {
+            for iz in 0..64 {
+                grid.push(splat_from_gaussian(
+                    Vec3::new(ix as f32 * 0.08, 0.0, iz as f32 * 0.08),
+                    Vec3::new(0.04, 0.01, 0.04),
+                    Quat::IDENTITY,
+                    [110, 175, 95],
+                    0.95,
+                    FootprintShape::HardDisc,
+                    0,
+                ));
+            }
+        }
+        let grid_spz = export_splats_to_bytes(
+            &grid,
+            &AssetExportOptions {
+                format: AssetFormat::Spz,
+                spz_version: 3,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        let grid_ratio = (grid.len() * 64) as f32 / grid_spz.len() as f32;
+        assert!(
+            grid_ratio >= 6.0,
+            "SPZ v3 coherent surface compression ratio {grid_ratio:.2}x expected >= 6.0x"
+        );
+    }
+
+    #[test]
+    fn compressed_ply_multichunk_roundtrip_and_autodetect() {
+        // 600 splats spans 3 PlayCanvas 256-splat chunks (256 + 256 + 88)
+        let src = sample_cloud(600);
+        let opts = AssetExportOptions {
+            format: AssetFormat::CompressedPly,
+            morton_sort: true,
+            ..AssetExportOptions::default()
+        };
+        let bytes = export_splats_to_bytes(&src, &opts).unwrap();
+        assert!(compressed_ply::is_compressed_ply(&bytes));
+        // Auto-detect even when extension is plain `.ply`!
+        let (decoded, detected_fmt) = import_splats_from_bytes(
+            "mystery.ply",
+            &bytes,
+            AssetFormat::Ply,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(detected_fmt, AssetFormat::CompressedPly);
+        assert_eq!(decoded.splats.len(), src.len());
+        let (smin, smax) = compute_bounds(&src);
+        assert!((decoded.bounds_min - smin).length() < 0.03);
+        assert!((decoded.bounds_max - smax).length() < 0.03);
+        // Size must be much smaller than 64B raw
+        assert!(bytes.len() * 3 < src.len() * 64);
+    }
+
+    #[test]
+    fn standard_ply_binary_ascii_and_dot_splat_roundtrip() {
+        let src = sample_cloud(64);
+        // Binary PLY roundtrip
+        let ply_bytes = export_splats_to_bytes(
+            &src,
+            &AssetExportOptions {
+                format: AssetFormat::Ply,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        let (wb_ply, fmt) = import_splats_from_bytes(
+            "cloud.ply",
+            &ply_bytes,
+            AssetFormat::Ply,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(fmt, AssetFormat::Ply);
+        assert_eq!(wb_ply.splats.len(), 64);
+        assert!((splat_pos(&wb_ply.splats[10]) - splat_pos(&src[10])).length() < 1e-4);
+
+        // ASCII PLY read test
+        let ascii_ply = "ply\nformat ascii 1.0\nelement vertex 2\n\
+property float x\nproperty float y\nproperty float z\n\
+property uchar red\nproperty uchar green\nproperty uchar blue\n\
+end_header\n\
+1.0 -2.0 -3.0 250 100 50\n\
+-0.5 0.25 1.5 20 200 240\n";
+        let (wb_ascii, _) = import_splats_from_bytes(
+            "ascii.ply",
+            ascii_ply.as_bytes(),
+            AssetFormat::Ply,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(wb_ascii.splats.len(), 2);
+        assert!((splat_pos(&wb_ascii.splats[0]) - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+        assert_eq!(unpack_rgb_ramp(wb_ascii.splats[0].cov0_color[3]).0, [250, 100, 50]);
+
+        // .splat roundtrip
+        let splat_bytes = export_splats_to_bytes(
+            &src,
+            &AssetExportOptions {
+                format: AssetFormat::DotSplat,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(splat_bytes.len(), 64 * 32);
+        let (wb_sp, _) = import_splats_from_bytes(
+            "cloud.splat",
+            &splat_bytes,
+            AssetFormat::DotSplat,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(wb_sp.splats.len(), 64);
+        assert!((splat_pos(&wb_sp.splats[5]) - splat_pos(&src[5])).length() < 1e-4);
+    }
+
+    #[test]
+    fn glb_and_gltf_all_three_modes_roundtrip() {
+        let src = sample_cloud(48);
+        for mode in [
+            GltfExportMode::TriangleMesh,
+            GltfExportMode::GaussianSplat,
+            GltfExportMode::GaussianSplatSpz,
+        ] {
+            let opts = AssetExportOptions {
+                format: AssetFormat::Glb,
+                gltf_mode: mode,
+                ..AssetExportOptions::default()
+            };
+            let glb_bytes = export_splats_to_bytes(&src, &opts).unwrap();
+            assert_eq!(&glb_bytes[0..4], b"glTF");
+            let (wb, fmt) = import_splats_from_bytes(
+                "scene.glb",
+                &glb_bytes,
+                AssetFormat::Glb,
+                &AssetImportOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(fmt, AssetFormat::Glb);
+            assert!(!wb.splats.is_empty());
+            if mode != GltfExportMode::TriangleMesh {
+                assert_eq!(wb.splats.len(), src.len());
+            }
+
+            // Embedded .gltf JSON mode
+            let gltf_opts = AssetExportOptions {
+                format: AssetFormat::Gltf,
+                gltf_mode: mode,
+                ..AssetExportOptions::default()
+            };
+            let gltf_bytes = export_splats_to_bytes(&src, &gltf_opts).unwrap();
+            let (wb_j, fmt_j) = import_splats_from_bytes(
+                "scene.gltf",
+                &gltf_bytes,
+                AssetFormat::Gltf,
+                &AssetImportOptions::default(),
+            )
+            .unwrap();
+            assert_eq!(fmt_j, AssetFormat::Gltf);
+            assert!(!wb_j.splats.is_empty());
+        }
+    }
+
+    #[test]
+    fn glb_textured_triangle_mesh_samples_png_texture() {
+        // Create a 2x2 solid green PNG texture in memory
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([30, 220, 60, 255]));
+            let mut cursor = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cursor, image::ImageFormat::Png).unwrap();
+        }
+        // Build a minimal embedded .gltf with a 1x1 quad + textures[0].source = 0 -> images[0]
+        use base64::Engine as _;
+        let positions: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let uvs: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+        let mut bin = Vec::new();
+        let pos_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&positions));
+        let uv_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&uvs));
+        let idx_off = bin.len();
+        bin.extend_from_slice(bytemuck::cast_slice(&indices));
+        while !bin.len().is_multiple_of(4) {
+            bin.push(0);
+        }
+        let img_off = bin.len();
+        bin.extend_from_slice(&png_bytes);
+        let b64 = base64::engine::general_purpose::STANDARD.encode(&bin);
+        let doc = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len(), "uri": format!("data:application/octet-stream;base64,{b64}") }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": 48 },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": 32 },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": 12 },
+                { "buffer": 0, "byteOffset": img_off, "byteLength": png_bytes.len() }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 2, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "images": [{ "bufferView": 3, "mimeType": "image/png" }],
+            "textures": [{ "source": 0 }],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                    "baseColorTexture": { "index": 0 }
+                }
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "TEXCOORD_0": 1 },
+                    "indices": 2,
+                    "material": 0
+                }]
+            }],
+            "nodes": [{ "mesh": 0, "translation": [2.0, 0.0, 0.0] }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let gltf_bytes = serde_json::to_vec(&doc).unwrap();
+        let (wb, _) = import_splats_from_bytes(
+            "quad.gltf",
+            &gltf_bytes,
+            AssetFormat::Gltf,
+            &AssetImportOptions {
+                res: Some(0.1),
+                ..AssetImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(wb.splats.len() >= 10);
+        // Node translation +2 on X must be applied
+        assert!(wb.bounds_min.x >= 1.99);
+        // Sampled PNG green color [30, 220, 60]
+        let (rgb, _) = unpack_rgb_ramp(wb.splats[0].cov0_color[3]);
+        assert!(rgb[1] > 200 && rgb[0] < 60 && rgb[2] < 90, "expected green texture, got {rgb:?}");
+    }
+
+    #[test]
+    fn obj_mtl_png_texture_and_export_roundtrip() {
+        let dir = std::env::temp_dir().join("codeclaw_obj_mtl_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // Write a solid blue PNG texture
+        let img = image::RgbaImage::from_pixel(4, 4, image::Rgba([40, 80, 240, 255]));
+        img.save(dir.join("albedo.png")).unwrap();
+        std::fs::write(
+            dir.join("mat.mtl"),
+            "newmtl blue_mat\nKd 1.0 1.0 1.0\nmap_Kd albedo.png\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("quad.obj"),
+            "mtllib mat.mtl\nusemtl blue_mat\n\
+v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\n\
+vt 0 0\nvt 1 0\nvt 1 1\nvt 0 1\n\
+f 1/1 2/2 3/3 4/4\n",
+        )
+        .unwrap();
+
+        let (wb, fmt) = import_splats_from_path(
+            &dir.join("quad.obj"),
+            &AssetImportOptions {
+                res: Some(0.1),
+                ..AssetImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fmt, AssetFormat::Obj);
+        assert!(wb.splats.len() >= 10);
+        let (rgb, _) = unpack_rgb_ramp(wb.splats[0].cov0_color[3]);
+        assert!(rgb[2] > 210 && rgb[0] < 70, "expected blue map_Kd, got {rgb:?}");
+
+        // Export splats back to OBJ and verify re-import
+        let obj_bytes = export_splats_to_bytes(
+            &wb.splats[..12],
+            &AssetExportOptions {
+                format: AssetFormat::Obj,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        let (wb2, _) = import_splats_from_bytes(
+            "exported.obj",
+            &obj_bytes,
+            AssetFormat::Obj,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert!(!wb2.splats.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn vox_bidirectional_splats_and_destructible_bridge() {
+        use engine_destruct::AnchorPolicy;
+        // Build a 6x8x6 stone+wood voxel pillar
+        let mut vol = VoxelVolume::new_empty([6, 8, 6], 0.25, AnchorPolicy::BottomLayer);
+        for x in 0..6 {
+            for z in 0..6 {
+                for y in 0..8 {
+                    let mat = if y < 4 {
+                        VoxelMaterialKind::Stone
+                    } else {
+                        VoxelMaterialKind::Wood
+                    };
+                    vol.set(x, y, z, mat);
+                }
+            }
+        }
+        let vox_bytes = vox_codec::encode_voxel_volume_to_vox(&vol).unwrap();
+        assert_eq!(&vox_bytes[0..4], b"VOX ");
+
+        // Decode directly to DestructibleVoxelComp bridge
+        let mut restored = vox_codec::decode_vox_to_destructible(&vox_bytes, 0.25).unwrap();
+        let rvol = restored.ensure_volume();
+        assert_eq!(rvol.dims, [6, 8, 6]);
+        assert_eq!(rvol.solid_count(), vol.solid_count());
+        assert_eq!(rvol.get(2, 1, 2), VoxelMaterialKind::Stone);
+        assert_eq!(rvol.get(2, 6, 2), VoxelMaterialKind::Wood);
+
+        // Decode to lightweight surface-culled SplatGpu buffer
+        let (wb, fmt) = import_splats_from_bytes(
+            "pillar.vox",
+            &vox_bytes,
+            AssetFormat::Vox,
+            &AssetImportOptions {
+                res: Some(0.25),
+                ..AssetImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(fmt, AssetFormat::Vox);
+        // 6*8*6 = 288 total voxels, interior 4*6*4 = 96 culled -> 192 surface splats!
+        assert_eq!(wb.splats.len(), 192);
+
+        // Export arbitrary splats to .vox and re-import
+        let splat_vox = export_splats_to_bytes(
+            &wb.splats,
+            &AssetExportOptions {
+                format: AssetFormat::Vox,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&splat_vox[0..4], b"VOX ");
+        let (wb_rt, _) = import_splats_from_bytes(
+            "rt.vox",
+            &splat_vox,
+            AssetFormat::Vox,
+            &AssetImportOptions::default(),
+        )
+        .unwrap();
+        assert!(!wb_rt.splats.is_empty());
+    }
+
+    #[test]
+    fn malformed_and_oom_inputs_fail_safely_without_panic() {
+        // Truncated/corrupted SPZ
+        assert!(spz_codec::decode_spz("bad.spz", b"not-gzip-data", CoordSystem::OpenCvYDown).is_err());
+        // SPZ with huge num_points claiming 100M splats
+        let mut fake_spz = Vec::new();
+        fake_spz.extend_from_slice(&0x5053_474Eu32.to_le_bytes());
+        fake_spz.extend_from_slice(&3u32.to_le_bytes());
+        fake_spz.extend_from_slice(&100_000_000u32.to_le_bytes());
+        fake_spz.extend_from_slice(&[0u8, 12, 0, 0]);
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        std::io::Write::write_all(&mut gz, &fake_spz).unwrap();
+        let gz_bytes = gz.finish().unwrap();
+        assert!(spz_codec::decode_spz("oom.spz", &gz_bytes, CoordSystem::OpenCvYDown).is_err());
+
+        // Truncated GLB & bad magic
+        assert!(gltf_codec::decode_glb("bad.glb", b"NOPE12345678901234567890", &AssetImportOptions::default()).is_err());
+        assert!(gltf_codec::decode_glb("tiny.glb", b"glTF", &AssetImportOptions::default()).is_err());
+
+        // Corrupted VOX
+        assert!(vox_codec::decode_vox_to_splats("bad.vox", b"VOX \x00", &AssetImportOptions::default()).is_err());
+
+        // PLY claiming 100M vertices
+        let oom_ply = b"ply\nformat binary_little_endian 1.0\nelement vertex 100000000\nproperty float x\nproperty float y\nproperty float z\nend_header\n";
+        assert!(ply_codec::decode_3dgs_ply("oom.ply", oom_ply, CoordSystem::OpenCvYDown).is_err());
+
+        // Truncated compressed PLY
+        let bad_cply = b"ply\nformat binary_little_endian 1.0\nelement chunk 1\nproperty float min_x\nelement vertex 10\nproperty uint packed_position\nend_header\n1234";
+        assert!(compressed_ply::decode_compressed_ply("bad.cply", bad_cply, CoordSystem::OpenCvYDown).is_err());
+    }
+
+    #[test]
+    fn asset_server_caches_by_uri_and_import_options() {
+        let dir = std::env::temp_dir().join("codeclaw_asset_opts_cache_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let obj_path = dir.join("tri.obj");
+        std::fs::write(&obj_path, "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+
+        let mut server = AssetServer::new();
+        let opts_coarse = AssetImportOptions {
+            res: Some(0.25),
+            ..AssetImportOptions::default()
+        };
+        let opts_fine = AssetImportOptions {
+            res: Some(0.05),
+            ..AssetImportOptions::default()
+        };
+        let id1 = server.load_file_with_options(&obj_path, &opts_coarse).unwrap();
+        let id1_again = server.load_file_with_options(&obj_path, &opts_coarse).unwrap();
+        assert_eq!(id1, id1_again);
+        assert_eq!(server.file_load_count(), 1);
+
+        let id2 = server.load_file_with_options(&obj_path, &opts_fine).unwrap();
+        assert_ne!(id1, id2);
+        assert_eq!(server.file_load_count(), 2);
+        assert!(server.get(id2).unwrap().splats.len() > server.get(id1).unwrap().splats.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn spz_v3_smallest_three_matches_niantic_golden_vector() {
+        // Asymmetric unit quaternion where w is largest (index 3) and x != y != z:
+        // q = (x=0.1, y=-0.2, z=0.3, w=sqrt(1 - 0.14) = 0.92736185)
+        let q = Quat::from_xyzw(0.1, -0.2, 0.3, (1.0f32 - 0.14).sqrt()).normalize();
+        let packed = spz_codec::pack_quat_smallest_three_v3(q);
+
+        // Compute exact expected 32-bit word per official nianticlabs/spz (MSB-first):
+        // bits 30..31 = 3 (w is largest)
+        // bits 20..29 = x (i=0, +0.1)
+        // bits 10..19 = y (i=1, -0.2, sign bit = 1)
+        // bits  0..9  = z (i=2, +0.3)
+        let sqrt1_2 = std::f32::consts::FRAC_1_SQRT_2;
+        let fx = ((0.1f32 / sqrt1_2) * 511.0).round() as u32;
+        let fy = (1u32 << 9) | (((0.2f32 / sqrt1_2) * 511.0).round() as u32);
+        let fz = ((0.3f32 / sqrt1_2) * 511.0).round() as u32;
+        let expected: u32 = (3u32 << 30) | (fx << 20) | (fy << 10) | fz;
+        assert_eq!(
+            packed, expected,
+            "SPZ v3 bit layout mismatch: got 0x{packed:08X}, expected 0x{expected:08X}"
+        );
+
+        let unpacked = spz_codec::unpack_quat_smallest_three_v3(packed);
+        assert!((unpacked.x - q.x).abs() < 0.002);
+        assert!((unpacked.y - q.y).abs() < 0.002);
+        assert!((unpacked.z - q.z).abs() < 0.002);
+        assert!((unpacked.w - q.w).abs() < 0.002);
+    }
+
+    #[test]
+    fn adversarial_zero_quat_malformed_cply_gltf_overflow_vox_extreme_and_nan_mesh() {
+        // 1. Zero-quaternion .splat ([128,128,128,128] -> (0,0,0,0)) must not panic
+        let mut splat = vec![0u8; 32];
+        splat[12..16].copy_from_slice(&0.05f32.to_le_bytes());
+        splat[16..20].copy_from_slice(&0.05f32.to_le_bytes());
+        splat[20..24].copy_from_slice(&0.05f32.to_le_bytes());
+        splat[24..28].copy_from_slice(&[200, 100, 50, 255]);
+        splat[28..32].copy_from_slice(&[128, 128, 128, 128]);
+        let wb_sp = ply_codec::decode_dot_splat("zero_q.splat", &splat, CoordSystem::OpenCvYDown).unwrap();
+        assert_eq!(wb_sp.splats.len(), 1);
+        assert!(wb_sp.splats[0].cov0_color[0].is_finite());
+
+        // 2. Binary PLY with leading `element camera` + zero quaternion must read vertex cleanly
+        let ply_hdr = "ply\nformat binary_little_endian 1.0\n\
+element camera 1\nproperty float focal\n\
+element vertex 1\n\
+property float x\nproperty float y\nproperty float z\n\
+property float rot_0\nproperty float rot_1\nproperty float rot_2\nproperty float rot_3\n\
+end_header\n";
+        let mut ply_buf = ply_hdr.as_bytes().to_vec();
+        ply_buf.extend_from_slice(&50.0f32.to_le_bytes()); // camera.focal (4 bytes skipped!)
+        for v in [1.0f32, -2.0, -3.0, 0.0, 0.0, 0.0, 0.0] {
+            ply_buf.extend_from_slice(&v.to_le_bytes());
+        }
+        let wb_ply = ply_codec::decode_3dgs_ply("cam_lead.ply", &ply_buf, CoordSystem::OpenCvYDown).unwrap();
+        assert_eq!(wb_ply.splats.len(), 1);
+        assert!((splat_pos(&wb_ply.splats[0]) - Vec3::new(1.0, 2.0, 3.0)).length() < 1e-5);
+
+        // 3. Malformed .compressed.ply declaring `uchar packed_color` must return Err, not panic OOB
+        let mut bad_cply = b"ply\nformat binary_little_endian 1.0\n\
+element chunk 1\n\
+property float min_x\nproperty float min_y\nproperty float min_z\n\
+property float max_x\nproperty float max_y\nproperty float max_z\n\
+property float min_scale_x\nproperty float min_scale_y\nproperty float min_scale_z\n\
+property float max_scale_x\nproperty float max_scale_y\nproperty float max_scale_z\n\
+element vertex 1\n\
+property uint packed_position\nproperty uint packed_rotation\nproperty uint packed_scale\nproperty uchar packed_color\n\
+end_header\n".to_vec();
+        bad_cply.extend_from_slice(&vec![0u8; 48 + 13]);
+        assert!(compressed_ply::decode_compressed_ply("uchar.ply", &bad_cply, CoordSystem::OpenCvYDown).is_err());
+
+        // 4. glTF with u64::MAX byteOffset / byteStride & zero node rotation must fail safely without panic
+        let evil_gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": 16, "uri": "data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAA==" }],
+            "bufferViews": [{ "buffer": 0, "byteOffset": 0, "byteLength": 16, "byteStride": u64::MAX }],
+            "accessors": [{ "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3", "byteOffset": u64::MAX }],
+            "meshes": [{ "primitives": [{ "attributes": { "POSITION": 0 } }] }],
+            "nodes": [{ "mesh": 0, "rotation": [0.0, 0.0, 0.0, 0.0] }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let evil_bytes = serde_json::to_vec(&evil_gltf).unwrap();
+        assert!(gltf_codec::decode_gltf("evil.gltf", &evil_bytes, &AssetImportOptions::default()).is_err());
+
+        // 5. Extreme nTRN translation in .vox must not overflow i32
+        let mut main_children = Vec::new();
+        // SIZE 1x1x1
+        main_children.extend_from_slice(b"SIZE");
+        main_children.extend_from_slice(&12u32.to_le_bytes());
+        main_children.extend_from_slice(&0u32.to_le_bytes());
+        for d in [1u32, 1, 1] {
+            main_children.extend_from_slice(&d.to_le_bytes());
+        }
+        // XYZI 1 voxel
+        main_children.extend_from_slice(b"XYZI");
+        main_children.extend_from_slice(&8u32.to_le_bytes());
+        main_children.extend_from_slice(&0u32.to_le_bytes());
+        main_children.extend_from_slice(&1u32.to_le_bytes());
+        main_children.extend_from_slice(&[0u8, 0, 0, 1]);
+        // nTRN node 0 -> child 1 with huge `_t = "2000000000 -2000000000 2000000000"`
+        let mut ntrn = Vec::new();
+        ntrn.extend_from_slice(&0i32.to_le_bytes()); // node_id
+        ntrn.extend_from_slice(&0u32.to_le_bytes()); // attrs dict count
+        ntrn.extend_from_slice(&1i32.to_le_bytes()); // child_id
+        ntrn.extend_from_slice(&(-1i32).to_le_bytes()); // reserved
+        ntrn.extend_from_slice(&0i32.to_le_bytes()); // layer
+        ntrn.extend_from_slice(&1u32.to_le_bytes()); // num_frames
+        ntrn.extend_from_slice(&1u32.to_le_bytes()); // frame0 dict pairs = 1
+        ntrn.extend_from_slice(&2u32.to_le_bytes());
+        ntrn.extend_from_slice(b"_t");
+        let t_val = b"2000000000 -2000000000 2000000000";
+        ntrn.extend_from_slice(&(t_val.len() as u32).to_le_bytes());
+        ntrn.extend_from_slice(t_val);
+        main_children.extend_from_slice(b"nTRN");
+        main_children.extend_from_slice(&(ntrn.len() as u32).to_le_bytes());
+        main_children.extend_from_slice(&0u32.to_le_bytes());
+        main_children.extend_from_slice(&ntrn);
+        // nSHP node 1 -> model 0
+        let mut nshp = Vec::new();
+        nshp.extend_from_slice(&1i32.to_le_bytes());
+        nshp.extend_from_slice(&0u32.to_le_bytes());
+        nshp.extend_from_slice(&1u32.to_le_bytes());
+        nshp.extend_from_slice(&0u32.to_le_bytes());
+        nshp.extend_from_slice(&0u32.to_le_bytes());
+        main_children.extend_from_slice(b"nSHP");
+        main_children.extend_from_slice(&(nshp.len() as u32).to_le_bytes());
+        main_children.extend_from_slice(&0u32.to_le_bytes());
+        main_children.extend_from_slice(&nshp);
+        let mut vox_extreme = Vec::new();
+        vox_extreme.extend_from_slice(b"VOX ");
+        vox_extreme.extend_from_slice(&150u32.to_le_bytes());
+        vox_extreme.extend_from_slice(b"MAIN");
+        vox_extreme.extend_from_slice(&0u32.to_le_bytes());
+        vox_extreme.extend_from_slice(&(main_children.len() as u32).to_le_bytes());
+        vox_extreme.extend_from_slice(&main_children);
+        let wb_vox = vox_codec::decode_vox_to_splats("extreme.vox", &vox_extreme, &AssetImportOptions::default()).unwrap();
+        assert_eq!(wb_vox.splats.len(), 1);
+        let _ = vox_codec::decode_vox_to_destructible(&vox_extreme, 0.2).unwrap();
+
+        // 6. Mesh containing a NaN triangle and an Inf normal alongside a valid triangle must not poison splats
+        let prim = mesh_to_splats::MeshPrimitive {
+            positions: vec![
+                Vec3::new(f32::NAN, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+            ],
+            normals: vec![
+                Vec3::Y,
+                Vec3::Y,
+                Vec3::Y,
+                Vec3::splat(f32::INFINITY),
+                Vec3::Z,
+                Vec3::Z,
+            ],
+            uvs: Vec::new(),
+            colors: Vec::new(),
+            indices: vec![0, 1, 2, 3, 4, 5],
+            base_color: [0.8, 0.4, 0.2, 1.0],
+            texture: None,
+        };
+        let wb_mesh = mesh_to_splats::bake_mesh_primitives_to_splats(
+            "nan_mesh",
+            &[prim],
+            &AssetImportOptions {
+                res: Some(0.2),
+                ..AssetImportOptions::default()
+            },
+        )
+        .unwrap();
+        assert!(!wb_mesh.splats.is_empty());
+        for s in &wb_mesh.splats {
+            assert!(s.pos_density[0].is_finite() && s.pos_density[1].is_finite() && s.pos_density[2].is_finite());
+            assert!(s.cov0_color[0].is_finite());
+        }
+    }
+}

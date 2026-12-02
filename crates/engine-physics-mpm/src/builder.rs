@@ -1388,6 +1388,7 @@ mod tests {
             splat_asset: Some(SplatAssetRefComp {
                 asset: stale_id,
                 source_uri: Some("virtual://mpm_prop.splat".into()),
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [10, 220, 80],

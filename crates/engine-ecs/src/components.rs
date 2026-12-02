@@ -81,14 +81,40 @@ pub struct Children(pub Vec<EntityId>);
 
 // ─────────────────────────── Geometry & Asset Sources (Orthogonal) ───────────────────────────
 
-/// Reference to a cached local-space `SplatAsset` inside `AssetServer` (e.g. `.ply`, `.splat`, `.bin`).
-#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+fn default_stylize_pixel() -> bool {
+    true
+}
+
+/// Reference to a cached local-space `SplatAsset` inside `AssetServer`
+/// (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`, `.compressed.ply`, `.ply`, `.splat`, `.bin`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SplatAssetRefComp {
     #[serde(default)]
     pub asset: AssetId,
-    /// Optional disk path / URI so scenes referencing external `.ply`/`.splat` files reload cleanly.
+    /// Optional disk path / URI so scenes referencing external 3D / 3DGS files reload cleanly.
     #[serde(default)]
     pub source_uri: Option<String>,
+    /// Optional sampling spacing override when importing triangle meshes or `.vox` models.
+    #[serde(default)]
+    pub import_res: Option<f32>,
+    /// Optional cap on sampled splats for dense triangle meshes (`None` = default 50,000).
+    #[serde(default)]
+    pub max_splats: Option<u32>,
+    /// When true (default), applies stylized Pixel-GS `HardDisc` footprints on sampled meshes.
+    #[serde(default = "default_stylize_pixel")]
+    pub stylize_pixel: bool,
+}
+
+impl Default for SplatAssetRefComp {
+    fn default() -> Self {
+        Self {
+            asset: AssetId::default(),
+            source_uri: None,
+            import_res: None,
+            max_splats: None,
+            stylize_pixel: true,
+        }
+    }
 }
 
 fn default_splat_scale() -> f32 {

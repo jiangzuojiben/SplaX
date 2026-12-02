@@ -3,7 +3,11 @@ mod rpc_client;
 use clap::{Parser, Subcommand, ValueEnum};
 use engine_anim::AnimParamValue;
 use engine_assets::asset_server::AssetServer;
-use engine_assets::loader::{load_asset_from_path, save_ink_raw_buffer};
+use engine_assets::codecs::{
+    AssetExportOptions, AssetFileStats, AssetFormat, AssetImportOptions, GltfExportMode,
+    export_splats_to_path, import_splats_from_path, inspect_asset_file, vox_codec,
+};
+use engine_assets::loader::save_ink_raw_buffer;
 use engine_chemistry::{
     ElementKind, EnvironmentFieldComp, render_heatmap_rgba8, step_environment_field,
 };
@@ -14,7 +18,8 @@ use engine_command::command::{
 use engine_command::schema::dump_schema;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, SkeletonComp, TerrainComp,
+    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, PixelMaterialComp, SkeletonComp,
+    SplatAssetRefComp, TerrainComp, Transform,
 };
 use engine_pcg::{
     PcgWorldRecipe, TEMP_MAX_C, TEMP_MIN_C, WhittakerBiomeKind, default_whittaker_palette,
@@ -40,8 +45,8 @@ use engine_render::settings::{DebugView, DitherMode};
 use engine_runtime::ipc::discover_instances;
 use engine_scene::scene_doc::{
     SceneDoc, assemble_scene_instances, builtin_world_by_name, collect_scene_lighting_input,
-    resolve_effective_render_settings, resolve_picked_entity, resolve_primary_camera,
-    world_from_external_splat_file,
+    collect_world_export_splats, resolve_effective_render_settings, resolve_picked_entity,
+    resolve_primary_camera, world_from_external_splat_file,
 };
 use engine_script::LuauRuntime;
 use rpc_client::RpcClient;
@@ -744,7 +749,78 @@ enum SdfAction {
 
 #[derive(Subcommand)]
 enum AssetAction {
-    Stats { path: PathBuf },
+    /// Inspect splat count, file bytes, compression ratio, and bounds of any supported 3D / 3DGS file.
+    Stats {
+        path: PathBuf,
+        #[arg(long)]
+        res: Option<f32>,
+        #[arg(long)]
+        max_splats: Option<u32>,
+    },
+    /// Convert any supported 3D, scene (.ron/.json), or 3DGS file into another standard 3D or compressed 3DGS format.
+    Convert {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, default_value = "mesh")]
+        gltf_mode: String,
+        #[arg(long)]
+        res: Option<f32>,
+        #[arg(long)]
+        max_splats: Option<u32>,
+        #[arg(long, default_value_t = 3)]
+        spz_version: u32,
+        #[arg(long)]
+        no_morton: bool,
+        #[arg(long)]
+        no_stylize: bool,
+        #[arg(long)]
+        vox_voxel_size: Option<f32>,
+    },
+    /// Import an external 3D / 3DGS asset into a scene (offline --scene/--out or live --attach auto).
+    Import {
+        input: PathBuf,
+        #[arg(long)]
+        name: Option<String>,
+        /// For MagicaVoxel `.vox` files: import directly into a `DestructibleVoxelComp` entity!
+        #[arg(long)]
+        as_destructible: bool,
+        #[arg(long)]
+        res: Option<f32>,
+        #[arg(long)]
+        max_splats: Option<u32>,
+        #[arg(long)]
+        no_stylize: bool,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        y: f32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        z: f32,
+        #[arg(long, default_value_t = 1.0)]
+        scale: f32,
+    },
+    /// Export the active scene (or one entity/subtree via --entity) to .glb/.gltf/.obj/.vox/.spz/.compressed.ply/.ply/.splat/.bin.
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long)]
+        entity: Option<u64>,
+        #[arg(long)]
+        format: Option<String>,
+        #[arg(long, default_value = "mesh")]
+        gltf_mode: String,
+        #[arg(long, default_value_t = 3)]
+        spz_version: u32,
+        #[arg(long)]
+        no_morton: bool,
+        #[arg(long)]
+        vox_voxel_size: Option<f32>,
+        #[arg(long)]
+        res: Option<f32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1078,12 +1154,17 @@ fn save_if_requested(cli: &Cli, state: &EngineState) -> Result<Option<String>, C
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
-        .unwrap_or("ron")
+        .unwrap_or("")
         .to_ascii_lowercase();
-    if ext == "json" {
-        doc.save_json(path).map_err(CliErr::internal)?;
-    } else {
-        doc.save_ron(path).map_err(CliErr::internal)?;
+    match ext.as_str() {
+        "json" => doc.save_json(path).map_err(CliErr::internal)?,
+        "ron" => doc.save_ron(path).map_err(CliErr::internal)?,
+        _ => {
+            return Err(CliErr::validation(format!(
+                "Refusing to overwrite non-scene file '{}' with SceneDoc (expected .ron or .json; pass --out scene.ron or use `claw asset export`)",
+                path.display()
+            )));
+        }
     }
     Ok(Some(path.display().to_string()))
 }
@@ -1902,7 +1983,92 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 entity: EntityId(*entity),
             }),
         },
-        Commands::Asset { .. } => dispatch_offline(cli),
+        Commands::Asset { action } => match action {
+            AssetAction::Import {
+                input,
+                name,
+                as_destructible,
+                res,
+                max_splats,
+                no_stylize,
+                x,
+                y,
+                z,
+                scale,
+            } => {
+                if !input.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Input asset not found: {}",
+                        input.display()
+                    )));
+                }
+                validate_cli_asset_import_args(*res, *max_splats, *x, *y, *z, *scale)?;
+                let fmt = AssetFormat::from_path(input).ok_or_else(|| {
+                    CliErr::validation(format!(
+                        "Unsupported 3D asset extension for '{}'",
+                        input.display()
+                    ))
+                })?;
+                if *as_destructible && fmt != AssetFormat::Vox {
+                    return Err(CliErr::validation(format!(
+                        "--as-destructible requires a MagicaVoxel .vox file (got {})",
+                        fmt.label()
+                    )));
+                }
+                let abs_path = std::fs::canonicalize(input)
+                    .map_err(|e| CliErr::not_found(format!("Failed to resolve '{}': {e}", input.display())))?;
+                rpc.call(
+                    "engine.asset_import",
+                    serde_json::json!({
+                        "path": abs_path,
+                        "name": name,
+                        "as_destructible": as_destructible,
+                        "res": res,
+                        "max_splats": max_splats,
+                        "stylize_pixel": !*no_stylize,
+                        "pos": [*x, *y, *z],
+                        "scale": [*scale, *scale, *scale],
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AssetAction::Export {
+                out,
+                entity,
+                format,
+                gltf_mode,
+                spz_version,
+                no_morton,
+                vox_voxel_size,
+                res,
+            } => {
+                parse_cli_gltf_mode(gltf_mode)?;
+                resolve_cli_export_format(format.as_deref(), out)?;
+                validate_cli_asset_export_args(*res, *vox_voxel_size, *spz_version)?;
+                let abs_out = if out.is_absolute() {
+                    out.clone()
+                } else {
+                    std::env::current_dir()
+                        .map(|d| d.join(out))
+                        .unwrap_or_else(|_| out.clone())
+                };
+                rpc.call(
+                    "engine.asset_export",
+                    serde_json::json!({
+                        "out": abs_out,
+                        "entity": entity.map(EntityId),
+                        "format": format,
+                        "gltf_mode": gltf_mode,
+                        "spz_version": spz_version,
+                        "morton_sort": !*no_morton,
+                        "vox_voxel_size": vox_voxel_size,
+                        "res": res,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AssetAction::Stats { .. } | AssetAction::Convert { .. } => dispatch_offline(cli),
+        },
     }
 }
 
@@ -1923,26 +2089,363 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             })),
         },
 
-        Commands::Asset {
-            action: AssetAction::Stats { path },
-        } => {
-            if !path.exists() {
-                return Err(CliErr::not_found(format!(
-                    "Asset not found: {}",
-                    path.display()
-                )));
+        Commands::Asset { action } => match action {
+            AssetAction::Stats {
+                path,
+                res,
+                max_splats,
+            } => {
+                if !path.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Asset not found: {}",
+                        path.display()
+                    )));
+                }
+                if let Some(r) = *res {
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(CliErr::validation("--res must be finite and > 0"));
+                    }
+                }
+                if *max_splats == Some(0) {
+                    return Err(CliErr::validation("--max-splats must be >= 1"));
+                }
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "ron" || ext == "json" {
+                    let file_bytes = std::fs::metadata(path).map(|m| m.len() as usize).unwrap_or(0);
+                    let doc = SceneDoc::load_from_path(path).map_err(CliErr::validation)?;
+                    let world = doc.to_world();
+                    let mut assets = AssetServer::new();
+                    let wb = collect_world_export_splats(&world, &mut assets, None, *res);
+                    let raw_64b = wb.splats.len().saturating_mul(64);
+                    Ok(serde_json::json!({
+                        "path": path.display().to_string(),
+                        "name": wb.name,
+                        "format": ext,
+                        "format_label": format!("CodeClaw SceneDoc (.{ext})"),
+                        "file_bytes": file_bytes,
+                        "splat_count": wb.splats.len(),
+                        "raw_64b_bytes": raw_64b,
+                        "byte_size_64b": raw_64b,
+                        "compression_ratio": if file_bytes > 0 { raw_64b as f32 / file_bytes as f32 } else { 0.0 },
+                        "bytes_per_splat": file_bytes as f32 / wb.splats.len().max(1) as f32,
+                        "bounds_min": wb.bounds_min.to_array(),
+                        "bounds_max": wb.bounds_max.to_array(),
+                        "entity_count": world.entity_count(),
+                    }))
+                } else {
+                    let mut opts = AssetImportOptions::default();
+                    opts.res = *res;
+                    if let Some(cap) = *max_splats {
+                        opts.max_splats = cap;
+                    }
+                    let stats = inspect_asset_file(path, &opts).map_err(CliErr::validation)?;
+                    Ok(serde_json::to_value(stats).unwrap())
+                }
             }
-            let (wb, script) = load_asset_from_path(path, None).map_err(CliErr::validation)?;
-            Ok(serde_json::json!({
-                "path": path.display().to_string(),
-                "name": wb.name,
-                "splat_count": wb.splats.len(),
-                "byte_size_64b": wb.splats.len() * 64,
-                "bounds_min": wb.bounds_min.to_array(),
-                "bounds_max": wb.bounds_max.to_array(),
-                "has_sdf_script": script.is_some(),
-            }))
-        }
+            AssetAction::Convert {
+                input,
+                out,
+                format,
+                gltf_mode,
+                res,
+                max_splats,
+                spz_version,
+                no_morton,
+                no_stylize,
+                vox_voxel_size,
+            } => {
+                if !input.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Input asset not found: {}",
+                        input.display()
+                    )));
+                }
+                if *max_splats == Some(0) {
+                    return Err(CliErr::validation("--max-splats must be >= 1"));
+                }
+                validate_cli_asset_export_args(*res, *vox_voxel_size, *spz_version)?;
+                let mode = parse_cli_gltf_mode(gltf_mode)?;
+                let out_fmt = resolve_cli_export_format(format.as_deref(), out)?;
+
+                let input_ext = input
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let splats = if input_ext == "ron" || input_ext == "json" {
+                    let doc = SceneDoc::load_from_path(input).map_err(CliErr::validation)?;
+                    let world = doc.to_world();
+                    let mut assets = AssetServer::new();
+                    collect_world_export_splats(&world, &mut assets, None, *res).splats
+                } else {
+                    let mut imp_opts = AssetImportOptions::default();
+                    imp_opts.res = *res;
+                    if let Some(cap) = *max_splats {
+                        imp_opts.max_splats = cap;
+                    }
+                    imp_opts.stylize_pixel = !*no_stylize;
+                    let (wb, _) =
+                        import_splats_from_path(input, &imp_opts).map_err(CliErr::validation)?;
+                    wb.splats
+                };
+                if splats.is_empty() {
+                    return Err(CliErr::validation("Input produced 0 splats to convert"));
+                }
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    spz_version: *spz_version,
+                    gltf_mode: mode,
+                    morton_sort: !*no_morton,
+                    vox_voxel_size: *vox_voxel_size,
+                    ..AssetExportOptions::default()
+                };
+                let stats =
+                    export_splats_to_path(out, &splats, &exp_opts).map_err(CliErr::internal)?;
+                Ok(serde_json::to_value(stats).unwrap())
+            }
+            AssetAction::Import {
+                input,
+                name,
+                as_destructible,
+                res,
+                max_splats,
+                no_stylize,
+                x,
+                y,
+                z,
+                scale,
+            } => {
+                if !input.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Input asset not found: {}",
+                        input.display()
+                    )));
+                }
+                validate_cli_asset_import_args(*res, *max_splats, *x, *y, *z, *scale)?;
+                let fmt = AssetFormat::from_path(input).ok_or_else(|| {
+                    CliErr::validation(format!(
+                        "Unsupported 3D asset extension for '{}'",
+                        input.display()
+                    ))
+                })?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let stem = input
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("ImportedAsset")
+                    .to_string();
+                let entity_name = name
+                    .clone()
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or(stem);
+                let tr = Transform {
+                    pos: [*x, *y, *z],
+                    rot_deg: [0.0; 3],
+                    scale: [*scale, *scale, *scale],
+                };
+                let (blueprint, count) = if *as_destructible {
+                    if fmt != AssetFormat::Vox {
+                        return Err(CliErr::validation(format!(
+                            "--as-destructible requires a MagicaVoxel .vox file (got {})",
+                            fmt.label()
+                        )));
+                    }
+                    let bytes = std::fs::read(input)
+                        .map_err(|e| CliErr::internal(format!("Failed to read .vox: {e}")))?;
+                    let mut dv = vox_codec::decode_vox_to_destructible(&bytes, res.unwrap_or(0.18))
+                        .map_err(CliErr::validation)?;
+                    let solids = dv.ensure_volume().solid_count();
+                    (
+                        EntityBlueprint {
+                            name: entity_name.clone(),
+                            active: true,
+                            tags: vec![
+                                "imported".to_string(),
+                                "destructible".to_string(),
+                                "vox".to_string(),
+                            ],
+                            transform: tr,
+                            destructible_voxel: Some(dv),
+                            ..Default::default()
+                        },
+                        solids,
+                    )
+                } else {
+                    let mut imp_opts = AssetImportOptions::default();
+                    imp_opts.res = *res;
+                    if let Some(cap) = *max_splats {
+                        imp_opts.max_splats = cap;
+                    }
+                    imp_opts.stylize_pixel = !*no_stylize;
+                    let aid = state
+                        .assets
+                        .load_file_with_options(input, &imp_opts)
+                        .map_err(CliErr::validation)?;
+                    let (cnt, uri) = state
+                        .assets
+                        .get(aid)
+                        .map(|a| (a.splats.len(), a.source_uri.clone()))
+                        .unwrap_or((0, Some(input.to_string_lossy().replace('\\', "/"))));
+                    let is_stylized_mesh = matches!(
+                        fmt,
+                        AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Obj | AssetFormat::Vox
+                    ) && imp_opts.stylize_pixel;
+                    (
+                        EntityBlueprint {
+                            name: entity_name.clone(),
+                            active: true,
+                            tags: vec!["imported".to_string(), "splat_asset".to_string()],
+                            transform: tr,
+                            splat_asset: Some(SplatAssetRefComp {
+                                asset: aid,
+                                source_uri: uri,
+                                import_res: imp_opts.res,
+                                max_splats: Some(imp_opts.max_splats),
+                                stylize_pixel: imp_opts.stylize_pixel,
+                            }),
+                            material: Some(PixelMaterialComp {
+                                color: [255, 255, 255],
+                                ramp_id: 0,
+                                footprint: if is_stylized_mesh {
+                                    engine_core::render_settings::FootprintShape::HardDisc
+                                } else {
+                                    engine_core::render_settings::FootprintShape::SoftGaussian
+                                },
+                                opacity: 1.0,
+                                outline_group_id: 1,
+                                tint_override: false,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                        cnt,
+                    )
+                };
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SpawnEntity { blueprint },
+                        None,
+                    )
+                    .map_err(CliErr::internal)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "entity_id": receipt.affected_entity,
+                    "name": entity_name,
+                    "splat_count": count,
+                    "as_destructible": *as_destructible,
+                    "format": fmt,
+                    "format_label": fmt.label(),
+                    "path": input.display().to_string(),
+                    "saved": saved,
+                }))
+            }
+            AssetAction::Export {
+                out,
+                entity,
+                format,
+                gltf_mode,
+                spz_version,
+                no_morton,
+                vox_voxel_size,
+                res,
+            } => {
+                validate_cli_asset_export_args(*res, *vox_voxel_size, *spz_version)?;
+                let mode = parse_cli_gltf_mode(gltf_mode)?;
+                let out_fmt = resolve_cli_export_format(format.as_deref(), out)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let entity_id = entity.map(EntityId);
+                if let Some(eid) = entity_id {
+                    if state.world.hecs_entity(eid).is_none() {
+                        return Err(CliErr::not_found(format!("Entity {} not found", eid.0)));
+                    }
+                }
+
+                // Lossless fast-path for active leaf DestructibleVoxelComp -> .vox
+                if out_fmt == AssetFormat::Vox {
+                    if let Some(eid) = entity_id {
+                        let has_active_desc = state.world.entity_ids().iter().any(|&id| {
+                            id != eid
+                                && state.world.is_same_or_descendant(id, eid)
+                                && state.world.is_effective_active(id)
+                        });
+                        if state.world.is_effective_active(eid) && !has_active_desc {
+                            let maybe_vol = state.world.hecs_entity(eid).and_then(|e| {
+                                state.world.ecs.get::<&DestructibleVoxelComp>(e).ok().map(|dv| {
+                                    let mut cloned = (*dv).clone();
+                                    cloned.ensure_volume().clone()
+                                })
+                            });
+                            if let Some(vol) = maybe_vol {
+                                let bytes = vox_codec::encode_voxel_volume_to_vox(&vol)
+                                    .map_err(CliErr::internal)?;
+                                if let Some(parent) = out.parent() {
+                                    if !parent.as_os_str().is_empty() {
+                                        std::fs::create_dir_all(parent).map_err(|e| {
+                                            CliErr::internal(format!(
+                                                "Failed to create export dir: {e}"
+                                            ))
+                                        })?;
+                                    }
+                                }
+                                std::fs::write(out, &bytes).map_err(|e| {
+                                    CliErr::internal(format!("Failed to write .vox: {e}"))
+                                })?;
+                                let solid = vol.solid_count();
+                                let raw_64b = solid.saturating_mul(64);
+                                let file_bytes = bytes.len();
+                                let half_x = vol.dims[0] as f32 * vol.voxel_size * 0.5;
+                                let half_z = vol.dims[2] as f32 * vol.voxel_size * 0.5;
+                                let height = vol.dims[1] as f32 * vol.voxel_size;
+                                let stats = AssetFileStats {
+                                    path: out.display().to_string(),
+                                    format: AssetFormat::Vox,
+                                    format_label: AssetFormat::Vox.label().to_string(),
+                                    splat_count: solid,
+                                    file_bytes,
+                                    raw_64b_bytes: raw_64b,
+                                    compression_ratio: if file_bytes > 0 {
+                                        raw_64b as f32 / file_bytes as f32
+                                    } else {
+                                        0.0
+                                    },
+                                    bytes_per_splat: file_bytes as f32 / solid.max(1) as f32,
+                                    bounds_min: [-half_x, 0.0, -half_z],
+                                    bounds_max: [half_x, height, half_z],
+                                };
+                                return Ok(serde_json::to_value(stats).unwrap());
+                            }
+                        }
+                    }
+                }
+
+                let wb = collect_world_export_splats(
+                    &state.world,
+                    &mut state.assets,
+                    entity_id,
+                    *res,
+                );
+                if wb.splats.is_empty() {
+                    return Err(CliErr::validation("No active splats found to export"));
+                }
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    spz_version: *spz_version,
+                    gltf_mode: mode,
+                    morton_sort: !*no_morton,
+                    vox_voxel_size: *vox_voxel_size,
+                    ..AssetExportOptions::default()
+                };
+                let stats =
+                    export_splats_to_path(out, &wb.splats, &exp_opts).map_err(CliErr::internal)?;
+                Ok(serde_json::to_value(stats).unwrap())
+            }
+        },
 
         Commands::Render {
             action:
@@ -5609,4 +6112,271 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn cli_asset_export_convert_stats_and_import_pipeline() {
+        let tmp = std::env::temp_dir().join("codeclaw_cli_asset_suite_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let spz_path = tmp.join("island.spz");
+        let cply_path = tmp.join("island.compressed.ply");
+        let glb_path = tmp.join("island.glb");
+        let glb_spz_path = tmp.join("island_spz.glb");
+        let vox_path = tmp.join("island.vox");
+        let scene_ron = tmp.join("imported_scene.ron");
+
+        // 1. Export floating_island preset to .spz
+        let exp_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "export",
+            "--preset",
+            "floating_island",
+            "--out",
+            spz_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let exp_out = dispatch_offline(&exp_cli).expect("asset export spz");
+        assert!(exp_out["splat_count"].as_u64().unwrap() > 100);
+        assert!(exp_out["compression_ratio"].as_f64().unwrap() > 3.0);
+
+        // 2. Stats on .spz
+        let stats_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "stats",
+            spz_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let stats_out = dispatch_offline(&stats_cli).expect("asset stats spz");
+        assert_eq!(stats_out["format"], "spz");
+        assert_eq!(stats_out["splat_count"], exp_out["splat_count"]);
+
+        // 3. Convert .spz -> .compressed.ply, .glb (mesh), .glb (gaussian-spz), .vox
+        for (out_p, mode) in [
+            (&cply_path, "mesh"),
+            (&glb_path, "mesh"),
+            (&glb_spz_path, "gaussian-spz"),
+            (&vox_path, "mesh"),
+        ] {
+            let conv_cli = Cli::try_parse_from([
+                "claw",
+                "asset",
+                "convert",
+                spz_path.to_str().unwrap(),
+                "--out",
+                out_p.to_str().unwrap(),
+                "--gltf-mode",
+                mode,
+            ])
+            .unwrap();
+            let conv_out = dispatch_offline(&conv_cli).expect("asset convert");
+            assert!(conv_out["splat_count"].as_u64().unwrap() > 0);
+            assert!(out_p.exists());
+        }
+
+        // 4. Import .vox with --as-destructible into a RON scene
+        let imp_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "import",
+            vox_path.to_str().unwrap(),
+            "--preset",
+            "retro_monolith",
+            "--out",
+            scene_ron.to_str().unwrap(),
+            "--name",
+            "ImportedVoxTower",
+            "--as-destructible",
+            "--x",
+            "2.5",
+        ])
+        .unwrap();
+        let imp_out = dispatch_offline(&imp_cli).expect("asset import vox destructible");
+        assert_eq!(imp_out["as_destructible"], true);
+        assert!(scene_ron.exists());
+
+        // 5. Direct --scene <file.spz> / <file.glb> scene inspect works seamlessly!
+        let inspect_spz = Cli::try_parse_from([
+            "claw",
+            "scene",
+            "inspect",
+            "--scene",
+            spz_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let insp_out = dispatch_offline(&inspect_spz).expect("scene inspect .spz");
+        assert_eq!(insp_out["entity_count"].as_u64().unwrap(), 1);
+
+        // 6. Export with missing --entity must fail with exit code 3 (not_found)
+        let bad_exp = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "export",
+            "--preset",
+            "floating_island",
+            "--entity",
+            "999999",
+            "--out",
+            tmp.join("none.spz").to_str().unwrap(),
+        ])
+        .unwrap();
+        let err = dispatch_offline(&bad_exp).expect_err("missing entity must fail");
+        assert_eq!(err.code, 3);
+
+        // 7. `claw asset stats` must work on modern SceneDoc `.ron` files
+        let stats_ron_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "stats",
+            scene_ron.to_str().unwrap(),
+        ])
+        .unwrap();
+        let stats_ron_out = dispatch_offline(&stats_ron_cli).expect("asset stats on SceneDoc .ron");
+        assert_eq!(stats_ron_out["format"], "ron");
+        assert!(stats_ron_out["splat_count"].as_u64().unwrap() > 0);
+        assert!(stats_ron_out["entity_count"].as_u64().unwrap() >= 2);
+
+        // 8. `--in-place` on a binary `.spz` scene MUST be rejected (exit code 2) instead of corrupting it
+        let spz_bytes_before = std::fs::read(&spz_path).unwrap();
+        let corrupt_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "import",
+            vox_path.to_str().unwrap(),
+            "--scene",
+            spz_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        let corrupt_err = dispatch_offline(&corrupt_cli).expect_err("--in-place on .spz must fail");
+        assert_eq!(corrupt_err.code, 2);
+        assert_eq!(std::fs::read(&spz_path).unwrap(), spz_bytes_before);
+
+        // 9. Lossless DestructibleVoxelComp `.vox` export fast-path & non-destructible `.glb` import
+        let vox_ent_id = imp_out["entity_id"].as_u64().unwrap().to_string();
+        let lossless_vox = tmp.join("lossless_tower.vox");
+        let lossless_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "export",
+            "--scene",
+            scene_ron.to_str().unwrap(),
+            "--entity",
+            &vox_ent_id,
+            "--out",
+            lossless_vox.to_str().unwrap(),
+        ])
+        .unwrap();
+        let lossless_out = dispatch_offline(&lossless_cli).expect("lossless .vox export");
+        assert_eq!(lossless_out["splat_count"], imp_out["splat_count"]);
+
+        let imp_glb_cli = Cli::try_parse_from([
+            "claw",
+            "asset",
+            "import",
+            glb_path.to_str().unwrap(),
+            "--scene",
+            scene_ron.to_str().unwrap(),
+            "--in-place",
+            "--name",
+            "ImportedGlbProp",
+        ])
+        .unwrap();
+        let imp_glb_out = dispatch_offline(&imp_glb_cli).expect("non-destructible glb import");
+        assert_eq!(imp_glb_out["as_destructible"], false);
+        assert!(imp_glb_out["splat_count"].as_u64().unwrap() > 0);
+
+        // 10. Invalid numeric / enum flag guards return exit code 2 (validation)
+        for bad_args in [
+            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", spz_path.to_str().unwrap(), "--spz-version", "9"],
+            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", glb_path.to_str().unwrap(), "--gltf-mode", "bad"],
+            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", vox_path.to_str().unwrap(), "--vox-voxel-size", "0"],
+            vec!["claw", "asset", "stats", spz_path.to_str().unwrap(), "--max-splats", "0"],
+            vec!["claw", "asset", "import", glb_path.to_str().unwrap(), "--preset", "retro_monolith", "--scale", "0"],
+        ] {
+            let cli_bad = Cli::try_parse_from(bad_args).unwrap();
+            let e = dispatch_offline(&cli_bad).expect_err("invalid flag must fail");
+            assert_eq!(e.code, 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+fn parse_cli_gltf_mode(s: &str) -> Result<GltfExportMode, CliErr> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "mesh" | "triangle_mesh" | "triangles" => Ok(GltfExportMode::TriangleMesh),
+        "gaussian" | "gaussian_splat" | "khr" => Ok(GltfExportMode::GaussianSplat),
+        "gaussian-spz" | "gaussian_splat_spz" | "spz" | "khr_spz" => {
+            Ok(GltfExportMode::GaussianSplatSpz)
+        }
+        other => Err(CliErr::validation(format!(
+            "Invalid --gltf-mode '{other}' (expected: mesh, gaussian, or gaussian-spz)"
+        ))),
+    }
+}
+
+fn resolve_cli_export_format(
+    explicit: Option<&str>,
+    out_path: &Path,
+) -> Result<AssetFormat, CliErr> {
+    if let Some(f) = explicit {
+        AssetFormat::from_str_name(f)
+            .ok_or_else(|| CliErr::validation(format!("Unknown --format '{f}'")))
+    } else {
+        AssetFormat::from_path(out_path).ok_or_else(|| {
+            CliErr::validation(format!(
+                "Cannot infer export format from '{}'; specify --format explicitly",
+                out_path.display()
+            ))
+        })
+    }
+}
+
+fn validate_cli_asset_import_args(
+    res: Option<f32>,
+    max_splats: Option<u32>,
+    x: f32,
+    y: f32,
+    z: f32,
+    scale: f32,
+) -> Result<(), CliErr> {
+    if let Some(r) = res {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(CliErr::validation("--res must be finite and > 0"));
+        }
+    }
+    if max_splats == Some(0) {
+        return Err(CliErr::validation("--max-splats must be >= 1"));
+    }
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(CliErr::validation("--x/--y/--z must be finite numbers"));
+    }
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err(CliErr::validation("--scale must be finite and > 0"));
+    }
+    Ok(())
+}
+
+fn validate_cli_asset_export_args(
+    res: Option<f32>,
+    vox_voxel_size: Option<f32>,
+    spz_version: u32,
+) -> Result<(), CliErr> {
+    if let Some(r) = res {
+        if !r.is_finite() || r <= 0.0 {
+            return Err(CliErr::validation("--res must be finite and > 0"));
+        }
+    }
+    if let Some(vs) = vox_voxel_size {
+        if !vs.is_finite() || vs <= 0.0 {
+            return Err(CliErr::validation("--vox-voxel-size must be finite and > 0"));
+        }
+    }
+    if spz_version != 2 && spz_version != 3 {
+        return Err(CliErr::validation("--spz-version must be 2 or 3"));
+    }
+    Ok(())
 }

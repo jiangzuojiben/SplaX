@@ -148,24 +148,63 @@ impl SceneDoc {
     }
 }
 
-/// Create a first-class ECS `GameWorld` containing an imported external `.ply` / `.splat` / `.bin`
-/// asset registered in `AssetServer` (editable, transformable, duplicable, MPM-ready!).
+/// Build `AssetImportOptions` from an entity's `SplatAssetRefComp` settings.
+pub fn import_options_from_asset_ref(
+    aref: &SplatAssetRefComp,
+) -> engine_assets::codecs::AssetImportOptions {
+    let mut opts = engine_assets::codecs::AssetImportOptions::default();
+    opts.res = aref.import_res;
+    if let Some(cap) = aref.max_splats {
+        opts.max_splats = cap;
+    }
+    opts.stylize_pixel = aref.stylize_pixel;
+    opts
+}
+
+/// Create a first-class ECS `GameWorld` containing an imported external 3D / 3DGS asset
+/// registered in `AssetServer` (editable, transformable, duplicable, MPM-ready!).
 pub fn world_from_external_splat_file(
     path: &Path,
     assets: &mut AssetServer,
 ) -> Result<GameWorld, String> {
-    let asset_id = assets.load_file(path)?;
+    world_from_external_splat_file_with_options(
+        path,
+        assets,
+        &engine_assets::codecs::AssetImportOptions::default(),
+    )
+}
+
+/// Create a first-class ECS `GameWorld` from any supported external 3D or compressed 3DGS file
+/// (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`, `.compressed.ply`, `.ply`, `.splat`, `.bin`) with
+/// explicit `AssetImportOptions`.
+pub fn world_from_external_splat_file_with_options(
+    path: &Path,
+    assets: &mut AssetServer,
+    opts: &engine_assets::codecs::AssetImportOptions,
+) -> Result<GameWorld, String> {
+    let asset_id = assets.load_file_with_options(path, opts)?;
     let name = assets
         .get(asset_id)
         .map(|a| a.name.clone())
-        .unwrap_or_else(|| "ImportedSplat".to_string());
+        .unwrap_or_else(|| "ImportedAsset".to_string());
     let uri = assets
         .get(asset_id)
         .and_then(|a| a.source_uri.clone());
 
+    let fmt = engine_assets::codecs::AssetFormat::from_path(path);
+    let is_stylized_mesh = matches!(
+        fmt,
+        Some(
+            engine_assets::codecs::AssetFormat::Glb
+                | engine_assets::codecs::AssetFormat::Gltf
+                | engine_assets::codecs::AssetFormat::Obj
+                | engine_assets::codecs::AssetFormat::Vox
+        )
+    ) && opts.stylize_pixel;
+
     let mut world = GameWorld::new(SceneMeta {
         name: name.clone(),
-        default_res: 0.11,
+        default_res: opts.res.unwrap_or(0.11),
         default_palette: Some("Endesga-32".to_string()),
         background: [0.09, 0.12, 0.21],
     });
@@ -177,11 +216,18 @@ pub fn world_from_external_splat_file(
         splat_asset: Some(SplatAssetRefComp {
             asset: asset_id,
             source_uri: uri,
+            import_res: opts.res,
+            max_splats: Some(opts.max_splats),
+            stylize_pixel: opts.stylize_pixel,
         }),
         material: Some(PixelMaterialComp {
             color: [255, 255, 255],
             ramp_id: 0,
-            footprint: FootprintShape::SoftGaussian,
+            footprint: if is_stylized_mesh {
+                FootprintShape::HardDisc
+            } else {
+                FootprintShape::SoftGaussian
+            },
             opacity: 1.0,
             outline_group_id: 1,
             tint_override: false,
@@ -284,9 +330,10 @@ pub fn resolve_entity_local_asset_opts(
 
     // 1. External / pre-cached SplatAssetRefComp (ZERO baking! Always prefer persistent source_uri over ephemeral AssetId)
     if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
+        let import_opts = import_options_from_asset_ref(&aref);
         let resolved_id = if let Some(ref uri) = aref.source_uri {
             assets
-                .ensure_uri_loaded(uri)
+                .ensure_uri_loaded_with_options(uri, &import_opts)
                 .ok()
                 .or_else(|| assets.get(aref.asset).map(|a| a.id))
         } else {
@@ -1823,6 +1870,113 @@ pub fn bake_world_with_assets(
 
     let (bmin, bmax) = compute_bounds(&splats);
     let mut wb = WorldBuffer::from_splats(world.meta.name.clone(), splats);
+    wb.bounds_min = bmin;
+    wb.bounds_max = bmax;
+    wb.background = world.meta.background;
+    wb.default_palette = world.meta.default_palette.clone();
+    wb
+}
+
+/// Collect active splats from `world` (either the entire scene in world space, or a single
+/// entity & its descendant subtree in entity-local space) into a clean `WorldBuffer` for export
+/// to `.glb`, `.gltf`, `.obj`, `.vox`, `.spz`, `.compressed.ply`, `.ply`, `.splat`, or `.bin`.
+pub fn collect_world_export_splats(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    entity_filter: Option<EntityId>,
+    res_override: Option<f32>,
+) -> WorldBuffer {
+    if let Some(target_id) = entity_filter {
+        if world.hecs_entity(target_id).is_none() {
+            let mut empty = WorldBuffer::from_splats(format!("Entity_{}", target_id.0), Vec::new());
+            empty.background = world.meta.background;
+            empty.default_palette = world.meta.default_palette.clone();
+            return empty;
+        }
+    }
+    let default_res = res_override.unwrap_or(world.meta.default_res).clamp(0.035, 0.45);
+    let root_inv = if let Some(target_id) = entity_filter {
+        let te = world.hecs_entity(target_id);
+        let is_particle_vol = te
+            .map(|e| world.ecs.get::<&ParticleVolumeComp>(e).is_ok())
+            .unwrap_or(false);
+        let g = te
+            .and_then(|e| world.ecs.get::<&GlobalTransform>(e).ok().map(|gt| gt.0))
+            .unwrap_or(Mat4::IDENTITY);
+        if is_particle_vol {
+            Mat4::from_translation(-g.w_axis.truncate())
+        } else if g.determinant().abs() > 1e-6 {
+            g.inverse()
+        } else {
+            Mat4::IDENTITY
+        }
+    } else {
+        Mat4::IDENTITY
+    };
+
+    let mut splats: Vec<SplatGpu> = Vec::new();
+
+    for &id in world.entity_ids() {
+        if let Some(target_id) = entity_filter {
+            if id != target_id && !world.is_same_or_descendant(id, target_id) {
+                continue;
+            }
+        }
+        if let Some(resolved_t) = resolve_entity_terrain_chunks(world, id, assets, false) {
+            let model = root_inv * resolved_t.model;
+            let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            for aid in &resolved_t.chunk_asset_ids {
+                if let Some(asset) = assets.get(*aid) {
+                    for s in &asset.splats {
+                        splats.push(if is_identity { *s } else { s.transformed(model) });
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, false) {
+            let model = root_inv * resolved_v.model;
+            let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            for aid in &resolved_v.brick_asset_ids {
+                if let Some(asset) = assets.get(*aid) {
+                    for s in &asset.splats {
+                        splats.push(if is_identity { *s } else { s.transformed(model) });
+                    }
+                }
+            }
+            continue;
+        }
+        let Some((aid, model_world, ext_mat, is_external)) =
+            resolve_entity_local_asset(world, id, assets, default_res)
+        else {
+            continue;
+        };
+        let Some(asset) = assets.get(aid) else {
+            continue;
+        };
+        let model = root_inv * model_world;
+        let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+        for s in &asset.splats {
+            let mut ws = if is_identity { *s } else { s.transformed(model) };
+            if is_external {
+                if let Some(ref m) = ext_mat {
+                    apply_pixel_material_to_external_splat(&mut ws, m);
+                }
+            }
+            splats.push(ws);
+        }
+    }
+
+    let label = if let Some(target_id) = entity_filter {
+        world
+            .hecs_entity(target_id)
+            .and_then(|e| world.ecs.get::<&Name>(e).ok().map(|n| n.0.clone()))
+            .unwrap_or_else(|| format!("Entity_{}", target_id.0))
+    } else {
+        world.meta.name.clone()
+    };
+    let (bmin, bmax) = compute_bounds(&splats);
+    let mut wb = WorldBuffer::from_splats(label, splats);
     wb.bounds_min = bmin;
     wb.bounds_max = bmax;
     wb.background = world.meta.background;
@@ -4570,6 +4724,7 @@ mod tests {
             splat_asset: Some(SplatAssetRefComp {
                 asset: AssetId(1),
                 source_uri: Some("virtual://hero.splat".to_string()),
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [255, 0, 128],

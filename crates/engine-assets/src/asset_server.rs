@@ -1,4 +1,5 @@
-use crate::loader::load_asset_from_path;
+use crate::codecs::AssetImportOptions;
+use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
 use engine_splat::types::{SplatGpu, compute_bounds};
 use glam::Vec3;
@@ -6,8 +7,8 @@ use std::collections::HashMap;
 use std::path::Path;
 
 /// Immutable local-space Gaussian Splat asset owned by `AssetServer`.
-/// Can originate either from an external file (`.ply`, `.splat`, `.bin`) or a cached
-/// procedural generator (`ProceduralSdfComp`, `CsgGroupComp`, `ParticleVolumeComp`, `ClothSheetComp`).
+/// Can originate either from an external file (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`,
+/// `.compressed.ply`, `.ply`, `.splat`, `.bin`) or a cached procedural generator.
 #[derive(Clone, Debug)]
 pub struct SplatAsset {
     pub id: AssetId,
@@ -33,12 +34,13 @@ impl SplatAsset {
 }
 
 /// Central asset cache & loader for CodeClaw Engine.
-/// Deduplicates external files by path URI and procedural bakes by content hash so
-/// moving/rotating/hiding entities or reloading identical assets incurs ZERO CPU re-baking.
+/// Deduplicates external files by `(path URI, import options hash)` and procedural bakes by
+/// content hash so moving/rotating/hiding entities or reloading identical assets incurs ZERO CPU re-baking.
 #[derive(Default)]
 pub struct AssetServer {
     assets: HashMap<AssetId, SplatAsset>,
     uri_index: HashMap<String, AssetId>,
+    uri_opts_index: HashMap<(String, u64), AssetId>,
     proc_hash_index: HashMap<u64, AssetId>,
     next_id: u64,
     bake_count: u64,
@@ -50,6 +52,7 @@ impl AssetServer {
         Self {
             assets: HashMap::new(),
             uri_index: HashMap::new(),
+            uri_opts_index: HashMap::new(),
             proc_hash_index: HashMap::new(),
             next_id: 1,
             bake_count: 0,
@@ -100,7 +103,9 @@ impl AssetServer {
         let id = self.alloc_id();
         let (bounds_min, bounds_max) = compute_bounds(&splats);
         if let Some(ref uri) = source_uri {
+            let def_hash = AssetImportOptions::default().cache_hash();
             self.uri_index.insert(uri.clone(), id);
+            self.uri_opts_index.insert((uri.clone(), def_hash), id);
         }
         self.assets.insert(
             id,
@@ -119,16 +124,30 @@ impl AssetServer {
         id
     }
 
-    /// Load an external `.ply`, `.splat`, or `.bin` file into local-space `AssetServer` cache (deduplicated by URI).
+    /// Load an external 3D / 3DGS asset file into local-space `AssetServer` cache using default options.
     pub fn load_file(&mut self, path: &Path) -> Result<AssetId, String> {
+        self.load_file_with_options(path, &AssetImportOptions::default())
+    }
+
+    /// Load an external 3D / 3DGS asset file with custom import options (deduplicated by `(URI, opts.cache_hash())`).
+    pub fn load_file_with_options(
+        &mut self,
+        path: &Path,
+        opts: &AssetImportOptions,
+    ) -> Result<AssetId, String> {
         let uri = normalize_uri(path);
-        if let Some(&existing) = self.uri_index.get(&uri) {
+        let opts_hash = opts.cache_hash();
+        let key = (uri.clone(), opts_hash);
+        if let Some(&existing) = self.uri_opts_index.get(&key) {
             return Ok(existing);
         }
-        let (wb, _) = load_asset_from_path(path, None)?;
+        let (wb, _) = load_asset_from_path_with_options(path, opts)?;
         let id = self.alloc_id();
         let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
-        self.uri_index.insert(uri.clone(), id);
+        self.uri_opts_index.insert(key, id);
+        if opts_hash == AssetImportOptions::default().cache_hash() || !self.uri_index.contains_key(&uri) {
+            self.uri_index.insert(uri.clone(), id);
+        }
         self.file_load_count += 1;
         self.assets.insert(
             id,
@@ -140,23 +159,33 @@ impl AssetServer {
                 extra_meta: Vec::new(),
                 bounds_min,
                 bounds_max,
-                content_hash: id.0,
+                content_hash: opts_hash ^ id.0,
                 is_procedural: false,
             },
         );
         Ok(id)
     }
 
-    /// Ensure an asset referenced by `source_uri` is loaded (used when deserializing saved scenes).
+    /// Ensure an asset referenced by `source_uri` is loaded with default options.
     pub fn ensure_uri_loaded(&mut self, uri: &str) -> Result<AssetId, String> {
-        if let Some(&existing) = self.uri_index.get(uri) {
+        self.ensure_uri_loaded_with_options(uri, &AssetImportOptions::default())
+    }
+
+    /// Ensure an asset referenced by `source_uri` is loaded with specific `AssetImportOptions`.
+    pub fn ensure_uri_loaded_with_options(
+        &mut self,
+        uri: &str,
+        opts: &AssetImportOptions,
+    ) -> Result<AssetId, String> {
+        let opts_hash = opts.cache_hash();
+        if let Some(&existing) = self.uri_opts_index.get(&(uri.to_string(), opts_hash)) {
             return Ok(existing);
         }
         let norm = normalize_uri(Path::new(uri));
-        if let Some(&existing) = self.uri_index.get(&norm) {
+        if let Some(&existing) = self.uri_opts_index.get(&(norm, opts_hash)) {
             return Ok(existing);
         }
-        self.load_file(Path::new(uri))
+        self.load_file_with_options(Path::new(uri), opts)
     }
 
     /// Look up or lazily bake a procedural local-space `SplatAsset` keyed by `content_hash`.

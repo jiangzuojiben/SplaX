@@ -12,6 +12,9 @@ use crate::terrain_tools::{
 use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use engine_assets::codecs::{
+    AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode,
+};
 use engine_chemistry::render_heatmap_rgba8;
 use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
@@ -74,6 +77,9 @@ pub struct EditorFrameOutput {
     pub pick_virtual_px: Option<(u32, u32)>,
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
+    pub import_3d_asset: Option<PathBuf>,
+    pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
+    pub status_message_override: Option<String>,
     pub save_ron: Option<PathBuf>,
     pub save_json: Option<PathBuf>,
     pub export_png_native: Option<PathBuf>,
@@ -98,6 +104,7 @@ pub struct EditorShell {
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
+    pub export_gltf_mode: GltfExportMode,
 }
 
 impl EditorShell {
@@ -135,6 +142,7 @@ impl EditorShell {
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
+            export_gltf_mode: GltfExportMode::TriangleMesh,
         }
     }
 
@@ -286,11 +294,26 @@ impl EditorShell {
             timeline_ui: &mut self.timeline_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
+            export_gltf_mode: &mut self.export_gltf_mode,
             out: &mut out,
         };
         DockArea::new(&mut self.dock_state)
             .style(Style::from_egui(ctx.style().as_ref()))
             .show(ctx, &mut viewer);
+
+        if let Some((path, entity_id, fmt_opt, mode_opt)) =
+            self.inspector_ui.pending_export_asset.take()
+        {
+            out.export_3d_asset = Some((
+                path,
+                entity_id,
+                fmt_opt,
+                mode_opt.unwrap_or(self.export_gltf_mode),
+            ));
+        }
+        if let Some(msg) = self.inspector_ui.pending_status_message.take() {
+            out.status_message_override = Some(msg);
+        }
 
         if let Some(tab) = out.focus_tab.take() {
             if let Some(loc) = self.dock_state.find_tab(&tab) {
@@ -394,6 +417,63 @@ impl EditorShell {
             } else {
                 self.reset_scene_state();
             }
+        }
+        if let Some(path) = out.import_3d_asset {
+            let import_opts = AssetImportOptions::default();
+            match host.import_asset_into_scene(
+                device,
+                queue,
+                CommandSource::Ui,
+                &path,
+                None,
+                false,
+                &import_opts,
+                Transform::default(),
+            ) {
+                Ok((eid, name, count, fmt)) => {
+                    self.selected_entity = Some(eid);
+                    host.status_message = format!(
+                        "Imported {} '{}' ({} splats, Entity #{})",
+                        fmt.label(),
+                        name,
+                        count,
+                        eid.0
+                    );
+                }
+                Err(err) => {
+                    host.status_message = err;
+                }
+            }
+        }
+        if let Some((path, entity_opt, explicit_fmt, gltf_mode)) = out.export_3d_asset {
+            match explicit_fmt.or_else(|| AssetFormat::from_path(&path)) {
+                Some(fmt) => {
+                    let export_opts = AssetExportOptions {
+                        format: fmt,
+                        gltf_mode,
+                        ..AssetExportOptions::default()
+                    };
+                    if let Err(err) = host.export_asset_from_scene(
+                        device,
+                        queue,
+                        &path,
+                        entity_opt,
+                        &export_opts,
+                        None,
+                    ) {
+                        host.status_message = err;
+                    }
+                }
+                None => {
+                    host.status_message = format!(
+                        "Export error: unrecognized extension for '{}' (use .glb, .gltf, .spz, .compressed.ply, .ply, .splat, .obj, .vox, or .bin)",
+                        path.display()
+                    );
+                }
+            }
+        }
+        if let Some(msg) = out.status_message_override {
+            host.status_message = msg;
         }
         if let Some(path) = out.save_ron {
             let doc = SceneDoc::from_world(&host.state.world);
@@ -500,6 +580,7 @@ struct StudioTabViewer<'a> {
     timeline_ui: &'a mut TimelineUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
+    export_gltf_mode: &'a mut GltfExportMode,
     out: &'a mut EditorFrameOutput,
 }
 
@@ -1377,15 +1458,98 @@ impl StudioTabViewer<'_> {
         });
 
         ui.separator();
-        ui.horizontal(|ui| {
-            if ui.button("Open Asset...").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("Open Asset...")
+                .on_hover_text("Open a scene (.ron/.json) or any 3D/3DGS asset (.glb/.gltf/.obj/.vox/.spz/.compressed.ply/.ply/.splat/.bin)")
+                .clicked()
+            {
                 if let Some(p) = rfd::FileDialog::new()
-                    .add_filter("Scenes & Splats", &["ron", "json", "splat", "ply", "bin"])
+                    .add_filter(
+                        "Scenes, 3D & 3DGS Assets",
+                        &[
+                            "ron", "json", "glb", "gltf", "obj", "vox", "spz", "gsz", "ply",
+                            "splat", "bin",
+                        ],
+                    )
                     .pick_file()
                 {
                     self.out.open_file = Some(p);
                 }
             }
+            if ui
+                .add_enabled(!self.host.mode.is_playing(), egui::Button::new("Import 3D..."))
+                .on_hover_text("Import a 3D or compressed 3DGS file as a new entity in the current scene (Undo/Redo-safe)")
+                .clicked()
+            {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "3D & 3DGS Assets",
+                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
+                    )
+                    .pick_file()
+                {
+                    self.out.import_3d_asset = Some(p);
+                }
+            }
+            ui.menu_button("Export 3D ▾", |ui| {
+                let scene_name = self.host.state.world.meta.name.clone();
+                let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
+                    ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
+                    ("Niantic SPZ v3 (.spz)", AssetFormat::Spz, None, "spz", "Niantic SPZ (.spz)"),
+                    ("PlayCanvas Compressed PLY (.compressed.ply)", AssetFormat::CompressedPly, None, "compressed.ply", "Compressed PLY (.compressed.ply)"),
+                    ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
+                    ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
+                    ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
+                    ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
+                    ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
+                    ("CodeClaw / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
+                ];
+                for &(label, fmt, gmode, ext, filter_label) in choices {
+                    if ui.button(label).clicked() {
+                        ui.close_menu();
+                        let primary_ext = ext.rsplit('.').next().unwrap_or(ext);
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(format!("{scene_name}.{ext}"))
+                            .add_filter(filter_label, &[primary_ext])
+                            .save_file()
+                        {
+                            self.out.export_3d_asset = Some((
+                                p,
+                                None,
+                                Some(fmt),
+                                gmode.unwrap_or(*self.export_gltf_mode),
+                            ));
+                        }
+                    }
+                }
+            });
+            egui::ComboBox::from_id_salt("studio_export_glb_mode")
+                .width(96.0)
+                .selected_text(match *self.export_gltf_mode {
+                    GltfExportMode::TriangleMesh => "GLB: Mesh",
+                    GltfExportMode::GaussianSplat => "GLB: 3DGS",
+                    GltfExportMode::GaussianSplatSpz => "GLB: SPZ",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(
+                        self.export_gltf_mode,
+                        GltfExportMode::TriangleMesh,
+                        "GLB: Triangle Mesh (Universal)",
+                    );
+                    ui.selectable_value(
+                        self.export_gltf_mode,
+                        GltfExportMode::GaussianSplat,
+                        "GLB: KHR_gaussian_splatting",
+                    );
+                    ui.selectable_value(
+                        self.export_gltf_mode,
+                        GltfExportMode::GaussianSplatSpz,
+                        "GLB: KHR_gs + SPZ v3",
+                    );
+                });
             if ui.button("Save .ron").clicked() {
                 if let Some(p) = rfd::FileDialog::new()
                     .set_file_name("scene.ron")
