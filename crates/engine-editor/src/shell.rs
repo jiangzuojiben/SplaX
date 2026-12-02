@@ -1,5 +1,10 @@
 use crate::gizmos::GizmoSystem;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
+use crate::living_world_tools::{
+    ChemBrushState, DestructInteractionOut, DestructToolMode, DestructToolState, ViewportToolTab,
+    draw_chem_brush_toolbar, draw_destruct_tool_toolbar, find_active_chemistry_entity,
+    has_active_destructible_entity, interact_and_draw_chem_brush, interact_and_draw_destruct_tool,
+};
 use crate::terrain_tools::{
     TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
     interact_and_draw_terrain_brush,
@@ -7,6 +12,7 @@ use crate::terrain_tools::{
 use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use engine_chemistry::render_heatmap_rgba8;
 use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
 };
@@ -15,10 +21,12 @@ use engine_core::render_settings::{
     BloomSpace, ExposureMode, FootprintShape, GiTier, ShadowFilterMode, StylizationPipelineMode,
     TonemapperKind, WorkingColorSpace,
 };
+use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, PointLightComp,
-    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, TerrainComp, Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId,
+    EnvironmentFieldComp, ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp,
+    MpmMaterialKind, PixelMaterialComp, PointLightComp, ProceduralSdfComp, RectLightComp,
+    SkyLightComp, SpotLightComp, TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
@@ -26,6 +34,7 @@ use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
 use engine_script::ScriptLogLevel;
 use engine_splat::sdf::{CsgOp, SdfShape};
+use glam::Mat4;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
@@ -69,6 +78,7 @@ pub struct EditorFrameOutput {
     pub save_json: Option<PathBuf>,
     pub export_png_native: Option<PathBuf>,
     pub export_png_upscaled: Option<PathBuf>,
+    pub export_chem_heatmap: Option<PathBuf>,
     pub viewport_hovered: bool,
     pub focus_tab: Option<EditorTab>,
     pub clear_edit_anim_preview: bool,
@@ -78,8 +88,11 @@ pub struct EditorShell {
     dock_state: DockState<EditorTab>,
     pub selected_entity: Option<EntityId>,
     pub play_tool: PlayTool,
+    pub viewport_tool_tab: ViewportToolTab,
     pub gizmos: GizmoSystem,
     pub terrain_brush: TerrainBrushUiState,
+    pub chem_brush: ChemBrushState,
+    pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub timeline_ui: TimelineUiState,
     pub collapsed_nodes: HashSet<EntityId>,
@@ -112,8 +125,11 @@ impl EditorShell {
             dock_state,
             selected_entity: None,
             play_tool: PlayTool::OrbitPick,
+            viewport_tool_tab: ViewportToolTab::SelectGizmo,
             gizmos: GizmoSystem::default(),
             terrain_brush: TerrainBrushUiState::default(),
+            chem_brush: ChemBrushState::default(),
+            destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             timeline_ui: TimelineUiState::default(),
             collapsed_nodes: HashSet::new(),
@@ -261,8 +277,11 @@ impl EditorShell {
             viewport,
             selected_entity: &mut self.selected_entity,
             play_tool: self.play_tool,
+            viewport_tool_tab: &mut self.viewport_tool_tab,
             gizmos: &mut self.gizmos,
             terrain_brush: &mut self.terrain_brush,
+            chem_brush: &mut self.chem_brush,
+            destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             timeline_ui: &mut self.timeline_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
@@ -282,11 +301,14 @@ impl EditorShell {
         out
     }
 
-    /// Reset transient editor selection / timeline / terrain brush state after loading a new scene.
+    /// Reset transient editor selection / timeline / viewport tool state after loading a new scene.
     pub fn reset_scene_state(&mut self) {
         self.selected_entity = None;
+        self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
         self.timeline_ui = TimelineUiState::default();
         self.terrain_brush = TerrainBrushUiState::default();
+        self.chem_brush = ChemBrushState::default();
+        self.destruct_tool = DestructToolState::default();
     }
 
     pub fn apply_output(
@@ -321,6 +343,10 @@ impl EditorShell {
                     } else if entering_play {
                         self.terrain_brush.mode = TerrainBrushMode::Off;
                         self.terrain_brush.end_stroke();
+                        self.chem_brush.end_stroke();
+                        if self.destruct_tool.mode == DestructToolMode::Carve {
+                            self.destruct_tool.mode = DestructToolMode::Blast;
+                        }
                     }
                     if let Some(ent) = receipt.affected_entity {
                         if host.state.world.export_blueprint(ent).is_none() {
@@ -405,6 +431,53 @@ impl EditorShell {
                 Err(e) => host.status_message = e,
             }
         }
+        if let Some(path) = out.export_chem_heatmap {
+            let world = host.active_world();
+            let export_res: Result<(u32, u32), String> = (|| {
+                let cid = find_active_chemistry_entity(world)
+                    .ok_or_else(|| "No active EnvironmentFieldComp entity in scene".to_string())?;
+                let e = world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let ef = world
+                    .ecs
+                    .get::<&EnvironmentFieldComp>(e)
+                    .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                let (w, h, rgba) = if let Some(ref grid) = ef.runtime_grid {
+                    render_heatmap_rgba8(grid)
+                } else {
+                    let mut cloned = (*ef).clone();
+                    if cloned.seed_from_scene_terrain {
+                        for &tid in world.entity_ids() {
+                            if !world.is_effective_active(tid) {
+                                continue;
+                            }
+                            if let Some(te) = world.hecs_entity(tid) {
+                                if let Ok(tc) = world.ecs.get::<&TerrainComp>(te) {
+                                    let tg = world
+                                        .ecs
+                                        .get::<&GlobalTransform>(te)
+                                        .map(|g| g.0)
+                                        .unwrap_or(Mat4::IDENTITY);
+                                    cloned.seed_from_terrain_with_overrides(&tc, tg);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    render_heatmap_rgba8(cloned.ensure_grid())
+                };
+                engine_render::observability::save_rgba8_png(&path, w, h, &rgba)?;
+                Ok((w, h))
+            })();
+            match export_res {
+                Ok((w, h)) => {
+                    host.status_message =
+                        format!("Exported Chemistry Heatmap ({w}x{h}) -> {}", path.display());
+                }
+                Err(e) => host.status_message = e,
+            }
+        }
     }
 }
 
@@ -413,8 +486,11 @@ struct StudioTabViewer<'a> {
     viewport: &'a EditorViewport,
     selected_entity: &'a mut Option<EntityId>,
     play_tool: PlayTool,
+    viewport_tool_tab: &'a mut ViewportToolTab,
     gizmos: &'a mut GizmoSystem,
     terrain_brush: &'a mut TerrainBrushUiState,
+    chem_brush: &'a mut ChemBrushState,
+    destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     timeline_ui: &'a mut TimelineUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
@@ -587,8 +663,48 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+
+            ui.separator();
+            for tab in [
+                ViewportToolTab::SelectGizmo,
+                ViewportToolTab::TerrainSculpt,
+                ViewportToolTab::ChemBrush,
+                ViewportToolTab::DestructTool,
+            ] {
+                if ui
+                    .selectable_label(*self.viewport_tool_tab == tab, tab.label())
+                    .clicked()
+                {
+                    *self.viewport_tool_tab = tab;
+                    match tab {
+                        ViewportToolTab::SelectGizmo => {
+                            self.terrain_brush.mode = TerrainBrushMode::Off;
+                            self.terrain_brush.end_stroke();
+                            self.chem_brush.active = false;
+                            self.chem_brush.end_stroke();
+                            self.destruct_tool.mode = DestructToolMode::Off;
+                        }
+                        ViewportToolTab::TerrainSculpt => {
+                            self.chem_brush.active = false;
+                            self.chem_brush.end_stroke();
+                            self.destruct_tool.mode = DestructToolMode::Off;
+                        }
+                        ViewportToolTab::ChemBrush => {
+                            self.terrain_brush.mode = TerrainBrushMode::Off;
+                            self.terrain_brush.end_stroke();
+                            self.destruct_tool.mode = DestructToolMode::Off;
+                        }
+                        ViewportToolTab::DestructTool => {
+                            self.terrain_brush.mode = TerrainBrushMode::Off;
+                            self.terrain_brush.end_stroke();
+                            self.chem_brush.active = false;
+                            self.chem_brush.end_stroke();
+                        }
+                    }
+                }
+            }
         });
-        // Show 3D Terrain Brush toolbar whenever an active TerrainComp entity is selected in Edit mode!
+        // Show contextual Viewport Tool Bar (Terrain Brush / Chem Brush / Destruct Tool)
         let selected_terrain_info: Option<(EntityId, Vec<engine_terrain::BiomeLayer>)> =
             if !self.host.mode.is_playing() {
                 (*self.selected_entity).and_then(|sid| {
@@ -602,11 +718,58 @@ impl StudioTabViewer<'_> {
             } else {
                 None
             };
-        if let Some((_, ref biomes)) = selected_terrain_info {
-            ui.separator();
-            draw_terrain_brush_toolbar(ui, self.terrain_brush, biomes);
-        } else {
-            self.terrain_brush.end_stroke();
+        let is_playing = self.host.mode.is_playing();
+        match *self.viewport_tool_tab {
+            ViewportToolTab::SelectGizmo => {
+                // Keep quick Terrain Brush bar whenever a TerrainComp is selected in Edit mode
+                if let Some((_, ref biomes)) = selected_terrain_info {
+                    ui.separator();
+                    draw_terrain_brush_toolbar(ui, self.terrain_brush, biomes);
+                    if self.terrain_brush.is_active() {
+                        *self.viewport_tool_tab = ViewportToolTab::TerrainSculpt;
+                    }
+                } else {
+                    self.terrain_brush.end_stroke();
+                }
+            }
+            ViewportToolTab::TerrainSculpt => {
+                ui.separator();
+                if let Some((_, ref biomes)) = selected_terrain_info {
+                    draw_terrain_brush_toolbar(ui, self.terrain_brush, biomes);
+                } else {
+                    self.terrain_brush.end_stroke();
+                    ui.horizontal(|ui| {
+                        ui.strong("🏔 Terrain Brush:");
+                        if is_playing {
+                            ui.weak("Terrain sculpting is available in Edit mode.");
+                        } else {
+                            ui.weak("Select an active Terrain entity in Hierarchy to sculpt.");
+                        }
+                    });
+                }
+            }
+            ViewportToolTab::ChemBrush => {
+                self.terrain_brush.end_stroke();
+                ui.separator();
+                let has_chem = find_active_chemistry_entity(self.host.active_world()).is_some();
+                let chem_tb = draw_chem_brush_toolbar(
+                    ui,
+                    self.chem_brush,
+                    is_playing,
+                    has_chem,
+                    &mut self.out.commands,
+                );
+                if let Some(p) = chem_tb.export_heatmap {
+                    self.out.export_chem_heatmap = Some(p);
+                }
+            }
+            ViewportToolTab::DestructTool => {
+                self.terrain_brush.end_stroke();
+                self.chem_brush.end_stroke();
+                ui.separator();
+                let has_vox = has_active_destructible_entity(self.host.active_world());
+                draw_destruct_tool_toolbar(ui, self.destruct_tool, is_playing, has_vox);
+            }
         }
         ui.separator();
 
@@ -622,13 +785,24 @@ impl StudioTabViewer<'_> {
         self.out.viewport_hovered = resp.hovered();
 
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
-        let terrain_brush_active =
-            selected_terrain_info.is_some() && self.terrain_brush.is_active();
-        let allow_translate_drag = !self.host.mode.is_playing() && !terrain_brush_active;
+        let terrain_brush_active = selected_terrain_info.is_some()
+            && self.terrain_brush.is_active()
+            && matches!(
+                *self.viewport_tool_tab,
+                ViewportToolTab::SelectGizmo | ViewportToolTab::TerrainSculpt
+            );
+        let chem_brush_active =
+            *self.viewport_tool_tab == ViewportToolTab::ChemBrush && self.chem_brush.is_active();
+        let destruct_tool_active = *self.viewport_tool_tab == ViewportToolTab::DestructTool
+            && self.destruct_tool.is_active();
+        let allow_translate_drag = !is_playing
+            && !terrain_brush_active
+            && !chem_brush_active
+            && !destruct_tool_active;
         let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
         let eff_cam = self.host.effective_camera();
         let empty_preview = HashMap::new();
-        let preview_bones = if self.host.mode.is_playing() {
+        let preview_bones = if is_playing {
             &empty_preview
         } else {
             &self.host.edit_anim_preview_bones
@@ -646,25 +820,68 @@ impl StudioTabViewer<'_> {
             &mut self.out.commands,
         );
 
-        let brush_consumed = if let Some((tid, _)) = selected_terrain_info {
-            interact_and_draw_terrain_brush(
+        let brush_consumed = if terrain_brush_active {
+            if let Some((tid, _)) = selected_terrain_info {
+                interact_and_draw_terrain_brush(
+                    ui,
+                    resp.rect,
+                    &resp,
+                    &eff_cam,
+                    self.host.renderer.virtual_size(),
+                    &self.host.state.world,
+                    tid,
+                    self.terrain_brush,
+                    &mut self.out.commands,
+                )
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let chem_consumed = if chem_brush_active {
+            interact_and_draw_chem_brush(
                 ui,
                 resp.rect,
                 &resp,
                 &eff_cam,
                 self.host.renderer.virtual_size(),
-                &self.host.state.world,
-                tid,
-                self.terrain_brush,
+                self.host.active_world(),
+                is_playing,
+                self.chem_brush,
                 &mut self.out.commands,
             )
         } else {
+            self.chem_brush.end_stroke();
             false
         };
-        let pointer_consumed = gizmo_res.consumed_pointer || brush_consumed || terrain_brush_active;
+        let destruct_res = if destruct_tool_active {
+            interact_and_draw_destruct_tool(
+                ui,
+                resp.rect,
+                &resp,
+                &eff_cam,
+                self.host.renderer.virtual_size(),
+                self.host.active_world(),
+                is_playing,
+                self.destruct_tool,
+                &mut self.out.commands,
+            )
+        } else {
+            DestructInteractionOut::default()
+        };
+
+        // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
+        // DestructTool acts on click only so LMB drag continues orbiting smoothly!
+        let drag_consumed = gizmo_res.consumed_pointer
+            || brush_consumed
+            || terrain_brush_active
+            || chem_consumed
+            || chem_brush_active;
+        let click_consumed = drag_consumed || destruct_res.consumed_click;
 
         if !previewing_game_cam
-            && !pointer_consumed
+            && !drag_consumed
             && resp.dragged_by(egui::PointerButton::Primary)
         {
             let d = resp.drag_delta();
@@ -684,7 +901,7 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        if !pointer_consumed && resp.clicked_by(egui::PointerButton::Primary) {
+        if !click_consumed && resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let rel = pos - resp.rect.min;
                 let u = (rel.x / avail.x.max(1.0)).clamp(0.0, 1.0);
@@ -1056,6 +1273,101 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui.button("+ Watchtower").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 20;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::Watchtower {
+                        width: 10,
+                        height: 16,
+                        depth: 10,
+                    },
+                    0.20,
+                );
+                vox.outline_group_id = id_hint;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("Watchtower_{id_hint}"),
+                            tags: vec!["destructible".into(), "watchtower".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.0, 0.0],
+                                ..Default::default()
+                            },
+                            destructible_voxel: Some(vox),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ WoodenBridge").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 20;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::WoodenBridge {
+                        length: 18,
+                        width: 4,
+                        thickness: 2,
+                        pillar_height: 4,
+                    },
+                    0.20,
+                );
+                vox.outline_group_id = id_hint;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("WoodenBridge_{id_hint}"),
+                            tags: vec!["destructible".into(), "bridge".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.0, 2.2],
+                                ..Default::default()
+                            },
+                            destructible_voxel: Some(vox),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ OilBarrel").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 20;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::OilBarrel {
+                        radius_vox: 2,
+                        height: 6,
+                    },
+                    0.18,
+                );
+                vox.outline_group_id = id_hint;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("OilBarrel_{id_hint}"),
+                            tags: vec!["destructible".into(), "explosive".into()],
+                            transform: Transform {
+                                pos: [1.5, 0.0, 0.0],
+                                ..Default::default()
+                            },
+                            destructible_voxel: Some(vox),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Chemistry Field").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("ChemistryField_{id_hint}"),
+                            tags: vec!["chemistry".into(), "environment".into()],
+                            environment_field: Some(EnvironmentFieldComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             });
         });
 
@@ -1099,6 +1411,7 @@ impl StudioTabViewer<'_> {
                 ("GAS Arena", "gas_arena"),
                 ("Anim Showcase", "anim_showcase"),
                 ("Terrain Valley", "terrain_valley"),
+                ("+ Living World", "living_world"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -2134,7 +2447,32 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("📌 ");
         } else if c == "Terrain" {
             out.push_str("🏔 ");
+        } else if c == "PcgWorld" {
+            out.push_str("PCG ");
+        } else if c == "EnvironmentField" {
+            out.push_str("CHEM ");
+        } else if c == "DestructibleVoxel" {
+            out.push_str("VOX ");
         }
     }
     out.trim_end().to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::component_badges;
+
+    #[test]
+    fn hierarchy_component_badges_include_living_world_tags() {
+        let comps = vec![
+            "Transform".to_string(),
+            "PcgWorld".to_string(),
+            "EnvironmentField".to_string(),
+            "DestructibleVoxel".to_string(),
+        ];
+        let badges = component_badges(&comps);
+        assert!(badges.contains("PCG"));
+        assert!(badges.contains("CHEM"));
+        assert!(badges.contains("VOX"));
+    }
 }
