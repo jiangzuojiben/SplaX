@@ -4506,6 +4506,12 @@ impl EngineHost {
                 })?;
                 let grid = tc.materialize_grid();
                 let (w, h, rgba, min_h, max_h) = grid.export_heightmap_rgba8();
+                if let Some(parent) = req.out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| (-32000, format!("Failed to create output dir: {e}")))?;
+                    }
+                }
                 engine_render::observability::save_rgba8_png(&req.out, w, h, &rgba)
                     .map_err(|e| (-32000, e))?;
                 Ok(serde_json::json!({
@@ -4555,6 +4561,12 @@ impl EngineHost {
                     let (w, h, rgba) = render_heatmap_rgba8(cloned.ensure_grid());
                     (w, h, rgba, snap)
                 };
+                if let Some(parent) = req.out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| (-32000, format!("Failed to create output dir: {e}")))?;
+                    }
+                }
                 engine_render::observability::save_rgba8_png(&req.out, w, h, &rgba)
                     .map_err(|e| (-32000, e))?;
                 Ok(serde_json::json!({

@@ -1727,7 +1727,19 @@ fn apply_single_command(
             }
             if edit_persistent {
                 let targets: Vec<EntityId> = match entity {
-                    Some(id) => vec![id],
+                    Some(id) => {
+                        let e = state
+                            .world
+                            .hecs_entity(id)
+                            .ok_or_else(|| format!("Entity {} not found", id.0))?;
+                        if state.world.ecs.get::<&DestructibleVoxelComp>(e).is_err() {
+                            return Err(format!(
+                                "Entity {} has no DestructibleVoxelComp",
+                                id.0
+                            ));
+                        }
+                        vec![id]
+                    }
                     None => state
                         .world
                         .entity_ids()

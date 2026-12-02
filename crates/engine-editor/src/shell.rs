@@ -322,7 +322,12 @@ impl EditorShell {
             let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
             let resets_scene = matches!(
                 cmd,
-                EngineCommand::LoadPreset { .. } | EngineCommand::LoadSceneDoc { .. }
+                EngineCommand::LoadPreset { .. }
+                    | EngineCommand::LoadSceneDoc { .. }
+                    | EngineCommand::PcgCompileWorld {
+                        replace_world: true,
+                        ..
+                    }
             );
             let entering_play = matches!(
                 cmd,

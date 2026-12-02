@@ -566,8 +566,8 @@ pub fn living_world_preset_world() -> GameWorld {
                     continue;
                 }
                 let d_bridge = pt.distance(bridge_xz);
-                // Keep clear of bridge pillars (>= 1.55m) while staying close to the bridge showcase
-                if !(1.55..=3.20).contains(&d_bridge) {
+                // Keep clear of bridge pillars and FireballBlast (r=2.4m) while staying clearly visible near the bridge
+                if !(2.65..=4.20).contains(&d_bridge) {
                     continue;
                 }
                 let s = sample_at(pt.x, pt.y);
@@ -578,8 +578,8 @@ pub fn living_world_preset_world() -> GameWorld {
                 if !is_river_wet {
                     continue;
                 }
-                // Score prefers being close to ideal 1.9m from bridge and strongly wet
-                let score = -(d_bridge - 1.9).abs() + if s.is_underwater { 1.5 } else { 0.4 };
+                // Score prefers being close to ideal 3.0m downstream from bridge and strongly wet
+                let score = -(d_bridge - 3.0).abs() + if s.is_underwater { 1.8 } else { 0.4 };
                 if best.map(|(_, sc)| score > sc).unwrap_or(true) {
                     best = Some((pt, score));
                 }

@@ -58,6 +58,7 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
         200,
         None,
     );
+    host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("LuauRuntime scripts dir");
     let scripts_root = workspace_scripts_root();
     host.scripts = LuauRuntime::new(&scripts_root).expect("workspace scripts root");
     host.scripts.register_cue_handler_module("cues/combat_cues");
@@ -196,28 +197,8 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
         host.mpm.rigid_body_count()
     );
 
-    // 4. Activate `GA.FrostNova` targeting `RiverTargetSlime` in the river -> increases `frozen_cells`
-    host.execute_command(
-        &gpu.device,
-        &gpu.queue,
-        CommandSource::Cli,
-        EngineCommand::GasActivateAbility {
-            entity: hero_id,
-            ability_id: "GA.FrostNova".into(),
-            target: Some(slime_id),
-        },
-        None,
-    )
-    .expect("activate GA.FrostNova");
-    host.step_sim(10, Some(1.0 / 60.0));
-    let chem_after_frost = query_chem(&mut host);
-
-    let frozen_after_frost = chem_after_frost["frozen_cells"].as_u64().unwrap_or(0);
-    assert!(
-        frozen_after_frost > frozen_before_frost,
-        "GA.FrostNova must freeze river cells: before={frozen_before_frost}, after={frozen_after_frost} ({chem_after_frost})"
-    );
-
+    // 4. Activate `GA.ChainLightning` while `RiverTargetSlime` stands in the liquid wet river
+    //    -> increases `charged_cells` & deals 2x wet-conductive shock damage (-36)!
     let slime_hp_before_lightning = host
         .play_world
         .as_ref()
@@ -231,7 +212,6 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
         .get_current("Health")
         .unwrap();
 
-    // 5. Activate `GA.ChainLightning` targeting `RiverTargetSlime` -> increases `charged_cells` & deals shock damage!
     host.execute_command(
         &gpu.device,
         &gpu.queue,
@@ -268,6 +248,28 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
     assert!(
         slime_hp_after_lightning <= slime_hp_before_lightning - 35.0,
         "GA.ChainLightning on wet RiverTargetSlime must deal 2x shock damage (-36): before={slime_hp_before_lightning}, after={slime_hp_after_lightning}"
+    );
+
+    // 5. Activate `GA.FrostNova` targeting `RiverTargetSlime` in the river -> increases `frozen_cells`
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::GasActivateAbility {
+            entity: hero_id,
+            ability_id: "GA.FrostNova".into(),
+            target: Some(slime_id),
+        },
+        None,
+    )
+    .expect("activate GA.FrostNova");
+    host.step_sim(10, Some(1.0 / 60.0));
+    let chem_after_frost = query_chem(&mut host);
+
+    let frozen_after_frost = chem_after_frost["frozen_cells"].as_u64().unwrap_or(0);
+    assert!(
+        frozen_after_frost > frozen_before_frost,
+        "GA.FrostNova must freeze river cells: before={frozen_before_frost}, after={frozen_after_frost} ({chem_after_frost})"
     );
 
     // Verify ZERO Luau runtime errors across all 3 elemental abilities
@@ -359,4 +361,413 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
         (slime_base_hp - 150.0).abs() < 1e-4 && (slime_curr_hp - 150.0).abs() < 1e-4,
         "Stop must restore RiverTargetSlime Health to 150.0 (base={slime_base_hp}, curr={slime_curr_hp})"
     );
+}
+
+#[test]
+fn living_world_chain_lightning_dry_vs_wet_damage_parity() {
+    use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
+    use engine_ecs::components::Transform;
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_gas::{AbilityDef, AbilitySystemComp, GameplayTag};
+
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let mut host = EngineHost::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        200,
+        None,
+    );
+    host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("LuauRuntime scripts dir");
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(EntityBlueprint {
+        name: "DryChemField".into(),
+        environment_field: Some(EnvironmentFieldComp::new(EnvironmentFieldConfig {
+            grid_x: 16,
+            grid_z: 16,
+            cell_size: 1.0,
+            ..Default::default()
+        })),
+        ..EntityBlueprint::default()
+    });
+    let mut caster_asc = AbilitySystemComp::default();
+    caster_asc.attributes.define("Health", 200.0, None);
+    caster_asc.grant_ability(AbilityDef {
+        id: "GA.ChainLightning".into(),
+        script_module: Some("abilities/chain_lightning".into()),
+        input_key: Some("3".into()),
+        ability_tags: vec![GameplayTag::new("Ability.Elemental.ChainLightning")],
+        ..Default::default()
+    });
+    let caster_id = world.spawn_blueprint(EntityBlueprint {
+        name: "DryCaster".into(),
+        transform: Transform {
+            pos: [0.0, 0.0, 0.0],
+            ..Transform::default()
+        },
+        ability_system: Some(caster_asc),
+        ..EntityBlueprint::default()
+    });
+    let mut dry_target_asc = AbilitySystemComp::default();
+    dry_target_asc.attributes.define("Health", 100.0, None);
+    let target_id = world.spawn_blueprint(EntityBlueprint {
+        name: "DryDummy".into(),
+        transform: Transform {
+            pos: [2.0, 0.0, 0.0],
+            ..Transform::default()
+        },
+        ability_system: Some(dry_target_asc),
+        ..EntityBlueprint::default()
+    });
+    world.rebuild_children_and_transforms();
+
+    host.state.world = world;
+    host.state.dirty.full_asset_rebuild = true;
+    let _ = host.handle_rpc(
+        &gpu.device,
+        &gpu.queue,
+        "engine.query",
+        serde_json::to_value(EngineQuery::RuntimeMetrics).unwrap(),
+    );
+
+    host.enter_play();
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::GasActivateAbility {
+            entity: caster_id,
+            ability_id: "GA.ChainLightning".into(),
+            target: Some(target_id),
+        },
+        None,
+    )
+    .expect("activate GA.ChainLightning on dry target");
+    host.step_sim(2, Some(1.0 / 60.0));
+    let _ = host.handle_rpc(
+        &gpu.device,
+        &gpu.queue,
+        "engine.query",
+        serde_json::to_value(EngineQuery::RuntimeMetrics).unwrap(),
+    );
+
+    let dry_hp = host
+        .play_world
+        .as_ref()
+        .unwrap()
+        .ecs
+        .get::<&AbilitySystemComp>(host.play_world.as_ref().unwrap().hecs_entity(target_id).unwrap())
+        .unwrap()
+        .attributes
+        .get_current("Health")
+        .unwrap();
+    assert!(
+        (dry_hp - 82.0).abs() < 0.5,
+        "Dry uncharged target must take 1x shock damage (-18 -> 82 HP), got {dry_hp}"
+    );
+    host.stop_play();
+}
+
+/// Manual visual-verification capture harness (invoked via `-- --ignored --nocapture`)
+/// that renders all 4 live Play-mode Living World showcase PNGs through the real GPU
+/// `SplatRenderer` + `GpuChemistrySurface` + `MpmSolver` + `LuauRuntime` pipeline.
+#[test]
+#[ignore]
+fn living_world_capture_visual_showcase_pngs() {
+    use engine_chemistry::ElementKind;
+
+    let out_dir = std::env::var("CODECLAW_SHOWCASE_OUT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let _ = std::fs::create_dir_all(&out_dir);
+
+    let gpu = GpuContext::new_headless().expect("headless GPU");
+    let new_host = || {
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            960,
+            600,
+            None,
+        );
+        host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("scripts");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "living_world".into(),
+            },
+            None,
+        )
+        .expect("load living_world");
+        host.state.settings.apply_hd2d_pbr_preset();
+        host.state.settings.pixel_scale = 3;
+        host.preview_game_camera = true;
+        host.adopt_primary_camera();
+        host
+    };
+
+    let render_shot = |host: &mut EngineHost, filename: &str| {
+        let out = out_dir.join(filename);
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": out, "scale": 3 }),
+        )
+        .unwrap_or_else(|e| panic!("render_shot {filename} failed: {e:?}"));
+    };
+
+    // ── Shot 1: Fire & Wildfire Chemistry (`living_world_fire_chemistry.png`) ──
+    {
+        let mut host = new_host();
+        let ents = host.state.world.list_entities(None);
+        let hero_id = ents.iter().find(|e| e.name == "Elementalist").unwrap().id;
+        let bridge_id = ents.iter().find(|e| e.name.contains("Bridge")).unwrap().id;
+        let bridge_pos = host
+            .state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(host.state.world.hecs_entity(bridge_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+
+        host.enter_play();
+        host.step_sim(2, Some(1.0 / 60.0));
+        // Spread wildfire across the bridge & forested hillside so fire & scorched char show vividly
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasActivateAbility {
+                entity: hero_id,
+                ability_id: "GA.FireballBlast".into(),
+                target: Some(bridge_id),
+            },
+            None,
+        )
+        .expect("GA.FireballBlast");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [bridge_pos.x - 1.5, bridge_pos.z + 1.2],
+                radius: 2.8,
+                element: ElementKind::Fire,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("wildfire bank");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [1.5, 2.2],
+                radius: 2.6,
+                element: ElementKind::Fire,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("wildfire hillside");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryStep {
+                steps: 14,
+                dt: Some(1.0 / 20.0),
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("step wildfire");
+        host.step_sim(4, Some(1.0 / 60.0));
+        render_shot(&mut host, "living_world_fire_chemistry.png");
+    }
+
+    // ── Shot 2: Frost River + Chain Lightning + Composite Heatmap ──
+    {
+        let mut host = new_host();
+        let ents = host.state.world.list_entities(None);
+        let hero_id = ents.iter().find(|e| e.name == "Elementalist").unwrap().id;
+        let slime_id = ents.iter().find(|e| e.name == "RiverTargetSlime").unwrap().id;
+        let slime_pos = host
+            .state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(host.state.world.hecs_entity(slime_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+
+        host.enter_play();
+        host.step_sim(2, Some(1.0 / 60.0));
+        // Freeze the central/upstream river basin with Frost Nova, then arc Chain Lightning along the wet downstream channel!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasActivateAbility {
+                entity: hero_id,
+                ability_id: "GA.FrostNova".into(),
+                target: Some(slime_id),
+            },
+            None,
+        )
+        .expect("GA.FrostNova");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [slime_pos.x - 1.2, slime_pos.z + 1.8],
+                radius: 3.4,
+                element: ElementKind::Frost,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("extra frost");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryStep {
+                steps: 6,
+                dt: Some(1.0 / 20.0),
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("step frost");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasActivateAbility {
+                entity: hero_id,
+                ability_id: "GA.ChainLightning".into(),
+                target: Some(slime_id),
+            },
+            None,
+        )
+        .expect("GA.ChainLightning");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [slime_pos.x + 1.6, slime_pos.z - 1.0],
+                radius: 3.0,
+                element: ElementKind::Electricity,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("river lightning");
+        host.step_sim(3, Some(1.0 / 60.0));
+        render_shot(&mut host, "living_world_frost_lightning.png");
+
+        // Also inject a wildfire patch on the far hillside so the diagnostic heatmap shows ALL elemental layers simultaneously!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [2.4, 2.8],
+                radius: 2.6,
+                element: ElementKind::Fire,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("heatmap wildfire");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryStep {
+                steps: 8,
+                dt: Some(1.0 / 20.0),
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("step composite heatmap");
+        let heatmap_out = out_dir.join("living_world_chem_heatmap.png");
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.chem_export_heatmap",
+            serde_json::json!({ "out": heatmap_out }),
+        )
+        .expect("export composite chemistry heatmap");
+    }
+
+    // ── Shot 3: Watchtower Pillar Collapse + Tumbling MPM Rigid Debris (`living_world_voxel_collapse.png`) ──
+    {
+        let mut host = new_host();
+        let ents = host.state.world.list_entities(None);
+        let towers: Vec<_> = ents
+            .iter()
+            .filter(|e| e.name.contains("Watchtower"))
+            .collect();
+        assert!(!towers.is_empty(), "need Watchtower for collapse capture");
+
+        host.enter_play();
+        host.step_sim(2, Some(1.0 / 60.0));
+        // Blast the base pillars of BOTH watchtowers so upper stonework dramatically fractures & tumbles!
+        for tw in towers {
+            let pos = host
+                .state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(host.state.world.hecs_entity(tw.id).unwrap())
+                .unwrap()
+                .0
+                .w_axis
+                .truncate();
+            host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Cli,
+                EngineCommand::DestructBlast {
+                    entity: Some(tw.id),
+                    world_center: [pos.x, pos.y + 0.65, pos.z],
+                    radius: 2.1,
+                    power: 9.0,
+                    edit_persistent: false,
+                },
+                None,
+            )
+            .expect("blast watchtower pillars");
+        }
+        // Step 22 frames so detached upper towers visibly tip, break apart, and tumble under MPM gravity!
+        host.step_sim(22, Some(1.0 / 60.0));
+        render_shot(&mut host, "living_world_voxel_collapse.png");
+    }
 }

@@ -360,24 +360,24 @@ impl PcgWorldRecipe {
             chunk_size: 16,
             nodes: vec![
                 PcgNode::BaseRelief {
-                    amplitude: 2.2,
-                    frequency: 0.15,
+                    amplitude: 3.4,
+                    frequency: 0.14,
                     octaves: 5,
-                    ridge_weight: 0.42,
-                    terrace_steps: Some(10),
-                    island_falloff: 0.22,
+                    ridge_weight: 0.52,
+                    terrace_steps: Some(12),
+                    island_falloff: 0.04,
                 },
                 PcgNode::Erosion {
-                    iterations: 6,
-                    thermal_talus: 0.16,
-                    hydraulic_strength: 0.30,
+                    iterations: 5,
+                    thermal_talus: 0.18,
+                    hydraulic_strength: 0.24,
                 },
                 PcgNode::WatershedRiver {
                     source_count: 2,
                     min_length: 10,
-                    width: 0.48,
-                    falloff: 0.65,
-                    depth: 0.55,
+                    width: 0.54,
+                    falloff: 0.72,
+                    depth: 0.88,
                     flow_speed: 2.2,
                 },
                 PcgNode::RoadSpline {
@@ -388,7 +388,7 @@ impl PcgWorldRecipe {
                 },
                 PcgNode::ClimateAndBiomes {
                     climate: ClimateConfig::default(),
-                    water_level: Some(-0.22),
+                    water_level: Some(-0.88),
                 },
                 PcgNode::LandmarkGrammar {
                     rules: vec![

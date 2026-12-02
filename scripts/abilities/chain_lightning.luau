@@ -63,9 +63,6 @@ function Ability.on_activate(ctx)
     local pre_moisture = ctx.chem.get_moisture(tx, tz)
     local pre_charge = ctx.chem.get_charge(tx, tz)
 
-    -- Inject high-voltage electrical arc across the wet river channel
-    ctx.chem.inject(tx, tz, "electricity", 3.2, 1.0)
-
     local arc_pos = { tx, ty + 0.45, tz }
     ctx.physics.apply_impulse(arc_pos, { 0.0, 4.2, 0.0 }, 2.4)
 
@@ -122,6 +119,10 @@ function Ability.on_activate(ctx)
             })
         end
     end
+
+    -- Inject high-voltage electrical arc into the environment chemistry field AFTER evaluating
+    -- pre-existing conductivity so dry targets do not self-amplify from this same cast!
+    ctx.chem.inject(tx, tz, "electricity", 3.2, 1.0)
 
     ctx.cue("Cue.Vfx.ChainLightning", {
         pos = arc_pos,

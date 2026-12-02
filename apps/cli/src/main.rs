@@ -5586,6 +5586,27 @@ mod tests {
             initial_solids
         );
 
+        // Offline `destruct blast` must reject missing / non-destructible `--entity` with exit code 3 (`not_found`)
+        let bad_blast_cli = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "blast",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--entity",
+            "999999",
+            "--x",
+            "0",
+            "--y",
+            "0",
+            "--z",
+            "0",
+        ])
+        .unwrap();
+        let bad_err = dispatch_offline(&bad_blast_cli)
+            .expect_err("invalid --entity on destruct blast must fail");
+        assert_eq!(bad_err.code, 3, "invalid entity must return exit code 3 (not_found)");
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }
