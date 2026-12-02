@@ -5,6 +5,7 @@ members = [
     "crates/engine-splat",
     "crates/engine-terrain",
     "crates/engine-pcg",
+    "crates/engine-chemistry",
     "crates/engine-anim",
     "crates/engine-gas",
     "crates/engine-ecs",
@@ -68,6 +69,7 @@ engine-core = { path = "crates/engine-core" }
 engine-splat = { path = "crates/engine-splat" }
 engine-terrain = { path = "crates/engine-terrain" }
 engine-pcg = { path = "crates/engine-pcg" }
+engine-chemistry = { path = "crates/engine-chemistry" }
 engine-anim = { path = "crates/engine-anim" }
 engine-gas = { path = "crates/engine-gas" }
 engine-ecs = { path = "crates/engine-ecs" }
