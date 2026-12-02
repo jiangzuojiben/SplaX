@@ -36,10 +36,19 @@ export type GameplayEffectSpec = {
     cues: { string }?,
 }
 
+export type GameplayEventTable = {
+    tag: string,
+    instigator: number,
+    target: number,
+    magnitude: number,
+    payload: any,
+}
+
 export type AbilityTaskApi = {
     wait_delay: (seconds: number) -> (),
     wait_next_tick: () -> (),
-    wait_event: (tag: string) -> { [string]: any }?,
+    wait_event: (tag: string) -> GameplayEventTable?,
+    wait_anim_notify: (tag: string) -> GameplayEventTable?,
     wait_tag_added: (target_id: number, tag: string) -> (),
     wait_tag_removed: (target_id: number, tag: string) -> (),
 }
@@ -80,6 +89,55 @@ export type InputApi = {
     just_pressed: (key: string) -> boolean,
 }
 
+export type AnimLayerOptions = {
+    mask: { string }?,
+    mode: "override" | "additive"?,
+    blend_in: number?,
+    blend_out: number?,
+    looping: boolean?,
+}
+
+export type AnimApi = {
+    play: (clip_or_state: string, crossfade: number?, entity_id: number?) -> (),
+    play_layer: (layer_name: string, clip_name: string, opts: AnimLayerOptions?, entity_id: number?) -> (),
+    stop_layer: (layer_name: string, entity_id: number?) -> (),
+    set_float: (param: string, value: number, entity_id: number?) -> (),
+    set_bool: (param: string, value: boolean, entity_id: number?) -> (),
+    set_int: (param: string, value: number, entity_id: number?) -> (),
+    set_trigger: (param: string, entity_id: number?) -> (),
+    set_ik_target: (ik_name: string, target_world: Vec3, weight: number?, enabled: boolean?, entity_id: number?) -> (),
+    set_quantize_fps: (fps: number?, entity_id: number?) -> (),
+    squash_stretch: (scale_y: number, duration: number?, entity_id: number?) -> (),
+    get_state: (entity_id: number?) -> string?,
+    get_time: (entity_id: number?) -> number?,
+}
+
+export type Vec3Table = { [number]: number, x: number, y: number, z: number }
+export type FlowVec2 = { [number]: number, x: number, z: number }
+
+export type TerrainSample = {
+    pos: Vec3,
+    height: number,
+    normal: Vec3,
+    slope_deg: number,
+    biome_id: number,
+    biome_name: string,
+    water_depth: number,
+    is_underwater: boolean,
+    flow: { number },
+}
+
+export type TerrainApi = {
+    get_height: (x: number, z: number) -> number?,
+    get_normal: (x: number, z: number) -> Vec3Table?,
+    get_biome: (x: number, z: number) -> string?,
+    is_underwater: (x: number, z: number) -> boolean,
+    get_flow: (x: number, z: number) -> FlowVec2,
+    sample: (x: number, z: number) -> TerrainSample?,
+    stamp_crater: (x: number, z: number, radius: number, depth: number) -> (),
+    add_trail: (x: number, z: number, channel: ("print" | "press" | "ripple")?, radius: number?, strength: number?) -> (),
+}
+
 export type ScriptContext = {
     owner: number,
     target: number?,
@@ -89,6 +147,8 @@ export type ScriptContext = {
     world: WorldApi,
     physics: PhysicsApi,
     gas: GasApi,
+    anim: AnimApi,
+    terrain: TerrainApi,
     input: InputApi,
     log: (msg: string) -> (),
     warn: (msg: string) -> (),

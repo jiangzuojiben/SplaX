@@ -3,6 +3,7 @@ use engine_core::camera::OrbitCamera;
 use engine_core::render_settings::RenderSettings;
 use engine_ecs::components::MpmBodyComp;
 use engine_scene::scene_doc::SceneDoc;
+use engine_terrain::TerrainComp;
 use schemars::schema_for;
 
 /// Dump machine-readable JSON Schema for agent self-discovery (`claw schema dump`).
@@ -14,6 +15,7 @@ pub fn dump_schema(target: &str) -> serde_json::Value {
         "settings" | "style" => serde_json::to_value(schema_for!(RenderSettings)).unwrap(),
         "camera" => serde_json::to_value(schema_for!(OrbitCamera)).unwrap(),
         "mpm" | "physics" => serde_json::to_value(schema_for!(MpmBodyComp)).unwrap(),
+        "terrain" => serde_json::to_value(schema_for!(TerrainComp)).unwrap(),
         _ => serde_json::json!({
             "commands": schema_for!(EngineCommand),
             "queries": schema_for!(EngineQuery),
@@ -21,6 +23,7 @@ pub fn dump_schema(target: &str) -> serde_json::Value {
             "settings": schema_for!(RenderSettings),
             "camera": schema_for!(OrbitCamera),
             "mpm_body": schema_for!(MpmBodyComp),
+            "terrain": schema_for!(TerrainComp),
         }),
     }
 }
@@ -31,7 +34,7 @@ mod tests {
 
     #[test]
     fn schema_dump_produces_valid_json_objects() {
-        for target in ["commands", "queries", "scene", "settings", "camera", "mpm", "all"] {
+        for target in ["commands", "queries", "scene", "settings", "camera", "mpm", "terrain", "all"] {
             let v = dump_schema(target);
             assert!(v.is_object(), "schema for {target} should be object");
         }

@@ -1,3 +1,4 @@
+use engine_anim::SkeletonComp;
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
@@ -8,6 +9,7 @@ use engine_ecs::components::{
 use engine_ecs::world::{EntityPatch, GameWorld};
 use engine_splat::sdf::CsgOp;
 use glam::{Mat4, Vec3};
+use std::collections::HashMap;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum GizmoVisibility {
@@ -75,6 +77,7 @@ impl GizmoSystem {
         selected: Option<EntityId>,
         allow_translate_drag: bool,
         skip_camera_entity: Option<EntityId>,
+        edit_preview_bones: &HashMap<EntityId, Vec<Mat4>>,
         commands_out: &mut Vec<(EngineCommand, Option<String>)>,
     ) -> GizmoFrameResult {
         if self.visibility == GizmoVisibility::Off {
@@ -181,6 +184,22 @@ impl GizmoSystem {
                     && (is_sel || self.visibility == GizmoVisibility::All)
                 {
                     draw_camera_frustum_gizmo(&painter, &proj, global, &cc, is_sel, active);
+                }
+            }
+
+            // SkeletonComp: 3D bone hierarchy lines, spring highlights, socket diamonds & IK crosshairs
+            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
+                if sk.show_gizmos && (is_sel || self.visibility == GizmoVisibility::All) {
+                    let preview_override = edit_preview_bones.get(&id).map(|v| v.as_slice());
+                    draw_skeleton_gizmo(
+                        &painter,
+                        &proj,
+                        global,
+                        &sk,
+                        preview_override,
+                        is_sel,
+                        active,
+                    );
                 }
             }
         }
@@ -364,6 +383,9 @@ struct Projector<'a> {
 
 impl Projector<'_> {
     fn project(&self, world_pos: Vec3) -> Option<egui::Pos2> {
+        if !world_pos.is_finite() {
+            return None;
+        }
         let (uv, _) = self
             .camera
             .world_to_screen_uv(world_pos, self.virt_w, self.virt_h)?;
@@ -764,6 +786,156 @@ fn draw_camera_frustum_gizmo(
     let top_tip = unscaled.transform_point3(Vec3::new(0.0, fh + fh * 0.35, -far_d));
     proj.line(painter, top_l, top_tip, stroke);
     proj.line(painter, top_r, top_tip, stroke);
+}
+
+fn draw_skeleton_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    sk: &SkeletonComp,
+    preview_bones: Option<&[Mat4]>,
+    selected: bool,
+    active: bool,
+) {
+    let bone_count = sk.rig.bones.len();
+    if bone_count == 0 {
+        return;
+    }
+
+    // Resolve world-space bone matrices without mutating ECS:
+    // Priority: Edit scrub preview override -> live Play world_bones -> fresh rest-pose bind matrices.
+    let owned_fallback;
+    let world_bones: &[Mat4] = if let Some(pb) = preview_bones {
+        if pb.len() == bone_count {
+            pb
+        } else {
+            let mut tmp = sk.clone();
+            tmp.refresh_rest_world_bones(global);
+            owned_fallback = tmp.world_bones;
+            &owned_fallback
+        }
+    } else if active && sk.world_bones.len() == bone_count && sk.runtime_initialized {
+        &sk.world_bones
+    } else {
+        let mut tmp = sk.clone();
+        tmp.refresh_rest_world_bones(global);
+        owned_fallback = tmp.world_bones;
+        &owned_fallback
+    };
+
+    let alpha = if !active {
+        70
+    } else if selected {
+        245
+    } else {
+        145
+    };
+    let bone_col = if selected {
+        egui::Color32::from_rgba_unmultiplied(90, 235, 255, alpha)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(110, 195, 230, alpha)
+    };
+    let spring_col = egui::Color32::from_rgba_unmultiplied(235, 115, 255, alpha);
+    let joint_col = if selected {
+        egui::Color32::from_rgba_unmultiplied(255, 220, 85, alpha)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(185, 225, 245, alpha)
+    };
+    let socket_col = egui::Color32::from_rgba_unmultiplied(95, 245, 145, alpha);
+    let ik_col = egui::Color32::from_rgba_unmultiplied(255, 160, 65, alpha);
+
+    // 1. Draw parent -> child bone segments
+    for (i, bone) in sk.rig.bones.iter().enumerate() {
+        let p_cur = world_bones[i].transform_point3(Vec3::ZERO);
+        if let Some(pi) = bone.parent {
+            if let Some(parent_mat) = world_bones.get(pi) {
+                let p_par = parent_mat.transform_point3(Vec3::ZERO);
+                let col = if bone.spring.is_some() {
+                    spring_col
+                } else {
+                    bone_col
+                };
+                let width = if selected { 2.0 } else { 1.25 };
+                proj.line(painter, p_par, p_cur, egui::Stroke::new(width, col));
+            }
+        }
+        // Joint node dot
+        if let Some(j2) = proj.project(p_cur) {
+            let r = if bone.parent.is_none() {
+                if selected { 4.8 } else { 3.5 }
+            } else if selected {
+                3.4
+            } else {
+                2.4
+            };
+            let fill = if bone.spring.is_some() {
+                spring_col
+            } else {
+                joint_col
+            };
+            painter.circle_filled(j2, r, fill);
+        }
+    }
+
+    // 2. Draw named sockets as green diamonds (+ label when selected)
+    for sock in &sk.rig.sockets {
+        if let Some(m) = sk.rig.resolve_bone_or_socket_world(&sock.name, world_bones) {
+            let sp = m.transform_point3(Vec3::ZERO);
+            if let Some(s2) = proj.project(sp) {
+                let r = if selected { 5.0 } else { 3.5 };
+                let pts = vec![
+                    egui::pos2(s2.x, s2.y - r),
+                    egui::pos2(s2.x + r, s2.y),
+                    egui::pos2(s2.x, s2.y + r),
+                    egui::pos2(s2.x - r, s2.y),
+                ];
+                painter.add(egui::Shape::convex_polygon(
+                    pts,
+                    socket_col,
+                    egui::Stroke::new(1.0, egui::Color32::from_rgb(15, 25, 20)),
+                ));
+                if selected {
+                    painter.text(
+                        s2 + egui::vec2(6.0, -5.0),
+                        egui::Align2::LEFT_CENTER,
+                        &sock.name,
+                        egui::FontId::proportional(10.0),
+                        socket_col,
+                    );
+                }
+            }
+        }
+    }
+
+    // 3. Draw enabled Two-Bone IK target crosshairs (and optional pole vector guide)
+    for ik in &sk.ik_targets {
+        if !ik.enabled || !ik.weight.is_finite() || ik.weight <= 1e-4 {
+            continue;
+        }
+        let target = Vec3::from(ik.target_world);
+        if let Some(t2) = proj.project(target) {
+            let r = 6.0;
+            let stroke = egui::Stroke::new(1.6, ik_col);
+            painter.line_segment([egui::pos2(t2.x - r, t2.y), egui::pos2(t2.x + r, t2.y)], stroke);
+            painter.line_segment([egui::pos2(t2.x, t2.y - r), egui::pos2(t2.x, t2.y + r)], stroke);
+            painter.circle_stroke(t2, r * 0.7, stroke);
+            if selected {
+                painter.text(
+                    t2 + egui::vec2(7.0, -6.0),
+                    egui::Align2::LEFT_CENTER,
+                    format!("IK:{}", ik.name),
+                    egui::FontId::proportional(10.0),
+                    ik_col,
+                );
+            }
+        }
+        if let Some(pole) = ik.pole_world {
+            let p3 = Vec3::from(pole);
+            if let Some(p2) = proj.project(p3) {
+                painter.circle_stroke(p2, 3.5, egui::Stroke::new(1.1, ik_col));
+            }
+        }
+    }
 }
 
 fn pointer_ray(camera: &OrbitCamera, rect: egui::Rect, pos: egui::Pos2) -> (Vec3, Vec3) {

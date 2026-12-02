@@ -6,6 +6,8 @@ edition.workspace = true
 [dependencies]
 engine-core.workspace = true
 engine-splat.workspace = true
+engine-terrain.workspace = true
+engine-anim.workspace = true
 engine-gas.workspace = true
 hecs.workspace = true
 glam.workspace = true

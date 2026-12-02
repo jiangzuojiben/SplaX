@@ -1523,6 +1523,43 @@ impl LuauRuntime {
         cmds
     }
 
+    /// Immediately dispatch a single `GameplayCueEvent` (e.g. triggered by an `AnimNotifyEvent`
+    /// during `AnimationStage`) to all registered Luau cue handler modules and flush resulting commands.
+    pub fn dispatch_gameplay_cue(
+        &mut self,
+        world: &mut GameWorld,
+        cue: GameplayCueEvent,
+        sim_time: f32,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        out.cues.push(cue.clone());
+        let empty_keys = HashSet::new();
+        let handlers = self.cue_handler_modules.clone();
+        for module_path in handlers {
+            let cmds = self.invoke_cue_handler(
+                world,
+                &module_path,
+                &cue,
+                0.0,
+                sim_time,
+                &empty_keys,
+                &empty_keys,
+                &mut out,
+            );
+            self.flush_commands(
+                world,
+                cmds,
+                0.0,
+                sim_time,
+                &empty_keys,
+                &empty_keys,
+                &mut out,
+                0,
+            );
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn flush_commands(
         &mut self,
@@ -1851,6 +1888,156 @@ impl LuauRuntime {
                 ScriptCommand::EmitGameplayCue { cue } => {
                     self.pending_cues.push(cue);
                 }
+                ScriptCommand::AnimPlay {
+                    entity,
+                    clip_or_state,
+                    crossfade,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            if let Err(err) = ap.play(&clip_or_state, crossfade) {
+                                let msg = format!("ctx.anim.play('{clip_or_state}') on #{} failed: {err}", entity.0);
+                                self.push_log(ScriptLogLevel::Warn, "anim", msg.clone());
+                                out.logs.push(ScriptLogEntry {
+                                    level: ScriptLogLevel::Warn,
+                                    source: "anim".to_string(),
+                                    message: msg,
+                                });
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimPlayLayer {
+                    entity,
+                    layer_name,
+                    clip_name,
+                    mask,
+                    mode,
+                    blend_in,
+                    blend_out,
+                    looping,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            if let Err(err) = ap.play_layer(
+                                &layer_name,
+                                &clip_name,
+                                mask,
+                                mode,
+                                blend_in,
+                                blend_out,
+                                looping,
+                            ) {
+                                let msg = format!("ctx.anim.play_layer('{layer_name}', '{clip_name}') on #{} failed: {err}", entity.0);
+                                self.push_log(ScriptLogLevel::Warn, "anim", msg.clone());
+                                out.logs.push(ScriptLogEntry {
+                                    level: ScriptLogLevel::Warn,
+                                    source: "anim".to_string(),
+                                    message: msg,
+                                });
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimStopLayer { entity, layer_name } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            ap.stop_layer(&layer_name);
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetParam {
+                    entity,
+                    param,
+                    value,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            match value {
+                                engine_anim::AnimParamValue::Float(v) => ap.set_float(param, v),
+                                engine_anim::AnimParamValue::Bool(v) => ap.set_bool(param, v),
+                                engine_anim::AnimParamValue::Int(v) => ap.set_int(param, v),
+                                engine_anim::AnimParamValue::Trigger(true) => ap.set_trigger(param),
+                                engine_anim::AnimParamValue::Trigger(false) => {
+                                    ap.ensure_runtime_init();
+                                    ap.params.insert(param, engine_anim::AnimParamValue::Trigger(false));
+                                }
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetIkTarget {
+                    entity,
+                    ik_name,
+                    target_world,
+                    weight,
+                    enabled,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut engine_ecs::components::SkeletonComp>(e) {
+                            if let Some(ik) = sk
+                                .ik_targets
+                                .iter_mut()
+                                .find(|t| t.name.eq_ignore_ascii_case(&ik_name))
+                            {
+                                ik.target_world = target_world;
+                                if let Some(w) = weight {
+                                    ik.weight = w;
+                                }
+                                if let Some(en) = enabled {
+                                    ik.enabled = en;
+                                }
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimSetQuantizeFps { entity, fps } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            ap.quantize_fps = fps;
+                        }
+                    }
+                }
+                ScriptCommand::AnimSquashStretch {
+                    entity,
+                    scale_y,
+                    duration,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                            ap.trigger_squash_stretch(scale_y, duration);
+                        }
+                    }
+                }
+                ScriptCommand::TerrainStampCrater {
+                    x,
+                    z,
+                    radius,
+                    depth,
+                } => {
+                    if x.is_finite()
+                        && z.is_finite()
+                        && radius.is_finite()
+                        && radius > 0.0
+                        && depth.is_finite()
+                        && depth > 0.0
+                    {
+                        // Apply crater directly onto `world` (Play snapshot!) so same-tick
+                        // `on_tick` / sibling scripts / subsequent ticks observe the crater!
+                        if stamp_world_terrain_crater_cpu(world, x, z, radius, depth) {
+                            out.terrain_craters.push(([x, z], radius, depth));
+                        }
+                    }
+                }
+                ScriptCommand::TerrainAddTrail {
+                    x,
+                    z,
+                    channel,
+                    radius,
+                    strength,
+                } => {
+                    out.terrain_trails.push(([x, z], channel, radius, strength));
+                }
             }
         }
         if transform_dirty {
@@ -2005,4 +2192,226 @@ fn read_script_file(root: &Path, norm_name: &str) -> Option<String> {
         }
     }
     None
+}
+
+/// Apply a Play-mode crater directly onto the matching `TerrainComp` in `world` (`play_world`)
+/// so all subsequent callbacks/scripts/ticks in the same step observe the updated heightfield.
+fn stamp_world_terrain_crater_cpu(
+    world: &mut GameWorld,
+    world_x: f32,
+    world_z: f32,
+    radius: f32,
+    depth: f32,
+) -> bool {
+    use engine_ecs::components::{GlobalTransform, TerrainComp};
+    use glam::{Mat4, Vec3};
+
+    let mut best: Option<(EntityId, f32, f32, Mat4)> = None;
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let s = tc.sample_world(global, world_x, world_z);
+        let horiz = (world_x - s.pos[0]).hypot(world_z - s.pos[2]);
+        if horiz <= 1e-3 {
+            best = Some((id, horiz, s.pos[1], global));
+            break;
+        }
+        if best.map(|(_, d, _, _)| horiz < d).unwrap_or(true) {
+            best = Some((id, horiz, s.pos[1], global));
+        }
+    }
+    let Some((tid, _, surface_y, global)) = best else {
+        return false;
+    };
+    let Some(e) = world.hecs_entity(tid) else {
+        return false;
+    };
+    let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+        global.inverse()
+    } else {
+        Mat4::IDENTITY
+    };
+    let lp = inv.transform_point3(Vec3::new(world_x, surface_y, world_z));
+    let sx = global.x_axis.truncate().length().max(1e-3);
+    let sy = global.y_axis.truncate().length().max(1e-3);
+    let sz = global.z_axis.truncate().length().max(1e-3);
+    if let Ok(mut tc) = world.ecs.get::<&mut TerrainComp>(e) {
+        tc.stamp_crater_local(lp.x, lp.z, radius / ((sx + sz) * 0.5), depth / sy);
+        return true;
+    }
+    false
+}
+
+#[cfg(test)]
+mod terrain_bridge_tests {
+    use super::*;
+    use engine_ecs::components::ScriptComp;
+    use engine_ecs::world::{EntityBlueprint, SceneMeta};
+    use engine_terrain::{TerrainComp, TerrainGenConfig, TrailChannel};
+
+    #[test]
+    fn luau_terrain_api_queries_and_emits_crater_and_trail() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: Some(-0.5),
+            ..Default::default()
+        });
+        tc.flow_overrides.insert(8 * 17 + 8, [1.5, -0.5]);
+        tc.ensure_grid();
+
+        world.spawn_blueprint(EntityBlueprint {
+            name: "Valley".into(),
+            terrain: Some(tc),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "CraterAgent".into(),
+            script: Some(ScriptComp {
+                script_path: "inline/terrain_test".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/terrain_test",
+            r#"
+            return {
+                on_init = function(ctx)
+                    local h0 = ctx.terrain.get_height(0.0, 0.0)
+                    local n = ctx.terrain.get_normal(0.0, 0.0)
+                    local b = ctx.terrain.get_biome(0.0, 0.0)
+                    local uw = ctx.terrain.is_underwater(0.0, 0.0)
+                    local fl = ctx.terrain.get_flow(0.0, 0.0)
+                    assert(h0 ~= nil, "height must not be nil")
+                    assert(n ~= nil and n.y > 0.9, "normal.y must point up")
+                    assert(b ~= nil and #b > 0, "biome must exist")
+                    assert(uw == false, "above water level")
+                    assert(fl.x > 1.0, "flow.x must reflect override")
+                    ctx.terrain.stamp_crater(0.0, 0.0, 1.0, 0.6)
+                    local h1 = ctx.terrain.get_height(0.0, 0.0)
+                    assert(h1 < h0 - 0.2, "same-tick get_height must reflect crater")
+                    ctx.terrain.add_trail(0.5, -0.5, "ripple", 0.7, 1.2)
+                end
+            }
+            "#,
+        );
+
+        let keys = HashSet::new();
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 1.0 / 60.0, &keys, &keys);
+        assert!(
+            out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "Luau script errors: {:?}",
+            out.logs
+        );
+        assert_eq!(out.terrain_craters.len(), 1);
+        assert!((out.terrain_craters[0].1 - 1.0).abs() < 1e-4);
+        assert_eq!(out.terrain_trails.len(), 1);
+        assert_eq!(out.terrain_trails[0].1, TrailChannel::Ripple);
+    }
+
+    #[test]
+    fn luau_terrain_crater_visible_same_tick_on_tick_and_sibling_script_and_nan_noops() {
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: None,
+            ..Default::default()
+        });
+        tc.ensure_grid();
+
+        world.spawn_blueprint(EntityBlueprint {
+            name: "Flat".into(),
+            terrain: Some(tc),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "CraterMaker".into(),
+            script: Some(ScriptComp {
+                script_path: "inline/crater_maker".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "Observer".into(),
+            script: Some(ScriptComp {
+                script_path: "inline/crater_observer".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/crater_maker",
+            r#"
+            return {
+                on_init = function(ctx)
+                    local nan = 0/0
+                    assert(ctx.terrain.get_height(nan, 0.0) == nil, "NaN query must return nil")
+                    -- Non-finite / non-positive mutations must safely no-op!
+                    ctx.terrain.stamp_crater(nan, 0.0, 1.0, 0.8)
+                    ctx.terrain.stamp_crater(0.0, 0.0, -1.0, 0.8)
+                    ctx.terrain.add_trail(nan, 0.0, "print", 0.5, 1.0)
+                    ctx.terrain.stamp_crater(0.0, 0.0, 1.0, 0.6)
+                end,
+                on_tick = function(ctx, dt)
+                    local h = ctx.terrain.get_height(0.0, 0.0)
+                    assert(h ~= nil and h < -0.25, "Same-tick on_tick must observe on_init crater, got " .. tostring(h))
+                end
+            }
+            "#,
+        );
+        rt.register_inline_module(
+            "inline/crater_observer",
+            r#"
+            return {
+                on_tick = function(ctx, dt)
+                    local h = ctx.terrain.get_height(0.0, 0.0)
+                    assert(h ~= nil and h < -0.25, "Sibling script must observe crater in same tick, got " .. tostring(h))
+                end
+            }
+            "#,
+        );
+
+        let keys = HashSet::new();
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 1.0 / 60.0, &keys, &keys);
+        assert!(
+            out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "Luau errors: {:?}",
+            out.logs
+        );
+        assert_eq!(out.terrain_craters.len(), 1, "NaN & negative-radius craters must be dropped");
+        assert!(out.terrain_trails.is_empty(), "NaN trail must be dropped");
+    }
 }

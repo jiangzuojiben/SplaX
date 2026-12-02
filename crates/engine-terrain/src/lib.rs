@@ -1,0 +1,867 @@
+pub mod baker;
+pub mod biome;
+pub mod brush;
+pub mod generator;
+pub mod grid;
+pub mod scatter;
+pub mod spline;
+pub mod trails;
+
+pub use baker::{MAX_SPLATS_PER_CHUNK, TerrainChunkBake, bake_terrain_chunk};
+pub use biome::{BiomeLayer, TrailReaction, default_biomes};
+pub use brush::{BrushStrokeResult, TerrainBrushKind, TerrainBrushOp, apply_brush_to_grid};
+pub use generator::{TerrainGenConfig, classify_biomes, generate_heightfield};
+pub use grid::{
+    HeightfieldGrid, MAX_CELL_SIZE, MAX_CHUNK_SIZE, MAX_GRID_DIM, MIN_CELL_SIZE, MIN_CHUNK_SIZE,
+    MIN_GRID_DIM, TerrainRaycastHit, TerrainSample,
+};
+pub use scatter::{ScatterKind, ScatterRule, default_scatter_rules};
+pub use spline::{TerrainSpline, TerrainSplineKind, apply_spline, sample_catmull_rom};
+pub use trails::{TerrainTrailConfig, TerrainTrailContact, TrailChannel};
+
+use glam::{Mat4, Vec3};
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+/// First-class ECS Terrain component combining Ink Studio-inspired procedural heightfields,
+/// spline roads/rivers, per-cell biomes, pixel contour ribbons, foliage scatter, sparse brush deltas,
+/// and Play-mode interactive `TerrainTrails`.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TerrainComp {
+    #[serde(default)]
+    pub config: TerrainGenConfig,
+    #[serde(default = "default_biomes")]
+    pub biomes: Vec<BiomeLayer>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub splines: Vec<TerrainSpline>,
+    #[serde(default = "default_scatter_rules")]
+    pub scatter_rules: Vec<ScatterRule>,
+    #[serde(default)]
+    pub trails_config: TerrainTrailConfig,
+
+    /// Sparse manual/crater height deltas keyed by linear vertex index (`iz * grid_x + ix`),
+    /// layered deterministically on top of `config` + `splines` for ultra-compact RON/JSON scenes!
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub height_deltas: BTreeMap<u32, f32>,
+    /// Sparse manual biome overrides keyed by linear vertex index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub biome_overrides: BTreeMap<u32, u8>,
+    /// Sparse manual flow vector overrides keyed by linear vertex index.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub flow_overrides: BTreeMap<u32, [f32; 2]>,
+
+    // ── Transient runtime caches (stripped on serde, isolated across Edit/Play snapshots) ──
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub cached_grid: Option<HeightfieldGrid>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    cached_fingerprint: u64,
+    #[serde(skip)]
+    #[schemars(skip)]
+    base_heights: Option<Vec<f32>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    base_biomes: Option<Vec<u8>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    base_flow: Option<Vec<[f32; 2]>>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub active_trails: Vec<TerrainTrailContact>,
+    #[serde(skip)]
+    #[schemars(skip)]
+    pub dirty_chunks: Vec<(u32, u32)>,
+}
+
+impl Default for TerrainComp {
+    fn default() -> Self {
+        Self {
+            config: TerrainGenConfig::default(),
+            biomes: default_biomes(),
+            splines: Vec::new(),
+            scatter_rules: default_scatter_rules(),
+            trails_config: TerrainTrailConfig::default(),
+            height_deltas: BTreeMap::new(),
+            biome_overrides: BTreeMap::new(),
+            flow_overrides: BTreeMap::new(),
+            cached_grid: None,
+            cached_fingerprint: 0,
+            base_heights: None,
+            base_biomes: None,
+            base_flow: None,
+            active_trails: Vec::new(),
+            dirty_chunks: Vec::new(),
+        }
+    }
+}
+
+/// Compact structured inspect snapshot returned by `claw terrain inspect` and Studio UI.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct TerrainInspectSnapshot {
+    pub grid_x: u32,
+    pub grid_z: u32,
+    pub cell_size: f32,
+    pub world_size: [f32; 2],
+    pub chunk_size: u32,
+    pub chunk_counts: [u32; 2],
+    pub min_height: f32,
+    pub max_height: f32,
+    pub water_level: Option<f32>,
+    pub biome_count: usize,
+    pub biome_names: Vec<String>,
+    pub spline_count: usize,
+    pub scatter_rule_count: usize,
+    pub edited_vertex_count: usize,
+    pub active_trail_count: usize,
+}
+
+impl TerrainComp {
+    /// Construct a new `TerrainComp` with the given generator config and default biomes/scatter/trails.
+    pub fn new(config: TerrainGenConfig) -> Self {
+        Self {
+            config: config.sanitized(),
+            ..Self::default()
+        }
+    }
+
+    /// Drop all transient caches & Play trails (called on `clone_snapshot` / `patch_entity`).
+    pub fn reset_runtime_state(&mut self) {
+        self.cached_grid = None;
+        self.cached_fingerprint = 0;
+        self.base_heights = None;
+        self.base_biomes = None;
+        self.base_flow = None;
+        self.active_trails.clear();
+        self.dirty_chunks.clear();
+    }
+
+    fn effective_biomes(&self) -> Vec<BiomeLayer> {
+        if self.biomes.is_empty() {
+            default_biomes()
+        } else {
+            self.biomes.clone()
+        }
+    }
+
+    /// Structural fingerprint covering every parameter that affects the materialized `HeightfieldGrid`,
+    /// guaranteeing edits to `config`, `splines`, `biomes`, or sparse deltas never read a stale cache.
+    fn grid_fingerprint(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let c = self.config.sanitized();
+        c.seed.hash(&mut h);
+        c.grid_x.hash(&mut h);
+        c.grid_z.hash(&mut h);
+        c.cell_size.to_bits().hash(&mut h);
+        c.chunk_size.hash(&mut h);
+        c.amplitude.to_bits().hash(&mut h);
+        c.frequency.to_bits().hash(&mut h);
+        c.octaves.hash(&mut h);
+        c.ridge_weight.to_bits().hash(&mut h);
+        c.terrace_steps.hash(&mut h);
+        c.island_falloff.to_bits().hash(&mut h);
+        c.erosion_iterations.hash(&mut h);
+        c.water_level.map(|w| w.to_bits()).hash(&mut h);
+        self.biomes.len().hash(&mut h);
+        for b in &self.biomes {
+            b.name.hash(&mut h);
+            b.min_height.to_bits().hash(&mut h);
+            b.max_height.to_bits().hash(&mut h);
+            b.max_slope_deg.to_bits().hash(&mut h);
+        }
+        self.splines.len().hash(&mut h);
+        for sp in &self.splines {
+            sp.name.hash(&mut h);
+            (sp.kind as u8).hash(&mut h);
+            sp.width.to_bits().hash(&mut h);
+            sp.falloff.to_bits().hash(&mut h);
+            sp.depth.to_bits().hash(&mut h);
+            sp.biome_id.hash(&mut h);
+            sp.flow_speed.to_bits().hash(&mut h);
+            sp.points_xz.len().hash(&mut h);
+            for p in &sp.points_xz {
+                p[0].to_bits().hash(&mut h);
+                p[1].to_bits().hash(&mut h);
+            }
+        }
+        self.height_deltas.len().hash(&mut h);
+        for (&k, &v) in &self.height_deltas {
+            k.hash(&mut h);
+            v.to_bits().hash(&mut h);
+        }
+        self.biome_overrides.len().hash(&mut h);
+        for (&k, &v) in &self.biome_overrides {
+            k.hash(&mut h);
+            v.hash(&mut h);
+        }
+        self.flow_overrides.len().hash(&mut h);
+        for (&k, &v) in &self.flow_overrides {
+            k.hash(&mut h);
+            v[0].to_bits().hash(&mut h);
+            v[1].to_bits().hash(&mut h);
+        }
+        h.finish().max(1)
+    }
+
+    /// Clear all manual sparse deltas/overrides and rebuild the procedural + spline baseline.
+    pub fn regenerate(&mut self, new_config: TerrainGenConfig) {
+        self.config = new_config.sanitized();
+        self.height_deltas.clear();
+        self.biome_overrides.clear();
+        self.flow_overrides.clear();
+        self.reset_runtime_state();
+        self.ensure_grid();
+    }
+
+    /// Re-run automatic slope/elevation biome classification across the CURRENT sculpted heights
+    /// (including `height_deltas`), persisting updated biome differences cleanly.
+    pub fn reclassify_biomes(&mut self) {
+        self.biome_overrides.clear();
+        self.ensure_grid();
+        let biomes = self.effective_biomes();
+        if let Some(ref mut grid) = self.cached_grid {
+            classify_biomes(grid, &biomes);
+            if let Some(ref base_b) = self.base_biomes {
+                for (i, (&cur, &base)) in grid.biomes.iter().zip(base_b.iter()).enumerate() {
+                    if cur != base {
+                        self.biome_overrides.insert(i as u32, cur);
+                    }
+                }
+            }
+        }
+        self.cached_fingerprint = self.grid_fingerprint();
+    }
+
+    /// Borrow `cached_grid` with zero allocation/clone when synchronized, or build a fresh grid otherwise.
+    pub fn grid_cow(&self) -> std::borrow::Cow<'_, HeightfieldGrid> {
+        let fp = self.grid_fingerprint();
+        if let Some(ref g) = self.cached_grid {
+            if self.cached_fingerprint == fp {
+                return std::borrow::Cow::Borrowed(g);
+            }
+        }
+        let (grid, _, _, _) = self.build_base_and_apply_deltas();
+        std::borrow::Cow::Owned(grid)
+    }
+
+    /// Build a fresh `HeightfieldGrid` without mutating `self` (used by read-only queries & assembly).
+    pub fn materialize_grid(&self) -> HeightfieldGrid {
+        self.grid_cow().into_owned()
+    }
+
+    /// Ensure `self.cached_grid` and baseline buffers are materialized and synchronized.
+    pub fn ensure_grid(&mut self) -> &HeightfieldGrid {
+        let fp = self.grid_fingerprint();
+        let needs_rebuild = self.cached_grid.is_none()
+            || self.base_heights.is_none()
+            || self.cached_fingerprint != fp;
+        if needs_rebuild {
+            let (grid, bh, bb, bf) = self.build_base_and_apply_deltas();
+            self.cached_grid = Some(grid);
+            self.base_heights = Some(bh);
+            self.base_biomes = Some(bb);
+            self.base_flow = Some(bf);
+            self.cached_fingerprint = fp;
+        }
+        self.cached_grid.as_ref().expect("terrain grid materialized")
+    }
+
+    fn build_base_and_apply_deltas(
+        &self,
+    ) -> (HeightfieldGrid, Vec<f32>, Vec<u8>, Vec<[f32; 2]>) {
+        let biomes = self.effective_biomes();
+        let max_b = biomes.len().saturating_sub(1) as u8;
+        let mut grid = generate_heightfield(&self.config, &biomes);
+        for sp in &self.splines {
+            apply_spline(&mut grid, sp, max_b);
+        }
+        let base_h = grid.heights.clone();
+        let base_b = grid.biomes.clone();
+        let base_f = grid.flow.clone();
+
+        let len = grid.cell_count();
+        for (&idx, &dh) in &self.height_deltas {
+            if (idx as usize) < len && dh.is_finite() {
+                grid.heights[idx as usize] = (grid.heights[idx as usize] + dh).clamp(-32.0, 32.0);
+            }
+        }
+        for (&idx, &b) in &self.biome_overrides {
+            if (idx as usize) < len {
+                grid.biomes[idx as usize] = b.min(max_b);
+            }
+        }
+        for (&idx, &fv) in &self.flow_overrides {
+            if (idx as usize) < len && fv[0].is_finite() && fv[1].is_finite() {
+                grid.flow[idx as usize] = [fv[0].clamp(-12.0, 12.0), fv[1].clamp(-12.0, 12.0)];
+            }
+        }
+        (grid, base_h, base_b, base_f)
+    }
+
+    /// Salt hashing global baking parameters (`biomes`, `scatter_rules`, `contour`, `cliff_fill`, `splat_scale`)
+    /// so any style change cleanly invalidates chunk hashes in `AssetServer`.
+    pub fn bake_style_salt(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        let c = self.config.sanitized();
+        c.seed.hash(&mut h);
+        c.contour_enabled.hash(&mut h);
+        c.contour_step.to_bits().hash(&mut h);
+        c.cliff_fill_enabled.hash(&mut h);
+        c.scatter_enabled.hash(&mut h);
+        c.scatter_density.to_bits().hash(&mut h);
+        c.splat_scale.to_bits().hash(&mut h);
+        c.outline_group_id.hash(&mut h);
+        for b in &self.effective_biomes() {
+            b.name.hash(&mut h);
+            b.color.hash(&mut h);
+            b.ramp_id.hash(&mut h);
+            (b.footprint as u8).hash(&mut h);
+            b.color_noise.to_bits().hash(&mut h);
+            (b.trail_reaction as u8).hash(&mut h);
+        }
+        for r in &self.scatter_rules {
+            r.name.hash(&mut h);
+            (r.kind as u8).hash(&mut h);
+            r.biome_id.hash(&mut h);
+            r.density.to_bits().hash(&mut h);
+            r.max_slope_deg.to_bits().hash(&mut h);
+            r.scale.to_bits().hash(&mut h);
+            r.color.hash(&mut h);
+            r.ramp_id.hash(&mut h);
+            r.min_above_water.to_bits().hash(&mut h);
+            r.max_above_water.map(|v| v.to_bits()).hash(&mut h);
+        }
+        h.finish()
+    }
+
+    /// Bake a single `(cx, cz)` chunk using the materialized `HeightfieldGrid`.
+    pub fn bake_chunk(&self, grid: &HeightfieldGrid, cx: u32, cz: u32) -> TerrainChunkBake {
+        let biomes = self.effective_biomes();
+        bake_terrain_chunk(grid, cx, cz, &self.config, &biomes, &self.scatter_rules)
+    }
+
+    /// Apply a brush stroke in terrain-local XZ coordinates, updating both the cached grid
+    /// AND the exact sparse deltas (`height_deltas` / `biome_overrides` / `flow_overrides`).
+    pub fn apply_brush_local(&mut self, op: &TerrainBrushOp) -> BrushStrokeResult {
+        self.ensure_grid();
+        let max_b = self.effective_biomes().len().saturating_sub(1) as u8;
+        let res = {
+            let grid = self.cached_grid.as_mut().expect("cached grid");
+            apply_brush_to_grid(grid, op, max_b)
+        };
+        if let (Some(grid), Some(bh), Some(bb), Some(bf)) = (
+            self.cached_grid.as_ref(),
+            self.base_heights.as_ref(),
+            self.base_biomes.as_ref(),
+            self.base_flow.as_ref(),
+        ) {
+            for &vi in &res.modified_vertices {
+                let i = vi as usize;
+                let dh = grid.heights[i] - bh[i];
+                if dh.abs() > 1e-5 {
+                    self.height_deltas.insert(vi, dh);
+                } else {
+                    self.height_deltas.remove(&vi);
+                }
+                if grid.biomes[i] != bb[i] {
+                    self.biome_overrides.insert(vi, grid.biomes[i]);
+                } else {
+                    self.biome_overrides.remove(&vi);
+                }
+                let df0 = (grid.flow[i][0] - bf[i][0]).abs();
+                let df1 = (grid.flow[i][1] - bf[i][1]).abs();
+                if df0 > 1e-4 || df1 > 1e-4 {
+                    self.flow_overrides.insert(vi, grid.flow[i]);
+                } else {
+                    self.flow_overrides.remove(&vi);
+                }
+            }
+        }
+        self.cached_fingerprint = self.grid_fingerprint();
+        for &c in &res.dirty_chunks {
+            if !self.dirty_chunks.contains(&c) {
+                self.dirty_chunks.push(c);
+            }
+        }
+        res
+    }
+
+    /// Convenience helper for Luau/GAS gameplay craters (`ctx.terrain.stamp_crater`).
+    pub fn stamp_crater_local(
+        &mut self,
+        local_x: f32,
+        local_z: f32,
+        radius: f32,
+        depth: f32,
+    ) -> BrushStrokeResult {
+        let biomes = self.effective_biomes();
+        let dirt_biome = biomes
+            .iter()
+            .position(|b| b.name.eq_ignore_ascii_case("dirtpath") || b.name.eq_ignore_ascii_case("rockcliff"))
+            .unwrap_or(1.min(biomes.len().saturating_sub(1))) as u8;
+        self.apply_brush_local(&TerrainBrushOp {
+            kind: TerrainBrushKind::StampCrater,
+            center_xz: [local_x, local_z],
+            radius,
+            strength: depth.abs(),
+            biome_id: dirt_biome,
+            ..Default::default()
+        })
+    }
+
+    /// Sample world-space height, normal, slope, biome, water depth, and flow at world `(wx, wz)`.
+    pub fn sample_world(&self, terrain_global: Mat4, world_x: f32, world_z: f32) -> TerrainSample {
+        let grid = self.grid_cow();
+        let biomes = self.effective_biomes();
+        let wx = if world_x.is_finite() { world_x } else { 0.0 };
+        let wz = if world_z.is_finite() { world_z } else { 0.0 };
+        let (m, inv) = if terrain_global.is_finite() && terrain_global.determinant().abs() > 1e-8 {
+            (terrain_global, terrain_global.inverse())
+        } else {
+            (Mat4::IDENTITY, Mat4::IDENTITY)
+        };
+
+        // If terrain is tilted (rotated around X or Z), intersect the world vertical line `(wx, *, wz)`!
+        let is_tilted = m.y_axis.x.abs() > 1e-4 || m.y_axis.z.abs() > 1e-4;
+        let (lp, lh, ln, biome_id, wp, wn) = if is_tilted {
+            if let Some(hit) =
+                Self::raycast_with_grid(&grid, m, Vec3::new(wx, 500.0, wz), Vec3::NEG_Y, 1000.0)
+            {
+                let hp = Vec3::from(hit.position);
+                let loc = inv.transform_point3(hp);
+                (
+                    loc,
+                    loc.y,
+                    grid.sample_normal(loc.x, loc.z),
+                    hit.biome_id,
+                    hp,
+                    Vec3::from(hit.normal),
+                )
+            } else {
+                let loc = inv.transform_point3(Vec3::new(wx, 0.0, wz));
+                let cx = loc.x.clamp(grid.origin_x(), grid.origin_x() + grid.world_size_x());
+                let cz = loc.z.clamp(grid.origin_z(), grid.origin_z() + grid.world_size_z());
+                let h = grid.sample_height(cx, cz);
+                let n = grid.sample_normal(cx, cz);
+                let b = grid.sample_biome(cx, cz);
+                let p = m.transform_point3(Vec3::new(cx, h, cz));
+                let wn0 = inv.transpose().transform_vector3(n).normalize_or_zero();
+                let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 { wn0 } else { Vec3::Y };
+                (Vec3::new(cx, h, cz), h, n, b, p, wn)
+            }
+        } else {
+            let loc = inv.transform_point3(Vec3::new(wx, 0.0, wz));
+            let cx = loc.x.clamp(grid.origin_x(), grid.origin_x() + grid.world_size_x());
+            let cz = loc.z.clamp(grid.origin_z(), grid.origin_z() + grid.world_size_z());
+            let h = grid.sample_height(cx, cz);
+            let n = grid.sample_normal(cx, cz);
+            let b = grid.sample_biome(cx, cz);
+            let p = m.transform_point3(Vec3::new(cx, h, cz));
+            let wn0 = inv.transpose().transform_vector3(n).normalize_or_zero();
+            let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 { wn0 } else { Vec3::Y };
+            (Vec3::new(cx, h, cz), h, n, b, p, wn)
+        };
+        let _ = (lh, ln);
+
+        let biome_name = biomes
+            .get(biome_id as usize)
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| format!("Biome_{biome_id}"));
+        let flow_l = grid.sample_flow(lp.x, lp.z);
+        let wf = m.transform_vector3(Vec3::new(flow_l[0], 0.0, flow_l[1]));
+        let water_depth = match grid.water_level {
+            Some(wl) => {
+                let wy = m.transform_point3(Vec3::new(lp.x, wl, lp.z)).y;
+                (wy - wp.y).max(0.0)
+            }
+            None => 0.0,
+        };
+        let slope_deg = wn.y.clamp(-1.0, 1.0).acos().to_degrees();
+        TerrainSample {
+            pos: wp.to_array(),
+            height: wp.y,
+            normal: wn.to_array(),
+            slope_deg,
+            biome_id,
+            biome_name,
+            water_depth,
+            is_underwater: water_depth > 1e-3,
+            flow: [
+                if wf.x.is_finite() { wf.x } else { 0.0 },
+                if wf.z.is_finite() { wf.z } else { 0.0 },
+            ],
+        }
+    }
+
+    /// World-space raycast against an already-materialized `HeightfieldGrid` (zero extra rebuilds).
+    pub fn raycast_with_grid(
+        grid: &HeightfieldGrid,
+        terrain_global: Mat4,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<TerrainRaycastHit> {
+        if terrain_global.determinant().abs() <= 1e-8 || !origin.is_finite() || !dir.is_finite() {
+            return None;
+        }
+        let inv = terrain_global.inverse();
+        let dir_w = dir.normalize_or_zero();
+        if dir_w.length_squared() < 0.5 {
+            return None;
+        }
+        let lo = inv.transform_point3(origin);
+        let ld_unnorm = inv.transform_vector3(dir_w);
+        let scale_factor = ld_unnorm.length();
+        if !scale_factor.is_finite() || scale_factor < 1e-6 {
+            return None;
+        }
+        let ld = ld_unnorm / scale_factor;
+        let hit = grid.raycast_local(lo, ld, max_dist * scale_factor)?;
+        let wp = terrain_global.transform_point3(Vec3::from(hit.position));
+        let wn = inv
+            .transpose()
+            .transform_vector3(Vec3::from(hit.normal))
+            .normalize_or_zero();
+        let dist = wp.distance(origin);
+        if dist > max_dist {
+            return None;
+        }
+        Some(TerrainRaycastHit {
+            distance: dist,
+            position: wp.to_array(),
+            normal: if wn.is_finite() && wn.length_squared() > 0.25 {
+                wn.to_array()
+            } else {
+                [0.0, 1.0, 0.0]
+            },
+            biome_id: hit.biome_id,
+        })
+    }
+
+    /// World-space raycast against this terrain entity.
+    pub fn raycast_world(
+        &self,
+        terrain_global: Mat4,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+    ) -> Option<TerrainRaycastHit> {
+        let grid = self.grid_cow();
+        Self::raycast_with_grid(&grid, terrain_global, origin, dir, max_dist)
+    }
+
+    /// Add one interactive `TerrainTrailContact` (in terrain-local XZ) respecting `max_contacts`.
+    pub fn add_trail_contact(&mut self, contact: TerrainTrailContact) {
+        if !self.trails_config.enabled {
+            return;
+        }
+        let Some(clean) = contact.sanitized(self.trails_config.decay_seconds) else {
+            return;
+        };
+        let cap = self.trails_config.max_contacts.clamp(1, 64) as usize;
+        if self.active_trails.len() >= cap {
+            self.active_trails.remove(0);
+        }
+        self.active_trails.push(clean);
+    }
+
+    /// Advance trail ages by `dt` and prune expired contacts.
+    pub fn step_trails(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        self.active_trails.retain_mut(|c| {
+            c.age += dt;
+            c.age.is_finite() && c.age < c.duration
+        });
+    }
+
+    /// Produce a structured summary snapshot for CLI `claw terrain inspect` and Studio UI.
+    pub fn inspect_snapshot(&self) -> TerrainInspectSnapshot {
+        let grid = self.grid_cow();
+        let (cx, cz) = grid.chunk_counts();
+        let mut min_h = f32::INFINITY;
+        let mut max_h = f32::NEG_INFINITY;
+        for &h in &grid.heights {
+            if h.is_finite() {
+                min_h = min_h.min(h);
+                max_h = max_h.max(h);
+            }
+        }
+        if !min_h.is_finite() {
+            min_h = 0.0;
+            max_h = 0.0;
+        }
+        TerrainInspectSnapshot {
+            grid_x: grid.grid_x,
+            grid_z: grid.grid_z,
+            cell_size: grid.cell_size,
+            world_size: [grid.world_size_x(), grid.world_size_z()],
+            chunk_size: grid.chunk_size,
+            chunk_counts: [cx, cz],
+            min_height: min_h,
+            max_height: max_h,
+            water_level: grid.water_level,
+            biome_count: self.biomes.len(),
+            biome_names: self.biomes.iter().map(|b| b.name.clone()).collect(),
+            spline_count: self.splines.len(),
+            scatter_rule_count: self.scatter_rules.len(),
+            edited_vertex_count: self
+                .height_deltas
+                .len()
+                .max(self.biome_overrides.len())
+                .max(self.flow_overrides.len()),
+            active_trail_count: self.active_trails.len(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn heightfield_triangle_interpolation_normal_and_raycast_accuracy() {
+        let mut grid = HeightfieldGrid::new(16, 16, 0.25, 8);
+        // Planar ramp: h(x, z) = 0.5 * x + 0.25 * z + 1.0
+        for iz in 0..grid.grid_z {
+            for ix in 0..grid.grid_x {
+                let (lx, lz) = grid.vertex_local_xz(ix, iz);
+                let i = grid.idx(ix, iz);
+                grid.heights[i] = 0.5 * lx + 0.25 * lz + 1.0;
+            }
+        }
+        let h = grid.sample_height(0.37, -0.42);
+        let expected_h = 0.5 * 0.37 + 0.25 * (-0.42) + 1.0;
+        assert!((h - expected_h).abs() < 1e-4, "got {h}, expected {expected_h}");
+
+        let n = grid.sample_normal(0.37, -0.42);
+        let expected_n = Vec3::new(-0.5, 1.0, -0.25).normalize();
+        assert!(n.distance(expected_n) < 1e-3, "got {n:?}, expected {expected_n:?}");
+
+        // Raycast straight down from y = 10
+        let hit = grid
+            .raycast_local(Vec3::new(0.37, 10.0, -0.42), Vec3::NEG_Y, 20.0)
+            .expect("raycast hit");
+        assert!((hit.position[1] - expected_h).abs() < 2e-3);
+        assert!((hit.distance - (10.0 - expected_h)).abs() < 2e-3);
+    }
+
+    #[test]
+    fn chunk_dirty_isolation_cliff_fill_and_sparse_ron_roundtrip() {
+        let mut tc = TerrainComp {
+            config: TerrainGenConfig {
+                grid_x: 32,
+                grid_z: 32,
+                cell_size: 0.20,
+                chunk_size: 16,
+                amplitude: 1.2,
+                water_level: Some(-0.1),
+                ..Default::default()
+            },
+            splines: vec![TerrainSpline {
+                name: "ValleyRiver".into(),
+                kind: TerrainSplineKind::River,
+                points_xz: vec![[-2.8, -2.2], [-0.5, 0.0], [2.6, 2.2]],
+                width: 0.5,
+                falloff: 0.6,
+                depth: 0.65,
+                biome_id: 5,
+                flow_speed: 2.0,
+            }],
+            ..Default::default()
+        };
+
+        let g0 = tc.ensure_grid().clone();
+        let salt = tc.bake_style_salt();
+        let hash_far_before = g0.chunk_content_hash(1, 1, salt);
+        let hash_near_before = g0.chunk_content_hash(0, 0, salt);
+
+        // Stamp a sharp crater in bottom-left chunk (0, 0) ONLY
+        let res = tc.stamp_crater_local(-2.0, -2.0, 0.6, 0.9);
+        assert!(!res.modified_vertices.is_empty());
+        assert!(res.dirty_chunks.contains(&(0, 0)));
+        assert!(
+            !res.dirty_chunks.contains(&(1, 1)),
+            "Local crater in chunk (0,0) must NOT dirty far chunk (1,1): {:?}",
+            res.dirty_chunks
+        );
+
+        let g1 = tc.ensure_grid().clone();
+        assert_ne!(g1.chunk_content_hash(0, 0, salt), hash_near_before);
+        assert_eq!(
+            g1.chunk_content_hash(1, 1, salt),
+            hash_far_before,
+            "Untouched chunk (1,1) hash must stay identical for AssetServer zero-rebake!"
+        );
+
+        // Verify chunk bake produces surface + cliff/water/scatter splats matching trail_reactions length
+        let bake = tc.bake_chunk(&g1, 0, 0);
+        assert!(!bake.splats.is_empty());
+        assert_eq!(bake.splats.len(), bake.trail_reactions.len());
+
+        // Verify river spline generated non-zero flow along channel
+        let river_flow = g1.sample_flow(-0.5, 0.0);
+        assert!(
+            river_flow[0].hypot(river_flow[1]) > 0.25,
+            "River spline must populate Flow Map velocity, got {river_flow:?}"
+        );
+
+        // Verify compact RON roundtrip reproduces identical heights & biomes!
+        let ron_str = ron::ser::to_string_pretty(&tc, ron::ser::PrettyConfig::default())
+            .expect("serialize TerrainComp RON");
+        let restored: TerrainComp = ron::from_str(&ron_str).expect("deserialize TerrainComp RON");
+        assert!(restored.cached_grid.is_none());
+        let g2 = restored.materialize_grid();
+        assert_eq!(g1.heights, g2.heights);
+        assert_eq!(g1.biomes, g2.biomes);
+        assert_eq!(g1.flow, g2.flow);
+    }
+
+    #[test]
+    fn adversarial_nan_inf_degenerate_config_and_trails_never_panic() {
+        let mut tc = TerrainComp {
+            config: TerrainGenConfig {
+                grid_x: 0,
+                grid_z: 9999,
+                cell_size: f32::NAN,
+                chunk_size: 0,
+                amplitude: f32::INFINITY,
+                frequency: -5.0,
+                octaves: 0,
+                terrace_steps: Some(0),
+                water_level: Some(f32::NAN),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let g = tc.ensure_grid().clone();
+        assert!(g.grid_x >= MIN_GRID_DIM && g.grid_z <= MAX_GRID_DIM);
+        assert!(g.cell_size.is_finite() && g.cell_size >= MIN_CELL_SIZE);
+        assert!(g.raycast_local(Vec3::splat(f32::NAN), Vec3::NEG_Y, 10.0).is_none());
+        assert!(g.raycast_local(Vec3::ZERO, Vec3::ZERO, 10.0).is_none());
+
+        // NaN brush & NaN trails must safely no-op
+        let r = tc.apply_brush_local(&TerrainBrushOp {
+            center_xz: [f32::NAN, 0.0],
+            radius: f32::INFINITY,
+            strength: f32::NAN,
+            ..Default::default()
+        });
+        assert!(r.modified_vertices.is_empty());
+
+        tc.add_trail_contact(TerrainTrailContact {
+            pos_xz: [f32::NAN, 1.0],
+            radius: 0.4,
+            strength: 1.0,
+            channel: TrailChannel::Ripple,
+            age: 0.0,
+            duration: 2.0,
+        });
+        assert!(tc.active_trails.is_empty());
+
+        tc.add_trail_contact(TerrainTrailContact {
+            pos_xz: [0.0, 0.0],
+            radius: 0.4,
+            strength: 1.0,
+            channel: TrailChannel::Print,
+            age: 0.0,
+            duration: 1.0,
+        });
+        assert_eq!(tc.active_trails.len(), 1);
+        tc.step_trails(1.5);
+        assert!(tc.active_trails.is_empty(), "Expired trails must prune cleanly");
+    }
+
+    #[test]
+    fn phase1_review_regressions_seam_halo_empty_scatter_fingerprint_and_nan_guards() {
+        // 1. Exact dirty-chunk seam bijection: modifying vertex (ck + 1, 4) MUST dirty chunk (0, 0)!
+        let mut tc = TerrainComp {
+            config: TerrainGenConfig {
+                grid_x: 33,
+                grid_z: 33,
+                cell_size: 0.20,
+                chunk_size: 16,
+                amplitude: 0.5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let g0 = tc.ensure_grid().clone();
+        let salt = tc.bake_style_salt();
+        let h0_before = g0.chunk_content_hash(0, 0, salt);
+        let (vx, vz) = g0.vertex_local_xz(17, 4); // ix = ck + 1 = 17!
+        let seam_res = tc.apply_brush_local(&TerrainBrushOp {
+            kind: TerrainBrushKind::Raise,
+            center_xz: [vx, vz],
+            radius: 0.08, // tight radius touching ONLY vertex (17, 4)
+            strength: 1.0,
+            ..Default::default()
+        });
+        assert!(
+            seam_res.dirty_chunks.contains(&(0, 0)),
+            "Vertex ix=ck+1 affects chunk (0,0) cliff neighbor halo and MUST mark (0,0) dirty: {:?}",
+            seam_res.dirty_chunks
+        );
+        let g1 = tc.ensure_grid().clone();
+        assert_ne!(g1.chunk_content_hash(0, 0, salt), h0_before);
+
+        // 2. Empty scatter_rules must roundtrip through RON as empty (NOT resurrect defaults!)
+        tc.scatter_rules.clear();
+        let ron_s = ron::ser::to_string_pretty(&tc, ron::ser::PrettyConfig::default()).unwrap();
+        let rt: TerrainComp = ron::from_str(&ron_s).unwrap();
+        assert!(rt.scatter_rules.is_empty(), "Empty scatter_rules must survive RON roundtrip");
+
+        // 3. Cached grid fingerprint invalidates when mutating config.seed after ensure_grid()
+        let h_seed_a = tc.ensure_grid().heights.clone();
+        tc.config.seed = 7777;
+        let h_seed_b = tc.ensure_grid().heights.clone();
+        assert_ne!(h_seed_a, h_seed_b, "Mutating config.seed must invalidate cached_grid");
+
+        // 4. NaN ScatterRule & NaN sample_world & NaN brush radius must stay 100% finite / no-op!
+        tc.scatter_rules.push(ScatterRule {
+            name: "BadNan".into(),
+            kind: ScatterKind::PineTree,
+            biome_id: 0,
+            density: f32::NAN,
+            max_slope_deg: f32::NAN,
+            scale: f32::NAN,
+            color: [255, 0, 0],
+            ramp_id: 1,
+            min_above_water: f32::NAN,
+            max_above_water: None,
+        });
+        let g_nan = tc.materialize_grid();
+        let baked = tc.bake_chunk(&g_nan, 0, 0);
+        assert!(baked.splats.len() <= MAX_SPLATS_PER_CHUNK);
+        for sp in &baked.splats {
+            assert!(
+                sp.pos_density[0].is_finite()
+                    && sp.pos_density[1].is_finite()
+                    && sp.pos_density[2].is_finite()
+            );
+        }
+        let s_nan = tc.sample_world(Mat4::from_scale(Vec3::splat(f32::NAN)), f32::NAN, f32::INFINITY);
+        assert!(s_nan.height.is_finite() && s_nan.pos[0].is_finite() && s_nan.pos[1].is_finite());
+
+        let brush_nan = tc.apply_brush_local(&TerrainBrushOp {
+            center_xz: [0.0, 0.0],
+            radius: f32::NAN,
+            strength: 1.0,
+            ..Default::default()
+        });
+        assert!(brush_nan.modified_vertices.is_empty(), "NaN brush radius must safely no-op");
+
+        // 5. Underground ray shooting downward must NOT fabricate an off-ray hit above origin!
+        let mut flat = HeightfieldGrid::new(8, 8, 0.25, 4);
+        flat.heights.fill(2.0);
+        assert!(
+            flat.raycast_local(Vec3::new(0.0, 0.5, 0.0), Vec3::NEG_Y, 10.0)
+                .is_none(),
+            "Underground ray shooting downward away from surface must return None"
+        );
+    }
+}

@@ -1,12 +1,13 @@
 use crate::builder::{
-    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmBuildOutput, SdfColliderGpu,
-    build_mpm_world_with_assets,
+    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmBuildOutput, MpmTerrainField,
+    SdfColliderGpu, build_mpm_world_with_assets,
 };
 use bytemuck::{Pod, Zeroable};
 use engine_assets::asset_server::AssetServer;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
+use engine_scene::scene_doc::{SkinnedSplatBinding, TerrainTrailBinding};
 use engine_splat::types::WorldBuffer;
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
@@ -26,6 +27,9 @@ struct MpmUniform {
     impulse_vec_debug: [f32; 4],
     counts: [u32; 4],
     counts2: [u32; 4],
+    terrain_bounds: [f32; 4],
+    terrain_dims_params: [f32; 4],
+    terrain_water_flow: [f32; 4],
     fields: [ForceFieldGpu; MAX_FORCE_FIELDS],
     colliders: [SdfColliderGpu; MAX_COLLIDERS],
 }
@@ -88,6 +92,7 @@ pub struct MpmSolver {
     force_fields: [ForceFieldGpu; MAX_FORCE_FIELDS],
     num_force_fields: u32,
     colliders: [SdfColliderGpu; MAX_COLLIDERS],
+    base_collider_count: u32,
     num_colliders: u32,
     pending_impulse: Option<([f32; 3], [f32; 3], f32)>,
 
@@ -117,6 +122,16 @@ pub struct MpmSolver {
     cloth_sheets_buf: wgpu::Buffer,
     cloth_corr_buf: wgpu::Buffer,
     cloth_tear_buf: wgpu::Buffer,
+
+    // Zero-storage-buffer terrain height+normal & river flow textures (`Rgba32Float`)
+    terrain_height_tex: wgpu::Texture,
+    terrain_height_view: wgpu::TextureView,
+    terrain_flow_tex: wgpu::Texture,
+    terrain_flow_view: wgpu::TextureView,
+    terrain_tex_dims: (u32, u32),
+    terrain_bounds: [f32; 4],
+    terrain_dims_params: [f32; 4],
+    terrain_water_flow: [f32; 4],
 
     // Pipelines & layouts
     sim_bgl: wgpu::BindGroupLayout,
@@ -177,6 +192,8 @@ impl MpmSolver {
                 s_entry(6, false),
                 s_entry(7, false),
                 s_entry(8, false),
+                t2d_entry(9),
+                t2d_entry(10),
             ],
         });
         let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -285,6 +302,11 @@ impl MpmSolver {
             })
         };
 
+        let (terrain_height_tex, terrain_height_view) =
+            create_rgba32f_tex(device, "mpm_terrain_height_tex", 1, 1);
+        let (terrain_flow_tex, terrain_flow_view) =
+            create_rgba32f_tex(device, "mpm_terrain_flow_tex", 1, 1);
+
         Self {
             gravity: [0.0, -9.8, 0.0],
             damping: 0.45,
@@ -299,6 +321,7 @@ impl MpmSolver {
             force_fields: [ForceFieldGpu::default(); MAX_FORCE_FIELDS],
             num_force_fields: 0,
             colliders: [SdfColliderGpu::default(); MAX_COLLIDERS],
+            base_collider_count: 0,
             num_colliders: 0,
             pending_impulse: None,
             rest_data: None,
@@ -320,6 +343,14 @@ impl MpmSolver {
             cloth_sheets_buf: mk_s("mpm_cloth_sheets", 64),
             cloth_corr_buf: mk_s("mpm_cloth_corr", 64),
             cloth_tear_buf: mk_s("mpm_cloth_tear", 64),
+            terrain_height_tex,
+            terrain_height_view,
+            terrain_flow_tex,
+            terrain_flow_view,
+            terrain_tex_dims: (1, 1),
+            terrain_bounds: [0.0, 0.0, 1.0, 1.0],
+            terrain_dims_params: [1.0, 1.0, 0.35, 0.0],
+            terrain_water_flow: [0.0, 0.0, 0.0, 0.0],
             sim_bgl,
             clear_pipe,
             p2g_pipe,
@@ -381,14 +412,132 @@ impl MpmSolver {
             .and_then(|d| d.static_rest_models.get(&id).copied())
     }
 
+    /// True if `id` is a continuous GPU-skinned entity whose rest splats stay in local space.
+    pub fn is_skinned_entity(&self, id: EntityId) -> bool {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.skinned_entity_ids.contains(&id))
+            .unwrap_or(false)
+    }
+
+    /// Skinning weight bindings for any GPU-skinned static entities inside this MPM world.
+    pub fn skinned_bindings(&self) -> &[SkinnedSplatBinding] {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.skinned_bindings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Interactive `TerrainTrails` bindings for static `TerrainComp` entities inside this MPM world.
+    pub fn terrain_trail_bindings(&self) -> &[TerrainTrailBinding] {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.terrain_trail_bindings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Splat offset where tail-packed `TerrainComp` splats begin (all MPM particle `splat_idx` values
+    /// are strictly `< terrain_tail_splat_offset()`).
+    pub fn terrain_tail_splat_offset(&self) -> u32 {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.terrain_tail_splat_offset)
+            .unwrap_or(0)
+    }
+
+    /// Cached Edit-mode rest per-splat instance IDs (needed for zero-reset Play-mode crater updates).
+    pub fn rest_splat_instance_ids(&self) -> Option<&[u32]> {
+        self.rest_data.as_ref().map(|d| d.splat_instance_ids.as_slice())
+    }
+
+    /// Upload or update the zero-storage-buffer terrain height+normal & river flow textures.
+    /// Reuses existing textures via O(1) `queue.write_texture` when grid dimensions match (ideal
+    /// for runtime Play-mode craters!).
+    pub fn upload_terrain_field(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        field: Option<&MpmTerrainField>,
+    ) {
+        let Some(f) = field else {
+            self.terrain_dims_params[3] = 0.0;
+            self.terrain_water_flow = [0.0; 4];
+            return;
+        };
+        let w = f.grid_x.max(1);
+        let h = f.grid_z.max(1);
+        let expected = (w as usize) * (h as usize);
+        if f.height_normal_rgba.len() != expected || f.flow_rgba.len() != expected {
+            self.terrain_dims_params[3] = 0.0;
+            return;
+        }
+        let mut resized = false;
+        if self.terrain_tex_dims != (w, h) {
+            let (ht, hv) = create_rgba32f_tex(device, "mpm_terrain_height_tex", w, h);
+            let (ft, fv) = create_rgba32f_tex(device, "mpm_terrain_flow_tex", w, h);
+            self.terrain_height_tex = ht;
+            self.terrain_height_view = hv;
+            self.terrain_flow_tex = ft;
+            self.terrain_flow_view = fv;
+            self.terrain_tex_dims = (w, h);
+            resized = true;
+        }
+        write_rgba32f_tex(queue, &self.terrain_height_tex, w, h, &f.height_normal_rgba);
+        write_rgba32f_tex(queue, &self.terrain_flow_tex, w, h, &f.flow_rgba);
+
+        self.terrain_bounds = [
+            f.min_x,
+            f.min_z,
+            1.0 / f.size_x.max(1e-3),
+            1.0 / f.size_z.max(1e-3),
+        ];
+        self.terrain_dims_params = [w as f32, h as f32, f.friction.clamp(0.0, 2.0), 1.0];
+        self.terrain_water_flow = match f.water_level {
+            Some(wl) => [wl, 1.0, f.flow_strength.clamp(0.0, 20.0), 0.0],
+            None => [0.0, 0.0, 0.0, 0.0],
+        };
+        // Ensure global floor_y stays safely beneath deep runtime Play-mode craters
+        self.floor_y = self.floor_y.min(f.min_y - 2.0);
+        if resized && self.sim_bg.is_some() {
+            self.rebuild_sim_bg(device);
+        }
+    }
+
+    /// Cached Edit-mode rest `GpuInstance` table for O(1) zero-rebake Stop rollback in MPM worlds.
+    pub fn rest_instances(&self) -> Option<&[engine_splat::types::GpuInstance]> {
+        self.rest_data.as_ref().map(|d| d.instances.as_slice())
+    }
+
+    /// Update live moving kinematic SDF colliders (e.g. animated limbs/weapons) after static base colliders.
+    pub fn set_kinematic_colliders(&mut self, dynamic: &[SdfColliderGpu]) {
+        let base = (self.base_collider_count as usize).min(MAX_COLLIDERS);
+        let avail = MAX_COLLIDERS.saturating_sub(base);
+        let count = dynamic.len().min(avail);
+        for i in 0..count {
+            self.colliders[base + i] = dynamic[i];
+        }
+        for i in (base + count)..MAX_COLLIDERS {
+            self.colliders[i] = SdfColliderGpu::default();
+        }
+        self.num_colliders = (base + count) as u32;
+    }
+
+    /// Clear dynamic kinematic colliders back to the static scene baseline.
+    pub fn clear_kinematic_colliders(&mut self) {
+        self.set_kinematic_colliders(&[]);
+    }
+
     pub fn clear(&mut self) {
         self.num_particles = 0;
         self.num_rigid_bodies = 0;
         self.num_cloth_sheets = 0;
         self.total_cloth_verts = 0;
         self.num_force_fields = 0;
+        self.base_collider_count = 0;
         self.num_colliders = 0;
         self.pending_impulse = None;
+        self.terrain_dims_params[3] = 0.0;
+        self.terrain_water_flow = [0.0; 4];
         self.rest_data = None;
     }
 
@@ -460,7 +609,7 @@ impl MpmSolver {
     fn upload_built(
         &mut self,
         device: &wgpu::Device,
-        _queue: &wgpu::Queue,
+        queue: &wgpu::Queue,
         built: MpmBuildOutput,
         pool: &GpuSplatPool,
     ) {
@@ -478,7 +627,8 @@ impl MpmSolver {
             self.force_fields[i] = *f;
         }
         self.colliders = [SdfColliderGpu::default(); MAX_COLLIDERS];
-        self.num_colliders = built.colliders.len().min(MAX_COLLIDERS) as u32;
+        self.base_collider_count = built.colliders.len().min(MAX_COLLIDERS) as u32;
+        self.num_colliders = self.base_collider_count;
         for (i, c) in built.colliders.iter().take(MAX_COLLIDERS).enumerate() {
             self.colliders[i] = *c;
         }
@@ -523,11 +673,14 @@ impl MpmSolver {
         let zeros_tear = vec![0u32; self.total_cloth_verts.max(1) as usize];
         self.cloth_tear_buf = init_storage("mpm_cloth_tear", bytemuck::cast_slice(&zeros_tear));
 
+        self.upload_terrain_field(device, queue, built.terrain_field.as_ref());
         self.rebuild_bind_groups(device, pool);
         self.rest_data = Some(built);
     }
 
-    /// Instantly restore all GPU MPM particles, rigid bodies, and cloth tear masks to rest state.
+    /// Instantly restore all GPU MPM particles, rigid bodies, cloth tear masks, and terrain height/flow
+    /// textures to rest state.
+    /// Does NOT wipe active kinematic colliders (managed explicitly by `enter_play`/`stop_play`/AnimationStage).
     pub fn reset_to_rest(&mut self, queue: &wgpu::Queue) {
         let Some(ref rest) = self.rest_data else {
             return;
@@ -550,9 +703,46 @@ impl MpmSolver {
             let zeros = vec![0u32; self.total_cloth_verts as usize];
             queue.write_buffer(&self.cloth_tear_buf, 0, bytemuck::cast_slice(&zeros));
         }
+        if let Some(ref tf) = rest.terrain_field {
+            if self.terrain_tex_dims == (tf.grid_x, tf.grid_z) {
+                write_rgba32f_tex(
+                    queue,
+                    &self.terrain_height_tex,
+                    tf.grid_x,
+                    tf.grid_z,
+                    &tf.height_normal_rgba,
+                );
+                write_rgba32f_tex(
+                    queue,
+                    &self.terrain_flow_tex,
+                    tf.grid_x,
+                    tf.grid_z,
+                    &tf.flow_rgba,
+                );
+                self.terrain_bounds = [
+                    tf.min_x,
+                    tf.min_z,
+                    1.0 / tf.size_x.max(1e-3),
+                    1.0 / tf.size_z.max(1e-3),
+                ];
+                self.terrain_dims_params = [
+                    tf.grid_x as f32,
+                    tf.grid_z as f32,
+                    tf.friction.clamp(0.0, 2.0),
+                    1.0,
+                ];
+                self.terrain_water_flow = match tf.water_level {
+                    Some(wl) => [wl, 1.0, tf.flow_strength.clamp(0.0, 20.0), 0.0],
+                    None => [0.0, 0.0, 0.0, 0.0],
+                };
+            }
+        } else {
+            self.terrain_dims_params[3] = 0.0;
+            self.terrain_water_flow = [0.0; 4];
+        }
     }
 
-    fn rebuild_bind_groups(&mut self, device: &wgpu::Device, pool: &GpuSplatPool) {
+    fn rebuild_sim_bg(&mut self, device: &wgpu::Device) {
         self.sim_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mpm_sim_bg"),
             layout: &self.sim_bgl,
@@ -566,8 +756,14 @@ impl MpmSolver {
                 wgpu::BindGroupEntry { binding: 6, resource: self.rot_norm_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 7, resource: self.grid_atomic_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 8, resource: self.grid_vel_buf.as_entire_binding() },
+                wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.terrain_height_view) },
+                wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.terrain_flow_view) },
             ],
         }));
+    }
+
+    fn rebuild_bind_groups(&mut self, device: &wgpu::Device, pool: &GpuSplatPool) {
+        self.rebuild_sim_bg(device);
 
         self.rigid_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mpm_rigid_bg"),
@@ -671,6 +867,9 @@ impl MpmSolver {
                 self.num_force_fields,
             ],
             counts2: [self.num_colliders, substeps, 0, 0],
+            terrain_bounds: self.terrain_bounds,
+            terrain_dims_params: self.terrain_dims_params,
+            terrain_water_flow: self.terrain_water_flow,
             fields: self.force_fields,
             colliders: self.colliders,
         };
@@ -890,6 +1089,71 @@ fn s_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn t2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn create_rgba32f_tex(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn write_rgba32f_tex(
+    queue: &wgpu::Queue,
+    tex: &wgpu::Texture,
+    w: u32,
+    h: u32,
+    data: &[[f32; 4]],
+) {
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        bytemuck::cast_slice(data),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(w.max(1) * 16),
+            rows_per_image: Some(h.max(1)),
+        },
+        wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+    );
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -962,5 +1226,145 @@ mod tests {
         let stats = solver.readback_stats(&gpu.device, &gpu.queue);
         assert_eq!(stats.nan_count, 0);
         assert!(stats.max_speed > 1.0, "Impulse should impart measurable velocity");
+    }
+
+    #[test]
+    fn gpu_mpm_terrain_slope_roll_and_river_flow() {
+        use engine_ecs::components::*;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Build a clean sloped terrain tilting down along +X (`h = 1.6 - 0.35 * x`),
+        // with a flat riverbed on the right (`x > 0.5`) and strong +Z river flow under water_level = 1.8.
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 32,
+            grid_z: 32,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: Some(0.9),
+            ..Default::default()
+        });
+        tc.scatter_rules.clear();
+        tc.ensure_grid();
+        for iz in 0..32u32 {
+            for ix in 0..32u32 {
+                let x = -3.875 + ix as f32 * 0.25;
+                let h = (1.2 - 0.35 * x).max(0.2);
+                let flat = iz * 32 + ix;
+                tc.height_deltas.insert(flat, h);
+                if h <= 0.85 {
+                    tc.flow_overrides.insert(flat, [0.0, 2.8]);
+                }
+            }
+        }
+        tc.reset_runtime_state();
+
+        let mut world = GameWorld::new(SceneMeta {
+            name: "TerrainMpmSlopeTest".into(),
+            default_res: 0.14,
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "SlopedValley".into(),
+            terrain: Some(tc),
+            ..Default::default()
+        });
+        // Drop an Elastic ball on the upper-left slope (x = -1.5, terrain h ~= 1.725)
+        world.spawn_blueprint(EntityBlueprint {
+            name: "RollingBall".into(),
+            transform: Transform {
+                pos: [-1.5, 2.15, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.35 },
+                ..Default::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 1024);
+        let mut solver = MpmSolver::new(&gpu.device);
+        let _wb = solver.rebuild_from_world(&gpu.device, &gpu.queue, &world, Some(0.14), &mut pool);
+        assert!(solver.particle_count() > 20);
+        assert!(solver.terrain_dims_params[3] > 0.5, "terrain field must be active");
+
+        pool.set_use_live(true);
+        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut init_enc);
+        gpu.queue.submit(Some(init_enc.finish()));
+
+        // Read initial mean X
+        let read_mean_xyz = |solver: &MpmSolver| -> (f32, f32, f32) {
+            let bytes = (solver.num_particles as u64) * 16;
+            let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("rb_pos_test"),
+                size: bytes,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            enc.copy_buffer_to_buffer(&solver.pos_mass_buf, 0, &rb, 0, bytes);
+            gpu.queue.submit(Some(enc.finish()));
+            let sl = rb.slice(..);
+            sl.map_async(wgpu::MapMode::Read, |_| {});
+            gpu.device.poll(wgpu::Maintain::Wait);
+            let mapped = sl.get_mapped_range();
+            let pts: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
+            let mut sx = 0.0f64;
+            let mut sy = 0.0f64;
+            let mut sz = 0.0f64;
+            for p in pts {
+                sx += p[0] as f64;
+                sy += p[1] as f64;
+                sz += p[2] as f64;
+            }
+            let n = pts.len().max(1) as f64;
+            ((sx / n) as f32, (sy / n) as f32, (sz / n) as f32)
+        };
+
+        let (x0, _y0, _z0) = read_mean_xyz(&solver);
+
+        for frame in 0..50 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            solver.encode_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                1,
+                1.0 / 60.0,
+                frame as f32 / 60.0,
+                0,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        let stats = solver.readback_stats(&gpu.device, &gpu.queue);
+        let (x1, y1, _z1) = read_mean_xyz(&solver);
+        assert_eq!(stats.nan_count, 0, "Zero NaN on sloped terrain MPM");
+        assert!(
+            x1 > x0 + 0.15,
+            "Elastic ball should roll downhill along +X slope: x0={x0:.3}, x1={x1:.3}"
+        );
+        assert!(
+            y1 > 0.15,
+            "Ball must stay supported above terrain heightfield (not tunnel through): y1={y1:.3}"
+        );
     }
 }

@@ -1,4 +1,5 @@
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
+use engine_anim::{AnimParamValue, AnimPlayerComp, BoneDef, BoneSocketComp, SkeletonComp, SkeletonRig};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
@@ -15,6 +16,7 @@ use engine_scene::scene_doc::{
     camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
 };
 use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_terrain::{TerrainComp, TerrainSpline, TerrainSplineKind};
 use glam::Vec3;
 
 pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
@@ -37,6 +39,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(CameraInspector),
         Box::new(AbilitySystemInspector),
         Box::new(ScriptInspector),
+        Box::new(SkeletonInspector),
+        Box::new(AnimPlayerInspector),
+        Box::new(BoneSocketInspector),
+        Box::new(TerrainInspector),
     ]
 }
 
@@ -2375,6 +2381,955 @@ impl ComponentInspector for ScriptInspector {
                     ..Default::default()
                 }),
                 coalesce_key: Some(format!("script:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 19. Skeleton ───────────────────────────
+
+struct SkeletonInspector;
+
+impl ComponentInspector for SkeletonInspector {
+    fn type_id(&self) -> &'static str {
+        "skeleton"
+    }
+    fn title(&self) -> &'static str {
+        "Skeleton"
+    }
+    fn icon(&self) -> &'static str {
+        "🦴"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.skeleton.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            skeleton: Some(Some(SkeletonComp {
+                rig: SkeletonRig {
+                    name: "NewRig".into(),
+                    bones: vec![BoneDef {
+                        name: "Root".into(),
+                        parent: None,
+                        rest_pos: [0.0; 3],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            skeleton: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sk) = bp.skeleton.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            ui.label("Rig");
+            if ui
+                .add(egui::TextEdit::singleline(&mut sk.rig.name).desired_width(120.0))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut sk.skinned, "GPU Skinned Splats")
+                .on_hover_text("Enable continuous WGSL Linear Blend Skinning pass on this entity's splats")
+                .changed();
+            changed |= ui.checkbox(&mut sk.show_gizmos, "Show Gizmos").changed();
+        });
+
+        ui.weak(format!(
+            "Bones: {} | Sockets: {} | WeightZones: {} | IK: {}",
+            sk.rig.bones.len(),
+            sk.rig.sockets.len(),
+            sk.rig.weight_zones.len(),
+            sk.ik_targets.len()
+        ));
+
+        // Bone hierarchy overview
+        egui::CollapsingHeader::new(format!("Bone Hierarchy ({})", sk.rig.bones.len()))
+            .id_salt(("skel_bones", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (bi, bone) in sk.rig.bones.iter().enumerate() {
+                    let parent_lbl = bone
+                        .parent
+                        .and_then(|pi| sk.rig.bones.get(pi))
+                        .map(|pb| pb.name.as_str())
+                        .unwrap_or("root");
+                    let mut tags = String::new();
+                    if let Some(ref bound) = bone.bound_entity_name {
+                        tags.push_str(&format!(" → [{bound}]"));
+                    }
+                    if bone.spring.is_some() {
+                        tags.push_str(" 🌊Spring");
+                    }
+                    ui.small(format!("#{bi} {} (← {parent_lbl}){tags}", bone.name));
+                }
+            });
+
+        // Sockets summary
+        if !sk.rig.sockets.is_empty() {
+            egui::CollapsingHeader::new(format!("Sockets ({})", sk.rig.sockets.len()))
+                .id_salt(("skel_sockets", id.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for s in &sk.rig.sockets {
+                        ui.small(format!(
+                            "📌 {} → {} ({:.2}, {:.2}, {:.2})",
+                            s.name, s.bone_name, s.local_pos[0], s.local_pos[1], s.local_pos[2]
+                        ));
+                    }
+                });
+        }
+
+        // Editable IK target weights & toggles
+        if !sk.ik_targets.is_empty() {
+            egui::CollapsingHeader::new(format!("Two-Bone IK ({})", sk.ik_targets.len()))
+                .id_salt(("skel_ik", id.0))
+                .default_open(false)
+                .show(ui, |ui| {
+                    for ik in &mut sk.ik_targets {
+                        ui.horizontal(|ui| {
+                            changed |= ui.checkbox(&mut ik.enabled, &ik.name).changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut ik.weight, 0.0..=1.0)
+                                        .fixed_decimals(2),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.weak("Target");
+                            changed |= drag_vec3(ui, &mut ik.target_world, 0.03);
+                        });
+                    }
+                });
+        }
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    skeleton: Some(Some(sk)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("skeleton:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 20. AnimPlayer ───────────────────────────
+
+struct AnimPlayerInspector;
+
+impl ComponentInspector for AnimPlayerInspector {
+    fn type_id(&self) -> &'static str {
+        "anim_player"
+    }
+    fn title(&self) -> &'static str {
+        "Anim Player"
+    }
+    fn icon(&self) -> &'static str {
+        "🎬"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.anim_player.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            anim_player: Some(Some(AnimPlayerComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            anim_player: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut ap) = bp.anim_player.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+
+        // ── Live Play-Mode Animation Debugger ──
+        if is_playing {
+            if let Some(snap) = ui_state.viewport_ctx.anim_snapshot.clone() {
+                egui::Frame::group(ui.style())
+                    .inner_margin(egui::Margin::same(5))
+                    .show(ui, |ui| {
+                        ui.strong("🎬 Live Animation Debugger");
+                        let frac = if snap.clip_duration.is_finite()
+                            && snap.state_time.is_finite()
+                            && snap.clip_duration > 1e-4
+                        {
+                            (snap.state_time / snap.clip_duration).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        ui.horizontal(|ui| {
+                            ui.colored_label(
+                                egui::Color32::from_rgb(100, 230, 150),
+                                format!("State: {}", snap.current_state),
+                            );
+                            ui.weak(format!(
+                                "({} {:.2}/{:.2}s)",
+                                snap.current_clip, snap.state_time, snap.clip_duration
+                            ));
+                        });
+                        ui.add(egui::ProgressBar::new(frac).show_percentage());
+                        if let Some(ref cf) = snap.crossfading_from {
+                            ui.small(format!("Crossfading ← {cf}"));
+                        }
+                        if !snap.active_layers.is_empty() {
+                            for layer in &snap.active_layers {
+                                ui.small(format!(
+                                    "Layer '{}': {} (w={:.2}, t={:.2}s)",
+                                    layer.name, layer.clip_name, layer.weight, layer.time
+                                ));
+                            }
+                        }
+
+                        // Quick clip / state play buttons
+                        if !ap.clips.is_empty() {
+                            ui.horizontal_wrapped(|ui| {
+                                ui.weak("Play:");
+                                for clip in &ap.clips {
+                                    if ui.small_button(&clip.name).clicked() {
+                                        ui_state.pending_extra_commands.push((
+                                            EngineCommand::AnimPlay {
+                                                entity: id,
+                                                clip_or_state: clip.name.clone(),
+                                                crossfade: 0.10,
+                                            },
+                                            None,
+                                        ));
+                                    }
+                                }
+                            });
+                        }
+
+                        // Live State Machine Parameters
+                        if !snap.params.is_empty() {
+                            ui.separator();
+                            ui.weak("Live Parameters:");
+                            for (k, v) in &snap.params {
+                                ui.horizontal(|ui| {
+                                    match v {
+                                        AnimParamValue::Float(val) => {
+                                            let mut f = *val;
+                                            ui.label(k);
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut f)
+                                                        .speed(0.05)
+                                                        .fixed_decimals(2),
+                                                )
+                                                .changed()
+                                            {
+                                                ui_state.pending_extra_commands.push((
+                                                    EngineCommand::AnimSetParam {
+                                                        entity: id,
+                                                        param: k.clone(),
+                                                        value: AnimParamValue::Float(f),
+                                                    },
+                                                    Some(format!("anim_param:{}:{k}", id.0)),
+                                                ));
+                                            }
+                                        }
+                                        AnimParamValue::Bool(val) => {
+                                            let mut b = *val;
+                                            if ui.checkbox(&mut b, k).changed() {
+                                                ui_state.pending_extra_commands.push((
+                                                    EngineCommand::AnimSetParam {
+                                                        entity: id,
+                                                        param: k.clone(),
+                                                        value: AnimParamValue::Bool(b),
+                                                    },
+                                                    None,
+                                                ));
+                                            }
+                                        }
+                                        AnimParamValue::Int(val) => {
+                                            let mut iv = *val;
+                                            ui.label(k);
+                                            if ui.add(egui::DragValue::new(&mut iv).speed(1)).changed() {
+                                                ui_state.pending_extra_commands.push((
+                                                    EngineCommand::AnimSetParam {
+                                                        entity: id,
+                                                        param: k.clone(),
+                                                        value: AnimParamValue::Int(iv),
+                                                    },
+                                                    None,
+                                                ));
+                                            }
+                                        }
+                                        AnimParamValue::Trigger(_) => {
+                                            if ui.small_button(format!("⚡ Trigger {k}")).clicked() {
+                                                ui_state.pending_extra_commands.push((
+                                                    EngineCommand::AnimSetParam {
+                                                        entity: id,
+                                                        param: k.clone(),
+                                                        value: AnimParamValue::Trigger(true),
+                                                    },
+                                                    None,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    });
+                ui.add_space(4.0);
+            }
+        }
+
+        // ── Authoring Settings (Edit Mode) ──
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                changed |= ui.checkbox(&mut ap.enabled, "Enabled").changed();
+                changed |= ui.checkbox(&mut ap.playing, "Auto Play").changed();
+            });
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut ap.speed, 0.0..=3.0)
+                        .text("Speed")
+                        .fixed_decimals(2),
+                )
+                .changed();
+
+            // Stepped Pixel FPS selector
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Pixel FPS:");
+                for &(lbl, preset) in &[
+                    ("Smooth", None),
+                    ("24", Some(24.0)),
+                    ("15", Some(15.0)),
+                    ("12", Some(12.0)),
+                    ("8", Some(8.0)),
+                ] {
+                    let active = match (ap.quantize_fps, preset) {
+                        (None, None) => true,
+                        (Some(a), Some(b)) => (a - b).abs() < 0.25,
+                        _ => false,
+                    };
+                    if ui.selectable_label(active, lbl).clicked() && !active {
+                        ap.quantize_fps = preset;
+                        changed = true;
+                    }
+                }
+            });
+            changed |= ui
+                .checkbox(&mut ap.smooth_root_motion, "Smooth Root Motion")
+                .on_hover_text("Keep root translation smooth at display FPS while stepping limb rotations")
+                .changed();
+
+            // Default clip selector
+            if !ap.clips.is_empty() {
+                let selected_txt = ap
+                    .default_clip
+                    .as_deref()
+                    .unwrap_or("(auto / state machine)");
+                egui::ComboBox::from_label("Default Clip")
+                    .selected_text(selected_txt)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(ap.default_clip.is_none(), "(auto / state machine)")
+                            .clicked()
+                        {
+                            ap.default_clip = None;
+                            changed = true;
+                        }
+                        for c in &ap.clips {
+                            let is_cur = ap.default_clip.as_deref() == Some(c.name.as_str());
+                            if ui.selectable_label(is_cur, &c.name).clicked() {
+                                ap.default_clip = Some(c.name.clone());
+                                changed = true;
+                            }
+                        }
+                    });
+            }
+
+            let sm_count = ap
+                .state_machine
+                .as_ref()
+                .map(|sm| sm.states.len())
+                .unwrap_or(0);
+            ui.weak(format!(
+                "Clips: {} | States: {} | Open Timeline tab to scrub & inspect tracks",
+                ap.clips.len(),
+                sm_count
+            ));
+        });
+
+        if !is_playing && changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    anim_player: Some(Some(ap)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("anim_player:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 21. BoneSocket ───────────────────────────
+
+struct BoneSocketInspector;
+
+impl ComponentInspector for BoneSocketInspector {
+    fn type_id(&self) -> &'static str {
+        "bone_socket"
+    }
+    fn title(&self) -> &'static str {
+        "Bone Socket"
+    }
+    fn icon(&self) -> &'static str {
+        "📌"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.bone_socket.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            bone_socket: Some(Some(BoneSocketComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            bone_socket: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut bs) = bp.bone_socket.clone() else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        let skels = &ui_state.viewport_ctx.skeleton_entities;
+        let selected_skel_lbl = match bs.skeleton_entity {
+            None => "(Auto Ancestor)".to_string(),
+            Some(sid) => skels
+                .iter()
+                .find(|(eid, _, _)| eid.0 == sid)
+                .map(|(eid, name, _)| format!("#{} {name}", eid.0))
+                .unwrap_or_else(|| format!("#{sid} (missing)")),
+        };
+        egui::ComboBox::from_label("Skeleton")
+            .selected_text(selected_skel_lbl)
+            .show_ui(ui, |ui| {
+                if ui
+                    .selectable_label(bs.skeleton_entity.is_none(), "(Auto Ancestor)")
+                    .clicked()
+                    && bs.skeleton_entity.is_some()
+                {
+                    bs.skeleton_entity = None;
+                    changed = true;
+                }
+                for (eid, name, _) in skels {
+                    let is_sel = bs.skeleton_entity == Some(eid.0);
+                    if ui
+                        .selectable_label(is_sel, format!("#{} {name}", eid.0))
+                        .clicked()
+                        && !is_sel
+                    {
+                        bs.skeleton_entity = Some(eid.0);
+                        changed = true;
+                    }
+                }
+            });
+
+        // Socket / Bone name edit + quick suggestions from matching skeleton
+        ui.horizontal(|ui| {
+            ui.label("Socket");
+            if ui
+                .add(egui::TextEdit::singleline(&mut bs.socket_name).desired_width(120.0))
+                .changed()
+            {
+                changed = true;
+            }
+        });
+        let suggested_targets: Option<&Vec<String>> = match bs.skeleton_entity {
+            Some(sid) => skels
+                .iter()
+                .find(|(eid, _, _)| eid.0 == sid)
+                .map(|(_, _, t)| t),
+            None => ui_state
+                .viewport_ctx
+                .ancestor_skeleton_id
+                .and_then(|aid| skels.iter().find(|(eid, _, _)| *eid == aid))
+                .or_else(|| skels.first())
+                .map(|(_, _, t)| t),
+        };
+        if let Some(targets) = suggested_targets {
+            if !targets.is_empty() {
+                egui::ComboBox::from_id_salt(("bone_socket_pick", id.0))
+                    .selected_text("Pick socket / bone...")
+                    .show_ui(ui, |ui| {
+                        for t in targets {
+                            if ui.selectable_label(bs.socket_name == *t, t).clicked()
+                                && bs.socket_name != *t
+                            {
+                                bs.socket_name = t.clone();
+                                changed = true;
+                            }
+                        }
+                    });
+            }
+        }
+
+        ui.horizontal(|ui| {
+            ui.label("Pos");
+            changed |= drag_vec3(ui, &mut bs.local_pos, 0.02);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Rot");
+            changed |= drag_vec3(ui, &mut bs.local_rot_deg, 1.0);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Scl");
+            changed |= drag_vec3(ui, &mut bs.local_scale, 0.02);
+        });
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    bone_socket: Some(Some(bs)),
+                    ..Default::default()
+                }),
+                coalesce_key: Some(format!("bone_socket:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 22. Terrain (Chunked 2.5D Heightfield) ───────────────────────────
+
+struct TerrainInspector;
+
+impl ComponentInspector for TerrainInspector {
+    fn type_id(&self) -> &'static str {
+        "terrain"
+    }
+    fn title(&self) -> &'static str {
+        "Terrain"
+    }
+    fn icon(&self) -> &'static str {
+        "🏔"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.terrain.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            terrain: Some(Some(TerrainComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            terrain: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut tc) = bp.terrain.clone() else {
+            return ComponentEditOut::default();
+        };
+        let snap = tc.inspect_snapshot();
+        let mut changed = false;
+
+        ui.small(format!(
+            "Grid: {}x{} ({}x{} chunks, {:.2}x{:.2}m) | H: [{:.2}, {:.2}] | Edits: {} | Splines: {}",
+            snap.grid_x,
+            snap.grid_z,
+            snap.chunk_counts[0],
+            snap.chunk_counts[1],
+            snap.world_size[0],
+            snap.world_size[1],
+            snap.min_height,
+            snap.max_height,
+            snap.edited_vertex_count,
+            snap.spline_count
+        ));
+
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut discrete_edit = false;
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button("🔄 Regenerate")
+                .on_hover_text("Clear manual sculpt deltas and regenerate from seed & generator params")
+                .clicked()
+                && !is_playing
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::TerrainGenerate {
+                        entity: id,
+                        config: tc.config.clone(),
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("🎨 Reclassify Biomes")
+                .on_hover_text("Re-run automatic slope/elevation biome assignment over sculpted heights")
+                .clicked()
+                && !is_playing
+            {
+                ui_state
+                    .pending_extra_commands
+                    .push((EngineCommand::TerrainReclassifyBiomes { entity: id }, None));
+            }
+            if ui.small_button("+ River").clicked() && !is_playing {
+                let half = (snap.world_size[0] * 0.42).max(1.5);
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::TerrainAddSpline {
+                        entity: id,
+                        spline: TerrainSpline {
+                            name: format!("River_{}", tc.splines.len() + 1),
+                            kind: TerrainSplineKind::River,
+                            points_xz: vec![[-half, -half * 0.5], [0.0, 0.0], [half, half * 0.5]],
+                            width: 1.1,
+                            falloff: 0.85,
+                            depth: 0.95,
+                            biome_id: 5,
+                            flow_speed: 2.2,
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.small_button("+ Road").clicked() && !is_playing {
+                let half = (snap.world_size[0] * 0.42).max(1.5);
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::TerrainAddSpline {
+                        entity: id,
+                        spline: TerrainSpline {
+                            name: format!("Road_{}", tc.splines.len() + 1),
+                            kind: TerrainSplineKind::Road,
+                            points_xz: vec![[-half, half * 0.4], [0.0, 0.25], [half, -half * 0.35]],
+                            width: 0.85,
+                            falloff: 0.65,
+                            depth: 0.12,
+                            biome_id: 1,
+                            flow_speed: 0.0,
+                        },
+                    },
+                    None,
+                ));
+            }
+        });
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Seed");
+            changed |= ui
+                .add(egui::DragValue::new(&mut tc.config.seed).speed(1))
+                .changed();
+            ui.label("Grid");
+            let draft_id = egui::Id::new(("terrain_grid_draft", id.0));
+            let (mut gx, mut gz) = ui.data_mut(|d| {
+                *d.get_temp_mut_or_insert_with(draft_id, || (tc.config.grid_x, tc.config.grid_z))
+            });
+            let rx = ui
+                .add(
+                    egui::DragValue::new(&mut gx)
+                        .speed(1)
+                        .range(8..=192)
+                        .prefix("X:"),
+                )
+                .on_hover_text("Release to resize & regenerate terrain (clears manual vertex deltas)");
+            let rz = ui
+                .add(
+                    egui::DragValue::new(&mut gz)
+                        .speed(1)
+                        .range(8..=192)
+                        .prefix("Z:"),
+                )
+                .on_hover_text("Release to resize & regenerate terrain (clears manual vertex deltas)");
+            let active_drag_or_focus =
+                rx.dragged() || rx.has_focus() || rz.dragged() || rz.has_focus();
+            if !active_drag_or_focus {
+                let committed = rx.drag_stopped()
+                    || rx.lost_focus()
+                    || rx.clicked()
+                    || rz.drag_stopped()
+                    || rz.lost_focus()
+                    || rz.clicked();
+                if committed && (gx != tc.config.grid_x || gz != tc.config.grid_z) {
+                    if !is_playing {
+                        let mut new_cfg = tc.config.clone();
+                        new_cfg.grid_x = gx;
+                        new_cfg.grid_z = gz;
+                        ui_state.pending_extra_commands.push((
+                            EngineCommand::TerrainGenerate {
+                                entity: id,
+                                config: new_cfg,
+                            },
+                            None,
+                        ));
+                    }
+                } else if !rx.changed() && !rz.changed() {
+                    gx = tc.config.grid_x;
+                    gz = tc.config.grid_z;
+                }
+            }
+            ui.data_mut(|d| d.insert_temp(draft_id, (gx, gz)));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Cell");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.cell_size)
+                        .speed(0.01)
+                        .range(0.08..=1.5),
+                )
+                .changed();
+            ui.label("Amp");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.amplitude)
+                        .speed(0.05)
+                        .range(0.0..=12.0),
+                )
+                .changed();
+            ui.label("Freq");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.frequency)
+                        .speed(0.005)
+                        .range(0.02..=2.0),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Ridge");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.ridge_weight)
+                        .speed(0.02)
+                        .range(0.0..=1.0),
+                )
+                .changed();
+            ui.label("Island");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.island_falloff)
+                        .speed(0.02)
+                        .range(0.0..=1.0),
+                )
+                .changed();
+            ui.label("Erosion");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.erosion_iterations)
+                        .speed(1)
+                        .range(0..=24),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            let mut has_terrace = tc.config.terrace_steps.is_some();
+            if ui.checkbox(&mut has_terrace, "Terraces").changed() {
+                tc.config.terrace_steps = if has_terrace { Some(6) } else { None };
+                changed = true;
+            }
+            if let Some(ref mut steps) = tc.config.terrace_steps {
+                changed |= ui
+                    .add(egui::DragValue::new(steps).speed(1).range(2..=24))
+                    .changed();
+            }
+            let mut has_water = tc.config.water_level.is_some();
+            if ui.checkbox(&mut has_water, "Water").changed() {
+                tc.config.water_level = if has_water { Some(-0.2) } else { None };
+                changed = true;
+            }
+            if let Some(ref mut wl) = tc.config.water_level {
+                changed |= ui
+                    .add(egui::DragValue::new(wl).speed(0.02).range(-8.0..=8.0))
+                    .changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut tc.config.contour_enabled, "Contour Ribbon")
+                .changed();
+            if tc.config.contour_enabled {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut tc.config.contour_step)
+                            .speed(0.02)
+                            .range(0.1..=4.0)
+                            .prefix("ΔY:"),
+                    )
+                    .changed();
+            }
+            changed |= ui
+                .checkbox(&mut tc.config.cliff_fill_enabled, "Cliff Fill")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut tc.config.scatter_enabled, "Scatter")
+                .changed();
+            if tc.config.scatter_enabled {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut tc.config.scatter_density)
+                            .speed(0.05)
+                            .range(0.0..=2.5)
+                            .prefix("Dens:"),
+                    )
+                    .changed();
+            }
+            ui.label("Splat×");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut tc.config.splat_scale)
+                        .speed(0.02)
+                        .range(0.4..=2.0),
+                )
+                .changed();
+        });
+
+        egui::CollapsingHeader::new(format!("Interactive Trails (active={})", snap.active_trail_count))
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= ui
+                    .checkbox(&mut tc.trails_config.enabled, "Enable GPU TerrainTrails")
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Decay(s)");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut tc.trails_config.decay_seconds)
+                                .speed(0.2)
+                                .range(0.5..=30.0),
+                        )
+                        .changed();
+                    ui.label("RippleSpd");
+                    changed |= ui
+                        .add(
+                            egui::DragValue::new(&mut tc.trails_config.ripple_speed)
+                                .speed(0.05)
+                                .range(0.2..=8.0),
+                        )
+                        .changed();
+                });
+            });
+
+        egui::CollapsingHeader::new(format!("Biomes ({})", tc.biomes.len()))
+            .default_open(false)
+            .show(ui, |ui| {
+                for (i, b) in tc.biomes.iter_mut().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.small(format!("{i}:"));
+                        changed |= ui.color_edit_button_srgb(&mut b.color).changed();
+                        ui.label(&b.name);
+                        ui.weak(format!("[{:?} / {:?}]", b.footprint, b.trail_reaction));
+                    });
+                }
+            });
+
+        if !tc.splines.is_empty() {
+            egui::CollapsingHeader::new(format!("Splines ({})", tc.splines.len()))
+                .default_open(false)
+                .show(ui, |ui| {
+                    let mut remove_idx = None;
+                    for (i, sp) in tc.splines.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.label(format!(
+                                "{:?} '{}' (w={:.2}, d={:.2}, {} pts)",
+                                sp.kind,
+                                sp.name,
+                                sp.width,
+                                sp.depth,
+                                sp.points_xz.len()
+                            ));
+                            if ui.small_button("✖").clicked() {
+                                remove_idx = Some(i);
+                            }
+                        });
+                    }
+                    if let Some(ri) = remove_idx {
+                        tc.splines.remove(ri);
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                });
+        }
+
+        if changed {
+            tc.reset_runtime_state();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    terrain: Some(Some(tc)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_edit {
+                    None
+                } else {
+                    Some(format!("terrain:{}", id.0))
+                },
             }
         } else {
             ComponentEditOut::default()

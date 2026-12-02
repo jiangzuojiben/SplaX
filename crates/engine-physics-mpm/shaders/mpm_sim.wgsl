@@ -30,6 +30,8 @@ struct SdfColliderGpu {
     pos_shape: vec4<f32>,
     // xyz = half_extents or (radius, 0, 0), w = friction
     ext_friction: vec4<f32>,
+    // xyz = kinematic linear velocity (0 for static colliders), w = pad
+    vel_pad: vec4<f32>,
 };
 
 struct MpmUniform {
@@ -47,6 +49,12 @@ struct MpmUniform {
     counts: vec4<u32>,
     // x = num_colliders, y = substeps_per_tick, z = pad, w = pad
     counts2: vec4<u32>,
+    // xyz = (min_x, min_z, inv_size_x), w = inv_size_z
+    terrain_bounds: vec4<f32>,
+    // x = grid_x, y = grid_z, z = friction, w = active (1.0 when TerrainComp present)
+    terrain_dims_params: vec4<f32>,
+    // x = water_level, y = has_water (1.0), z = flow_strength, w = pad
+    terrain_water_flow: vec4<f32>,
     fields: array<ForceFieldGpu, 8>,
     colliders: array<SdfColliderGpu, 16>,
 };
@@ -59,6 +67,7 @@ struct GridNodeAtomic {
 };
 
 @group(0) @binding(0) var<uniform> u: MpmUniform;
+// Strictly 8/8 WebGPU storage buffers (Limits::default() budget preserved!)
 @group(0) @binding(1) var<storage, read_write> pos_mass: array<vec4<f32>>;
 @group(0) @binding(2) var<storage, read_write> vel_jp: array<vec4<f32>>;
 @group(0) @binding(3) var<storage, read_write> deform_f: array<vec4<f32>>;   // 3 vec4 per particle
@@ -67,6 +76,24 @@ struct GridNodeAtomic {
 @group(0) @binding(6) var<storage, read_write> rot_norm: array<vec4<f32>>;   // 2 vec4 per particle
 @group(0) @binding(7) var<storage, read_write> grid_atomic: array<GridNodeAtomic>;
 @group(0) @binding(8) var<storage, read_write> grid_vel: array<vec4<f32>>;
+// Zero-storage-buffer terrain height+normal & flow textures (sampled texture slots 0..2 / 16)
+@group(0) @binding(9) var terrain_height_tex: texture_2d<f32>;
+@group(0) @binding(10) var terrain_flow_tex: texture_2d<f32>;
+
+fn sample_tex_bilinear(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
+    let max_c = max(dims - vec2<f32>(1.0), vec2<f32>(0.0));
+    let f = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)) * max_c;
+    let i0 = vec2<i32>(floor(f));
+    let i1 = min(i0 + vec2<i32>(1, 1), vec2<i32>(max_c));
+    let frac = f - vec2<f32>(i0);
+    let c00 = textureLoad(tex, i0, 0);
+    let c10 = textureLoad(tex, vec2<i32>(i1.x, i0.y), 0);
+    let c01 = textureLoad(tex, vec2<i32>(i0.x, i1.y), 0);
+    let c11 = textureLoad(tex, i1, 0);
+    let a = mix(c00, c10, frac.x);
+    let b = mix(c01, c11, frac.x);
+    return mix(a, b, frac.y);
+}
 
 fn grid_idx(c: vec3<u32>) -> u32 {
     return c.x + c.y * GRID_RES + c.z * (GRID_RES * GRID_RES);
@@ -386,6 +413,44 @@ fn cs_grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
+    // Sculpted Heightfield Terrain Collision + River Flow Map Advection (zero extra storage buffers!)
+    if (u.terrain_dims_params.w > 0.5) {
+        let uv = vec2<f32>(
+            (world_p.x - u.terrain_bounds.x) * u.terrain_bounds.z,
+            (world_p.z - u.terrain_bounds.y) * u.terrain_bounds.w
+        );
+        if (uv.x >= 0.0 && uv.x <= 1.0 && uv.y >= 0.0 && uv.y <= 1.0) {
+            let dims = u.terrain_dims_params.xy;
+            let hn = sample_tex_bilinear(terrain_height_tex, uv, dims);
+            let terrain_h = hn.x;
+            let raw_n = hn.yzw;
+            let n_len = length(raw_n);
+            let n = select(vec3<f32>(0.0, 1.0, 0.0), raw_n / max(n_len, 1e-5), n_len > 1e-4);
+            if (world_p.y < terrain_h) {
+                let vn = dot(v, n);
+                if (vn < 0.0) {
+                    let vt = v - vn * n;
+                    let vt_len = length(vt);
+                    let mu_f = u.terrain_dims_params.z;
+                    if (vt_len <= -mu_f * vn) {
+                        v = vec3<f32>(0.0);
+                    } else {
+                        v = vt + (mu_f * vn / max(vt_len, 1e-5)) * vt;
+                    }
+                }
+            }
+            if (u.terrain_water_flow.y > 0.5 && world_p.y <= u.terrain_water_flow.x + 0.14) {
+                let fl = sample_tex_bilinear(terrain_flow_tex, uv, dims).xy;
+                let fl_len = length(fl);
+                if (fl_len > 1e-3) {
+                    let drag = clamp(dt * u.terrain_water_flow.z, 0.0, 0.45);
+                    let target_v = vec3<f32>(fl.x, v.y, fl.y);
+                    v = mix(v, target_v, drag);
+                }
+            }
+        }
+    }
+
     // Global floor plane with Coulomb friction
     let floor_y = u.gravity_floor.w;
     if (world_p.y < floor_y && v.y < 0.0) {
@@ -400,22 +465,24 @@ fn cs_grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Static SDF Colliders with Coulomb stick-slip friction
+    // Static & Animated Kinematic SDF Colliders with moving-boundary Coulomb stick-slip friction
     let nc = min(u.counts2.x, 16u);
     for (var ci = 0u; ci < nc; ci = ci + 1u) {
         let col = u.colliders[ci];
         let res = eval_collider_sdf(col, world_p);
         if (res.x < 0.0) {
             let n = res.yzw;
-            let vn = dot(v, n);
+            let v_col = col.vel_pad.xyz;
+            let v_rel = v - v_col;
+            let vn = dot(v_rel, n);
             if (vn < 0.0) {
-                let vt = v - vn * n;
+                let vt = v_rel - vn * n;
                 let vt_len = length(vt);
                 let mu_f = col.ext_friction.w;
                 if (vt_len <= -mu_f * vn) {
-                    v = vec3<f32>(0.0);
+                    v = v_col;
                 } else {
-                    v = vt + (mu_f * vn / max(vt_len, 1e-5)) * vt;
+                    v = v_col + vt + (mu_f * vn / max(vt_len, 1e-5)) * vt;
                 }
             }
         }

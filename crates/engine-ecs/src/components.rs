@@ -863,6 +863,14 @@ impl Default for CameraComp {
     }
 }
 
+// ─────────────────────────── Animation Framework (Ink Studio-inspired) ───────────────────────────
+
+pub use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
+
+// ─────────────────────────── Terrain Framework (Ink Studio-inspired) ───────────────────────────
+
+pub use engine_terrain::TerrainComp;
+
 // ─────────────────────────── Gameplay Framework: GAS & Luau Scripting ───────────────────────────
 
 pub use engine_gas::AbilitySystemComp;

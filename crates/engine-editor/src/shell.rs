@@ -1,5 +1,10 @@
 use crate::gizmos::GizmoSystem;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
+use crate::terrain_tools::{
+    TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
+    interact_and_draw_terrain_brush,
+};
+use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
 use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use engine_command::command::{
@@ -13,7 +18,7 @@ use engine_core::render_settings::{
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
     ForceFieldKind, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, PointLightComp,
-    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, Transform,
+    ProceduralSdfComp, RectLightComp, SkyLightComp, SpotLightComp, TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
@@ -32,6 +37,7 @@ pub enum EditorTab {
     StyleAndPalette,
     WorldSettings,
     ConsoleAndHistory,
+    Timeline,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -65,6 +71,7 @@ pub struct EditorFrameOutput {
     pub export_png_upscaled: Option<PathBuf>,
     pub viewport_hovered: bool,
     pub focus_tab: Option<EditorTab>,
+    pub clear_edit_anim_preview: bool,
 }
 
 pub struct EditorShell {
@@ -72,7 +79,9 @@ pub struct EditorShell {
     pub selected_entity: Option<EntityId>,
     pub play_tool: PlayTool,
     pub gizmos: GizmoSystem,
+    pub terrain_brush: TerrainBrushUiState,
     pub inspector_ui: InspectorUiState,
+    pub timeline_ui: TimelineUiState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
@@ -93,15 +102,20 @@ impl EditorShell {
         );
         let [center_left, _left] =
             surface.split_left(NodeIndex::root(), 0.22, vec![EditorTab::Hierarchy]);
-        let [_, _bottom] =
-            surface.split_below(center_left, 0.77, vec![EditorTab::ConsoleAndHistory]);
+        let [_, _bottom] = surface.split_below(
+            center_left,
+            0.75,
+            vec![EditorTab::ConsoleAndHistory, EditorTab::Timeline],
+        );
 
         Self {
             dock_state,
             selected_entity: None,
             play_tool: PlayTool::OrbitPick,
             gizmos: GizmoSystem::default(),
+            terrain_brush: TerrainBrushUiState::default(),
             inspector_ui: InspectorUiState::default(),
+            timeline_ui: TimelineUiState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
@@ -248,7 +262,9 @@ impl EditorShell {
             selected_entity: &mut self.selected_entity,
             play_tool: self.play_tool,
             gizmos: &mut self.gizmos,
+            terrain_brush: &mut self.terrain_brush,
             inspector_ui: &mut self.inspector_ui,
+            timeline_ui: &mut self.timeline_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             out: &mut out,
@@ -266,6 +282,13 @@ impl EditorShell {
         out
     }
 
+    /// Reset transient editor selection / timeline / terrain brush state after loading a new scene.
+    pub fn reset_scene_state(&mut self) {
+        self.selected_entity = None;
+        self.timeline_ui = TimelineUiState::default();
+        self.terrain_brush = TerrainBrushUiState::default();
+    }
+
     pub fn apply_output(
         &mut self,
         device: &wgpu::Device,
@@ -275,6 +298,16 @@ impl EditorShell {
     ) {
         for (cmd, coalesce) in out.commands {
             let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
+            let resets_scene = matches!(
+                cmd,
+                EngineCommand::LoadPreset { .. } | EngineCommand::LoadSceneDoc { .. }
+            );
+            let entering_play = matches!(
+                cmd,
+                EngineCommand::SetSimControl {
+                    control: SimControl::Play,
+                }
+            );
             match host.execute_command(
                 device,
                 queue,
@@ -283,6 +316,12 @@ impl EditorShell {
                 coalesce.as_deref(),
             ) {
                 Ok(receipt) => {
+                    if resets_scene {
+                        self.reset_scene_state();
+                    } else if entering_play {
+                        self.terrain_brush.mode = TerrainBrushMode::Off;
+                        self.terrain_brush.end_stroke();
+                    }
                     if let Some(ent) = receipt.affected_entity {
                         if host.state.world.export_blueprint(ent).is_none() {
                             if self.selected_entity == Some(ent) {
@@ -297,6 +336,10 @@ impl EditorShell {
                     host.status_message = err;
                 }
             }
+        }
+
+        if out.clear_edit_anim_preview {
+            host.clear_edit_animation_preview(device, queue);
         }
 
         if let Some((vx, vy)) = out.pick_virtual_px {
@@ -318,7 +361,7 @@ impl EditorShell {
             if let Err(err) = host.load_file(device, queue, &path) {
                 host.status_message = err;
             } else {
-                self.selected_entity = None;
+                self.reset_scene_state();
             }
         }
         if let Some(path) = out.save_ron {
@@ -371,7 +414,9 @@ struct StudioTabViewer<'a> {
     selected_entity: &'a mut Option<EntityId>,
     play_tool: PlayTool,
     gizmos: &'a mut GizmoSystem,
+    terrain_brush: &'a mut TerrainBrushUiState,
     inspector_ui: &'a mut InspectorUiState,
+    timeline_ui: &'a mut TimelineUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     out: &'a mut EditorFrameOutput,
@@ -388,6 +433,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::StyleAndPalette => "Style & Palette".into(),
             EditorTab::WorldSettings => "World Settings".into(),
             EditorTab::ConsoleAndHistory => "Console & History".into(),
+            EditorTab::Timeline => "Timeline".into(),
         }
     }
 
@@ -399,6 +445,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::StyleAndPalette => self.ui_style(ui),
             EditorTab::WorldSettings => self.ui_world_settings(ui),
             EditorTab::ConsoleAndHistory => self.ui_console(ui),
+            EditorTab::Timeline => self.ui_timeline(ui),
         }
     }
 
@@ -541,6 +588,26 @@ impl StudioTabViewer<'_> {
                 ));
             }
         });
+        // Show 3D Terrain Brush toolbar whenever an active TerrainComp entity is selected in Edit mode!
+        let selected_terrain_info: Option<(EntityId, Vec<engine_terrain::BiomeLayer>)> =
+            if !self.host.mode.is_playing() {
+                (*self.selected_entity).and_then(|sid| {
+                    if !self.host.state.world.is_effective_active(sid) {
+                        return None;
+                    }
+                    let e = self.host.state.world.hecs_entity(sid)?;
+                    let tc = self.host.state.world.ecs.get::<&TerrainComp>(e).ok()?;
+                    Some((sid, tc.biomes.clone()))
+                })
+            } else {
+                None
+            };
+        if let Some((_, ref biomes)) = selected_terrain_info {
+            ui.separator();
+            draw_terrain_brush_toolbar(ui, self.terrain_brush, biomes);
+        } else {
+            self.terrain_brush.end_stroke();
+        }
         ui.separator();
 
         let avail = ui.available_size();
@@ -555,9 +622,17 @@ impl StudioTabViewer<'_> {
         self.out.viewport_hovered = resp.hovered();
 
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
-        let allow_translate_drag = !self.host.mode.is_playing();
+        let terrain_brush_active =
+            selected_terrain_info.is_some() && self.terrain_brush.is_active();
+        let allow_translate_drag = !self.host.mode.is_playing() && !terrain_brush_active;
         let previewing_game_cam = self.host.preview_game_camera && active_cam_id.is_some();
         let eff_cam = self.host.effective_camera();
+        let empty_preview = HashMap::new();
+        let preview_bones = if self.host.mode.is_playing() {
+            &empty_preview
+        } else {
+            &self.host.edit_anim_preview_bones
+        };
         let gizmo_res = self.gizmos.draw_and_interact(
             ui,
             resp.rect,
@@ -567,11 +642,29 @@ impl StudioTabViewer<'_> {
             *self.selected_entity,
             allow_translate_drag,
             if previewing_game_cam { active_cam_id } else { None },
+            preview_bones,
             &mut self.out.commands,
         );
 
+        let brush_consumed = if let Some((tid, _)) = selected_terrain_info {
+            interact_and_draw_terrain_brush(
+                ui,
+                resp.rect,
+                &resp,
+                &eff_cam,
+                self.host.renderer.virtual_size(),
+                &self.host.state.world,
+                tid,
+                self.terrain_brush,
+                &mut self.out.commands,
+            )
+        } else {
+            false
+        };
+        let pointer_consumed = gizmo_res.consumed_pointer || brush_consumed || terrain_brush_active;
+
         if !previewing_game_cam
-            && !gizmo_res.consumed_pointer
+            && !pointer_consumed
             && resp.dragged_by(egui::PointerButton::Primary)
         {
             let d = resp.drag_delta();
@@ -591,7 +684,7 @@ impl StudioTabViewer<'_> {
             }
         }
 
-        if !gizmo_res.consumed_pointer && resp.clicked_by(egui::PointerButton::Primary) {
+        if !pointer_consumed && resp.clicked_by(egui::PointerButton::Primary) {
             if let Some(pos) = resp.interact_pointer_pos() {
                 let rel = pos - resp.rect.min;
                 let u = (rel.x / avail.x.max(1.0)).clamp(0.0, 1.0);
@@ -705,6 +798,20 @@ impl StudioTabViewer<'_> {
                         blueprint: EntityBlueprint {
                             name: format!("Node_{id_hint}"),
                             parent: *self.selected_entity,
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ Terrain").clicked() {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("Terrain_{id_hint}"),
+                            tags: vec!["terrain".into(), "ground".into()],
+                            terrain: Some(TerrainComp::default()),
                             ..Default::default()
                         },
                     },
@@ -990,6 +1097,8 @@ impl StudioTabViewer<'_> {
                 ("Footprints", "footprint_showcase"),
                 ("MPM 6-Mat", "mpm_playground"),
                 ("GAS Arena", "gas_arena"),
+                ("Anim Showcase", "anim_showcase"),
+                ("Terrain Valley", "terrain_valley"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -1802,6 +1911,22 @@ impl StudioTabViewer<'_> {
             });
     }
 
+    fn ui_timeline(&mut self, ui: &mut egui::Ui) {
+        let t_out = draw_timeline_panel(
+            ui,
+            self.host,
+            *self.selected_entity,
+            self.timeline_ui,
+            &mut self.out.commands,
+        );
+        if let Some(id) = t_out.select_entity {
+            *self.selected_entity = Some(id);
+        }
+        if t_out.clear_edit_anim_preview {
+            self.out.clear_edit_anim_preview = true;
+        }
+    }
+
     fn ui_console(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             ui.checkbox(&mut self.host.reloader.enabled, "Hot-Reload");
@@ -2001,6 +2126,14 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("⚡ ");
         } else if c == "Script" {
             out.push_str("📜 ");
+        } else if c == "Skeleton" {
+            out.push_str("🦴 ");
+        } else if c == "AnimPlayer" {
+            out.push_str("🎬 ");
+        } else if c == "BoneSocket" {
+            out.push_str("📌 ");
+        } else if c == "Terrain" {
+            out.push_str("🏔 ");
         }
     }
     out.trim_end().to_string()

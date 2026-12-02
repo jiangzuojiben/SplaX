@@ -1,16 +1,20 @@
 use crate::command::*;
+use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_assets::asset_server::AssetServer;
 use engine_core::camera::OrbitCamera;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
 use engine_core::render_settings::RenderSettings;
-use engine_ecs::components::{AbilitySystemComp, EntityId};
+use engine_ecs::components::{
+    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, SkeletonComp, TerrainComp,
+};
 use engine_ecs::world::GameWorld;
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, builtin_world_by_name};
 use engine_scene::spatial::{eval_world_sdf, query_splats_aabb, raycast_world_sdf};
 use engine_splat::types::WorldBuffer;
-use glam::Vec3;
+use engine_terrain::TrailChannel;
+use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap};
 
 /// Pending simulation/physics/GAS/script command forwarded to `engine-runtime`.
@@ -47,6 +51,37 @@ pub enum RuntimeHook {
     },
     ScriptReload {
         module: Option<String>,
+    },
+    AnimPlay {
+        entity: EntityId,
+        clip_or_state: String,
+        crossfade: f32,
+    },
+    AnimPlayLayer {
+        entity: EntityId,
+        layer_name: String,
+        clip_name: String,
+        mask: Option<BoneMask>,
+        mode: Option<LayerBlendMode>,
+        blend_in: f32,
+        blend_out: f32,
+        looping: bool,
+    },
+    AnimSetParam {
+        entity: EntityId,
+        param: String,
+        value: AnimParamValue,
+    },
+    AnimScrub {
+        entity: EntityId,
+        clip_or_state: Option<String>,
+        time: f32,
+    },
+    TerrainAddTrail {
+        pos_xz: [f32; 2],
+        channel: TrailChannel,
+        radius: f32,
+        strength: f32,
     },
 }
 
@@ -257,6 +292,26 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
             let w = (cl.cols.max(2) as f32) * cl.spacing * 0.5;
             let h = (cl.rows.max(2) as f32) * cl.spacing * 0.5;
             Vec3::new(w, h, 0.2)
+        } else if let Ok(tc) = world.ecs.get::<&engine_ecs::components::TerrainComp>(e) {
+            let (lmin, lmax) = if let Some(ref g) = tc.cached_grid {
+                g.local_bounds()
+            } else {
+                let c = tc.config.sanitized();
+                let hx = 0.5 * (c.grid_x.saturating_sub(1) as f32) * c.cell_size;
+                let hz = 0.5 * (c.grid_z.saturating_sub(1) as f32) * c.cell_size;
+                let amp = c.amplitude.max(0.5);
+                (Vec3::new(-hx, -amp, -hz), Vec3::new(hx, amp, hz))
+            };
+            for &x in &[lmin.x, lmax.x] {
+                for &y in &[lmin.y, lmax.y] {
+                    for &z in &[lmin.z, lmax.z] {
+                        let p = global.transform_point3(Vec3::new(x, y, z));
+                        bmin = bmin.min(p);
+                        bmax = bmax.max(p);
+                    }
+                }
+            }
+            continue;
         } else {
             continue;
         };
@@ -737,6 +792,59 @@ impl CommandBus {
                     .map_err(|_| format!("Entity {} has no AbilitySystemComp", entity.0))?;
                 serde_json::to_value(asc.inspect_snapshot()).map_err(|e| e.to_string())
             }
+            EngineQuery::AnimInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let ap = state
+                    .world
+                    .ecs
+                    .get::<&AnimPlayerComp>(e)
+                    .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+                let sk = state
+                    .world
+                    .ecs
+                    .get::<&SkeletonComp>(e)
+                    .ok()
+                    .map(|s| (*s).clone());
+                serde_json::to_value(ap.inspect_snapshot(sk.as_ref())).map_err(|e| e.to_string())
+            }
+            EngineQuery::TerrainInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let tc = state
+                    .world
+                    .ecs
+                    .get::<&TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
+                serde_json::to_value(tc.inspect_snapshot()).map_err(|e| e.to_string())
+            }
+            EngineQuery::TerrainSample { entity, x, z } => {
+                let tid = match entity {
+                    Some(id) => id,
+                    None => find_terrain_entity_at(&state.world, x, z)
+                        .ok_or_else(|| "No active TerrainComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(tid)
+                    .ok_or_else(|| format!("Entity {} not found", tid.0))?;
+                let tc = state
+                    .world
+                    .ecs
+                    .get::<&TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", tid.0))?;
+                let global = state
+                    .world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                serde_json::to_value(tc.sample_world(global, x, z)).map_err(|e| e.to_string())
+            }
             EngineQuery::ScriptLogs { .. } => Ok(serde_json::json!([])),
         }
     }
@@ -829,15 +937,43 @@ fn apply_single_command(
             let non_mat_transform_or_parent = patch.transform.is_some()
                 || patch.active.is_some()
                 || patch.parent.is_some();
+            let prev_skel = state.world.hecs_entity(id).and_then(|e| {
+                state
+                    .world
+                    .ecs
+                    .get::<&engine_ecs::components::SkeletonComp>(e)
+                    .ok()
+                    .map(|s| (*s).clone())
+            });
+            let skeleton_needs_rebake = match (&patch.skeleton, &prev_skel) {
+                (Some(Some(new_s)), Some(old_s)) => {
+                    new_s.skinned != old_s.skinned
+                        || (new_s.skinned
+                            && (new_s.rig.weight_zones != old_s.rig.weight_zones
+                                || new_s.rig.bones.len() != old_s.rig.bones.len()
+                                || new_s.rig.bones.iter().zip(old_s.rig.bones.iter()).any(|(a, b)| {
+                                    a.name != b.name
+                                        || a.parent != b.parent
+                                        || a.rest_pos != b.rest_pos
+                                        || a.rest_rot_deg != b.rest_rot_deg
+                                        || a.rest_scale != b.rest_scale
+                                })))
+                }
+                (Some(Some(new_s)), None) => new_s.skinned,
+                (Some(None), Some(old_s)) => old_s.skinned,
+                _ => false,
+            };
             let geometry_or_physics_changed = patch.splat_asset.is_some()
                 || patch.sdf.is_some()
                 || patch.csg_group.is_some()
                 || patch.particle_volume.is_some()
                 || patch.cloth.is_some()
+                || patch.terrain.is_some()
                 || patch.anim.is_some()
                 || patch.mpm_body.is_some()
                 || patch.force_field.is_some()
-                || material_needs_rebake;
+                || material_needs_rebake
+                || skeleton_needs_rebake;
             let render_instance_changed =
                 non_mat_transform_or_parent || mat_only_gpu_update;
             let any_light_or_cam_changed = patch.directional_light.is_some()
@@ -846,15 +982,42 @@ fn apply_single_command(
                 || patch.rect_light.is_some()
                 || patch.sky_light.is_some()
                 || patch.camera.is_some();
-            let gameplay_only_patch = !geometry_or_physics_changed
+            let skeleton_only_non_spatial = match (&patch.skeleton, &prev_skel) {
+                (Some(Some(new_s)), Some(old_s)) => {
+                    !skeleton_needs_rebake
+                        && new_s.rig.bones == old_s.rig.bones
+                        && new_s.rig.sockets == old_s.rig.sockets
+                        && new_s.ik_targets == old_s.ik_targets
+                        && new_s.aim_constraints == old_s.aim_constraints
+                }
+                _ => false,
+            };
+            let spatial_rig_or_socket_changed = patch.bone_socket.is_some()
+                || (patch.skeleton.is_some() && !skeleton_needs_rebake && !skeleton_only_non_spatial);
+            let non_spatial_gameplay_only_patch = !geometry_or_physics_changed
                 && !render_instance_changed
                 && !any_light_or_cam_changed
-                && (patch.ability_system.is_some() || patch.script.is_some());
+                && !spatial_rig_or_socket_changed
+                && (patch.ability_system.is_some()
+                    || patch.script.is_some()
+                    || patch.anim_player.is_some()
+                    || skeleton_only_non_spatial);
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
-            let dirty = if gameplay_only_patch {
-                // Pure AbilitySystem / Script edit: ZERO rebake, ZERO GPU upload, ZERO MPM reset!
+            let dirty = if non_spatial_gameplay_only_patch {
+                // Pure GAS / Script / AnimPlayer authoring edit: ZERO rebake, ZERO GPU upload, ZERO MPM reset!
                 DirtyFlags::NONE
+            } else if !geometry_or_physics_changed
+                && spatial_rig_or_socket_changed
+                && !render_instance_changed
+                && !any_light_or_cam_changed
+            {
+                // Spatial Skeleton (non-rebake) / BoneSocket attachment edit: refresh transforms & instances, ZERO CPU rebake!
+                if !was_csg_child && !is_csg_child {
+                    DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES
+                } else {
+                    DirtyFlags::TRANSFORMS
+                }
             } else if !geometry_or_physics_changed
                 && is_pure_light_or_cam
                 && !was_csg_child
@@ -1027,6 +1190,191 @@ fn apply_single_command(
                 .push(RuntimeHook::ScriptReload { module });
             Ok((DirtyFlags::NONE, None, false))
         }
+        EngineCommand::AnimPlay {
+            entity,
+            clip_or_state,
+            crossfade,
+        } => {
+            state.pending_runtime_hooks.push(RuntimeHook::AnimPlay {
+                entity,
+                clip_or_state,
+                crossfade,
+            });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::AnimPlayLayer {
+            entity,
+            layer_name,
+            clip_name,
+            mask,
+            mode,
+            blend_in,
+            blend_out,
+            looping,
+        } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AnimPlayLayer {
+                    entity,
+                    layer_name,
+                    clip_name,
+                    mask,
+                    mode,
+                    blend_in,
+                    blend_out,
+                    looping,
+                });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::AnimSetParam {
+            entity,
+            param,
+            value,
+        } => {
+            state.pending_runtime_hooks.push(RuntimeHook::AnimSetParam {
+                entity,
+                param,
+                value,
+            });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::AnimScrub {
+            entity,
+            clip_or_state,
+            time,
+        } => {
+            state.pending_runtime_hooks.push(RuntimeHook::AnimScrub {
+                entity,
+                clip_or_state,
+                time,
+            });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::TerrainGenerate { entity, config } => {
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut tc = state
+                    .world
+                    .ecs
+                    .get::<&mut TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
+                tc.regenerate(config);
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::TerrainBrushStroke { entity, op } => {
+            if !op.center_xz[0].is_finite()
+                || !op.center_xz[1].is_finite()
+                || !op.radius.is_finite()
+                || op.radius <= 0.0
+                || !op.strength.is_finite()
+                || op.strength <= 0.0
+                || !op.terrace_step.is_finite()
+                || op.terrace_step <= 0.0
+                || !op.flow_vec[0].is_finite()
+                || !op.flow_vec[1].is_finite()
+                || op.target_height.is_some_and(|h| !h.is_finite())
+            {
+                return Err(
+                    "Invalid TerrainBrushStroke parameters (must be finite with radius > 0, strength > 0, terrace_step > 0)"
+                        .to_string(),
+                );
+            }
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut tc = state
+                    .world
+                    .ecs
+                    .get::<&mut TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
+                tc.apply_brush_local(&op);
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::TerrainAddSpline { entity, spline } => {
+            if spline.points_xz.len() < 2
+                || spline
+                    .points_xz
+                    .iter()
+                    .any(|p| !p[0].is_finite() || !p[1].is_finite())
+                || !spline.width.is_finite()
+                || spline.width <= 0.0
+                || !spline.falloff.is_finite()
+                || spline.falloff < 0.0
+                || !spline.depth.is_finite()
+                || !spline.flow_speed.is_finite()
+                || spline.flow_speed < 0.0
+            {
+                return Err(
+                    "Invalid TerrainAddSpline parameters (requires >= 2 finite points, width > 0, falloff >= 0, flow_speed >= 0)"
+                        .to_string(),
+                );
+            }
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut tc = state
+                    .world
+                    .ecs
+                    .get::<&mut TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
+                tc.splines.push(spline);
+                tc.reset_runtime_state();
+                tc.ensure_grid();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::TerrainReclassifyBiomes { entity } => {
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut tc = state
+                    .world
+                    .ecs
+                    .get::<&mut TerrainComp>(e)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
+                tc.reclassify_biomes();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::TerrainAddTrail {
+            pos_xz,
+            channel,
+            radius,
+            strength,
+        } => {
+            if !pos_xz[0].is_finite()
+                || !pos_xz[1].is_finite()
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !strength.is_finite()
+                || strength <= 0.0
+            {
+                return Err(
+                    "Invalid TerrainAddTrail parameters (pos_xz must be finite, radius > 0, strength > 0)"
+                        .to_string(),
+                );
+            }
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::TerrainAddTrail {
+                    pos_xz,
+                    channel,
+                    radius,
+                    strength,
+                });
+            Ok((DirtyFlags::NONE, None, false))
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
@@ -1059,6 +1407,10 @@ fn is_pure_light_or_camera_leaf(world: &GameWorld, id: EntityId) -> bool {
                 || world
                     .ecs
                     .get::<&engine_ecs::components::ClothSheetComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::TerrainComp>(e)
                     .is_ok()
                 || world
                     .ecs
@@ -1115,6 +1467,14 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit AbilitySystem on #{}", id.0)
             } else if patch.script.is_some() {
                 format!("Edit Script on #{}", id.0)
+            } else if patch.skeleton.is_some() {
+                format!("Edit Skeleton on #{}", id.0)
+            } else if patch.anim_player.is_some() {
+                format!("Edit AnimPlayer on #{}", id.0)
+            } else if patch.bone_socket.is_some() {
+                format!("Edit BoneSocket on #{}", id.0)
+            } else if patch.terrain.is_some() {
+                format!("Edit Terrain on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -1154,11 +1514,72 @@ fn command_label(cmd: &EngineCommand) -> String {
             Some(m) => format!("Script Reload '{m}'"),
             None => "Script Reload All".to_string(),
         },
+        EngineCommand::AnimPlay {
+            entity,
+            clip_or_state,
+            ..
+        } => format!("Anim Play '{clip_or_state}' on #{}", entity.0),
+        EngineCommand::AnimPlayLayer {
+            entity,
+            layer_name,
+            clip_name,
+            ..
+        } => format!("Anim Layer '{layer_name}'='{clip_name}' on #{}", entity.0),
+        EngineCommand::AnimSetParam { entity, param, .. } => {
+            format!("Anim Param '{param}' on #{}", entity.0)
+        }
+        EngineCommand::AnimScrub { entity, time, .. } => {
+            format!("Anim Scrub t={time:.3}s on #{}", entity.0)
+        }
+        EngineCommand::TerrainGenerate { entity, .. } => {
+            format!("Generate Terrain #{}", entity.0)
+        }
+        EngineCommand::TerrainBrushStroke { entity, op } => {
+            format!("Terrain {:?} #{}", op.kind, entity.0)
+        }
+        EngineCommand::TerrainAddSpline { entity, spline } => {
+            format!("Add Terrain {:?} '{}' #{}", spline.kind, spline.name, entity.0)
+        }
+        EngineCommand::TerrainReclassifyBiomes { entity } => {
+            format!("Reclassify Terrain Biomes #{}", entity.0)
+        }
+        EngineCommand::TerrainAddTrail { channel, .. } => {
+            format!("Terrain Trail {channel:?}")
+        }
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),
         EngineCommand::Rollback { name } => format!("Rollback '{name}'"),
     }
+}
+
+fn find_terrain_entity_at(world: &GameWorld, world_x: f32, world_z: f32) -> Option<EntityId> {
+    let mut best: Option<(EntityId, f32)> = None;
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let s = tc.sample_world(global, world_x, world_z);
+        let horiz = (world_x - s.pos[0]).hypot(world_z - s.pos[2]);
+        if horiz <= 1e-3 {
+            return Some(id);
+        }
+        if best.map(|(_, d)| horiz < d).unwrap_or(true) {
+            best = Some((id, horiz));
+        }
+    }
+    best.map(|(id, _)| id)
 }
 
 #[cfg(test)]
@@ -1395,14 +1816,16 @@ mod tests {
 
     #[test]
     fn patching_ability_system_or_script_triggers_zero_rebake_and_zero_instance_sync() {
-        use engine_ecs::components::{AbilitySystemComp, ScriptComp};
+        use engine_ecs::components::{
+            AbilitySystemComp, AnimPlayerComp, BoneSocketComp, ScriptComp, SkeletonComp,
+        };
         use engine_ecs::world::EntityPatch;
 
         let mut state = EngineState::new_default();
         let mut bus = CommandBus::new();
         state.dirty.clear();
 
-        // Patch a CSG-child SDF entity with AbilitySystemComp & ScriptComp -> DirtyFlags::NONE!
+        // 1. Patch a CSG-child SDF entity with non-spatial GAS, Script, and AnimPlayer -> DirtyFlags::NONE!
         let csg_child_id = state.world.entity_ids()[1];
         assert!(state.world.has_csg_group_parent(csg_child_id));
         let (_r, dirty) = bus
@@ -1416,6 +1839,7 @@ mod tests {
                             100.0, 50.0, 15.0,
                         ))),
                         script: Some(Some(ScriptComp::default())),
+                        anim_player: Some(Some(AnimPlayerComp::default())),
                         ..Default::default()
                     },
                 },
@@ -1425,5 +1849,344 @@ mod tests {
         assert_eq!(dirty, DirtyFlags::NONE);
         assert!(state.dirty.is_empty());
         assert_eq!(state.assets.bake_count(), 0);
+
+        // 2. Patch a non-CSG entity with spatial BoneSocket or non-skinned Skeleton -> TRANSFORMS | SYNC_INSTANCES (ZERO rebake!)
+        let root_id = state.world.entity_ids()[0];
+        assert!(!state.world.has_csg_group_parent(root_id));
+        let (r_sock, dirty_sock) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: root_id,
+                    patch: EntityPatch {
+                        bone_socket: Some(Some(BoneSocketComp::default())),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty_sock, DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES);
+        assert!(!dirty_sock.contains(DirtyFlags::REBAKE_SDF));
+        assert_eq!(r_sock.label, format!("Edit BoneSocket on #{}", root_id.0));
+        assert_eq!(state.assets.bake_count(), 0);
+
+        // 3. Toggling Skeleton.skinned = true triggers REBAKE_SDF (for skin weight baking),
+        //    while editing only spring/IK on an already-skinned Skeleton does NOT rebake!
+        let mut skinned_skel = SkeletonComp {
+            skinned: true,
+            ..Default::default()
+        };
+        let (_r_sk, dirty_sk) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: root_id,
+                    patch: EntityPatch {
+                        skeleton: Some(Some(skinned_skel.clone())),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert!(dirty_sk.contains(DirtyFlags::REBAKE_SDF));
+
+        state.dirty.clear();
+        skinned_skel.ik_targets.push(engine_anim::TwoBoneIkTarget {
+            name: "IK".into(),
+            root_bone: "A".into(),
+            mid_bone: "B".into(),
+            end_bone: "C".into(),
+            target_world: [0.0, 1.0, 0.0],
+            pole_world: None,
+            weight: 1.0,
+            enabled: true,
+        });
+        let (_r_ik, dirty_ik) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: root_id,
+                    patch: EntityPatch {
+                        skeleton: Some(Some(skinned_skel)),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty_ik, DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES);
+        assert!(!dirty_ik.contains(DirtyFlags::REBAKE_SDF));
+    }
+
+    #[test]
+    fn terrain_entity_spawn_move_patch_and_delete_emit_exact_dirty_flags() {
+        use engine_ecs::components::{TerrainComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, EntityPatch};
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::default();
+
+        // 1. Spawn TerrainComp -> MUST emit REBAKE_SDF (not misclassified as pure light/camera leaf!)
+        let (r_spawn, dirty_spawn) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "TestValley".into(),
+                        terrain: Some(TerrainComp::default()),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let tid = r_spawn.affected_entity.expect("terrain entity id");
+        assert!(
+            dirty_spawn.contains(DirtyFlags::REBAKE_SDF),
+            "Spawning TerrainComp must emit REBAKE_SDF, got {dirty_spawn:?}"
+        );
+
+        // 2. Transform / Active move on TerrainComp -> SYNC_INSTANCES | TRANSFORMS (ZERO rebake!)
+        let (_r_tr, dirty_tr) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: tid,
+                    patch: EntityPatch {
+                        transform: Some(Transform {
+                            pos: [2.0, 0.0, -1.0],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty_tr, DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES);
+
+        // 3. Patching TerrainComp itself -> REBAKE_SDF + proper label
+        let (r_tc, dirty_tc) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::PatchEntity {
+                    id: tid,
+                    patch: EntityPatch {
+                        terrain: Some(Some(TerrainComp::default())),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        assert!(dirty_tc.contains(DirtyFlags::REBAKE_SDF));
+        assert_eq!(r_tc.label, format!("Edit Terrain on #{}", tid.0));
+
+        // 4. Deleting TerrainComp -> MUST emit REBAKE_SDF to purge GPU splats
+        let (_r_del, dirty_del) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::DeleteEntity { id: tid },
+                None,
+            )
+            .unwrap();
+        assert!(dirty_del.contains(DirtyFlags::REBAKE_SDF));
+    }
+
+    #[test]
+    fn terrain_commands_brush_undo_coalesce_and_sample_query() {
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_terrain::{
+            TerrainBrushKind, TerrainBrushOp, TerrainComp, TerrainGenConfig, TerrainSpline,
+            TerrainSplineKind,
+        };
+
+        let mut state = EngineState::from_world(GameWorld::new(SceneMeta::default()));
+        let mut bus = CommandBus::new();
+        let (r_sp, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "BrushTestTerrain".into(),
+                        terrain: Some(TerrainComp::new(TerrainGenConfig {
+                            grid_x: 17,
+                            grid_z: 17,
+                            chunk_size: 16,
+                            cell_size: 0.25,
+                            amplitude: 0.0,
+                            terrace_steps: None,
+                            water_level: None,
+                            ..Default::default()
+                        })),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let tid = r_sp.affected_entity.unwrap();
+        let h0 = bus
+            .query_cpu(
+                &state,
+                EngineQuery::TerrainSample {
+                    entity: Some(tid),
+                    x: 0.0,
+                    z: 0.0,
+                },
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+
+        // 3 consecutive coalesced brush strokes -> MUST collapse into ONE Undo entry!
+        for _ in 0..3 {
+            let (_, dirty) = bus
+                .execute(
+                    &mut state,
+                    CommandSource::Ui,
+                    EngineCommand::TerrainBrushStroke {
+                        entity: tid,
+                        op: TerrainBrushOp {
+                            kind: TerrainBrushKind::Raise,
+                            center_xz: [0.0, 0.0],
+                            radius: 1.0,
+                            strength: 0.3,
+                            ..Default::default()
+                        },
+                    },
+                    Some("stroke_1"),
+                )
+                .unwrap();
+            assert!(dirty.contains(DirtyFlags::REBAKE_SDF));
+        }
+        let h_raised = bus
+            .query_cpu(
+                &state,
+                EngineQuery::TerrainSample {
+                    entity: None,
+                    x: 0.0,
+                    z: 0.0,
+                },
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(h_raised > h0 + 0.6, "h0={h0}, h_raised={h_raised}");
+
+        // Single Undo restores exact pre-stroke height!
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::Undo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        let h_undone = bus
+            .query_cpu(
+                &state,
+                EngineQuery::TerrainSample {
+                    entity: Some(tid),
+                    x: 0.0,
+                    z: 0.0,
+                },
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (h_undone - h0).abs() < 1e-4,
+            "1 coalesced Undo must restore exact original height: h0={h0}, undone={h_undone}"
+        );
+
+        // Add river spline + verify TerrainInspect reports spline_count == 1
+        bus.execute(
+            &mut state,
+            CommandSource::Cli,
+            EngineCommand::TerrainAddSpline {
+                entity: tid,
+                spline: TerrainSpline {
+                    name: "TestRiver".into(),
+                    kind: TerrainSplineKind::River,
+                    points_xz: vec![[-1.5, 0.0], [0.0, 0.0], [1.5, 0.0]],
+                    width: 0.8,
+                    falloff: 0.5,
+                    depth: 0.5,
+                    biome_id: 3,
+                    flow_speed: 2.0,
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let summary = bus
+            .query_cpu(&state, EngineQuery::TerrainInspect { entity: tid })
+            .unwrap();
+        assert_eq!(summary["spline_count"].as_u64(), Some(1));
+
+        // Boundary validation rejects NaN / non-positive parameters cleanly without polluting undo stack
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Rpc,
+                EngineCommand::TerrainBrushStroke {
+                    entity: tid,
+                    op: TerrainBrushOp {
+                        kind: TerrainBrushKind::Raise,
+                        center_xz: [f32::NAN, 0.0],
+                        radius: 1.0,
+                        strength: 0.3,
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Rpc,
+                EngineCommand::TerrainAddSpline {
+                    entity: tid,
+                    spline: TerrainSpline {
+                        name: "BadSpline".into(),
+                        kind: TerrainSplineKind::River,
+                        points_xz: vec![[0.0, 0.0]],
+                        width: 0.8,
+                        falloff: 0.5,
+                        depth: 0.5,
+                        biome_id: 5,
+                        flow_speed: 2.0,
+                    },
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Rpc,
+                EngineCommand::TerrainAddTrail {
+                    pos_xz: [0.0, 0.0],
+                    channel: engine_terrain::TrailChannel::Print,
+                    radius: -0.5,
+                    strength: 1.0,
+                },
+                None,
+            )
+            .is_err()
+        );
     }
 }

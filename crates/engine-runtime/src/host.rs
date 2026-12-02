@@ -1,5 +1,9 @@
 use crate::ipc::PendingRpc;
 use crate::schedule::EngineSchedule;
+use engine_anim::{
+    AnimNotifyKind, AnimPlayerComp, BoneSocketComp, SkeletonComp,
+    skeleton::{extract_world_quat, quat_to_euler_deg},
+};
 use engine_assets::asset_server::AssetServer;
 use engine_assets::hot_reload::SceneHotReloader;
 use engine_command::bus::{CommandBus, EngineState};
@@ -10,26 +14,34 @@ use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::input::InputState;
 use engine_core::render_settings::RenderSettings;
 use engine_ecs::components::{
-    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, PixelMaterialComp,
-    SplatAssetRefComp,
+    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, Name, Parent,
+    PixelMaterialComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
 };
 use engine_ecs::world::GameWorld;
-use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gas::{GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gpu::skinning::{GpuSplatSkinner, SkinnedEntitySlice, SplatSkinWeightGpu};
 use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool, INSTANCE_FLAG_ACTIVE};
+use engine_gpu::terrain_trails::{
+    GpuTerrainTrails, MAX_GPU_TRAIL_TERRAINS, TrailContactGpu, TrailSplatMetaGpu,
+    TrailTerrainTransformGpu,
+};
+use engine_physics_mpm::builder::{SdfColliderGpu, extract_mpm_terrain_field};
 use engine_physics_mpm::solver::MpmSolver;
 use engine_render::observability::{render_diagnostic_passes, render_turnaround_contact_sheet};
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
-    SceneDoc, assemble_scene_instances, build_entity_gpu_instance_with_mat,
-    build_entity_material_gpu, collect_scene_lighting_input, compute_instances_world_bounds,
-    resolve_active_directional_light, resolve_effective_render_settings,
-    resolve_entity_local_asset, resolve_picked_entity, resolve_primary_camera,
-    world_from_external_splat_file,
+    SceneDoc, SkinnedSplatBinding, TerrainTrailBinding, assemble_scene_instances,
+    build_entity_gpu_instance_with_mat, build_entity_material_gpu, collect_scene_lighting_input,
+    compute_instances_world_bounds, resolve_active_directional_light,
+    resolve_effective_render_settings, resolve_entity_local_asset, resolve_entity_terrain_chunks,
+    resolve_picked_entity, resolve_primary_camera, world_from_external_splat_file,
 };
 use engine_scene::spatial::query_splats_aabb_instanced;
 use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
+use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::types::SplatGpu;
+use engine_terrain::{TerrainComp, TerrainTrailContact, TrailChannel};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
@@ -64,6 +76,12 @@ pub struct EngineHost {
     pub bus: CommandBus,
     pub clock: FixedTimestep,
     pub pool: GpuSplatPool,
+    /// Dedicated GPU Linear Blend Skinning pass writing `rest_splats_buf` -> `live_splats_buf`
+    /// BEFORE `project_splats.wgsl` (preserving its 8/8 WebGPU storage buffer limit).
+    pub skinner: GpuSplatSkinner,
+    /// Dedicated GPU interactive `TerrainTrails` Compute Pass (`Print`/`Press`/`Ripple`)
+    /// writing `rest_splats_buf` -> `live_splats_buf` BEFORE `project_splats.wgsl` (4/8 storage buffers).
+    pub terrain_trails: GpuTerrainTrails,
     pub mpm: MpmSolver,
     pub renderer: SplatRenderer,
     pub reloader: SceneHotReloader,
@@ -71,7 +89,7 @@ pub struct EngineHost {
     pub scripts: LuauRuntime,
     /// Normalized keyboard input state fed by Studio/Player and exposed to Luau & GAS input bindings.
     pub input: InputState,
-    /// Explicit 7-stage frame & reconciliation scheduler.
+    /// Explicit 8-stage frame & reconciliation scheduler.
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
     pub entity_to_instance: HashMap<EntityId, u32>,
@@ -95,8 +113,17 @@ pub struct EngineHost {
     pub pending_step_dt: Option<f32>,
     pending_sim_ticks: u32,
     pending_script_ticks: u32,
+    pending_anim_ticks: u32,
+    pending_anim_init_pose: bool,
+    pub(crate) pending_mpm_rest_instance_restore: bool,
     pending_sim_dt: f32,
     play_world_visuals_dirty: bool,
+    play_world_structure_dirty: bool,
+    edit_anim_preview_active: bool,
+    /// Transient world-space bone matrices cached during Edit-mode Timeline scrub preview so
+    /// Viewport 3D bone & socket gizmos track the scrubbed pose without mutating `state.world`.
+    pub edit_anim_preview_bones: HashMap<EntityId, Vec<Mat4>>,
+    prev_kinematic_collider_pos: HashMap<EntityId, Vec3>,
     last_viewport_size: (u32, u32),
 }
 
@@ -129,6 +156,8 @@ impl EngineHost {
         };
 
         let pool = GpuSplatPool::new(device, 256);
+        let skinner = GpuSplatSkinner::new(device);
+        let terrain_trails = GpuTerrainTrails::new(device);
         let mpm = MpmSolver::new(device);
         let vw = width.max(64);
         let vh = height.max(64);
@@ -154,6 +183,8 @@ impl EngineHost {
             bus: CommandBus::new(),
             clock: FixedTimestep::new(60.0),
             pool,
+            skinner,
+            terrain_trails,
             mpm,
             renderer,
             reloader,
@@ -175,8 +206,15 @@ impl EngineHost {
             pending_step_dt: None,
             pending_sim_ticks: 0,
             pending_script_ticks: 0,
+            pending_anim_ticks: 0,
+            pending_anim_init_pose: false,
+            pending_mpm_rest_instance_restore: false,
             pending_sim_dt: 1.0 / 60.0,
             play_world_visuals_dirty: false,
+            play_world_structure_dirty: false,
+            edit_anim_preview_active: false,
+            edit_anim_preview_bones: HashMap::new(),
+            prev_kinematic_collider_pos: HashMap::new(),
             last_viewport_size: (vw, vh),
         };
         // Execute initial sync stages ONCE — zero double-baking!
@@ -186,6 +224,11 @@ impl EngineHost {
 
     pub(crate) fn last_viewport_size(&self) -> (u32, u32) {
         self.last_viewport_size
+    }
+
+    /// CPU mirror of `pool.rest_splats_buf` (needed by offline CLI `render_frame_to_rgba8` for CpuCounting parity).
+    pub fn pool_splats_cpu(&self) -> &[SplatGpu] {
+        &self.pool_splats_cpu
     }
 
     /// Run Command/Sync stages of `EngineSchedule` (`Command -> Hierarchy -> AssetSync -> InstanceSync`).
@@ -202,6 +245,20 @@ impl EngineHost {
     }
 
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.edit_anim_preview_active = false;
+        self.edit_anim_preview_bones.clear();
+        self.pending_mpm_rest_instance_restore = false;
+        self.prev_kinematic_collider_pos.clear();
+        // Warm TerrainComp cached grids once per scene/edit rebuild so Studio brush raycasts,
+        // Inspector stats, and GPU chunk baking all hit zero-copy `grid_cow()` at 60 FPS.
+        for (_, tc) in self
+            .state
+            .world
+            .ecs
+            .query_mut::<&mut engine_terrain::TerrainComp>()
+        {
+            tc.ensure_grid();
+        }
         if MpmSolver::world_has_mpm(&self.state.world) {
             self.entity_to_material.clear();
             self.instance_local_bounds.clear();
@@ -218,6 +275,10 @@ impl EngineHost {
                 .entity_to_instance()
                 .cloned()
                 .unwrap_or_default();
+            let bindings = self.mpm.skinned_bindings().to_vec();
+            self.upload_skin_bindings(device, queue, &bindings);
+            let trail_bindings = self.mpm.terrain_trail_bindings().to_vec();
+            self.upload_terrain_trail_bindings(device, &trail_bindings);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
             self.pool_splats_cpu = wb.splats;
@@ -237,6 +298,8 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
+            self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.state.set_scene_metrics(
                 assembled.bounds_min,
                 assembled.bounds_max,
@@ -252,6 +315,146 @@ impl EngineHost {
             self.scripts.reset_for_play();
             self.pending_rest_to_live_copy = true;
             self.pending_mpm_reset = true;
+            self.pending_anim_init_pose = true;
+        } else {
+            self.pool.set_use_live(false);
+        }
+    }
+
+    fn upload_skin_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        bindings: &[SkinnedSplatBinding],
+    ) {
+        if bindings.is_empty() {
+            self.skinner.clear();
+            return;
+        }
+        let mut slices = Vec::with_capacity(bindings.len());
+        let mut weights_gpu: Vec<SplatSkinWeightGpu> = Vec::new();
+        let mut splat_indices: Vec<u32> = Vec::new();
+        let mut bone_cursor: u32 = 0;
+
+        for b in bindings {
+            if b.splat_count == 0 || b.bone_count == 0 {
+                continue;
+            }
+            if bone_cursor.saturating_add(b.bone_count) > u16::MAX as u32 {
+                log::warn!(
+                    "Skinned entity #{} exceeds 65535 scene bone limit; skipping GPU skinning",
+                    b.entity_id.0
+                );
+                continue;
+            }
+            let bone_base = bone_cursor as u16;
+            slices.push(SkinnedEntitySlice {
+                entity_id: b.entity_id.0,
+                splat_offset: b.splat_offset,
+                splat_count: b.splat_count,
+                bone_offset: bone_cursor,
+                bone_count: b.bone_count,
+            });
+            for (local_i, &(idx4, w4)) in b.weights.iter().enumerate() {
+                let global_idx4 = [
+                    bone_base.saturating_add(idx4[0]),
+                    bone_base.saturating_add(idx4[1]),
+                    bone_base.saturating_add(idx4[2]),
+                    bone_base.saturating_add(idx4[3]),
+                ];
+                weights_gpu.push(SplatSkinWeightGpu::from_influences(global_idx4, w4));
+                splat_indices.push(b.splat_offset + local_i as u32);
+            }
+            bone_cursor = bone_cursor.saturating_add(b.bone_count);
+        }
+
+        self.skinner.upload_bindings(
+            device,
+            queue,
+            &self.pool,
+            slices,
+            &weights_gpu,
+            &splat_indices,
+            bone_cursor,
+        );
+    }
+
+    fn upload_terrain_trail_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[TerrainTrailBinding],
+    ) {
+        if bindings.is_empty() {
+            self.terrain_trails.clear();
+            return;
+        }
+        let mut terrains: Vec<TrailTerrainTransformGpu> = Vec::new();
+        let mut entity_ids: Vec<u64> = Vec::new();
+        let mut meta: Vec<TrailSplatMetaGpu> = Vec::new();
+        for b in bindings.iter().take(MAX_GPU_TRAIL_TERRAINS) {
+            let slot = terrains.len() as u32;
+            terrains.push(TrailTerrainTransformGpu::from_model_params(
+                b.model,
+                b.ripple_speed,
+                b.print_depth,
+                b.press_displacement,
+            ));
+            entity_ids.push(b.entity_id.0);
+            let is_ws = if b.is_world_space { 1u32 } else { 0u32 };
+            for (i, &reaction) in b.reactions.iter().enumerate() {
+                if reaction != 0 {
+                    meta.push(TrailSplatMetaGpu {
+                        splat_idx: b.splat_offset + i as u32,
+                        reaction: reaction as u32,
+                        is_world_space: is_ws,
+                        terrain_slot: slot,
+                    });
+                }
+            }
+        }
+        self.terrain_trails
+            .upload_bindings_multi(device, &meta, &terrains, &entity_ids);
+    }
+
+    /// Reconcile Edit-mode Skeleton bind-pose / BoneSocket attachments onto child transforms.
+    /// Always evaluates from bind/rest pose so moving a Skeleton root never uses stale world_bones.
+    pub(crate) fn sync_edit_mode_skeleton_attachments(&mut self) -> bool {
+        let updated = apply_skeleton_attachments(&mut self.state.world, true);
+        !updated.is_empty()
+    }
+
+    /// O(1) zero-rebake Stop rollback for MPM scenes when Play only mutated GPU instances
+    /// (e.g., articulated puppets or tint flashes) without structural spawns/despawns.
+    pub(crate) fn restore_mpm_rest_instances_o1(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if let Some(rest_insts) = self.mpm.rest_instances() {
+            self.pool.upload_instances(device, queue, rest_insts);
+        } else {
+            self.sync_world_to_gpu(device, queue);
+        }
+    }
+
+    /// Whether a transient Edit-mode Timeline scrub preview is currently displayed.
+    pub fn is_edit_anim_preview_active(&self) -> bool {
+        self.edit_anim_preview_active
+    }
+
+    /// Exit any transient Edit-mode Timeline scrub preview and restore exact Edit bind pose in O(1).
+    pub fn clear_edit_animation_preview(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.mode.is_playing() || !self.edit_anim_preview_active {
+            return;
+        }
+        self.edit_anim_preview_active = false;
+        self.edit_anim_preview_bones.clear();
+        self.skinner.reset_bones_to_identity();
+        self.pool.set_use_live(false);
+        if MpmSolver::world_has_mpm(&self.state.world) {
+            self.restore_mpm_rest_instances_o1(device, queue);
+        } else {
+            self.sync_instances_fast(device, queue);
         }
     }
 
@@ -259,6 +462,12 @@ impl EngineHost {
     /// (Transform, Active) and 64B `MaterialGpu` slots (PBR, Emissive, ShadingModel, Footprint,
     /// Ramp, Outline Group) with ZERO CPU re-baking and ZERO splat buffer re-uploads!
     pub(crate) fn sync_instances_fast(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.mode.is_playing() && self.edit_anim_preview_active {
+            self.edit_anim_preview_active = false;
+            self.edit_anim_preview_bones.clear();
+            self.skinner.reset_bones_to_identity();
+            self.pool.set_use_live(false);
+        }
         if MpmSolver::world_has_mpm(&self.state.world) || self.entity_to_instance.is_empty() {
             self.sync_world_to_gpu(device, queue);
             return;
@@ -300,6 +509,29 @@ impl EngineHost {
                     .unwrap_or(true);
                 if changed {
                     self.pool.update_single_instance(queue, inst_idx, new_inst);
+                    // Keep GpuTerrainTrails per-terrain model/inv_model in sync on O(1) Transform edits!
+                    if self
+                        .state
+                        .world
+                        .hecs_entity(eid)
+                        .map(|e| self.state.world.ecs.get::<&TerrainComp>(e).is_ok())
+                        .unwrap_or(false)
+                    {
+                        let model = self
+                            .state
+                            .world
+                            .hecs_entity(eid)
+                            .and_then(|e| {
+                                self.state
+                                    .world
+                                    .ecs
+                                    .get::<&GlobalTransform>(e)
+                                    .ok()
+                                    .map(|g| g.0)
+                            })
+                            .unwrap_or(Mat4::IDENTITY);
+                        self.terrain_trails.update_terrain_transform(eid.0, model);
+                    }
                 }
             }
         }
@@ -471,19 +703,30 @@ impl EngineHost {
             self.mode = EngineMode::Play { paused: false };
             return;
         }
+        let had_edit_preview = self.edit_anim_preview_active;
         self.play_world = Some(clone_play_world_initialized(&self.state.world));
         self.scripts.reset_for_play();
         self.input.clear_all();
-        self.play_world_visuals_dirty = false;
+        self.play_world_visuals_dirty = had_edit_preview;
+        self.play_world_structure_dirty = false;
+        self.edit_anim_preview_active = false;
+        self.edit_anim_preview_bones.clear();
+        self.prev_kinematic_collider_pos.clear();
+        self.skinner.reset_bones_to_identity();
+        self.terrain_trails.clear_contacts();
+        self.mpm.clear_kinematic_colliders();
         self.clock.reset();
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
         self.pending_mpm_reset = true;
         self.pending_sim_ticks = 0;
         self.pending_script_ticks = 0;
+        self.pending_anim_ticks = 0;
+        self.pending_anim_init_pose = true;
         self.mode = EngineMode::Play { paused: false };
         self.status_message =
-            "Entered Play Mode (Rest -> Live GPU snapshot + Luau/GAS + MPM active)".to_string();
+            "Entered Play Mode (Rest -> Live GPU snapshot + Luau/GAS + Animation + MPM active)"
+                .to_string();
     }
 
     pub fn pause_play(&mut self) {
@@ -507,10 +750,28 @@ impl EngineHost {
         self.play_world = None;
         self.scripts.reset_for_play();
         self.input.clear_all();
-        if self.play_world_visuals_dirty {
+        if self.play_world_structure_dirty {
             self.state.dirty.full_asset_rebuild = true;
-            self.play_world_visuals_dirty = false;
+        } else if self.play_world_visuals_dirty {
+            if MpmSolver::world_has_mpm(&self.state.world) {
+                // O(1) GPU instance restore from MpmSolver::rest_instances() (ZERO MPM rebuild, ZERO splat re-upload!)
+                self.pending_mpm_rest_instance_restore = true;
+            } else {
+                // Non-MPM articulated/script instance moves: O(1) GPU instance restore, ZERO rebake!
+                self.state.dirty.flags |= DirtyFlags::SYNC_INSTANCES;
+                for &eid in self.entity_to_instance.keys() {
+                    self.state.dirty.dirty_instances.insert(eid.0);
+                }
+            }
         }
+        self.play_world_visuals_dirty = false;
+        self.play_world_structure_dirty = false;
+        self.edit_anim_preview_active = false;
+        self.edit_anim_preview_bones.clear();
+        self.prev_kinematic_collider_pos.clear();
+        self.skinner.reset_bones_to_identity();
+        self.terrain_trails.clear_contacts();
+        self.mpm.clear_kinematic_colliders();
         self.pool.clear_live_overlay();
         self.pool_splats_cpu
             .truncate(self.pool.base_splat_count as usize);
@@ -521,6 +782,8 @@ impl EngineHost {
         self.pending_step_ticks = 0;
         self.pending_sim_ticks = 0;
         self.pending_script_ticks = 0;
+        self.pending_anim_ticks = 0;
+        self.pending_anim_init_pose = false;
         self.clock.reset();
         self.mode = EngineMode::Edit;
         self.status_message = "Stopped Play Mode — Restored Edit Snapshot".to_string();
@@ -677,11 +940,12 @@ impl EngineHost {
 
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(fixed_ticks);
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(fixed_ticks);
+        self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
         fixed_ticks
     }
 
-    /// Promote queued `StepSim` ticks into `pending_sim_ticks` & `pending_script_ticks` and advance clock.
+    /// Promote queued `StepSim` ticks into `pending_sim_ticks`, `pending_script_ticks`, & `pending_anim_ticks`.
     fn promote_pending_step_ticks(&mut self) -> u32 {
         if self.pending_step_ticks == 0 {
             return 0;
@@ -693,6 +957,7 @@ impl EngineHost {
         self.elapsed_anim = self.clock.sim_time * self.state.settings.anim_speed;
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(n);
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(n);
+        self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(n);
         self.pending_sim_dt = step_dt.unwrap_or(self.clock.fixed_dt);
         n
     }
@@ -731,6 +996,8 @@ impl EngineHost {
                 merged_out.cues.extend(out.cues);
                 merged_out.dirty_instances.extend(out.dirty_instances);
                 merged_out.structure_changed |= out.structure_changed;
+                merged_out.terrain_craters.extend(out.terrain_craters);
+                merged_out.terrain_trails.extend(out.terrain_trails);
                 merged_out.logs.extend(out.logs);
             }
             self.play_world = Some(pw);
@@ -748,18 +1015,35 @@ impl EngineHost {
         for &(pos, imp, rad) in &out.impulses {
             self.mpm.queue_impulse(pos, imp, rad);
         }
-        if out.dirty_instances.is_empty() && !out.structure_changed {
-            return;
+        if !out.dirty_instances.is_empty() || out.structure_changed {
+            self.apply_play_world_visual_script_output(device, queue, out);
         }
+        for &([x, z], channel, radius, strength) in &out.terrain_trails {
+            let _ = self.inject_play_terrain_trail(x, z, channel, radius, strength);
+        }
+        for &([x, z], radius, depth) in &out.terrain_craters {
+            // Luau `flush_commands` already stamped the crater onto `play_world` so same-tick
+            // callbacks observe it; reconcile GPU splats + MPM heightfield + shockwave trails ONCE!
+            let _ = self.apply_play_terrain_crater_inner(device, queue, x, z, radius, depth, true);
+        }
+    }
+
+    fn apply_play_world_visual_script_output(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out: &ScriptStepOutput,
+    ) {
         let Some(ref pw) = self.play_world else {
             return;
         };
         self.play_world_visuals_dirty = true;
+        self.play_world_structure_dirty |= out.structure_changed;
 
         if self.mpm.particle_count() > 0 {
-            // 1. O(1) GPU instance updates for ALL base entities (static & MPM):
+            // 1. O(1) GPU instance updates for ALL base entities (static, skinned & MPM):
             //    supports hit-flash / shield tint overrides, Active visibility toggles,
-            //    and delta-transform moves on static entities with ZERO MPM reset!
+            //    and delta-transform / local-space moves on static & animated entities with ZERO MPM reset!
             for (&eid, &inst_idx) in &self.entity_to_instance {
                 let active = pw.is_effective_active(eid);
                 let mut new_inst = if !self.mpm.is_mpm_entity(eid) {
@@ -767,18 +1051,22 @@ impl EngineHost {
                         .hecs_entity(eid)
                         .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
                         .unwrap_or(Mat4::IDENTITY);
-                    let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
-                    if !cur_model.abs_diff_eq(rest_model, 1e-4)
-                        && rest_model.determinant().abs() > 1e-8
-                    {
-                        let delta = cur_model * rest_model.inverse();
-                        GpuInstance::from_transform(eid.0, delta, active)
+                    if self.mpm.is_skinned_entity(eid) {
+                        GpuInstance::from_transform(eid.0, cur_model, active)
                     } else {
-                        let mut inst = GpuInstance::identity_live(eid.0);
-                        if !active {
-                            inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                        let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
+                        if !cur_model.abs_diff_eq(rest_model, 1e-4)
+                            && rest_model.determinant().abs() > 1e-8
+                        {
+                            let delta = cur_model * rest_model.inverse();
+                            GpuInstance::from_transform(eid.0, delta, active)
+                        } else {
+                            let mut inst = GpuInstance::identity_live(eid.0);
+                            if !active {
+                                inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                            }
+                            inst
                         }
-                        inst
                     }
                 } else {
                     let mut inst = GpuInstance::identity_live(eid.0);
@@ -817,54 +1105,16 @@ impl EngineHost {
                     .iter()
                     .any(|id| !self.entity_to_instance.contains_key(id));
             if needs_overlay_sync {
-                let res = self.state.bake_resolution.clamp(0.05, 0.35);
-                let base_i = self.pool.base_instance_count;
-                let mut overlay_splats: Vec<SplatGpu> = Vec::new();
-                let mut overlay_inst_ids: Vec<u32> = Vec::new();
-                let mut overlay_instances: Vec<GpuInstance> = Vec::new();
-                let mut overlay_world_cpu: Vec<SplatGpu> = Vec::new();
-
-                for &id in pw.entity_ids() {
-                    if self.entity_to_instance.contains_key(&id) || !pw.is_effective_active(id) {
-                        continue;
-                    }
-                    let Some((aid, model, ext_mat, is_external)) =
-                        resolve_entity_local_asset(pw, id, &mut self.state.assets, res)
-                    else {
-                        continue;
-                    };
-                    let Some(asset) = self.state.assets.get(aid) else {
-                        continue;
-                    };
-                    if asset.splats.is_empty() {
-                        continue;
-                    }
-                    let inst_slot = base_i + overlay_instances.len() as u32;
-                    let mut inst = GpuInstance::from_transform(id.0, model, true);
-                    if is_external {
-                        if let Some(ref m) = ext_mat {
-                            inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
-                        }
-                    }
-                    overlay_instances.push(inst);
-                    let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
-                    for &ls in &asset.splats {
-                        overlay_splats.push(ls);
-                        overlay_inst_ids.push(inst_slot);
-                        overlay_world_cpu.push(if is_identity { ls } else { ls.transformed(model) });
-                    }
-                }
-
-                self.pool.update_live_overlay(
+                sync_play_mpm_live_overlay_fields(
                     device,
                     queue,
-                    &overlay_splats,
-                    &overlay_inst_ids,
-                    &overlay_instances,
+                    pw,
+                    &self.entity_to_instance,
+                    &mut self.state.assets,
+                    self.state.bake_resolution,
+                    &mut self.pool,
+                    &mut self.pool_splats_cpu,
                 );
-                self.pool_splats_cpu
-                    .truncate(self.pool.base_splat_count as usize);
-                self.pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
             }
             return;
         }
@@ -880,6 +1130,19 @@ impl EngineHost {
                 &mut self.state.assets,
                 Some(self.state.bake_resolution),
             );
+            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+                .entity_ids()
+                .iter()
+                .filter_map(|&eid| {
+                    let e = pw.hecs_entity(eid)?;
+                    let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
+                    if sk.skinned && !sk.skin_matrices.is_empty() {
+                        Some((eid, sk.skin_matrices.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
             self.pool.upload_rest_instanced(
                 device,
                 queue,
@@ -889,11 +1152,18 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
+            for (eid, mats) in live_skin_palettes {
+                self.skinner.update_entity_bones(eid.0, &mats);
+            }
+            self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
             self.pending_rest_to_live_copy = true;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
         } else {
             // Mirror `sync_instances_fast`: diff ALL instanced entities so parent->child
             // transforms, active cascades, and live tint/flash overrides propagate in O(1)!
@@ -1184,48 +1454,1324 @@ impl EngineHost {
         }
     }
 
-    fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if !self.state.dirty.is_empty() || !self.state.pending_runtime_hooks.is_empty() {
-            self.run_sync_stages_from_flush(device, queue);
+    pub(crate) fn handle_anim_play(
+        &mut self,
+        entity: EntityId,
+        clip_or_state: &str,
+        crossfade: f32,
+    ) -> Result<String, String> {
+        // Validate entity, component, and target clip/state BEFORE entering Play mode
+        {
+            let w = self.active_world();
+            let e = w
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let ap = w
+                .ecs
+                .get::<&AnimPlayerComp>(e)
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            let valid = ap
+                .state_machine
+                .as_ref()
+                .and_then(|sm| sm.find_state(clip_or_state))
+                .is_some()
+                || ap.find_clip(clip_or_state).is_some();
+            if !valid {
+                return Err(format!(
+                    "Animation state or clip '{clip_or_state}' not found on entity {}",
+                    entity.0
+                ));
+            }
         }
-        if self.run_script_and_gas_ticks(device, queue) {
-            self.schedule.metrics.script_gas_runs =
-                self.schedule.metrics.script_gas_runs.saturating_add(1);
+        self.ensure_play_world_for_gas();
+        let pw = self
+            .play_world
+            .take()
+            .ok_or_else(|| "No active Play world".to_string())?;
+        let res: Result<(), String> = (|| {
+            let e = pw
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let mut ap = pw
+                .ecs
+                .get::<&mut AnimPlayerComp>(e)
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            ap.play(clip_or_state, crossfade)
+        })();
+        self.play_world = Some(pw);
+        res?;
+        self.pending_anim_init_pose = true;
+        let msg = format!("Playing animation '{clip_or_state}' on #{}", entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_anim_play_layer(
+        &mut self,
+        entity: EntityId,
+        layer_name: &str,
+        clip_name: &str,
+        mask: Option<engine_anim::BoneMask>,
+        mode: Option<engine_anim::LayerBlendMode>,
+        blend_in: f32,
+        blend_out: f32,
+        looping: bool,
+    ) -> Result<String, String> {
+        {
+            let w = self.active_world();
+            let e = w
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let ap = w
+                .ecs
+                .get::<&AnimPlayerComp>(e)
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            if ap.find_clip(clip_name).is_none() {
+                return Err(format!(
+                    "Animation clip '{clip_name}' not found on entity {}",
+                    entity.0
+                ));
+            }
         }
+        self.ensure_play_world_for_gas();
+        let pw = self
+            .play_world
+            .take()
+            .ok_or_else(|| "No active Play world".to_string())?;
+        let res: Result<(), String> = (|| {
+            let e = pw
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let mut ap = pw
+                .ecs
+                .get::<&mut AnimPlayerComp>(e)
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            ap.play_layer(layer_name, clip_name, mask, mode, blend_in, blend_out, looping)
+        })();
+        self.play_world = Some(pw);
+        res?;
+        self.pending_anim_init_pose = true;
+        let msg = format!(
+            "Playing animation layer '{layer_name}'='{clip_name}' on #{}",
+            entity.0
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    pub(crate) fn handle_anim_set_param(
+        &mut self,
+        entity: EntityId,
+        param: &str,
+        value: engine_anim::AnimParamValue,
+    ) -> Result<String, String> {
+        {
+            let w = self.active_world();
+            let e = w
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            if w.ecs.get::<&AnimPlayerComp>(e).is_err() {
+                return Err(format!("Entity {} has no AnimPlayerComp", entity.0));
+            }
+        }
+        self.ensure_play_world_for_gas();
+        let pw = self
+            .play_world
+            .take()
+            .ok_or_else(|| "No active Play world".to_string())?;
+        let res: Result<(), String> = (|| {
+            let e = pw
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let mut ap = pw
+                .ecs
+                .get::<&mut AnimPlayerComp>(e)
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            match value {
+                engine_anim::AnimParamValue::Float(v) => ap.set_float(param, v),
+                engine_anim::AnimParamValue::Bool(v) => ap.set_bool(param, v),
+                engine_anim::AnimParamValue::Int(v) => ap.set_int(param, v),
+                engine_anim::AnimParamValue::Trigger(true) => ap.set_trigger(param),
+                engine_anim::AnimParamValue::Trigger(false) => {
+                    ap.ensure_runtime_init();
+                    ap.params
+                        .insert(param.to_string(), engine_anim::AnimParamValue::Trigger(false));
+                }
+            }
+            Ok(())
+        })();
+        self.play_world = Some(pw);
+        res?;
+        let msg = format!("Set animation param '{param}' on #{}", entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Stage 3 (`AnimationStage`): evaluate skeletal clips, state machines, IK/Aim/Springs,
+    /// synchronize bound child entities & `BoneSocketComp` props via O(1) 96B `GpuInstance` writes,
+    /// update moving kinematic MPM colliders, route `AnimNotifyEvent`s to Luau/GAS, and dispatch
+    /// `GpuSplatSkinner` (`rest_splats_buf` -> `live_splats_buf`) BEFORE `RenderStage`.
+    pub(crate) fn run_animation_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+    ) -> bool {
+        self.promote_pending_step_ticks();
+
+        if !self.mode.is_playing() {
+            if self.edit_anim_preview_active && self.skinner.has_skinned_splats() {
+                if self.pending_rest_to_live_copy {
+                    self.pool.copy_rest_to_live(encoder);
+                    self.pending_rest_to_live_copy = false;
+                    self.skinner.mark_dirty();
+                }
+                return self
+                    .skinner
+                    .encode_skin_pass(device, queue, encoder, &self.pool);
+            }
+            return false;
+        }
+
+        let ticks = self.pending_anim_ticks;
+        self.pending_anim_ticks = 0;
+        let tick_dt = self.pending_sim_dt;
+        let sim_time = self.clock.sim_time;
+        let ran_cpu = self.step_animation_ticks_cpu(device, queue, ticks, tick_dt, sim_time);
+
+        let need_live_pass =
+            self.skinner.has_skinned_splats() || self.terrain_trails.has_terrain_splats();
+        if need_live_pass {
+            if self.pending_rest_to_live_copy {
+                // If PhysicsStage is about to submit multi-tick sub-encoders before `encoder`,
+                // submit `copy_rest_to_live` immediately so MPM never reads uncopied live splats!
+                if self.mpm.particle_count() > 0 && self.pending_sim_ticks > 1 {
+                    let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("anim_rest_to_live_pre_mpm"),
+                    });
+                    self.pool.copy_rest_to_live(&mut copy_enc);
+                    queue.submit(Some(copy_enc.finish()));
+                } else {
+                    self.pool.copy_rest_to_live(encoder);
+                }
+                self.pending_rest_to_live_copy = false;
+                self.skinner.mark_dirty();
+                self.terrain_trails.mark_dirty();
+            }
+            let skinned = if self.skinner.has_skinned_splats() {
+                self.skinner
+                    .encode_skin_pass(device, queue, encoder, &self.pool)
+            } else {
+                false
+            };
+            let trails_ran = if self.terrain_trails.has_terrain_splats() {
+                self.terrain_trails
+                    .encode_pass(device, queue, encoder, &self.pool)
+            } else {
+                false
+            };
+            return ran_cpu || skinned || trails_ran;
+        }
+        ran_cpu
+    }
+
+    /// Step interactive `TerrainTrails` contact ages on `play_world` and upload active world-space
+    /// contacts to `GpuTerrainTrails`.
+    fn step_play_terrain_trails_cpu(&mut self, pw: &mut GameWorld, dt: f32) -> bool {
+        let mut gpu_contacts: Vec<TrailContactGpu> = Vec::new();
+        let ids: Vec<EntityId> = pw.entity_ids().to_vec();
+        for id in ids {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = pw.hecs_entity(id) else {
+                continue;
+            };
+            let global = pw
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(e) {
+                if dt > 0.0 {
+                    tc.step_trails(dt);
+                }
+                let default_dur = tc.trails_config.decay_seconds.max(0.1);
+                for c in &tc.active_trails {
+                    let wp = global.transform_point3(Vec3::new(c.pos_xz[0], 0.0, c.pos_xz[1]));
+                    let dur = if c.duration > 0.0 {
+                        c.duration
+                    } else {
+                        default_dur
+                    };
+                    gpu_contacts.push(TrailContactGpu {
+                        pos_rad_str: [wp.x, wp.z, c.radius, c.strength],
+                        age_dur_chan: [c.age, dur, c.channel.as_u32() as f32, 0.0],
+                    });
+                }
+            }
+        }
+        self.terrain_trails.set_contacts(&gpu_contacts);
+        !gpu_contacts.is_empty()
+    }
+
+    /// Inject a transient Play-mode interactive `TerrainTrails` contact (`Print`, `Press`, `Ripple`)
+    /// at world `(world_x, world_z)`. Never mutates Edit-mode `state.world`.
+    pub fn inject_play_terrain_trail(
+        &mut self,
+        world_x: f32,
+        world_z: f32,
+        channel: TrailChannel,
+        radius: f32,
+        strength: f32,
+    ) -> Result<String, String> {
+        if !world_x.is_finite()
+            || !world_z.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !strength.is_finite()
+            || strength <= 0.0
+        {
+            return Err(
+                "Invalid terrain trail parameters (world_x/z must be finite, radius > 0, strength > 0)"
+                    .to_string(),
+            );
+        }
+        // Validate an active TerrainComp with trails enabled exists BEFORE entering Play mode!
+        let has_enabled_terrain = find_terrain_at_world_xz(self.active_world(), world_x, world_z)
+            .and_then(|tid| {
+                let e = self.active_world().hecs_entity(tid)?;
+                self.active_world()
+                    .ecs
+                    .get::<&TerrainComp>(e)
+                    .ok()
+                    .map(|tc| tc.trails_config.enabled)
+            })
+            .unwrap_or(false);
+        if !has_enabled_terrain {
+            return Err(
+                "No active TerrainComp entity with trails enabled in scene".to_string(),
+            );
+        }
+        self.ensure_play_world_for_gas();
+        let Some(mut pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+        let injected = inject_terrain_trail_into_world(
+            &mut pw,
+            world_x,
+            world_z,
+            channel,
+            radius,
+            strength,
+        );
+        if injected {
+            self.step_play_terrain_trails_cpu(&mut pw, 0.0);
+        }
+        self.play_world = Some(pw);
+        if injected {
+            Ok(format!(
+                "Stamped terrain trail ({channel:?}) at ({world_x:.2}, {world_z:.2})"
+            ))
+        } else {
+            Err("Terrain trail contact rejected (disabled or invalid)".to_string())
+        }
+    }
+
+    /// Re-synchronize transient Play-mode VFX overlay splats/instances in an MPM scene
+    /// without polluting `pool.base_instance_count` or resetting live MPM particles.
+    fn sync_play_mpm_live_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pw: &GameWorld,
+    ) {
+        sync_play_mpm_live_overlay_fields(
+            device,
+            queue,
+            pw,
+            &self.entity_to_instance,
+            &mut self.state.assets,
+            self.state.bake_resolution,
+            &mut self.pool,
+            &mut self.pool_splats_cpu,
+        );
+    }
+
+    /// Runtime Play-mode impact crater deformation (`ctx.terrain.stamp_crater`).
+    /// Mutates ONLY `play_world` (never `state.world`), incrementally re-bakes ONLY dirty chunks
+    /// via `AssetServer`, updates GPU splats + MPM `terrain_height_tex` (without resetting MPM
+    /// particles!), and marks `play_world_structure_dirty` so Stop rolls back cleanly!
+    pub fn apply_play_terrain_crater(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world_x: f32,
+        world_z: f32,
+        radius: f32,
+        depth: f32,
+    ) -> Result<String, String> {
+        self.apply_play_terrain_crater_inner(device, queue, world_x, world_z, radius, depth, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn apply_play_terrain_crater_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world_x: f32,
+        world_z: f32,
+        radius: f32,
+        depth: f32,
+        already_stamped_cpu: bool,
+    ) -> Result<String, String> {
+        if !world_x.is_finite()
+            || !world_z.is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !depth.is_finite()
+            || depth <= 0.0
+        {
+            return Err(
+                "Invalid crater parameters (world_x/z must be finite, radius > 0, depth > 0)"
+                    .to_string(),
+            );
+        }
+        if find_terrain_at_world_xz(self.active_world(), world_x, world_z).is_none() {
+            return Err("No active TerrainComp entity in scene".to_string());
+        }
+        self.ensure_play_world_for_gas();
+        // Flush any pending initial MPM rest-reset BEFORE uploading the cratered heightfield
+        // so a deferred `reset_to_rest` can never overwrite our fresh crater!
         if self.pending_mpm_reset {
             self.mpm.reset_to_rest(queue);
             self.pending_mpm_reset = false;
         }
+        let Some(mut pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+
+        let Some(tid) = find_terrain_at_world_xz(&pw, world_x, world_z) else {
+            self.play_world = Some(pw);
+            return Err("No active TerrainComp entity in Play world".to_string());
+        };
+
+        let (global, dirty_chunks_count) = {
+            let e = pw.hecs_entity(tid).expect("terrain hecs entity");
+            let global = pw
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            if already_stamped_cpu {
+                let dc = pw
+                    .ecs
+                    .get::<&TerrainComp>(e)
+                    .map(|tc| tc.dirty_chunks.len())
+                    .unwrap_or(0);
+                (global, dc)
+            } else {
+                let surface_y = pw
+                    .ecs
+                    .get::<&TerrainComp>(e)
+                    .map(|tc| tc.sample_world(global, world_x, world_z).pos[1])
+                    .unwrap_or(0.0);
+                let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+                    global.inverse()
+                } else {
+                    Mat4::IDENTITY
+                };
+                let lp = inv.transform_point3(Vec3::new(world_x, surface_y, world_z));
+                let sx = global.x_axis.truncate().length().max(1e-3);
+                let sy = global.y_axis.truncate().length().max(1e-3);
+                let sz = global.z_axis.truncate().length().max(1e-3);
+                let local_radius = radius / ((sx + sz) * 0.5);
+                let local_depth = depth / sy;
+                let res = {
+                    let mut tc = pw
+                        .ecs
+                        .get::<&mut TerrainComp>(e)
+                        .expect("TerrainComp present");
+                    tc.stamp_crater_local(lp.x, lp.z, local_radius, local_depth)
+                };
+                (global, res.dirty_chunks.len())
+            }
+        };
+
+        // Also stamp shockwave footprint + grass press trail at crater center
+        inject_terrain_trail_into_world(
+            &mut pw,
+            world_x,
+            world_z,
+            TrailChannel::Print,
+            (radius * 0.9).max(0.4),
+            1.15,
+        );
+        inject_terrain_trail_into_world(
+            &mut pw,
+            world_x,
+            world_z,
+            TrailChannel::Press,
+            (radius * 1.35).max(0.6),
+            1.1,
+        );
+
+        // Incremental GPU update (ONLY dirty chunks rebake via AssetServer!)
+        if self.mpm.particle_count() > 0 {
+            if let Some(e) = pw.hecs_entity(tid) {
+                if let Ok(tc) = pw.ecs.get::<&TerrainComp>(e) {
+                    let field = extract_mpm_terrain_field(&tc, global);
+                    self.mpm.upload_terrain_field(device, queue, Some(&field));
+                }
+            }
+            let tail_offset = self.mpm.terrain_tail_splat_offset() as usize;
+            let base_inst_ids: Vec<u32> = self
+                .mpm
+                .rest_splat_instance_ids()
+                .map(|ids| ids[..ids.len().min(tail_offset)].to_vec())
+                .unwrap_or_default();
+            if tail_offset <= self.pool_splats_cpu.len() && base_inst_ids.len() == tail_offset {
+                let mut new_splats = self.pool_splats_cpu[..tail_offset].to_vec();
+                let mut new_inst_ids = base_inst_ids;
+                // Strictly slice BASE instances only (never bake live VFX overlays into base_instance_count!)
+                let base_inst_count = (self.pool.base_instance_count as usize)
+                    .min(self.pool.instances_cpu.len());
+                let cur_base_instances = self.pool.instances_cpu[..base_inst_count].to_vec();
+                let mut trail_bindings = Vec::new();
+                for &id in pw.entity_ids() {
+                    if !pw.is_effective_active(id) {
+                        continue;
+                    }
+                    let Some(resolved) =
+                        resolve_entity_terrain_chunks(&pw, id, &mut self.state.assets, false)
+                    else {
+                        continue;
+                    };
+                    let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
+                    let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+                    let splat_offset = new_splats.len() as u32;
+                    let mut reactions = Vec::new();
+                    for &aid in &resolved.chunk_asset_ids {
+                        if let Some(asset) = self.state.assets.get(aid) {
+                            for (i, ls) in asset.splats.iter().enumerate() {
+                                let s = if is_identity {
+                                    *ls
+                                } else {
+                                    ls.transformed(resolved.model)
+                                };
+                                new_splats.push(s);
+                                new_inst_ids.push(inst_idx);
+                                if resolved.trails_enabled {
+                                    reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
+                                }
+                            }
+                        }
+                    }
+                    let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
+                    if resolved.trails_enabled && splat_count > 0 {
+                        trail_bindings.push(TerrainTrailBinding {
+                            entity_id: id,
+                            splat_offset,
+                            splat_count,
+                            reactions,
+                            model: resolved.model,
+                            is_world_space: true,
+                            ripple_speed: resolved.ripple_speed,
+                            print_depth: resolved.print_depth,
+                            press_displacement: resolved.press_displacement,
+                        });
+                    }
+                }
+                self.pool.upload_rest_instanced(
+                    device,
+                    queue,
+                    &new_splats,
+                    &new_inst_ids,
+                    &cur_base_instances,
+                );
+                self.pool_splats_cpu = new_splats;
+                self.upload_terrain_trail_bindings(device, &trail_bindings);
+                // Re-attach any active Play-mode VFX live overlay tail cleanly!
+                self.sync_play_mpm_live_overlay(device, queue, &pw);
+                self.pending_rest_to_live_copy = true;
+            }
+        } else {
+            let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+                .entity_ids()
+                .iter()
+                .filter_map(|&eid| {
+                    let e = pw.hecs_entity(eid)?;
+                    let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
+                    if sk.skinned && !sk.skin_matrices.is_empty() {
+                        Some((eid, sk.skin_matrices.clone()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            let assembled = assemble_scene_instances(
+                &pw,
+                &mut self.state.assets,
+                Some(self.state.bake_resolution),
+            );
+            self.pool.upload_rest_instanced(
+                device,
+                queue,
+                &assembled.local_splats,
+                &assembled.splat_instance_ids,
+                &assembled.instances,
+            );
+            self.pool
+                .upload_materials(device, queue, &assembled.materials);
+            self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
+            for (eid, mats) in live_skin_palettes {
+                self.skinner.update_entity_bones(eid.0, &mats);
+            }
+            self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
+            self.pool_splats_cpu = assembled.local_splats;
+            self.instance_local_bounds = assembled.instance_local_bounds;
+            self.entity_to_instance = assembled.entity_to_instance;
+            self.entity_to_material = assembled.entity_to_material;
+            self.pending_rest_to_live_copy = true;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
+        }
+
+        self.step_play_terrain_trails_cpu(&mut pw, 0.0);
+        self.play_world = Some(pw);
+        self.play_world_structure_dirty = true;
+        let msg = format!(
+            "Stamped runtime crater at ({world_x:.2}, {world_z:.2}, r={radius:.2}, d={depth:.2}, {dirty_chunks_count} dirty chunk(s))"
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Evaluate CPU animation state (clips, state machine, IK/Aim/Springs, bound/socketed transforms,
+    /// O(1) GPU instance updates, MPM kinematic colliders, and AnimNotify routing) for `ticks` fixed steps.
+    fn step_animation_ticks_cpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ticks: u32,
+        tick_dt: f32,
+        sim_time: f32,
+    ) -> bool {
+        let init_pose = self.pending_anim_init_pose;
+        self.pending_anim_init_pose = false;
+
+        let Some(mut pw) = self.play_world.take() else {
+            return false;
+        };
+
+        let mut has_any_rig_or_socket = false;
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            if let Some(e) = pw.hecs_entity(id) {
+                if pw.ecs.get::<&SkeletonComp>(e).is_ok()
+                    || pw.ecs.get::<&BoneSocketComp>(e).is_ok()
+                {
+                    has_any_rig_or_socket = true;
+                    break;
+                }
+            }
+        }
+        if !has_any_rig_or_socket {
+            let trails_active = if ticks > 0 || init_pose {
+                self.step_play_terrain_trails_cpu(&mut pw, (ticks as f32) * tick_dt)
+            } else {
+                false
+            };
+            self.play_world = Some(pw);
+            return trails_active;
+        }
+
+        // Run `ticks` animation steps (or 1 zero-dt Frame-0 pose pass right after Enter Play!)
+        let eval_steps = if ticks > 0 {
+            ticks
+        } else if init_pose {
+            1
+        } else {
+            0
+        };
+        if eval_steps == 0 {
+            self.play_world = Some(pw);
+            return false;
+        }
+
+        let step_dt = if ticks > 0 { tick_dt } else { 0.0 };
+        let mut collected_notifies: Vec<(EntityId, engine_anim::AnimNotifyEvent)> = Vec::new();
+        let entity_ids: Vec<EntityId> = pw.entity_ids().to_vec();
+
+        for _ in 0..eval_steps {
+            for &id in &entity_ids {
+                if !pw.is_effective_active(id) {
+                    continue;
+                }
+                let Some(e) = pw.hecs_entity(id) else {
+                    continue;
+                };
+                if pw.ecs.get::<&SkeletonComp>(e).is_err() {
+                    continue;
+                }
+                let root_world = pw
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut sk = match pw.ecs.get::<&SkeletonComp>(e) {
+                    Ok(s) => (*s).clone(),
+                    Err(_) => continue,
+                };
+                let mut ap_opt = pw.ecs.get::<&AnimPlayerComp>(e).ok().map(|p| (*p).clone());
+                if let Some(ref mut ap) = ap_opt {
+                    let out = ap.evaluate_tick(&mut sk, root_world, step_dt);
+                    for n in out.fired_notifies {
+                        collected_notifies.push((id, n));
+                    }
+                    let _ = pw.ecs.insert_one(e, ap.clone());
+                } else {
+                    // Refresh world_bones even when root moved without AnimPlayerComp!
+                    sk.refresh_world_bones(root_world);
+                }
+                if sk.skinned && !sk.skin_matrices.is_empty() {
+                    self.skinner.update_entity_bones(id.0, &sk.skin_matrices);
+                }
+                let _ = pw.ecs.insert_one(e, sk);
+            }
+        }
+
+        // Synchronize articulated puppet limbs (`bound_entity_name`) & `BoneSocketComp` props -> HierarchyStage!
+        let driven_ids = apply_skeleton_attachments(&mut pw, false);
+        if !driven_ids.is_empty() {
+            self.play_world_visuals_dirty = true;
+            self.sync_play_world_instances_o1(queue, &pw);
+        }
+
+        // Synchronize moving kinematic SDF colliders into GPU MPM solver (with real linear velocity!)
+        if self.mpm.particle_count() > 0 {
+            let total_dt = (eval_steps as f32 * step_dt).max(1e-4);
+            self.sync_mpm_kinematic_colliders(&pw, &driven_ids, if ticks > 0 { total_dt } else { 0.0 });
+        }
+
+        // Route fired AnimNotifyEvents into LuauRuntime (GameplayEvent & immediate GameplayCue!)
+        // AND auto-inject interactive TerrainTrails contacts on Footstep / Slam notifies!
+        let mut cue_merged_out = ScriptStepOutput::default();
+        for (eid, notify) in collected_notifies {
+            let tag_lower = notify.tag.to_ascii_lowercase();
+            if tag_lower.contains("footstep") || tag_lower.contains("slam") {
+                if let Some(pos) = pw
+                    .hecs_entity(eid)
+                    .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                    .map(|m| m.transform_point3(Vec3::ZERO))
+                {
+                    let is_slam = tag_lower.contains("slam");
+                    let underwater = sample_first_terrain_underwater(&pw, pos.x, pos.z);
+                    if underwater {
+                        inject_terrain_trail_into_world(
+                            &mut pw,
+                            pos.x,
+                            pos.z,
+                            TrailChannel::Ripple,
+                            if is_slam { 0.85 } else { 0.45 },
+                            if is_slam { 1.25 } else { 1.0 },
+                        );
+                    } else if is_slam {
+                        inject_terrain_trail_into_world(
+                            &mut pw,
+                            pos.x,
+                            pos.z,
+                            TrailChannel::Print,
+                            0.85,
+                            1.2,
+                        );
+                        inject_terrain_trail_into_world(
+                            &mut pw,
+                            pos.x,
+                            pos.z,
+                            TrailChannel::Press,
+                            1.25,
+                            1.1,
+                        );
+                    } else {
+                        inject_terrain_trail_into_world(
+                            &mut pw,
+                            pos.x,
+                            pos.z,
+                            TrailChannel::Print,
+                            0.35,
+                            0.9,
+                        );
+                        inject_terrain_trail_into_world(
+                            &mut pw,
+                            pos.x,
+                            pos.z,
+                            TrailChannel::Press,
+                            0.55,
+                            0.85,
+                        );
+                    }
+                }
+            }
+            match notify.kind {
+                AnimNotifyKind::GameplayEvent | AnimNotifyKind::LuauCallback => {
+                    self.scripts.send_gameplay_event(GameplayEvent {
+                        tag: GameplayTag::new(&notify.tag),
+                        instigator: eid.0,
+                        target: eid.0,
+                        magnitude: notify.magnitude,
+                        payload: notify.payload,
+                    });
+                }
+                AnimNotifyKind::GameplayCue => {
+                    let position = pw
+                        .hecs_entity(eid)
+                        .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                        .map(|m| m.transform_point3(Vec3::ZERO).to_array());
+                    let cue = GameplayCueEvent {
+                        cue_tag: GameplayTag::new(&notify.tag),
+                        op: GameplayCueOp::Executed,
+                        source_entity: eid.0,
+                        target_entity: eid.0,
+                        magnitude: notify.magnitude,
+                        position,
+                        payload: notify.payload,
+                    };
+                    let out = self.scripts.dispatch_gameplay_cue(&mut pw, cue, sim_time);
+                    cue_merged_out.impulses.extend(out.impulses);
+                    cue_merged_out.cues.extend(out.cues);
+                    cue_merged_out.dirty_instances.extend(out.dirty_instances);
+                    cue_merged_out.structure_changed |= out.structure_changed;
+                    cue_merged_out.terrain_craters.extend(out.terrain_craters);
+                    cue_merged_out.terrain_trails.extend(out.terrain_trails);
+                    cue_merged_out.logs.extend(out.logs);
+                }
+            }
+        }
+
+        self.step_play_terrain_trails_cpu(&mut pw, (eval_steps as f32) * step_dt);
+        self.play_world = Some(pw);
+        if !cue_merged_out.impulses.is_empty()
+            || !cue_merged_out.dirty_instances.is_empty()
+            || cue_merged_out.structure_changed
+            || !cue_merged_out.terrain_craters.is_empty()
+            || !cue_merged_out.terrain_trails.is_empty()
+        {
+            self.apply_play_world_script_output(device, queue, &cue_merged_out);
+        }
+        true
+    }
+
+    /// O(1) GPU instance sync from `pw` (zero CPU rebake, zero splat buffer re-upload)
+    /// supporting both non-MPM instanced scenes and static/articulated/skinned entities inside MPM worlds.
+    fn sync_play_world_instances_o1(&mut self, queue: &wgpu::Queue, pw: &GameWorld) {
+        let is_mpm = self.mpm.particle_count() > 0;
+        for (&eid, &inst_idx) in &self.entity_to_instance {
+            if is_mpm {
+                if self.mpm.is_mpm_entity(eid) {
+                    continue;
+                }
+                let active = pw.is_effective_active(eid);
+                let cur_model = pw
+                    .hecs_entity(eid)
+                    .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut new_inst = if self.mpm.is_skinned_entity(eid) {
+                    GpuInstance::from_transform(eid.0, cur_model, active)
+                } else {
+                    let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
+                    if !cur_model.abs_diff_eq(rest_model, 1e-4)
+                        && rest_model.determinant().abs() > 1e-8
+                    {
+                        let delta = cur_model * rest_model.inverse();
+                        GpuInstance::from_transform(eid.0, delta, active)
+                    } else {
+                        let mut inst = GpuInstance::identity_live(eid.0);
+                        if !active {
+                            inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                        }
+                        inst
+                    }
+                };
+                if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
+                    new_inst.entity_id_flags[2] |=
+                        cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                }
+                if let Some(m) = play_material_override(&self.state.world, pw, eid) {
+                    new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                }
+                let changed = self
+                    .pool
+                    .instances_cpu
+                    .get(inst_idx as usize)
+                    .map(|cur| *cur != new_inst)
+                    .unwrap_or(true);
+                if changed {
+                    self.pool.update_single_instance(queue, inst_idx, new_inst);
+                }
+            } else {
+                let (mat_id, per_splat_mat) = self
+                    .pool
+                    .instances_cpu
+                    .get(inst_idx as usize)
+                    .map(|cur| {
+                        (
+                            cur.entity_id_flags[3],
+                            (cur.entity_id_flags[2]
+                                & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                                != 0,
+                        )
+                    })
+                    .unwrap_or((
+                        self.entity_to_material.get(&eid).copied().unwrap_or(0),
+                        false,
+                    ));
+                if let Some(mut new_inst) =
+                    build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
+                {
+                    let is_external = pw
+                        .hecs_entity(eid)
+                        .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
+                        .unwrap_or(false);
+                    if !is_external {
+                        if let Some(m) = play_material_override(&self.state.world, pw, eid) {
+                            new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                        }
+                    }
+                    let changed = self
+                        .pool
+                        .instances_cpu
+                        .get(inst_idx as usize)
+                        .map(|cur| *cur != new_inst)
+                        .unwrap_or(true);
+                    if changed {
+                        self.pool.update_single_instance(queue, inst_idx, new_inst);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Push live animated non-MPM SDF entities (weapons, fists, limbs) into `MpmSolver` as moving
+    /// kinematic colliders with finite-difference linear velocity so animations physically smash MPM!
+    fn sync_mpm_kinematic_colliders(
+        &mut self,
+        pw: &GameWorld,
+        driven_ids: &[EntityId],
+        dt: f32,
+    ) {
+        let mut dyn_cols = Vec::new();
+        for &eid in driven_ids {
+            if !pw.is_effective_active(eid) || self.mpm.is_mpm_entity(eid) {
+                continue;
+            }
+            let Some(e) = pw.hecs_entity(eid) else {
+                continue;
+            };
+            let Ok(sdf) = pw.ecs.get::<&ProceduralSdfComp>(e) else {
+                continue;
+            };
+            if matches!(sdf.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                continue;
+            }
+            let global = pw
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            let pos = global.transform_point3(Vec3::ZERO);
+            let vel = if dt > 1e-5 {
+                self.prev_kinematic_collider_pos
+                    .get(&eid)
+                    .map(|&prev| ((pos - prev) / dt).clamp_length_max(12.0))
+                    .unwrap_or(Vec3::ZERO)
+            } else {
+                Vec3::ZERO
+            };
+            self.prev_kinematic_collider_pos.insert(eid, pos);
+
+            let local_ext = sdf.shape.local_half_extents();
+            let c0 = global.x_axis.truncate().abs();
+            let c1 = global.y_axis.truncate().abs();
+            let c2 = global.z_axis.truncate().abs();
+            // World-space conservative rotated AABB half-extents: |col0|*hx + |col1|*hy + |col2|*hz
+            let rot_ext = (c0 * local_ext.x + c1 * local_ext.y + c2 * local_ext.z)
+                .max(Vec3::splat(0.05));
+            let max_scale = global
+                .x_axis
+                .truncate()
+                .length()
+                .max(global.y_axis.truncate().length())
+                .max(global.z_axis.truncate().length())
+                .max(0.05);
+            let (shape_id, ext_vec) = match sdf.shape {
+                SdfShape::Sphere { radius } => (1.0f32, [radius * max_scale, 0.0, 0.0]),
+                _ => (2.0f32, rot_ext.to_array()),
+            };
+            dyn_cols.push(SdfColliderGpu {
+                pos_shape: [pos.x, pos.y, pos.z, shape_id],
+                ext_friction: [ext_vec[0], ext_vec[1], ext_vec[2], 0.55],
+                vel_pad: [vel.x, vel.y, vel.z, 0.0],
+            });
+        }
+        self.mpm.set_kinematic_colliders(&dyn_cols);
+    }
+
+    /// Deterministically scrub an entity's animation pose at exact timestamp `time` (supports both
+    /// non-destructive Edit-mode Timeline / CLI `claw anim sample` AND live Play mode), refreshing
+    /// bound limbs and GPU-skinned splats immediately without corrupting authoritative Edit state!
+    pub fn scrub_entity_animation(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        clip_or_state: Option<&str>,
+        time: f32,
+    ) -> Result<(), String> {
+        let is_playing = self.mode.is_playing();
+        if is_playing {
+            let mut pw = self
+                .play_world
+                .take()
+                .ok_or_else(|| "No active Play world".to_string())?;
+            let res: Result<(bool, Option<Vec<Mat4>>, Vec<EntityId>), String> = (|| {
+                let e = pw
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let root_world = pw
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                let mut sk = pw
+                    .ecs
+                    .get::<&SkeletonComp>(e)
+                    .map(|s| (*s).clone())
+                    .map_err(|_| format!("Entity {} has no SkeletonComp", entity.0))?;
+                let mut ap = pw
+                    .ecs
+                    .get::<&AnimPlayerComp>(e)
+                    .map(|p| (*p).clone())
+                    .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+                ap.scrub_to(clip_or_state, time, &mut sk, root_world)?;
+                let skin_mats = if sk.skinned && !sk.skin_matrices.is_empty() {
+                    Some(sk.skin_matrices.clone())
+                } else {
+                    None
+                };
+                let _ = pw.ecs.insert_one(e, sk);
+                let _ = pw.ecs.insert_one(e, ap);
+                let driven = apply_skeleton_attachments(&mut pw, false);
+                Ok((skin_mats.is_some(), skin_mats, driven))
+            })();
+            match res {
+                Ok((is_skinned, skin_mats, driven)) => {
+                    if let Some(mats) = skin_mats {
+                        self.skinner.update_entity_bones(entity.0, &mats);
+                    }
+                    if !driven.is_empty() {
+                        self.play_world_visuals_dirty = true;
+                        self.sync_play_world_instances_o1(queue, &pw);
+                    }
+                    self.play_world = Some(pw);
+                    if is_skinned {
+                        let mut enc =
+                            device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                                label: Some("play_scrub_skin_pass"),
+                            });
+                        if self.pending_rest_to_live_copy {
+                            self.pool.copy_rest_to_live(&mut enc);
+                            self.pending_rest_to_live_copy = false;
+                            self.skinner.mark_dirty();
+                        }
+                        self.skinner
+                            .encode_skin_pass(device, queue, &mut enc, &self.pool);
+                        queue.submit(Some(enc.finish()));
+                    }
+                    Ok(())
+                }
+                Err(err) => {
+                    // Always restore `play_world` on any error!
+                    self.play_world = Some(pw);
+                    Err(err)
+                }
+            }
+        } else {
+            // Non-destructive Edit-mode Timeline scrub preview: evaluate onto a transient clone so
+            // authoritative `self.state.world` Transforms, SkeletonComp, and AnimPlayerComp are NEVER mutated!
+            let mut preview_world = self.state.world.clone_snapshot();
+            let e = preview_world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let root_world = preview_world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            let mut sk = preview_world
+                .ecs
+                .get::<&SkeletonComp>(e)
+                .map(|s| (*s).clone())
+                .map_err(|_| format!("Entity {} has no SkeletonComp", entity.0))?;
+            let mut ap = preview_world
+                .ecs
+                .get::<&AnimPlayerComp>(e)
+                .map(|p| (*p).clone())
+                .map_err(|_| format!("Entity {} has no AnimPlayerComp", entity.0))?;
+            ap.scrub_to(clip_or_state, time, &mut sk, root_world)?;
+            let is_skinned = sk.skinned && !sk.skin_matrices.is_empty();
+            let had_edit_preview = self.edit_anim_preview_active;
+            // Clear prior entity's Edit scrub preview state so switching between articulated puppets
+            // and GPU-skinned sculptures never leaves stale bone gizmos or deformed live splats behind!
+            self.edit_anim_preview_bones.clear();
+            self.skinner.reset_bones_to_identity();
+            if is_skinned {
+                self.skinner.update_entity_bones(entity.0, &sk.skin_matrices);
+                self.pool.set_use_live(true);
+            } else {
+                self.pool.set_use_live(false);
+            }
+            let preview_world_bones = sk.world_bones.clone();
+            let _ = preview_world.ecs.insert_one(e, sk);
+            let _ = preview_world.ecs.insert_one(e, ap);
+            let driven = apply_skeleton_attachments(&mut preview_world, false);
+            self.edit_anim_preview_active = true;
+            self.edit_anim_preview_bones
+                .insert(entity, preview_world_bones);
+            if !driven.is_empty() || had_edit_preview {
+                self.sync_play_world_instances_o1(queue, &preview_world);
+            }
+            if is_skinned {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("edit_scrub_skin_pass"),
+                });
+                self.pool.copy_rest_to_live(&mut enc);
+                self.pending_rest_to_live_copy = false;
+                self.skinner.mark_dirty();
+                self.skinner
+                    .encode_skin_pass(device, queue, &mut enc, &self.pool);
+                queue.submit(Some(enc.finish()));
+            }
+            Ok(())
+        }
+    }
+
+    fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.state.dirty.is_empty()
+            || !self.state.pending_runtime_hooks.is_empty()
+            || self.pending_mpm_rest_instance_restore
+        {
+            self.run_sync_stages_from_flush(device, queue);
+        }
+        self.promote_pending_step_ticks();
+
+        let has_mpm = self.mode.is_playing() && self.mpm.particle_count() > 0;
+        let lockstep_ticks = if self.mode.is_playing() {
+            self.pending_script_ticks
+                .max(self.pending_anim_ticks)
+                .max(if has_mpm { self.pending_sim_ticks } else { 0 })
+        } else {
+            0
+        };
+
+        if self.pending_mpm_reset {
+            self.mpm.reset_to_rest(queue);
+            self.pending_mpm_reset = false;
+        }
+        let mut live_copied_needs_mpm_sync = false;
         if self.pending_rest_to_live_copy {
             let mut enc = device.create_command_encoder(&Default::default());
             self.pool.copy_rest_to_live(&mut enc);
             queue.submit(Some(enc.finish()));
             self.pending_rest_to_live_copy = false;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
+            live_copied_needs_mpm_sync = has_mpm;
         }
-        if self.mode.is_playing() && self.mpm.particle_count() > 0 && self.pending_sim_ticks > 0 {
+
+        if lockstep_ticks > 1 {
+            // Deterministic tick-by-tick lockstep (`ScriptAndGas -> Animation -> Physics`) for multi-frame `step_sim`!
+            let tick_dt = self.pending_sim_dt;
+            let debug_mode = self.state.settings.debug_view as u32;
+            let start_t = (self.clock.sim_time - (lockstep_ticks as f32) * tick_dt).max(0.0);
+            let mut rem_script = self.pending_script_ticks;
+            let mut rem_anim = self.pending_anim_ticks;
+            let mut rem_sim = self.pending_sim_ticks;
+            self.pending_script_ticks = 0;
+            self.pending_anim_ticks = 0;
+            self.pending_sim_ticks = 0;
+
+            let mut any_script = false;
+            let mut any_anim = false;
+            let mut any_phys = false;
+
+            for t in 0..lockstep_ticks {
+                let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                if rem_script > 0 {
+                    rem_script -= 1;
+                    if let Some(mut pw) = self.play_world.take() {
+                        let out = self.scripts.step_tick(
+                            &mut pw,
+                            tick_dt,
+                            step_time,
+                            &self.input.pressed,
+                            &self.input.just_pressed,
+                        );
+                        self.input.clear_edge_triggers();
+                        self.play_world = Some(pw);
+                        self.apply_play_world_script_output(device, queue, &out);
+                        any_script = true;
+                    }
+                }
+                if rem_anim > 0 {
+                    rem_anim -= 1;
+                    if self.step_animation_ticks_cpu(device, queue, 1, tick_dt, step_time) {
+                        any_anim = true;
+                    }
+                }
+                if has_mpm && rem_sim > 0 {
+                    rem_sim -= 1;
+                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                        label: Some("mpm_lockstep_tick"),
+                    });
+                    if self.pending_rest_to_live_copy {
+                        self.pool.copy_rest_to_live(&mut enc);
+                        self.pending_rest_to_live_copy = false;
+                        self.skinner.mark_dirty();
+                        self.terrain_trails.mark_dirty();
+                    }
+                    self.mpm.encode_step(
+                        device,
+                        queue,
+                        &mut enc,
+                        &self.pool,
+                        1,
+                        tick_dt,
+                        start_t + (t as f32) * tick_dt,
+                        debug_mode,
+                    );
+                    queue.submit(Some(enc.finish()));
+                    any_phys = true;
+                    live_copied_needs_mpm_sync = false;
+                }
+            }
+            if self.pending_rest_to_live_copy
+                || self.skinner.has_skinned_splats()
+                || self.terrain_trails.has_terrain_splats()
+                || live_copied_needs_mpm_sync
+            {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("skin_trails_lockstep_final"),
+                });
+                if self.pending_rest_to_live_copy {
+                    self.pool.copy_rest_to_live(&mut enc);
+                    self.pending_rest_to_live_copy = false;
+                    self.skinner.mark_dirty();
+                    self.terrain_trails.mark_dirty();
+                    live_copied_needs_mpm_sync = has_mpm;
+                }
+                if live_copied_needs_mpm_sync && has_mpm {
+                    // 0-tick MPM sync (`cs_sync_splats` only) preserves live MPM particle positions after rest->live copy!
+                    self.mpm.encode_step(
+                        device,
+                        queue,
+                        &mut enc,
+                        &self.pool,
+                        0,
+                        tick_dt,
+                        self.clock.sim_time,
+                        debug_mode,
+                    );
+                }
+                if self.skinner.encode_skin_pass(device, queue, &mut enc, &self.pool) {
+                    any_anim = true;
+                }
+                if self
+                    .terrain_trails
+                    .encode_pass(device, queue, &mut enc, &self.pool)
+                {
+                    any_anim = true;
+                }
+                queue.submit(Some(enc.finish()));
+            }
+            if any_script {
+                self.schedule.metrics.script_gas_runs =
+                    self.schedule.metrics.script_gas_runs.saturating_add(1);
+            }
+            if any_anim {
+                self.schedule.metrics.animation_runs =
+                    self.schedule.metrics.animation_runs.saturating_add(1);
+            }
+            if any_phys {
+                self.schedule.metrics.physics_runs =
+                    self.schedule.metrics.physics_runs.saturating_add(1);
+            }
+            if any_phys
+                || self.skinner.has_skinned_splats()
+                || self.terrain_trails.has_terrain_splats()
+            {
+                device.poll(wgpu::Maintain::Wait);
+            }
+            return;
+        }
+
+        if self.run_script_and_gas_ticks(device, queue) {
+            self.schedule.metrics.script_gas_runs =
+                self.schedule.metrics.script_gas_runs.saturating_add(1);
+        }
+        {
+            let mut anim_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("anim_flush_pass"),
+            });
+            let anim_ran = self.run_animation_stage(device, queue, &mut anim_enc);
+            if anim_ran {
+                queue.submit(Some(anim_enc.finish()));
+                self.schedule.metrics.animation_runs =
+                    self.schedule.metrics.animation_runs.saturating_add(1);
+            }
+        }
+        if self.pending_rest_to_live_copy {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("flush_rest_to_live_tail"),
+            });
+            self.pool.copy_rest_to_live(&mut enc);
+            self.pending_rest_to_live_copy = false;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
+            self.skinner
+                .encode_skin_pass(device, queue, &mut enc, &self.pool);
+            self.terrain_trails
+                .encode_pass(device, queue, &mut enc, &self.pool);
+            queue.submit(Some(enc.finish()));
+            live_copied_needs_mpm_sync = has_mpm;
+        }
+        if has_mpm && (self.pending_sim_ticks > 0 || live_copied_needs_mpm_sync) {
             let ticks = self.pending_sim_ticks;
             self.pending_sim_ticks = 0;
             let tick_dt = self.pending_sim_dt;
             let debug_mode = self.state.settings.debug_view as u32;
-            let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
-            for t in 0..ticks {
-                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("mpm_flush_step_tick"),
-                });
-                self.mpm.encode_step(
-                    device,
-                    queue,
-                    &mut enc,
-                    &self.pool,
-                    1,
-                    tick_dt,
-                    start_t + (t as f32) * tick_dt,
-                    debug_mode,
-                );
-                queue.submit(Some(enc.finish()));
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("mpm_flush_step_tick"),
+            });
+            self.mpm.encode_step(
+                device,
+                queue,
+                &mut enc,
+                &self.pool,
+                ticks,
+                tick_dt,
+                self.clock.sim_time,
+                debug_mode,
+            );
+            queue.submit(Some(enc.finish()));
+            if ticks > 0 {
+                self.schedule.metrics.physics_runs =
+                    self.schedule.metrics.physics_runs.saturating_add(1);
             }
-            self.schedule.metrics.physics_runs =
-                self.schedule.metrics.physics_runs.saturating_add(1);
             device.poll(wgpu::Maintain::Wait);
         } else {
             self.pending_sim_ticks = 0;
@@ -1391,7 +2937,8 @@ impl EngineHost {
                     "engine.render_shot",
                     "engine.render_turn",
                     "engine.render_passes",
-                    "engine.physics_stats"
+                    "engine.physics_stats",
+                    "engine.terrain_export_heightmap"
                 ]
             })),
             "engine.physics_stats" => {
@@ -1467,6 +3014,8 @@ impl EngineHost {
                             "virtual_size": self.renderer.virtual_size(),
                             "pixel_scale": self.state.settings.pixel_scale,
                             "schedule": self.schedule.metrics,
+                            "skinned_splats": self.skinner.total_skinned_splats(),
+                            "skin_dispatches": self.skinner.dispatch_count(),
                             "script_tasks": self.scripts.running_task_count(),
                             "script_logs": self.scripts.logs.len(),
                         }))
@@ -1484,6 +3033,57 @@ impl EngineHost {
                             )
                         })?;
                         serde_json::to_value(asc.inspect_snapshot())
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::AnimInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let e = world
+                            .hecs_entity(entity)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", entity.0)))?;
+                        let ap = world.ecs.get::<&AnimPlayerComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no AnimPlayerComp", entity.0),
+                            )
+                        })?;
+                        let sk = world.ecs.get::<&SkeletonComp>(e).ok().map(|s| (*s).clone());
+                        serde_json::to_value(ap.inspect_snapshot(sk.as_ref()))
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::TerrainInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let e = world
+                            .hecs_entity(entity)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", entity.0)))?;
+                        let tc = world.ecs.get::<&TerrainComp>(e).map_err(|_| {
+                            (-32000, format!("Entity {} has no TerrainComp", entity.0))
+                        })?;
+                        serde_json::to_value(tc.inspect_snapshot())
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::TerrainSample { entity, x, z } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let tid = match entity {
+                            Some(id) => id,
+                            None => find_terrain_at_world_xz(world, x, z).ok_or_else(|| {
+                                (-32000, "No active TerrainComp entity in scene".to_string())
+                            })?,
+                        };
+                        let e = world
+                            .hecs_entity(tid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", tid.0)))?;
+                        let tc = world.ecs.get::<&TerrainComp>(e).map_err(|_| {
+                            (-32000, format!("Entity {} has no TerrainComp", tid.0))
+                        })?;
+                        let global = world
+                            .ecs
+                            .get::<&GlobalTransform>(e)
+                            .map(|g| g.0)
+                            .unwrap_or(Mat4::IDENTITY);
+                        serde_json::to_value(tc.sample_world(global, x, z))
                             .map_err(|e| (-32603, e.to_string()))
                     }
                     EngineQuery::ScriptLogs { limit } => {
@@ -1619,9 +3219,253 @@ impl EngineHost {
                 .map_err(|e| (-32000, e))?;
                 Ok(serde_json::json!({ "files": files }))
             }
+            "engine.terrain_export_heightmap" => {
+                self.flush_pending_gpu_state(device, queue);
+                #[derive(serde::Deserialize)]
+                struct HmReq {
+                    entity: EntityId,
+                    out: PathBuf,
+                }
+                let req: HmReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid terrain_export_heightmap params: {e}")))?;
+                let world = self.active_world();
+                let e = world
+                    .hecs_entity(req.entity)
+                    .ok_or_else(|| (-32000, format!("Entity {} not found", req.entity.0)))?;
+                let tc = world.ecs.get::<&TerrainComp>(e).map_err(|_| {
+                    (-32000, format!("Entity {} has no TerrainComp", req.entity.0))
+                })?;
+                let grid = tc.materialize_grid();
+                let (w, h, rgba, min_h, max_h) = grid.export_heightmap_rgba8();
+                engine_render::observability::save_rgba8_png(&req.out, w, h, &rgba)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "output": req.out.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "min_height": min_h,
+                    "max_height": max_h,
+                }))
+            }
             _ => Err((-32601, format!("Method '{method}' not found"))),
         }
     }
+}
+
+/// Shear/reflection/singular-safe decomposition of a local 4x4 affine matrix into ECS `Transform`.
+fn decompose_local_mat4_safe(m: Mat4) -> Transform {
+    if !m.is_finite() {
+        return Transform::default();
+    }
+    let pos = m.w_axis.truncate();
+    let q = extract_world_quat(m);
+    let sx = m.x_axis.truncate().length();
+    let sy = m.y_axis.truncate().length();
+    let sz = m.z_axis.truncate().length();
+    Transform {
+        pos: pos.to_array(),
+        rot_deg: quat_to_euler_deg(q),
+        scale: [
+            if sx.is_finite() && sx > 1e-5 { sx } else { 1.0 },
+            if sy.is_finite() && sy > 1e-5 { sy } else { 1.0 },
+            if sz.is_finite() && sz > 1e-5 { sz } else { 1.0 },
+        ],
+    }
+}
+
+/// Synchronize all articulated puppet limbs (`BoneDef.bound_entity_name`) and `BoneSocketComp`
+/// attachments in `world` to match their skeleton's evaluated `world_bones`, then rebuild `GlobalTransform`.
+/// - Scopes `bound_entity_name` resolution to each skeleton's descendant subtree first (multi-puppet safe!).
+/// - Walks arbitrary ancestor `Parent` chains when `BoneSocketComp.skeleton_entity` is `None`.
+/// - Recursively memoizes effective parent world transforms so non-driven intermediate holders never lag.
+fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec<EntityId> {
+    let mut name_to_ids: HashMap<String, Vec<EntityId>> = HashMap::new();
+    let mut skel_world_bones: HashMap<EntityId, (engine_anim::SkeletonRig, Vec<Mat4>)> =
+        HashMap::new();
+
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        if let Ok(n) = world.ecs.get::<&Name>(e) {
+            name_to_ids
+                .entry(n.0.to_ascii_lowercase())
+                .or_default()
+                .push(id);
+        }
+        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
+            let root_world = world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            if use_rest_pose {
+                sk.refresh_rest_world_bones(root_world);
+            } else {
+                sk.refresh_world_bones(root_world);
+            }
+            if !sk.world_bones.is_empty() {
+                skel_world_bones.insert(id, (sk.rig.clone(), sk.world_bones.clone()));
+            }
+        }
+    }
+
+    if skel_world_bones.is_empty() {
+        return Vec::new();
+    }
+
+    let mut desired_world: HashMap<EntityId, Mat4> = HashMap::new();
+
+    // 1. Bound child entities (`BoneDef.bound_entity_name`): prefer descendant of `rig_id` first!
+    for (&rig_id, (rig, world_bones)) in &skel_world_bones {
+        for (idx, bone) in rig.bones.iter().enumerate() {
+            let Some(ref target_name) = bone.bound_entity_name else {
+                continue;
+            };
+            let Some(candidates) = name_to_ids.get(&target_name.to_ascii_lowercase()) else {
+                continue;
+            };
+            let target_id = candidates
+                .iter()
+                .copied()
+                .find(|&cid| cid != rig_id && world.is_same_or_descendant(cid, rig_id))
+                .or_else(|| candidates.iter().copied().find(|&cid| cid != rig_id));
+            let Some(target_id) = target_id else {
+                continue;
+            };
+            if let Some(&bm) = world_bones.get(idx) {
+                if bm.is_finite() {
+                    desired_world.insert(target_id, bm);
+                }
+            }
+        }
+    }
+
+    // 2. Explicit `BoneSocketComp` attachments (walks ancestor Parent chain when `skeleton_entity` is None!)
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(bs) = world.ecs.get::<&BoneSocketComp>(e) else {
+            continue;
+        };
+        if bs.socket_name.is_empty() {
+            continue;
+        }
+        let rig_id = if let Some(explicit) = bs.skeleton_entity {
+            Some(EntityId(explicit))
+        } else {
+            let mut cur = world.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+            let mut found = None;
+            let mut hops = 0usize;
+            while let Some(pid) = cur {
+                if hops >= 64 {
+                    break;
+                }
+                hops += 1;
+                if skel_world_bones.contains_key(&pid) {
+                    found = Some(pid);
+                    break;
+                }
+                cur = world
+                    .hecs_entity(pid)
+                    .and_then(|pe| world.ecs.get::<&Parent>(pe).ok().map(|p| p.0));
+            }
+            found
+        };
+        let Some(rid) = rig_id else {
+            continue;
+        };
+        let Some((rig, world_bones)) = skel_world_bones.get(&rid) else {
+            continue;
+        };
+        if let Some(socket_world) = rig.resolve_bone_or_socket_world(&bs.socket_name, world_bones) {
+            let target_w = socket_world * bs.local_offset_mat4();
+            if target_w.is_finite() {
+                desired_world.insert(id, target_w);
+            }
+        }
+    }
+
+    if desired_world.is_empty() {
+        return Vec::new();
+    }
+
+    // 3. Memoized effective world-transform lookup so non-driven intermediate parents compute
+    //    their exact post-update world matrix before deriving each driven child's local `Transform`!
+    let mut eff_cache: HashMap<EntityId, Mat4> = HashMap::new();
+    fn resolve_effective_world(
+        world: &GameWorld,
+        desired: &HashMap<EntityId, Mat4>,
+        cache: &mut HashMap<EntityId, Mat4>,
+        id: EntityId,
+        depth: usize,
+    ) -> Mat4 {
+        if let Some(&m) = cache.get(&id) {
+            return m;
+        }
+        if let Some(&m) = desired.get(&id) {
+            cache.insert(id, m);
+            return m;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            return Mat4::IDENTITY;
+        };
+        let local = world
+            .ecs
+            .get::<&Transform>(e)
+            .map(|t| t.to_mat4())
+            .unwrap_or(Mat4::IDENTITY);
+        let parent_m = if depth < 64 {
+            world
+                .ecs
+                .get::<&Parent>(e)
+                .ok()
+                .map(|p| resolve_effective_world(world, desired, cache, p.0, depth + 1))
+                .unwrap_or(Mat4::IDENTITY)
+        } else {
+            Mat4::IDENTITY
+        };
+        let out = parent_m * local;
+        cache.insert(id, out);
+        out
+    }
+
+    let mut updated_ids = Vec::with_capacity(desired_world.len());
+    let mut new_locals: Vec<(EntityId, Transform)> = Vec::with_capacity(desired_world.len());
+    for (&tid, &target_world) in &desired_world {
+        let Some(e) = world.hecs_entity(tid) else {
+            continue;
+        };
+        let parent_world = world
+            .ecs
+            .get::<&Parent>(e)
+            .ok()
+            .map(|p| resolve_effective_world(world, &desired_world, &mut eff_cache, p.0, 0))
+            .unwrap_or(Mat4::IDENTITY);
+        let local_mat = if parent_world.determinant().abs() > 1e-8 && parent_world.is_finite() {
+            parent_world.inverse() * target_world
+        } else {
+            target_world
+        };
+        new_locals.push((tid, decompose_local_mat4_safe(local_mat)));
+        updated_ids.push(tid);
+    }
+
+    for (tid, tr) in new_locals {
+        if let Some(e) = world.hecs_entity(tid) {
+            let _ = world.ecs.insert_one(e, tr);
+        }
+    }
+
+    world.rebuild_children_and_transforms();
+    updated_ids
 }
 
 fn load_scene_into_state(
@@ -4165,6 +6009,2163 @@ mod tests {
         assert_eq!(stats.nan_count, 0);
         host.stop_play();
     }
+
+    #[test]
+    fn anim_phase2_articulated_puppet_gpu_skinning_zero_rebake_and_mpm_kinematic_collider() {
+        use crate::schedule::ScheduleStage;
+        use engine_anim::{
+            AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimPlayerComp, BoneDef, BoneSocketComp,
+            BoneTrack, Easing, Keyframe, SkeletonComp, SkeletonRig, SocketDef, WeightZone,
+        };
+        use engine_ecs::components::{MpmBodyComp, MpmMaterialKind};
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+
+        assert_eq!(ScheduleStage::ORDERED.len(), 8);
+        assert_eq!(ScheduleStage::ORDERED[2], ScheduleStage::Animation);
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // ── Part 1: Articulated Multi-Part Puppet + Continuous GPU-Skinned Sculpture (Non-MPM, ZERO rebake!) ──
+        let mut world = GameWorld::new(SceneMeta {
+            name: "AnimPhase2Test".into(),
+            default_res: 0.16,
+            ..Default::default()
+        });
+
+        let knight_rig = SkeletonRig {
+            name: "MiniKnight".into(),
+            bones: vec![
+                BoneDef {
+                    name: "Root".into(),
+                    parent: None,
+                    rest_pos: [0.0, 0.5, 0.0],
+                    ..Default::default()
+                },
+                BoneDef {
+                    name: "RightArm".into(),
+                    parent: Some(0),
+                    rest_pos: [0.35, 0.3, 0.0],
+                    bound_entity_name: Some("ArmMesh".into()),
+                    ..Default::default()
+                },
+            ],
+            sockets: vec![SocketDef {
+                name: "WeaponSocket".into(),
+                bone_name: "RightArm".into(),
+                local_pos: [0.0, -0.35, 0.2],
+                local_rot_deg: [0.0; 3],
+                local_scale: [1.0; 3],
+            }],
+            weight_zones: vec![],
+        };
+        let swing_clip = AnimClip {
+            name: "Swing".into(),
+            duration: 0.5,
+            looping: true,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "RightArm".into(),
+                keyframes: vec![
+                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::Linear),
+                    Keyframe::rot(0.25, [-90.0, 0.0, 0.0], Easing::Linear),
+                    Keyframe::rot(0.5, [0.0, 0.0, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![AnimNotifyEvent {
+                time: 0.2,
+                tag: "Notify.Test.Swing".into(),
+                kind: AnimNotifyKind::GameplayEvent,
+                magnitude: 10.0,
+                payload: serde_json::Value::Null,
+            }],
+        };
+
+        let rig_id = world.spawn_blueprint(EntityBlueprint {
+            name: "KnightRig".into(),
+            skeleton: Some(SkeletonComp {
+                rig: knight_rig,
+                skinned: false,
+                ..Default::default()
+            }),
+            anim_player: Some(AnimPlayerComp {
+                quantize_fps: None,
+                clips: vec![swing_clip],
+                default_clip: Some("Swing".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let arm_id = world.spawn_blueprint(EntityBlueprint {
+            name: "ArmMesh".into(),
+            parent: Some(rig_id),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.12, 0.25, 0.12],
+                },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.1,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ..Default::default()
+        });
+        let hammer_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Hammer".into(),
+            parent: Some(rig_id),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.18 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.1,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            bone_socket: Some(BoneSocketComp {
+                skeleton_entity: Some(rig_id.0),
+                socket_name: "WeaponSocket".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Continuous GPU-Skinned Tentacle/Slime sculpture
+        let slime_rig = SkeletonRig {
+            name: "SlimeRig".into(),
+            bones: vec![
+                BoneDef {
+                    name: "Base".into(),
+                    parent: None,
+                    rest_pos: [0.0, -0.2, 0.0],
+                    ..Default::default()
+                },
+                BoneDef {
+                    name: "Tip".into(),
+                    parent: Some(0),
+                    rest_pos: [0.0, 0.4, 0.0],
+                    ..Default::default()
+                },
+            ],
+            sockets: vec![],
+            weight_zones: vec![
+                WeightZone {
+                    bone_name: "Base".into(),
+                    p0: [0.0, -0.35, 0.0],
+                    p1: [0.0, 0.0, 0.0],
+                    radius: 0.35,
+                    falloff: 0.3,
+                    weight: 1.0,
+                },
+                WeightZone {
+                    bone_name: "Tip".into(),
+                    p0: [0.0, 0.1, 0.0],
+                    p1: [0.0, 0.4, 0.0],
+                    radius: 0.35,
+                    falloff: 0.3,
+                    weight: 1.0,
+                },
+            ],
+        };
+        let bend_clip = AnimClip {
+            name: "Bend".into(),
+            duration: 0.5,
+            looping: true,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "Tip".into(),
+                keyframes: vec![
+                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::Linear),
+                    Keyframe::rot(0.25, [0.0, 0.0, 75.0], Easing::Linear),
+                    Keyframe::rot(0.5, [0.0, 0.0, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![],
+        };
+        let _slime_id = world.spawn_blueprint(EntityBlueprint {
+            name: "SkinnedSlime".into(),
+            transform: Transform {
+                pos: [-1.2, 0.5, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Capsule {
+                    half_height: 0.35,
+                    radius: 0.22,
+                },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.1,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            skeleton: Some(SkeletonComp {
+                rig: slime_rig,
+                skinned: true,
+                ..Default::default()
+            }),
+            anim_player: Some(AnimPlayerComp {
+                quantize_fps: None,
+                clips: vec![bend_clip],
+                default_clip: Some("Bend".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&world),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        assert!(host.skinner.has_skinned_splats());
+        assert!(host.skinner.total_skinned_splats() > 10);
+
+        let bakes_before = host.state.assets.bake_count();
+        let uploads_before = host.pool.splat_upload_count();
+        let hammer_slot = *host.entity_to_instance.get(&hammer_id).unwrap();
+        let rest_hammer_inst = host.pool.instances_cpu[hammer_slot as usize];
+
+        // Enter Play & advance 15 ticks (0.25s -> peak swing & peak tentacle bend!)
+        host.enter_play();
+        host.pause_play();
+        host.step_sim(15, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(host.schedule.metrics.animation_runs > 0);
+        assert!(host.skinner.dispatch_count() > 0);
+        // Zero CPU rebakes & zero splat re-uploads during animated Play!
+        assert_eq!(host.state.assets.bake_count(), bakes_before);
+        assert_eq!(host.pool.splat_upload_count(), uploads_before);
+
+        // Articulated arm & socketed hammer moved cleanly in Play & GPU instance table!
+        let moved_hammer_inst = host.pool.instances_cpu[hammer_slot as usize];
+        assert_ne!(
+            moved_hammer_inst.model, rest_hammer_inst.model,
+            "Socketed hammer GPU instance must move during Play animation"
+        );
+        let arm_slot = *host.entity_to_instance.get(&arm_id).unwrap();
+        assert!(host.pool.instances_cpu[arm_slot as usize].is_active());
+
+        // Read back GPU live_splats_buf vs rest_splats_buf to prove GPU skinning actually deformed splats!
+        let skin_slice = host.skinner.slices()[0];
+        let byte_off = (skin_slice.splat_offset as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let byte_len = (skin_slice.splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let rb_rest = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("anim_rb_rest"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rb_live = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("anim_rb_live"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&host.pool.rest_splats_buf, byte_off, &rb_rest, 0, byte_len);
+        enc.copy_buffer_to_buffer(&host.pool.live_splats_buf, byte_off, &rb_live, 0, byte_len);
+        gpu.queue.submit(Some(enc.finish()));
+        let (tx1, rx1) = std::sync::mpsc::channel();
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        rb_rest.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx1.send(r); });
+        rb_live.slice(..).map_async(wgpu::MapMode::Read, move |r| { let _ = tx2.send(r); });
+        gpu.device.poll(wgpu::Maintain::Wait);
+        rx1.recv().unwrap().unwrap();
+        rx2.recv().unwrap().unwrap();
+        let rest_data = rb_rest.slice(..).get_mapped_range();
+        let live_data = rb_live.slice(..).get_mapped_range();
+        let rest_s: &[SplatGpu] = bytemuck::cast_slice(&rest_data);
+        let live_s: &[SplatGpu] = bytemuck::cast_slice(&live_data);
+        let mut max_disp = 0.0f32;
+        for (rs, ls) in rest_s.iter().zip(live_s.iter()) {
+            assert!(ls.position().is_finite());
+            max_disp = max_disp.max(rs.position().distance(ls.position()));
+        }
+        assert!(
+            max_disp > 0.05,
+            "GPU skinning must deform SkinnedSlime splats cleanly; max_disp={max_disp}"
+        );
+        drop(rest_data);
+        drop(live_data);
+
+        // Stop Play -> instant rollback to Edit rest pose with ZERO rebakes & ZERO splat re-uploads!
+        host.stop_play();
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        assert!(!host.pool.use_live);
+        assert_eq!(host.state.assets.bake_count(), bakes_before);
+        assert_eq!(host.pool.splat_upload_count(), uploads_before);
+        assert_eq!(
+            host.pool.instances_cpu[hammer_slot as usize].model,
+            rest_hammer_inst.model,
+            "Stop must restore Edit-mode Hammer GPU instance in O(1)"
+        );
+
+        // ── Part 2: Animated Hammer kinematic collider colliding with MPM Elastic Jelly ──
+        world.spawn_blueprint(EntityBlueprint {
+            name: "TargetJelly".into(),
+            transform: Transform {
+                pos: [0.35, 0.75, 0.35],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.3, 0.3, 0.3],
+                },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.1,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&world),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert!(host.mpm.particle_count() > 0);
+        assert!(host.skinner.has_skinned_splats());
+
+        host.enter_play();
+        host.pause_play();
+        host.step_sim(16, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0);
+        assert!(
+            host.mpm.collider_count() >= 1,
+            "Animated limbs/hammer must register live moving kinematic colliders in MPM"
+        );
+        let mpm_uploads_before_stop = host.pool.splat_upload_count();
+        let mpm_bakes_before_stop = host.state.assets.bake_count();
+        host.stop_play();
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        assert_eq!(
+            host.mpm.collider_count(),
+            0,
+            "Stop must clear dynamic kinematic colliders back to static baseline"
+        );
+        assert_eq!(
+            host.pool.splat_upload_count(),
+            mpm_uploads_before_stop,
+            "MPM Stop rollback without structural spawns must restore instances in O(1) with ZERO splat re-uploads!"
+        );
+        assert_eq!(host.state.assets.bake_count(), mpm_bakes_before_stop);
+    }
+
+    #[test]
+    fn anim_phase2_review_regressions_edit_scrub_root_move_multi_puppet_notifies_and_spawn() {
+        use engine_anim::{
+            AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimPlayerComp, BoneDef, BoneSocketComp,
+            BoneTrack, Easing, Keyframe, SkeletonComp, SkeletonRig, SocketDef, WeightZone,
+        };
+        use engine_ecs::components::ScriptComp;
+        use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut world = GameWorld::new(SceneMeta {
+            name: "AnimPhase2Regressions".into(),
+            default_res: 0.18,
+            ..Default::default()
+        });
+
+        let make_rig = |name: &str| SkeletonRig {
+            name: name.into(),
+            bones: vec![
+                BoneDef {
+                    name: "Root".into(),
+                    parent: None,
+                    rest_pos: [0.0, 0.5, 0.0],
+                    ..Default::default()
+                },
+                BoneDef {
+                    name: "RightArm".into(),
+                    parent: Some(0),
+                    rest_pos: [0.4, 0.2, 0.0],
+                    bound_entity_name: Some("RightArm".into()),
+                    ..Default::default()
+                },
+            ],
+            sockets: vec![SocketDef {
+                name: "HandSocket".into(),
+                bone_name: "RightArm".into(),
+                local_pos: [0.0, -0.3, 0.0],
+                local_rot_deg: [0.0; 3],
+                local_scale: [1.0; 3],
+            }],
+            weight_zones: vec![],
+        };
+
+        let notify_clip = AnimClip {
+            name: "Swing".into(),
+            duration: 0.4,
+            looping: false,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "RightArm".into(),
+                keyframes: vec![
+                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::Linear),
+                    Keyframe::rot(0.4, [-90.0, 0.0, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![
+                AnimNotifyEvent {
+                    time: 0.1,
+                    tag: "Notify.Test.Swing".into(),
+                    kind: AnimNotifyKind::GameplayEvent,
+                    magnitude: 42.0,
+                    payload: serde_json::json!({ "ok": true }),
+                },
+                AnimNotifyEvent {
+                    time: 0.15,
+                    tag: "Cue.Test.Spark".into(),
+                    kind: AnimNotifyKind::GameplayCue,
+                    magnitude: 1.0,
+                    payload: serde_json::Value::Null,
+                },
+            ],
+        };
+
+        // Puppet A at x = -2.0 with nested non-driven holder -> deep ancestor BoneSocketComp (skeleton_entity = None)
+        let rig_a = world.spawn_blueprint(EntityBlueprint {
+            name: "KnightA".into(),
+            transform: Transform {
+                pos: [-2.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            skeleton: Some(SkeletonComp {
+                rig: make_rig("RigA"),
+                skinned: false,
+                ..Default::default()
+            }),
+            anim_player: Some(AnimPlayerComp {
+                quantize_fps: None,
+                clips: vec![notify_clip.clone()],
+                default_clip: Some("Swing".into()),
+                ..Default::default()
+            }),
+            script: Some(ScriptComp {
+                script_path: "test/anim_notify_listener".into(),
+                enabled: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let arm_a = world.spawn_blueprint(EntityBlueprint {
+            name: "RightArm".into(),
+            parent: Some(rig_a),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.15 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.0,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ..Default::default()
+        });
+        let holder_a = world.spawn_blueprint(EntityBlueprint {
+            name: "NonDrivenHolder".into(),
+            parent: Some(arm_a),
+            transform: Transform {
+                pos: [0.0, 0.2, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let weapon_a = world.spawn_blueprint(EntityBlueprint {
+            name: "DeepWeapon".into(),
+            parent: Some(holder_a), // 2 hops below rig_a, under a non-driven holder!
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.12 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.0,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            bone_socket: Some(BoneSocketComp {
+                skeleton_entity: None, // Must walk ancestor chain to rig_a!
+                socket_name: "HandSocket".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Puppet B at x = +3.0 sharing the exact same child name "RightArm"!
+        let rig_b = world.spawn_blueprint(EntityBlueprint {
+            name: "KnightB".into(),
+            transform: Transform {
+                pos: [3.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            skeleton: Some(SkeletonComp {
+                rig: make_rig("RigB"),
+                skinned: false,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        let arm_b = world.spawn_blueprint(EntityBlueprint {
+            name: "RightArm".into(),
+            parent: Some(rig_b),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.15 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.0,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ..Default::default()
+        });
+
+        // Continuous GPU-skinned blob for spawn-rebind test
+        let blob_rig = SkeletonRig {
+            name: "Blob".into(),
+            bones: vec![
+                BoneDef { name: "B0".into(), parent: None, rest_pos: [0.0, -0.1, 0.0], ..Default::default() },
+                BoneDef { name: "B1".into(), parent: Some(0), rest_pos: [0.0, 0.3, 0.0], ..Default::default() },
+            ],
+            sockets: vec![],
+            weight_zones: vec![
+                WeightZone { bone_name: "B0".into(), p0: [0.0, -0.2, 0.0], p1: [0.0, 0.0, 0.0], radius: 0.3, falloff: 0.25, weight: 1.0 },
+                WeightZone { bone_name: "B1".into(), p0: [0.0, 0.1, 0.0], p1: [0.0, 0.3, 0.0], radius: 0.3, falloff: 0.25, weight: 1.0 },
+            ],
+        };
+        let blob_id = world.spawn_blueprint(EntityBlueprint {
+            name: "SkinnedBlob".into(),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.22 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.0,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            skeleton: Some(SkeletonComp {
+                rig: blob_rig,
+                skinned: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+        host.scripts.register_inline_module(
+            "test/anim_notify_listener",
+            r#"
+local M = {}
+function M.on_event(ctx, tag, mag, payload)
+    ctx.log("NOTIFY_EVENT:" .. tag .. ":" .. tostring(mag))
+end
+return M
+"#,
+        );
+        host.scripts.register_inline_module(
+            "cues/test_anim_cue",
+            r#"
+local M = {}
+function M.on_cue(ctx, cue)
+    if cue.cue_tag == "Cue.Test.Spark" then
+        ctx.log("NOTIFY_CUE:" .. cue.cue_tag)
+        ctx.world.spawn_vfx({
+            name = "CueSpark",
+            pos = {0, 2, 0},
+            radius = 0.12,
+            color = {255, 220, 80},
+            lifetime = 1.0
+        })
+    end
+end
+return M
+"#,
+        );
+        host.scripts.register_cue_handler_module("cues/test_anim_cue");
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&world),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        // 1. Multi-puppet scoping + deep ancestor BoneSocketComp + non-driven intermediate holder exact world position!
+        let pos_of = |w: &GameWorld, id: EntityId| -> Vec3 {
+            let e = w.hecs_entity(id).unwrap();
+            w.ecs.get::<&GlobalTransform>(e).unwrap().0.transform_point3(Vec3::ZERO)
+        };
+        let arm_a_rest = pos_of(&host.state.world, arm_a);
+        let arm_b_rest = pos_of(&host.state.world, arm_b);
+        let weapon_a_rest = pos_of(&host.state.world, weapon_a);
+        assert!(
+            arm_a_rest.distance(Vec3::new(-1.6, 0.7, 0.0)) < 1e-3,
+            "Arm A must follow Rig A at (-1.6, 0.7, 0.0), got {arm_a_rest:?}"
+        );
+        assert!(
+            arm_b_rest.distance(Vec3::new(3.4, 0.7, 0.0)) < 1e-3,
+            "Arm B must follow Rig B (NOT hijack Rig A!) at (3.4, 0.7, 0.0), got {arm_b_rest:?}"
+        );
+        assert!(
+            weapon_a_rest.distance(Vec3::new(-1.6, 0.4, 0.0)) < 1e-3,
+            "Deep weapon under non-driven holder must sit cleanly at HandSocket (-1.6, 0.4, 0.0), got {weapon_a_rest:?}"
+        );
+
+        // 2. Moving SkeletonComp root in Edit mode MUST move bound arm & socket forward (NO stale world_bones counter-translation!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: rig_b,
+                patch: EntityPatch {
+                    transform: Some(Transform {
+                        pos: [5.0, 0.0, 0.0],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        let arm_b_moved = pos_of(&host.state.world, arm_b);
+        assert!(
+            arm_b_moved.distance(Vec3::new(5.4, 0.7, 0.0)) < 1e-3,
+            "Moving Rig B to x=5 must move Arm B to (5.4, 0.7, 0.0), got {arm_b_moved:?}"
+        );
+
+        // 3. Edit-mode scrub_entity_animation MUST be 100% non-destructive to authoritative `state.world`!
+        let arm_a_tr_before = host.state.world.export_blueprint(arm_a).unwrap().transform;
+        let arm_a_slot = *host.entity_to_instance.get(&arm_a).unwrap();
+        let arm_a_gpu_before = host.pool.instances_cpu[arm_a_slot as usize];
+        host.scrub_entity_animation(&gpu.device, &gpu.queue, rig_a, Some("Swing"), 0.4)
+            .unwrap();
+        assert_eq!(
+            host.state.world.export_blueprint(arm_a).unwrap().transform.rot_deg,
+            arm_a_tr_before.rot_deg,
+            "Edit-mode scrub must NEVER mutate authoritative state.world Transforms!"
+        );
+        assert!(
+            !host.state.world.export_blueprint(rig_a).unwrap().anim_player.unwrap().runtime_initialized,
+            "Edit-mode scrub must NEVER mutate authoritative state.world AnimPlayerComp!"
+        );
+        assert_ne!(
+            host.pool.instances_cpu[arm_a_slot as usize].model,
+            arm_a_gpu_before.model,
+            "Edit-mode scrub must update GPU preview instance"
+        );
+        host.clear_edit_animation_preview(&gpu.device, &gpu.queue);
+        assert_eq!(
+            host.pool.instances_cpu[arm_a_slot as usize].model,
+            arm_a_gpu_before.model,
+            "clear_edit_animation_preview must restore exact Edit GPU instance"
+        );
+
+        // 3b. Edit scrub -> enter_play -> immediate stop_play (0 ticks!) MUST still restore Edit GPU instances!
+        host.scrub_entity_animation(&gpu.device, &gpu.queue, rig_a, Some("Swing"), 0.4)
+            .unwrap();
+        assert_ne!(
+            host.pool.instances_cpu[arm_a_slot as usize].model,
+            arm_a_gpu_before.model
+        );
+        host.enter_play();
+        host.stop_play();
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        assert_eq!(
+            host.pool.instances_cpu[arm_a_slot as usize].model,
+            arm_a_gpu_before.model,
+            "Edit scrub -> enter_play -> immediate stop_play must restore Edit GPU instances!"
+        );
+
+        // 4. Play mode: Frame-0 init pose via flush (0 ticks), error safety on scrub, AnimNotify Event + Cue + non-MPM spawn skin rebind!
+        host.enter_play();
+        host.pause_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(host.schedule.metrics.animation_runs > 0, "Frame-0 flush must run initial pose evaluation");
+
+        // Error in Play scrub must NOT drop `self.play_world`!
+        let bad = host.scrub_entity_animation(&gpu.device, &gpu.queue, rig_a, Some("NonExistentClip"), 0.1);
+        assert!(bad.is_err());
+        assert!(host.play_world.is_some(), "scrub error in Play mode must preserve self.play_world!");
+
+        // Step 15 ticks (0.25s) -> crosses Notify.Test.Swing (0.10s) AND Cue.Test.Spark (0.15s, which spawns CueSpark VFX!)
+        host.step_sim(15, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let logs: Vec<String> = host.scripts.logs.iter().map(|l| l.message.clone()).collect();
+        assert!(
+            logs.iter().any(|m| m.contains("NOTIFY_EVENT:Notify.Test.Swing:42")),
+            "AnimNotify GameplayEvent must reach Luau on_event! logs={logs:?}"
+        );
+        assert!(
+            logs.iter().any(|m| m.contains("NOTIFY_CUE:Cue.Test.Spark")),
+            "AnimNotify GameplayCue must reach Luau cue handler! logs={logs:?}"
+        );
+        // After Cue.Test.Spark spawned a new entity in non-MPM Play mode, SkinnedBlob must STILL have valid skin bindings
+        // AND `pending_rest_to_live_copy` must be fully flushed into `live_splats_buf`!
+        assert!(
+            !host.pending_rest_to_live_copy,
+            "flush_pending_gpu_state must copy newly spawned rest splats into live_splats_buf!"
+        );
+        assert!(
+            host.skinner.slices().iter().any(|s| s.entity_id == blob_id.0),
+            "Non-MPM runtime spawn must refresh GpuSplatSkinner bindings for SkinnedBlob!"
+        );
+
+        host.stop_play();
+    }
+
+    #[test]
+    fn anim_phase3_luau_gas_wait_anim_notify_ctx_anim_and_rpc_commands() {
+        use engine_anim::{
+            AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimPlayerComp, AnimState,
+            AnimStateMachine, AnimTransition, BoneDef, BoneTrack, CompareOp, Easing, Keyframe,
+            SkeletonComp, SkeletonRig, TransitionCondition, TwoBoneIkTarget,
+        };
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_gas::{AbilityDef, GameplayTag};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut world = GameWorld::new(SceneMeta {
+            name: "AnimPhase3GasTest".into(),
+            default_res: 0.18,
+            ..Default::default()
+        });
+
+        let rig = SkeletonRig {
+            name: "SlamKnight".into(),
+            bones: vec![
+                BoneDef { name: "Pelvis".into(), parent: None, rest_pos: [0.0, 0.8, 0.0], ..Default::default() },
+                BoneDef { name: "RightArm".into(), parent: Some(0), rest_pos: [0.3, 0.3, 0.0], ..Default::default() },
+                BoneDef { name: "RightForearm".into(), parent: Some(1), rest_pos: [0.0, -0.3, 0.0], ..Default::default() },
+                BoneDef { name: "RightHand".into(), parent: Some(2), rest_pos: [0.0, -0.3, 0.0], ..Default::default() },
+            ],
+            sockets: vec![],
+            weight_zones: vec![],
+        };
+        let idle = AnimClip {
+            name: "Idle".into(),
+            duration: 0.6,
+            looping: true,
+            quantize_fps: Some(12.0),
+            tracks: vec![],
+            notifies: vec![],
+        };
+        let slam = AnimClip {
+            name: "Attack_Slam".into(),
+            duration: 0.4,
+            looping: false,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "RightArm".into(),
+                keyframes: vec![
+                    Keyframe::rot(0.0, [-120.0, 0.0, 0.0], Easing::EaseOut),
+                    Keyframe::rot(0.2, [45.0, 0.0, 0.0], Easing::EaseIn),
+                    Keyframe::rot(0.4, [0.0, 0.0, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![AnimNotifyEvent {
+                time: 0.2,
+                tag: "Notify.Slam.Impact".into(),
+                kind: AnimNotifyKind::GameplayEvent,
+                magnitude: 35.0,
+                payload: serde_json::json!({ "radius": 2.5 }),
+            }],
+        };
+
+        let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 20.0);
+        asc.grant_ability(AbilityDef {
+            id: "GA.AnimSlam".into(),
+            script_module: Some("abilities/test_anim_slam".into()),
+            ability_tags: vec![GameplayTag::new("Ability.Melee.Slam")],
+            ..Default::default()
+        });
+
+        let knight_id = world.spawn_blueprint(EntityBlueprint {
+            name: "SlamKnight".into(),
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.3 },
+                op: CsgOp::Union,
+                res_override: None,
+                splat_scale: 0.9,
+                anisotropy: 0.0,
+                jitter: 0.0,
+            }),
+            material: Some(PixelMaterialComp::default()),
+            ability_system: Some(asc),
+            skeleton: Some(SkeletonComp {
+                rig,
+                ik_targets: vec![TwoBoneIkTarget {
+                    name: "RightHandIK".into(),
+                    root_bone: "RightArm".into(),
+                    mid_bone: "RightForearm".into(),
+                    end_bone: "RightHand".into(),
+                    target_world: [0.3, 0.5, 0.0],
+                    pole_world: None,
+                    weight: 0.0,
+                    enabled: false,
+                }],
+                ..Default::default()
+            }),
+            anim_player: Some(AnimPlayerComp {
+                quantize_fps: Some(12.0),
+                clips: vec![idle, slam],
+                state_machine: Some(AnimStateMachine {
+                    entry_state: "Idle".into(),
+                    states: vec![
+                        AnimState { name: "Idle".into(), clip_name: "Idle".into(), speed: 1.0, looping: Some(true) },
+                        AnimState { name: "Attack_Slam".into(), clip_name: "Attack_Slam".into(), speed: 1.0, looping: Some(false) },
+                    ],
+                    transitions: vec![AnimTransition {
+                        from_state: "Idle".into(),
+                        to_state: "Attack_Slam".into(),
+                        crossfade_duration: 0.05,
+                        priority: 10,
+                        conditions: vec![TransitionCondition::Float {
+                            param: "Charge".into(),
+                            op: CompareOp::Greater,
+                            value: 0.5,
+                        }],
+                    }],
+                    initial_params: BTreeMap::from([(
+                        "Charge".to_string(),
+                        AnimParamValue::Float(0.0),
+                    )]),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        let dummy_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Dummy".into(),
+            transform: Transform { pos: [1.0, 0.0, 0.0], ..Default::default() },
+            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
+            ..Default::default()
+        });
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            240,
+            None,
+        );
+        host.scripts.register_inline_module(
+            "abilities/test_anim_slam",
+            r#"
+local M = {}
+function M.on_activate(ctx)
+    local init_state = ctx.anim.get_state()
+    ctx.log("INIT_STATE:" .. tostring(init_state))
+    ctx.anim.play("Attack_Slam", 0.04)
+    ctx.anim.play_layer("upper", "Idle", { mask = { "RightArm" }, mode = "override", blend_in = 0.0, blend_out = 0.05, looping = false })
+    ctx.anim.stop_layer("upper")
+    ctx.anim.set_bool("Ready", true)
+    ctx.anim.set_int("Combo", 2)
+    ctx.anim.set_trigger("Fire")
+    ctx.anim.set_ik_target("RightHandIK", {0.5, 0.6, 0.4}, 0.8, true)
+    ctx.anim.set_quantize_fps(15)
+    ctx.anim.squash_stretch(0.75, 0.2)
+    -- Non-existent entity & NaN speed/crossfade must never panic!
+    ctx.anim.play("Idle", 0/0, 999999)
+    -- Suspend coroutine until the exact animation keyframe fires Notify.Slam.Impact!
+    local ev = ctx.task.wait_anim_notify("Notify.Slam.Impact")
+    ctx.log("SLAM_IMPACT_WOKE:" .. tostring(ev and ev.magnitude or 0))
+    if ctx.target then
+        ctx.gas.apply_effect(ctx.target, {
+            id = "GE.SlamDmg",
+            policy = "Instant",
+            modifiers = { { attr = "Health", op = "Add", value = -35 } },
+        })
+    end
+end
+return M
+"#,
+        );
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadSceneDoc {
+                doc: SceneDoc::from_world(&world),
+                reframe: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        // 0. Edit-mode AnimInspect MUST return initialized entry_state & initial_params without mutating Edit state!
+        let edit_inspect = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::AnimInspect { entity: knight_id }).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(edit_inspect["current_state"], "Idle");
+        assert_eq!(edit_inspect["current_clip"], "Idle");
+        assert!(edit_inspect["params"].get("Charge").is_some());
+
+        // Invalid AnimPlay in Edit mode must fail BEFORE entering Play mode!
+        let bad_edit_play = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimPlay {
+                entity: knight_id,
+                clip_or_state: "DoesNotExist".into(),
+                crossfade: 0.0,
+            },
+            None,
+        );
+        assert!(bad_edit_play.is_err());
+        assert!(!host.mode.is_playing(), "Invalid AnimPlay must NOT strand Edit session in Play mode");
+
+        // 1. Activate GA.AnimSlam -> ctx.anim.get_state() sees "Idle", plays "Attack_Slam", yields on wait_anim_notify
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::GasActivateAbility {
+                entity: knight_id,
+                ability_id: "GA.AnimSlam".into(),
+                target: Some(dummy_id),
+            },
+            None,
+        )
+        .unwrap();
+
+        // Step 6 ticks (0.10s < 0.20s impact notify) -> Dummy MUST NOT have taken damage yet!
+        host.step_sim(6, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let dummy_hp_early = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .ecs
+            .get::<&AbilitySystemComp>(host.play_world.as_ref().unwrap().hecs_entity(dummy_id).unwrap())
+            .unwrap()
+            .attributes
+            .get_current("Health")
+            .unwrap();
+        assert!((dummy_hp_early - 100.0).abs() < 1e-4, "Damage must NOT fire before Notify.Slam.Impact!");
+
+        // Verify ctx.anim.set_ik_target + set_quantize_fps took effect cleanly!
+        let inspect = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::AnimInspect { entity: knight_id }).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(inspect["current_state"], "Attack_Slam");
+        assert_eq!(inspect["quantize_fps"], 15.0);
+
+        // Step 10 more ticks (0.267s > 0.20s) -> Notify.Slam.Impact fires, waking wait_anim_notify & dealing 35 damage!
+        host.step_sim(10, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let dummy_hp_after = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .ecs
+            .get::<&AbilitySystemComp>(host.play_world.as_ref().unwrap().hecs_entity(dummy_id).unwrap())
+            .unwrap()
+            .attributes
+            .get_current("Health")
+            .unwrap();
+        assert!(
+            (dummy_hp_after - 65.0).abs() < 1e-4,
+            "wait_anim_notify must wake coroutine at t=0.20s and deal 35 damage; got HP={dummy_hp_after}"
+        );
+        assert!(host.scripts.logs.iter().any(|l| l.message.contains("INIT_STATE:Idle")));
+        assert!(host.scripts.logs.iter().any(|l| l.message.contains("SLAM_IMPACT_WOKE:35")));
+
+        // 1b. Invalid AnimPlay / AnimSetParam in Play mode must preserve `self.play_world`!
+        let bad_play = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimPlay {
+                entity: knight_id,
+                clip_or_state: "MissingClip".into(),
+                crossfade: 0.0,
+            },
+            None,
+        );
+        assert!(bad_play.is_err());
+        assert!(host.play_world.is_some());
+
+        // Test EngineCommand::AnimPlayLayer
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimPlayLayer {
+                entity: knight_id,
+                layer_name: "overlay".into(),
+                clip_name: "Idle".into(),
+                mask: None,
+                mode: None,
+                blend_in: 0.0,
+                blend_out: 0.05,
+                looping: true,
+            },
+            None,
+        )
+        .unwrap();
+
+        // 2. Test EngineCommand::AnimPlay + AnimSetParam + AnimScrub via RPC
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimPlay {
+                entity: knight_id,
+                clip_or_state: "Idle".into(),
+                crossfade: 0.0,
+            },
+            None,
+        )
+        .unwrap();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimSetParam {
+                entity: knight_id,
+                param: "Charge".into(),
+                value: AnimParamValue::Float(1.0),
+            },
+            None,
+        )
+        .unwrap();
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let inspect2 = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::AnimInspect { entity: knight_id }).unwrap(),
+            )
+            .unwrap();
+        assert_eq!(
+            inspect2["current_state"], "Attack_Slam",
+            "AnimSetParam(Charge=1.0) must drive State Machine transition Idle -> Attack_Slam"
+        );
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimScrub {
+                entity: knight_id,
+                clip_or_state: Some("Attack_Slam".into()),
+                time: 0.25,
+            },
+            None,
+        )
+        .unwrap();
+        let inspect3 = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::AnimInspect { entity: knight_id }).unwrap(),
+            )
+            .unwrap();
+        assert!((inspect3["state_time"].as_f64().unwrap() - 0.25).abs() < 1e-4);
+
+        host.stop_play();
+    }
+
+    #[test]
+    fn anim_phase4_showcase_luau_slam_skinning_mpm_and_stop_rollback() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            192,
+            192,
+            None,
+        );
+        // Point script loader at workspace `scripts/` so `abilities/anim_slam.luau` loads cleanly
+        let scripts_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts");
+        host.scripts = LuauRuntime::new(&scripts_root).expect("LuauRuntime with workspace scripts/");
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::LoadPreset {
+                name: "anim_showcase".into(),
+            },
+            None,
+        )
+        .expect("LoadPreset anim_showcase");
+
+        assert!(host.skinner.has_skinned_splats(), "SkinnedSlime must bind to GPU skinner");
+        assert!(host.mpm.particle_count() > 0, "SlimeTargetJelly must build MPM particles");
+
+        let find_entity = |h: &EngineHost, name: &str| -> EntityId {
+            h.state
+                .world
+                .entity_ids()
+                .iter()
+                .copied()
+                .find(|&id| {
+                    h.state
+                        .world
+                        .entity_summary(id)
+                        .map(|s| s.name == name)
+                        .unwrap_or(false)
+                })
+                .unwrap_or_else(|| panic!("Entity '{name}' not found"))
+        };
+        let knight_id = find_entity(&host, "KnightPuppet");
+        let slime_id = find_entity(&host, "SkinnedSlime");
+        let jelly_id = find_entity(&host, "SlimeTargetJelly");
+        let hammer_id = find_entity(&host, "KnightWarhammer");
+        let rest_hammer_pos = host
+            .state
+            .world
+            .export_blueprint(hammer_id)
+            .unwrap()
+            .transform
+            .pos;
+
+        // 1. Edit-mode non-destructive scrub preview + clean cross-entity switching (Puppet <-> Skinned)
+        host.scrub_entity_animation(
+            &gpu.device,
+            &gpu.queue,
+            knight_id,
+            Some("Attack_Slam"),
+            0.14,
+        )
+        .expect("Edit scrub Attack_Slam");
+        assert!(host.is_edit_anim_preview_active());
+        assert_eq!(host.edit_anim_preview_bones.len(), 1);
+        assert!(host.edit_anim_preview_bones.contains_key(&knight_id));
+        assert!(!host.pool.use_live, "Articulated puppet scrub must keep pool.use_live == false");
+
+        // Switch scrub target to GPU-skinned SkinnedSlime -> clears KnightPuppet preview bones & enables live splats!
+        host.scrub_entity_animation(&gpu.device, &gpu.queue, slime_id, Some("Wobble"), 0.50)
+            .expect("Edit scrub SkinnedSlime");
+        assert_eq!(host.edit_anim_preview_bones.len(), 1);
+        assert!(host.edit_anim_preview_bones.contains_key(&slime_id));
+        assert!(host.pool.use_live, "Skinned scrub must enable pool.use_live");
+
+        // Switch scrub back to KnightPuppet -> clears SkinnedSlime live splats & preview bones!
+        host.scrub_entity_animation(
+            &gpu.device,
+            &gpu.queue,
+            knight_id,
+            Some("Attack_Slam"),
+            0.24,
+        )
+        .expect("Edit scrub KnightPuppet again");
+        assert_eq!(host.edit_anim_preview_bones.len(), 1);
+        assert!(host.edit_anim_preview_bones.contains_key(&knight_id));
+        assert!(!host.pool.use_live, "Switching back to articulated puppet must disable pool.use_live");
+
+        assert_eq!(
+            host.state
+                .world
+                .export_blueprint(hammer_id)
+                .unwrap()
+                .transform
+                .pos,
+            rest_hammer_pos,
+            "Edit scrub must NEVER mutate authoritative state.world!"
+        );
+        host.clear_edit_animation_preview(&gpu.device, &gpu.queue);
+        assert!(!host.is_edit_anim_preview_active());
+        assert!(host.edit_anim_preview_bones.is_empty());
+
+        // 1b. Verify State Machine Any-State ("*") Trigger transitions KnightPuppet Idle -> Attack_Slam!
+        host.enter_play();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::AnimSetParam {
+                entity: knight_id,
+                param: "Attack".into(),
+                value: engine_anim::AnimParamValue::Trigger(true),
+            },
+            None,
+        )
+        .expect("AnimSetParam Attack trigger");
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        {
+            let pw = host.play_world.as_ref().unwrap();
+            let ap = pw
+                .ecs
+                .get::<&engine_anim::AnimPlayerComp>(pw.hecs_entity(knight_id).unwrap())
+                .unwrap();
+            assert_eq!(
+                ap.current_state, "Attack_Slam",
+                "State Machine '*' Trigger('Attack') must transition KnightPuppet from Idle -> Attack_Slam"
+            );
+        }
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        // 2. Enter Play, activate GA.AnimSlam -> Luau waits for Notify.Slam.Impact -> damages Jelly!
+        host.enter_play();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::GasActivateAbility {
+                entity: knight_id,
+                ability_id: "GA.AnimSlam".into(),
+                target: Some(jelly_id),
+            },
+            None,
+        )
+        .expect("Activate GA.AnimSlam");
+
+        // Advance 25 ticks @ 60Hz (~0.42s, well past Notify.Slam.Impact at t=0.24s)
+        host.step_sim(25, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let pw = host.play_world.as_ref().expect("active play world");
+        let je = pw.hecs_entity(jelly_id).unwrap();
+        let jelly_hp = pw
+            .ecs
+            .get::<&AbilitySystemComp>(je)
+            .unwrap()
+            .attributes
+            .get_current("Health")
+            .unwrap();
+        assert!(
+            jelly_hp < 150.0,
+            "GA.AnimSlam wait_anim_notify('Notify.Slam.Impact') must damage SlimeTargetJelly (got HP={jelly_hp})"
+        );
+        // Verify Knight's warhammer actually moved during Play
+        let hammer_play_pos = pw.export_blueprint(hammer_id).unwrap().transform.pos;
+        assert!(
+            Vec3::from(hammer_play_pos).distance(Vec3::from(rest_hammer_pos)) > 0.05,
+            "Socket-attached KnightWarhammer must move during Attack_Slam!"
+        );
+
+        // 3. Stop Play rolls back cleanly with ZERO mutation to Edit world
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(!host.mode.is_playing());
+        let edit_jelly_hp = host
+            .state
+            .world
+            .ecs
+            .get::<&AbilitySystemComp>(host.state.world.hecs_entity(jelly_id).unwrap())
+            .unwrap()
+            .attributes
+            .get_base("Health")
+            .unwrap();
+        assert!((edit_jelly_hp - 150.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn terrain_phase2_trails_crater_and_stop_rollback() {
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_gpu::context::GpuContext;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 32,
+            grid_z: 32,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.2,
+            terrace_steps: None,
+            water_level: None,
+            ..Default::default()
+        });
+        tc.ensure_grid();
+
+        let mut world = GameWorld::new(SceneMeta {
+            name: "TerrainPhase2RuntimeTest".into(),
+            default_res: 0.14,
+            ..Default::default()
+        });
+        let tid = world.spawn_blueprint(EntityBlueprint {
+            name: "MainTerrain".into(),
+            terrain: Some(tc),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            160,
+            120,
+            None,
+        );
+        host.state.world = world;
+        host.state.dirty.full_asset_rebuild = true;
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None)
+            .expect("sync terrain");
+        assert!(host.terrain_trails.has_terrain_splats());
+
+        let rest_center_h = {
+            let e = host.state.world.hecs_entity(tid).unwrap();
+            let tc_ref = host.state.world.ecs.get::<&TerrainComp>(e).unwrap();
+            tc_ref.sample_world(Mat4::IDENTITY, 0.0, 0.0).height
+        };
+
+        // Enter Play, stamp a trail, step 2 frames -> GPU trails compute pass dispatches!
+        host.enter_play();
+        host.inject_play_terrain_trail(0.0, 0.0, TrailChannel::Print, 0.6, 1.0)
+            .expect("inject trail");
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(
+            host.terrain_trails.dispatch_count() > 0,
+            "GpuTerrainTrails compute pass must dispatch in Play mode"
+        );
+
+        // Runtime Play-mode crater deformation mutates play_world ONLY
+        let bakes_before = host.state.assets.bake_count();
+        host.apply_play_terrain_crater(&gpu.device, &gpu.queue, 0.0, 0.0, 1.2, 0.65)
+            .expect("runtime crater");
+        host.step_sim(1, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let bakes_after = host.state.assets.bake_count();
+        assert!(
+            bakes_after > bakes_before,
+            "crater must re-bake dirty chunks: before={bakes_before}, after={bakes_after}"
+        );
+
+        let play_center_h = {
+            let pw = host.play_world.as_ref().unwrap();
+            let e = pw.hecs_entity(tid).unwrap();
+            let tc_ref = pw.ecs.get::<&TerrainComp>(e).unwrap();
+            tc_ref.sample_world(Mat4::IDENTITY, 0.0, 0.0).height
+        };
+        assert!(
+            play_center_h < rest_center_h - 0.25,
+            "Play crater must depress terrain center: rest={rest_center_h:.3}, play={play_center_h:.3}"
+        );
+
+        // Stop Play -> Edit world MUST remain 100% untouched & clean rollback restores rest state!
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let edit_after_stop_h = {
+            let e = host.state.world.hecs_entity(tid).unwrap();
+            let tc_ref = host.state.world.ecs.get::<&TerrainComp>(e).unwrap();
+            tc_ref.sample_world(Mat4::IDENTITY, 0.0, 0.0).height
+        };
+        assert!(
+            (edit_after_stop_h - rest_center_h).abs() < 1e-4,
+            "Stop must restore exact Edit terrain height with zero leak"
+        );
+    }
+
+    #[test]
+    fn terrain_phase2_mpm_crater_immediate_paused_overlay_and_sync_fast_parity() {
+        use engine_ecs::components::*;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_gpu::context::GpuContext;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // 1. Non-MPM `sync_instances_fast` must preserve TerrainComp `MAT_EXT_OVERRIDE_META == 0`
+        let mut world_static = GameWorld::new(SceneMeta::default());
+        let st_tid = world_static.spawn_blueprint(EntityBlueprint {
+            name: "FastSyncTerrain".into(),
+            terrain: Some(TerrainComp::new(TerrainGenConfig {
+                grid_x: 17,
+                grid_z: 17,
+                chunk_size: 16,
+                cell_size: 0.25,
+                amplitude: 0.2,
+                terrace_steps: None,
+                ..Default::default()
+            })),
+            material: Some(PixelMaterialComp::default()),
+            ..Default::default()
+        });
+        world_static.rebuild_children_and_transforms();
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            128,
+            96,
+            None,
+        );
+        host.state.world = world_static;
+        host.state.dirty.full_asset_rebuild = true;
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+
+        // Edit Transform -> triggers sync_instances_fast
+        {
+            let e = host.state.world.hecs_entity(st_tid).unwrap();
+            let mut tr = host.state.world.ecs.get::<&mut Transform>(e).unwrap();
+            tr.pos[0] = 1.5;
+        }
+        host.state.world.rebuild_children_and_transforms();
+        host.sync_instances_fast(&gpu.device, &gpu.queue);
+        let mat_slot = host.entity_to_material[&st_tid] as usize;
+        assert_eq!(
+            (host.pool.materials_cpu[mat_slot].packed_ext[2] >> 16) & 1,
+            0,
+            "sync_instances_fast must keep MAT_EXT_OVERRIDE_META == 0 on TerrainComp"
+        );
+
+        // 2. MPM + TerrainComp: crater immediately after enter_play() (before first physics flush),
+        //    step 15 frames, spawn a Play overlay entity, pause & stamp 2nd crater -> verify:
+        //    (a) base_instance_count does not leak, (b) live MPM particles do NOT teleport to t=0!
+        let mut world_mpm = GameWorld::new(SceneMeta {
+            name: "MpmCraterTest".into(),
+            default_res: 0.14,
+            ..Default::default()
+        });
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 0.3,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: None,
+            ..Default::default()
+        });
+        tc.scatter_rules.clear();
+        world_mpm.spawn_blueprint(EntityBlueprint {
+            name: "FlatValley".into(),
+            terrain: Some(tc),
+            ..Default::default()
+        });
+        world_mpm.spawn_blueprint(EntityBlueprint {
+            name: "DropBall".into(),
+            transform: Transform {
+                pos: [0.0, 1.5, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.3 },
+                ..Default::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        world_mpm.rebuild_children_and_transforms();
+
+        host.state.world = world_mpm;
+        host.state.dirty.full_asset_rebuild = true;
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        let initial_base_instances = host.pool.base_instance_count;
+        let first_mpm_rest_y = host.pool_splats_cpu[0].pos_density[1];
+
+        host.enter_play();
+        assert!(host.pending_mpm_reset);
+        // Stamp crater BEFORE first flush -> pending_mpm_reset must flush first and NOT erase crater!
+        host.apply_play_terrain_crater(&gpu.device, &gpu.queue, 0.0, 0.0, 1.0, 0.7)
+            .expect("immediate crater");
+        assert!(!host.pending_mpm_reset);
+
+        // Simulate 20 frames so DropBall falls well below its t=0 rest Y
+        host.step_sim(20, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let stats_mid = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats_mid.nan_count, 0);
+        assert!(
+            stats_mid.min_y < first_mpm_rest_y - 0.3,
+            "DropBall must have fallen under gravity"
+        );
+
+        // Spawn a transient Play overlay entity, sync overlay, then stamp a 2nd crater while PAUSED (0 ticks!)
+        if let Some(ref mut pw) = host.play_world {
+            pw.spawn_blueprint(EntityBlueprint {
+                name: "VfxSpark".into(),
+                transform: Transform {
+                    pos: [1.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                sdf: Some(ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.15 },
+                    ..Default::default()
+                }),
+                material: Some(PixelMaterialComp::default()),
+                ..Default::default()
+            });
+            pw.rebuild_children_and_transforms();
+        }
+        let pw_clone = host.play_world.take().unwrap();
+        host.sync_play_mpm_live_overlay(&gpu.device, &gpu.queue, &pw_clone);
+        host.play_world = Some(pw_clone);
+        assert_eq!(host.pool.base_instance_count, initial_base_instances);
+        assert!(host.pool.instances_cpu.len() as u32 > initial_base_instances);
+
+        host.mode = EngineMode::Play { paused: true };
+        host.apply_play_terrain_crater(&gpu.device, &gpu.queue, 0.5, 0.5, 0.8, 0.5)
+            .expect("paused crater");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        // base_instance_count must NEVER absorb overlay instances!
+        assert_eq!(
+            host.pool.base_instance_count, initial_base_instances,
+            "apply_play_terrain_crater must not leak overlay instances into base_instance_count"
+        );
+        // Read back live_splats_buf[0] -> must STILL be at fallen Y, NOT reverted to rest_y!
+        let byte_len = std::mem::size_of::<SplatGpu>() as u64;
+        let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("live_splat0_rb"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&host.pool.live_splats_buf, 0, &rb, 0, byte_len);
+        gpu.queue.submit(Some(enc.finish()));
+        let sl = rb.slice(..);
+        sl.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let mapped = sl.get_mapped_range();
+        let live0: &[SplatGpu] = bytemuck::cast_slice(&mapped);
+        assert!(
+            live0[0].pos_density[1] < first_mpm_rest_y - 0.2,
+            "Paused crater must NOT teleport live MPM splat back to rest pose: rest={first_mpm_rest_y:.3}, live={:.3}",
+            live0[0].pos_density[1]
+        );
+        drop(mapped);
+
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(!host.mode.is_playing());
+    }
+
+    #[test]
+    fn terrain_phase3_luau_crater_and_rpc_live_sample_with_stop_rollback() {
+        use engine_ecs::components::ScriptComp;
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_gpu::context::GpuContext;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let tid = world.spawn_blueprint(EntityBlueprint {
+            name: "PlayTerrain".into(),
+            terrain: Some(TerrainComp::new(TerrainGenConfig {
+                grid_x: 17,
+                grid_z: 17,
+                chunk_size: 16,
+                cell_size: 0.25,
+                amplitude: 0.0,
+                terrace_steps: None,
+                water_level: None,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "SlamActor".into(),
+            script: Some(ScriptComp {
+                script_path: "inline/phase3_crater".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            128,
+            96,
+            None,
+        );
+        host.state.world = world;
+        host.state.dirty.full_asset_rebuild = true;
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+
+        host.scripts.register_inline_module(
+            "inline/phase3_crater",
+            r#"
+            return {
+                on_init = function(ctx)
+                    ctx.terrain.stamp_crater(0.0, 0.0, 1.0, 0.65)
+                    ctx.terrain.add_trail(0.0, 0.0, "print", 0.8, 1.0)
+                end
+            }
+            "#,
+        );
+
+        let edit_h0 = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: Some(tid),
+                    x: 0.0,
+                    z: 0.0,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+
+        host.enter_play();
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let play_h = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: None,
+                    x: 0.0,
+                    z: 0.0,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            play_h < edit_h0 - 0.25,
+            "Luau ctx.terrain.stamp_crater must depress live Play terrain: edit={edit_h0:.3}, play={play_h:.3}"
+        );
+        // Verify exact 1x depth (zero 2x double-stamping between flush_commands and EngineHost!)
+        let mut ref_tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: None,
+            ..Default::default()
+        });
+        ref_tc.stamp_crater_local(0.0, 0.0, 1.0, 0.65);
+        let expected_h = ref_tc.sample_world(Mat4::IDENTITY, 0.0, 0.0).height as f64;
+        assert!(
+            (play_h - expected_h).abs() < 1e-4,
+            "Luau Play crater must stamp exact 1x depth (no double-stamp!): play={play_h:.4}, expected={expected_h:.4}"
+        );
+        assert!(
+            host.terrain_trails.dispatch_count() > 0,
+            "Luau ctx.terrain.add_trail must trigger GpuTerrainTrails dispatch"
+        );
+
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let edit_after = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: Some(tid),
+                    x: 0.0,
+                    z: 0.0,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (edit_after - edit_h0).abs() < 1e-4,
+            "Stop must restore exact Edit terrain height"
+        );
+
+        // Pre-Play guard: calling inject_play_terrain_trail on a scene with NO terrain must NOT enter Play!
+        host.state.world = GameWorld::new(SceneMeta::default());
+        host.state.dirty.full_asset_rebuild = true;
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        assert!(!host.mode.is_playing());
+        assert!(
+            host.inject_play_terrain_trail(0.0, 0.0, TrailChannel::Print, 0.5, 1.0)
+                .is_err()
+        );
+        assert!(
+            !host.mode.is_playing(),
+            "Failed inject_play_terrain_trail must leave host in Edit mode"
+        );
+    }
+
+    #[test]
+    fn terrain_phase4_valley_showcase_crater_slam_mpm_flow_and_stop_rollback() {
+        use engine_gpu::context::GpuContext;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8Unorm,
+            160,
+            120,
+            None,
+        );
+        // Resolve scripts root robustly whether test cwd is workspace root or crate dir
+        let workspace_scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scripts");
+        host.scripts = LuauRuntime::new(workspace_scripts).expect("scripts root");
+        host.scripts.register_cue_handler_module("cues/combat_cues");
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "terrain_valley".into(),
+            },
+            None,
+        )
+        .expect("load terrain_valley preset");
+
+        assert!(host.mpm.particle_count() > 200, "terrain_valley must have live MPM bodies");
+        assert!(host.terrain_trails.has_terrain_splats(), "terrain_valley must bind TerrainTrails");
+
+        let knight_id = host
+            .state
+            .world
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name == "KnightPuppet")
+            .expect("KnightPuppet")
+            .id;
+        let jelly_id = host
+            .state
+            .world
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name == "ValleyJellyBall")
+            .expect("ValleyJellyBall")
+            .id;
+        let knight_pos = host
+            .state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(host.state.world.hecs_entity(knight_id).unwrap())
+            .unwrap()
+            .0
+            .transform_point3(Vec3::ZERO);
+        let impact_x = knight_pos.x + 0.95;
+        let impact_z = knight_pos.z - 0.15;
+
+        let rest_h = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: None,
+                    x: impact_x,
+                    z: impact_z,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+
+        // Enter Play, activate GA.CraterSlam (`scripts/abilities/crater_slam.luau`), step 30 frames (0.5s)!
+        host.enter_play();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::GasActivateAbility {
+                entity: knight_id,
+                ability_id: "GA.CraterSlam".into(),
+                target: Some(jelly_id),
+            },
+            None,
+        )
+        .expect("activate GA.CraterSlam");
+        host.step_sim(30, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let play_h = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: None,
+                    x: impact_x,
+                    z: impact_z,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            play_h < rest_h - 0.25,
+            "GA.CraterSlam must carve live Play crater: rest={rest_h:.3}, play={play_h:.3}"
+        );
+        let valley_id = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name == "ValleyTerrain")
+            .expect("ValleyTerrain")
+            .id;
+        let play_trail_count = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .ecs
+            .get::<&engine_terrain::TerrainComp>(
+                host.play_world.as_ref().unwrap().hecs_entity(valley_id).unwrap(),
+            )
+            .unwrap()
+            .active_trails
+            .len();
+        assert!(
+            play_trail_count > 0,
+            "GA.CraterSlam + Footstep notifies must inject live TerrainTrail contacts (got 0)"
+        );
+        assert!(host.terrain_trails.dispatch_count() > 0);
+
+        let jelly_hp_play = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .ecs
+            .get::<&AbilitySystemComp>(host.play_world.as_ref().unwrap().hecs_entity(jelly_id).unwrap())
+            .unwrap()
+            .attributes
+            .get_current("Health")
+            .unwrap();
+        assert!(
+            jelly_hp_play < 150.0,
+            "ValleyJellyBall must take CraterSlam GAS damage: hp={jelly_hp_play}"
+        );
+
+        let mpm_stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(mpm_stats.nan_count, 0, "Zero MPM NaNs in terrain_valley");
+        assert!(
+            mpm_stats.max_speed > 0.25 && mpm_stats.avg_speed > 0.05,
+            "MPM fluid/jelly/snow actors must actively move under gravity, river flow & slam blast (max={:.3}, avg={:.3})",
+            mpm_stats.max_speed,
+            mpm_stats.avg_speed
+        );
+
+        // Stop -> 100% lossless rollback of terrain height, trails, deltas AND GAS Health!
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let edit_h_after = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::TerrainSample {
+                    entity: None,
+                    x: impact_x,
+                    z: impact_z,
+                })
+                .unwrap(),
+            )
+            .unwrap()["height"]
+            .as_f64()
+            .unwrap();
+        assert!(
+            (edit_h_after - rest_h).abs() < 1e-4,
+            "Stop must restore exact Edit terrain height: rest={rest_h:.4}, after={edit_h_after:.4}"
+        );
+        let edit_tc_after = host
+            .state
+            .world
+            .ecs
+            .get::<&engine_terrain::TerrainComp>(host.state.world.hecs_entity(valley_id).unwrap())
+            .unwrap();
+        assert!(
+            edit_tc_after.active_trails.is_empty(),
+            "Stop must clear Play terrain trails from Edit world"
+        );
+        assert!(
+            edit_tc_after.height_deltas.is_empty(),
+            "Stop must not leak Play crater height_deltas into Edit world"
+        );
+        drop(edit_tc_after);
+
+        let edit_asc_after = host
+            .state
+            .world
+            .ecs
+            .get::<&AbilitySystemComp>(host.state.world.hecs_entity(jelly_id).unwrap())
+            .unwrap();
+        let edit_hp_base = edit_asc_after.attributes.get_base("Health").unwrap();
+        let edit_hp_curr = edit_asc_after.attributes.get_current("Health").unwrap();
+        assert!((edit_hp_base - 150.0).abs() < 1e-4);
+        assert!((edit_hp_curr - 150.0).abs() < 1e-4);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sync_play_mpm_live_overlay_fields(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    pw: &GameWorld,
+    entity_to_instance: &HashMap<EntityId, u32>,
+    assets: &mut AssetServer,
+    bake_resolution: f32,
+    pool: &mut GpuSplatPool,
+    pool_splats_cpu: &mut Vec<SplatGpu>,
+) {
+    let res = bake_resolution.clamp(0.05, 0.35);
+    let base_i = pool.base_instance_count;
+    let mut overlay_splats: Vec<SplatGpu> = Vec::new();
+    let mut overlay_inst_ids: Vec<u32> = Vec::new();
+    let mut overlay_instances: Vec<GpuInstance> = Vec::new();
+    let mut overlay_world_cpu: Vec<SplatGpu> = Vec::new();
+
+    for &id in pw.entity_ids() {
+        if entity_to_instance.contains_key(&id) || !pw.is_effective_active(id) {
+            continue;
+        }
+        let Some((aid, model, ext_mat, is_external)) =
+            resolve_entity_local_asset(pw, id, assets, res)
+        else {
+            continue;
+        };
+        let Some(asset) = assets.get(aid) else {
+            continue;
+        };
+        if asset.splats.is_empty() {
+            continue;
+        }
+        let inst_slot = base_i + overlay_instances.len() as u32;
+        let mut inst = GpuInstance::from_transform(id.0, model, true);
+        if is_external {
+            if let Some(ref m) = ext_mat {
+                inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
+            }
+        }
+        overlay_instances.push(inst);
+        let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+        for &ls in &asset.splats {
+            overlay_splats.push(ls);
+            overlay_inst_ids.push(inst_slot);
+            overlay_world_cpu.push(if is_identity { ls } else { ls.transformed(model) });
+        }
+    }
+
+    pool.update_live_overlay(
+        device,
+        queue,
+        &overlay_splats,
+        &overlay_inst_ids,
+        &overlay_instances,
+    );
+    pool_splats_cpu.truncate(pool.base_splat_count as usize);
+    pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
+}
+
+fn find_terrain_at_world_xz(world: &GameWorld, world_x: f32, world_z: f32) -> Option<EntityId> {
+    let mut best: Option<(EntityId, f32)> = None;
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let sample = tc.sample_world(global, world_x, world_z);
+        let horiz = (world_x - sample.pos[0]).hypot(world_z - sample.pos[2]);
+        if horiz <= 1e-3 {
+            return Some(id);
+        }
+        if best.map(|(_, d)| horiz < d).unwrap_or(true) {
+            best = Some((id, horiz));
+        }
+    }
+    best.map(|(id, _)| id)
+}
+
+fn sample_first_terrain_underwater(pw: &GameWorld, world_x: f32, world_z: f32) -> bool {
+    let Some(id) = find_terrain_at_world_xz(pw, world_x, world_z) else {
+        return false;
+    };
+    let Some(e) = pw.hecs_entity(id) else {
+        return false;
+    };
+    let Ok(tc) = pw.ecs.get::<&TerrainComp>(e) else {
+        return false;
+    };
+    let global = pw
+        .ecs
+        .get::<&GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(Mat4::IDENTITY);
+    tc.sample_world(global, world_x, world_z).is_underwater
+}
+
+fn inject_terrain_trail_into_world(
+    pw: &mut GameWorld,
+    world_x: f32,
+    world_z: f32,
+    channel: TrailChannel,
+    radius: f32,
+    strength: f32,
+) -> bool {
+    if !world_x.is_finite()
+        || !world_z.is_finite()
+        || !radius.is_finite()
+        || radius <= 0.0
+        || !strength.is_finite()
+        || strength <= 0.0
+    {
+        return false;
+    }
+    let Some(id) = find_terrain_at_world_xz(pw, world_x, world_z) else {
+        return false;
+    };
+    let Some(e) = pw.hecs_entity(id) else {
+        return false;
+    };
+    let global = pw
+        .ecs
+        .get::<&GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(Mat4::IDENTITY);
+    let surface_y = pw
+        .ecs
+        .get::<&TerrainComp>(e)
+        .map(|tc| tc.sample_world(global, world_x, world_z).pos[1])
+        .unwrap_or(0.0);
+    let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+        global.inverse()
+    } else {
+        Mat4::IDENTITY
+    };
+    let lp = inv.transform_point3(Vec3::new(world_x, surface_y, world_z));
+    if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(e) {
+        if !tc.trails_config.enabled {
+            return false;
+        }
+        tc.add_trail_contact(TerrainTrailContact {
+            pos_xz: [lp.x, lp.z],
+            radius,
+            strength,
+            channel,
+            age: 0.0,
+            duration: 0.0,
+        });
+        return true;
+    }
+    false
 }
 
 #[allow(dead_code)]
@@ -4221,13 +8222,19 @@ fn play_material_override(
     }
 }
 
-/// Clone an Edit `GameWorld` into a Play snapshot with every `AbilitySystemComp` runtime-initialized.
+/// Clone an Edit `GameWorld` into a Play snapshot with every `AbilitySystemComp` and `AnimPlayerComp` runtime-initialized.
 pub(crate) fn clone_play_world_initialized(world: &GameWorld) -> GameWorld {
     let pw = world.clone_snapshot();
     for &id in pw.entity_ids() {
         if let Some(e) = pw.hecs_entity(id) {
             if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
                 asc.ensure_runtime_init();
+            }
+            if let Ok(mut ap) = pw.ecs.get::<&mut AnimPlayerComp>(e) {
+                ap.ensure_runtime_init();
+            }
+            if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(e) {
+                tc.ensure_grid();
             }
         }
     }

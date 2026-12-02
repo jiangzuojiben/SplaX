@@ -1,15 +1,17 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
+use engine_anim::{AnimInspectSnapshot, AnimParamValue, BoneMask, LayerBlendMode};
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
-    AbilitySystemComp, EntityId, GlobalTransform, Name, ParticleVolumeComp, PixelMaterialComp,
-    ProceduralAnimComp, ScriptValue, Tags, Transform,
+    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, Name, ParticleVolumeComp,
+    PixelMaterialComp, ProceduralAnimComp, ScriptValue, SkeletonComp, Tags, TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{
     DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEffectModifier,
     GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp, StackingPolicy,
 };
-use glam::Vec3;
+use engine_terrain::{TerrainSample, TrailChannel};
+use glam::{Mat4, Vec3};
 use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -23,6 +25,8 @@ pub struct FrameBridge {
     pub active: HashMap<EntityId, bool>,
     pub colors: HashMap<EntityId, ([u8; 3], u8)>,
     pub ascs: HashMap<EntityId, AbilitySystemComp>,
+    pub anim_snapshots: HashMap<EntityId, AnimInspectSnapshot>,
+    pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
     pub dt: f32,
@@ -45,6 +49,8 @@ impl FrameBridge {
         let mut active = HashMap::new();
         let mut colors = HashMap::new();
         let mut ascs = HashMap::new();
+        let mut anim_snapshots = HashMap::new();
+        let mut terrains = Vec::new();
 
         for &id in world.entity_ids() {
             let Some(e) = world.hecs_entity(id) else {
@@ -72,6 +78,20 @@ impl FrameBridge {
                 copy.ensure_runtime_init();
                 ascs.insert(id, copy);
             }
+            if let Ok(ap) = world.ecs.get::<&AnimPlayerComp>(e) {
+                let sk = world.ecs.get::<&SkeletonComp>(e).ok().map(|s| (*s).clone());
+                anim_snapshots.insert(id, ap.inspect_snapshot(sk.as_ref()));
+            }
+            if world.is_effective_active(id) {
+                if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
+                    let global = world
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0)
+                        .unwrap_or(Mat4::IDENTITY);
+                    terrains.push((id, global, (*tc).clone()));
+                }
+            }
         }
 
         Self {
@@ -81,12 +101,63 @@ impl FrameBridge {
             active,
             colors,
             ascs,
+            anim_snapshots,
+            terrains,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
             dt,
             sim_time,
             commands: Vec::new(),
             logs: Vec::new(),
+        }
+    }
+
+    /// Sample the active `TerrainComp` containing `(wx, wz)` (falling back to nearest terrain).
+    pub fn sample_terrain_at(&self, wx: f32, wz: f32) -> Option<TerrainSample> {
+        let mut best: Option<(TerrainSample, f32)> = None;
+        for &(_id, global, ref tc) in &self.terrains {
+            let s = tc.sample_world(global, wx, wz);
+            let horiz = (wx - s.pos[0]).hypot(wz - s.pos[2]);
+            if horiz <= 1e-3 {
+                return Some(s);
+            }
+            if best.as_ref().map(|(_, d)| horiz < *d).unwrap_or(true) {
+                best = Some((s, horiz));
+            }
+        }
+        best.map(|(s, _)| s)
+    }
+
+    /// Apply a crater immediately onto the matching terrain snapshot so subsequent queries
+    /// in the same Luau callback observe the freshly carved elevation.
+    pub fn stamp_crater_snapshot(&mut self, wx: f32, wz: f32, radius: f32, depth: f32) {
+        if !wx.is_finite() || !wz.is_finite() || !radius.is_finite() || radius <= 0.0 || !depth.is_finite() || depth <= 0.0 {
+            return;
+        }
+        let mut best: Option<(usize, f32, f32)> = None;
+        for (i, &(_id, global, ref tc)) in self.terrains.iter().enumerate() {
+            let s = tc.sample_world(global, wx, wz);
+            let horiz = (wx - s.pos[0]).hypot(wz - s.pos[2]);
+            if horiz <= 1e-3 {
+                best = Some((i, horiz, s.pos[1]));
+                break;
+            }
+            if best.map(|(_, d, _)| horiz < d).unwrap_or(true) {
+                best = Some((i, horiz, s.pos[1]));
+            }
+        }
+        if let Some((idx, _, surface_y)) = best {
+            let (_id, global, ref mut tc) = self.terrains[idx];
+            let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+                global.inverse()
+            } else {
+                Mat4::IDENTITY
+            };
+            let lp = inv.transform_point3(Vec3::new(wx, surface_y, wz));
+            let sx = global.x_axis.truncate().length().max(1e-3);
+            let sy = global.y_axis.truncate().length().max(1e-3);
+            let sz = global.z_axis.truncate().length().max(1e-3);
+            tc.stamp_crater_local(lp.x, lp.z, radius / ((sx + sz) * 0.5), depth / sy);
         }
     }
 }
@@ -895,6 +966,411 @@ pub fn build_script_context(
         )?,
     )?;
     ctx.set("gas", gas_api)?;
+
+    // ── ctx.anim ──
+    let anim_api = lua.create_table()?;
+    anim_api.set(
+        "play",
+        lua.create_function(
+            move |lua, (clip_or_state, crossfade_opt, ent_opt): (String, Option<f32>, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let crossfade = finite_f32(crossfade_opt.unwrap_or(0.0), 0.0).clamp(0.0, 5.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimPlay {
+                        entity,
+                        clip_or_state,
+                        crossfade,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "play_layer",
+        lua.create_function(
+            move |lua, (layer_name, clip_name, opts_opt, ent_opt): (String, String, Option<Table>, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let mut mask: Option<BoneMask> = None;
+                let mut mode: Option<LayerBlendMode> = None;
+                let mut blend_in = 0.08f32;
+                let mut blend_out = 0.12f32;
+                let mut looping = false;
+                if let Some(opts) = opts_opt {
+                    if let Ok(m_tbl) = opts.get::<Table>("mask") {
+                        let mut roots = Vec::new();
+                        for item in m_tbl.sequence_values::<String>() {
+                            if let Ok(s) = item {
+                                if !s.trim().is_empty() {
+                                    roots.push(s);
+                                }
+                            }
+                        }
+                        if !roots.is_empty() {
+                            mask = Some(BoneMask::from_roots(roots));
+                        }
+                    }
+                    if let Ok(m_str) = opts.get::<String>("mode") {
+                        mode = match m_str.to_ascii_lowercase().as_str() {
+                            "additive" => Some(LayerBlendMode::Additive),
+                            _ => Some(LayerBlendMode::Override),
+                        };
+                    }
+                    if let Ok(bi) = opts.get::<f32>("blend_in") {
+                        blend_in = finite_f32(bi, 0.08).clamp(0.0, 10.0);
+                    }
+                    if let Ok(bo) = opts.get::<f32>("blend_out") {
+                        blend_out = finite_f32(bo, 0.12).clamp(0.0, 10.0);
+                    }
+                    if let Ok(lp) = opts.get::<bool>("looping") {
+                        looping = lp;
+                    }
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimPlayLayer {
+                        entity,
+                        layer_name,
+                        clip_name,
+                        mask,
+                        mode,
+                        blend_in,
+                        blend_out,
+                        looping,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "stop_layer",
+        lua.create_function(
+            move |lua, (layer_name, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimStopLayer {
+                        entity,
+                        layer_name,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_float",
+        lua.create_function(
+            move |lua, (param, val, ent_opt): (String, f32, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let v = finite_f32(val, 0.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                        entity,
+                        param,
+                        value: AnimParamValue::Float(v),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_bool",
+        lua.create_function(
+            move |lua, (param, val, ent_opt): (String, bool, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                        entity,
+                        param,
+                        value: AnimParamValue::Bool(val),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_int",
+        lua.create_function(
+            move |lua, (param, val, ent_opt): (String, i32, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                        entity,
+                        param,
+                        value: AnimParamValue::Int(val),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_trigger",
+        lua.create_function(
+            move |lua, (param, ent_opt): (String, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimSetParam {
+                        entity,
+                        param,
+                        value: AnimParamValue::Trigger(true),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_ik_target",
+        lua.create_function(
+            move |lua, (ik_name, pos_val, weight_opt, enabled_opt, ent_opt): (String, Value, Option<f32>, Option<bool>, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let target_world = parse_vec3(&pos_val)?;
+                let weight = weight_opt.map(|w| finite_f32(w, 1.0).clamp(0.0, 1.0));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AnimSetIkTarget {
+                        entity,
+                        ik_name,
+                        target_world,
+                        weight,
+                        enabled: enabled_opt,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "set_quantize_fps",
+        lua.create_function(
+            move |lua, (fps_opt, ent_opt): (Option<f32>, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let fps = fps_opt
+                    .filter(|&f| f.is_finite() && f >= 1.0)
+                    .map(|f| f.clamp(1.0, 240.0));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::AnimSetQuantizeFps { entity, fps });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "squash_stretch",
+        lua.create_function(
+            move |lua, (scale_y, dur_opt, ent_opt): (f32, Option<f32>, Option<u64>)| -> LuaResult<()> {
+                let entity = ent_opt.map(EntityId).unwrap_or(owner);
+                let sy = finite_f32(scale_y, 0.75).clamp(0.35, 2.2);
+                let duration = finite_f32(dur_opt.unwrap_or(0.22), 0.22).clamp(0.02, 2.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::AnimSquashStretch {
+                            entity,
+                            scale_y: sy,
+                            duration,
+                        });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    anim_api.set(
+        "get_state",
+        lua.create_function(move |lua, ent_opt: Option<u64>| -> LuaResult<Option<String>> {
+            let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().anim_snapshots.get(&entity).map(|s| s.current_state.clone()));
+            Ok(res)
+        })?,
+    )?;
+    anim_api.set(
+        "get_time",
+        lua.create_function(move |lua, ent_opt: Option<u64>| -> LuaResult<Option<f32>> {
+            let entity = ent_opt.map(EntityId).unwrap_or(owner);
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().anim_snapshots.get(&entity).map(|s| s.state_time));
+            Ok(res)
+        })?,
+    )?;
+    ctx.set("anim", anim_api)?;
+
+    // ── ctx.terrain ──
+    let terrain_api = lua.create_table()?;
+    terrain_api.set(
+        "get_height",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Option<f32>> {
+            if !x.is_finite() || !z.is_finite() {
+                return Ok(None);
+            }
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sample_terrain_at(x, z).map(|s| s.height));
+            Ok(res)
+        })?,
+    )?;
+    terrain_api.set(
+        "get_normal",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Option<Table>> {
+            if !x.is_finite() || !z.is_finite() {
+                return Ok(None);
+            }
+            let n_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sample_terrain_at(x, z).map(|s| s.normal));
+            if let Some(n) = n_opt {
+                let t = lua.create_table()?;
+                t.set(1, n[0])?;
+                t.set(2, n[1])?;
+                t.set(3, n[2])?;
+                t.set("x", n[0])?;
+                t.set("y", n[1])?;
+                t.set("z", n[2])?;
+                Ok(Some(t))
+            } else {
+                Ok(None)
+            }
+        })?,
+    )?;
+    terrain_api.set(
+        "get_biome",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Option<String>> {
+            if !x.is_finite() || !z.is_finite() {
+                return Ok(None);
+            }
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sample_terrain_at(x, z).map(|s| s.biome_name));
+            Ok(res)
+        })?,
+    )?;
+    terrain_api.set(
+        "is_underwater",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<bool> {
+            if !x.is_finite() || !z.is_finite() {
+                return Ok(false);
+            }
+            let res = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sample_terrain_at(x, z).map(|s| s.is_underwater))
+                .unwrap_or(false);
+            Ok(res)
+        })?,
+    )?;
+    terrain_api.set(
+        "get_flow",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Table> {
+            let fl = if x.is_finite() && z.is_finite() {
+                lua.app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().sample_terrain_at(x, z).map(|s| s.flow))
+                    .unwrap_or([0.0, 0.0])
+            } else {
+                [0.0, 0.0]
+            };
+            let t = lua.create_table()?;
+            t.set(1, fl[0])?;
+            t.set(2, fl[1])?;
+            t.set("x", fl[0])?;
+            t.set("z", fl[1])?;
+            Ok(t)
+        })?,
+    )?;
+    terrain_api.set(
+        "sample",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Value> {
+            if !x.is_finite() || !z.is_finite() {
+                return Ok(Value::Nil);
+            }
+            let s_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sample_terrain_at(x, z));
+            match s_opt {
+                Some(s) => lua.to_value(&s),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    terrain_api.set(
+        "stamp_crater",
+        lua.create_function(|lua, (x, z, radius, depth): (f32, f32, f32, f32)| {
+            if !x.is_finite()
+                || !z.is_finite()
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !depth.is_finite()
+                || depth <= 0.0
+            {
+                return Ok(());
+            }
+            let r = radius.clamp(0.1, 20.0);
+            let d = depth.clamp(0.02, 8.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.stamp_crater_snapshot(x, z, r, d);
+                br.commands.push(ScriptCommand::TerrainStampCrater {
+                    x,
+                    z,
+                    radius: r,
+                    depth: d,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    terrain_api.set(
+        "add_trail",
+        lua.create_function(
+            |lua,
+             (x, z, channel_str, radius_opt, strength_opt): (
+                f32,
+                f32,
+                Option<String>,
+                Option<f32>,
+                Option<f32>,
+            )| {
+                let r_in = radius_opt.unwrap_or(0.45);
+                let s_in = strength_opt.unwrap_or(1.0);
+                if !x.is_finite()
+                    || !z.is_finite()
+                    || !r_in.is_finite()
+                    || r_in <= 0.0
+                    || !s_in.is_finite()
+                    || s_in <= 0.0
+                {
+                    return Ok(());
+                }
+                let channel = match channel_str
+                    .as_deref()
+                    .unwrap_or("print")
+                    .to_ascii_lowercase()
+                    .as_str()
+                {
+                    "press" | "grass" => TrailChannel::Press,
+                    "ripple" | "water" => TrailChannel::Ripple,
+                    _ => TrailChannel::Print,
+                };
+                let radius = r_in.clamp(0.05, 8.0);
+                let strength = s_in.clamp(0.05, 4.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::TerrainAddTrail {
+                        x,
+                        z,
+                        channel,
+                        radius,
+                        strength,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("terrain", terrain_api)?;
 
     // ── ctx.input ──
     let input_api = lua.create_table()?;

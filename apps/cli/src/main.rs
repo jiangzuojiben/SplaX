@@ -1,6 +1,7 @@
 mod rpc_client;
 
 use clap::{Parser, Subcommand, ValueEnum};
+use engine_anim::AnimParamValue;
 use engine_assets::asset_server::AssetServer;
 use engine_assets::loader::{load_asset_from_path, save_ink_raw_buffer};
 use engine_command::bus::{CommandBus, EngineState};
@@ -8,7 +9,13 @@ use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch, SimControl,
 };
 use engine_command::schema::dump_schema;
-use engine_ecs::components::{AbilitySystemComp, EntityId};
+use engine_ecs::components::{
+    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, SkeletonComp, TerrainComp,
+};
+use engine_terrain::{
+    TerrainBrushKind, TerrainBrushOp, TerrainGenConfig, TerrainSpline, TerrainSplineKind,
+    TrailChannel,
+};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{
     DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent, GameplayTag,
@@ -219,6 +226,195 @@ enum Commands {
     Script {
         #[command(subcommand)]
         action: ScriptAction,
+    },
+    /// Skeletal & GPU-skinned animation: inspect, play, set-param, sample pose, and export Sprite Sheet + JSON atlas
+    Anim {
+        #[command(subcommand)]
+        action: AnimAction,
+    },
+    /// Chunked 2.5D heightfield terrain: inspect, generate, sculpt, paint, splines, trails, query & heightmap export
+    Terrain {
+        #[command(subcommand)]
+        action: TerrainAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum TerrainAction {
+    /// Inspect a TerrainComp entity (grid dims, chunks, biomes, splines, scatter rules, edits, active trails)
+    Inspect { entity_id: u64 },
+    /// Procedurally regenerate a TerrainComp heightfield with new parameters
+    Generate {
+        entity_id: u64,
+        #[arg(long)]
+        seed: Option<u32>,
+        /// Grid dimensions as `WxH` (e.g. `64x64` or `80x80`)
+        #[arg(long)]
+        grid: Option<String>,
+        #[arg(long)]
+        cell: Option<f32>,
+        #[arg(long)]
+        amp: Option<f32>,
+        #[arg(long)]
+        freq: Option<f32>,
+        #[arg(long)]
+        terrace: Option<u32>,
+        #[arg(long, allow_hyphen_values = true)]
+        water: Option<f32>,
+        #[arg(long)]
+        no_water: bool,
+        #[arg(long)]
+        island: Option<f32>,
+        #[arg(long)]
+        erosion: Option<u32>,
+    },
+    /// Apply a terrain sculpt brush stroke (`raise|lower|smooth|flatten|terrace|crater`) in terrain-local XZ
+    Sculpt {
+        entity_id: u64,
+        /// Operation: raise | lower | smooth | flatten | terrace | crater
+        #[arg(long)]
+        op: String,
+        /// Center position `X,Z` in terrain-local XZ coordinates
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+        #[arg(long, default_value_t = 1.2)]
+        radius: f32,
+        #[arg(long, default_value_t = 0.45)]
+        strength: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        target_height: Option<f32>,
+        #[arg(long, default_value_t = 0.35)]
+        terrace_step: f32,
+    },
+    /// Paint biome ID or name onto terrain cells at local XZ
+    Paint {
+        entity_id: u64,
+        /// Numeric biome ID (0..255) or case-insensitive biome name (e.g. Rock, Grass, Sand, Dirt, Snow, RiverBed)
+        #[arg(long)]
+        biome: String,
+        /// Center position `X,Z` in terrain-local XZ coordinates
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+        #[arg(long, default_value_t = 1.2)]
+        radius: f32,
+        #[arg(long, default_value_t = 1.0)]
+        strength: f32,
+    },
+    /// Carve/stamp a Catmull-Rom road, river (with Flow Map), or ridge spline onto a terrain
+    StampSpline {
+        entity_id: u64,
+        /// Kind: road | river | ridge
+        #[arg(long)]
+        kind: String,
+        /// Semicolon-separated control points `X1,Z1;X2,Z2;...`
+        #[arg(long, allow_hyphen_values = true)]
+        points: String,
+        #[arg(long, default_value = "CliSpline")]
+        name: String,
+        #[arg(long, default_value_t = 1.1)]
+        width: f32,
+        #[arg(long, default_value_t = 0.7)]
+        falloff: f32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.5)]
+        depth: f32,
+        #[arg(long)]
+        biome: Option<u8>,
+        #[arg(long, default_value_t = 1.8)]
+        flow_speed: f32,
+    },
+    /// Re-run automatic slope/elevation biome classification across current sculpted heights
+    Reclassify { entity_id: u64 },
+    /// Inject a transient Play-mode interactive TerrainTrail contact (`print|press|ripple`)
+    Trail {
+        /// World XZ center `X,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+        /// Channel: print | press | ripple
+        #[arg(long, default_value = "print")]
+        channel: String,
+        #[arg(long, default_value_t = 0.5)]
+        radius: f32,
+        #[arg(long, default_value_t = 1.0)]
+        strength: f32,
+    },
+    /// Sample world-space height, normal, slope, biome, water depth & flow at world `X,Z`
+    Query {
+        /// Optional terrain entity ID (auto-selects containing/nearest active terrain if omitted)
+        entity_id: Option<u64>,
+        /// World XZ position `X,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        at: String,
+    },
+    /// Export a normalized grayscale RGBA8 heightmap PNG
+    ExportHeightmap {
+        entity_id: u64,
+        #[arg(long, alias = "out-png")]
+        out: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum AnimAction {
+    /// Inspect an entity's AnimPlayerComp & SkeletonComp (clips, states, params, bones, sockets, skinned)
+    Inspect { entity_id: u64 },
+    /// Play an animation clip or state machine state on an entity
+    Play {
+        entity_id: u64,
+        clip_or_state: String,
+        #[arg(long, default_value_t = 0.12)]
+        crossfade: f32,
+    },
+    /// Set a state machine parameter (float, bool, int, or trigger) on an entity
+    SetParam {
+        entity_id: u64,
+        name: String,
+        #[arg(long, allow_hyphen_values = true)]
+        float: Option<f32>,
+        #[arg(long)]
+        bool: Option<bool>,
+        #[arg(long, allow_hyphen_values = true)]
+        int: Option<i32>,
+        #[arg(long)]
+        trigger: bool,
+    },
+    /// Deterministically scrub an animation to timestamp `time`, inspect evaluated bone positions, and optionally render PNG
+    Sample {
+        entity_id: u64,
+        #[arg(long)]
+        clip: Option<String>,
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
+        #[arg(long)]
+        out_png: Option<PathBuf>,
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        #[arg(long, default_value_t = 480)]
+        height: u32,
+        #[arg(long, default_value_t = 2)]
+        scale: u32,
+    },
+    /// Export an N-frame Sprite Sheet PNG grid + companion JSON frame atlas for an animation clip
+    ExportSheet {
+        entity_id: u64,
+        #[arg(long)]
+        clip: String,
+        #[arg(long, default_value_t = 8)]
+        frames: u32,
+        #[arg(long)]
+        out_png: PathBuf,
+        #[arg(long)]
+        out_json: Option<PathBuf>,
+        #[arg(long)]
+        cols: Option<u32>,
+        #[arg(long, default_value_t = 256)]
+        tile_width: u32,
+        #[arg(long, default_value_t = 256)]
+        tile_height: u32,
+        #[arg(long, default_value_t = 2)]
+        scale: u32,
+        /// Optional stepped pixel-art FPS override (e.g. 12.0); omit to use entity's authored quantize_fps
+        #[arg(long)]
+        fps: Option<f32>,
     },
 }
 
@@ -1157,6 +1353,252 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             ScriptAction::Logs { limit } => query(EngineQuery::ScriptLogs {
                 limit: Some(*limit),
             }),
+        },
+        Commands::Anim { action } => match action {
+            AnimAction::Inspect { entity_id } => query(EngineQuery::AnimInspect {
+                entity: EntityId(*entity_id),
+            }),
+            AnimAction::Play {
+                entity_id,
+                clip_or_state,
+                crossfade,
+            } => {
+                if !crossfade.is_finite() || *crossfade < 0.0 {
+                    return Err(CliErr::validation(format!(
+                        "--crossfade must be finite and >= 0 (got {crossfade})"
+                    )));
+                }
+                exec(EngineCommand::AnimPlay {
+                    entity: EntityId(*entity_id),
+                    clip_or_state: clip_or_state.clone(),
+                    crossfade: *crossfade,
+                })
+            }
+            AnimAction::SetParam {
+                entity_id,
+                name,
+                float,
+                bool: bool_v,
+                int,
+                trigger,
+            } => {
+                let value = parse_cli_anim_param(*float, *bool_v, *int, *trigger)?;
+                exec(EngineCommand::AnimSetParam {
+                    entity: EntityId(*entity_id),
+                    param: name.clone(),
+                    value,
+                })
+            }
+            AnimAction::Sample {
+                entity_id,
+                clip,
+                time,
+                out_png,
+                scale,
+                ..
+            } => {
+                if !time.is_finite() || *time < 0.0 {
+                    return Err(CliErr::validation(format!(
+                        "--time must be finite and >= 0 (got {time})"
+                    )));
+                }
+                let receipt = exec(EngineCommand::AnimScrub {
+                    entity: EntityId(*entity_id),
+                    clip_or_state: clip.clone(),
+                    time: *time,
+                })?;
+                if let Some(out) = out_png {
+                    let shot = rpc
+                        .call(
+                            "engine.render_shot",
+                            serde_json::json!({
+                                "out": out,
+                                "scale": scale,
+                            }),
+                        )
+                        .map_err(CliErr::from_rpc)?;
+                    Ok(serde_json::json!({
+                        "scrub": receipt,
+                        "render": shot,
+                    }))
+                } else {
+                    Ok(receipt)
+                }
+            }
+            AnimAction::ExportSheet { .. } => Err(CliErr::validation(
+                "claw anim export-sheet runs in offline headless GPU mode; pass --scene or --preset without --attach",
+            )),
+        },
+        Commands::Terrain { action } => match action {
+            TerrainAction::Inspect { entity_id } => query(EngineQuery::TerrainInspect {
+                entity: EntityId(*entity_id),
+            }),
+            TerrainAction::Generate {
+                entity_id,
+                seed,
+                grid,
+                cell,
+                amp,
+                freq,
+                terrace,
+                water,
+                no_water,
+                island,
+                erosion,
+            } => {
+                // Fetch current entity config (propagating EntityGet errors cleanly instead of silent fallback)
+                let ent_val = query(EngineQuery::EntityGet {
+                    id: EntityId(*entity_id),
+                })?;
+                let mut cfg = ent_val
+                    .get("terrain")
+                    .and_then(|t_val| serde_json::from_value::<TerrainComp>(t_val.clone()).ok())
+                    .map(|tc| tc.config)
+                    .ok_or_else(|| {
+                        CliErr::not_found(format!("Entity {entity_id} has no TerrainComp"))
+                    })?;
+                apply_cli_terrain_gen_overrides(
+                    &mut cfg,
+                    *seed,
+                    grid.as_deref(),
+                    *cell,
+                    *amp,
+                    *freq,
+                    *terrace,
+                    *water,
+                    *no_water,
+                    *island,
+                    *erosion,
+                )?;
+                exec(EngineCommand::TerrainGenerate {
+                    entity: EntityId(*entity_id),
+                    config: cfg,
+                })
+            }
+            TerrainAction::Sculpt {
+                entity_id,
+                op,
+                at,
+                radius,
+                strength,
+                target_height,
+                terrace_step,
+            } => {
+                let kind = parse_cli_terrain_brush_kind(op)?;
+                let center_xz = parse_xz_pair(at)?;
+                validate_cli_sculpt_params(*radius, *strength, *target_height, *terrace_step)?;
+                exec(EngineCommand::TerrainBrushStroke {
+                    entity: EntityId(*entity_id),
+                    op: TerrainBrushOp {
+                        kind,
+                        center_xz,
+                        radius: *radius,
+                        strength: *strength,
+                        target_height: *target_height,
+                        biome_id: 1,
+                        flow_vec: [0.0, 0.0],
+                        terrace_step: *terrace_step,
+                    },
+                })
+            }
+            TerrainAction::Paint {
+                entity_id,
+                biome,
+                at,
+                radius,
+                strength,
+            } => {
+                let center_xz = parse_xz_pair(at)?;
+                validate_cli_positive_pair(*radius, *strength, "--radius", "--strength")?;
+                let biome_names = query(EngineQuery::TerrainInspect {
+                    entity: EntityId(*entity_id),
+                })
+                .ok()
+                .and_then(|v| {
+                    v.get("biome_names").and_then(|a| a.as_array()).map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .unwrap_or_default();
+                let biome_id = resolve_cli_biome_id(biome, &biome_names)?;
+                exec(EngineCommand::TerrainBrushStroke {
+                    entity: EntityId(*entity_id),
+                    op: TerrainBrushOp {
+                        kind: TerrainBrushKind::PaintBiome,
+                        center_xz,
+                        radius: *radius,
+                        strength: *strength,
+                        biome_id,
+                        ..Default::default()
+                    },
+                })
+            }
+            TerrainAction::StampSpline {
+                entity_id,
+                kind,
+                points,
+                name,
+                width,
+                falloff,
+                depth,
+                biome,
+                flow_speed,
+            } => {
+                let spline = build_cli_terrain_spline(
+                    name,
+                    kind,
+                    points,
+                    *width,
+                    *falloff,
+                    *depth,
+                    *biome,
+                    *flow_speed,
+                )?;
+                exec(EngineCommand::TerrainAddSpline {
+                    entity: EntityId(*entity_id),
+                    spline,
+                })
+            }
+            TerrainAction::Reclassify { entity_id } => {
+                exec(EngineCommand::TerrainReclassifyBiomes {
+                    entity: EntityId(*entity_id),
+                })
+            }
+            TerrainAction::Trail {
+                at,
+                channel,
+                radius,
+                strength,
+            } => {
+                let pos_xz = parse_xz_pair(at)?;
+                let ch = parse_cli_trail_channel(channel)?;
+                validate_cli_positive_pair(*radius, *strength, "--radius", "--strength")?;
+                exec(EngineCommand::TerrainAddTrail {
+                    pos_xz,
+                    channel: ch,
+                    radius: *radius,
+                    strength: *strength,
+                })
+            }
+            TerrainAction::Query { entity_id, at } => {
+                let [x, z] = parse_xz_pair(at)?;
+                query(EngineQuery::TerrainSample {
+                    entity: entity_id.map(EntityId),
+                    x,
+                    z,
+                })
+            }
+            TerrainAction::ExportHeightmap { entity_id, out } => rpc
+                .call(
+                    "engine.terrain_export_heightmap",
+                    serde_json::json!({
+                        "entity": EntityId(*entity_id),
+                        "out": out,
+                    }),
+                )
+                .map_err(CliErr::from_rpc),
         },
         Commands::Asset { .. } => dispatch_offline(cli),
     }
@@ -2315,6 +2757,1010 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 "Script reload/logs require `--attach auto` on a running Studio or Player instance",
             )),
         },
+
+        Commands::Anim { action } => match action {
+            AnimAction::Inspect { entity_id } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::AnimInspect {
+                        entity: EntityId(*entity_id),
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            AnimAction::Play {
+                entity_id,
+                clip_or_state,
+                crossfade,
+            } => {
+                if !crossfade.is_finite() || *crossfade < 0.0 {
+                    return Err(CliErr::validation(format!(
+                        "--crossfade must be finite and >= 0 (got {crossfade})"
+                    )));
+                }
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                let mut ap = state
+                    .world
+                    .ecs
+                    .get::<&AnimPlayerComp>(e)
+                    .map(|p| (*p).clone())
+                    .map_err(|_| {
+                        CliErr::not_found(format!("Entity {entity_id} has no AnimPlayerComp"))
+                    })?;
+                ap.play(clip_or_state, *crossfade)
+                    .map_err(CliErr::not_found)?;
+                if let Some(ref mut sm) = ap.state_machine {
+                    if sm.find_state(clip_or_state).is_some() {
+                        sm.entry_state = clip_or_state.clone();
+                    } else if ap.find_clip(clip_or_state).is_some() {
+                        ap.default_clip = Some(clip_or_state.clone());
+                    }
+                } else {
+                    ap.default_clip = Some(clip_or_state.clone());
+                }
+                let sk = state
+                    .world
+                    .ecs
+                    .get::<&SkeletonComp>(e)
+                    .ok()
+                    .map(|s| (*s).clone());
+                let snap = ap.inspect_snapshot(sk.as_ref());
+                let _ = state.world.ecs.insert_one(e, ap);
+                if cli.in_place || cli.out.is_some() {
+                    let _ = save_if_requested(cli, &state)?;
+                }
+                serde_json::to_value(snap).map_err(|e| CliErr::internal(e.to_string()))
+            }
+            AnimAction::SetParam {
+                entity_id,
+                name,
+                float,
+                bool: bool_v,
+                int,
+                trigger,
+            } => {
+                let value = parse_cli_anim_param(*float, *bool_v, *int, *trigger)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                let mut ap = state
+                    .world
+                    .ecs
+                    .get::<&AnimPlayerComp>(e)
+                    .map(|p| (*p).clone())
+                    .map_err(|_| {
+                        CliErr::not_found(format!("Entity {entity_id} has no AnimPlayerComp"))
+                    })?;
+                if let Some(ref mut sm) = ap.state_machine {
+                    sm.initial_params.insert(name.clone(), value.clone());
+                }
+                match value {
+                    AnimParamValue::Float(v) => ap.set_float(name.clone(), v),
+                    AnimParamValue::Bool(v) => ap.set_bool(name.clone(), v),
+                    AnimParamValue::Int(v) => ap.set_int(name.clone(), v),
+                    AnimParamValue::Trigger(true) => ap.set_trigger(name.clone()),
+                    AnimParamValue::Trigger(false) => {
+                        ap.ensure_runtime_init();
+                        ap.params
+                            .insert(name.clone(), AnimParamValue::Trigger(false));
+                    }
+                }
+                let sk = state
+                    .world
+                    .ecs
+                    .get::<&SkeletonComp>(e)
+                    .ok()
+                    .map(|s| (*s).clone());
+                let snap = ap.inspect_snapshot(sk.as_ref());
+                let _ = state.world.ecs.insert_one(e, ap);
+                if cli.in_place || cli.out.is_some() {
+                    let _ = save_if_requested(cli, &state)?;
+                }
+                serde_json::to_value(snap).map_err(|e| CliErr::internal(e.to_string()))
+            }
+            AnimAction::Sample {
+                entity_id,
+                clip,
+                time,
+                out_png,
+                width,
+                height,
+                scale,
+            } => {
+                if !time.is_finite() || *time < 0.0 {
+                    return Err(CliErr::validation(format!(
+                        "--time must be finite and >= 0 (got {time})"
+                    )));
+                }
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                let root_world = state
+                    .world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                let mut sk = state
+                    .world
+                    .ecs
+                    .get::<&SkeletonComp>(e)
+                    .map(|s| (*s).clone())
+                    .map_err(|_| {
+                        CliErr::not_found(format!("Entity {entity_id} has no SkeletonComp"))
+                    })?;
+                let mut ap = state
+                    .world
+                    .ecs
+                    .get::<&AnimPlayerComp>(e)
+                    .map(|p| (*p).clone())
+                    .map_err(|_| {
+                        CliErr::not_found(format!("Entity {entity_id} has no AnimPlayerComp"))
+                    })?;
+                ap.scrub_to(clip.as_deref(), *time, &mut sk, root_world)
+                    .map_err(CliErr::not_found)?;
+
+                let bones: Vec<serde_json::Value> = sk
+                    .rig
+                    .bones
+                    .iter()
+                    .enumerate()
+                    .map(|(i, b)| {
+                        let p = sk
+                            .world_bones
+                            .get(i)
+                            .map(|m| m.transform_point3(glam::Vec3::ZERO).to_array())
+                            .unwrap_or([0.0; 3]);
+                        serde_json::json!({ "name": b.name, "world_pos": p })
+                    })
+                    .collect();
+                let sockets: Vec<serde_json::Value> = sk
+                    .rig
+                    .sockets
+                    .iter()
+                    .filter_map(|s| {
+                        let m = sk
+                            .rig
+                            .resolve_bone_or_socket_world(&s.name, &sk.world_bones)?;
+                        Some(serde_json::json!({
+                            "name": s.name,
+                            "world_pos": m.transform_point3(glam::Vec3::ZERO).to_array(),
+                        }))
+                    })
+                    .collect();
+
+                let mut output_path_str: Option<String> = None;
+                if let Some(out) = out_png {
+                    let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+                    let w = (*width).clamp(64, 4096);
+                    let h = (*height).clamp(64, 4096);
+                    let sc = (*scale).clamp(1, 8);
+                    let mut host = engine_runtime::host::EngineHost::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                        w,
+                        h,
+                        None,
+                    );
+                    host.execute_command(
+                        &gpu.device,
+                        &gpu.queue,
+                        CommandSource::Cli,
+                        EngineCommand::LoadSceneDoc {
+                            doc: SceneDoc::from_world(&state.world),
+                            reframe: true,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::internal)?;
+                    host.adopt_primary_camera();
+                    host.state.settings.pixel_scale = sc;
+                    host.scrub_entity_animation(
+                        &gpu.device,
+                        &gpu.queue,
+                        eid,
+                        clip.as_deref(),
+                        *time,
+                    )
+                    .map_err(CliErr::not_found)?;
+                    let eff_cam = host.effective_camera();
+                    let eff_settings = host.effective_render_settings();
+                    let (bmin, bmax) = (host.state.bounds_min, host.state.bounds_max);
+                    host.renderer.set_scene_lighting(collect_scene_lighting_input(
+                        host.active_world(),
+                        bmin,
+                        bmax,
+                        &eff_settings,
+                    ));
+                    let cpu_splats = host.pool_splats_cpu().to_vec();
+                    host.renderer
+                        .ensure_virtual_size(&gpu.device, w, h, sc);
+                    host.renderer
+                        .export_frame_png(
+                            &gpu.device,
+                            &gpu.queue,
+                            &host.pool,
+                            &cpu_splats,
+                            &eff_cam,
+                            &eff_settings,
+                            *time,
+                            sc,
+                            out,
+                        )
+                        .map_err(CliErr::internal)?;
+                    output_path_str = Some(out.display().to_string());
+                }
+
+                Ok(serde_json::json!({
+                    "entity_id": entity_id,
+                    "clip_or_state": ap.current_state,
+                    "time": time,
+                    "bone_count": bones.len(),
+                    "bones": bones,
+                    "sockets": sockets,
+                    "output": output_path_str,
+                }))
+            }
+            AnimAction::ExportSheet {
+                entity_id,
+                clip,
+                frames,
+                out_png,
+                out_json,
+                cols,
+                tile_width,
+                tile_height,
+                scale,
+                fps,
+            } => {
+                if *frames == 0 || *frames > 256 {
+                    return Err(CliErr::validation(format!(
+                        "--frames must be in 1..=256 (got {frames})"
+                    )));
+                }
+                if matches!(cols, Some(0)) {
+                    return Err(CliErr::validation("--cols must be >= 1"));
+                }
+                let tw = (*tile_width).clamp(32, 2048);
+                let th = (*tile_height).clamp(32, 2048);
+                let sc = (*scale).clamp(1, 8);
+                if let Some(f) = fps {
+                    if !f.is_finite() || *f < 1.0 || *f > 240.0 {
+                        return Err(CliErr::validation(format!(
+                            "--fps must be finite in 1.0..=240.0 (got {f})"
+                        )));
+                    }
+                }
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                if state.world.ecs.get::<&SkeletonComp>(e).is_err() {
+                    return Err(CliErr::not_found(format!(
+                        "Entity {entity_id} has no SkeletonComp"
+                    )));
+                }
+                let (duration, clip_looping, effective_fps, clip_notifies) = {
+                    let mut ap = state
+                        .world
+                        .ecs
+                        .get::<&mut AnimPlayerComp>(e)
+                        .map_err(|_| {
+                            CliErr::not_found(format!("Entity {entity_id} has no AnimPlayerComp"))
+                        })?;
+                    let state_opt = ap
+                        .state_machine
+                        .as_ref()
+                        .and_then(|sm| sm.find_state(clip))
+                        .cloned();
+                    let resolved_clip_name = state_opt
+                        .as_ref()
+                        .map(|s| s.clip_name.clone())
+                        .unwrap_or_else(|| clip.clone());
+                    let clip_idx = ap
+                        .clips
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(&resolved_clip_name))
+                        .ok_or_else(|| {
+                            CliErr::not_found(format!(
+                                "Clip or state '{clip}' not found on entity {entity_id}"
+                            ))
+                        })?;
+                    if let Some(f) = fps {
+                        ap.quantize_fps = Some(*f);
+                        ap.clips[clip_idx].quantize_fps = Some(*f);
+                    }
+                    let found = &ap.clips[clip_idx];
+                    let dur = if found.duration.is_finite() {
+                        found.duration.clamp(1e-4, 3600.0)
+                    } else {
+                        1.0
+                    };
+                    let looping = state_opt
+                        .as_ref()
+                        .and_then(|s| s.looping)
+                        .unwrap_or(found.looping);
+                    let eff_fps = found.quantize_fps.or(ap.quantize_fps);
+                    (dur, looping, eff_fps, found.notifies.clone())
+                };
+
+                let cols_n = cols
+                    .unwrap_or_else(|| (*frames as f32).sqrt().ceil() as u32)
+                    .clamp(1, *frames);
+                let rows_n = frames.div_ceil(cols_n);
+
+                // Validate total sprite sheet dimensions BEFORE launching GPU / allocating RGBA buffer!
+                let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+                let mut host = engine_runtime::host::EngineHost::new(
+                    &gpu.device,
+                    &gpu.queue,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    tw,
+                    th,
+                    None,
+                );
+                host.execute_command(
+                    &gpu.device,
+                    &gpu.queue,
+                    CommandSource::Cli,
+                    EngineCommand::LoadSceneDoc {
+                        doc: SceneDoc::from_world(&state.world),
+                        reframe: true,
+                    },
+                    None,
+                )
+                .map_err(CliErr::internal)?;
+                host.adopt_primary_camera();
+                host.state.settings.pixel_scale = sc;
+                host.renderer
+                    .ensure_virtual_size(&gpu.device, tw, th, sc);
+                let (vw, vh) = host.renderer.virtual_size();
+                let cell_w = vw.checked_mul(sc).ok_or_else(|| {
+                    CliErr::validation("Sprite tile width overflowed u32")
+                })?;
+                let cell_h = vh.checked_mul(sc).ok_or_else(|| {
+                    CliErr::validation("Sprite tile height overflowed u32")
+                })?;
+                let (sheet_w, sheet_h) =
+                    validate_sprite_sheet_dims(cols_n, rows_n, cell_w, cell_h)?;
+                let mut sheet = image::RgbaImage::new(sheet_w, sheet_h);
+                let mut frame_entries = Vec::with_capacity(*frames as usize);
+
+                let eff_cam = host.effective_camera();
+                let eff_settings = host.effective_render_settings();
+                let (bmin, bmax) = (host.state.bounds_min, host.state.bounds_max);
+                host.renderer.set_scene_lighting(collect_scene_lighting_input(
+                    host.active_world(),
+                    bmin,
+                    bmax,
+                    &eff_settings,
+                ));
+                let cpu_splats = host.pool_splats_cpu().to_vec();
+
+                // Warm 1 render pass at frame 0 so AutoHistogram exposure & Surfel GI are consistent across all tiles!
+                host.scrub_entity_animation(&gpu.device, &gpu.queue, eid, Some(clip), 0.0)
+                    .map_err(CliErr::internal)?;
+                let _ = host.renderer.render_frame_to_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &host.pool,
+                    &cpu_splats,
+                    &eff_cam,
+                    &eff_settings,
+                    0.0,
+                    sc,
+                );
+
+                for i in 0..*frames {
+                    let t = sprite_sheet_frame_time(i, *frames, duration, clip_looping);
+                    host.scrub_entity_animation(&gpu.device, &gpu.queue, eid, Some(clip), t)
+                        .map_err(CliErr::internal)?;
+                    let (rw, rh, rgba) = host.renderer.render_frame_to_rgba8(
+                        &gpu.device,
+                        &gpu.queue,
+                        &host.pool,
+                        &cpu_splats,
+                        &eff_cam,
+                        &eff_settings,
+                        t,
+                        sc,
+                    );
+                    let col = i % cols_n;
+                    let row = i / cols_n;
+                    let dst_x0 = col * cell_w;
+                    let dst_y0 = row * cell_h;
+                    let copy_w = rw.min(cell_w);
+                    let copy_h = rh.min(cell_h);
+                    for y in 0..copy_h {
+                        for x in 0..copy_w {
+                            let idx = ((y * rw + x) * 4) as usize;
+                            sheet.put_pixel(
+                                dst_x0 + x,
+                                dst_y0 + y,
+                                image::Rgba([
+                                    rgba[idx],
+                                    rgba[idx + 1],
+                                    rgba[idx + 2],
+                                    rgba[idx + 3],
+                                ]),
+                            );
+                        }
+                    }
+
+                    let frame_notifies =
+                        partition_notifies_for_frame(&clip_notifies, i, *frames, duration, clip_looping);
+                    frame_entries.push(serde_json::json!({
+                        "index": i,
+                        "time": t,
+                        "x": dst_x0,
+                        "y": dst_y0,
+                        "w": cell_w,
+                        "h": cell_h,
+                        "notifies": frame_notifies,
+                    }));
+                }
+
+                if let Some(parent) = out_png.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                sheet
+                    .save(out_png)
+                    .map_err(|e| CliErr::internal(format!("Failed saving sprite sheet PNG: {e}")))?;
+
+                let json_path = out_json
+                    .clone()
+                    .unwrap_or_else(|| out_png.with_extension("json"));
+                if let Some(parent) = json_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let atlas_doc = serde_json::json!({
+                    "entity_id": entity_id,
+                    "clip": clip,
+                    "duration": duration,
+                    "looping": clip_looping,
+                    "quantize_fps": effective_fps,
+                    "image": out_png.file_name().and_then(|s| s.to_str()).unwrap_or("sheet.png"),
+                    "sheet_width": sheet_w,
+                    "sheet_height": sheet_h,
+                    "tile_width": cell_w,
+                    "tile_height": cell_h,
+                    "cols": cols_n,
+                    "rows": rows_n,
+                    "frames": frame_entries,
+                });
+                let json_text = serde_json::to_string_pretty(&atlas_doc)
+                    .map_err(|e| CliErr::internal(e.to_string()))?;
+                std::fs::write(&json_path, json_text)
+                    .map_err(|e| CliErr::internal(format!("Failed saving sprite sheet JSON: {e}")))?;
+
+                Ok(serde_json::json!({
+                    "output_png": out_png.display().to_string(),
+                    "output_json": json_path.display().to_string(),
+                    "entity_id": entity_id,
+                    "clip": clip,
+                    "frames": frames,
+                    "cols": cols_n,
+                    "rows": rows_n,
+                    "sheet_width": sheet_w,
+                    "sheet_height": sheet_h,
+                    "duration": duration,
+                    "quantize_fps": effective_fps,
+                }))
+            }
+        },
+
+        Commands::Terrain { action } => match action {
+            TerrainAction::Inspect { entity_id } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::TerrainInspect {
+                        entity: EntityId(*entity_id),
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            TerrainAction::Generate {
+                entity_id,
+                seed,
+                grid,
+                cell,
+                amp,
+                freq,
+                terrace,
+                water,
+                no_water,
+                island,
+                erosion,
+            } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let mut cfg = state
+                    .world
+                    .hecs_entity(eid)
+                    .and_then(|e| state.world.ecs.get::<&TerrainComp>(e).ok().map(|t| t.config.clone()))
+                    .ok_or_else(|| {
+                        CliErr::not_found(format!("Entity {entity_id} not found or has no TerrainComp"))
+                    })?;
+                apply_cli_terrain_gen_overrides(
+                    &mut cfg,
+                    *seed,
+                    grid.as_deref(),
+                    *cell,
+                    *amp,
+                    *freq,
+                    *terrace,
+                    *water,
+                    *no_water,
+                    *island,
+                    *erosion,
+                )?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::TerrainGenerate {
+                            entity: eid,
+                            config: cfg,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::TerrainInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({ "receipt": receipt, "terrain": summary, "saved": saved }))
+            }
+            TerrainAction::Sculpt {
+                entity_id,
+                op,
+                at,
+                radius,
+                strength,
+                target_height,
+                terrace_step,
+            } => {
+                let kind = parse_cli_terrain_brush_kind(op)?;
+                let center_xz = parse_xz_pair(at)?;
+                validate_cli_sculpt_params(*radius, *strength, *target_height, *terrace_step)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::TerrainBrushStroke {
+                            entity: eid,
+                            op: TerrainBrushOp {
+                                kind,
+                                center_xz,
+                                radius: *radius,
+                                strength: *strength,
+                                target_height: *target_height,
+                                biome_id: 1,
+                                flow_vec: [0.0, 0.0],
+                                terrace_step: *terrace_step,
+                            },
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::TerrainInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({ "receipt": receipt, "terrain": summary, "saved": saved }))
+            }
+            TerrainAction::Paint {
+                entity_id,
+                biome,
+                at,
+                radius,
+                strength,
+            } => {
+                let center_xz = parse_xz_pair(at)?;
+                validate_cli_positive_pair(*radius, *strength, "--radius", "--strength")?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let biome_names = state
+                    .world
+                    .hecs_entity(eid)
+                    .and_then(|e| {
+                        state
+                            .world
+                            .ecs
+                            .get::<&TerrainComp>(e)
+                            .ok()
+                            .map(|tc| tc.inspect_snapshot().biome_names)
+                    })
+                    .unwrap_or_default();
+                let biome_id = resolve_cli_biome_id(biome, &biome_names)?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::TerrainBrushStroke {
+                            entity: eid,
+                            op: TerrainBrushOp {
+                                kind: TerrainBrushKind::PaintBiome,
+                                center_xz,
+                                radius: *radius,
+                                strength: *strength,
+                                biome_id,
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            TerrainAction::StampSpline {
+                entity_id,
+                kind,
+                points,
+                name,
+                width,
+                falloff,
+                depth,
+                biome,
+                flow_speed,
+            } => {
+                let spline = build_cli_terrain_spline(
+                    name,
+                    kind,
+                    points,
+                    *width,
+                    *falloff,
+                    *depth,
+                    *biome,
+                    *flow_speed,
+                )?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::TerrainAddSpline {
+                            entity: eid,
+                            spline,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::TerrainInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({ "receipt": receipt, "terrain": summary, "saved": saved }))
+            }
+            TerrainAction::Reclassify { entity_id } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::TerrainReclassifyBiomes { entity: eid },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            TerrainAction::Trail { .. } => Err(CliErr::validation(
+                "claw terrain trail injects live Play-mode GPU contacts; pass --attach auto",
+            )),
+            TerrainAction::Query { entity_id, at } => {
+                let [x, z] = parse_xz_pair(at)?;
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::TerrainSample {
+                        entity: entity_id.map(EntityId),
+                        x,
+                        z,
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            TerrainAction::ExportHeightmap { entity_id, out } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                let tc = state.world.ecs.get::<&TerrainComp>(e).map_err(|_| {
+                    CliErr::not_found(format!("Entity {entity_id} has no TerrainComp"))
+                })?;
+                let grid = tc.materialize_grid();
+                let (w, h, rgba, min_h, max_h) = grid.export_heightmap_rgba8();
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                engine_render::observability::save_rgba8_png(out, w, h, &rgba)
+                    .map_err(CliErr::internal)?;
+                Ok(serde_json::json!({
+                    "output": out.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "min_height": min_h,
+                    "max_height": max_h,
+                }))
+            }
+        },
+    }
+}
+
+fn parse_xz_pair(raw: &str) -> Result<[f32; 2], CliErr> {
+    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 2 {
+        return Err(CliErr::validation(format!(
+            "Expected 'X,Z' coordinate pair, got '{raw}'"
+        )));
+    }
+    let x: f32 = parts[0]
+        .parse()
+        .map_err(|_| CliErr::validation(format!("Invalid X float in '{raw}'")))?;
+    let z: f32 = parts[1]
+        .parse()
+        .map_err(|_| CliErr::validation(format!("Invalid Z float in '{raw}'")))?;
+    if !x.is_finite() || !z.is_finite() {
+        return Err(CliErr::validation(format!(
+            "Coordinates must be finite numbers, got '{raw}'"
+        )));
+    }
+    Ok([x, z])
+}
+
+fn parse_cli_terrain_brush_kind(op: &str) -> Result<TerrainBrushKind, CliErr> {
+    match op.trim().to_ascii_lowercase().as_str() {
+        "raise" | "up" => Ok(TerrainBrushKind::Raise),
+        "lower" | "down" => Ok(TerrainBrushKind::Lower),
+        "smooth" | "blur" => Ok(TerrainBrushKind::Smooth),
+        "flatten" | "level" => Ok(TerrainBrushKind::Flatten),
+        "terrace" | "step" => Ok(TerrainBrushKind::Terrace),
+        "crater" | "stamp_crater" | "stamp-crater" => Ok(TerrainBrushKind::StampCrater),
+        other => Err(CliErr::validation(format!(
+            "Unknown terrain sculpt op '{other}'. Expected: raise|lower|smooth|flatten|terrace|crater"
+        ))),
+    }
+}
+
+fn parse_cli_trail_channel(raw: &str) -> Result<TrailChannel, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "print" | "footprint" => Ok(TrailChannel::Print),
+        "press" | "grass" => Ok(TrailChannel::Press),
+        "ripple" | "water" => Ok(TrailChannel::Ripple),
+        other => Err(CliErr::validation(format!(
+            "Unknown trail channel '{other}'. Expected: print|press|ripple"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_cli_terrain_gen_overrides(
+    cfg: &mut TerrainGenConfig,
+    seed: Option<u32>,
+    grid: Option<&str>,
+    cell: Option<f32>,
+    amp: Option<f32>,
+    freq: Option<f32>,
+    terrace: Option<u32>,
+    water: Option<f32>,
+    no_water: bool,
+    island: Option<f32>,
+    erosion: Option<u32>,
+) -> Result<(), CliErr> {
+    if let Some(s) = seed {
+        cfg.seed = s;
+    }
+    if let Some(g) = grid {
+        let lower = g.to_ascii_lowercase();
+        let parts: Vec<&str> = lower.split('x').map(|s| s.trim()).collect();
+        if parts.len() != 2 {
+            return Err(CliErr::validation(format!(
+                "Expected --grid as 'WxH' (e.g. 64x64), got '{g}'"
+            )));
+        }
+        let gx: u32 = parts[0]
+            .parse()
+            .map_err(|_| CliErr::validation(format!("Invalid grid width in '{g}'")))?;
+        let gz: u32 = parts[1]
+            .parse()
+            .map_err(|_| CliErr::validation(format!("Invalid grid height in '{g}'")))?;
+        cfg.grid_x = gx.clamp(8, 256);
+        cfg.grid_z = gz.clamp(8, 256);
+    }
+    if let Some(c) = cell {
+        if !c.is_finite() || c <= 0.0 {
+            return Err(CliErr::validation("--cell must be finite > 0"));
+        }
+        cfg.cell_size = c;
+    }
+    if let Some(a) = amp {
+        if !a.is_finite() || a < 0.0 {
+            return Err(CliErr::validation("--amp must be finite >= 0"));
+        }
+        cfg.amplitude = a;
+    }
+    if let Some(f) = freq {
+        if !f.is_finite() || f <= 0.0 {
+            return Err(CliErr::validation("--freq must be finite > 0"));
+        }
+        cfg.frequency = f;
+    }
+    if let Some(t) = terrace {
+        cfg.terrace_steps = if t == 0 { None } else { Some(t) };
+    }
+    if no_water {
+        cfg.water_level = None;
+    } else if let Some(w) = water {
+        if !w.is_finite() {
+            return Err(CliErr::validation("--water must be finite"));
+        }
+        cfg.water_level = Some(w);
+    }
+    if let Some(isl) = island {
+        if !isl.is_finite() {
+            return Err(CliErr::validation("--island must be finite"));
+        }
+        cfg.island_falloff = isl;
+    }
+    if let Some(er) = erosion {
+        cfg.erosion_iterations = er;
+    }
+    *cfg = cfg.sanitized();
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_terrain_spline(
+    name: &str,
+    kind_str: &str,
+    points_raw: &str,
+    width: f32,
+    falloff: f32,
+    depth: f32,
+    biome: Option<u8>,
+    flow_speed: f32,
+) -> Result<TerrainSpline, CliErr> {
+    let kind = match kind_str.trim().to_ascii_lowercase().as_str() {
+        "road" | "path" => TerrainSplineKind::Road,
+        "river" | "stream" => TerrainSplineKind::River,
+        "ridge" | "wall" => TerrainSplineKind::Ridge,
+        other => {
+            return Err(CliErr::validation(format!(
+                "Unknown spline kind '{other}'. Expected: road|river|ridge"
+            )));
+        }
+    };
+    let mut pts = Vec::new();
+    for seg in points_raw.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        pts.push(parse_xz_pair(trimmed)?);
+    }
+    if pts.len() < 2 {
+        return Err(CliErr::validation(
+            "--points requires at least 2 control points separated by ';' (e.g. '-4,-4;0,0;4,4')",
+        ));
+    }
+    if !width.is_finite()
+        || width <= 0.0
+        || !falloff.is_finite()
+        || falloff < 0.0
+        || !depth.is_finite()
+        || !flow_speed.is_finite()
+        || flow_speed < 0.0
+    {
+        return Err(CliErr::validation(
+            "Spline parameters must be finite with width > 0, falloff >= 0, and flow_speed >= 0",
+        ));
+    }
+    let default_biome = match kind {
+        TerrainSplineKind::Road => 1,  // DirtPath
+        TerrainSplineKind::River => 5, // RiverBed (WaterRipple)
+        TerrainSplineKind::Ridge => 2, // RockCliff
+    };
+    Ok(TerrainSpline {
+        name: name.to_string(),
+        kind,
+        points_xz: pts,
+        width,
+        falloff: falloff.max(0.05),
+        depth,
+        biome_id: biome.unwrap_or(default_biome),
+        flow_speed,
+    })
+}
+
+fn validate_cli_positive_pair(a: f32, b: f32, name_a: &str, name_b: &str) -> Result<(), CliErr> {
+    if !a.is_finite() || a <= 0.0 || !b.is_finite() || b <= 0.0 {
+        return Err(CliErr::validation(format!(
+            "{name_a} and {name_b} must be finite and > 0"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cli_sculpt_params(
+    radius: f32,
+    strength: f32,
+    target_height: Option<f32>,
+    terrace_step: f32,
+) -> Result<(), CliErr> {
+    validate_cli_positive_pair(radius, strength, "--radius", "--strength")?;
+    if !terrace_step.is_finite() || terrace_step <= 0.0 {
+        return Err(CliErr::validation("--terrace-step must be finite and > 0"));
+    }
+    if target_height.is_some_and(|h| !h.is_finite()) {
+        return Err(CliErr::validation("--target-height must be finite"));
+    }
+    Ok(())
+}
+
+fn resolve_cli_biome_id(raw: &str, biome_names: &[String]) -> Result<u8, CliErr> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(CliErr::validation(
+            "Biome value cannot be empty; pass numeric ID (0..255) or biome name",
+        ));
+    }
+    if let Ok(id) = trimmed.parse::<u8>() {
+        return Ok(id);
+    }
+    let needle = trimmed.to_ascii_lowercase();
+    if let Some(idx) = biome_names
+        .iter()
+        .position(|n| n.to_ascii_lowercase() == needle)
+    {
+        return Ok(idx as u8);
+    }
+    if let Some(idx) = biome_names
+        .iter()
+        .position(|n| n.to_ascii_lowercase().contains(&needle))
+    {
+        return Ok(idx as u8);
+    }
+    // Canonical default_biomes() fallback when biome_names is unavailable
+    match needle.as_str() {
+        "grass" | "meadow" | "grassmeadow" => Ok(0),
+        "dirt" | "path" | "road" | "dirtpath" => Ok(1),
+        "rock" | "cliff" | "stone" | "rockcliff" => Ok(2),
+        "sand" | "shore" | "sandshore" => Ok(3),
+        "snow" | "peak" | "snowpeak" => Ok(4),
+        "river" | "riverbed" | "water" => Ok(5),
+        _ => Err(CliErr::validation(format!(
+            "Unknown biome '{raw}'. Pass numeric biome ID (0..255) or biome name (e.g. Grass, Dirt, Rock, Sand, Snow, RiverBed)"
+        ))),
     }
 }
 
@@ -2497,6 +3943,108 @@ fn build_cli_gameplay_effect(
     })
 }
 
+fn parse_cli_anim_param(
+    float: Option<f32>,
+    bool_v: Option<bool>,
+    int: Option<i32>,
+    trigger: bool,
+) -> Result<AnimParamValue, CliErr> {
+    let count = usize::from(float.is_some())
+        + usize::from(bool_v.is_some())
+        + usize::from(int.is_some())
+        + usize::from(trigger);
+    if count != 1 {
+        return Err(CliErr::validation(
+            "Specify exactly one of --float, --bool, --int, or --trigger",
+        ));
+    }
+    if let Some(f) = float {
+        if !f.is_finite() {
+            return Err(CliErr::validation(format!("--float must be finite (got {f})")));
+        }
+        return Ok(AnimParamValue::Float(f));
+    }
+    if let Some(b) = bool_v {
+        return Ok(AnimParamValue::Bool(b));
+    }
+    if let Some(i) = int {
+        return Ok(AnimParamValue::Int(i));
+    }
+    Ok(AnimParamValue::Trigger(true))
+}
+
+fn sprite_sheet_frame_time(i: u32, frames: u32, duration: f32, clip_looping: bool) -> f32 {
+    if frames <= 1 {
+        0.0
+    } else if clip_looping {
+        (i as f32 / frames as f32) * duration
+    } else {
+        (i as f32 / (frames - 1) as f32) * duration
+    }
+}
+
+/// Partition `[0.0, duration]` cleanly across `0..frames` with ZERO gaps, ZERO duplicates,
+/// and inclusive handling of `t == duration` on the final frame.
+fn partition_notifies_for_frame<'a>(
+    notifies: &'a [engine_anim::AnimNotifyEvent],
+    i: u32,
+    frames: u32,
+    duration: f32,
+    clip_looping: bool,
+) -> Vec<&'a str> {
+    if frames == 0 {
+        return Vec::new();
+    }
+    let lo = if i == 0 {
+        -1e-5
+    } else {
+        sprite_sheet_frame_time(i, frames, duration, clip_looping)
+    };
+    let is_last = i + 1 >= frames;
+    let hi = if is_last {
+        duration + 1e-5
+    } else {
+        sprite_sheet_frame_time(i + 1, frames, duration, clip_looping)
+    };
+    notifies
+        .iter()
+        .filter(|n| n.time.is_finite())
+        .filter(|n| {
+            let t_n = n.time.clamp(0.0, duration);
+            if is_last {
+                t_n >= lo && t_n <= hi
+            } else {
+                t_n >= lo && t_n < hi
+            }
+        })
+        .map(|n| n.tag.as_str())
+        .collect()
+}
+
+fn validate_sprite_sheet_dims(
+    cols: u32,
+    rows: u32,
+    cell_w: u32,
+    cell_h: u32,
+) -> Result<(u32, u32), CliErr> {
+    const MAX_DIM: u32 = 16_384;
+    const MAX_PIXELS: u64 = 67_108_864; // 256 MiB RGBA8 cap
+    let sheet_w = cols
+        .checked_mul(cell_w)
+        .ok_or_else(|| CliErr::validation("Sprite sheet width overflowed u32"))?;
+    let sheet_h = rows
+        .checked_mul(cell_h)
+        .ok_or_else(|| CliErr::validation("Sprite sheet height overflowed u32"))?;
+    let pixels = (sheet_w as u64) * (sheet_h as u64);
+    if sheet_w == 0 || sheet_h == 0 || sheet_w > MAX_DIM || sheet_h > MAX_DIM || pixels > MAX_PIXELS
+    {
+        return Err(CliErr::validation(format!(
+            "Sprite sheet dimensions {sheet_w}x{sheet_h} ({pixels} px) exceed safe ceiling ({MAX_DIM}x{MAX_DIM}, {MAX_PIXELS} px max)"
+        )));
+    }
+    Ok((sheet_w, sheet_h))
+}
+
 fn parse_dither(s: &str) -> Option<DitherMode> {
     match s.to_ascii_lowercase().as_str() {
         "none" => Some(DitherMode::None),
@@ -2506,5 +4054,55 @@ fn parse_dither(s: &str) -> Option<DitherMode> {
         "diagonal" => Some(DitherMode::Diagonal),
         "blue_noise" | "bluenoise" => Some(DitherMode::BlueNoise),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_anim::{AnimNotifyEvent, AnimNotifyKind};
+
+    fn mk_notify(time: f32, tag: &str) -> AnimNotifyEvent {
+        AnimNotifyEvent {
+            time,
+            tag: tag.into(),
+            kind: AnimNotifyKind::GameplayEvent,
+            magnitude: 1.0,
+            payload: serde_json::Value::Null,
+        }
+    }
+
+    #[test]
+    fn sprite_sheet_notify_partition_has_zero_gaps_and_zero_duplicates() {
+        let notifies = vec![
+            mk_notify(0.0, "N0"),
+            mk_notify(0.11, "N1"),
+            mk_notify(0.1333333, "N2"),
+            mk_notify(0.25, "N3"),
+            mk_notify(0.39, "N4"),
+            mk_notify(0.4, "N_END"),
+        ];
+        for looping in [false, true] {
+            for frames in [1u32, 2, 4, 8] {
+                let mut seen: Vec<&str> = Vec::new();
+                for i in 0..frames {
+                    seen.extend(partition_notifies_for_frame(
+                        &notifies, i, frames, 0.4, looping,
+                    ));
+                }
+                assert_eq!(
+                    seen.len(),
+                    notifies.len(),
+                    "Exact 1-to-1 partition failed for looping={looping}, frames={frames}: {seen:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sprite_sheet_dim_validation_rejects_oom_allocations() {
+        assert!(validate_sprite_sheet_dims(16, 16, 2048, 2048).is_err());
+        assert!(validate_sprite_sheet_dims(256, 1, 2048, 2048).is_err());
+        assert_eq!(validate_sprite_sheet_dims(4, 2, 256, 256).unwrap(), (1024, 512));
     }
 }

@@ -1,9 +1,9 @@
 use crate::scene_doc::collect_world_solids;
-use engine_ecs::components::EntityId;
+use engine_ecs::components::{EntityId, GlobalTransform, Name, TerrainComp};
 use engine_ecs::world::GameWorld;
 use engine_splat::sdf::{CsgOp, smooth_min, smooth_sub, world_to_local};
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint};
-use glam::Vec3;
+use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -101,47 +101,92 @@ fn estimate_normal_raw(
     if n.length_squared() > 1e-4 { n } else { Vec3::Y }
 }
 
-/// Evaluate exact scene SDF distance & normal at world coordinate `pos`.
+/// Evaluate exact scene SDF distance & normal at world coordinate `pos`
+/// (jointly checking both `ProceduralSdfComp` solids and `TerrainComp` heightfields).
 pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
-    let solids = collect_world_solids(world);
-    if solids.is_empty() || !pos.is_finite() {
+    if !pos.is_finite() {
         return SdfEvalResult {
-            pos: pos.to_array(),
+            pos: [0.0; 3],
             distance: 1.0e6,
             normal: [0.0, 1.0, 0.0],
             nearest_entity_id: None,
             nearest_entity_name: None,
         };
     }
+    let solids = collect_world_solids(world);
+    let mut best_dist = 1.0e6f32;
+    let mut best_normal = Vec3::Y;
+    let mut best_id: Option<EntityId> = None;
+    let mut best_name: Option<String> = None;
 
-    let (dist, idx) = eval_solids_raw(&solids, pos);
-    let normal = estimate_normal_raw(&solids, pos);
+    if !solids.is_empty() {
+        let (dist, idx) = eval_solids_raw(&solids, pos);
+        best_dist = dist;
+        best_normal = estimate_normal_raw(&solids, pos);
+        if let Some(i) = idx {
+            best_id = Some(solids[i].0);
+            best_name = Some(solids[i].1.clone());
+        }
+    }
 
-    let (nearest_entity_id, nearest_entity_name) = idx
-        .map(|i| (Some(solids[i].0), Some(solids[i].1.clone())))
-        .unwrap_or((None, None));
+    // Evaluate active TerrainComp entities
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let sample = tc.sample_world(global, pos.x, pos.z);
+        let n = Vec3::from(sample.normal);
+        let horiz = (pos.x - sample.pos[0]).hypot(pos.z - sample.pos[2]);
+        let signed_d = if horiz > 1e-4 {
+            // Point lies outside the finite terrain XZ footprint: positive Euclidean distance to border!
+            horiz.hypot((pos.y - sample.height).max(0.0))
+        } else {
+            (pos.y - sample.height) * n.y.max(0.25)
+        };
+        if signed_d.abs() < best_dist.abs() || best_id.is_none() {
+            best_dist = signed_d;
+            best_normal = n;
+            best_id = Some(id);
+            best_name = world
+                .ecs
+                .get::<&Name>(e)
+                .ok()
+                .map(|nm| nm.0.clone())
+                .or_else(|| Some(format!("Terrain_{}", id.0)));
+        }
+    }
 
     SdfEvalResult {
         pos: pos.to_array(),
-        distance: dist,
-        normal: normal.to_array(),
-        nearest_entity_id,
-        nearest_entity_name,
+        distance: best_dist,
+        normal: best_normal.to_array(),
+        nearest_entity_id: best_id,
+        nearest_entity_name: best_name,
     }
 }
 
-/// Analytic sphere-tracing raycast against the scene's SDF solids (zero GPU required).
+/// Analytic raycast against BOTH the scene's SDF solids and `TerrainComp` heightfields (zero GPU required).
 pub fn raycast_world_sdf(
     world: &GameWorld,
     origin: Vec3,
     dir: Vec3,
     max_dist: f32,
 ) -> RaycastHit {
-    let solids = collect_world_solids(world);
-    if solids.is_empty() || !origin.is_finite() || !dir.is_finite() {
+    if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
         return RaycastHit {
             hit: false,
-            distance: max_dist,
+            distance: max_dist.max(0.0),
             position: [0.0, 0.0, 0.0],
             normal: [0.0, 1.0, 0.0],
             entity_id: None,
@@ -160,38 +205,87 @@ pub fn raycast_world_sdf(
         };
     }
 
-    let mut t = 0.0f32;
-    for _ in 0..192 {
-        let p = origin + dir * t;
-        let (d, idx) = eval_solids_raw(&solids, p);
-        if d < 0.002 {
-            let normal = estimate_normal_raw(&solids, p);
-            let (entity_id, entity_name) = idx
-                .map(|i| (Some(solids[i].0), Some(solids[i].1.clone())))
-                .unwrap_or((None, None));
-            return RaycastHit {
-                hit: true,
-                distance: t,
-                position: p.to_array(),
-                normal: normal.to_array(),
-                entity_id,
-                entity_name,
-            };
-        }
-        t += d.max(0.004);
-        if t > max_dist {
-            break;
+    let mut best_hit: Option<RaycastHit> = None;
+
+    // 1. Sphere-trace SDF solids
+    let solids = collect_world_solids(world);
+    if !solids.is_empty() {
+        let mut t = 0.0f32;
+        for _ in 0..192 {
+            let p = origin + dir * t;
+            let (d, idx) = eval_solids_raw(&solids, p);
+            if d < 0.002 {
+                let normal = estimate_normal_raw(&solids, p);
+                let (entity_id, entity_name) = idx
+                    .map(|i| (Some(solids[i].0), Some(solids[i].1.clone())))
+                    .unwrap_or((None, None));
+                best_hit = Some(RaycastHit {
+                    hit: true,
+                    distance: t,
+                    position: p.to_array(),
+                    normal: normal.to_array(),
+                    entity_id,
+                    entity_name,
+                });
+                break;
+            }
+            t += d.max(0.004);
+            if t > max_dist {
+                break;
+            }
         }
     }
 
-    RaycastHit {
+    // 2. Analytic raycast against active TerrainComp entities (keeping closest hit!)
+    let mut limit = best_hit.as_ref().map(|h| h.distance).unwrap_or(max_dist);
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        if let Some(thit) = tc.raycast_world(global, origin, dir, limit) {
+            let is_closer = best_hit
+                .as_ref()
+                .map(|b| thit.distance < b.distance)
+                .unwrap_or(true);
+            if is_closer {
+                limit = thit.distance;
+                let name = world
+                    .ecs
+                    .get::<&Name>(e)
+                    .ok()
+                    .map(|nm| nm.0.clone())
+                    .or_else(|| Some(format!("Terrain_{}", id.0)));
+                best_hit = Some(RaycastHit {
+                    hit: true,
+                    distance: thit.distance,
+                    position: thit.position,
+                    normal: thit.normal,
+                    entity_id: Some(id),
+                    entity_name: name,
+                });
+            }
+        }
+    }
+
+    best_hit.unwrap_or(RaycastHit {
         hit: false,
         distance: max_dist,
         position: (origin + dir * max_dist).to_array(),
         normal: [0.0, 1.0, 0.0],
         entity_id: None,
         entity_name: None,
-    }
+    })
 }
 
 /// Spatial AABB query over baked splats returning count, centroid, and `kind_id` histogram.
@@ -381,5 +475,52 @@ mod tests {
         assert!(!miss.hit, "Inactive parent must exclude child from SDF raycast");
         let wb = crate::scene_doc::bake_world(&world, Some(0.15));
         assert!(wb.splats.is_empty(), "Inactive parent must exclude child from baked splats");
+    }
+
+    #[test]
+    fn eval_world_sdf_respects_finite_terrain_xz_bounds() {
+        use engine_ecs::components::{ProceduralSdfComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::sdf::SdfShape;
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        // Finite 4m x 4m terrain centered at origin (x,z in [-2, 2])
+        world.spawn_blueprint(EntityBlueprint {
+            name: "PatchTerrain".into(),
+            terrain: Some(TerrainComp::new(TerrainGenConfig {
+                grid_x: 17,
+                grid_z: 17,
+                chunk_size: 16,
+                cell_size: 0.25,
+                amplitude: 0.0,
+                terrace_steps: None,
+                water_level: None,
+                ..Default::default()
+            })),
+            ..Default::default()
+        });
+        let sphere_id = world.spawn_blueprint(EntityBlueprint {
+            name: "FarSphere".into(),
+            transform: Transform {
+                pos: [12.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.5 },
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        // Far outside terrain at (10, 0, 0): terrain is ~8m away, FarSphere is 1.5m away!
+        let ev = eval_world_sdf(&world, Vec3::new(10.0, 0.0, 0.0));
+        assert_eq!(
+            ev.nearest_entity_id,
+            Some(sphere_id),
+            "Finite terrain must NOT hijack SDF queries outside its XZ footprint, got {ev:?}"
+        );
+        assert!((ev.distance - 1.5).abs() < 0.05);
     }
 }

@@ -132,8 +132,11 @@ impl StudioState {
             WindowEvent::DroppedFile(path) => {
                 if let Err(err) = self.host.load_file(&self.gpu.device, &self.gpu.queue, path) {
                     self.host.status_message = err;
-                } else if let Some(ref mut ipc) = self.ipc {
-                    ipc.update_scene_name(&self.host.state.world.meta.name);
+                } else {
+                    self.editor.reset_scene_state();
+                    if let Some(ref mut ipc) = self.ipc {
+                        ipc.update_scene_name(&self.host.state.world.meta.name);
+                    }
                 }
             }
             WindowEvent::KeyboardInput {

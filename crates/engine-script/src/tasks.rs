@@ -37,6 +37,9 @@ local function __claw_make_task_api()
         wait_event = function(tag)
             return coroutine.yield({ __claw_wait = "event", tag = tostring(tag or "") })
         end,
+        wait_anim_notify = function(tag)
+            return coroutine.yield({ __claw_wait = "event", tag = tostring(tag or "") })
+        end,
         wait_tag_added = function(target_id, tag)
             return coroutine.yield({
                 __claw_wait = "tag_added",

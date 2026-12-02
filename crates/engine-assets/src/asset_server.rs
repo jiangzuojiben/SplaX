@@ -14,6 +14,8 @@ pub struct SplatAsset {
     pub name: String,
     pub source_uri: Option<String>,
     pub splats: Vec<SplatGpu>,
+    /// Optional per-splat sidecar metadata (e.g. TerrainTrail reaction codes cached per chunk).
+    pub extra_meta: Vec<u8>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub content_hash: u64,
@@ -107,6 +109,7 @@ impl AssetServer {
                 name: name.into(),
                 source_uri,
                 splats,
+                extra_meta: Vec::new(),
                 bounds_min,
                 bounds_max,
                 content_hash: id.0,
@@ -134,6 +137,7 @@ impl AssetServer {
                 name: wb.name,
                 source_uri: Some(uri),
                 splats: wb.splats,
+                extra_meta: Vec::new(),
                 bounds_min,
                 bounds_max,
                 content_hash: id.0,
@@ -166,10 +170,24 @@ impl AssetServer {
     where
         F: FnOnce() -> Vec<SplatGpu>,
     {
+        self.get_or_bake_procedural_with_meta(content_hash, name, move || (bake_fn(), Vec::new()))
+    }
+
+    /// Look up or lazily bake a procedural local-space `SplatAsset` plus parallel per-splat metadata
+    /// (e.g. Terrain chunk trail reaction tags) keyed by `content_hash`.
+    pub fn get_or_bake_procedural_with_meta<F>(
+        &mut self,
+        content_hash: u64,
+        name: impl Into<String>,
+        bake_fn: F,
+    ) -> AssetId
+    where
+        F: FnOnce() -> (Vec<SplatGpu>, Vec<u8>),
+    {
         if let Some(&existing) = self.proc_hash_index.get(&content_hash) {
             return existing;
         }
-        let splats = bake_fn();
+        let (splats, extra_meta) = bake_fn();
         let id = self.alloc_id();
         let (bounds_min, bounds_max) = compute_bounds(&splats);
         self.proc_hash_index.insert(content_hash, id);
@@ -181,6 +199,7 @@ impl AssetServer {
                 name: name.into(),
                 source_uri: None,
                 splats,
+                extra_meta,
                 bounds_min,
                 bounds_max,
                 content_hash,

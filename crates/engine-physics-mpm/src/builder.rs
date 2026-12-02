@@ -4,8 +4,9 @@ use engine_ecs::components::*;
 use engine_ecs::world::GameWorld;
 pub use engine_scene::scene_doc::preset_mpm_playground;
 use engine_scene::scene_doc::{
-    apply_pixel_material_to_external_splat, build_entity_material_gpu, collect_world_solids,
-    resolve_entity_local_asset,
+    SkinnedSplatBinding, TerrainTrailBinding, apply_pixel_material_to_external_splat,
+    build_entity_material_gpu, collect_world_solids, resolve_entity_local_asset,
+    resolve_entity_terrain_chunks,
 };
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::types::{
@@ -33,6 +34,7 @@ pub struct ForceFieldGpu {
 pub struct SdfColliderGpu {
     pub pos_shape: [f32; 4],
     pub ext_friction: [f32; 4],
+    pub vel_pad: [f32; 4],
 }
 
 #[repr(C)]
@@ -57,6 +59,192 @@ pub struct ClothSheetGpu {
     pub params: [f32; 4],
 }
 
+/// World-space 2D height+normal and river flow maps extracted from the active `TerrainComp`
+/// for zero-storage-buffer GPU MPM collision & flow drag (`texture_2d<f32>`).
+#[derive(Clone, Debug)]
+pub struct MpmTerrainField {
+    pub grid_x: u32,
+    pub grid_z: u32,
+    pub min_x: f32,
+    pub min_z: f32,
+    pub size_x: f32,
+    pub size_z: f32,
+    pub min_y: f32,
+    pub max_y: f32,
+    pub friction: f32,
+    pub water_level: Option<f32>,
+    pub flow_strength: f32,
+    pub height_normal_rgba: Vec<[f32; 4]>,
+    pub flow_rgba: Vec<[f32; 4]>,
+}
+
+/// Extract world-space `MpmTerrainField` textures from a `TerrainComp` and its `GlobalTransform`.
+/// Supports arbitrary translation, scale, AND rotation (resampling over the rotated world XZ AABB
+/// whenever `rot` is non-identity or XZ axes are reflected).
+pub fn extract_mpm_terrain_field(tc: &TerrainComp, global: Mat4) -> MpmTerrainField {
+    let grid = tc.materialize_grid();
+    let (scale, rot, pos) = if global.is_finite() && global.determinant().abs() > 1e-6 {
+        global.to_scale_rotation_translation()
+    } else {
+        (Vec3::ONE, glam::Quat::IDENTITY, Vec3::ZERO)
+    };
+    let is_rotated_or_flipped =
+        rot.angle_between(glam::Quat::IDENTITY) > 1e-4 || scale.x < 0.0 || scale.z < 0.0;
+
+    if is_rotated_or_flipped {
+        let ox = grid.origin_x();
+        let oz = grid.origin_z();
+        let wx_span = grid.world_size_x();
+        let wz_span = grid.world_size_z();
+        let corners = [
+            global.transform_point3(Vec3::new(ox, 0.0, oz)),
+            global.transform_point3(Vec3::new(ox + wx_span, 0.0, oz)),
+            global.transform_point3(Vec3::new(ox, 0.0, oz + wz_span)),
+            global.transform_point3(Vec3::new(ox + wx_span, 0.0, oz + wz_span)),
+        ];
+        let mut min_x = f32::INFINITY;
+        let mut max_x = f32::NEG_INFINITY;
+        let mut min_z = f32::INFINITY;
+        let mut max_z = f32::NEG_INFINITY;
+        for c in corners {
+            min_x = min_x.min(c.x);
+            max_x = max_x.max(c.x);
+            min_z = min_z.min(c.z);
+            max_z = max_z.max(c.z);
+        }
+        let size_x = (max_x - min_x).max(1e-3);
+        let size_z = (max_z - min_z).max(1e-3);
+        let gx = grid.grid_x.max(2);
+        let gz = grid.grid_z.max(2);
+        let mut height_normal_rgba = Vec::with_capacity((gx * gz) as usize);
+        let mut flow_rgba = Vec::with_capacity((gx * gz) as usize);
+        let mut min_y = f32::INFINITY;
+        let mut max_y = f32::NEG_INFINITY;
+
+        for iz in 0..gz {
+            let wz = min_z + (iz as f32 / (gz - 1) as f32) * size_z;
+            for ix in 0..gx {
+                let wx = min_x + (ix as f32 / (gx - 1) as f32) * size_x;
+                let s = tc.sample_world(global, wx, wz);
+                let h = if s.height.is_finite() { s.height } else { pos.y };
+                min_y = min_y.min(h);
+                max_y = max_y.max(h);
+                let n = Vec3::from(s.normal).normalize_or_zero();
+                let n = if n.is_finite() && n.length_squared() > 0.25 {
+                    n
+                } else {
+                    Vec3::Y
+                };
+                height_normal_rgba.push([h, n.x, n.y, n.z]);
+                flow_rgba.push([s.flow[0], s.flow[1], 0.0, 0.0]);
+            }
+        }
+        if !min_y.is_finite() || !max_y.is_finite() {
+            min_y = pos.y;
+            max_y = pos.y + 1.0;
+        }
+        let sy = if scale.y.is_finite() && scale.y.abs() > 1e-3 {
+            scale.y
+        } else {
+            1.0
+        };
+        let py = if pos.y.is_finite() { pos.y } else { 0.0 };
+        let water_level = grid.water_level.filter(|w| w.is_finite()).map(|w| w * sy + py);
+        if let Some(wl) = water_level {
+            min_y = min_y.min(wl);
+            max_y = max_y.max(wl);
+        }
+        return MpmTerrainField {
+            grid_x: gx,
+            grid_z: gz,
+            min_x,
+            min_z,
+            size_x,
+            size_z,
+            min_y,
+            max_y,
+            friction: 0.35,
+            water_level,
+            flow_strength: 3.0,
+            height_normal_rgba,
+            flow_rgba,
+        };
+    }
+
+    let sx = if scale.x.is_finite() && scale.x.abs() > 1e-3 {
+        scale.x.abs()
+    } else {
+        1.0
+    };
+    let sy = if scale.y.is_finite() && scale.y.abs() > 1e-3 {
+        scale.y
+    } else {
+        1.0
+    };
+    let sz = if scale.z.is_finite() && scale.z.abs() > 1e-3 {
+        scale.z.abs()
+    } else {
+        1.0
+    };
+    let px = if pos.x.is_finite() { pos.x } else { 0.0 };
+    let py = if pos.y.is_finite() { pos.y } else { 0.0 };
+    let pz = if pos.z.is_finite() { pos.z } else { 0.0 };
+
+    let mut height_normal_rgba = grid.build_height_normal_pixels(py, sy);
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for hn in &mut height_normal_rgba {
+        if hn[0].is_finite() {
+            min_y = min_y.min(hn[0]);
+            max_y = max_y.max(hn[0]);
+        }
+        if (sx - 1.0).abs() > 1e-4 || (sz - 1.0).abs() > 1e-4 {
+            let n = Vec3::new(hn[1] / sx, hn[2], hn[3] / sz).normalize_or_zero();
+            let n = if n.is_finite() && n.length_squared() > 0.25 {
+                n
+            } else {
+                Vec3::Y
+            };
+            hn[1] = n.x;
+            hn[2] = n.y;
+            hn[3] = n.z;
+        }
+    }
+    if !min_y.is_finite() || !max_y.is_finite() {
+        min_y = py;
+        max_y = py + 1.0;
+    }
+
+    let mut flow_rgba = Vec::with_capacity((grid.grid_x * grid.grid_z) as usize);
+    for f in &grid.flow {
+        let fx = if f[0].is_finite() { f[0] * sx } else { 0.0 };
+        let fz = if f[1].is_finite() { f[1] * sz } else { 0.0 };
+        flow_rgba.push([fx, fz, 0.0, 0.0]);
+    }
+
+    let water_level = grid.water_level.filter(|w| w.is_finite()).map(|w| w * sy + py);
+    if let Some(wl) = water_level {
+        min_y = min_y.min(wl);
+        max_y = max_y.max(wl);
+    }
+
+    MpmTerrainField {
+        grid_x: grid.grid_x,
+        grid_z: grid.grid_z,
+        min_x: grid.origin_x() * sx + px,
+        min_z: grid.origin_z() * sz + pz,
+        size_x: (grid.world_size_x() * sx).max(1e-3),
+        size_z: (grid.world_size_z() * sz).max(1e-3),
+        min_y,
+        max_y,
+        friction: 0.35,
+        water_level,
+        flow_strength: 3.0,
+        height_normal_rgba,
+        flow_rgba,
+    }
+}
+
 /// CPU-prepared rest-state SoA buffers ready for upload to `MpmSolver` + unified `WorldBuffer`.
 pub struct MpmBuildOutput {
     pub world_buffer: WorldBuffer,
@@ -69,6 +257,14 @@ pub struct MpmBuildOutput {
     pub mpm_entity_ids: HashSet<EntityId>,
     /// Rest-pose `GlobalTransform` matrices for static non-MPM entities (enables delta-transform GPU moves in Play).
     pub static_rest_models: HashMap<EntityId, Mat4>,
+    /// Static entities with `SkeletonComp { skinned: true }` kept in local space for `GpuSplatSkinner`.
+    pub skinned_entity_ids: HashSet<EntityId>,
+    pub skinned_bindings: Vec<SkinnedSplatBinding>,
+    pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
+    pub terrain_field: Option<MpmTerrainField>,
+    /// Start index of tail-packed `TerrainComp` splats (all MPM particles strictly precede this offset,
+    /// enabling runtime Play-mode terrain craters without shifting any MPM particle `splat_idx`!).
+    pub terrain_tail_splat_offset: u32,
     pub materials: Vec<MaterialGpu>,
     pub pos_mass: Vec<[f32; 4]>,
     pub vel_jp: Vec<[f32; 4]>,
@@ -115,12 +311,30 @@ pub fn build_mpm_world_with_assets(
     let mut colliders = Vec::new();
     let mut force_fields = Vec::new();
 
-    // 1. Collect conservative static SDF colliders (for all active non-MPM solids)
-    for (id, _name, solid) in collect_world_solids(world) {
+    // Collect animated entity names bound to SkeletonComp bones so they are NOT frozen as static colliders
+    let mut animated_bound_names: HashSet<String> = HashSet::new();
+    for &id in world.entity_ids() {
+        if let Some(e) = world.hecs_entity(id) {
+            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
+                for b in &sk.rig.bones {
+                    if let Some(ref bn) = b.bound_entity_name {
+                        animated_bound_names.insert(bn.to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    // 1. Collect conservative static SDF colliders (for all active non-MPM, non-animated solids)
+    for (id, name, solid) in collect_world_solids(world) {
         let Some(e) = world.hecs_entity(id) else {
             continue;
         };
-        if world.ecs.get::<&MpmBodyComp>(e).is_ok() {
+        if world.ecs.get::<&MpmBodyComp>(e).is_ok()
+            || world.ecs.get::<&SkeletonComp>(e).is_ok()
+            || world.ecs.get::<&BoneSocketComp>(e).is_ok()
+            || animated_bound_names.contains(&name.to_ascii_lowercase())
+        {
             continue;
         }
         if !matches!(solid.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. })
@@ -134,6 +348,7 @@ pub fn build_mpm_world_with_assets(
             colliders.push(SdfColliderGpu {
                 pos_shape: [solid.pos[0], solid.pos[1], solid.pos[2], shape_id],
                 ext_friction: [ext_vec[0], ext_vec[1], ext_vec[2], 0.45],
+                vel_pad: [0.0; 4],
             });
         }
     }
@@ -145,10 +360,15 @@ pub fn build_mpm_world_with_assets(
     let mut entity_to_instance: HashMap<EntityId, u32> = HashMap::new();
     let mut mpm_entity_ids: HashSet<EntityId> = HashSet::new();
     let mut static_rest_models: HashMap<EntityId, Mat4> = HashMap::new();
+    let mut skinned_entity_ids: HashSet<EntityId> = HashSet::new();
+    let mut skinned_bindings: Vec<SkinnedSplatBinding> = Vec::new();
+    let mut terrain_trail_bindings: Vec<TerrainTrailBinding> = Vec::new();
+    let mut terrain_field: Option<MpmTerrainField> = None;
 
     let mut mpm_sdf_entities: Vec<(EntityId, ProceduralSdfComp, MpmBodyComp)> = Vec::new();
     let mut mpm_emitter_entities: Vec<(EntityId, ParticleVolumeComp, MpmBodyComp)> = Vec::new();
     let mut mpm_external_entities: Vec<(EntityId, MpmBodyComp)> = Vec::new();
+    let mut terrain_entities: Vec<EntityId> = Vec::new();
 
     for &id in world.entity_ids() {
         if !world.is_effective_active(id) {
@@ -196,26 +416,68 @@ pub fn build_mpm_world_with_assets(
             continue;
         }
 
+        // Defer static heightfield TerrainComp to Step 7 (tail of `splats`) so runtime Play-mode
+        // craters can grow/shrink cliff splats without shifting any MPM particle `splat_idx`!
+        if world.ecs.get::<&TerrainComp>(e).is_ok() {
+            terrain_entities.push(id);
+            continue;
+        }
+
         // Static non-MPM entity (standalone SDF, CsgGroupComp, static ParticleVolume, or static external .ply/.splat)
         if let Some((aid, model, ext_mat, is_external)) =
             resolve_entity_local_asset(world, id, asset_server, res)
         {
             if let Some(asset) = asset_server.get(aid) {
                 if !asset.splats.is_empty() {
+                    let skinned_rig = world
+                        .ecs
+                        .get::<&SkeletonComp>(e)
+                        .ok()
+                        .filter(|sk| sk.skinned && !sk.rig.bones.is_empty())
+                        .map(|sk| sk.rig.clone());
                     let inst_idx = instances.len() as u32;
-                    instances.push(GpuInstance::identity_live(id.0));
                     entity_to_instance.insert(id, inst_idx);
                     static_rest_models.insert(id, model);
-                    let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
-                    for ls in &asset.splats {
-                        let mut s = if is_identity { *ls } else { ls.transformed(model) };
-                        if is_external {
-                            if let Some(ref m) = ext_mat {
-                                apply_pixel_material_to_external_splat(&mut s, m);
+                    if let Some(rig) = skinned_rig {
+                        // Continuous GPU-skinned entity: keep rest splats in entity-local space so
+                        // `GpuSplatSkinner` applies `skin_matrices` cleanly while `GpuInstance.model`
+                        // handles root world transform!
+                        instances.push(GpuInstance::from_transform(id.0, model, true));
+                        skinned_entity_ids.insert(id);
+                        let splat_offset = splats.len() as u32;
+                        let mut local_pts = Vec::with_capacity(asset.splats.len());
+                        for ls in &asset.splats {
+                            let mut s = *ls;
+                            if is_external {
+                                if let Some(ref m) = ext_mat {
+                                    apply_pixel_material_to_external_splat(&mut s, m);
+                                }
                             }
+                            local_pts.push(s.position());
+                            splats.push(s);
+                            splat_instance_ids.push(inst_idx);
                         }
-                        splats.push(s);
-                        splat_instance_ids.push(inst_idx);
+                        let weights = rig.compute_skin_weights_batch(&local_pts);
+                        skinned_bindings.push(SkinnedSplatBinding {
+                            entity_id: id,
+                            splat_offset,
+                            splat_count: asset.splats.len() as u32,
+                            bone_count: rig.bones.len() as u32,
+                            weights,
+                        });
+                    } else {
+                        instances.push(GpuInstance::identity_live(id.0));
+                        let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+                        for ls in &asset.splats {
+                            let mut s = if is_identity { *ls } else { ls.transformed(model) };
+                            if is_external {
+                                if let Some(ref m) = ext_mat {
+                                    apply_pixel_material_to_external_splat(&mut s, m);
+                                }
+                            }
+                            splats.push(s);
+                            splat_instance_ids.push(inst_idx);
+                        }
                     }
                 }
             }
@@ -646,6 +908,58 @@ pub fn build_mpm_world_with_assets(
         }
     }
 
+    // 7. Tail-packed static heightfield `TerrainComp` entities (strictly after all MPM particles!)
+    let terrain_tail_splat_offset = splats.len() as u32;
+    for id in terrain_entities {
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        if let Some(resolved) = resolve_entity_terrain_chunks(world, id, asset_server, false) {
+            let inst_idx = instances.len() as u32;
+            instances.push(GpuInstance::identity_live(id.0));
+            entity_to_instance.insert(id, inst_idx);
+            static_rest_models.insert(id, resolved.model);
+            let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let splat_offset = splats.len() as u32;
+            let mut reactions: Vec<u8> = Vec::new();
+            for &aid in &resolved.chunk_asset_ids {
+                if let Some(asset) = asset_server.get(aid) {
+                    for (i, ls) in asset.splats.iter().enumerate() {
+                        let s = if is_identity {
+                            *ls
+                        } else {
+                            ls.transformed(resolved.model)
+                        };
+                        splats.push(s);
+                        splat_instance_ids.push(inst_idx);
+                        if resolved.trails_enabled {
+                            reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
+                        }
+                    }
+                }
+            }
+            let splat_count = (splats.len() as u32).saturating_sub(splat_offset);
+            if resolved.trails_enabled && splat_count > 0 {
+                terrain_trail_bindings.push(TerrainTrailBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    reactions,
+                    model: resolved.model,
+                    is_world_space: true,
+                    ripple_speed: resolved.ripple_speed,
+                    print_depth: resolved.print_depth,
+                    press_displacement: resolved.press_displacement,
+                });
+            }
+            if terrain_field.is_none() {
+                if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
+                    terrain_field = Some(extract_mpm_terrain_field(&tc, resolved.model));
+                }
+            }
+        }
+    }
+
     if instances.is_empty() {
         instances.push(GpuInstance::identity_live(0));
     }
@@ -685,11 +999,14 @@ pub fn build_mpm_world_with_assets(
             // (preserving per-splat opacity variation); keep `override_meta` enabled for procedural
             // entities (SDF, ParticleVolume, Cloth) so live Footprint/Ramp/Outline/Opacity edits take effect
             // without invalidating AssetServer's procedural cache!
-            let is_external = world
+            let preserve_per_splat_meta = world
                 .hecs_entity(eid)
-                .map(|e| world.ecs.get::<&SplatAssetRefComp>(e).is_ok())
+                .map(|e| {
+                    world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+                        || world.ecs.get::<&TerrainComp>(e).is_ok()
+                })
                 .unwrap_or(false);
-            if is_external {
+            if preserve_per_splat_meta {
                 m.packed_ext[2] &= 0xFFFF;
             }
             materials.push(m);
@@ -697,7 +1014,23 @@ pub fn build_mpm_world_with_assets(
         }
     }
 
-    let (bmin, bmax) = compute_bounds(&splats);
+    let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
+    for (s, &inst_idx) in splats.iter().zip(splat_instance_ids.iter()) {
+        let mut p = s.position();
+        if let Some(inst) = instances.get(inst_idx as usize) {
+            if !inst.is_world_space_live() {
+                let m = Mat4::from_cols_array_2d(&inst.model);
+                p = m.transform_point3(p);
+            }
+        }
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    if !bmin.is_finite() || !bmax.is_finite() {
+        let (fb_min, fb_max) = compute_bounds(&splats);
+        bmin = fb_min;
+        bmax = fb_max;
+    }
     let mut wb = WorldBuffer::from_splats(world.meta.name.clone(), splats);
     wb.bounds_min = bmin;
     wb.bounds_max = bmax;
@@ -714,8 +1047,21 @@ pub fn build_mpm_world_with_assets(
         rigid_rest_offset,
     } = pb;
 
+    let floor_y = terrain_field
+        .as_ref()
+        .map(|tf| (tf.min_y - 2.0).min(-1.0))
+        .unwrap_or(0.0);
+
     let (domain_min, domain_size) = if pos_mass.is_empty() {
-        ([-4.0, -1.2, -4.0], 8.0)
+        if let Some(ref tf) = terrain_field {
+            let size = tf.size_x.max(tf.size_z).clamp(8.0, 22.0);
+            (
+                [tf.min_x, (tf.min_y - 2.2).min(-1.5), tf.min_z],
+                size,
+            )
+        } else {
+            ([-4.0, -1.2, -4.0], 8.0)
+        }
     } else {
         let mut pmin = Vec3::splat(f32::INFINITY);
         let mut pmax = Vec3::splat(f32::NEG_INFINITY);
@@ -724,7 +1070,26 @@ pub fn build_mpm_world_with_assets(
             pmin = pmin.min(p);
             pmax = pmax.max(p);
         }
-        let min_y = (pmin.y - 1.2).min(-1.2);
+        let mut min_y = (pmin.y - 1.2).min(-1.2);
+        if let Some(ref tf) = terrain_field {
+            min_y = min_y.min(tf.min_y - 2.2);
+            // Expand horizontal MPM domain to cover the valley beneath the MPM particles
+            // (capped to +-10m around particle center so 64^3 grid dx stays crisp).
+            let p_center = (pmin + pmax) * 0.5;
+            let tx0 = tf.min_x.max(p_center.x - 10.0);
+            let tx1 = (tf.min_x + tf.size_x).min(p_center.x + 10.0);
+            let tz0 = tf.min_z.max(p_center.z - 10.0);
+            let tz1 = (tf.min_z + tf.size_z).min(p_center.z + 10.0);
+            if tx1 > tx0 {
+                pmin.x = pmin.x.min(tx0);
+                pmax.x = pmax.x.max(tx1);
+            }
+            if tz1 > tz0 {
+                pmin.z = pmin.z.min(tz0);
+                pmax.z = pmax.z.max(tz1);
+            }
+            pmax.y = pmax.y.max(tf.max_y + 1.0);
+        }
         let span = (pmax - pmin).max_element().max(pmax.y - min_y);
         let size = (span + 3.0).max(8.0);
         let center = (pmin + pmax) * 0.5;
@@ -738,6 +1103,11 @@ pub fn build_mpm_world_with_assets(
         entity_to_instance,
         mpm_entity_ids,
         static_rest_models,
+        skinned_entity_ids,
+        skinned_bindings,
+        terrain_trail_bindings,
+        terrain_field,
+        terrain_tail_splat_offset,
         materials,
         pos_mass,
         vel_jp,
@@ -752,7 +1122,7 @@ pub fn build_mpm_world_with_assets(
         colliders,
         domain_min,
         domain_size,
-        floor_y: 0.0,
+        floor_y,
     }
 }
 
@@ -970,5 +1340,50 @@ mod tests {
         assert_eq!((mat_gpu.packed_ext[1] >> 20) & 0xF, 6);
         assert_eq!(mat_gpu.packed_ext[2] & 0xFFFF, 12);
         assert!((mat_gpu.base_color_opacity[3] - 0.6).abs() < 1e-4);
+    }
+
+    #[test]
+    fn extract_mpm_terrain_field_rotates_heights_and_flow_into_world_space() {
+        use engine_terrain::{TerrainComp, TerrainGenConfig};
+
+        let mut tc = TerrainComp::new(TerrainGenConfig {
+            grid_x: 17,
+            grid_z: 17,
+            chunk_size: 16,
+            cell_size: 0.25,
+            amplitude: 0.0,
+            terrace_steps: None,
+            water_level: Some(1.0),
+            ..Default::default()
+        });
+        tc.scatter_rules.clear();
+        // Local slope rises along +X (`h = 0.5 * x`), local flow points along +X (`[2.0, 0.0]`)
+        for iz in 0..17u32 {
+            for ix in 0..17u32 {
+                let x = -2.0 + ix as f32 * 0.25;
+                let flat = iz * 17 + ix;
+                tc.height_deltas.insert(flat, 0.5 * x);
+                tc.flow_overrides.insert(flat, [2.0, 0.0]);
+            }
+        }
+        tc.reset_runtime_state();
+
+        // Rotate +90 deg around Y: local +X -> world -Z!
+        let rot_y90 = Mat4::from_rotation_y(std::f32::consts::FRAC_PI_2);
+        let field = extract_mpm_terrain_field(&tc, rot_y90);
+        // Sample near world (0, -1.5) -> should be higher than world (0, +1.5)!
+        let idx_neg_z = 2 * field.grid_x as usize + (field.grid_x as usize / 2);
+        let idx_pos_z = (field.grid_z as usize - 3) * field.grid_x as usize + (field.grid_x as usize / 2);
+        let h_neg_z = field.height_normal_rgba[idx_neg_z][0];
+        let h_pos_z = field.height_normal_rgba[idx_pos_z][0];
+        assert!(
+            h_neg_z > h_pos_z + 0.5,
+            "Rotated terrain field must rise along world -Z: h(-z)={h_neg_z:.3}, h(+z)={h_pos_z:.3}"
+        );
+        let mid_flow = field.flow_rgba[(field.grid_z as usize / 2) * field.grid_x as usize + (field.grid_x as usize / 2)];
+        assert!(
+            mid_flow[1] < -1.5 && mid_flow[0].abs() < 0.2,
+            "Rotated local +X flow must point along world -Z, got {mid_flow:?}"
+        );
     }
 }

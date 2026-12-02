@@ -1,3 +1,4 @@
+use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
@@ -8,6 +9,7 @@ use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_scene::scene_doc::SceneDoc;
+use engine_terrain::{TerrainBrushOp, TerrainGenConfig, TerrainSpline, TrailChannel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -276,6 +278,61 @@ pub enum EngineCommand {
         #[serde(default)]
         module: Option<String>,
     },
+    AnimPlay {
+        entity: EntityId,
+        clip_or_state: String,
+        #[serde(default)]
+        crossfade: f32,
+    },
+    AnimPlayLayer {
+        entity: EntityId,
+        layer_name: String,
+        clip_name: String,
+        #[serde(default)]
+        mask: Option<BoneMask>,
+        #[serde(default)]
+        mode: Option<LayerBlendMode>,
+        #[serde(default)]
+        blend_in: f32,
+        #[serde(default)]
+        blend_out: f32,
+        #[serde(default)]
+        looping: bool,
+    },
+    AnimSetParam {
+        entity: EntityId,
+        param: String,
+        value: AnimParamValue,
+    },
+    AnimScrub {
+        entity: EntityId,
+        #[serde(default)]
+        clip_or_state: Option<String>,
+        time: f32,
+    },
+    TerrainGenerate {
+        entity: EntityId,
+        config: TerrainGenConfig,
+    },
+    TerrainBrushStroke {
+        entity: EntityId,
+        op: TerrainBrushOp,
+    },
+    TerrainAddSpline {
+        entity: EntityId,
+        spline: TerrainSpline,
+    },
+    TerrainReclassifyBiomes {
+        entity: EntityId,
+    },
+    TerrainAddTrail {
+        pos_xz: [f32; 2],
+        channel: TrailChannel,
+        #[serde(default = "default_trail_radius")]
+        radius: f32,
+        #[serde(default = "default_trail_strength")]
+        strength: f32,
+    },
     Undo { steps: usize },
     Redo { steps: usize },
     Checkpoint { name: String },
@@ -300,10 +357,25 @@ pub enum EngineQuery {
     SchemaDump { target: String },
     RuntimeMetrics,
     GasInspect { entity: EntityId },
+    AnimInspect { entity: EntityId },
+    TerrainInspect { entity: EntityId },
+    TerrainSample {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        x: f32,
+        z: f32,
+    },
     ScriptLogs {
         #[serde(default)]
         limit: Option<usize>,
     },
+}
+
+fn default_trail_radius() -> f32 {
+    0.45
+}
+fn default_trail_strength() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

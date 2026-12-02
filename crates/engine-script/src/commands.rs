@@ -1,6 +1,8 @@
+use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_ecs::components::{EntityId, Transform};
 use engine_ecs::world::EntityBlueprint;
 use engine_gas::{GameplayCueEvent, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_terrain::TrailChannel;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -95,6 +97,59 @@ pub enum ScriptCommand {
     EmitGameplayCue {
         cue: GameplayCueEvent,
     },
+    AnimPlay {
+        entity: EntityId,
+        clip_or_state: String,
+        crossfade: f32,
+    },
+    AnimPlayLayer {
+        entity: EntityId,
+        layer_name: String,
+        clip_name: String,
+        mask: Option<BoneMask>,
+        mode: Option<LayerBlendMode>,
+        blend_in: f32,
+        blend_out: f32,
+        looping: bool,
+    },
+    AnimStopLayer {
+        entity: EntityId,
+        layer_name: String,
+    },
+    AnimSetParam {
+        entity: EntityId,
+        param: String,
+        value: AnimParamValue,
+    },
+    AnimSetIkTarget {
+        entity: EntityId,
+        ik_name: String,
+        target_world: [f32; 3],
+        weight: Option<f32>,
+        enabled: Option<bool>,
+    },
+    AnimSetQuantizeFps {
+        entity: EntityId,
+        fps: Option<f32>,
+    },
+    AnimSquashStretch {
+        entity: EntityId,
+        scale_y: f32,
+        duration: f32,
+    },
+    TerrainStampCrater {
+        x: f32,
+        z: f32,
+        radius: f32,
+        depth: f32,
+    },
+    TerrainAddTrail {
+        x: f32,
+        z: f32,
+        channel: TrailChannel,
+        radius: f32,
+        strength: f32,
+    },
 }
 
 /// Aggregated side-effects returned by `LuauRuntime::step_tick` for `EngineHost` reconciliation.
@@ -104,5 +159,7 @@ pub struct ScriptStepOutput {
     pub cues: Vec<GameplayCueEvent>,
     pub dirty_instances: Vec<EntityId>,
     pub structure_changed: bool,
+    pub terrain_craters: Vec<([f32; 2], f32, f32)>,
+    pub terrain_trails: Vec<([f32; 2], TrailChannel, f32, f32)>,
     pub logs: Vec<ScriptLogEntry>,
 }

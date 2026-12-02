@@ -7,6 +7,29 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+/// Save raw tightly packed RGBA8 pixels to a PNG file (creating parent directories as needed).
+pub fn save_rgba8_png(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .ok_or_else(|| "Image dimensions overflowed".to_string())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA8 buffer size mismatch: got {}, expected {expected}",
+            rgba.len()
+        ));
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {e}"))?;
+        }
+    }
+    let img = image::RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "Failed constructing RgbaImage".to_string())?;
+    img.save_with_format(path, image::ImageFormat::Png)
+        .map_err(|e| format!("Failed saving PNG {}: {e}", path.display()))
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DiffReport {
     pub width: u32,

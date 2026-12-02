@@ -1,5 +1,6 @@
 pub mod components_ui;
 
+use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_ecs::components::{AbilitySystemComp, EntityId, GlobalTransform};
@@ -25,6 +26,11 @@ pub struct InspectorViewportContext {
     pub active_in_hierarchy: bool,
     pub is_playing: bool,
     pub gas_snapshot: Option<GasInspectSnapshot>,
+    pub anim_snapshot: Option<AnimInspectSnapshot>,
+    /// Scene skeleton catalog `(entity_id, name, bone_and_socket_names)` for `BoneSocketInspector`.
+    pub skeleton_entities: Vec<(EntityId, String, Vec<String>)>,
+    /// Nearest ancestor entity with `SkeletonComp` for the currently selected entity (for `(Auto Ancestor)`).
+    pub ancestor_skeleton_id: Option<EntityId>,
 }
 
 impl Default for InspectorViewportContext {
@@ -37,6 +43,9 @@ impl Default for InspectorViewportContext {
             active_in_hierarchy: true,
             is_playing: false,
             gas_snapshot: None,
+            anim_snapshot: None,
+            skeleton_entities: Vec::new(),
+            ancestor_skeleton_id: None,
         }
     }
 }
@@ -150,6 +159,49 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|asc| asc.inspect_snapshot())
     });
+    let anim_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        let sk_ref = world.ecs.get::<&SkeletonComp>(e).ok();
+        world
+            .ecs
+            .get::<&AnimPlayerComp>(e)
+            .ok()
+            .map(|ap| ap.inspect_snapshot(sk_ref.as_deref()))
+    });
+    let mut skeleton_entities = Vec::new();
+    for &eid in world.entity_ids() {
+        if let Some(e) = world.hecs_entity(eid) {
+            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
+                let name = world
+                    .entity_summary(eid)
+                    .map(|s| s.name)
+                    .unwrap_or_else(|| format!("Skeleton_{}", eid.0));
+                let mut targets: Vec<String> =
+                    sk.rig.sockets.iter().map(|s| s.name.clone()).collect();
+                for b in &sk.rig.bones {
+                    if !targets.iter().any(|t| t == &b.name) {
+                        targets.push(b.name.clone());
+                    }
+                }
+                skeleton_entities.push((eid, name, targets));
+            }
+        }
+    }
+    let mut ancestor_skeleton_id = None;
+    let mut cursor = bp.parent;
+    for _ in 0..64 {
+        let Some(pid) = cursor else {
+            break;
+        };
+        if let Some(pe) = world.hecs_entity(pid) {
+            if world.ecs.get::<&SkeletonComp>(pe).is_ok() {
+                ancestor_skeleton_id = Some(pid);
+                break;
+            }
+            cursor = world.ecs.get::<&engine_ecs::components::Parent>(pe).ok().map(|p| p.0);
+        } else {
+            break;
+        }
+    }
     ui_state.viewport_ctx = InspectorViewportContext {
         editor_camera: editor_camera.clone(),
         preview_game_camera: *preview_game_camera,
@@ -158,6 +210,9 @@ pub fn draw_entity_inspector(
         active_in_hierarchy,
         is_playing,
         gas_snapshot,
+        anim_snapshot,
+        skeleton_entities,
+        ancestor_skeleton_id,
     };
     ui_state.pending_preview_game_camera = None;
     ui_state.pending_extra_commands.clear();

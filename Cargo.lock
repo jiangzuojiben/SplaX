@@ -633,6 +633,7 @@ name = "claw"
 version = "0.2.0"
 dependencies = [
  "clap",
+ "engine-anim",
  "engine-assets",
  "engine-command",
  "engine-core",
@@ -645,8 +646,10 @@ dependencies = [
  "engine-scene",
  "engine-script",
  "engine-splat",
+ "engine-terrain",
  "env_logger",
  "glam",
+ "image",
  "log",
  "serde",
  "serde_json",
@@ -992,6 +995,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
+name = "engine-anim"
+version = "0.2.0"
+dependencies = [
+ "glam",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-assets"
 version = "0.2.0"
 dependencies = [
@@ -1009,12 +1022,14 @@ dependencies = [
 name = "engine-command"
 version = "0.2.0"
 dependencies = [
+ "engine-anim",
  "engine-assets",
  "engine-core",
  "engine-ecs",
  "engine-gas",
  "engine-scene",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "schemars",
  "serde",
@@ -1036,9 +1051,11 @@ dependencies = [
 name = "engine-ecs"
 version = "0.2.0"
 dependencies = [
+ "engine-anim",
  "engine-core",
  "engine-gas",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "hecs",
  "schemars",
@@ -1053,6 +1070,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui_dock",
+ "engine-anim",
  "engine-assets",
  "engine-command",
  "engine-core",
@@ -1065,6 +1083,7 @@ dependencies = [
  "engine-scene",
  "engine-script",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "log",
  "rfd",
@@ -1087,6 +1106,7 @@ dependencies = [
  "bytemuck",
  "engine-core",
  "engine-splat",
+ "glam",
  "log",
  "pollster",
  "wgpu",
@@ -1097,12 +1117,14 @@ name = "engine-physics-mpm"
 version = "0.2.0"
 dependencies = [
  "bytemuck",
+ "engine-anim",
  "engine-assets",
  "engine-core",
  "engine-ecs",
  "engine-gpu",
  "engine-scene",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "log",
  "serde",
@@ -1132,7 +1154,9 @@ dependencies = [
 name = "engine-runtime"
 version = "0.2.0"
 dependencies = [
+ "bytemuck",
  "crossbeam-channel",
+ "engine-anim",
  "engine-assets",
  "engine-command",
  "engine-core",
@@ -1144,6 +1168,7 @@ dependencies = [
  "engine-scene",
  "engine-script",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "log",
  "serde",
@@ -1157,11 +1182,13 @@ dependencies = [
 name = "engine-scene"
 version = "0.2.0"
 dependencies = [
+ "engine-anim",
  "engine-assets",
  "engine-core",
  "engine-ecs",
  "engine-gas",
  "engine-splat",
+ "engine-terrain",
  "glam",
  "ron",
  "schemars",
@@ -1173,9 +1200,11 @@ dependencies = [
 name = "engine-script"
 version = "0.2.0"
 dependencies = [
+ "engine-anim",
  "engine-core",
  "engine-ecs",
  "engine-gas",
+ "engine-terrain",
  "glam",
  "mlua",
  "serde",
@@ -1188,6 +1217,19 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "engine-core",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-terrain"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-splat",
  "glam",
  "ron",
  "schemars",

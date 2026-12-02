@@ -76,6 +76,14 @@ pub struct EntityBlueprint {
     pub ability_system: Option<AbilitySystemComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub script: Option<ScriptComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub skeleton: Option<SkeletonComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anim_player: Option<AnimPlayerComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bone_socket: Option<BoneSocketComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terrain: Option<TerrainComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -108,6 +116,10 @@ impl Default for EntityBlueprint {
             camera: None,
             ability_system: None,
             script: None,
+            skeleton: None,
+            anim_player: None,
+            bone_socket: None,
+            terrain: None,
             components: Vec::new(),
         }
     }
@@ -138,6 +150,10 @@ pub struct EntityPatch {
     pub camera: Option<Option<CameraComp>>,
     pub ability_system: Option<Option<AbilitySystemComp>>,
     pub script: Option<Option<ScriptComp>>,
+    pub skeleton: Option<Option<SkeletonComp>>,
+    pub anim_player: Option<Option<AnimPlayerComp>>,
+    pub bone_socket: Option<Option<BoneSocketComp>>,
+    pub terrain: Option<Option<TerrainComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -281,6 +297,18 @@ impl GameWorld {
         if let Some(sc) = bp.script {
             let _ = self.ecs.insert_one(e, sc);
         }
+        if let Some(sk) = bp.skeleton {
+            let _ = self.ecs.insert_one(e, sk);
+        }
+        if let Some(ap) = bp.anim_player {
+            let _ = self.ecs.insert_one(e, ap);
+        }
+        if let Some(bs) = bp.bone_socket {
+            let _ = self.ecs.insert_one(e, bs);
+        }
+        if let Some(tc) = bp.terrain {
+            let _ = self.ecs.insert_one(e, tc);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -352,6 +380,28 @@ impl GameWorld {
         apply_opt_comp(&mut self.ecs, e, patch.camera);
         apply_opt_comp(&mut self.ecs, e, patch.ability_system);
         apply_opt_comp(&mut self.ecs, e, patch.script);
+        let patch_skeleton = patch.skeleton.map(|opt| {
+            opt.map(|mut sk| {
+                sk.reset_runtime();
+                sk
+            })
+        });
+        let patch_anim_player = patch.anim_player.map(|opt| {
+            opt.map(|mut ap| {
+                ap.reset_runtime();
+                ap
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_skeleton);
+        apply_opt_comp(&mut self.ecs, e, patch_anim_player);
+        apply_opt_comp(&mut self.ecs, e, patch.bone_socket);
+        let patch_terrain = patch.terrain.map(|opt| {
+            opt.map(|mut tc| {
+                tc.reset_runtime_state();
+                tc
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_terrain);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -389,6 +439,10 @@ impl GameWorld {
             .ok()
             .map(|c| (*c).clone());
         let script = self.ecs.get::<&ScriptComp>(e).ok().map(|c| (*c).clone());
+        let skeleton = self.ecs.get::<&SkeletonComp>(e).ok().map(|c| (*c).clone());
+        let anim_player = self.ecs.get::<&AnimPlayerComp>(e).ok().map(|c| (*c).clone());
+        let bone_socket = self.ecs.get::<&BoneSocketComp>(e).ok().map(|c| (*c).clone());
+        let terrain = self.ecs.get::<&TerrainComp>(e).ok().map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -414,6 +468,10 @@ impl GameWorld {
             camera,
             ability_system,
             script,
+            skeleton,
+            anim_player,
+            bone_socket,
+            terrain,
             components: Vec::new(),
         })
     }
@@ -482,9 +540,19 @@ impl GameWorld {
     }
 
     /// Exact lossless O(N) clone for Edit -> Play snapshotting.
+    /// Clears transient animation runtime caches so Edit-mode Timeline scrubbing never leaks into Play mode.
     pub fn clone_snapshot(&self) -> Self {
         let mut cloned = Self::new(self.meta.clone());
-        for bp in self.export_all_blueprints() {
+        for mut bp in self.export_all_blueprints() {
+            if let Some(ref mut sk) = bp.skeleton {
+                sk.reset_runtime();
+            }
+            if let Some(ref mut ap) = bp.anim_player {
+                ap.reset_runtime();
+            }
+            if let Some(ref mut tc) = bp.terrain {
+                tc.reset_runtime_state();
+            }
             cloned.spawn_blueprint_deferred(bp);
         }
         cloned.next_id = self.next_id;
@@ -552,6 +620,18 @@ impl GameWorld {
         }
         if bp.script.is_some() {
             components.push("Script".to_string());
+        }
+        if bp.skeleton.is_some() {
+            components.push("Skeleton".to_string());
+        }
+        if bp.anim_player.is_some() {
+            components.push("AnimPlayer".to_string());
+        }
+        if bp.bone_socket.is_some() {
+            components.push("BoneSocket".to_string());
+        }
+        if bp.terrain.is_some() {
+            components.push("Terrain".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -748,7 +828,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 17);
+        assert_eq!(COMPONENT_REGISTRY.len(), 21);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);
@@ -842,5 +922,151 @@ mod tests {
         let rt_asc = rt.ability_system.unwrap();
         assert!(rt_asc.active_effects.is_empty());
         assert!(rt_asc.active_abilities.is_empty());
+    }
+
+    #[test]
+    fn animation_components_snapshot_isolation_and_patch_reset() {
+        use engine_anim::{AnimClip, AnimPlayerComp, BoneDef, BoneTrack, Easing, Keyframe, SkeletonComp, SkeletonRig};
+
+        let mut edit_world = GameWorld::new(SceneMeta::default());
+        let rig = SkeletonRig {
+            name: "Puppet".into(),
+            bones: vec![BoneDef {
+                name: "Root".into(),
+                parent: None,
+                rest_pos: [0.0, 1.0, 0.0],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let clip = AnimClip {
+            name: "Idle".into(),
+            duration: 1.0,
+            looping: true,
+            quantize_fps: None,
+            tracks: vec![BoneTrack {
+                bone_name: "Root".into(),
+                keyframes: vec![
+                    Keyframe::pos(0.0, [0.0, 1.0, 0.0], Easing::Linear),
+                    Keyframe::pos(1.0, [0.0, 2.0, 0.0], Easing::Linear),
+                ],
+            }],
+            notifies: vec![],
+        };
+        let id = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "RiggedHero".into(),
+            skeleton: Some(SkeletonComp {
+                rig: rig.clone(),
+                ..Default::default()
+            }),
+            anim_player: Some(AnimPlayerComp {
+                clips: vec![clip],
+                default_clip: Some("Idle".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+
+        // Simulate Edit-mode Timeline scrubbing polluting runtime caches on edit_world
+        {
+            let e = edit_world.hecs_entity(id).unwrap();
+            let mut sk = edit_world.ecs.get::<&mut SkeletonComp>(e).unwrap();
+            let mut ap = edit_world.ecs.get::<&mut AnimPlayerComp>(e).unwrap();
+            ap.scrub_to(Some("Idle"), 0.5, &mut sk, Mat4::IDENTITY).unwrap();
+            assert!(ap.runtime_initialized);
+            assert!(sk.runtime_initialized);
+            assert!((ap.state_time - 0.5).abs() < 1e-5);
+        }
+
+        // Entering Play via clone_snapshot MUST reset animation runtime caches cleanly!
+        let play_world = edit_world.clone_snapshot();
+        let play_bp = play_world.export_blueprint(id).unwrap();
+        let play_sk = play_bp.skeleton.unwrap();
+        let play_ap = play_bp.anim_player.unwrap();
+        assert!(!play_sk.runtime_initialized);
+        assert!(play_sk.world_bones.is_empty());
+        assert!(!play_ap.runtime_initialized);
+        assert_eq!(play_ap.state_time, 0.0);
+
+        // Patching skeleton/anim_player via patch_entity MUST also clear stale runtime caches
+        let mut scrubbed_sk = edit_world.export_blueprint(id).unwrap().skeleton.unwrap();
+        assert!(scrubbed_sk.runtime_initialized);
+        scrubbed_sk.rig.bones.push(BoneDef {
+            name: "Head".into(),
+            parent: Some(0),
+            rest_pos: [0.0, 0.5, 0.0],
+            ..Default::default()
+        });
+        edit_world
+            .patch_entity(
+                id,
+                EntityPatch {
+                    skeleton: Some(Some(scrubbed_sk)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let patched_sk = edit_world.export_blueprint(id).unwrap().skeleton.unwrap();
+        assert!(!patched_sk.runtime_initialized);
+        assert!(patched_sk.world_bones.is_empty());
+    }
+
+    #[test]
+    fn terrain_component_snapshot_isolation_and_patch_reset() {
+        use engine_terrain::{TerrainTrailContact, TrailChannel};
+        let mut edit_world = GameWorld::new(SceneMeta::default());
+        let id = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "ValleyTerrain".into(),
+            terrain: Some(TerrainComp::default()),
+            ..Default::default()
+        });
+        assert!(
+            edit_world
+                .entity_summary(id)
+                .unwrap()
+                .components
+                .contains(&"Terrain".to_string())
+        );
+
+        // Mutate transient caches & trails on edit_world
+        {
+            let e = edit_world.hecs_entity(id).unwrap();
+            let mut tc = edit_world.ecs.get::<&mut TerrainComp>(e).unwrap();
+            tc.ensure_grid();
+            tc.add_trail_contact(TerrainTrailContact {
+                pos_xz: [0.2, -0.3],
+                radius: 0.4,
+                strength: 1.0,
+                channel: TrailChannel::Print,
+                age: 0.0,
+                duration: 4.0,
+            });
+            assert!(tc.cached_grid.is_some());
+            assert_eq!(tc.active_trails.len(), 1);
+        }
+
+        // clone_snapshot MUST clear transient grid/trails cleanly
+        let play_world = edit_world.clone_snapshot();
+        let play_tc = play_world.export_blueprint(id).unwrap().terrain.unwrap();
+        assert!(play_tc.cached_grid.is_none());
+        assert!(play_tc.active_trails.is_empty());
+
+        // patch_entity MUST also clear stale transient caches
+        let mut dirty_tc = edit_world.export_blueprint(id).unwrap().terrain.unwrap();
+        assert!(dirty_tc.cached_grid.is_some());
+        dirty_tc.config.seed = 999;
+        edit_world
+            .patch_entity(
+                id,
+                EntityPatch {
+                    terrain: Some(Some(dirty_tc)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let patched_tc = edit_world.export_blueprint(id).unwrap().terrain.unwrap();
+        assert!(patched_tc.cached_grid.is_none());
+        assert!(patched_tc.active_trails.is_empty());
+        assert_eq!(patched_tc.config.seed, 999);
     }
 }

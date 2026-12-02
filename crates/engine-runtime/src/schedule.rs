@@ -5,12 +5,13 @@ use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_physics_mpm::solver::MpmSolver;
 use serde::{Deserialize, Serialize};
 
-/// The 7 explicit, strictly ordered stages of CodeClaw Engine's frame & sync pipeline:
-/// `Command -> ScriptAndGas -> Hierarchy -> AssetSync -> InstanceSync -> Physics -> Render`.
+/// The 8 explicit, strictly ordered stages of CodeClaw Engine's frame & sync pipeline:
+/// `Command -> ScriptAndGas -> Animation -> Hierarchy -> AssetSync -> InstanceSync -> Physics -> Render`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScheduleStage {
     Command,
     ScriptAndGas,
+    Animation,
     Hierarchy,
     AssetSync,
     InstanceSync,
@@ -19,9 +20,10 @@ pub enum ScheduleStage {
 }
 
 impl ScheduleStage {
-    pub const ORDERED: [ScheduleStage; 7] = [
+    pub const ORDERED: [ScheduleStage; 8] = [
         ScheduleStage::Command,
         ScheduleStage::ScriptAndGas,
+        ScheduleStage::Animation,
         ScheduleStage::Hierarchy,
         ScheduleStage::AssetSync,
         ScheduleStage::InstanceSync,
@@ -35,6 +37,7 @@ impl ScheduleStage {
 pub struct ScheduleMetrics {
     pub command_runs: u64,
     pub script_gas_runs: u64,
+    pub animation_runs: u64,
     pub hierarchy_runs: u64,
     pub asset_sync_runs: u64,
     pub instance_sync_runs: u64,
@@ -42,7 +45,7 @@ pub struct ScheduleMetrics {
     pub render_runs: u64,
 }
 
-/// Unified 7-stage frame & reconciliation scheduler for `EngineHost`.
+/// Unified 8-stage frame & reconciliation scheduler for `EngineHost`.
 #[derive(Clone, Debug, Default)]
 pub struct EngineSchedule {
     pub metrics: ScheduleMetrics,
@@ -82,13 +85,24 @@ impl EngineSchedule {
                         SimControl::Pause => host.pause_play(),
                         SimControl::Stop | SimControl::Edit => {
                             host.stop_play();
-                            // Immediately restore Edit GPU visuals if Play scripts modified them, so any
-                            // subsequent Play/GAS hook in the same batch starts from clean Edit buffers!
+                            // Immediately restore Edit GPU visuals if Play scripts/animations modified them,
+                            // so any subsequent Play/GAS hook in the same batch starts from clean Edit buffers!
                             if host.state.dirty.full_asset_rebuild {
                                 host.state.dirty.full_asset_rebuild = false;
+                                host.pending_mpm_rest_instance_restore = false;
                                 host.sync_world_to_gpu(device, queue);
                                 self.metrics.asset_sync_runs =
                                     self.metrics.asset_sync_runs.saturating_add(1);
+                            } else if host.pending_mpm_rest_instance_restore {
+                                host.pending_mpm_rest_instance_restore = false;
+                                host.restore_mpm_rest_instances_o1(device, queue);
+                                self.metrics.instance_sync_runs =
+                                    self.metrics.instance_sync_runs.saturating_add(1);
+                            } else if host.state.dirty.needs_instance_sync() {
+                                host.state.dirty.clear();
+                                host.sync_instances_fast(device, queue);
+                                self.metrics.instance_sync_runs =
+                                    self.metrics.instance_sync_runs.saturating_add(1);
                             }
                         }
                     }
@@ -143,6 +157,64 @@ impl EngineSchedule {
                 RuntimeHook::ScriptReload { module } => host
                     .handle_script_reload(module.as_deref())
                     .map(Some),
+                RuntimeHook::AnimPlay {
+                    entity,
+                    clip_or_state,
+                    crossfade,
+                } => host
+                    .handle_anim_play(entity, &clip_or_state, crossfade)
+                    .map(Some),
+                RuntimeHook::AnimPlayLayer {
+                    entity,
+                    layer_name,
+                    clip_name,
+                    mask,
+                    mode,
+                    blend_in,
+                    blend_out,
+                    looping,
+                } => host
+                    .handle_anim_play_layer(
+                        entity,
+                        &layer_name,
+                        &clip_name,
+                        mask,
+                        mode,
+                        blend_in,
+                        blend_out,
+                        looping,
+                    )
+                    .map(Some),
+                RuntimeHook::AnimSetParam {
+                    entity,
+                    param,
+                    value,
+                } => host
+                    .handle_anim_set_param(entity, &param, value)
+                    .map(Some),
+                RuntimeHook::AnimScrub {
+                    entity,
+                    clip_or_state,
+                    time,
+                } => {
+                    let clean_t = if time.is_finite() { time.max(0.0) } else { 0.0 };
+                    host.scrub_entity_animation(
+                        device,
+                        queue,
+                        entity,
+                        clip_or_state.as_deref(),
+                        clean_t,
+                    )
+                    .map(|()| Some(format!("Scrubbed entity #{} to t={clean_t:.3}s", entity.0)))
+                }
+                RuntimeHook::TerrainAddTrail {
+                    pos_xz,
+                    channel,
+                    radius,
+                    strength,
+                } => host
+                    .inject_play_terrain_trail(pos_xz[0], pos_xz[1], channel, radius, strength)
+                    .map(Some),
             };
             match hook_res {
                 Ok(Some(msg)) => hook_status = Some(msg),
@@ -159,21 +231,32 @@ impl EngineSchedule {
             let hook_dirty = std::mem::take(&mut host.state.dirty);
             dirty.merge(&hook_dirty);
         }
+        if host.pending_mpm_rest_instance_restore && !dirty.needs_asset_sync() {
+            host.pending_mpm_rest_instance_restore = false;
+            host.restore_mpm_rest_instances_o1(device, queue);
+            self.metrics.instance_sync_runs = self.metrics.instance_sync_runs.saturating_add(1);
+        } else if dirty.needs_asset_sync() {
+            host.pending_mpm_rest_instance_restore = false;
+        }
         if dirty.is_empty() {
             return Ok(hook_status);
         }
 
-        // Stage 3: HierarchyStage — guarantee GlobalTransform & EffectiveActive propagation
+        // Stage 4: HierarchyStage — guarantee GlobalTransform & EffectiveActive propagation,
+        // and reconcile Edit-mode Skeleton/BoneSocket attachments before GPU sync.
         if dirty.flags.contains(DirtyFlags::TRANSFORMS)
             || dirty.full_asset_rebuild
             || dirty.needs_asset_sync()
             || dirty.needs_instance_sync()
         {
             host.state.world.rebuild_children_and_transforms();
+            if !host.mode.is_playing() && host.sync_edit_mode_skeleton_attachments() {
+                self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
+            }
             self.metrics.hierarchy_runs = self.metrics.hierarchy_runs.saturating_add(1);
         }
 
-        // Stage 4: AssetSyncStage — runs ONLY on structural/geometry/asset changes (or MPM topology edits)
+        // Stage 5: AssetSyncStage — runs ONLY on structural/geometry/asset changes (or MPM topology edits)
         let has_mpm = MpmSolver::world_has_mpm(&host.state.world);
         let run_asset_sync = dirty.needs_asset_sync()
             || (has_mpm && (dirty.physics_dirty || dirty.needs_instance_sync()))
@@ -183,7 +266,7 @@ impl EngineSchedule {
             host.sync_world_to_gpu(device, queue);
             self.metrics.asset_sync_runs = self.metrics.asset_sync_runs.saturating_add(1);
         } else if dirty.needs_instance_sync() {
-            // Stage 5: InstanceSyncStage — O(dirty_entities) 96B GPU instance updates (ZERO CPU bakes!)
+            // Stage 6: InstanceSyncStage — O(dirty_entities) 96B GPU instance updates (ZERO CPU bakes!)
             host.sync_instances_fast(device, queue);
             self.metrics.instance_sync_runs = self.metrics.instance_sync_runs.saturating_add(1);
         } else if dirty.flags.contains(DirtyFlags::TRANSFORMS) && host.mode.is_playing() {
@@ -217,7 +300,7 @@ impl EngineSchedule {
         Ok(hook_status)
     }
 
-    /// Execute Play-mode runtime stages (`ScriptAndGas -> Physics -> Render`) into the frame's shared `CommandEncoder`.
+    /// Execute Play-mode runtime stages (`ScriptAndGas -> Animation -> Physics -> Render`) into the frame's shared `CommandEncoder`.
     pub fn run_gpu_frame_stages(
         &mut self,
         host: &mut EngineHost,
@@ -227,24 +310,34 @@ impl EngineSchedule {
         output_view: &wgpu::TextureView,
     ) {
         // Ensure any pending dirty edits or runtime hooks are reconciled before stepping
-        if !host.state.dirty.is_empty() || !host.state.pending_runtime_hooks.is_empty() {
+        if !host.state.dirty.is_empty()
+            || !host.state.pending_runtime_hooks.is_empty()
+            || host.pending_mpm_rest_instance_restore
+        {
             let _ = self.run_sync_stages(host, device, queue, None);
         }
 
         // Stage 2: ScriptAndGasStage — advance Luau scripts, GAS Effects/Tags, & coroutine AbilityTasks
-        // Runs BEFORE PhysicsStage so ability impulses execute on GPU MPM in the exact same frame!
+        // Runs BEFORE Animation & Physics so ability triggers and impulses execute in the same frame!
         let script_ran = host.run_script_and_gas_ticks(device, queue);
         if script_ran {
             self.metrics.script_gas_runs = self.metrics.script_gas_runs.saturating_add(1);
         }
 
-        // Stage 6: PhysicsStage — unified WGSL MLS-MPM / Rigid / Cloth substeps
+        // Stage 3: AnimationStage — evaluate skeletal clips, state machines, IK/Springs, bound/socketed
+        // child transforms, MPM kinematic colliders, AnimNotifies, and GPU continuous splat skinning!
+        let anim_ran = host.run_animation_stage(device, queue, encoder);
+        if anim_ran {
+            self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
+        }
+
+        // Stage 7: PhysicsStage — unified WGSL MLS-MPM / Rigid / Cloth substeps
         let stepped = host.encode_physics_stage(device, queue, encoder);
         if stepped {
             self.metrics.physics_runs = self.metrics.physics_runs.saturating_add(1);
         }
 
-        // Stage 7: RenderStage — 4-pass WebGPU Pixel Gaussian Splat pipeline
+        // Stage 8: RenderStage — 4-pass WebGPU Pixel Gaussian Splat pipeline
         host.encode_render_stage(device, queue, encoder, output_view);
         self.metrics.render_runs = self.metrics.render_runs.saturating_add(1);
     }

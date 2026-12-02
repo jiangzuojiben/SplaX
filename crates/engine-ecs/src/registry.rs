@@ -24,6 +24,10 @@ pub enum ComponentKind {
     Camera,
     AbilitySystem,
     Script,
+    Skeleton,
+    AnimPlayer,
+    BoneSocket,
+    Terrain,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -58,6 +62,10 @@ pub enum ComponentData {
     Camera(CameraComp),
     AbilitySystem(AbilitySystemComp),
     Script(ScriptComp),
+    Skeleton(SkeletonComp),
+    AnimPlayer(AnimPlayerComp),
+    BoneSocket(BoneSocketComp),
+    Terrain(TerrainComp),
 }
 
 impl ComponentData {
@@ -80,6 +88,10 @@ impl ComponentData {
             ComponentData::Camera(_) => ComponentKind::Camera,
             ComponentData::AbilitySystem(_) => ComponentKind::AbilitySystem,
             ComponentData::Script(_) => ComponentKind::Script,
+            ComponentData::Skeleton(_) => ComponentKind::Skeleton,
+            ComponentData::AnimPlayer(_) => ComponentKind::AnimPlayer,
+            ComponentData::BoneSocket(_) => ComponentKind::BoneSocket,
+            ComponentData::Terrain(_) => ComponentKind::Terrain,
         }
     }
 
@@ -112,6 +124,10 @@ impl ComponentData {
                 ComponentData::AbilitySystem(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0))
             }
             ComponentKind::Script => ComponentData::Script(ScriptComp::default()),
+            ComponentKind::Skeleton => ComponentData::Skeleton(SkeletonComp::default()),
+            ComponentKind::AnimPlayer => ComponentData::AnimPlayer(AnimPlayerComp::default()),
+            ComponentKind::BoneSocket => ComponentData::BoneSocket(BoneSocketComp::default()),
+            ComponentKind::Terrain => ComponentData::Terrain(TerrainComp::default()),
         }
     }
 }
@@ -238,6 +254,34 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "📜",
         triggers_asset_rebuild: false,
     },
+    ComponentMeta {
+        kind: ComponentKind::Skeleton,
+        type_id: "skeleton",
+        display_name: "Skeleton Rig",
+        icon: "🦴",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::AnimPlayer,
+        type_id: "anim_player",
+        display_name: "Animation Player",
+        icon: "🎬",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::BoneSocket,
+        type_id: "bone_socket",
+        display_name: "Bone Socket",
+        icon: "📌",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::Terrain,
+        type_id: "terrain",
+        display_name: "Terrain",
+        icon: "🏔",
+        triggers_asset_rebuild: true,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -302,6 +346,18 @@ impl EntityBlueprint {
         if let Some(ref c) = self.script {
             out.push(ComponentData::Script(c.clone()));
         }
+        if let Some(ref c) = self.skeleton {
+            out.push(ComponentData::Skeleton(c.clone()));
+        }
+        if let Some(ref c) = self.anim_player {
+            out.push(ComponentData::AnimPlayer(c.clone()));
+        }
+        if let Some(ref c) = self.bone_socket {
+            out.push(ComponentData::BoneSocket(c.clone()));
+        }
+        if let Some(ref c) = self.terrain {
+            out.push(ComponentData::Terrain(c.clone()));
+        }
         out
     }
 
@@ -326,6 +382,10 @@ impl EntityBlueprint {
                 ComponentData::Camera(v) => self.camera = Some(v),
                 ComponentData::AbilitySystem(v) => self.ability_system = Some(v),
                 ComponentData::Script(v) => self.script = Some(v),
+                ComponentData::Skeleton(v) => self.skeleton = Some(v),
+                ComponentData::AnimPlayer(v) => self.anim_player = Some(v),
+                ComponentData::BoneSocket(v) => self.bone_socket = Some(v),
+                ComponentData::Terrain(v) => self.terrain = Some(v),
             }
         }
     }
@@ -353,6 +413,10 @@ impl EntityPatch {
             ComponentData::Camera(v) => p.camera = Some(Some(v)),
             ComponentData::AbilitySystem(v) => p.ability_system = Some(Some(v)),
             ComponentData::Script(v) => p.script = Some(Some(v)),
+            ComponentData::Skeleton(v) => p.skeleton = Some(Some(v)),
+            ComponentData::AnimPlayer(v) => p.anim_player = Some(Some(v)),
+            ComponentData::BoneSocket(v) => p.bone_socket = Some(Some(v)),
+            ComponentData::Terrain(v) => p.terrain = Some(Some(v)),
         }
         p
     }
@@ -378,6 +442,10 @@ impl EntityPatch {
             ComponentKind::Camera => p.camera = Some(None),
             ComponentKind::AbilitySystem => p.ability_system = Some(None),
             ComponentKind::Script => p.script = Some(None),
+            ComponentKind::Skeleton => p.skeleton = Some(None),
+            ComponentKind::AnimPlayer => p.anim_player = Some(None),
+            ComponentKind::BoneSocket => p.bone_socket = Some(None),
+            ComponentKind::Terrain => p.terrain = Some(None),
         }
         p
     }
