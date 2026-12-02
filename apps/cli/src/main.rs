@@ -4,13 +4,21 @@ use clap::{Parser, Subcommand, ValueEnum};
 use engine_anim::AnimParamValue;
 use engine_assets::asset_server::AssetServer;
 use engine_assets::loader::{load_asset_from_path, save_ink_raw_buffer};
+use engine_chemistry::{
+    ElementKind, EnvironmentFieldComp, render_heatmap_rgba8, step_environment_field,
+};
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch, SimControl,
 };
 use engine_command::schema::dump_schema;
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, SkeletonComp, TerrainComp,
+};
+use engine_pcg::{
+    PcgWorldRecipe, TEMP_MAX_C, TEMP_MIN_C, WhittakerBiomeKind, default_whittaker_palette,
+    hash_world_recipe, temp01_to_celsius,
 };
 use engine_terrain::{
     TerrainBrushKind, TerrainBrushOp, TerrainGenConfig, TerrainSpline, TerrainSplineKind,
@@ -236,6 +244,169 @@ enum Commands {
     Terrain {
         #[command(subcommand)]
         action: TerrainAction,
+    },
+    /// Deterministic PCG World Graph compiler: compile recipes, inspect zones, list Whittaker biomes & export recipes
+    Pcg {
+        #[command(subcommand)]
+        action: PcgAction,
+    },
+    /// Persistent Environment Field & Elemental Chemistry: inspect, sample, inject elements, step & export heatmap PNG
+    Chem {
+        #[command(subcommand)]
+        action: ChemAction,
+    },
+    /// Voxel-backed structural destruction: inspect integrity, carve spheres, detonate blasts & reset damage
+    Destruct {
+        #[command(subcommand)]
+        action: DestructAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PcgAction {
+    /// Compile a PcgWorldRecipe (LivingValley default or --recipe .ron/.json) into terrain, chemistry & landmarks
+    Compile {
+        /// Optional deterministic seed override (overrides recipe.seed if specified)
+        #[arg(long)]
+        seed: Option<u32>,
+        /// Optional path to a PcgWorldRecipe .ron or .json file (defaults to LivingValley)
+        #[arg(long)]
+        recipe: Option<PathBuf>,
+        /// Replace the entire current world instead of spawning into the active scene
+        #[arg(long, default_value_t = false)]
+        replace: bool,
+        /// Skip seeding an EnvironmentFieldComp from compiled biome chemistry seeds
+        #[arg(long, default_value_t = false)]
+        no_seed_chemistry: bool,
+    },
+    /// Inspect a PcgWorldComp entity (recipe hash, biome histogram, prop & climate summary)
+    Inspect {
+        /// Optional PcgWorldComp entity ID (auto-selects first PcgWorldComp if omitted)
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Print the 10 Whittaker biomes with temperature/moisture thresholds and chemistry seeds
+    Biomes,
+    /// Export the default LivingValley PcgWorldRecipe to a .ron (or .json) file
+    ExportRecipe {
+        #[arg(long)]
+        out: PathBuf,
+        /// Optional deterministic seed override
+        #[arg(long)]
+        seed: Option<u32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum ChemAction {
+    /// Inspect an EnvironmentFieldComp entity (grid dims, temp range, burn/char/wet/frost/charge counts)
+    Inspect {
+        /// Optional EnvironmentFieldComp entity ID (auto-selects first active field if omitted)
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Sample bilinearly interpolated chemistry state, updraft, wind & GAS status tags at world (x, z)
+    Sample {
+        #[arg(long, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        z: f32,
+        /// Optional EnvironmentFieldComp entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Inject an elemental impulse (`fire|water|oil|frost|electricity|wind|fuel|extinguish`) at world (x, z)
+    Inject {
+        /// Element: fire | water | oil | frost | electricity | wind | fuel | extinguish
+        #[arg(long)]
+        element: String,
+        #[arg(long, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        z: f32,
+        #[arg(long, default_value_t = 1.0)]
+        radius: f32,
+        #[arg(long, default_value_t = 1.0)]
+        strength: f32,
+        /// Optional EnvironmentFieldComp entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Persist mutation directly into Edit scene overrides instead of transient Play runtime
+        #[arg(long, default_value_t = false)]
+        edit_persistent: bool,
+    },
+    /// Advance the persistent cellular chemistry solver by N steps
+    Step {
+        #[arg(long, default_value_t = 1)]
+        steps: u32,
+        /// Fixed timestep in seconds (must be in (0, 1]; default 1/30 offline, 1/60 live)
+        #[arg(long)]
+        dt: Option<f32>,
+        /// Persist stepped chemistry state into Edit scene overrides instead of transient Play runtime
+        #[arg(long, default_value_t = false)]
+        edit_persistent: bool,
+    },
+    /// Export an RGBA8 diagnostic chemistry heatmap PNG (heat/fire/water/frost/charge/char visualization)
+    ExportHeatmap {
+        #[arg(long, alias = "out-png")]
+        out: PathBuf,
+        /// Optional EnvironmentFieldComp entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Optional number of chemistry simulation steps to run before exporting
+        #[arg(long, default_value_t = 0)]
+        steps: u32,
+        /// Optional timestep (seconds) used when `--steps > 0`
+        #[arg(long)]
+        dt: Option<f32>,
+    },
+}
+
+#[derive(Subcommand)]
+enum DestructAction {
+    /// Inspect a DestructibleVoxelComp entity (dims, solid counts, integrity, brick count, anchor policy)
+    Inspect {
+        #[arg(long)]
+        entity: u64,
+    },
+    /// Persistently carve a spherical cavity on a DestructibleVoxelComp entity at world (x, y, z)
+    Carve {
+        #[arg(long)]
+        entity: u64,
+        #[arg(long, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        y: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        z: f32,
+        #[arg(long, default_value_t = 0.6)]
+        radius: f32,
+        #[arg(long, default_value_t = 5.0)]
+        power: f32,
+    },
+    /// Detonate an explosive blast at world (x, y, z) affecting one or all active destructible entities
+    Blast {
+        #[arg(long, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        y: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        z: f32,
+        #[arg(long, default_value_t = 1.2)]
+        radius: f32,
+        #[arg(long, default_value_t = 5.0)]
+        power: f32,
+        /// Optional target entity ID (blasts all active DestructibleVoxelComp entities in radius if omitted)
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Persist damage directly into Edit scene instead of transient Play runtime
+        #[arg(long, default_value_t = false)]
+        edit_persistent: bool,
+    },
+    /// Reset all voxel damage on a DestructibleVoxelComp entity back to its pristine recipe
+    Reset {
+        #[arg(long)]
+        entity: u64,
     },
 }
 
@@ -1599,6 +1770,137 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     }),
                 )
                 .map_err(CliErr::from_rpc),
+        },
+        Commands::Pcg { action } => match action {
+            PcgAction::Compile {
+                seed,
+                recipe,
+                replace,
+                no_seed_chemistry,
+            } => {
+                let loaded_recipe = load_cli_pcg_recipe(recipe.as_deref(), *seed)?;
+                exec(EngineCommand::PcgCompileWorld {
+                    recipe: loaded_recipe,
+                    seed_chemistry: !*no_seed_chemistry,
+                    replace_world: *replace,
+                })
+            }
+            PcgAction::Inspect { entity } => query(EngineQuery::PcgInspect {
+                entity: entity.map(EntityId),
+            }),
+            PcgAction::Biomes => Ok(build_whittaker_biomes_json()),
+            PcgAction::ExportRecipe { out, seed } => export_cli_pcg_recipe(out, *seed),
+        },
+        Commands::Chem { action } => match action {
+            ChemAction::Inspect { entity } => query(EngineQuery::ChemistryInspect {
+                entity: entity.map(EntityId),
+            }),
+            ChemAction::Sample { x, z, entity } => {
+                validate_cli_xz_finite(*x, *z)?;
+                query(EngineQuery::ChemistrySample {
+                    entity: entity.map(EntityId),
+                    x: *x,
+                    z: *z,
+                })
+            }
+            ChemAction::Inject {
+                element,
+                x,
+                z,
+                radius,
+                strength,
+                entity,
+                edit_persistent,
+            } => {
+                let elem = parse_cli_element_kind(element)?;
+                validate_cli_xz_finite(*x, *z)?;
+                validate_cli_positive_pair(*radius, *strength, "--radius", "--strength")?;
+                exec(EngineCommand::ChemistryInject {
+                    entity: entity.map(EntityId),
+                    pos_xz: [*x, *z],
+                    radius: *radius,
+                    element: elem,
+                    strength: *strength,
+                    edit_persistent: *edit_persistent,
+                })
+            }
+            ChemAction::Step {
+                steps,
+                dt,
+                edit_persistent,
+            } => {
+                validate_cli_chem_step(*steps, *dt)?;
+                exec(EngineCommand::ChemistryStep {
+                    steps: *steps,
+                    dt: *dt,
+                    edit_persistent: *edit_persistent,
+                })
+            }
+            ChemAction::ExportHeatmap {
+                out,
+                entity,
+                steps,
+                dt,
+            } => {
+                if *steps > 0 {
+                    validate_cli_chem_step(*steps, *dt)?;
+                    let _ = exec(EngineCommand::ChemistryStep {
+                        steps: *steps,
+                        dt: *dt,
+                        edit_persistent: false,
+                    })?;
+                }
+                rpc.call(
+                    "engine.chem_export_heatmap",
+                    serde_json::json!({
+                        "entity": entity.map(EntityId),
+                        "out": out,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+        },
+        Commands::Destruct { action } => match action {
+            DestructAction::Inspect { entity } => query(EngineQuery::DestructInspect {
+                entity: EntityId(*entity),
+            }),
+            DestructAction::Carve {
+                entity,
+                x,
+                y,
+                z,
+                radius,
+                power,
+            } => {
+                validate_cli_xyz_radius_power(*x, *y, *z, *radius, *power)?;
+                exec(EngineCommand::DestructCarve {
+                    entity: EntityId(*entity),
+                    world_center: [*x, *y, *z],
+                    radius: *radius,
+                    power: *power,
+                })
+            }
+            DestructAction::Blast {
+                x,
+                y,
+                z,
+                radius,
+                power,
+                entity,
+                edit_persistent,
+            } => {
+                validate_cli_xyz_radius_power(*x, *y, *z, *radius, *power)?;
+                exec(EngineCommand::DestructBlast {
+                    entity: entity.map(EntityId),
+                    world_center: [*x, *y, *z],
+                    radius: *radius,
+                    power: *power,
+                    edit_persistent: *edit_persistent,
+                })
+            }
+            DestructAction::Reset { entity } => exec(EngineCommand::DestructReset {
+                entity: EntityId(*entity),
+            }),
         },
         Commands::Asset { .. } => dispatch_offline(cli),
     }
@@ -3514,6 +3816,338 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }))
             }
         },
+
+        Commands::Pcg { action } => match action {
+            PcgAction::Compile {
+                seed,
+                recipe,
+                replace,
+                no_seed_chemistry,
+            } => {
+                let loaded_recipe = load_cli_pcg_recipe(recipe.as_deref(), *seed)?;
+                let replace_world = *replace || (cli.scene.is_none() && cli.preset.is_none());
+                let mut state = if replace_world {
+                    EngineState::new_default()
+                } else {
+                    load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?
+                };
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::PcgCompileWorld {
+                            recipe: loaded_recipe,
+                            seed_chemistry: !*no_seed_chemistry,
+                            replace_world,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::PcgInspect { entity: None })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "pcg": summary,
+                    "entity_count": state.world.entity_count(),
+                    "saved": saved,
+                }))
+            }
+            PcgAction::Inspect { entity } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::PcgInspect {
+                        entity: entity.map(EntityId),
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            PcgAction::Biomes => Ok(build_whittaker_biomes_json()),
+            PcgAction::ExportRecipe { out, seed } => export_cli_pcg_recipe(out, *seed),
+        },
+
+        Commands::Chem { action } => match action {
+            ChemAction::Inspect { entity } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let cid = ensure_offline_chemistry_seeded(&mut state.world, entity.map(EntityId))?;
+                bus.query_cpu(&state, EngineQuery::ChemistryInspect { entity: Some(cid) })
+                    .map_err(CliErr::not_found)
+            }
+            ChemAction::Sample { x, z, entity } => {
+                validate_cli_xz_finite(*x, *z)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let cid = ensure_offline_chemistry_seeded(&mut state.world, entity.map(EntityId))?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::ChemistrySample {
+                        entity: Some(cid),
+                        x: *x,
+                        z: *z,
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            ChemAction::Inject {
+                element,
+                x,
+                z,
+                radius,
+                strength,
+                entity,
+                edit_persistent: _,
+            } => {
+                let elem = parse_cli_element_kind(element)?;
+                validate_cli_xz_finite(*x, *z)?;
+                validate_cli_positive_pair(*radius, *strength, "--radius", "--strength")?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let cid = ensure_offline_chemistry_seeded(&mut state.world, entity.map(EntityId))?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::ChemistryInject {
+                            entity: Some(cid),
+                            pos_xz: [*x, *z],
+                            radius: *radius,
+                            element: elem,
+                            strength: *strength,
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::ChemistryInspect { entity: Some(cid) })
+                    .unwrap_or(serde_json::Value::Null);
+                let sample = bus
+                    .query_cpu(
+                        &state,
+                        EngineQuery::ChemistrySample {
+                            entity: Some(cid),
+                            x: *x,
+                            z: *z,
+                        },
+                    )
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "chemistry": summary,
+                    "sample": sample,
+                    "saved": saved,
+                }))
+            }
+            ChemAction::Step {
+                steps,
+                dt,
+                edit_persistent: _,
+            } => {
+                validate_cli_chem_step(*steps, *dt)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let cid = ensure_offline_chemistry_seeded(&mut state.world, None)?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::ChemistryStep {
+                            steps: *steps,
+                            dt: *dt,
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::ChemistryInspect { entity: Some(cid) })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "steps": steps,
+                    "dt": dt.unwrap_or(1.0 / 30.0),
+                    "chemistry": summary,
+                    "saved": saved,
+                }))
+            }
+            ChemAction::ExportHeatmap {
+                out,
+                entity,
+                steps,
+                dt,
+            } => {
+                if *steps > 0 {
+                    validate_cli_chem_step(*steps, *dt)?;
+                }
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let cid = ensure_offline_chemistry_seeded(&mut state.world, entity.map(EntityId))?;
+                let e = state
+                    .world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {} not found", cid.0)))?;
+                let (w, h, rgba, snap) = {
+                    let mut ef = state
+                        .world
+                        .ecs
+                        .get::<&mut EnvironmentFieldComp>(e)
+                        .map_err(|_| {
+                            CliErr::not_found(format!(
+                                "Entity {} has no EnvironmentFieldComp",
+                                cid.0
+                            ))
+                        })?;
+                    let grid = ef.ensure_grid();
+                    if *steps > 0 {
+                        let step_dt = dt.unwrap_or(1.0 / 30.0);
+                        for _ in 0..*steps {
+                            let _ = step_environment_field(grid, step_dt);
+                        }
+                    }
+                    let (w, h, rgba) = render_heatmap_rgba8(grid);
+                    let snap = ef.inspect_snapshot();
+                    (w, h, rgba, snap)
+                };
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                engine_render::observability::save_rgba8_png(out, w, h, &rgba)
+                    .map_err(CliErr::internal)?;
+                Ok(serde_json::json!({
+                    "output": out.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "active_burn_cells": snap.active_burn_cells,
+                    "charred_cells": snap.charred_cells,
+                    "wet_cells": snap.wet_cells,
+                    "frozen_cells": snap.frozen_cells,
+                    "charged_cells": snap.charged_cells,
+                }))
+            }
+        },
+
+        Commands::Destruct { action } => match action {
+            DestructAction::Inspect { entity } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::DestructInspect {
+                        entity: EntityId(*entity),
+                    },
+                )
+                .map_err(CliErr::not_found)
+            }
+            DestructAction::Carve {
+                entity,
+                x,
+                y,
+                z,
+                radius,
+                power,
+            } => {
+                validate_cli_xyz_radius_power(*x, *y, *z, *radius, *power)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::DestructCarve {
+                            entity: eid,
+                            world_center: [*x, *y, *z],
+                            radius: *radius,
+                            power: *power,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::DestructInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "destruct": summary,
+                    "saved": saved,
+                }))
+            }
+            DestructAction::Blast {
+                x,
+                y,
+                z,
+                radius,
+                power,
+                entity,
+                edit_persistent: _,
+            } => {
+                validate_cli_xyz_radius_power(*x, *y, *z, *radius, *power)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let target_eid = entity.map(EntityId);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::DestructBlast {
+                            entity: target_eid,
+                            world_center: [*x, *y, *z],
+                            radius: *radius,
+                            power: *power,
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = if let Some(eid) = target_eid {
+                    bus.query_cpu(&state, EngineQuery::DestructInspect { entity: eid })
+                        .unwrap_or(serde_json::Value::Null)
+                } else {
+                    let snaps: Vec<serde_json::Value> = state
+                        .world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .filter_map(|id| {
+                            let e = state.world.hecs_entity(id)?;
+                            let dv = state.world.ecs.get::<&DestructibleVoxelComp>(e).ok()?;
+                            Some(serde_json::json!({
+                                "entity": id.0,
+                                "snapshot": dv.inspect_snapshot(),
+                            }))
+                        })
+                        .collect();
+                    serde_json::Value::Array(snaps)
+                };
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "destruct": summary,
+                    "saved": saved,
+                }))
+            }
+            DestructAction::Reset { entity } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::DestructReset { entity: eid },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::DestructInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "destruct": summary,
+                    "saved": saved,
+                }))
+            }
+        },
     }
 }
 
@@ -4057,6 +4691,276 @@ fn parse_dither(s: &str) -> Option<DitherMode> {
     }
 }
 
+fn load_cli_pcg_recipe(recipe_path: Option<&Path>, seed: Option<u32>) -> Result<PcgWorldRecipe, CliErr> {
+    let mut recipe = if let Some(path) = recipe_path {
+        if !path.exists() {
+            return Err(CliErr::not_found(format!(
+                "PCG recipe file not found: {}",
+                path.display()
+            )));
+        }
+        let text = std::fs::read_to_string(path).map_err(|e| {
+            CliErr::internal(format!("Failed reading PCG recipe {}: {e}", path.display()))
+        })?;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ron")
+            .to_ascii_lowercase();
+        if ext == "json" {
+            serde_json::from_str::<PcgWorldRecipe>(&text)
+                .map_err(|e| CliErr::validation(format!("Invalid PCG recipe JSON: {e}")))?
+        } else {
+            ron::from_str::<PcgWorldRecipe>(&text)
+                .map_err(|e| CliErr::validation(format!("Invalid PCG recipe RON: {e}")))?
+        }
+    } else {
+        PcgWorldRecipe::living_valley_default()
+    };
+    if let Some(s) = seed {
+        recipe.seed = s;
+    }
+    Ok(recipe.sanitized())
+}
+
+fn export_cli_pcg_recipe(out: &Path, seed: Option<u32>) -> Result<serde_json::Value, CliErr> {
+    let mut recipe = PcgWorldRecipe::living_valley_default();
+    if let Some(s) = seed {
+        recipe.seed = s;
+    }
+    let recipe = recipe.sanitized();
+    if let Some(parent) = out.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let ext = out
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("ron")
+        .to_ascii_lowercase();
+    let body = if ext == "json" {
+        serde_json::to_string_pretty(&recipe).map_err(|e| CliErr::internal(e.to_string()))?
+    } else {
+        ron::ser::to_string_pretty(&recipe, ron::ser::PrettyConfig::default())
+            .map_err(|e| CliErr::internal(e.to_string()))?
+    };
+    std::fs::write(out, body)
+        .map_err(|e| CliErr::internal(format!("Failed writing PCG recipe {}: {e}", out.display())))?;
+    Ok(serde_json::json!({
+        "output": out.display().to_string(),
+        "recipe_name": recipe.name,
+        "seed": recipe.seed,
+        "grid_x": recipe.grid_x,
+        "grid_z": recipe.grid_z,
+        "node_count": recipe.nodes.len(),
+        "recipe_hash": hash_world_recipe(&recipe),
+    }))
+}
+
+fn build_whittaker_biomes_json() -> serde_json::Value {
+    let palette = default_whittaker_palette();
+    let entries: Vec<serde_json::Value> = palette
+        .into_iter()
+        .map(|spec| {
+            let (temp_range_01, moisture_range_01, rule) = match spec.kind {
+                WhittakerBiomeKind::AlpineSnow => (
+                    [0.0f32, 0.24f32],
+                    [0.0f32, 1.0f32],
+                    "temp < 0.24 (or steep cold cliff slope <= 46 deg & temp < 0.22)",
+                ),
+                WhittakerBiomeKind::BorealTaiga => (
+                    [0.24, 0.42],
+                    [0.35, 1.0],
+                    "0.24 <= temp < 0.42 and moisture >= 0.35",
+                ),
+                WhittakerBiomeKind::TemperateMeadow => (
+                    [0.42, 0.72],
+                    [0.28, 0.52],
+                    "0.42 <= temp < 0.72 and 0.28 <= moisture < 0.52",
+                ),
+                WhittakerBiomeKind::LushForest => (
+                    [0.42, 1.0],
+                    [0.48, 0.78],
+                    "temp >= 0.42 and moisture in [0.52,0.78) (temperate) or [0.48,0.75) (warm)",
+                ),
+                WhittakerBiomeKind::WetlandMarsh => (
+                    [0.30, 1.0],
+                    [0.75, 1.0],
+                    "moisture >= 0.78 (temperate / wet shoreline) or moisture >= 0.75 (warm)",
+                ),
+                WhittakerBiomeKind::AridSteppe => (
+                    [0.24, 1.0],
+                    [0.0, 0.35],
+                    "cool dry (temp < 0.42, m < 0.35), temperate dry (m < 0.28), or warm semi-arid (0.24 <= m < 0.48)",
+                ),
+                WhittakerBiomeKind::DesertDunes => (
+                    [0.72, 1.0],
+                    [0.0, 0.24],
+                    "temp >= 0.72 and moisture < 0.24",
+                ),
+                WhittakerBiomeKind::RockyCliff => (
+                    [0.0, 1.0],
+                    [0.0, 1.0],
+                    "slope > 38 deg (excluding snowy cliff faces)",
+                ),
+                WhittakerBiomeKind::RiverCanyon => (
+                    [0.0, 1.0],
+                    [0.0, 1.0],
+                    "active river flow or height < water_level - 0.04",
+                ),
+                WhittakerBiomeKind::ShoreSand => (
+                    [0.0, 1.0],
+                    [0.0, 0.78],
+                    "height <= water_level + 0.18 and slope <= 28 deg (non-marsh)",
+                ),
+            };
+            let temp_range_c = [
+                temp01_to_celsius(temp_range_01[0]),
+                temp01_to_celsius(temp_range_01[1]),
+            ];
+            serde_json::json!({
+                "id": spec.kind.index(),
+                "kind": spec.kind.as_str(),
+                "layer_name": spec.biome_layer.name,
+                "color_rgb": spec.biome_layer.color,
+                "color_alt_rgb": spec.color_alt,
+                "temp_range_01": temp_range_01,
+                "temp_range_c": temp_range_c,
+                "moisture_range_01": moisture_range_01,
+                "rule": rule,
+                "chemistry_seed": {
+                    "initial_fuel": spec.initial_fuel,
+                    "initial_moisture": spec.initial_moisture,
+                    "ambient_temp_c": spec.ambient_temp_c,
+                    "flammability": spec.flammability,
+                },
+                "max_slope_deg": spec.biome_layer.max_slope_deg,
+                "scatter_density_mult": spec.scatter_density_mult,
+                "trail_reaction": spec.biome_layer.trail_reaction,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "count": entries.len(),
+        "temp_bounds_c": [TEMP_MIN_C, TEMP_MAX_C],
+        "biomes": entries,
+    })
+}
+
+fn parse_cli_element_kind(raw: &str) -> Result<ElementKind, CliErr> {
+    ElementKind::from_name(raw).ok_or_else(|| {
+        CliErr::validation(format!(
+            "Unknown chemistry element '{raw}'. Expected: fire|water|oil|frost|electricity|wind|fuel|extinguish"
+        ))
+    })
+}
+
+fn validate_cli_xz_finite(x: f32, z: f32) -> Result<(), CliErr> {
+    if !x.is_finite() || !z.is_finite() {
+        return Err(CliErr::validation(format!(
+            "Coordinates --x and --z must be finite numbers (got x={x}, z={z})"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_cli_chem_step(steps: u32, dt: Option<f32>) -> Result<(), CliErr> {
+    if steps == 0 || steps > 2000 {
+        return Err(CliErr::validation(format!(
+            "--steps must be in 1..=2000 (got {steps})"
+        )));
+    }
+    if let Some(d) = dt {
+        if !d.is_finite() || d <= 0.0 || d > 1.0 {
+            return Err(CliErr::validation(format!(
+                "--dt must be finite in (0, 1] (got {d})"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cli_xyz_radius_power(
+    x: f32,
+    y: f32,
+    z: f32,
+    radius: f32,
+    power: f32,
+) -> Result<(), CliErr> {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return Err(CliErr::validation(format!(
+            "Coordinates --x, --y, --z must be finite (got [{x}, {y}, {z}])"
+        )));
+    }
+    validate_cli_positive_pair(radius, power, "--radius", "--power")
+}
+
+fn ensure_offline_chemistry_seeded(
+    world: &mut engine_ecs::world::GameWorld,
+    entity: Option<EntityId>,
+) -> Result<EntityId, CliErr> {
+    let cid = match entity {
+        Some(id) => id,
+        None => world
+            .entity_ids()
+            .iter()
+            .copied()
+            .find(|&id| {
+                world.is_effective_active(id)
+                    && world
+                        .hecs_entity(id)
+                        .map(|e| world.ecs.get::<&EnvironmentFieldComp>(e).is_ok())
+                        .unwrap_or(false)
+            })
+            .or_else(|| {
+                world.entity_ids().iter().copied().find(|&id| {
+                    world
+                        .hecs_entity(id)
+                        .map(|e| world.ecs.get::<&EnvironmentFieldComp>(e).is_ok())
+                        .unwrap_or(false)
+                })
+            })
+            .ok_or_else(|| CliErr::not_found("No EnvironmentFieldComp entity in scene"))?,
+    };
+    let e = world
+        .hecs_entity(cid)
+        .ok_or_else(|| CliErr::not_found(format!("Entity {} not found", cid.0)))?;
+    let (needs_grid, want_terrain_seed) = {
+        let ef = world.ecs.get::<&EnvironmentFieldComp>(e).map_err(|_| {
+            CliErr::not_found(format!("Entity {} has no EnvironmentFieldComp", cid.0))
+        })?;
+        (ef.runtime_grid.is_none(), ef.seed_from_scene_terrain)
+    };
+    if needs_grid {
+        let first_terrain = if want_terrain_seed {
+            world.entity_ids().iter().find_map(|&tid| {
+                if !world.is_effective_active(tid) {
+                    return None;
+                }
+                let te = world.hecs_entity(tid)?;
+                let tc = world.ecs.get::<&TerrainComp>(te).ok()?;
+                let g = world
+                    .ecs
+                    .get::<&GlobalTransform>(te)
+                    .map(|gt| gt.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                Some(((*tc).clone(), g))
+            })
+        } else {
+            None
+        };
+        if let Ok(mut ef) = world.ecs.get::<&mut EnvironmentFieldComp>(e) {
+            if let Some((tc, g)) = first_terrain {
+                ef.seed_from_terrain_with_overrides(&tc, g);
+            } else {
+                ef.ensure_grid();
+            }
+        }
+    }
+    Ok(cid)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4104,5 +5008,584 @@ mod tests {
         assert!(validate_sprite_sheet_dims(16, 16, 2048, 2048).is_err());
         assert!(validate_sprite_sheet_dims(256, 1, 2048, 2048).is_err());
         assert_eq!(validate_sprite_sheet_dims(4, 2, 256, 256).unwrap(), (1024, 512));
+    }
+
+    #[test]
+    fn clap_parses_pcg_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "compile",
+            "--seed",
+            "42",
+            "--recipe",
+            "valley.ron",
+            "--out",
+            "scene.ron",
+            "--replace",
+        ])
+        .expect("parse pcg compile");
+        assert_eq!(c1.out.as_deref(), Some(Path::new("scene.ron")));
+        match c1.command {
+            Commands::Pcg {
+                action:
+                    PcgAction::Compile {
+                        seed,
+                        recipe,
+                        replace,
+                        no_seed_chemistry,
+                    },
+            } => {
+                assert_eq!(seed, Some(42));
+                assert_eq!(recipe.as_deref(), Some(Path::new("valley.ron")));
+                assert!(replace);
+                assert!(!no_seed_chemistry);
+            }
+            _ => panic!("expected PcgAction::Compile"),
+        }
+
+        let c2 = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "inspect",
+            "--scene",
+            "valley.ron",
+            "--entity",
+            "7",
+        ])
+        .expect("parse pcg inspect");
+        assert_eq!(c2.scene.as_deref(), Some(Path::new("valley.ron")));
+        match c2.command {
+            Commands::Pcg {
+                action: PcgAction::Inspect { entity },
+            } => assert_eq!(entity, Some(7)),
+            _ => panic!("expected PcgAction::Inspect"),
+        }
+
+        let c3 = Cli::try_parse_from(["claw", "pcg", "biomes"]).expect("parse pcg biomes");
+        assert!(matches!(
+            c3.command,
+            Commands::Pcg {
+                action: PcgAction::Biomes
+            }
+        ));
+
+        let c4 = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "export-recipe",
+            "--out",
+            "living_valley.ron",
+            "--seed",
+            "999",
+        ])
+        .expect("parse pcg export-recipe");
+        match c4.command {
+            Commands::Pcg {
+                action: PcgAction::ExportRecipe { out, seed },
+            } => {
+                assert_eq!(out, PathBuf::from("living_valley.ron"));
+                assert_eq!(seed, Some(999));
+            }
+            _ => panic!("expected PcgAction::ExportRecipe"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_chem_subcommands() {
+        let c1 = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "inspect",
+            "--preset",
+            "living_valley",
+            "--entity",
+            "3",
+        ])
+        .expect("parse chem inspect");
+        assert_eq!(c1.preset.as_deref(), Some("living_valley"));
+        match c1.command {
+            Commands::Chem {
+                action: ChemAction::Inspect { entity },
+            } => assert_eq!(entity, Some(3)),
+            _ => panic!("expected ChemAction::Inspect"),
+        }
+
+        let c2 = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "sample",
+            "--x",
+            "-2.5",
+            "--z",
+            "-1.25",
+            "--entity",
+            "4",
+        ])
+        .expect("parse chem sample");
+        match c2.command {
+            Commands::Chem {
+                action: ChemAction::Sample { x, z, entity },
+            } => {
+                assert!((x - (-2.5)).abs() < 1e-6);
+                assert!((z - (-1.25)).abs() < 1e-6);
+                assert_eq!(entity, Some(4));
+            }
+            _ => panic!("expected ChemAction::Sample"),
+        }
+
+        let c3 = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "inject",
+            "--element",
+            "electricity",
+            "--x",
+            "-1.0",
+            "--z",
+            "2.0",
+            "--radius",
+            "1.75",
+            "--strength",
+            "1.5",
+            "--entity",
+            "4",
+            "--edit-persistent",
+            "--out",
+            "charged.ron",
+        ])
+        .expect("parse chem inject");
+        assert_eq!(c3.out.as_deref(), Some(Path::new("charged.ron")));
+        match c3.command {
+            Commands::Chem {
+                action:
+                    ChemAction::Inject {
+                        element,
+                        x,
+                        z,
+                        radius,
+                        strength,
+                        entity,
+                        edit_persistent,
+                    },
+            } => {
+                assert_eq!(element, "electricity");
+                assert!((x - (-1.0)).abs() < 1e-6);
+                assert!((z - 2.0).abs() < 1e-6);
+                assert!((radius - 1.75).abs() < 1e-6);
+                assert!((strength - 1.5).abs() < 1e-6);
+                assert_eq!(entity, Some(4));
+                assert!(edit_persistent);
+            }
+            _ => panic!("expected ChemAction::Inject"),
+        }
+
+        let c4 = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "step",
+            "--steps",
+            "30",
+            "--dt",
+            "0.033",
+            "--edit-persistent",
+        ])
+        .expect("parse chem step");
+        match c4.command {
+            Commands::Chem {
+                action:
+                    ChemAction::Step {
+                        steps,
+                        dt,
+                        edit_persistent,
+                    },
+            } => {
+                assert_eq!(steps, 30);
+                assert!((dt.unwrap() - 0.033).abs() < 1e-6);
+                assert!(edit_persistent);
+            }
+            _ => panic!("expected ChemAction::Step"),
+        }
+
+        let c5 = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "export-heatmap",
+            "--out",
+            "heat.png",
+            "--entity",
+            "4",
+            "--steps",
+            "12",
+            "--dt",
+            "0.05",
+        ])
+        .expect("parse chem export-heatmap");
+        match c5.command {
+            Commands::Chem {
+                action:
+                    ChemAction::ExportHeatmap {
+                        out,
+                        entity,
+                        steps,
+                        dt,
+                    },
+            } => {
+                assert_eq!(out, PathBuf::from("heat.png"));
+                assert_eq!(entity, Some(4));
+                assert_eq!(steps, 12);
+                assert!((dt.unwrap() - 0.05).abs() < 1e-6);
+            }
+            _ => panic!("expected ChemAction::ExportHeatmap"),
+        }
+    }
+
+    #[test]
+    fn clap_parses_destruct_subcommands() {
+        let c1 = Cli::try_parse_from(["claw", "destruct", "inspect", "--entity", "11"])
+            .expect("parse destruct inspect");
+        match c1.command {
+            Commands::Destruct {
+                action: DestructAction::Inspect { entity },
+            } => assert_eq!(entity, 11),
+            _ => panic!("expected DestructAction::Inspect"),
+        }
+
+        let c2 = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "carve",
+            "--entity",
+            "11",
+            "--x",
+            "-0.5",
+            "--y",
+            "1.25",
+            "--z",
+            "-3.0",
+            "--radius",
+            "0.9",
+            "--power",
+            "7.5",
+        ])
+        .expect("parse destruct carve");
+        match c2.command {
+            Commands::Destruct {
+                action:
+                    DestructAction::Carve {
+                        entity,
+                        x,
+                        y,
+                        z,
+                        radius,
+                        power,
+                    },
+            } => {
+                assert_eq!(entity, 11);
+                assert!((x - (-0.5)).abs() < 1e-6);
+                assert!((y - 1.25).abs() < 1e-6);
+                assert!((z - (-3.0)).abs() < 1e-6);
+                assert!((radius - 0.9).abs() < 1e-6);
+                assert!((power - 7.5).abs() < 1e-6);
+            }
+            _ => panic!("expected DestructAction::Carve"),
+        }
+
+        let c3 = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "blast",
+            "--x",
+            "0.0",
+            "--y",
+            "-1.0",
+            "--z",
+            "2.0",
+            "--radius",
+            "2.5",
+            "--power",
+            "9.0",
+            "--entity",
+            "12",
+            "--edit-persistent",
+        ])
+        .expect("parse destruct blast");
+        match c3.command {
+            Commands::Destruct {
+                action:
+                    DestructAction::Blast {
+                        x,
+                        y,
+                        z,
+                        radius,
+                        power,
+                        entity,
+                        edit_persistent,
+                    },
+            } => {
+                assert!((x - 0.0).abs() < 1e-6);
+                assert!((y - (-1.0)).abs() < 1e-6);
+                assert!((z - 2.0).abs() < 1e-6);
+                assert!((radius - 2.5).abs() < 1e-6);
+                assert!((power - 9.0).abs() < 1e-6);
+                assert_eq!(entity, Some(12));
+                assert!(edit_persistent);
+            }
+            _ => panic!("expected DestructAction::Blast"),
+        }
+
+        let c4 = Cli::try_parse_from(["claw", "destruct", "reset", "--entity", "11"])
+            .expect("parse destruct reset");
+        match c4.command {
+            Commands::Destruct {
+                action: DestructAction::Reset { entity },
+            } => assert_eq!(entity, 11),
+            _ => panic!("expected DestructAction::Reset"),
+        }
+    }
+
+    #[test]
+    fn element_string_parser_and_validators_cover_all_cases() {
+        let canonical = [
+            ("fire", ElementKind::Fire),
+            ("FIRE", ElementKind::Fire),
+            ("water", ElementKind::Water),
+            ("oil", ElementKind::Oil),
+            ("frost", ElementKind::Frost),
+            ("electricity", ElementKind::Electricity),
+            ("lightning", ElementKind::Electricity),
+            ("wind", ElementKind::Wind),
+            ("fuel", ElementKind::Fuel),
+            ("extinguish", ElementKind::Extinguish),
+            ("quench", ElementKind::Extinguish),
+        ];
+        for (input, expected) in canonical {
+            assert_eq!(
+                parse_cli_element_kind(input).unwrap(),
+                expected,
+                "failed parsing element '{input}'"
+            );
+        }
+        assert!(parse_cli_element_kind("").is_err());
+        assert!(parse_cli_element_kind("plasma").is_err());
+
+        // Validation guards
+        assert!(validate_cli_xz_finite(f32::NAN, 0.0).is_err());
+        assert!(validate_cli_xz_finite(0.0, f32::INFINITY).is_err());
+        assert!(validate_cli_xz_finite(-1.0, 2.5).is_ok());
+
+        assert!(validate_cli_chem_step(0, None).is_err());
+        assert!(validate_cli_chem_step(2001, None).is_err());
+        assert!(validate_cli_chem_step(10, Some(0.0)).is_err());
+        assert!(validate_cli_chem_step(10, Some(-0.1)).is_err());
+        assert!(validate_cli_chem_step(10, Some(f32::NAN)).is_err());
+        assert!(validate_cli_chem_step(10, Some(1.5)).is_err());
+        assert!(validate_cli_chem_step(10, Some(0.05)).is_ok());
+
+        assert!(validate_cli_xyz_radius_power(f32::NAN, 0.0, 0.0, 1.0, 5.0).is_err());
+        assert!(validate_cli_xyz_radius_power(0.0, 0.0, 0.0, 0.0, 5.0).is_err());
+        assert!(validate_cli_xyz_radius_power(0.0, 0.0, 0.0, 1.0, -1.0).is_err());
+        assert!(validate_cli_xyz_radius_power(1.0, 2.0, -3.0, 0.8, 5.0).is_ok());
+    }
+
+    #[test]
+    fn offline_pcg_chem_destruct_end_to_end_pipeline() {
+        let tmp = std::env::temp_dir().join(format!(
+            "claw_wave3_cli_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let recipe_path = tmp.join("recipe.ron");
+        let scene_path = tmp.join("compiled_scene.ron");
+        let heatmap_path = tmp.join("chem_heatmap.png");
+
+        // 1. pcg biomes returns all 10 Whittaker biomes
+        let biomes = build_whittaker_biomes_json();
+        assert_eq!(biomes["count"].as_u64(), Some(10));
+        assert_eq!(biomes["biomes"].as_array().unwrap().len(), 10);
+
+        // 2. pcg export-recipe -> pcg compile --recipe --seed --out
+        let export_cli = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "export-recipe",
+            "--out",
+            recipe_path.to_str().unwrap(),
+            "--seed",
+            "77",
+        ])
+        .unwrap();
+        let export_res = dispatch_offline(&export_cli).expect("export recipe");
+        assert_eq!(export_res["seed"].as_u64(), Some(77));
+        assert!(recipe_path.exists());
+
+        let compile_cli = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "compile",
+            "--seed",
+            "88",
+            "--recipe",
+            recipe_path.to_str().unwrap(),
+            "--out",
+            scene_path.to_str().unwrap(),
+            "--replace",
+        ])
+        .unwrap();
+        let compile_res = dispatch_offline(&compile_cli).expect("compile world");
+        assert_eq!(compile_res["pcg"]["seed"].as_u64(), Some(88));
+        assert!(scene_path.exists());
+
+        // 3. pcg inspect on compiled scene
+        let pcg_inspect_cli = Cli::try_parse_from([
+            "claw",
+            "pcg",
+            "inspect",
+            "--scene",
+            scene_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pcg_snap = dispatch_offline(&pcg_inspect_cli).expect("pcg inspect");
+        assert_eq!(pcg_snap["seed"].as_u64(), Some(88));
+
+        // 4. chem inject -> chem step -> chem sample -> chem export-heatmap
+        let inject_cli = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "inject",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+            "--element",
+            "fire",
+            "--x",
+            "0.0",
+            "--z",
+            "0.0",
+            "--radius",
+            "1.2",
+            "--strength",
+            "1.5",
+        ])
+        .unwrap();
+        let inject_res = dispatch_offline(&inject_cli).expect("chem inject");
+        assert!(inject_res["sample"]["cell"]["temperature"].as_f64().unwrap() > 100.0);
+
+        let step_cli = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "step",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+            "--steps",
+            "5",
+            "--dt",
+            "0.05",
+        ])
+        .unwrap();
+        let step_res = dispatch_offline(&step_cli).expect("chem step");
+        assert_eq!(step_res["steps"].as_u64(), Some(5));
+
+        let heat_cli = Cli::try_parse_from([
+            "claw",
+            "chem",
+            "export-heatmap",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--out",
+            heatmap_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let heat_res = dispatch_offline(&heat_cli).expect("chem export-heatmap");
+        assert!(heatmap_path.exists());
+        assert!(heat_res["width"].as_u64().unwrap() >= 8);
+
+        // 5. Find a destructible entity in the compiled scene and test inspect -> carve -> reset
+        let state = load_offline_state(Some(&scene_path), None).unwrap();
+        let destruct_id = state
+            .world
+            .entity_ids()
+            .iter()
+            .copied()
+            .find(|&id| {
+                state
+                    .world
+                    .hecs_entity(id)
+                    .map(|e| state.world.ecs.get::<&DestructibleVoxelComp>(e).is_ok())
+                    .unwrap_or(false)
+            })
+            .expect("compiled living valley should spawn destructible landmarks");
+        let destruct_pos = {
+            let e = state.world.hecs_entity(destruct_id).unwrap();
+            let g = state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|gt| gt.0)
+                .unwrap_or(glam::Mat4::IDENTITY);
+            g.transform_point3(glam::Vec3::new(0.0, 0.5, 0.0))
+        };
+
+        let id_str = destruct_id.0.to_string();
+        let dinsp_cli = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "inspect",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--entity",
+            &id_str,
+        ])
+        .unwrap();
+        let before = dispatch_offline(&dinsp_cli).expect("destruct inspect");
+        let initial_solids = before["current_solid_count"].as_u64().unwrap();
+        assert!(initial_solids > 0);
+
+        let carve_cli = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "carve",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+            "--entity",
+            &id_str,
+            "--x",
+            &destruct_pos.x.to_string(),
+            "--y",
+            &destruct_pos.y.to_string(),
+            "--z",
+            &destruct_pos.z.to_string(),
+            "--radius",
+            "1.2",
+            "--power",
+            "8.0",
+        ])
+        .unwrap();
+        let after_carve = dispatch_offline(&carve_cli).expect("destruct carve");
+        let carved_solids = after_carve["destruct"]["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert!(carved_solids < initial_solids);
+
+        let reset_cli = Cli::try_parse_from([
+            "claw",
+            "destruct",
+            "reset",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+            "--entity",
+            &id_str,
+        ])
+        .unwrap();
+        let after_reset = dispatch_offline(&reset_cli).expect("destruct reset");
+        assert_eq!(
+            after_reset["destruct"]["current_solid_count"].as_u64().unwrap(),
+            initial_solids
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
