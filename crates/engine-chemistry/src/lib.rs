@@ -579,4 +579,59 @@ mod tests {
         assert!(!sample_nan.in_bounds);
         assert!(sample_nan.cell.is_finite());
     }
+
+    #[test]
+    fn water_only_extinguish_reaches_zero_burn_and_enables_ecology_regrowth() {
+        let mut grid = EnvironmentFieldGrid::new(EnvironmentFieldConfig {
+            grid_x: 16,
+            grid_z: 16,
+            cell_size: 0.3,
+            base_wind_xz: [0.0, 0.0],
+            ecology_regrowth_rate: 0.12,
+            ..Default::default()
+        });
+        for c in &mut grid.cells {
+            c.fuel = 0.85;
+            c.moisture = 0.05;
+        }
+        // Ignite center and let it char
+        grid.inject(0.0, 0.0, 0.45, ElementKind::Fire, 1.0);
+        for _ in 0..45 {
+            let _ = step_environment_field(&mut grid, 0.05);
+        }
+        let burning_now = grid.sample_world(0.0, 0.0).cell;
+        assert!(burning_now.burn > 0.25 && burning_now.char_ash > 0.10);
+
+        // Extinguish strictly with ElementKind::Water (NO ElementKind::Extinguish!)
+        grid.inject(0.0, 0.0, 1.8, ElementKind::Water, 1.0);
+        let mut saw_steam = false;
+        for _ in 0..30 {
+            let out = step_environment_field(&mut grid, 0.05);
+            if out.events.iter().any(|e| e.kind == ChemistryEventKind::SteamBurst) {
+                saw_steam = true;
+            }
+        }
+        assert!(saw_steam, "Water quenching active fire must emit SteamBurst");
+        let after_quench = grid.sample_world(0.0, 0.0).cell;
+        assert_eq!(
+            after_quench.burn, 0.0,
+            "Water-only extinguish must reach exact 0.0 burn (no stuck dead-zone ember): {:?}",
+            after_quench
+        );
+
+        // Keep damp & step ecology regrowth — char must fade and fuel must regrow!
+        grid.inject(0.0, 0.0, 1.2, ElementKind::Water, 0.6);
+        let char_before = grid.sample_world(0.0, 0.0).cell.char_ash;
+        let fuel_before = grid.sample_world(0.0, 0.0).cell.fuel;
+        for _ in 0..80 {
+            let _ = step_environment_field(&mut grid, 0.10);
+        }
+        let regrown = grid.sample_world(0.0, 0.0).cell;
+        assert!(
+            regrown.char_ash < char_before - 0.05 && regrown.fuel > fuel_before + 0.05,
+            "K.ecology regrowth must activate after Water-only extinguish: before=({char_before:.3},{fuel_before:.3}) after=({:.3},{:.3})",
+            regrown.char_ash,
+            regrown.fuel
+        );
+    }
 }

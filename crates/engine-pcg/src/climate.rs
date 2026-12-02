@@ -93,12 +93,12 @@ pub struct ClimateField {
 impl ClimateField {
     #[inline]
     pub fn world_size_x(&self) -> f32 {
-        (self.grid_x.saturating_sub(1) as f32) * self.cell_size.max(MIN_CELL_SIZE)
+        (self.grid_x.saturating_sub(1) as f32) * sanitize_f32(self.cell_size, 0.16).max(MIN_CELL_SIZE)
     }
 
     #[inline]
     pub fn world_size_z(&self) -> f32 {
-        (self.grid_z.saturating_sub(1) as f32) * self.cell_size.max(MIN_CELL_SIZE)
+        (self.grid_z.saturating_sub(1) as f32) * sanitize_f32(self.cell_size, 0.16).max(MIN_CELL_SIZE)
     }
 
     #[inline]

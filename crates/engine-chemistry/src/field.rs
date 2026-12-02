@@ -1031,7 +1031,7 @@ pub struct EnvironmentFieldComp {
     #[serde(skip)]
     #[schemars(skip)]
     pub runtime_grid: Option<EnvironmentFieldGrid>,
-    #[serde(skip)]
+    #[serde(skip, default = "default_true")]
     #[schemars(skip)]
     pub dirty_texture: bool,
 }
@@ -1092,6 +1092,24 @@ impl EnvironmentFieldComp {
         self.runtime_grid
             .as_mut()
             .expect("environment field runtime grid materialized")
+    }
+
+    /// Seed `runtime_grid` from a scene `TerrainComp` while preserving any persisted `sparse_overrides`.
+    pub fn seed_from_terrain_with_overrides(
+        &mut self,
+        terrain: &TerrainComp,
+        terrain_global: Mat4,
+    ) {
+        let overrides = self.sparse_overrides.clone();
+        let grid = self.ensure_grid();
+        grid.seed_from_terrain(terrain, terrain_global);
+        let len = grid.cells.len();
+        for (idx, cell) in overrides {
+            if (idx as usize) < len {
+                grid.cells[idx as usize] = cell.sanitized();
+            }
+        }
+        self.dirty_texture = true;
     }
 
     /// Drop transient runtime grid & mark GPU texture dirty (called on Edit/Play rollback).

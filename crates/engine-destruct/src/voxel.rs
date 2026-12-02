@@ -656,6 +656,7 @@ impl VoxelVolume {
         let (bmin, bmax) = self.local_bounds();
 
         // Slab intersection with the volume's outer AABB.
+        const AXIS_EPS: f32 = 1e-9;
         let mut t_enter = f32::NEG_INFINITY;
         let mut t_exit = f32::INFINITY;
         let mut entry_normal = Vec3::Y;
@@ -665,7 +666,7 @@ impl VoxelVolume {
             let d_a = d[axis];
             let min_a = bmin[axis];
             let max_a = bmax[axis];
-            if d_a.abs() <= 1e-9 {
+            if d_a.abs() <= AXIS_EPS {
                 if o_a < min_a || o_a > max_a {
                     return None;
                 }
@@ -691,12 +692,12 @@ impl VoxelVolume {
             }
         }
 
-        if t_exit < 0.0 || t_enter > max_dist {
+        let t_start = t_enter.max(0.0);
+        if t_exit <= 0.0 || t_enter > max_dist || t_exit <= t_start {
             return None;
         }
 
         let vs = self.voxel_size;
-        let t_start = t_enter.max(0.0);
         let p_start = origin + d * t_start;
         let g = (p_start - bmin) / vs;
 
@@ -731,23 +732,23 @@ impl VoxelVolume {
             });
         }
 
-        let step_x = if d.x > 0.0 {
+        let step_x = if d.x > AXIS_EPS {
             1
-        } else if d.x < 0.0 {
+        } else if d.x < -AXIS_EPS {
             -1
         } else {
             0
         };
-        let step_y = if d.y > 0.0 {
+        let step_y = if d.y > AXIS_EPS {
             1
-        } else if d.y < 0.0 {
+        } else if d.y < -AXIS_EPS {
             -1
         } else {
             0
         };
-        let step_z = if d.z > 0.0 {
+        let step_z = if d.z > AXIS_EPS {
             1
-        } else if d.z < 0.0 {
+        } else if d.z < -AXIS_EPS {
             -1
         } else {
             0
@@ -973,21 +974,164 @@ impl DestructibleVoxelComp {
         self.cached_fingerprint = 0;
     }
 
-    /// Deterministic fingerprint of recipe, voxel size, anchor policy, and sparse overrides.
+    /// Zero-allocation deterministic fingerprint of recipe, voxel size, anchor policy, and sparse overrides.
     pub fn compute_fingerprint(&self) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        #[inline]
         fn mix_bytes(h: &mut u64, bytes: &[u8]) {
             for &b in bytes {
                 *h ^= b as u64;
                 *h = h.wrapping_mul(0x0000_0100_0000_01b3);
             }
         }
-        if let Ok(recipe_json) = serde_json::to_vec(&self.recipe) {
-            mix_bytes(&mut h, &recipe_json);
+        #[inline]
+        fn mix_u32(h: &mut u64, v: u32) {
+            mix_bytes(h, &v.to_le_bytes());
+        }
+        #[inline]
+        fn mix_f32(h: &mut u64, v: f32) {
+            let bits = if v.is_finite() { v.to_bits() } else { 0 };
+            mix_u32(h, bits);
+        }
+
+        match &self.recipe {
+            VoxelRecipe::Watchtower {
+                width,
+                height,
+                depth,
+            } => {
+                mix_bytes(&mut h, &[1]);
+                mix_u32(&mut h, *width);
+                mix_u32(&mut h, *height);
+                mix_u32(&mut h, *depth);
+            }
+            VoxelRecipe::WoodenBridge {
+                length,
+                width,
+                thickness,
+                pillar_height,
+            } => {
+                mix_bytes(&mut h, &[2]);
+                mix_u32(&mut h, *length);
+                mix_u32(&mut h, *width);
+                mix_u32(&mut h, *thickness);
+                mix_u32(&mut h, *pillar_height);
+            }
+            VoxelRecipe::StoneWall {
+                width,
+                height,
+                depth,
+                arch_opening,
+            } => {
+                mix_bytes(&mut h, &[3, u8::from(*arch_opening)]);
+                mix_u32(&mut h, *width);
+                mix_u32(&mut h, *height);
+                mix_u32(&mut h, *depth);
+            }
+            VoxelRecipe::CrateStack {
+                width,
+                height,
+                depth,
+            } => {
+                mix_bytes(&mut h, &[4]);
+                mix_u32(&mut h, *width);
+                mix_u32(&mut h, *height);
+                mix_u32(&mut h, *depth);
+            }
+            VoxelRecipe::OilBarrel { radius_vox, height } => {
+                mix_bytes(&mut h, &[5]);
+                mix_u32(&mut h, *radius_vox);
+                mix_u32(&mut h, *height);
+            }
+            VoxelRecipe::FromSdf {
+                shape,
+                dims,
+                material,
+            } => {
+                mix_bytes(&mut h, &[6, *material as u8]);
+                for d in dims {
+                    mix_u32(&mut h, *d);
+                }
+                match shape {
+                    engine_splat::sdf::SdfShape::Sphere { radius } => {
+                        mix_bytes(&mut h, &[1]);
+                        mix_f32(&mut h, *radius);
+                    }
+                    engine_splat::sdf::SdfShape::Box { half_extents } => {
+                        mix_bytes(&mut h, &[2]);
+                        for c in half_extents {
+                            mix_f32(&mut h, *c);
+                        }
+                    }
+                    engine_splat::sdf::SdfShape::RoundBox {
+                        half_extents,
+                        radius,
+                    } => {
+                        mix_bytes(&mut h, &[3]);
+                        for c in half_extents {
+                            mix_f32(&mut h, *c);
+                        }
+                        mix_f32(&mut h, *radius);
+                    }
+                    engine_splat::sdf::SdfShape::Ellipsoid { radii } => {
+                        mix_bytes(&mut h, &[4]);
+                        for c in radii {
+                            mix_f32(&mut h, *c);
+                        }
+                    }
+                    engine_splat::sdf::SdfShape::Cylinder {
+                        radius,
+                        half_height,
+                    } => {
+                        mix_bytes(&mut h, &[5]);
+                        mix_f32(&mut h, *radius);
+                        mix_f32(&mut h, *half_height);
+                    }
+                    engine_splat::sdf::SdfShape::Capsule {
+                        radius,
+                        half_height,
+                    } => {
+                        mix_bytes(&mut h, &[6]);
+                        mix_f32(&mut h, *radius);
+                        mix_f32(&mut h, *half_height);
+                    }
+                    engine_splat::sdf::SdfShape::Torus {
+                        major_radius,
+                        minor_radius,
+                    } => {
+                        mix_bytes(&mut h, &[7]);
+                        mix_f32(&mut h, *major_radius);
+                        mix_f32(&mut h, *minor_radius);
+                    }
+                    engine_splat::sdf::SdfShape::Cone { radius, height } => {
+                        mix_bytes(&mut h, &[8]);
+                        mix_f32(&mut h, *radius);
+                        mix_f32(&mut h, *height);
+                    }
+                }
+            }
+            VoxelRecipe::Custom { dims, cells } => {
+                mix_bytes(&mut h, &[7]);
+                for d in dims {
+                    mix_u32(&mut h, *d);
+                }
+                mix_bytes(&mut h, &(cells.len() as u64).to_le_bytes());
+                mix_bytes(&mut h, cells);
+            }
         }
         mix_bytes(&mut h, &sanitize_voxel_size(self.voxel_size).to_bits().to_le_bytes());
-        if let Ok(anchor_json) = serde_json::to_vec(&self.anchor_policy) {
-            mix_bytes(&mut h, &anchor_json);
+        match &self.anchor_policy {
+            AnchorPolicy::BottomLayer => mix_bytes(&mut h, &[1]),
+            AnchorPolicy::NoneFreeFloating => mix_bytes(&mut h, &[2]),
+            AnchorPolicy::ExplicitCoords { coords } => {
+                mix_bytes(&mut h, &[3]);
+                mix_bytes(&mut h, &(coords.len() as u64).to_le_bytes());
+                for c in coords {
+                    mix_u32(&mut h, c[0]);
+                    mix_u32(&mut h, c[1]);
+                    mix_u32(&mut h, c[2]);
+                }
+            }
         }
         mix_bytes(&mut h, &(self.sparse_overrides.len() as u64).to_le_bytes());
         for (&idx, &mat) in &self.sparse_overrides {

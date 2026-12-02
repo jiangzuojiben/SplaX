@@ -218,8 +218,9 @@ fn step_substep(
             }
 
             // Active combustion consumption & char accumulation
-            if c.burn > 0.01 {
-                if combustible > 0.001 && c.moisture < 0.45 {
+            let can_sustain_fire = combustible > 0.001 && c.moisture < 0.45;
+            if c.burn > 0.0 {
+                if can_sustain_fire && c.burn > 0.01 {
                     let oil_burn = c.oil.min(0.45 * c.burn * h);
                     c.oil = (c.oil - oil_burn).max(0.0);
 
@@ -245,8 +246,11 @@ fn step_substep(
                     }
                     c.moisture = (c.moisture - 0.35 * c.burn * h).max(0.0);
                 } else if c.moisture < 0.35 {
-                    // Fuel exhausted cleanly
+                    // Fuel exhausted or sub-threshold ember: decay cleanly to exact 0.0
                     c.burn = (c.burn - 1.6 * h).max(0.0);
+                    if c.burn < 0.005 {
+                        c.burn = 0.0;
+                    }
                     if p.burn >= 0.08 && c.burn < 0.08 {
                         raw_events.push(ChemistryEvent::new(
                             ChemistryEventKind::Extinguished,
@@ -259,10 +263,45 @@ fn step_substep(
             }
 
             // 3. Water Extinguishes Fire -> SteamBurst (+ evaporative boiling on superheated wet ground)
-            if c.burn > 0.05 && c.moisture > 0.35 {
+            if c.burn > 0.0 && c.moisture >= 0.35 && !can_sustain_fire {
                 let steam_intensity = c.burn.min(c.moisture).clamp(0.0, 1.0);
                 let prev_burn = c.burn;
                 c.burn = (c.burn - (3.5 + 4.5 * c.moisture) * h).max(0.0);
+                if c.burn < 0.005 {
+                    c.burn = 0.0;
+                }
+                if prev_burn > 0.05 {
+                    let quench_target = cfg.ambient_temp_c.max(45.0);
+                    c.temperature += (quench_target - c.temperature)
+                        * (7.5 * c.moisture * h).clamp(0.0, 0.90);
+                    c.moisture = (c.moisture - 0.65 * steam_intensity * h).max(0.0);
+                    grid.updraft_y[i] = (grid.updraft_y[i]
+                        + steam_intensity * cfg.updraft_strength * 0.5)
+                        .min(cfg.updraft_strength * 2.0);
+
+                    raw_events.push(ChemistryEvent::new(
+                        ChemistryEventKind::SteamBurst,
+                        pos_xz,
+                        cs * 2.0,
+                        steam_intensity.max(0.25),
+                    ));
+
+                    if c.burn <= 0.05 {
+                        raw_events.push(ChemistryEvent::new(
+                            ChemistryEventKind::Extinguished,
+                            pos_xz,
+                            cs * 1.5,
+                            steam_intensity.max(0.4),
+                        ));
+                    }
+                }
+            } else if c.burn > 0.05 && c.moisture > 0.35 {
+                let steam_intensity = c.burn.min(c.moisture).clamp(0.0, 1.0);
+                let prev_burn = c.burn;
+                c.burn = (c.burn - (3.5 + 4.5 * c.moisture) * h).max(0.0);
+                if c.burn < 0.005 {
+                    c.burn = 0.0;
+                }
                 let quench_target = cfg.ambient_temp_c.max(45.0);
                 c.temperature += (quench_target - c.temperature)
                     * (7.5 * c.moisture * h).clamp(0.0, 0.90);
@@ -302,6 +341,9 @@ fn step_substep(
                     ));
                 }
             }
+            if c.burn > 0.0 && c.burn < 0.005 && !can_sustain_fire {
+                c.burn = 0.0;
+            }
 
             // 4. Frost <-> Water <-> Fire
             if c.temperature <= cfg.freeze_temp_c && c.moisture > 0.20 && c.burn < 0.05 {
@@ -318,12 +360,15 @@ fn step_substep(
                         c.frost,
                     ));
                 }
-            } else if c.frost > 0.01 && (c.temperature > 15.0 || c.burn > 0.05) {
+            } else if c.frost > 0.0 && (c.temperature > 15.0 || c.burn > 0.05) {
                 let heat_drive =
                     ((c.temperature - 15.0).max(0.0) / 40.0 + c.burn * 3.0).clamp(0.15, 6.0);
                 let melt_amt = c.frost.min(1.2 * heat_drive * h);
                 let prev_frost = c.frost;
                 c.frost = (c.frost - melt_amt).max(0.0);
+                if c.frost < 0.005 {
+                    c.frost = 0.0;
+                }
                 c.moisture = (c.moisture + melt_amt * 0.90).min(1.0);
                 // Latent heat absorption
                 c.temperature = (c.temperature - melt_amt * 35.0).max(0.0);

@@ -530,4 +530,79 @@ mod tests {
         assert!(serde_json::to_string(&snap_schema).is_ok());
         assert!(serde_json::to_string(&blast_schema).is_ok());
     }
+
+    #[test]
+    fn dda_near_zero_direction_outward_grazing_and_explicit_anchors() {
+        // 1. Near-zero / subnormal ray direction must not overflow DDA or step sideways into empty/wrong voxels
+        let mut vol = VoxelVolume::new_empty([6, 6, 6], 0.2, AnchorPolicy::BottomLayer);
+        // Place solid pillar strictly at x=4, z=4, leaving x=2 empty
+        for y in 0..6 {
+            vol.set(4, y, 4, VoxelMaterialKind::Stone);
+        }
+        let empty_lane = vol.voxel_center_local(2, 2, 0);
+        let miss = vol.raycast_local(
+            Vec3::new(empty_lane.x, empty_lane.y, -2.0),
+            Vec3::new(1e-20, 0.0, 1.0),
+            10.0,
+        );
+        assert!(
+            miss.is_none(),
+            "Subnormal X component must not overflow DDA sideways into x=4 pillar: {miss:?}"
+        );
+
+        // 2. Outward-pointing rays starting on ALL 6 outer AABB faces must return None (no grazing false hit!)
+        let mut solid_cube = VoxelVolume::new_empty([4, 4, 4], 0.25, AnchorPolicy::BottomLayer);
+        for z in 0..4 {
+            for y in 0..4 {
+                for x in 0..4 {
+                    solid_cube.set(x, y, z, VoxelMaterialKind::Brick);
+                }
+            }
+        }
+        let (bmin, bmax) = solid_cube.local_bounds();
+        let mid = (bmin + bmax) * 0.5;
+        let outward_cases = [
+            (Vec3::new(bmax.x, mid.y, mid.z), Vec3::X),
+            (Vec3::new(bmin.x, mid.y, mid.z), Vec3::NEG_X),
+            (Vec3::new(mid.x, bmax.y, mid.z), Vec3::Y),
+            (Vec3::new(mid.x, bmin.y, mid.z), Vec3::NEG_Y),
+            (Vec3::new(mid.x, mid.y, bmax.z), Vec3::Z),
+            (Vec3::new(mid.x, mid.y, bmin.z), Vec3::NEG_Z),
+        ];
+        for (o, dir) in outward_cases {
+            assert!(
+                solid_cube.raycast_local(o, dir, 5.0).is_none(),
+                "Outward ray from AABB face {o:?} dir {dir:?} must not false-hit"
+            );
+        }
+
+        // 3. AnchorPolicy::ExplicitCoords anchors only the specified bracket coordinates!
+        let mut comp = DestructibleVoxelComp {
+            recipe: VoxelRecipe::CrateStack {
+                width: 6,
+                height: 4,
+                depth: 4,
+            },
+            voxel_size: 0.2,
+            anchor_policy: AnchorPolicy::ExplicitCoords {
+                coords: vec![[0, 3, 2]],
+            },
+            micro_debris_threshold: 4,
+            ..Default::default()
+        };
+        // Carve a vertical slice at x=2 severing right half (x=3..6) from the explicit left anchor [0,3,2]
+        let slice_x = comp.ensure_volume().voxel_center_local(2, 2, 2).x;
+        let res = comp.carve_box(
+            Vec3::new(slice_x - 0.12, -0.1, -1.0),
+            Vec3::new(slice_x + 0.12, 2.0, 1.0),
+            10.0,
+        );
+        assert_eq!(
+            res.detached_islands.len(),
+            1,
+            "Severing right half from ExplicitCoords anchor [0,3,2] must detach 1 island"
+        );
+        assert!(comp.ensure_volume().get(0, 3, 2).is_solid());
+        assert!(!comp.ensure_volume().get(5, 2, 2).is_solid());
+    }
 }
