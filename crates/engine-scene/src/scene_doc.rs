@@ -522,6 +522,8 @@ pub fn resolve_entity_local_asset_opts(
 pub fn apply_pixel_material_to_external_splat(ws: &mut SplatGpu, m: &PixelMaterialComp) {
     let (orig_rgb, orig_ramp) = unpack_rgb_ramp(ws.cov0_color[3]);
     let (_, _, seed) = unpack_kind_footprint(ws.cov1_kind[3]);
+    let is_vol = ws.is_volumetric_media()
+        || m.shading_model == engine_ecs::components::ShadingModel::VolumetricMedia;
     let rgb = if m.tint_override { m.color } else { orig_rgb };
     let ramp = if m.tint_override || m.ramp_id > 0 {
         m.ramp_id
@@ -529,8 +531,14 @@ pub fn apply_pixel_material_to_external_splat(ws: &mut SplatGpu, m: &PixelMateri
         orig_ramp
     };
     ws.cov0_color[3] = pack_rgb_ramp(rgb, ramp);
-    ws.cov1_kind[3] = pack_kind_footprint(m.outline_group_id, m.footprint, seed);
-    ws.pos_density[3] = (ws.pos_density[3] * m.opacity).clamp(0.0, 1.0);
+    let kind_id = if is_vol {
+        (m.outline_group_id & 0x7FFF) | engine_splat::types::SPLAT_KIND_VOLUMETRIC_MEDIA
+    } else {
+        m.outline_group_id & 0x7FFF
+    };
+    ws.cov1_kind[3] = pack_kind_footprint(kind_id, m.footprint, seed);
+    let max_d = if is_vol { 64.0 } else { 1.0 };
+    ws.pos_density[3] = (ws.pos_density[3] * m.opacity).clamp(0.0, max_d);
 }
 
 /// GPU-instanced scene assembly: keeps all splats in asset-local space, maps each splat to its

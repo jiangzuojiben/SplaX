@@ -533,7 +533,7 @@ pub struct SplatSliceComp(pub SplatSliceHandle);
 
 // ─────────────────────────── Physics Components (Orthogonal) ───────────────────────────
 
-/// Unified PhysGaussian MLS-MPM material archetype (all 6 materials + kinematic rigid collider).
+/// Unified PhysGaussian MLS-MPM material archetype (all 6 solid/fluid materials + Smoke volumetric media).
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, Default)]
 #[serde(rename_all = "snake_case")]
@@ -546,6 +546,7 @@ pub enum MpmMaterialKind {
     DynamicRigid = 4,
     KinematicRigid = 5,
     Cloth = 6,
+    Smoke = 7,
 }
 
 fn default_youngs() -> f32 {

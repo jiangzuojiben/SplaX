@@ -4391,6 +4391,98 @@ mod tests {
         host.stop_play();
         assert_eq!(host.state.world.entity_count(), 15);
     }
+
+    #[test]
+    fn phase_d_dual_track_showcase_mpm_smoke_and_gaussian_cloud_comparison() {
+        use engine_command::command::RenderSettingsPatch;
+        use engine_core::render_settings::{DebugView, VolSplatBlendMode};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..");
+        let scene_path = root.join("scenes").join("dual_track_volumetric_showcase.ron");
+        assert!(scene_path.exists(), "missing {}", scene_path.display());
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            480,
+            270,
+            Some(&scene_path),
+        );
+        assert_eq!(host.state.world.entity_count(), 15);
+        assert!(
+            host.pool.has_vol_media(),
+            "Dual-track showcase must register Track B VolumetricMedia Gaussian cloud & MPM Smoke"
+        );
+        assert!(
+            host.mpm.particle_count() >= 350,
+            "Expected MpmInject dust + direct MPM Smoke particles (got {})",
+            host.mpm.particle_count()
+        );
+
+        // 1. Enter Play Mode and simulate 20 MPM frames -> zero NaNs, buoyant smoke moves
+        host.enter_play();
+        host.pause_play();
+        host.step_sim(20, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0, "Dual-track MPM Smoke simulation must have 0 NaNs");
+        assert!(stats.avg_speed > 0.05, "Wind + buoyancy must drive live MPM Smoke");
+
+        // 2. Render across presets, blend modes, and diagnostic views cleanly
+        let configs = [
+            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::Final),
+            ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic4Spp, DebugView::Final),
+            ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic1Spp, DebugView::Final),
+            ("true_color_pbr", VolSplatBlendMode::SortedAlpha, DebugView::Final),
+            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::VolumeShadows),
+            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::VolSplatTransmittance),
+        ];
+        for (preset, blend, dv) in configs {
+            let mut vcfg = host.state.settings.volume.clone();
+            vcfg.vol_splat_blend_mode = blend;
+            host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SetRenderSettings {
+                    patch: RenderSettingsPatch {
+                        style_preset: Some(preset.into()),
+                        debug_view: Some(dv),
+                        volume: Some(vcfg),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+            host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+            let eff_cam = host.effective_camera();
+            let eff_settings = host.effective_render_settings();
+            host.sync_scene_lighting(&eff_settings);
+            let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &host.pool,
+                &host.pool_splats_cpu,
+                &eff_cam,
+                &eff_settings,
+                1.0,
+                1,
+            );
+            assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+        }
+
+        // 3. Stop Play Mode cleanly rolls back MPM & world state
+        host.stop_play();
+        assert_eq!(host.state.world.entity_count(), 15);
+    }
 }
 
 #[allow(dead_code)]

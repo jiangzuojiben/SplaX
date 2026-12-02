@@ -150,9 +150,32 @@ impl AssetServer {
     }
 
     /// Ensure an asset referenced by `source_uri` is loaded (used when deserializing saved scenes).
+    /// Also supports built-in `gaussian://<preset>[?count=N&seed=S]` volumetric Gaussian cloud URIs!
     pub fn ensure_uri_loaded(&mut self, uri: &str) -> Result<AssetId, String> {
         if let Some(&existing) = self.uri_index.get(uri) {
             return Ok(existing);
+        }
+        if let Some(spec) = uri.strip_prefix("gaussian://") {
+            let (preset, query) = spec.split_once('?').unwrap_or((spec, ""));
+            let mut count = 256usize;
+            let mut seed = 42u32;
+            for kv in query.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k == "count" {
+                        if let Ok(n) = v.parse::<usize>() {
+                            count = n.clamp(16, 4096);
+                        }
+                    } else if k == "seed" {
+                        if let Ok(s) = v.parse::<u32>() {
+                            seed = s;
+                        }
+                    }
+                }
+            }
+            let splats = engine_volume::bake_gaussian_cloud_preset(preset, count, seed);
+            let id = self.insert_raw(format!("GaussianCloud({preset})"), Some(uri.to_string()), splats);
+            self.uri_index.insert(uri.to_string(), id);
+            return Ok(id);
         }
         let norm = normalize_uri(Path::new(uri));
         if let Some(&existing) = self.uri_index.get(&norm) {

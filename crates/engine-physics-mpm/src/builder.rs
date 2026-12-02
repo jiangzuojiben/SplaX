@@ -441,10 +441,29 @@ pub fn build_mpm_world_with_assets(
         entity_to_instance.insert(id, inst_idx);
         mpm_entity_ids.insert(id);
         let vol0 = (pv.radius * 1.4).powi(3).max(1e-5);
-        let p_mass = mpm.density.max(0.1) * vol0 * 80.0;
+        let p_mass = mpm.density.max(0.1)
+            * vol0
+            * if mpm.material == MpmMaterialKind::Smoke {
+                20.0
+            } else {
+                80.0
+            };
+        let is_smoke = mpm.material == MpmMaterialKind::Smoke;
         let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
         for ls in &asset.splats {
-            let s = if is_identity { *ls } else { ls.transformed(model) };
+            let mut s = if is_identity { *ls } else { ls.transformed(model) };
+            if is_smoke {
+                // Ensure bit-15 VolumetricMedia tag + neutral per-splat volumetric meta for MPM smoke!
+                let kbits = s.cov1_kind[3].to_bits()
+                    | (engine_splat::types::SPLAT_KIND_VOLUMETRIC_MEDIA as u32);
+                s.cov1_kind[3] = f32::from_bits(kbits);
+                s.anim_extra[3] = engine_splat::types::pack_vol_splat_meta(
+                    0.0,
+                    0.0,
+                    0.25,
+                    AnimMode::Static,
+                );
+            }
             let splat_idx = splats.len() as u32;
             splats.push(s);
             splat_instance_ids.push(inst_idx);
@@ -692,8 +711,9 @@ pub fn build_mpm_world_with_assets(
             if is_external {
                 m.packed_ext[2] &= 0xFFFF;
             }
+            let is_vol = m.is_volumetric_media();
             materials.push(m);
-            *inst = inst.with_material_id(slot, false);
+            *inst = inst.with_material_id(slot, false).with_volumetric_media(is_vol);
         }
     }
 

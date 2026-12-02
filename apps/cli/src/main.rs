@@ -371,6 +371,27 @@ enum VolumeAction {
         #[arg(long, allow_hyphen_values = true)]
         to: String,
     },
+    /// Fit a Smolder `.cvol` asset or procedural preset into a Native Volumetric Gaussian cloud (`.splat` or 64B `.bin`)
+    FitGaussians {
+        /// Optional input `.cvol` binary asset path (overrides --preset)
+        #[arg(long = "in")]
+        input: Option<PathBuf>,
+        /// Procedural preset when --in is omitted: cumulus_cloud | smoke_plume | explosion_fireball | toxic_mist
+        #[arg(long, default_value = "cumulus_cloud")]
+        preset: String,
+        /// Target number of 3D Volumetric Gaussians (8..=4096)
+        #[arg(long, default_value_t = 320)]
+        count: usize,
+        /// Deterministic RNG seed
+        #[arg(long, default_value_t = 42)]
+        seed: u32,
+        /// Bake resolution when using --preset (16..=48)
+        #[arg(long, default_value_t = 32)]
+        res: u32,
+        /// Output path (`.bin` for lossless 64B SplatGpu raw format, `.splat` for 32B standard format)
+        #[arg(long)]
+        out: PathBuf,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1352,6 +1373,83 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 )
                 .map_err(CliErr::validation)
             }
+            VolumeAction::FitGaussians {
+                input,
+                preset,
+                count,
+                seed,
+                res,
+                out,
+            } => {
+                let asset = if let Some(in_path) = input {
+                    if !in_path.exists() {
+                        return Err(CliErr::not_found(format!(
+                            "Input .cvol asset not found: {}",
+                            in_path.display()
+                        )));
+                    }
+                    let bytes = std::fs::read(in_path).map_err(|e| {
+                        CliErr::internal(format!("Failed to read {}: {e}", in_path.display()))
+                    })?;
+                    engine_volume::VolumeAsset::from_bytes(&bytes).map_err(CliErr::validation)?
+                } else {
+                    let pk = match preset.trim().to_ascii_lowercase().as_str() {
+                        "smoke" | "smoke_plume" => engine_volume::VolumePresetKind::SmokePlume,
+                        "cloud" | "cumulus_cloud" => engine_volume::VolumePresetKind::CumulusCloud,
+                        "fire" | "explosion_fireball" => {
+                            engine_volume::VolumePresetKind::ExplosionFireball
+                        }
+                        "toxic" | "toxic_mist" => engine_volume::VolumePresetKind::ToxicMist,
+                        other => {
+                            return Err(CliErr::validation(format!(
+                                "Unknown preset '{other}' (expected cumulus_cloud | smoke_plume | explosion_fireball | toxic_mist)"
+                            )));
+                        }
+                    };
+                    engine_volume::bake_preset_volume(&engine_volume::VolumeBakeConfig {
+                        name: preset.clone(),
+                        preset: pk,
+                        resolution: (*res).clamp(16, 48),
+                        frames: 1,
+                        frame_rate: 12.0,
+                        empty_threshold: 0.02,
+                        generate_mip1: false,
+                    })
+                };
+                let frame = asset
+                    .mip(0)
+                    .and_then(|m| m.frames.first())
+                    .ok_or_else(|| CliErr::validation("Volume asset contains no mip-0 frames"))?;
+                let report =
+                    engine_volume::fit_cvol_to_gaussians(frame, (*count).clamp(8, 4096), *seed);
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let ext = out
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let bytes = if ext == "splat" {
+                    engine_volume::export_gaussians_to_dot_splat(&report.splats)
+                } else {
+                    engine_volume::export_gaussians_to_raw_bin(&report.splats)
+                };
+                std::fs::write(out, &bytes).map_err(|e| {
+                    CliErr::internal(format!("Failed to write {}: {e}", out.display()))
+                })?;
+                Ok(serde_json::json!({
+                    "output": out.display().to_string(),
+                    "format": if ext == "splat" { "splat_32b" } else { "raw_splat_gpu_64b" },
+                    "bytes": bytes.len(),
+                    "splat_count": report.splats.len(),
+                    "source_occupied_voxels": report.source_occupied_voxels,
+                    "source_optical_mass": report.source_optical_mass,
+                    "fitted_optical_mass": report.fitted_optical_mass,
+                }))
+            }
         },
 
         Commands::Asset {
@@ -1822,12 +1920,45 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Render { action } => {
             let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
             let mut assets = AssetServer::new();
-            let assembled = assemble_scene_instances(&state.world, &mut assets, None);
-            state.set_scene_metrics(
-                assembled.bounds_min,
-                assembled.bounds_max,
-                assembled.local_splats.len(),
-            );
+            let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+            let has_mpm = MpmSolver::world_has_mpm(&state.world);
+            let mut mpm_solver = if has_mpm {
+                Some(MpmSolver::new(&gpu.device))
+            } else {
+                None
+            };
+            let (render_splats, bounds_min, bounds_max, mut pool) = if let Some(ref mut solver) =
+                mpm_solver
+            {
+                let mut pool = GpuSplatPool::new(&gpu.device, 1024);
+                let wb = solver.rebuild_from_world_with_assets(
+                    &gpu.device,
+                    &gpu.queue,
+                    &state.world,
+                    Some(&mut assets),
+                    Some(state.bake_resolution),
+                    &mut pool,
+                );
+                (wb.splats, wb.bounds_min, wb.bounds_max, pool)
+            } else {
+                let assembled = assemble_scene_instances(&state.world, &mut assets, None);
+                let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len());
+                pool.upload_rest_instanced(
+                    &gpu.device,
+                    &gpu.queue,
+                    &assembled.local_splats,
+                    &assembled.splat_instance_ids,
+                    &assembled.instances,
+                );
+                pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
+                (
+                    assembled.local_splats,
+                    assembled.bounds_min,
+                    assembled.bounds_max,
+                    pool,
+                )
+            };
+            state.set_scene_metrics(bounds_min, bounds_max, render_splats.len());
             if let Some((scene_cam, _)) = resolve_primary_camera(&state.world, &state.camera) {
                 state.camera = scene_cam;
             } else {
@@ -1835,16 +1966,6 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .camera
                     .frame_bounds(state.scene_center(), state.scene_radius());
             }
-            let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
-            let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len());
-            pool.upload_rest_instanced(
-                &gpu.device,
-                &gpu.queue,
-                &assembled.local_splats,
-                &assembled.splat_instance_ids,
-                &assembled.instances,
-            );
-            pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
 
             match action {
                 RenderAction::Shot {
@@ -1914,6 +2035,34 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
                     let eff_settings =
                         resolve_effective_render_settings(&state.world, &state.settings);
+                    // If the scene has MPM physics bodies (e.g. direct MPM Smoke or MpmInject),
+                    // advance the GPU MLS-MPM solver to `time` so live deformed/stretched splats render!
+                    if let Some(ref mut solver) = mpm_solver {
+                        if solver.particle_count() > 0 && *time > 0.0 {
+                            pool.set_use_live(true);
+                            let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+                            pool.copy_rest_to_live(&mut init_enc);
+                            gpu.queue.submit(Some(init_enc.finish()));
+                            let mpm_frames = ((*time * 60.0).round() as u32).clamp(1, 180);
+                            let dv_u32 = eff_settings.debug_view as u32;
+                            for f in 0..mpm_frames {
+                                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                                solver.encode_step(
+                                    &gpu.device,
+                                    &gpu.queue,
+                                    &mut enc,
+                                    &pool,
+                                    1,
+                                    1.0 / 60.0,
+                                    (f as f32) / 60.0,
+                                    dv_u32,
+                                );
+                                gpu.queue.submit(Some(enc.finish()));
+                            }
+                            gpu.device.poll(wgpu::Maintain::Wait);
+                        }
+                    }
+
                     let mut renderer = SplatRenderer::new(
                         &gpu.device,
                         &gpu.queue,
@@ -1926,8 +2075,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     );
                     renderer.set_scene_lighting(collect_scene_lighting_input(
                         &state.world,
-                        assembled.bounds_min,
-                        assembled.bounds_max,
+                        bounds_min,
+                        bounds_max,
                         &eff_settings,
                     ));
                     let vol_input = engine_runtime::volume_sync::collect_scene_volumes(
@@ -1975,7 +2124,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             &mut encoder,
                             &view,
                             &pool,
-                            &assembled.local_splats,
+                            &render_splats,
                             &state.camera,
                             &eff_settings,
                             sim_t,
@@ -1989,7 +2138,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .map_err(CliErr::internal)?;
                     Ok(serde_json::json!({
                         "scene": state.world.meta.name,
-                        "splats": assembled.local_splats.len(),
+                        "splats": render_splats.len(),
                         "output": out.display().to_string(),
                         "width": ew,
                         "height": eh,
@@ -2020,8 +2169,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     );
                     renderer.set_scene_lighting(collect_scene_lighting_input(
                         &state.world,
-                        assembled.bounds_min,
-                        assembled.bounds_max,
+                        bounds_min,
+                        bounds_max,
                         &eff_settings,
                     ));
                     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
@@ -2035,7 +2184,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &gpu.queue,
                         &mut renderer,
                         &pool,
-                        &assembled.local_splats,
+                        &render_splats,
                         &state.camera,
                         &eff_settings,
                         *angles,
@@ -2076,8 +2225,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     );
                     renderer.set_scene_lighting(collect_scene_lighting_input(
                         &state.world,
-                        assembled.bounds_min,
-                        assembled.bounds_max,
+                        bounds_min,
+                        bounds_max,
                         &eff_settings,
                     ));
                     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
@@ -2091,7 +2240,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         &gpu.queue,
                         &mut renderer,
                         &pool,
-                        &assembled.local_splats,
+                        &render_splats,
                         &state.camera,
                         &eff_settings,
                         *width,

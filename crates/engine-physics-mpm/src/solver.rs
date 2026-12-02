@@ -963,4 +963,137 @@ mod tests {
         assert_eq!(stats.nan_count, 0);
         assert!(stats.max_speed > 1.0, "Impulse should impart measurable velocity");
     }
+
+    #[test]
+    fn gpu_mpm_smoke_buoyant_velocity_stretch_60_frames_stable() {
+        use engine_ecs::components::{
+            ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp,
+            PixelMaterialComp, ShadingModel, Transform,
+        };
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_splat::types::SplatGpu;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(EntityBlueprint {
+            name: "BuoyantMpmSmoke".into(),
+            transform: Transform {
+                pos: [0.0, 0.7, 0.0],
+                rot_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+            particle_volume: Some(ParticleVolumeComp {
+                half_extents: [0.45, 0.35, 0.45],
+                count: 96,
+                radius: 0.16,
+                seed: 77,
+            }),
+            material: Some(PixelMaterialComp {
+                color: [220, 224, 232],
+                shading_model: ShadingModel::VolumetricMedia,
+                vol_density: 2.2,
+                vol_absorption: 0.9,
+                vol_blackbody_temp_k: 2600.0,
+                vol_blackbody_intensity: 0.8,
+                ..Default::default()
+            }),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Smoke,
+                density: 0.6,
+                fill_interior: false,
+                initial_velocity: [1.2, 0.6, 0.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "SmokeWind".into(),
+            transform: Transform {
+                pos: [0.0, 1.0, 0.0],
+                rot_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+            force_field: Some(ForceFieldComp {
+                kind: ForceFieldKind::Wind,
+                strength: 4.5,
+                radius: 30.0,
+                direction: [1.0, 0.35, 0.0],
+                enabled: true,
+            }),
+            ..Default::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 256);
+        let mut solver = MpmSolver::new(&gpu.device);
+        let _wb = solver.rebuild_from_world(&gpu.device, &gpu.queue, &world, Some(0.14), &mut pool);
+        assert_eq!(solver.particle_count(), 96);
+        assert!(pool.has_vol_media(), "MPM Smoke instance must set INSTANCE_FLAG_VOLUMETRIC_MEDIA");
+
+        pool.set_use_live(true);
+        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut init_enc);
+        gpu.queue.submit(Some(init_enc.finish()));
+
+        let initial = solver.readback_stats(&gpu.device, &gpu.queue);
+        for frame in 0..60 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            solver.encode_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                1,
+                1.0 / 60.0,
+                frame as f32 / 60.0,
+                0,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        let after = solver.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(after.nan_count, 0, "Zero NaN smoke particles over 60 frames");
+        assert!(
+            after.max_y > initial.max_y + 0.15,
+            "Buoyant MPM Smoke must rise (before max_y={:.3}, after={:.3})",
+            initial.max_y,
+            after.max_y
+        );
+
+        // Read back live_splats_buf to confirm bit 15 volumetric tag & anisotropic velocity stretch
+        let byte_len = (pool.splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("smoke_live_splats_rb"),
+            size: byte_len,
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(&pool.live_splats_buf, 0, &rb, 0, byte_len);
+        gpu.queue.submit(Some(enc.finish()));
+        let slice = rb.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let data = slice.get_mapped_range();
+        let splats: &[SplatGpu] = bytemuck::cast_slice(&data);
+        let vol_count = splats.iter().filter(|s| s.is_volumetric_media()).count();
+        assert_eq!(vol_count, 96, "All MPM Smoke live splats must preserve bit-15 VolumetricMedia tag");
+        let stretched = splats
+            .iter()
+            .filter(|s| {
+                let c = s.cov3d();
+                let max_d = c[0].max(c[3]).max(c[5]);
+                let min_d = c[0].min(c[3]).min(c[5]).max(1e-6);
+                max_d / min_d > 1.15
+            })
+            .count();
+        assert!(
+            stretched > 10,
+            "Wind-blown MPM Smoke should exhibit velocity-stretched anisotropic ellipsoids (stretched={stretched})"
+        );
+    }
 }

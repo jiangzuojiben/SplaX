@@ -840,6 +840,63 @@ impl ComponentInspector for PixelMaterialInspector {
                     .add(egui::Slider::new(&mut m.subsurface_opacity, 0.0..=1.0).text(op_lbl))
                     .changed();
             }
+            ShadingModel::VolumetricMedia => {
+                ui.separator();
+                ui.strong("Volumetric Gaussian Media");
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_density, 0.05..=12.0).text("Density σt"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_absorption, 0.0..=4.0).text("Absorption"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_phase_g_fwd, -0.5..=0.95).text("HG Fwd g"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_phase_g_back, -0.8..=0.4).text("HG Back g"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_phase_lobe_blend, 0.0..=1.0)
+                            .text("Lobe Blend"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_multi_scatter, 0.0..=2.0)
+                            .text("Multi-Scatter"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_blackbody_temp_k, 0.0..=6500.0)
+                            .text("Blackbody K"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_blackbody_intensity, 0.0..=8.0)
+                            .text("Blackbody Int"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut m.vol_cast_shadow, "Cast MBOIT").changed();
+                    changed |= ui.checkbox(&mut m.vol_receive_shadows, "Recv Shadows").changed();
+                });
+                egui::ComboBox::from_id_salt(("mat_vol_stylize", id.0))
+                    .selected_text(format!("{:?}", m.vol_stylize_mode))
+                    .show_ui(ui, |ui| {
+                        for sm in [
+                            engine_core::render_settings::VolumeStylizeMode::SceneDefault,
+                            engine_core::render_settings::VolumeStylizeMode::Pixelized,
+                            engine_core::render_settings::VolumeStylizeMode::SmoothHdr,
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut m.vol_stylize_mode, sm, format!("{sm:?}"))
+                                .changed();
+                        }
+                    });
+            }
             _ => {}
         }
 
@@ -1045,6 +1102,7 @@ impl ComponentInspector for MpmBodyInspector {
                     MpmMaterialKind::DynamicRigid,
                     MpmMaterialKind::KinematicRigid,
                     MpmMaterialKind::Cloth,
+                    MpmMaterialKind::Smoke,
                 ] {
                     changed |= ui
                         .selectable_value(&mut mpm.material, mat, format!("{mat:?}"))

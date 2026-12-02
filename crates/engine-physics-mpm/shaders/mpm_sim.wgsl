@@ -15,6 +15,7 @@ const MAT_SNOW: u32 = 3u;
 const MAT_DYNAMIC_RIGID: u32 = 4u;
 const MAT_KINEMATIC_RIGID: u32 = 5u;
 const MAT_CLOTH: u32 = 6u;
+const MAT_SMOKE: u32 = 7u;
 
 struct ForceFieldGpu {
     // xyz = world position, w = radius
@@ -198,6 +199,12 @@ fn cs_p2g(@builtin(global_invocation_id) gid: vec3<u32>) {
         let pressure = max(lambda0 * (1.0 / (J * J * J) - 1.0), 0.0);
         let visc = mu0 * 0.025;
         tau = -pressure * J * I3 + visc * (C + transpose(C));
+    } else if (mat_kind == MAT_SMOKE) {
+        // Track B Buoyant Volumetric Gas EOS (GauSmoke): soft outward expansion pressure + viscous swirl!
+        let J = clamp(jp, 0.35, 3.5);
+        let pressure = max(lambda0 * 0.22 * (1.0 / (J * J) - 0.55), 0.0);
+        let visc = mu0 * 0.05;
+        tau = -pressure * J * I3 + visc * (C + transpose(C));
     } else if (mat_kind == MAT_ELASTIC || mat_kind == MAT_SNOW || mat_kind == MAT_SAND) {
         // Fixed Corotated Kirchhoff stress with exponential snow hardening (for MAT_SNOW)
         var mu = mu0;
@@ -242,7 +249,12 @@ fn cs_p2g(@builtin(global_invocation_id) gid: vec3<u32>) {
     let wy = array<f32, 3>(0.5 * (1.5 - fx.y) * (1.5 - fx.y), 0.75 - (fx.y - 1.0) * (fx.y - 1.0), 0.5 * (fx.y - 0.5) * (fx.y - 0.5));
     let wz = array<f32, 3>(0.5 * (1.5 - fx.z) * (1.5 - fx.z), 0.75 - (fx.z - 1.0) * (fx.z - 1.0), 0.5 * (fx.z - 0.5) * (fx.z - 0.5));
 
-    let mv_base = mass * vel;
+    let mv_base = select(
+        mass * vel,
+        // Gentle buoyant lift counters gravity for MAT_SMOKE so plumes rise and curl smoothly!
+        mass * (vel + vec3<f32>(0.0, (-u.gravity_floor.y + 1.15) * dt, 0.0)),
+        mat_kind == MAT_SMOKE
+    );
 
     for (var oz = 0; oz < 3; oz = oz + 1) {
         let nz = base_i.z + oz;
@@ -519,9 +531,14 @@ fn cs_g2p(@builtin(global_invocation_id) gid: vec3<u32>) {
     let I3 = mat3x3<f32>(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(0.0, 0.0, 1.0));
     var new_jp = vel_jp[p].w;
 
-    if (mat_kind == MAT_FLUID) {
+    if (mat_kind == MAT_FLUID || mat_kind == MAT_SMOKE) {
         let tr_c = new_C[0].x + new_C[1].y + new_C[2].z;
-        new_jp = clamp((1.0 + dt * tr_c) * new_jp, 0.25, 2.0);
+        let max_j = select(2.0, 3.5, mat_kind == MAT_SMOKE);
+        new_jp = clamp((1.0 + dt * tr_c) * new_jp, 0.25, max_j);
+        if (mat_kind == MAT_SMOKE) {
+            // Gentle aerodynamic drag on smoke so ForceField winds & explosions sculpt wisps smoothly
+            new_v = new_v * exp(-1.6 * dt);
+        }
     } else if (mat_kind == MAT_ELASTIC || mat_kind == MAT_SNOW || mat_kind == MAT_SAND || mat_kind == MAT_DYNAMIC_RIGID) {
         var F_trial = (I3 + dt * new_C) * read_F(p);
 

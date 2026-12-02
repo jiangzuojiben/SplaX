@@ -5,6 +5,7 @@ edition.workspace = true
 
 [dependencies]
 bytemuck.workspace = true
+engine-splat = { path = "../engine-splat" }
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true

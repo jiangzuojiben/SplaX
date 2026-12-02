@@ -1003,6 +1003,87 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui.button("+ Gaussian Cloud").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "GaussianCumulusCloud".into(),
+                            tags: vec!["volume".into(), "gaussian_cloud".into()],
+                            transform: Transform {
+                                pos: [0.0, 2.8, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [2.8, 1.5, 2.2],
+                            },
+                            splat_asset: Some(engine_ecs::components::SplatAssetRefComp {
+                                asset: engine_core::render_settings::AssetId(0),
+                                source_uri: Some(
+                                    "gaussian://cvol_fit:cumulus_cloud?count=280&seed=42".into(),
+                                ),
+                            }),
+                            material: Some(PixelMaterialComp {
+                                color: [246, 249, 255],
+                                shading_model: engine_ecs::components::ShadingModel::VolumetricMedia,
+                                vol_density: 2.8,
+                                vol_absorption: 0.75,
+                                vol_phase_g_fwd: 0.72,
+                                vol_phase_g_back: -0.22,
+                                vol_phase_lobe_blend: 0.78,
+                                vol_multi_scatter: 0.72,
+                                vol_cast_shadow: true,
+                                vol_receive_shadows: true,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui.button("+ MPM Smoke").clicked() {
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: "MpmSmokePlume".into(),
+                            tags: vec!["volume".into(), "mpm_smoke".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.75, 0.0],
+                                rot_deg: [0.0; 3],
+                                scale: [1.0; 3],
+                            },
+                            particle_volume: Some(engine_ecs::components::ParticleVolumeComp {
+                                half_extents: [0.55, 0.45, 0.55],
+                                count: 240,
+                                radius: 0.17,
+                                seed: 1337,
+                            }),
+                            material: Some(PixelMaterialComp {
+                                color: [216, 222, 232],
+                                shading_model: engine_ecs::components::ShadingModel::VolumetricMedia,
+                                vol_density: 2.4,
+                                vol_absorption: 1.05,
+                                vol_phase_g_fwd: 0.58,
+                                vol_phase_g_back: -0.18,
+                                vol_phase_lobe_blend: 0.72,
+                                vol_multi_scatter: 0.55,
+                                vol_blackbody_temp_k: 2800.0,
+                                vol_blackbody_intensity: 1.2,
+                                vol_cast_shadow: true,
+                                vol_receive_shadows: true,
+                                ..Default::default()
+                            }),
+                            mpm_body: Some(MpmBodyComp {
+                                material: MpmMaterialKind::Smoke,
+                                density: 0.65,
+                                fill_interior: false,
+                                initial_velocity: [0.0, 0.85, 0.0],
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             if ui.button("+ Camera").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
@@ -1754,6 +1835,33 @@ impl StudioTabViewer<'_> {
                             .changed();
                         v_changed |= ui
                             .add(egui::Slider::new(&mut v.gi_intensity, 0.0..=3.0).text("Surfel GI Int."))
+                            .changed();
+
+                        ui.separator();
+                        ui.strong("Native Volumetric Gaussians (Track B)");
+                        egui::ComboBox::from_id_salt("vol_splat_blend_mode")
+                            .selected_text(format!("{:?}", v.vol_splat_blend_mode))
+                            .show_ui(ui, |ui| {
+                                for bm in [
+                                    engine_core::render_settings::VolSplatBlendMode::Auto,
+                                    engine_core::render_settings::VolSplatBlendMode::SortedAlpha,
+                                    engine_core::render_settings::VolSplatBlendMode::Stochastic1Spp,
+                                    engine_core::render_settings::VolSplatBlendMode::Stochastic4Spp,
+                                ] {
+                                    v_changed |= ui
+                                        .selectable_value(
+                                            &mut v.vol_splat_blend_mode,
+                                            bm,
+                                            format!("{bm:?}"),
+                                        )
+                                        .changed();
+                                }
+                            });
+                        v_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut v.vol_splat_density_scale, 0.1..=4.0)
+                                    .text("Vol Splat Density"),
+                            )
                             .changed();
 
                         ui.separator();
