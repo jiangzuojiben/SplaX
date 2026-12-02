@@ -8,6 +8,7 @@ members = [
     "crates/engine-chemistry",
     "crates/engine-anim",
     "crates/engine-gas",
+    "crates/engine-destruct",
     "crates/engine-ecs",
     "crates/engine-scene",
     "crates/engine-assets",
@@ -72,6 +73,7 @@ engine-pcg = { path = "crates/engine-pcg" }
 engine-chemistry = { path = "crates/engine-chemistry" }
 engine-anim = { path = "crates/engine-anim" }
 engine-gas = { path = "crates/engine-gas" }
+engine-destruct = { path = "crates/engine-destruct" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
 engine-assets = { path = "crates/engine-assets" }
