@@ -23,9 +23,9 @@ use engine_chemistry::{
 use engine_core::render_settings::RenderSettings;
 use engine_destruct::{BlastResult, DestructibleVoxelComp};
 use engine_ecs::components::{
-    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp,
+    AbilitySystemComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp,
     MpmMaterialKind, Name, Parent, PcgWorldComp, PixelMaterialComp, ProceduralSdfComp,
-    SplatAssetRefComp, Transform,
+    SplatAssetRefComp, SplatPaintLayerComp, SpriteExtrudeComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent, GameplayTag};
@@ -45,19 +45,33 @@ use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SceneDoc, SkinnedSplatBinding, TerrainTrailBinding,
+    apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat,
     assemble_scene_instances, build_entity_gpu_instance_with_mat, build_entity_material_gpu,
     collect_scene_lighting_input, collect_world_export_splats, compute_instances_world_bounds,
     resolve_active_directional_light, resolve_effective_render_settings,
     resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
-    resolve_picked_entity, resolve_primary_camera, world_from_external_splat_file,
+    resolve_entity_unpainted_local_asset, resolve_picked_entity, resolve_primary_camera,
+    world_from_external_splat_file,
 };
-use engine_scene::spatial::query_splats_aabb_instanced;
+use engine_scene::spatial::{
+    RaycastHit, query_splats_aabb_instanced, raycast_world_with_assets,
+};
 use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
-use engine_splat::sdf::{CsgOp, SdfShape};
-use engine_splat::types::SplatGpu;
+use engine_splat::paint::{
+    BuiltInStamp, MAX_PAINT_PALETTE, PaintBlendMode, PaintDab, PaintOp, PaintStrokeStyle,
+    apply_single_dab_incremental_with_offset,
+};
+use engine_splat::sdf::{CsgOp, SdfShape, bounds_with_modifiers};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
+#[cfg(test)]
+use engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+use engine_splat::types::{
+    FootprintShape, INSTANCE_FLAG_TINT_OVERRIDE, SplatGpu,
+    unpack_kind_footprint_mat, unpack_rgb_ramp,
+};
 use engine_terrain::{TerrainComp, TerrainTrailContact, TrailChannel};
 use glam::{Mat4, Vec3};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -144,6 +158,11 @@ pub struct EngineHost {
     /// Tracks environment-applied GAS status tags per entity (bit 0=Burning, 1=Wet, 2=Frozen, 3=Electrified)
     /// so stepping off a hazard removes only environment-granted tags without clobbering manual GAS tags.
     env_status_tags: HashMap<EntityId, u8>,
+    /// Tracks entities whose GPU material table already has a dedicated live-preview paint palette
+    /// appended during an active Edit-mode brush stroke (prevents aliasing & duplicate uploads).
+    paint_preview_palette_ready: HashSet<EntityId>,
+    /// True whenever `preview_paint_dab_gpu` has mutated `pool.rest_splats_buf` without a commit.
+    paint_preview_dirty: bool,
     last_viewport_size: (u32, u32),
 }
 
@@ -238,6 +257,8 @@ impl EngineHost {
             edit_anim_preview_bones: HashMap::new(),
             prev_kinematic_collider_pos: HashMap::new(),
             env_status_tags: HashMap::new(),
+            paint_preview_palette_ready: HashSet::new(),
+            paint_preview_dirty: false,
             last_viewport_size: (vw, vh),
         };
         // Execute initial sync stages ONCE — zero double-baking!
@@ -252,6 +273,382 @@ impl EngineHost {
     /// CPU mirror of `pool.rest_splats_buf` (needed by offline CLI `render_frame_to_rgba8` for CpuCounting parity).
     pub fn pool_splats_cpu(&self) -> &[SplatGpu] {
         &self.pool_splats_cpu
+    }
+
+    /// Resolve the owning paintable entity for `entity` (if `entity` is a child inside a `CsgGroupComp`,
+    /// routes painting to the parent `CsgGroupComp` that owns the baked splat buffer).
+    pub fn resolve_paint_target_entity(&self, entity: EntityId) -> EntityId {
+        if self.state.world.has_csg_group_parent(entity) {
+            if let Some(pid) = self.state.world.parent_of(entity) {
+                return pid;
+            }
+        }
+        entity
+    }
+
+    /// Full Edit-mode spatial raycast across SDFs, Terrains, DestructibleVoxels, SpriteExtrudeComp,
+    /// and external SplatAssetRefComp entities.
+    pub fn raycast_edit_world(&mut self, origin: Vec3, dir: Vec3, max_dist: f32) -> RaycastHit {
+        raycast_world_with_assets(
+            &self.state.world,
+            &mut self.state.assets,
+            origin,
+            dir,
+            max_dist,
+        )
+    }
+
+    /// Sample the nearest splat's `(rgb, ramp_id, footprint, material_slot)` on `entity` at `world_pos`
+    /// for the Studio Splat Paint Eyedropper tool.
+    pub fn sample_splat_at_world(
+        &self,
+        entity: EntityId,
+        world_pos: Vec3,
+    ) -> Option<([u8; 3], u8, FootprintShape, u16)> {
+        if !world_pos.is_finite() {
+            return None;
+        }
+        let target = self.resolve_paint_target_entity(entity);
+        let inst_idx = *self.entity_to_instance.get(&target)?;
+        let inst = self.pool.instances_cpu.get(inst_idx as usize)?;
+        let query_pos = if inst.is_world_space_live() {
+            world_pos
+        } else {
+            let model = Mat4::from_cols_array_2d(&inst.model);
+            if !model.is_finite() || model.determinant().abs() <= 1e-8 {
+                return None;
+            }
+            model.inverse().transform_point3(world_pos)
+        };
+        let mut best_d2 = f32::INFINITY;
+        let mut best_splat: Option<&SplatGpu> = None;
+        for (s, &sid) in self
+            .pool_splats_cpu
+            .iter()
+            .zip(self.pool.splat_instance_ids_cpu.iter())
+        {
+            if sid != inst_idx {
+                continue;
+            }
+            let d2 = s.position().distance_squared(query_pos);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_splat = Some(s);
+            }
+        }
+        let s = best_splat?;
+        let (rgb, ramp) = unpack_rgb_ramp(s.cov0_color[3]);
+        let (_, fp, _, raw_mat_slot) = unpack_kind_footprint_mat(s.cov1_kind[3]);
+        let csg_slot_offset = self
+            .state
+            .world
+            .hecs_entity(target)
+            .filter(|&e| self.state.world.ecs.get::<&CsgGroupComp>(e).is_ok())
+            .map(|_| {
+                let csg_child_count = self
+                    .state
+                    .world
+                    .entity_ids()
+                    .iter()
+                    .filter(|&&cid| {
+                        self.state.world.is_effective_active(cid)
+                            && self
+                                .state
+                                .world
+                                .hecs_entity(cid)
+                                .map(|ce| {
+                                    self.state
+                                        .world
+                                        .ecs
+                                        .get::<&Parent>(ce)
+                                        .map(|p| p.0 == target)
+                                        .unwrap_or(false)
+                                        && self
+                                            .state
+                                            .world
+                                            .ecs
+                                            .get::<&ProceduralSdfComp>(ce)
+                                            .is_ok()
+                                })
+                                .unwrap_or(false)
+                    })
+                    .count();
+                csg_child_count.saturating_sub(1) as u16
+            })
+            .unwrap_or(0);
+        let mat_slot = if csg_slot_offset > 0 {
+            if raw_mat_slot > csg_slot_offset {
+                raw_mat_slot - csg_slot_offset
+            } else {
+                0
+            }
+        } else {
+            raw_mat_slot
+        };
+        Some((rgb, ramp, fp, mat_slot))
+    }
+
+    /// Live 60 FPS incremental GPU splat-paint preview during Edit-mode viewport brush dragging.
+    /// Writes ONLY `entity`'s contiguous splat slice into `pool.rest_splats_buf` with ZERO CPU re-bake!
+    /// Never mutates `state.world` (caller commits one coalesced `EngineCommand::SplatPaintStroke` on mouse release).
+    pub fn preview_paint_dab_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        local_dab: &PaintDab,
+        style: &PaintStrokeStyle,
+    ) -> usize {
+        if self.mode.is_playing() {
+            return 0;
+        }
+        let target = self.resolve_paint_target_entity(entity);
+        let Some(&inst_idx) = self.entity_to_instance.get(&target) else {
+            return 0;
+        };
+        if self.pool_splats_cpu.len() != self.pool.splat_instance_ids_cpu.len() {
+            return 0;
+        }
+        let Some(start) = self
+            .pool
+            .splat_instance_ids_cpu
+            .iter()
+            .position(|&sid| sid == inst_idx)
+        else {
+            return 0;
+        };
+        let mut end = start;
+        while end < self.pool.splat_instance_ids_cpu.len()
+            && self.pool.splat_instance_ids_cpu[end] == inst_idx
+        {
+            end += 1;
+        }
+        if start >= end {
+            return 0;
+        }
+
+        let Some(e) = self.state.world.hecs_entity(target) else {
+            return 0;
+        };
+        let is_csg = self.state.world.ecs.get::<&CsgGroupComp>(e).is_ok();
+        let csg_child_count = if is_csg {
+            self.state
+                .world
+                .entity_ids()
+                .iter()
+                .filter(|&&cid| {
+                    self.state.world.parent_of(cid) == Some(target)
+                        && self.state.world.is_self_active(cid)
+                        && self
+                            .state
+                            .world
+                            .hecs_entity(cid)
+                            .map(|ce| self.state.world.ecs.get::<&ProceduralSdfComp>(ce).is_ok())
+                            .unwrap_or(false)
+                })
+                .count()
+        } else {
+            1
+        };
+        let slot_offset = csg_child_count.saturating_sub(1) as u16;
+        let palette = self
+            .state
+            .world
+            .ecs
+            .get::<&SplatPaintLayerComp>(e)
+            .ok()
+            .map(|l| l.palette.clone())
+            .unwrap_or_else(|| SplatPaintLayerComp::default().palette);
+        let palette_len = palette.len().min(MAX_PAINT_PALETTE);
+        let max_slot = slot_offset.saturating_add(palette_len as u16).min(2047);
+
+        // Convert local_dab to world space if this Edit pool holds world-space MPM rest splats
+        let is_world_live = self
+            .pool
+            .instances_cpu
+            .get(inst_idx as usize)
+            .map(|i| i.is_world_space_live())
+            .unwrap_or(false);
+        let eff_dab = if is_world_live {
+            let model = self
+                .state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            let wp = model.transform_point3(Vec3::from(local_dab.pos));
+            let wn = if model.is_finite() && model.determinant().abs() > 1e-8 {
+                model
+                    .inverse()
+                    .transpose()
+                    .transform_vector3(Vec3::from(local_dab.normal))
+                    .normalize_or_zero()
+            } else {
+                model
+                    .transform_vector3(Vec3::from(local_dab.normal))
+                    .normalize_or_zero()
+            };
+            let avg_s = ((model.x_axis.truncate().length()
+                + model.y_axis.truncate().length()
+                + model.z_axis.truncate().length())
+                / 3.0)
+                .max(1e-3);
+            PaintDab {
+                pos: wp.to_array(),
+                normal: wn.to_array(),
+                radius: local_dab.radius * avg_s,
+            }
+        } else {
+            *local_dab
+        };
+
+        let base_copy: Option<Vec<SplatGpu>> = if style.blend == PaintBlendMode::Erase {
+            let mut local_base: Option<Vec<SplatGpu>> = if let Some(rt) =
+                resolve_entity_terrain_chunks(&self.state.world, target, &mut self.state.assets, true)
+            {
+                let mut v = Vec::new();
+                for aid in &rt.chunk_asset_ids {
+                    if let Some(a) = self.state.assets.get(*aid) {
+                        v.extend_from_slice(&a.splats);
+                    }
+                }
+                Some(v)
+            } else if let Some(rv) = resolve_entity_destruct_bricks(
+                &self.state.world,
+                target,
+                &mut self.state.assets,
+                true,
+            ) {
+                let mut v = Vec::new();
+                for aid in &rv.brick_asset_ids {
+                    if let Some(a) = self.state.assets.get(*aid) {
+                        v.extend_from_slice(&a.splats);
+                    }
+                }
+                Some(v)
+            } else {
+                resolve_entity_unpainted_local_asset(
+                    &self.state.world,
+                    target,
+                    &mut self.state.assets,
+                    self.state.bake_resolution,
+                )
+                .and_then(|aid| self.state.assets.get(aid))
+                .map(|a| {
+                    let mut v = a.splats.clone();
+                    let is_ext = self
+                        .state
+                        .world
+                        .ecs
+                        .get::<&SplatAssetRefComp>(e)
+                        .is_ok();
+                    if is_ext {
+                        if let Ok(m) = self.state.world.ecs.get::<&PixelMaterialComp>(e) {
+                            for s in &mut v {
+                                apply_pixel_material_to_external_splat(s, &m);
+                            }
+                        }
+                    }
+                    v
+                })
+            };
+            if let Some(ref mut v) = local_base {
+                if v.len() > (end - start) {
+                    local_base = None;
+                } else if is_world_live {
+                    let model = self
+                        .state
+                        .world
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0)
+                        .unwrap_or(Mat4::IDENTITY);
+                    if !model.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+                        for s in v.iter_mut() {
+                            *s = s.transformed(model);
+                        }
+                    }
+                }
+            }
+            local_base
+        } else {
+            None
+        };
+
+        let touched = apply_single_dab_incremental_with_offset(
+            &mut self.pool_splats_cpu[start..end],
+            base_copy.as_deref(),
+            &eff_dab,
+            style,
+            slot_offset,
+            max_slot,
+        );
+        if touched == 0 {
+            return 0;
+        }
+
+        // Only now that splats actually changed, ensure GPU materials table & GpuInstance expose
+        // a dedicated contiguous `[base_mat(s), ...palette]` with `INSTANCE_FLAG_PER_SPLAT_MAT`
+        // (tracking ownership explicitly via `paint_preview_palette_ready` to prevent CSG aliasing!).
+        let entity_has_committed_paint = self
+            .state
+            .world
+            .ecs
+            .get::<&SplatPaintLayerComp>(e)
+            .ok()
+            .map(|l| l.has_active_paint())
+            .unwrap_or(false);
+        let already_owned =
+            entity_has_committed_paint || self.paint_preview_palette_ready.contains(&target);
+        if !already_owned {
+            if let Some(mut cur_inst) = self.pool.instances_cpu.get(inst_idx as usize).copied() {
+                let cur_mat_base = cur_inst.material_id() as usize;
+                let mut mats = self.pool.materials_cpu.clone();
+                let new_base = mats.len() as u32;
+                if is_csg {
+                    for k in 0..csg_child_count.max(1) {
+                        let mut m = mats.get(cur_mat_base + k).copied().unwrap_or_default();
+                        m.packed_ext[2] &= 0xFFFF;
+                        m.packed_ext[0] &= !(1u32 << 31);
+                        mats.push(m);
+                    }
+                } else {
+                    let mut base_m =
+                        build_entity_material_gpu(&self.state.world, target).unwrap_or_default();
+                    base_m.packed_ext[2] &= 0xFFFF;
+                    base_m.packed_ext[0] &= !(1u32 << 31);
+                    mats.push(base_m);
+                }
+                let (base_outline, palette_mode, pixel_override) = self
+                    .state
+                    .world
+                    .ecs
+                    .get::<&PixelMaterialComp>(e)
+                    .map(|m| (m.outline_group_id, m.palette_mode as u8, m.pixel_override))
+                    .unwrap_or((1, 0, false));
+                for preset in palette.iter().take(MAX_PAINT_PALETTE) {
+                    mats.push(preset.to_material_gpu(base_outline, palette_mode, pixel_override));
+                }
+                self.pool.upload_materials(device, queue, &mats);
+                cur_inst.entity_id_flags[2] &= !INSTANCE_FLAG_TINT_OVERRIDE;
+                cur_inst = cur_inst.with_material_id(new_base, true);
+                self.pool.update_single_instance(queue, inst_idx, cur_inst);
+                self.paint_preview_palette_ready.insert(target);
+            }
+        }
+
+        self.pool
+            .write_rest_splats_slice(queue, start, &self.pool_splats_cpu[start..end]);
+        self.paint_preview_dirty = true;
+        touched
+    }
+
+    /// Discard any uncommitted live paint preview mutations on GPU buffers by re-syncing from `state.world`.
+    pub fn cancel_paint_preview(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if !self.mode.is_playing() && self.paint_preview_dirty {
+            self.sync_world_to_gpu(device, queue);
+        }
     }
 
     /// Run Command/Sync stages of `EngineSchedule` (`Command -> Hierarchy -> AssetSync -> InstanceSync`).
@@ -272,6 +669,8 @@ impl EngineHost {
         self.edit_anim_preview_bones.clear();
         self.pending_mpm_rest_instance_restore = false;
         self.prev_kinematic_collider_pos.clear();
+        self.paint_preview_palette_ready.clear();
+        self.paint_preview_dirty = false;
         // Warm TerrainComp & DestructibleVoxelComp caches once per scene/edit rebuild so Studio
         // brush raycasts, Inspector stats, and GPU baking hit zero-copy `*_cow()` at 60 FPS.
         for (_, tc) in self
@@ -1179,6 +1578,21 @@ impl EngineHost {
         cmd: EngineCommand,
         coalesce_key: Option<&str>,
     ) -> Result<CommandReceipt, String> {
+        if self.paint_preview_dirty
+            && !self.mode.is_playing()
+            && matches!(
+                cmd,
+                EngineCommand::SetSimControl {
+                    control: engine_command::command::SimControl::Play
+                        | engine_command::command::SimControl::Pause
+                } | EngineCommand::StepSim { .. }
+                    | EngineCommand::Undo { .. }
+                    | EngineCommand::Redo { .. }
+                    | EngineCommand::Rollback { .. }
+            )
+        {
+            self.sync_world_to_gpu(device, queue);
+        }
         let (mut receipt, dirty) = self
             .bus
             .execute(&mut self.state, source, cmd, coalesce_key)?;
@@ -1200,6 +1614,23 @@ impl EngineHost {
         label: impl Into<String>,
         cmds: Vec<EngineCommand>,
     ) -> Result<CommandReceipt, String> {
+        if self.paint_preview_dirty
+            && !self.mode.is_playing()
+            && cmds.iter().any(|cmd| {
+                matches!(
+                    cmd,
+                    EngineCommand::SetSimControl {
+                        control: engine_command::command::SimControl::Play
+                            | engine_command::command::SimControl::Pause
+                    } | EngineCommand::StepSim { .. }
+                        | EngineCommand::Undo { .. }
+                        | EngineCommand::Redo { .. }
+                        | EngineCommand::Rollback { .. }
+                )
+            })
+        {
+            self.sync_world_to_gpu(device, queue);
+        }
         let (mut receipt, dirty) = self
             .bus
             .execute_batch(&mut self.state, source, label, cmds)?;
@@ -2753,22 +3184,27 @@ impl EngineHost {
             let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
             let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
             let splat_offset = new_splats.len() as u32;
+            let mut local_chunk_splats = Vec::new();
             let mut reactions = Vec::new();
             for &aid in &resolved.chunk_asset_ids {
                 if let Some(asset) = self.state.assets.get(aid) {
-                    for (i, ls) in asset.splats.iter().enumerate() {
-                        let s = if is_identity {
-                            *ls
-                        } else {
-                            ls.transformed(resolved.model)
-                        };
-                        new_splats.push(s);
-                        new_inst_ids.push(inst_idx);
-                        if resolved.trails_enabled {
+                    local_chunk_splats.extend_from_slice(&asset.splats);
+                    if resolved.trails_enabled {
+                        for i in 0..asset.splats.len() {
                             reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
                         }
                     }
                 }
+            }
+            apply_entity_paint_layer_in_place(pw, id, &mut local_chunk_splats, 0);
+            for ls in local_chunk_splats {
+                let s = if is_identity {
+                    ls
+                } else {
+                    ls.transformed(resolved.model)
+                };
+                new_splats.push(s);
+                new_inst_ids.push(inst_idx);
             }
             let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
             if resolved.trails_enabled && splat_count > 0 {
@@ -2816,18 +3252,21 @@ impl EngineHost {
             let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
             let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
             let splat_offset = new_splats.len() as u32;
+            let mut local_brick_splats = Vec::new();
             for &aid in &resolved.brick_asset_ids {
                 if let Some(asset) = self.state.assets.get(aid) {
-                    for ls in &asset.splats {
-                        let s = if is_identity {
-                            *ls
-                        } else {
-                            ls.transformed(resolved.model)
-                        };
-                        new_splats.push(s);
-                        new_inst_ids.push(inst_idx);
-                    }
+                    local_brick_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(pw, id, &mut local_brick_splats, 0);
+            for ls in local_brick_splats {
+                let s = if is_identity {
+                    ls
+                } else {
+                    ls.transformed(resolved.model)
+                };
+                new_splats.push(s);
+                new_inst_ids.push(inst_idx);
             }
             let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
             if splat_count > 0 {
@@ -3771,7 +4210,7 @@ impl EngineHost {
             };
             self.prev_kinematic_collider_pos.insert(eid, pos);
 
-            let local_ext = sdf.shape.local_half_extents();
+            let local_ext = bounds_with_modifiers(&sdf.shape, &sdf.modifiers);
             let c0 = global.x_axis.truncate().abs();
             let c1 = global.y_axis.truncate().abs();
             let c2 = global.z_axis.truncate().abs();
@@ -3786,7 +4225,9 @@ impl EngineHost {
                 .max(global.z_axis.truncate().length())
                 .max(0.05);
             let (shape_id, ext_vec) = match sdf.shape {
-                SdfShape::Sphere { radius } => (1.0f32, [radius * max_scale, 0.0, 0.0]),
+                SdfShape::Sphere { radius } if sdf.modifiers.is_empty() => {
+                    (1.0f32, [radius * max_scale, 0.0, 0.0])
+                }
                 _ => (2.0f32, rot_ext.to_array()),
             };
             dyn_cols.push(SdfColliderGpu {
@@ -4346,7 +4787,11 @@ impl EngineHost {
                     "engine.terrain_export_heightmap",
                     "engine.chem_export_heatmap",
                     "engine.asset_export",
-                    "engine.asset_import"
+                    "engine.asset_import",
+                    "engine.paint_stroke",
+                    "engine.paint_decal",
+                    "engine.paint_clear",
+                    "engine.sprite_extrude"
                 ]
             })),
             "engine.physics_stats" => {
@@ -4379,6 +4824,31 @@ impl EngineHost {
                 let q: EngineQuery = serde_json::from_value(params)
                     .map_err(|e| (-32602, format!("Invalid EngineQuery: {e}")))?;
                 match q {
+                    EngineQuery::Raycast {
+                        origin,
+                        dir,
+                        max_dist,
+                    } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let hit = if let Some(ref pw) = self.play_world {
+                            raycast_world_with_assets(
+                                pw,
+                                &mut self.state.assets,
+                                Vec3::from(origin),
+                                Vec3::from(dir),
+                                max_dist,
+                            )
+                        } else {
+                            raycast_world_with_assets(
+                                &self.state.world,
+                                &mut self.state.assets,
+                                Vec3::from(origin),
+                                Vec3::from(dir),
+                                max_dist,
+                            )
+                        };
+                        serde_json::to_value(hit).map_err(|e| (-32603, e.to_string()))
+                    }
                     EngineQuery::PickPixel { px } => {
                         let sc = self.state.settings.pixel_scale.max(1);
                         let pick =
@@ -4962,6 +5432,272 @@ impl EngineHost {
                     "path": req.path.display().to_string(),
                 }))
             }
+            "engine.paint_stroke" => {
+                #[derive(serde::Deserialize)]
+                struct PaintStrokeReq {
+                    entity: EntityId,
+                    #[serde(default)]
+                    op: Option<PaintOp>,
+                    #[serde(default)]
+                    dabs: Vec<PaintDab>,
+                    #[serde(default)]
+                    style: Option<PaintStrokeStyle>,
+                }
+                let req: PaintStrokeReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid paint_stroke params: {e}")))?;
+                let op = if let Some(op) = req.op {
+                    op
+                } else {
+                    PaintOp::Stroke {
+                        dabs: req.dabs,
+                        style: req.style.unwrap_or_default(),
+                    }
+                };
+                let target = self.resolve_paint_target_entity(req.entity);
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::SplatPaintStroke { entity: target, op },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                self.flush_pending_gpu_state(device, queue);
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.paint_decal" => {
+                #[derive(serde::Deserialize)]
+                struct PaintDecalReq {
+                    entity: EntityId,
+                    origin: [f32; 3],
+                    #[serde(default = "def_axis_x")]
+                    right: [f32; 3],
+                    #[serde(default = "def_axis_y")]
+                    up: [f32; 3],
+                    #[serde(default = "def_axis_neg_z")]
+                    forward: [f32; 3],
+                    #[serde(default = "def_decal_ext")]
+                    half_extents: [f32; 3],
+                    #[serde(default = "def_normal_fade")]
+                    normal_fade_cos: f32,
+                    #[serde(default)]
+                    source_uri: Option<String>,
+                    #[serde(default)]
+                    builtin_stamp: Option<BuiltInStamp>,
+                    #[serde(default = "def_white_rgb")]
+                    tint: [u8; 3],
+                    #[serde(default = "def_one")]
+                    opacity: f32,
+                    #[serde(default)]
+                    blend: PaintBlendMode,
+                    #[serde(default = "def_true")]
+                    pixel_nearest: bool,
+                    #[serde(default)]
+                    ramp_id: Option<u8>,
+                    #[serde(default)]
+                    footprint: Option<FootprintShape>,
+                    #[serde(default)]
+                    material_slot: Option<u8>,
+                }
+                fn def_axis_x() -> [f32; 3] { [1.0, 0.0, 0.0] }
+                fn def_axis_y() -> [f32; 3] { [0.0, 1.0, 0.0] }
+                fn def_axis_neg_z() -> [f32; 3] { [0.0, 0.0, -1.0] }
+                fn def_decal_ext() -> [f32; 3] { [0.35, 0.35, 0.35] }
+                fn def_normal_fade() -> f32 { 0.25 }
+                fn def_white_rgb() -> [u8; 3] { [255, 255, 255] }
+                fn def_one() -> f32 { 1.0 }
+                fn def_true() -> bool { true }
+
+                let req: PaintDecalReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid paint_decal params: {e}")))?;
+                let target = self.resolve_paint_target_entity(req.entity);
+                let op = PaintOp::ProjectionDecal {
+                    origin: req.origin,
+                    right: req.right,
+                    up: req.up,
+                    forward: req.forward,
+                    half_extents: req.half_extents,
+                    normal_fade_cos: req.normal_fade_cos,
+                    source_uri: req.source_uri,
+                    builtin_stamp: req.builtin_stamp,
+                    tint: req.tint,
+                    opacity: req.opacity,
+                    blend: req.blend,
+                    pixel_nearest: req.pixel_nearest,
+                    ramp_id: req.ramp_id,
+                    footprint: req.footprint,
+                    material_slot: req.material_slot,
+                };
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::SplatPaintStroke { entity: target, op },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                self.flush_pending_gpu_state(device, queue);
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.paint_clear" => {
+                #[derive(serde::Deserialize)]
+                struct PaintClearReq {
+                    entity: EntityId,
+                }
+                let req: PaintClearReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid paint_clear params: {e}")))?;
+                let target = self.resolve_paint_target_entity(req.entity);
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::SplatPaintClear { entity: target },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                self.flush_pending_gpu_state(device, queue);
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.sprite_extrude" => {
+                #[derive(serde::Deserialize)]
+                struct SpriteExtrudeReq {
+                    #[serde(default)]
+                    name: Option<String>,
+                    #[serde(default)]
+                    source_uri: Option<String>,
+                    #[serde(default)]
+                    builtin_sprite: Option<BuiltInSprite>,
+                    #[serde(default)]
+                    profile: Option<SpriteExtrudeProfile>,
+                    #[serde(default)]
+                    pixel_size: Option<f32>,
+                    #[serde(default)]
+                    alpha_threshold: Option<u8>,
+                    #[serde(default)]
+                    side_darken: Option<f32>,
+                    #[serde(default)]
+                    outline_darken: Option<f32>,
+                    #[serde(default)]
+                    footprint: Option<FootprintShape>,
+                    #[serde(default)]
+                    outline_group_id: Option<u16>,
+                    #[serde(default)]
+                    ramp_id: Option<u8>,
+                    #[serde(default)]
+                    pos: Option<[f32; 3]>,
+                    #[serde(default)]
+                    rot_deg: Option<[f32; 3]>,
+                    #[serde(default)]
+                    scale: Option<[f32; 3]>,
+                    #[serde(default)]
+                    as_destructible: bool,
+                }
+                let req: SpriteExtrudeReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid sprite_extrude params: {e}")))?;
+                let mut comp = SpriteExtrudeComp::default();
+                comp.source_uri = req.source_uri.clone();
+                if let Some(b) = req.builtin_sprite {
+                    comp.builtin_sprite = b;
+                }
+                if let Some(p) = req.profile {
+                    comp.profile = p;
+                }
+                if let Some(ps) = req.pixel_size {
+                    if !ps.is_finite() || ps <= 0.0 {
+                        return Err((-32602, "pixel_size must be finite and > 0".to_string()));
+                    }
+                    comp.pixel_size = ps.clamp(0.01, 1.0);
+                }
+                if let Some(a) = req.alpha_threshold {
+                    comp.alpha_threshold = a;
+                }
+                if let Some(sd) = req.side_darken {
+                    if !sd.is_finite() {
+                        return Err((-32602, "side_darken must be finite".to_string()));
+                    }
+                    comp.side_darken = sd.clamp(0.3, 1.0);
+                }
+                if let Some(od) = req.outline_darken {
+                    if !od.is_finite() {
+                        return Err((-32602, "outline_darken must be finite".to_string()));
+                    }
+                    comp.outline_darken = od.clamp(0.0, 0.6);
+                }
+                if let Some(fp) = req.footprint {
+                    comp.footprint = fp;
+                }
+                if let Some(og) = req.outline_group_id {
+                    comp.outline_group_id = og;
+                }
+                if let Some(rm) = req.ramp_id {
+                    comp.ramp_id = rm;
+                }
+                // Validate source image / bake before spawning!
+                let preview_splats =
+                    engine_assets::sprite_extrude::bake_sprite_extrude_comp(&comp, None)
+                        .map_err(|e| (-32000, e))?;
+                let splat_count = preview_splats.len();
+                let entity_name = req.name.unwrap_or_else(|| {
+                    if let Some(ref uri) = comp.source_uri {
+                        Path::new(uri)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| format!("Sprite_{s}"))
+                            .unwrap_or_else(|| "ExtrudedSprite".to_string())
+                    } else {
+                        format!("Sprite_{:?}", comp.builtin_sprite)
+                    }
+                });
+                let tr = Transform {
+                    pos: req.pos.unwrap_or([0.0, 0.7, 0.0]),
+                    rot_deg: req.rot_deg.unwrap_or([0.0, 0.0, 0.0]),
+                    scale: req.scale.unwrap_or([1.0, 1.0, 1.0]),
+                };
+                let bp = if req.as_destructible {
+                    let dv =
+                        engine_assets::sprite_extrude::sprite_extrude_to_destructible(&comp, None)
+                            .map_err(|e| (-32000, e))?;
+                    EntityBlueprint {
+                        name: entity_name.clone(),
+                        tags: vec!["sprite".into(), "destructible".into()],
+                        transform: tr,
+                        destructible_voxel: Some(dv),
+                        ..Default::default()
+                    }
+                } else {
+                    EntityBlueprint {
+                        name: entity_name.clone(),
+                        tags: vec!["sprite".into(), "extrude".into()],
+                        transform: tr,
+                        sprite_extrude: Some(comp),
+                        material: Some(PixelMaterialComp {
+                            color: [255, 255, 255],
+                            outline_group_id: req.outline_group_id.unwrap_or(1),
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                };
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::SpawnEntity { blueprint: bp },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                self.flush_pending_gpu_state(device, queue);
+                Ok(serde_json::json!({
+                    "entity_id": receipt.affected_entity,
+                    "name": entity_name,
+                    "splat_count": splat_count,
+                    "as_destructible": req.as_destructible,
+                }))
+            }
             _ => Err((-32601, format!("Method '{method}' not found"))),
         }
     }
@@ -5505,6 +6241,7 @@ mod tests {
         let sdf = ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.65 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 1.0,
             anisotropy: 0.25,
@@ -5777,6 +6514,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.7 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 1.0,
                 anisotropy: 0.25,
@@ -7824,6 +8562,7 @@ mod tests {
                     half_extents: [0.12, 0.25, 0.12],
                 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.1,
@@ -7838,6 +8577,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.18 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.1,
@@ -7916,6 +8656,7 @@ mod tests {
                     radius: 0.22,
                 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.1,
@@ -8052,6 +8793,7 @@ mod tests {
                     half_extents: [0.3, 0.3, 0.3],
                 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.1,
@@ -8213,6 +8955,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.15 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.0,
@@ -8236,6 +8979,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.12 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.0,
@@ -8270,6 +9014,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.15 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.0,
@@ -8297,6 +9042,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.22 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.0,
@@ -8563,6 +9309,7 @@ return M
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.3 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.9,
                 anisotropy: 0.0,
@@ -10005,6 +10752,7 @@ return M
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.45 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: Some(0.14),
                 ..ProceduralSdfComp::default()
             }),
@@ -10427,6 +11175,654 @@ return M
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authoring_showcase_preset_ron_roundtrip_and_per_splat_paint_gpu_materials() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::LoadPreset {
+                name: "authoring_showcase".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(
+            host.pool_splats_cpu.len() > 2000,
+            "authoring_showcase should bake rich splats, got {}",
+            host.pool_splats_cpu.len()
+        );
+
+        // Verify RON roundtrip preserves SplatPaintLayerComp, SpriteExtrudeComp, and SDF modifiers
+        let ron_path = std::env::temp_dir().join("codeclaw_authoring_showcase_rt.ron");
+        let doc = SceneDoc::from_world(&host.state.world);
+        doc.save_ron(&ron_path).expect("RON serialize authoring_showcase");
+        let parsed = SceneDoc::load_from_path(&ron_path).expect("RON parse authoring_showcase");
+        let _ = std::fs::remove_file(&ron_path);
+        assert_eq!(parsed.entities.len(), doc.entities.len());
+
+        // Verify PaintedRuneMonolith has INSTANCE_FLAG_PER_SPLAT_MAT & painted slots 1, 2, 5
+        let hero_id = host
+            .state
+            .world
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name == "PaintedRuneMonolith")
+            .expect("PaintedRuneMonolith")
+            .id;
+        let inst_idx = *host
+            .entity_to_instance
+            .get(&hero_id)
+            .expect("hero instance");
+        let inst = host.pool.instances_cpu[inst_idx as usize];
+        assert_ne!(
+            inst.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT,
+            0,
+            "PaintedRuneMonolith must enable INSTANCE_FLAG_PER_SPLAT_MAT"
+        );
+        let mut saw_gold = false;
+        let mut saw_rune = false;
+        let mut saw_moss = false;
+        for (s, &sid) in host
+            .pool_splats_cpu
+            .iter()
+            .zip(host.pool.splat_instance_ids_cpu.iter())
+        {
+            if sid == inst_idx {
+                let (_, _, _, slot) = unpack_kind_footprint_mat(s.cov1_kind[3]);
+                if slot == 2 {
+                    saw_gold = true;
+                } else if slot == 3 {
+                    saw_rune = true;
+                } else if slot == 5 {
+                    saw_moss = true;
+                }
+            }
+        }
+        assert!(saw_gold, "Expected Brushed Gold painted splats (slot 2)");
+        assert!(saw_rune, "Expected Emissive Rune decal splats (slot 3)");
+        assert!(saw_moss, "Expected Velvet Moss surface coat splats (slot 5)");
+
+        // Verify actual GPU MaterialGpu properties at base + slot (guards against palette off-by-one!)
+        let base_mat = inst.material_id() as usize;
+        let gold_mat = host.pool.materials_cpu[base_mat + 2];
+        let rune_mat = host.pool.materials_cpu[base_mat + 3];
+        let moss_mat = host.pool.materials_cpu[base_mat + 5];
+        assert!(
+            gold_mat.pbr_params[0] > 0.9,
+            "Slot 2 (Brushed Gold) metallic must be > 0.9, got {}",
+            gold_mat.pbr_params[0]
+        );
+        let rune_emissive_peak = rune_mat.emissive_sss[0]
+            .max(rune_mat.emissive_sss[1])
+            .max(rune_mat.emissive_sss[2]);
+        assert!(
+            rune_emissive_peak > 2.0,
+            "Slot 3 (Emissive Rune) emissive peak must be > 2.0, got {rune_emissive_peak}"
+        );
+        let moss_shading = (moss_mat.packed_ext[0] >> 24) & 0xF;
+        assert_eq!(
+            moss_shading, 3,
+            "Slot 5 (Velvet Moss) shading_model must be 3 (TwoSidedFoliage)"
+        );
+
+        // Verify SpriteSwordInflated is hittable via raycast_edit_world!
+        let sword_id = host
+            .state
+            .world
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name == "SpriteSwordInflated")
+            .expect("SpriteSwordInflated")
+            .id;
+        let hit = host.raycast_edit_world(Vec3::new(1.45, 0.72, 3.0), Vec3::NEG_Z, 10.0);
+        assert!(hit.hit, "Raycast should hit SpriteSwordInflated");
+        assert_eq!(hit.entity_id, Some(sword_id));
+    }
+
+    #[test]
+    fn splat_paint_preview_commit_undo_redo_sdf_rebake_and_export_parity() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        // Spawn a clean standalone SDF sphere
+        let receipt = host
+            .execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "PaintSphere".to_string(),
+                        transform: Transform {
+                            pos: [0.0, 1.0, 0.0],
+                            ..Default::default()
+                        },
+                        sdf: Some(ProceduralSdfComp {
+                            shape: SdfShape::Sphere { radius: 0.6 },
+                            res_override: Some(0.10),
+                            ..Default::default()
+                        }),
+                        material: Some(PixelMaterialComp {
+                            color: [100, 100, 120],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let sphere_id = receipt.affected_entity.unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        // 1. Live GPU dab preview must touch splats with ZERO AssetServer bake_count increase!
+        let bakes_before_preview = host.state.assets.bake_count();
+        let touched = host.preview_paint_dab_gpu(
+            &gpu.device,
+            &gpu.queue,
+            sphere_id,
+            &PaintDab {
+                pos: [0.0, 0.0, 0.6],
+                normal: [0.0, 0.0, 1.0],
+                radius: 0.35,
+            },
+            &PaintStrokeStyle {
+                color: [255, 210, 40],
+                opacity: 1.0,
+                material_slot: Some(1),
+                ..Default::default()
+            },
+        );
+        assert!(touched > 0, "Live GPU preview dab must touch front splats");
+        assert_eq!(
+            host.state.assets.bake_count(),
+            bakes_before_preview,
+            "Live preview dab must NOT trigger CPU SDF re-bake"
+        );
+
+        // 2. Commit via RPC engine.paint_stroke + engine.paint_decal
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.paint_stroke",
+            serde_json::json!({
+                "entity": sphere_id,
+                "dabs": [{ "pos": [0.0, 0.0, 0.6], "normal": [0.0, 0.0, 1.0], "radius": 0.38 }],
+                "style": {
+                    "color": [255, 200, 30],
+                    "opacity": 1.0,
+                    "hardness": 0.85,
+                    "blend": "replace",
+                    "falloff": "hard",
+                    "material_slot": 1,
+                    "normal_cone_cos": 0.1
+                }
+            }),
+        )
+        .unwrap();
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.paint_decal",
+            serde_json::json!({
+                "entity": sphere_id,
+                "origin": [0.0, 0.6, 0.0],
+                "right": [1.0, 0.0, 0.0],
+                "up": [0.0, 0.0, -1.0],
+                "forward": [0.0, -1.0, 0.0],
+                "half_extents": [0.35, 0.35, 0.35],
+                "builtin_stamp": "star",
+                "tint": [50, 240, 255],
+                "material_slot": 2
+            }),
+        )
+        .unwrap();
+
+        let count_slot = |h: &EngineHost, slot_want: u16| -> usize {
+            let ii = *h.entity_to_instance.get(&sphere_id).unwrap();
+            h.pool_splats_cpu
+                .iter()
+                .zip(h.pool.splat_instance_ids_cpu.iter())
+                .filter(|(s, sid)| **sid == ii && unpack_kind_footprint_mat(s.cov1_kind[3]).3 == slot_want)
+                .count()
+        };
+        assert!(count_slot(&host, 1) > 0, "Committed gold stroke must exist");
+        assert!(count_slot(&host, 2) > 0, "Committed star decal must exist");
+
+        // 3. Changing SDF resolution preserves paint layer non-destructively!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::PatchEntity {
+                id: sphere_id,
+                patch: engine_ecs::world::EntityPatch {
+                    sdf: Some(Some(ProceduralSdfComp {
+                        shape: SdfShape::Sphere { radius: 0.6 },
+                        res_override: Some(0.08),
+                        ..Default::default()
+                    })),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(
+            count_slot(&host, 1) > 0 && count_slot(&host, 2) > 0,
+            "Non-destructive paint must survive SDF resolution re-bake!"
+        );
+
+        // 4. Export painted entity to .spz preserves gold RGB!
+        let dir = std::env::temp_dir().join("codeclaw_phase2_paint_export");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spz_path = dir.join("painted.spz");
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.asset_export",
+            serde_json::json!({ "out": spz_path, "entity": sphere_id }),
+        )
+        .unwrap();
+        let (reloaded, _) =
+            engine_assets::loader::load_asset_from_path_with_options(&spz_path, &AssetImportOptions::default())
+                .unwrap();
+        let has_gold_rgb = reloaded.splats.iter().any(|s| {
+            let (rgb, _) = unpack_rgb_ramp(s.cov0_color[3]);
+            rgb[0] > 210 && rgb[1] > 160 && rgb[2] < 90
+        });
+        assert!(has_gold_rgb, "Exported .spz must preserve painted gold RGB");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // 5. Clear paint + Undo restores painted splats!
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.paint_clear",
+            serde_json::json!({ "entity": sphere_id }),
+        )
+        .unwrap();
+        assert_eq!(count_slot(&host, 1), 0, "paint_clear must remove painted slots");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Undo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(count_slot(&host, 1) > 0, "Undo after paint_clear must restore paint");
+    }
+
+    #[test]
+    fn sprite_extrude_rpc_to_destructible_play_blast_and_stop_rollback() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        let spawned = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.sprite_extrude",
+                serde_json::json!({
+                    "name": "HeroShield",
+                    "builtin_sprite": "shield",
+                    "profile": { "Inflated": { "max_depth_layers": 5, "roundness": 0.9 } },
+                    "pixel_size": 0.09,
+                    "pos": [0.0, 0.8, 0.0]
+                }),
+            )
+            .unwrap();
+        let sid = EntityId(spawned["entity_id"].as_u64().expect("entity_id"));
+        assert!(spawned["splat_count"].as_u64().unwrap() > 100);
+
+        // Convert SpriteExtrudeComp -> DestructibleVoxelComp (and verify Undo/Redo!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::SpriteExtrudeToDestructible { entity: sid },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        {
+            let e = host.state.world.hecs_entity(sid).unwrap();
+            assert!(host.state.world.ecs.get::<&SpriteExtrudeComp>(e).is_err());
+            assert!(host.state.world.ecs.get::<&DestructibleVoxelComp>(e).is_ok());
+        }
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Undo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        {
+            let e = host.state.world.hecs_entity(sid).unwrap();
+            assert!(host.state.world.ecs.get::<&SpriteExtrudeComp>(e).is_ok());
+        }
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::Redo { steps: 1 },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let before_voxels = {
+            let e = host.state.world.hecs_entity(sid).unwrap();
+            host.state
+                .world
+                .ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert!(before_voxels > 50);
+
+        // Play blast + Stop lossless rollback
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::DestructBlast {
+                entity: Some(sid),
+                world_center: [0.0, 0.8, 0.0],
+                radius: 0.45,
+                power: 5.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .unwrap();
+        let after_blast = {
+            let pw = host.active_world();
+            let e = pw.hecs_entity(sid).unwrap();
+            pw.ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert!(
+            after_blast < before_voxels,
+            "Blast must shatter extruded sprite voxels ({after_blast} < {before_voxels})"
+        );
+
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let restored = {
+            let e = host.state.world.hecs_entity(sid).unwrap();
+            host.state
+                .world
+                .ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .unwrap()
+                .inspect_snapshot()
+                .current_solid_count
+        };
+        assert_eq!(restored, before_voxels, "Stop must restore sprite voxels 100%");
+    }
+
+    #[test]
+    fn gate2_regressions_csg_paint_sync_mpm_voxel_paint_and_validation() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        // Default floating_island has a CsgGroupComp (#1) with children!
+        let csg_child_id = host
+            .state
+            .world
+            .entity_ids()
+            .iter()
+            .copied()
+            .find(|&id| host.state.world.has_csg_group_parent(id))
+            .expect("floating_island CSG child");
+        let csg_parent_id = host.state.world.parent_of(csg_child_id).expect("CSG parent");
+
+        // P1-1: Direct CommandBus SplatPaintStroke targeting CSG child redirects to parent CsgGroupComp
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::SplatPaintStroke {
+                entity: csg_child_id,
+                op: PaintOp::Stroke {
+                    dabs: vec![PaintDab {
+                        pos: [0.0, 0.5, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        radius: 1.5,
+                    }],
+                    style: PaintStrokeStyle {
+                        color: [255, 210, 40],
+                        opacity: 1.0,
+                        material_slot: Some(2),
+                        normal_cone_cos: -1.0,
+                        ..Default::default()
+                    },
+                },
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        {
+            let pe = host.state.world.hecs_entity(csg_parent_id).unwrap();
+            assert!(
+                host.state.world.ecs.get::<&SplatPaintLayerComp>(pe).is_ok(),
+                "CommandBus paint on CSG child must redirect to parent CsgGroupComp"
+            );
+        }
+
+        // P0-2: Moving an unrelated entity triggers sync_instances_fast; CSG child material must keep override_meta == 0!
+        let child_mat_slot = *host.entity_to_material.get(&csg_child_id).expect("child mat slot");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: csg_parent_id,
+                patch: engine_ecs::world::EntityPatch {
+                    transform: Some(Transform {
+                        pos: [0.25, 0.0, 0.0],
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let child_mat = host.pool.materials_cpu[child_mat_slot as usize];
+        assert_eq!(
+            (child_mat.packed_ext[2] >> 16) & 1,
+            0,
+            "sync_instances_fast must NOT re-enable override_meta on painted CSG child!"
+        );
+
+        // P1-3: Validation rejects zero-axis ProjectionDecal, inverted SurfaceCoat, and NaN palette
+        let bad_decal = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::SplatPaintStroke {
+                entity: csg_parent_id,
+                op: PaintOp::ProjectionDecal {
+                    origin: [0.0; 3],
+                    right: [0.0; 3],
+                    up: [0.0, 1.0, 0.0],
+                    forward: [0.0, 0.0, -1.0],
+                    half_extents: [0.3; 3],
+                    normal_fade_cos: 0.2,
+                    source_uri: Some("   ".into()),
+                    builtin_stamp: None,
+                    tint: [255; 3],
+                    opacity: 1.0,
+                    blend: PaintBlendMode::Mix,
+                    pixel_nearest: true,
+                    ramp_id: None,
+                    footprint: None,
+                    material_slot: None,
+                },
+            },
+            None,
+        );
+        assert!(bad_decal.is_err(), "Zero-axis / blank-URI decal must be rejected");
+
+        let bad_coat = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::SplatPaintStroke {
+                entity: csg_parent_id,
+                op: PaintOp::SurfaceCoat {
+                    axis: [0.0, 1.0, 0.0],
+                    min_dot: 0.9,
+                    max_dot: 0.2,
+                    min_y: None,
+                    max_y: None,
+                    color: [255; 3],
+                    opacity: 1.0,
+                    noise_strength: 0.0,
+                    seed: 1,
+                    ramp_id: None,
+                    footprint: None,
+                    material_slot: None,
+                },
+            },
+            None,
+        );
+        assert!(bad_coat.is_err(), "min_dot > max_dot SurfaceCoat must be rejected");
+
+        let mut bad_preset = SplatPaintLayerComp::default().palette;
+        bad_preset[0].metallic = f32::NAN;
+        let bad_pal = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::SplatPaintSetPalette {
+                entity: csg_parent_id,
+                palette: bad_preset,
+            },
+            None,
+        );
+        assert!(bad_pal.is_err(), "NaN float in PaintMaterialPreset must be rejected");
+
+        // P0-3: Painted DestructibleVoxelComp inside an MPM world retains painted slots!
+        let mut paint_vox = SplatPaintLayerComp::default();
+        paint_vox.push_op(PaintOp::Stroke {
+            dabs: vec![PaintDab {
+                pos: [0.0, 0.5, 0.0],
+                normal: [0.0, 1.0, 0.0],
+                radius: 2.0,
+            }],
+            style: PaintStrokeStyle {
+                color: [60, 240, 255],
+                opacity: 1.0,
+                material_slot: Some(3),
+                normal_cone_cos: -1.0,
+                ..Default::default()
+            },
+        });
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::LoadPreset {
+                name: "mpm_playground".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        let vox_rec = host
+            .execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "PaintedMpmCrate".to_string(),
+                        destructible_voxel: Some(DestructibleVoxelComp::new(
+                            engine_destruct::VoxelRecipe::CrateStack {
+                                width: 4,
+                                height: 4,
+                                depth: 4,
+                            },
+                            0.2,
+                        )),
+                        splat_paint_layer: Some(paint_vox),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+        let vox_id = vox_rec.affected_entity.unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let vox_inst_idx = *host.entity_to_instance.get(&vox_id).expect("vox inst");
+        let painted_vox_count = host
+            .pool_splats_cpu
+            .iter()
+            .zip(host.pool.splat_instance_ids_cpu.iter())
+            .filter(|(s, sid)| **sid == vox_inst_idx && unpack_kind_footprint_mat(s.cov1_kind[3]).3 == 3)
+            .count();
+        assert!(
+            painted_vox_count > 0,
+            "Painted DestructibleVoxelComp inside MPM world must retain painted slots!"
+        );
     }
 }
 

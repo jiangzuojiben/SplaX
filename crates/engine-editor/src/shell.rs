@@ -5,6 +5,10 @@ use crate::living_world_tools::{
     draw_chem_brush_toolbar, draw_destruct_tool_toolbar, find_active_chemistry_entity,
     has_active_destructible_entity, interact_and_draw_chem_brush, interact_and_draw_destruct_tool,
 };
+use crate::paint_tool::{
+    SplatPaintInteractionOut, SplatPaintSubTool, SplatPaintToolState, draw_splat_paint_toolbar,
+    interact_and_draw_splat_paint,
+};
 use crate::terrain_tools::{
     TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
     interact_and_draw_terrain_brush,
@@ -36,7 +40,9 @@ use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
 use engine_script::ScriptLogLevel;
+use engine_splat::paint::{PaintDab, PaintStrokeStyle};
 use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 use glam::Mat4;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -88,6 +94,8 @@ pub struct EditorFrameOutput {
     pub viewport_hovered: bool,
     pub focus_tab: Option<EditorTab>,
     pub clear_edit_anim_preview: bool,
+    pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
+    pub cancel_paint_preview: bool,
 }
 
 pub struct EditorShell {
@@ -96,6 +104,7 @@ pub struct EditorShell {
     pub play_tool: PlayTool,
     pub viewport_tool_tab: ViewportToolTab,
     pub gizmos: GizmoSystem,
+    pub splat_paint: SplatPaintToolState,
     pub terrain_brush: TerrainBrushUiState,
     pub chem_brush: ChemBrushState,
     pub destruct_tool: DestructToolState,
@@ -134,6 +143,7 @@ impl EditorShell {
             play_tool: PlayTool::OrbitPick,
             viewport_tool_tab: ViewportToolTab::SelectGizmo,
             gizmos: GizmoSystem::default(),
+            splat_paint: SplatPaintToolState::default(),
             terrain_brush: TerrainBrushUiState::default(),
             chem_brush: ChemBrushState::default(),
             destruct_tool: DestructToolState::default(),
@@ -287,6 +297,7 @@ impl EditorShell {
             play_tool: self.play_tool,
             viewport_tool_tab: &mut self.viewport_tool_tab,
             gizmos: &mut self.gizmos,
+            splat_paint: &mut self.splat_paint,
             terrain_brush: &mut self.terrain_brush,
             chem_brush: &mut self.chem_brush,
             destruct_tool: &mut self.destruct_tool,
@@ -329,6 +340,7 @@ impl EditorShell {
         self.selected_entity = None;
         self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
         self.timeline_ui = TimelineUiState::default();
+        self.splat_paint = SplatPaintToolState::default();
         self.terrain_brush = TerrainBrushUiState::default();
         self.chem_brush = ChemBrushState::default();
         self.destruct_tool = DestructToolState::default();
@@ -341,6 +353,7 @@ impl EditorShell {
         host: &mut EngineHost,
         out: EditorFrameOutput,
     ) {
+        let mut had_paint_commit = false;
         for (cmd, coalesce) in out.commands {
             let auto_select = matches!(cmd, EngineCommand::SpawnEntity { .. });
             let resets_scene = matches!(
@@ -355,9 +368,33 @@ impl EditorShell {
             let entering_play = matches!(
                 cmd,
                 EngineCommand::SetSimControl {
-                    control: SimControl::Play,
-                }
+                    control: SimControl::Play | SimControl::Pause,
+                } | EngineCommand::StepSim { .. }
             );
+            let cancels_active_paint = entering_play
+                || matches!(
+                    cmd,
+                    EngineCommand::Undo { .. }
+                        | EngineCommand::Redo { .. }
+                        | EngineCommand::Rollback { .. }
+                );
+            if cancels_active_paint && self.splat_paint.is_dragging() {
+                self.splat_paint.end_stroke();
+                host.cancel_paint_preview(device, queue);
+            }
+            if matches!(
+                cmd,
+                EngineCommand::SplatPaintStroke { .. }
+                    | EngineCommand::SplatPaintClear { .. }
+                    | EngineCommand::SplatPaintSetPalette { .. }
+                    | EngineCommand::Undo { .. }
+                    | EngineCommand::Redo { .. }
+                    | EngineCommand::Rollback { .. }
+                    | EngineCommand::LoadPreset { .. }
+                    | EngineCommand::LoadSceneDoc { .. }
+            ) {
+                had_paint_commit = true;
+            }
             match host.execute_command(
                 device,
                 queue,
@@ -369,6 +406,7 @@ impl EditorShell {
                     if resets_scene {
                         self.reset_scene_state();
                     } else if entering_play {
+                        self.splat_paint.end_stroke();
                         self.terrain_brush.mode = TerrainBrushMode::Off;
                         self.terrain_brush.end_stroke();
                         self.chem_brush.end_stroke();
@@ -389,6 +427,14 @@ impl EditorShell {
                 Err(err) => {
                     host.status_message = err;
                 }
+            }
+        }
+
+        if out.cancel_paint_preview {
+            host.cancel_paint_preview(device, queue);
+        } else if !had_paint_commit && !host.mode.is_playing() {
+            for (eid, dab, style) in out.live_paint_preview_dabs {
+                host.preview_paint_dab_gpu(device, queue, eid, &dab, &style);
             }
         }
 
@@ -573,6 +619,7 @@ struct StudioTabViewer<'a> {
     play_tool: PlayTool,
     viewport_tool_tab: &'a mut ViewportToolTab,
     gizmos: &'a mut GizmoSystem,
+    splat_paint: &'a mut SplatPaintToolState,
     terrain_brush: &'a mut TerrainBrushUiState,
     chem_brush: &'a mut ChemBrushState,
     destruct_tool: &'a mut DestructToolState,
@@ -753,6 +800,7 @@ impl StudioTabViewer<'_> {
             ui.separator();
             for tab in [
                 ViewportToolTab::SelectGizmo,
+                ViewportToolTab::SplatPaint,
                 ViewportToolTab::TerrainSculpt,
                 ViewportToolTab::ChemBrush,
                 ViewportToolTab::DestructTool,
@@ -761,9 +809,21 @@ impl StudioTabViewer<'_> {
                     .selectable_label(*self.viewport_tool_tab == tab, tab.label())
                     .clicked()
                 {
+                    let was_painting = *self.viewport_tool_tab == ViewportToolTab::SplatPaint;
                     *self.viewport_tool_tab = tab;
+                    if was_painting && tab != ViewportToolTab::SplatPaint && self.splat_paint.is_dragging() {
+                        self.splat_paint.end_stroke();
+                        self.out.cancel_paint_preview = true;
+                    }
                     match tab {
                         ViewportToolTab::SelectGizmo => {
+                            self.terrain_brush.mode = TerrainBrushMode::Off;
+                            self.terrain_brush.end_stroke();
+                            self.chem_brush.active = false;
+                            self.chem_brush.end_stroke();
+                            self.destruct_tool.mode = DestructToolMode::Off;
+                        }
+                        ViewportToolTab::SplatPaint => {
                             self.terrain_brush.mode = TerrainBrushMode::Off;
                             self.terrain_brush.end_stroke();
                             self.chem_brush.active = false;
@@ -790,7 +850,7 @@ impl StudioTabViewer<'_> {
                 }
             }
         });
-        // Show contextual Viewport Tool Bar (Terrain Brush / Chem Brush / Destruct Tool)
+        // Show contextual Viewport Tool Bar (Splat Paint / Terrain Brush / Chem Brush / Destruct Tool)
         let selected_terrain_info: Option<(EntityId, Vec<engine_terrain::BiomeLayer>)> =
             if !self.host.mode.is_playing() {
                 (*self.selected_entity).and_then(|sid| {
@@ -816,6 +876,20 @@ impl StudioTabViewer<'_> {
                     }
                 } else {
                     self.terrain_brush.end_stroke();
+                }
+            }
+            ViewportToolTab::SplatPaint => {
+                self.terrain_brush.end_stroke();
+                self.chem_brush.end_stroke();
+                ui.separator();
+                if draw_splat_paint_toolbar(
+                    ui,
+                    self.splat_paint,
+                    is_playing,
+                    *self.selected_entity,
+                    &mut self.out.commands,
+                ) {
+                    self.out.cancel_paint_preview = true;
                 }
             }
             ViewportToolTab::TerrainSculpt => {
@@ -871,6 +945,8 @@ impl StudioTabViewer<'_> {
         self.out.viewport_hovered = resp.hovered();
 
         // 3D Viewport Component Gizmo overlays + interactive XYZ Translate handles (Edit mode only)
+        let splat_paint_active =
+            *self.viewport_tool_tab == ViewportToolTab::SplatPaint && !is_playing;
         let terrain_brush_active = selected_terrain_info.is_some()
             && self.terrain_brush.is_active()
             && matches!(
@@ -882,6 +958,7 @@ impl StudioTabViewer<'_> {
         let destruct_tool_active = *self.viewport_tool_tab == ViewportToolTab::DestructTool
             && self.destruct_tool.is_active();
         let allow_translate_drag = !is_playing
+            && !splat_paint_active
             && !terrain_brush_active
             && !chem_brush_active
             && !destruct_tool_active;
@@ -905,6 +982,33 @@ impl StudioTabViewer<'_> {
             preview_bones,
             &mut self.out.commands,
         );
+
+        let splat_paint_res = if splat_paint_active {
+            interact_and_draw_splat_paint(
+                ui,
+                resp.rect,
+                &resp,
+                &eff_cam,
+                self.host.renderer.virtual_size(),
+                self.host,
+                is_playing,
+                self.splat_paint,
+                &mut self.out.commands,
+                &mut self.out.live_paint_preview_dabs,
+            )
+        } else {
+            if self.splat_paint.is_dragging() {
+                self.splat_paint.end_stroke();
+                self.out.cancel_paint_preview = true;
+            }
+            SplatPaintInteractionOut::default()
+        };
+        if splat_paint_res.cancelled_preview {
+            self.out.cancel_paint_preview = true;
+        }
+        if let Some(msg) = splat_paint_res.sampled_status {
+            self.out.status_message_override = Some(msg);
+        }
 
         let brush_consumed = if terrain_brush_active {
             if let Some((tid, _)) = selected_terrain_info {
@@ -958,13 +1062,18 @@ impl StudioTabViewer<'_> {
         };
 
         // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
-        // DestructTool acts on click only so LMB drag continues orbiting smoothly!
+        // DestructTool & Decal/Eyedropper act on click only so LMB drag continues orbiting smoothly!
         let drag_consumed = gizmo_res.consumed_pointer
+            || splat_paint_res.consumed_drag
+            || (splat_paint_active && self.splat_paint.sub_tool == SplatPaintSubTool::Brush)
             || brush_consumed
             || terrain_brush_active
             || chem_consumed
             || chem_brush_active;
-        let click_consumed = drag_consumed || destruct_res.consumed_click;
+        let click_consumed = drag_consumed
+            || splat_paint_res.consumed_click
+            || splat_paint_active
+            || destruct_res.consumed_click;
 
         if !previewing_game_cam
             && !drag_consumed
@@ -1041,6 +1150,7 @@ impl StudioTabViewer<'_> {
                                                 SdfShape::Sphere { radius: 0.34 }
                                             },
                                             op: CsgOp::Union,
+                                            modifiers: Vec::new(),
                                             res_override: None,
                                             splat_scale: 0.90,
                                             anisotropy: 0.25,
@@ -1135,6 +1245,7 @@ impl StudioTabViewer<'_> {
                             sdf: Some(ProceduralSdfComp {
                                 shape: SdfShape::Sphere { radius: 0.42 },
                                 op: CsgOp::Union,
+                                modifiers: Vec::new(),
                                 res_override: None,
                                 splat_scale: 0.88,
                                 anisotropy: 0.25,
@@ -1176,6 +1287,7 @@ impl StudioTabViewer<'_> {
                                     radius: 0.04,
                                 },
                                 op: CsgOp::Union,
+                                modifiers: Vec::new(),
                                 res_override: None,
                                 splat_scale: 0.88,
                                 anisotropy: 0.22,
@@ -1454,6 +1566,37 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui
+                .button("+ Sprite 2D")
+                .on_hover_text("Spawn a 2D Pixel Art Sprite Extrusion (Inflated 16x16 Sword)")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 20;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("PixelSprite_{id_hint}"),
+                            tags: vec!["sprite".into(), "pixel_art".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.04, 0.0],
+                                ..Default::default()
+                            },
+                            sprite_extrude: Some(SpriteExtrudeComp {
+                                source_uri: None,
+                                builtin_sprite: BuiltInSprite::Sword,
+                                profile: SpriteExtrudeProfile::Inflated {
+                                    max_depth_layers: 6,
+                                    roundness: 0.85,
+                                },
+                                outline_group_id: id_hint,
+                                ..Default::default()
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             });
         });
 
@@ -1581,6 +1724,7 @@ impl StudioTabViewer<'_> {
                 ("Anim Showcase", "anim_showcase"),
                 ("Terrain Valley", "terrain_valley"),
                 ("+ Living World", "living_world"),
+                ("🎨 Authoring", "authoring_showcase"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -2622,6 +2766,10 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("CHEM ");
         } else if c == "DestructibleVoxel" {
             out.push_str("VOX ");
+        } else if c == "SplatPaintLayer" {
+            out.push_str("🎨 ");
+        } else if c == "SpriteExtrude" {
+            out.push_str("🖼 ");
         }
     }
     out.trim_end().to_string()
@@ -2638,10 +2786,14 @@ mod tests {
             "PcgWorld".to_string(),
             "EnvironmentField".to_string(),
             "DestructibleVoxel".to_string(),
+            "SplatPaintLayer".to_string(),
+            "SpriteExtrude".to_string(),
         ];
         let badges = component_badges(&comps);
         assert!(badges.contains("PCG"));
         assert!(badges.contains("CHEM"));
         assert!(badges.contains("VOX"));
+        assert!(badges.contains("🎨"));
+        assert!(badges.contains("🖼"));
     }
 }

@@ -31,6 +31,8 @@ pub enum ComponentKind {
     PcgWorld,
     EnvironmentField,
     DestructibleVoxel,
+    SplatPaintLayer,
+    SpriteExtrude,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -72,6 +74,8 @@ pub enum ComponentData {
     PcgWorld(PcgWorldComp),
     EnvironmentField(EnvironmentFieldComp),
     DestructibleVoxel(DestructibleVoxelComp),
+    SplatPaintLayer(SplatPaintLayerComp),
+    SpriteExtrude(SpriteExtrudeComp),
 }
 
 impl ComponentData {
@@ -101,6 +105,8 @@ impl ComponentData {
             ComponentData::PcgWorld(_) => ComponentKind::PcgWorld,
             ComponentData::EnvironmentField(_) => ComponentKind::EnvironmentField,
             ComponentData::DestructibleVoxel(_) => ComponentKind::DestructibleVoxel,
+            ComponentData::SplatPaintLayer(_) => ComponentKind::SplatPaintLayer,
+            ComponentData::SpriteExtrude(_) => ComponentKind::SpriteExtrude,
         }
     }
 
@@ -143,6 +149,12 @@ impl ComponentData {
             }
             ComponentKind::DestructibleVoxel => {
                 ComponentData::DestructibleVoxel(DestructibleVoxelComp::default())
+            }
+            ComponentKind::SplatPaintLayer => {
+                ComponentData::SplatPaintLayer(SplatPaintLayerComp::default())
+            }
+            ComponentKind::SpriteExtrude => {
+                ComponentData::SpriteExtrude(SpriteExtrudeComp::default())
             }
         }
     }
@@ -319,6 +331,20 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "🧱",
         triggers_asset_rebuild: true,
     },
+    ComponentMeta {
+        kind: ComponentKind::SplatPaintLayer,
+        type_id: "splat_paint_layer",
+        display_name: "Splat Paint Layer",
+        icon: "🖌",
+        triggers_asset_rebuild: true,
+    },
+    ComponentMeta {
+        kind: ComponentKind::SpriteExtrude,
+        type_id: "sprite_extrude",
+        display_name: "2D Sprite Extrude",
+        icon: "🗡",
+        triggers_asset_rebuild: true,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -404,6 +430,12 @@ impl EntityBlueprint {
         if let Some(ref c) = self.destructible_voxel {
             out.push(ComponentData::DestructibleVoxel(c.clone()));
         }
+        if let Some(ref c) = self.splat_paint_layer {
+            out.push(ComponentData::SplatPaintLayer(c.clone()));
+        }
+        if let Some(ref c) = self.sprite_extrude {
+            out.push(ComponentData::SpriteExtrude(c.clone()));
+        }
         out
     }
 
@@ -435,6 +467,8 @@ impl EntityBlueprint {
                 ComponentData::PcgWorld(v) => self.pcg_world = Some(v),
                 ComponentData::EnvironmentField(v) => self.environment_field = Some(v),
                 ComponentData::DestructibleVoxel(v) => self.destructible_voxel = Some(v),
+                ComponentData::SplatPaintLayer(v) => self.splat_paint_layer = Some(v),
+                ComponentData::SpriteExtrude(v) => self.sprite_extrude = Some(v),
             }
         }
     }
@@ -469,6 +503,8 @@ impl EntityPatch {
             ComponentData::PcgWorld(v) => p.pcg_world = Some(Some(v)),
             ComponentData::EnvironmentField(v) => p.environment_field = Some(Some(v)),
             ComponentData::DestructibleVoxel(v) => p.destructible_voxel = Some(Some(v)),
+            ComponentData::SplatPaintLayer(v) => p.splat_paint_layer = Some(Some(v)),
+            ComponentData::SpriteExtrude(v) => p.sprite_extrude = Some(Some(v)),
         }
         p
     }
@@ -501,6 +537,8 @@ impl EntityPatch {
             ComponentKind::PcgWorld => p.pcg_world = Some(None),
             ComponentKind::EnvironmentField => p.environment_field = Some(None),
             ComponentKind::DestructibleVoxel => p.destructible_voxel = Some(None),
+            ComponentKind::SplatPaintLayer => p.splat_paint_layer = Some(None),
+            ComponentKind::SpriteExtrude => p.sprite_extrude = Some(None),
         }
         p
     }

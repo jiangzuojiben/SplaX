@@ -150,6 +150,10 @@ impl StudioState {
             } => {
                 if !self.egui_ctx.wants_keyboard_input() {
                     if self.modifiers.control_key() && *code == KeyCode::KeyZ {
+                        if self.editor.splat_paint.is_dragging() {
+                            self.editor.splat_paint.end_stroke();
+                            self.host.cancel_paint_preview(&self.gpu.device, &self.gpu.queue);
+                        }
                         let cmd = if self.modifiers.shift_key() {
                             EngineCommand::Redo { steps: 1 }
                         } else {

@@ -8,14 +8,17 @@ use engine_core::render_settings::RenderSettings;
 use engine_chemistry::{ElementKind, step_environment_field};
 use engine_ecs::components::{
     AbilitySystemComp, AnimPlayerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
-    GlobalTransform, PcgWorldComp, SkeletonComp, TerrainComp,
+    GlobalTransform, PcgWorldComp, SkeletonComp, SplatPaintLayerComp, SpriteExtrudeComp,
+    TerrainComp,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_scene::scene_doc::{
     SceneDoc, bake_world_with_assets, builtin_world_by_name, spawn_compiled_world_plan,
 };
-use engine_scene::spatial::{eval_world_sdf, query_splats_aabb, raycast_world_sdf};
+use engine_scene::spatial::{
+    eval_world_sdf, query_splats_aabb, raycast_world_sdf, raycast_world_with_assets,
+};
 use engine_splat::types::WorldBuffer;
 use engine_terrain::TrailChannel;
 use glam::{Mat4, Vec3};
@@ -306,7 +309,21 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
                 global.z_axis.truncate().length(),
             )
             .max(Vec3::splat(0.05));
-            sdf.shape.local_half_extents() * s
+            engine_splat::sdf::bounds_with_modifiers(&sdf.shape, &sdf.modifiers) * s
+        } else if let Ok(se) = world.ecs.get::<&engine_ecs::components::SpriteExtrudeComp>(e) {
+            let ps = se.pixel_size.clamp(0.01, 1.0);
+            let lmin = Vec3::new(-ps * 8.0, 0.0, -ps * 3.0);
+            let lmax = Vec3::new(ps * 8.0, ps * 16.0, ps * 3.0);
+            for &x in &[lmin.x, lmax.x] {
+                for &y in &[lmin.y, lmax.y] {
+                    for &z in &[lmin.z, lmax.z] {
+                        let p = global.transform_point3(Vec3::new(x, y, z));
+                        bmin = bmin.min(p);
+                        bmax = bmax.max(p);
+                    }
+                }
+            }
+            continue;
         } else if let Ok(pv) = world.ecs.get::<&engine_ecs::components::ParticleVolumeComp>(e) {
             Vec3::from(pv.half_extents).abs().max(Vec3::splat(0.1))
         } else if let Ok(cl) = world.ecs.get::<&engine_ecs::components::ClothSheetComp>(e) {
@@ -751,12 +768,38 @@ impl CommandBus {
                 dir,
                 max_dist,
             } => {
-                let hit = raycast_world_sdf(
-                    &state.world,
-                    Vec3::from(origin),
-                    Vec3::from(dir),
-                    max_dist.max(0.1),
-                );
+                let has_splat_clouds = state.world.entity_ids().iter().any(|&id| {
+                    state.world.is_effective_active(id)
+                        && state
+                            .world
+                            .hecs_entity(id)
+                            .map(|e| {
+                                state.world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+                                    || state
+                                        .world
+                                        .ecs
+                                        .get::<&engine_ecs::components::SplatAssetRefComp>(e)
+                                        .is_ok()
+                            })
+                            .unwrap_or(false)
+                });
+                let hit = if has_splat_clouds {
+                    let mut tmp_assets = AssetServer::new();
+                    raycast_world_with_assets(
+                        &state.world,
+                        &mut tmp_assets,
+                        Vec3::from(origin),
+                        Vec3::from(dir),
+                        max_dist.max(0.1),
+                    )
+                } else {
+                    raycast_world_sdf(
+                        &state.world,
+                        Vec3::from(origin),
+                        Vec3::from(dir),
+                        max_dist.max(0.1),
+                    )
+                };
                 serde_json::to_value(hit).map_err(|e| e.to_string())
             }
             EngineQuery::AabbQuery { min, max } => {
@@ -1036,6 +1079,19 @@ fn apply_single_command(
                         .is_ok()
                 })
                 .unwrap_or(false);
+            let has_active_paint = state
+                .world
+                .hecs_entity(id)
+                .map(|e| {
+                    state
+                        .world
+                        .ecs
+                        .get::<&SplatPaintLayerComp>(e)
+                        .ok()
+                        .map(|l| l.has_active_paint())
+                        .unwrap_or(false)
+                })
+                .unwrap_or(false);
             let is_pure_light_or_cam = is_pure_light_or_camera_leaf(&state.world, id);
             let prev_mat = state.world.hecs_entity(id).and_then(|e| {
                 state
@@ -1045,11 +1101,31 @@ fn apply_single_command(
                     .ok()
                     .map(|m| (*m).clone())
             });
-            let mat_only_gpu_update = match (&patch.material, &prev_mat) {
-                (Some(Some(new_m)), Some(old_m)) => !new_m.requires_cpu_rebake(old_m, is_external),
-                (Some(Some(_)), None) => is_external,
-                (Some(None), _) => is_external,
-                (None, _) => false,
+            let external_painted_meta_changed = is_external
+                && has_active_paint
+                && match (&patch.material, &prev_mat) {
+                    (Some(Some(new_m)), Some(old_m)) => {
+                        new_m.color != old_m.color
+                            || new_m.tint_override != old_m.tint_override
+                            || new_m.ramp_id != old_m.ramp_id
+                            || new_m.footprint != old_m.footprint
+                            || new_m.outline_group_id != old_m.outline_group_id
+                            || (new_m.opacity - old_m.opacity).abs() > 1e-6
+                    }
+                    (Some(Some(_)), None) | (Some(None), Some(_)) => true,
+                    _ => false,
+                };
+            let mat_only_gpu_update = if external_painted_meta_changed {
+                false
+            } else {
+                match (&patch.material, &prev_mat) {
+                    (Some(Some(new_m)), Some(old_m)) => {
+                        !new_m.requires_cpu_rebake(old_m, is_external)
+                    }
+                    (Some(Some(_)), None) => is_external,
+                    (Some(None), _) => is_external,
+                    (None, _) => false,
+                }
             };
             let material_needs_rebake = patch.material.is_some() && !mat_only_gpu_update;
             let non_mat_transform_or_parent = patch.transform.is_some()
@@ -1088,6 +1164,8 @@ fn apply_single_command(
                 || patch.cloth.is_some()
                 || patch.terrain.is_some()
                 || patch.destructible_voxel.is_some()
+                || patch.splat_paint_layer.is_some()
+                || patch.sprite_extrude.is_some()
                 || patch.anim.is_some()
                 || patch.mpm_body.is_some()
                 || patch.force_field.is_some()
@@ -1816,11 +1894,222 @@ fn apply_single_command(
             }
             Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
         }
+        EngineCommand::SplatPaintStroke { entity, op } => {
+            validate_paint_op(&op)?;
+            let target = resolve_paint_owner(&state.world, entity);
+            let e = state
+                .world
+                .hecs_entity(target)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            if let Ok(mut layer) = state.world.ecs.get::<&mut SplatPaintLayerComp>(e) {
+                layer.enabled = true;
+                layer.push_op(op);
+            } else {
+                let mut layer = SplatPaintLayerComp::default();
+                layer.push_op(op);
+                let _ = state.world.ecs.insert_one(e, layer);
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(target), true))
+        }
+        EngineCommand::SplatPaintClear { entity } => {
+            let target = resolve_paint_owner(&state.world, entity);
+            let e = state
+                .world
+                .hecs_entity(target)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            if let Ok(mut layer) = state.world.ecs.get::<&mut SplatPaintLayerComp>(e) {
+                layer.ops.clear();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(target), true))
+        }
+        EngineCommand::SplatPaintSetPalette { entity, palette } => {
+            validate_paint_palette(&palette)?;
+            let target = resolve_paint_owner(&state.world, entity);
+            let e = state
+                .world
+                .hecs_entity(target)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let clamped: Vec<_> = palette
+                .into_iter()
+                .take(engine_splat::paint::MAX_PAINT_PALETTE)
+                .collect();
+            if let Ok(mut layer) = state.world.ecs.get::<&mut SplatPaintLayerComp>(e) {
+                layer.palette = clamped;
+            } else {
+                let mut layer = SplatPaintLayerComp::default();
+                layer.palette = clamped;
+                let _ = state.world.ecs.insert_one(e, layer);
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(target), true))
+        }
+        EngineCommand::SpriteExtrudeToDestructible { entity } => {
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let se = state
+                .world
+                .ecs
+                .get::<&SpriteExtrudeComp>(e)
+                .map(|c| (*c).clone())
+                .map_err(|_| format!("Entity {} has no SpriteExtrudeComp", entity.0))?;
+            let dv = engine_assets::sprite_extrude::sprite_extrude_to_destructible(&se, None)?;
+            let _ = state.world.ecs.remove_one::<SpriteExtrudeComp>(e);
+            let _ = state.world.ecs.insert_one(e, dv);
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
         | EngineCommand::Rollback { .. } => {
             Err("History meta-commands cannot be nested inside a multi-command batch".to_string())
+        }
+    }
+}
+
+fn resolve_paint_owner(world: &GameWorld, entity: EntityId) -> EntityId {
+    if world.has_csg_group_parent(entity) {
+        if let Some(pid) = world.parent_of(entity) {
+            return pid;
+        }
+    }
+    entity
+}
+
+fn validate_paint_palette(palette: &[engine_splat::paint::PaintMaterialPreset]) -> Result<(), String> {
+    if palette.len() > engine_splat::paint::MAX_PAINT_PALETTE {
+        return Err(format!(
+            "Paint palette exceeds maximum {} slots (got {})",
+            engine_splat::paint::MAX_PAINT_PALETTE,
+            palette.len()
+        ));
+    }
+    for (i, p) in palette.iter().enumerate() {
+        let vals = [
+            p.metallic,
+            p.roughness,
+            p.specular,
+            p.emissive_intensity,
+            p.emissive_color[0],
+            p.emissive_color[1],
+            p.emissive_color[2],
+            p.clearcoat,
+            p.clearcoat_roughness,
+            p.subsurface_opacity,
+        ];
+        if !vals.iter().all(|v| v.is_finite()) {
+            return Err(format!(
+                "PaintMaterialPreset[{i}] '{}' contains non-finite float values",
+                p.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_paint_op(op: &engine_splat::paint::PaintOp) -> Result<(), String> {
+    use engine_splat::paint::{MAX_PAINT_DABS_PER_STROKE, PaintOp};
+    match op {
+        PaintOp::Stroke { dabs, style } => {
+            if dabs.is_empty() {
+                return Err("PaintOp::Stroke requires at least 1 dab".to_string());
+            }
+            if dabs.len() > MAX_PAINT_DABS_PER_STROKE {
+                return Err(format!(
+                    "PaintOp::Stroke exceeds maximum {MAX_PAINT_DABS_PER_STROKE} dabs (got {})",
+                    dabs.len()
+                ));
+            }
+            if !style.opacity.is_finite()
+                || style.opacity < 0.0
+                || !style.hardness.is_finite()
+                || !style.normal_cone_cos.is_finite()
+            {
+                return Err(
+                    "Invalid PaintStrokeStyle parameters (must be finite, opacity >= 0)".to_string(),
+                );
+            }
+            for dab in dabs {
+                if !dab.pos.iter().all(|v| v.is_finite())
+                    || !dab.normal.iter().all(|v| v.is_finite())
+                    || !dab.radius.is_finite()
+                    || dab.radius <= 0.0
+                {
+                    return Err(
+                        "Invalid PaintDab parameters (finite pos/normal, radius > 0)".to_string(),
+                    );
+                }
+            }
+            Ok(())
+        }
+        PaintOp::ProjectionDecal {
+            origin,
+            right,
+            up,
+            forward,
+            half_extents,
+            normal_fade_cos,
+            source_uri,
+            builtin_stamp,
+            opacity,
+            ..
+        } => {
+            if !origin.iter().all(|v| v.is_finite())
+                || !right.iter().all(|v| v.is_finite())
+                || !up.iter().all(|v| v.is_finite())
+                || !forward.iter().all(|v| v.is_finite())
+                || Vec3::from(*right).length_squared() < 1e-6
+                || Vec3::from(*up).length_squared() < 1e-6
+                || Vec3::from(*forward).length_squared() < 1e-6
+                || !half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
+                || !normal_fade_cos.is_finite()
+                || !opacity.is_finite()
+                || *opacity < 0.0
+            {
+                return Err(
+                    "Invalid ProjectionDecal parameters (non-zero finite axes, half_extents > 0, opacity >= 0)"
+                        .to_string(),
+                );
+            }
+            let has_non_blank_uri = source_uri
+                .as_deref()
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false);
+            if !has_non_blank_uri && builtin_stamp.is_none() {
+                return Err(
+                    "ProjectionDecal requires either a non-empty source_uri or builtin_stamp"
+                        .to_string(),
+                );
+            }
+            Ok(())
+        }
+        PaintOp::SurfaceCoat {
+            axis,
+            min_dot,
+            max_dot,
+            min_y,
+            max_y,
+            opacity,
+            noise_strength,
+            ..
+        } => {
+            if !axis.iter().all(|v| v.is_finite())
+                || Vec3::from(*axis).length_squared() < 1e-6
+                || !min_dot.is_finite()
+                || !max_dot.is_finite()
+                || min_dot > max_dot
+                || !opacity.is_finite()
+                || *opacity < 0.0
+                || !noise_strength.is_finite()
+                || min_y.is_some_and(|v| !v.is_finite())
+                || max_y.is_some_and(|v| !v.is_finite())
+            {
+                return Err(
+                    "Invalid SurfaceCoat parameters (non-zero finite axis, min_dot <= max_dot, finite floats)"
+                        .to_string(),
+                );
+            }
+            Ok(())
         }
     }
 }
@@ -1856,6 +2145,14 @@ fn is_pure_light_or_camera_leaf(world: &GameWorld, id: EntityId) -> bool {
                 || world
                     .ecs
                     .get::<&engine_ecs::components::DestructibleVoxelComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::SpriteExtrudeComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::SplatPaintLayerComp>(e)
                     .is_ok()
                 || world
                     .ecs
@@ -1926,6 +2223,10 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit EnvironmentField on #{}", id.0)
             } else if patch.destructible_voxel.is_some() {
                 format!("Edit DestructibleVoxel on #{}", id.0)
+            } else if patch.splat_paint_layer.is_some() {
+                format!("Edit SplatPaintLayer on #{}", id.0)
+            } else if patch.sprite_extrude.is_some() {
+                format!("Edit SpriteExtrude on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -2016,6 +2317,26 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::DestructReset { entity } => {
             format!("Destruct Reset #{}", entity.0)
         }
+        EngineCommand::SplatPaintStroke { entity, op } => match op {
+            engine_splat::paint::PaintOp::Stroke { .. } => {
+                format!("Paint Stroke on #{}", entity.0)
+            }
+            engine_splat::paint::PaintOp::ProjectionDecal { .. } => {
+                format!("Project Decal on #{}", entity.0)
+            }
+            engine_splat::paint::PaintOp::SurfaceCoat { .. } => {
+                format!("Surface Coat on #{}", entity.0)
+            }
+        },
+        EngineCommand::SplatPaintClear { entity } => {
+            format!("Clear Paint on #{}", entity.0)
+        }
+        EngineCommand::SplatPaintSetPalette { entity, .. } => {
+            format!("Set Paint Palette on #{}", entity.0)
+        }
+        EngineCommand::SpriteExtrudeToDestructible { entity } => {
+            format!("Sprite -> Destructible #{}", entity.0)
+        }
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),
@@ -2102,6 +2423,7 @@ mod tests {
             sdf: Some(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.4 },
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.85,
                 anisotropy: 0.25,

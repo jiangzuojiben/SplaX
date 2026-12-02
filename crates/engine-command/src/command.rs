@@ -11,6 +11,7 @@ use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_pcg::PcgWorldRecipe;
 use engine_scene::scene_doc::SceneDoc;
+use engine_splat::paint::{PaintMaterialPreset, PaintOp};
 use engine_terrain::{TerrainBrushOp, TerrainGenConfig, TerrainSpline, TrailChannel};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -379,6 +380,20 @@ pub enum EngineCommand {
         edit_persistent: bool,
     },
     DestructReset {
+        entity: EntityId,
+    },
+    SplatPaintStroke {
+        entity: EntityId,
+        op: PaintOp,
+    },
+    SplatPaintClear {
+        entity: EntityId,
+    },
+    SplatPaintSetPalette {
+        entity: EntityId,
+        palette: Vec<PaintMaterialPreset>,
+    },
+    SpriteExtrudeToDestructible {
         entity: EntityId,
     },
     Undo { steps: usize },

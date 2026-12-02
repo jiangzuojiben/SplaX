@@ -1,5 +1,5 @@
 use engine_core::render_settings::{AnimMode, AssetId, FootprintShape};
-use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sdf::{CsgOp, SdfModifier, SdfShape};
 use engine_splat::types::SplatSliceHandle;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
@@ -142,6 +142,9 @@ pub struct ProceduralSdfComp {
     pub anisotropy: f32,
     #[serde(default = "default_jitter")]
     pub jitter: f32,
+    /// Composable local-space SDF domain modifiers (`Mirror`, `Twist`, `Bend`, `OnionShell`, `RadialArray`, etc.).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<SdfModifier>,
 }
 
 impl Default for ProceduralSdfComp {
@@ -153,6 +156,7 @@ impl Default for ProceduralSdfComp {
             splat_scale: default_splat_scale(),
             anisotropy: default_anisotropy(),
             jitter: default_jitter(),
+            modifiers: Vec::new(),
         }
     }
 }
@@ -926,6 +930,8 @@ pub struct ScriptComp {
 pub use engine_chemistry::EnvironmentFieldComp;
 pub use engine_destruct::DestructibleVoxelComp;
 pub use engine_pcg::PcgWorldComp;
+pub use engine_splat::paint::SplatPaintLayerComp;
+pub use engine_splat::sprite_extrude::SpriteExtrudeComp;
 
 impl Default for ScriptComp {
     fn default() -> Self {

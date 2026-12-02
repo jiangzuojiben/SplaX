@@ -417,6 +417,12 @@ pub fn unpack_local_mat_slot(v: f32) -> u16 {
 }
 
 #[inline]
+pub fn unpack_kind_footprint_mat(v: f32) -> (u16, FootprintShape, u8, u16) {
+    let (kind_id, fp, seed) = unpack_kind_footprint(v);
+    (kind_id, fp, seed, unpack_local_mat_slot(v))
+}
+
+#[inline]
 pub fn pack_normal_anim(normal: Vec3, anim_mode: AnimMode) -> f32 {
     let n = normal.normalize_or_zero();
     let nx = (n.x.clamp(-1.0, 1.0) * 127.0).round() as i8 as u8 as u32;

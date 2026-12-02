@@ -1108,6 +1108,70 @@ impl DestructibleVoxelComp {
                         mix_f32(&mut h, *radius);
                         mix_f32(&mut h, *height);
                     }
+                    engine_splat::sdf::SdfShape::RoundedCone { r1, r2, height } => {
+                        mix_bytes(&mut h, &[9]);
+                        mix_f32(&mut h, *r1);
+                        mix_f32(&mut h, *r2);
+                        mix_f32(&mut h, *height);
+                    }
+                    engine_splat::sdf::SdfShape::HexPrism {
+                        radius,
+                        half_height,
+                    } => {
+                        mix_bytes(&mut h, &[10]);
+                        mix_f32(&mut h, *radius);
+                        mix_f32(&mut h, *half_height);
+                    }
+                    engine_splat::sdf::SdfShape::Pyramid { half_width, height } => {
+                        mix_bytes(&mut h, &[11]);
+                        mix_f32(&mut h, *half_width);
+                        mix_f32(&mut h, *height);
+                    }
+                    engine_splat::sdf::SdfShape::Link { length, r1, r2 } => {
+                        mix_bytes(&mut h, &[12]);
+                        mix_f32(&mut h, *length);
+                        mix_f32(&mut h, *r1);
+                        mix_f32(&mut h, *r2);
+                    }
+                    engine_splat::sdf::SdfShape::SplineTube {
+                        points,
+                        radii,
+                        closed,
+                    } => {
+                        mix_bytes(&mut h, &[13, u8::from(*closed)]);
+                        mix_u32(&mut h, points.len() as u32);
+                        for p in points {
+                            for c in p {
+                                mix_f32(&mut h, *c);
+                            }
+                        }
+                        mix_u32(&mut h, radii.len() as u32);
+                        for r in radii {
+                            mix_f32(&mut h, *r);
+                        }
+                    }
+                    engine_splat::sdf::SdfShape::LatheProfile { points } => {
+                        mix_bytes(&mut h, &[14]);
+                        mix_u32(&mut h, points.len() as u32);
+                        for p in points {
+                            mix_f32(&mut h, p[0]);
+                            mix_f32(&mut h, p[1]);
+                        }
+                    }
+                    engine_splat::sdf::SdfShape::ExtrudePolygon {
+                        points,
+                        half_depth,
+                        bevel,
+                    } => {
+                        mix_bytes(&mut h, &[15]);
+                        mix_f32(&mut h, *half_depth);
+                        mix_f32(&mut h, *bevel);
+                        mix_u32(&mut h, points.len() as u32);
+                        for p in points {
+                            mix_f32(&mut h, p[0]);
+                            mix_f32(&mut h, p[1]);
+                        }
+                    }
                 }
             }
             VoxelRecipe::Custom { dims, cells } => {

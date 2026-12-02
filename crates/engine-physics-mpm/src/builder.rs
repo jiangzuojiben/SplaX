@@ -5,10 +5,13 @@ use engine_ecs::world::GameWorld;
 pub use engine_scene::scene_doc::preset_mpm_playground;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding,
-    apply_pixel_material_to_external_splat, build_entity_material_gpu, collect_world_solids,
-    resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
+    apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat, collect_world_solids,
+    emit_entity_materials, resolve_entity_destruct_bricks, resolve_entity_local_asset,
+    resolve_entity_terrain_chunks,
 };
-use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sdf::{
+    CsgOp, SdfModifier, SdfShape, bounds_with_modifiers, eval_shape_with_modifiers,
+};
 use engine_splat::types::{
     AnimMode, GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds,
     covariance_from_basis, tangent_basis, unpack_normal_anim,
@@ -341,9 +344,12 @@ pub fn build_mpm_world_with_assets(
         if !matches!(solid.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. })
             && colliders.len() < MAX_COLLIDERS
         {
-            let ext = solid.shape.local_half_extents() * Vec3::from(solid.scale).abs();
+            let ext =
+                bounds_with_modifiers(&solid.shape, &solid.modifiers) * Vec3::from(solid.scale).abs();
             let (shape_id, ext_vec) = match solid.shape {
-                SdfShape::Sphere { radius } => (1.0f32, [radius * solid.scale[0].abs(), 0.0, 0.0]),
+                SdfShape::Sphere { radius } if solid.modifiers.is_empty() => {
+                    (1.0f32, [radius * solid.scale[0].abs(), 0.0, 0.0])
+                }
                 _ => (2.0f32, ext.to_array()),
             };
             colliders.push(SdfColliderGpu {
@@ -412,7 +418,9 @@ pub fn build_mpm_world_with_assets(
             let mpm_c = (*mpm).clone();
             if world.ecs.get::<&DestructibleVoxelComp>(e).is_ok() {
                 mpm_voxel_entities.push((id, mpm_c));
-            } else if world.ecs.get::<&SplatAssetRefComp>(e).is_ok() {
+            } else if world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+                || world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+            {
                 mpm_external_entities.push((id, mpm_c));
             } else if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
                 mpm_sdf_entities.push((id, (*sdf).clone(), mpm_c));
@@ -598,11 +606,11 @@ pub fn build_mpm_world_with_assets(
             let name = e
                 .and_then(|he| world.ecs.get::<&Name>(he).ok().map(|n| n.0.clone()))
                 .unwrap_or_else(|| format!("MpmSolid_{}", id.0));
-            let h = hash_mpm_interior(&sdf.shape, eff_res);
+            let h = hash_mpm_interior(&sdf.shape, &sdf.modifiers, eff_res);
             Some(asset_server.get_or_bake_procedural(
                 h,
                 format!("{name}::mpm_interior"),
-                || bake_local_sdf_interior(&sdf.shape, eff_res),
+                || bake_local_sdf_interior(&sdf.shape, &sdf.modifiers, eff_res),
             ))
         } else {
             None
@@ -762,14 +770,6 @@ pub fn build_mpm_world_with_assets(
         let sp = cloth.spacing.max(0.04);
         let half_w = (cols - 1) as f32 * sp * 0.5;
         let half_h = (rows - 1) as f32 * sp * 0.5;
-        let normal = global.transform_vector3(Vec3::Z).normalize_or_zero();
-        let normal = if normal.length_squared() > 1e-4 {
-            normal
-        } else {
-            Vec3::Z
-        };
-        let (t1, t2) = tangent_basis(normal);
-        let cov = covariance_from_basis(t1, t2, normal, sp * 0.68, sp * 0.68, sp * 0.18);
         let vol0 = (sp * sp * sp * 0.5).max(1e-5);
         let p_mass = mpm.density.max(0.1) * vol0 * 60.0;
 
@@ -779,10 +779,14 @@ pub fn build_mpm_world_with_assets(
             .ok()
             .map(|m| (*m).clone())
             .unwrap_or_default();
+        let local_n = Vec3::Z;
+        let (lt1, lt2) = tangent_basis(local_n);
+        let local_cov = covariance_from_basis(lt1, lt2, local_n, sp * 0.68, sp * 0.68, sp * 0.18);
+        let mut local_cloth_splats = Vec::with_capacity((cols * rows) as usize);
+        let mut cloth_pinned = Vec::with_capacity((cols * rows) as usize);
         for r in 0..rows {
             for c in 0..cols {
                 let local_p = Vec3::new(c as f32 * sp - half_w, half_h - r as f32 * sp, 0.0);
-                let pos = global.transform_point3(local_p);
                 let pinned = match cloth.pin_mode {
                     ClothPinMode::None => false,
                     ClothPinMode::TopEdge => r == 0,
@@ -790,28 +794,34 @@ pub fn build_mpm_world_with_assets(
                     ClothPinMode::LeftEdge => c == 0,
                 };
                 let seed = ((r * cols + c) & 0xFF) as u8;
-                let s = SplatGpu::new(
-                    pos,
+                local_cloth_splats.push(SplatGpu::new(
+                    local_p,
                     mat.opacity.clamp(0.05, 1.0),
-                    cov,
+                    local_cov,
                     mat.color,
                     mat.ramp_id,
                     mat.outline_group_id,
                     mat.footprint,
                     seed,
-                    normal,
+                    local_n,
                     AnimMode::Static,
                     0.0,
                     0.0,
                     0.0,
-                );
-                let splat_idx = splats.len() as u32;
-                splats.push(s);
-                splat_instance_ids.push(inst_idx);
-                let mut cloth_mpm = mpm.clone();
-                cloth_mpm.material = MpmMaterialKind::Cloth;
-                pb.push(splat_idx, &s, &cloth_mpm, sheet_id, true, pinned, p_mass, vol0);
+                ));
+                cloth_pinned.push(pinned);
             }
+        }
+        apply_entity_paint_layer_in_place(world, id, &mut local_cloth_splats, 0);
+        let is_identity = global.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+        for (ls, pinned) in local_cloth_splats.into_iter().zip(cloth_pinned.into_iter()) {
+            let s = if is_identity { ls } else { ls.transformed(global) };
+            let splat_idx = splats.len() as u32;
+            splats.push(s);
+            splat_instance_ids.push(inst_idx);
+            let mut cloth_mpm = mpm.clone();
+            cloth_mpm.material = MpmMaterialKind::Cloth;
+            pb.push(splat_idx, &s, &cloth_mpm, sheet_id, true, pinned, p_mass, vol0);
         }
 
         cloth_sheets.push(ClothSheetGpu {
@@ -832,7 +842,7 @@ pub fn build_mpm_world_with_assets(
     //    already assembled in step 2 via AssetServer; resolves persistent source_uri first & applies
     //    PixelMaterialComp identically to Edit mode!)
     for (id, mpm) in mpm_external_entities {
-        let Some((aid, global, ext_mat, _is_external)) =
+        let Some((aid, global, ext_mat, is_external)) =
             resolve_entity_local_asset(world, id, asset_server, res)
         else {
             continue;
@@ -864,8 +874,10 @@ pub fn build_mpm_world_with_assets(
         let is_identity = global.abs_diff_eq(Mat4::IDENTITY, 1e-5);
         for ls in &asset.splats {
             let mut s = if is_identity { *ls } else { ls.transformed(global) };
-            if let Some(ref m) = ext_mat {
-                apply_pixel_material_to_external_splat(&mut s, m);
+            if is_external {
+                if let Some(ref m) = ext_mat {
+                    apply_pixel_material_to_external_splat(&mut s, m);
+                }
             }
             let splat_idx = splats.len() as u32;
             splats.push(s);
@@ -945,20 +957,23 @@ pub fn build_mpm_world_with_assets(
                 1.0
             };
         let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+        let mut local_brick_splats = Vec::new();
         for &aid in &resolved.brick_asset_ids {
             if let Some(asset) = asset_server.get(aid) {
-                for ls in &asset.splats {
-                    let s = if is_identity {
-                        *ls
-                    } else {
-                        ls.transformed(resolved.model)
-                    };
-                    let splat_idx = splats.len() as u32;
-                    splats.push(s);
-                    splat_instance_ids.push(inst_idx);
-                    pb.push(splat_idx, &s, &mpm, body_id, true, false, p_mass, vol0);
-                }
+                local_brick_splats.extend_from_slice(&asset.splats);
             }
+        }
+        apply_entity_paint_layer_in_place(world, id, &mut local_brick_splats, 0);
+        for ls in local_brick_splats {
+            let s = if is_identity {
+                ls
+            } else {
+                ls.transformed(resolved.model)
+            };
+            let splat_idx = splats.len() as u32;
+            splats.push(s);
+            splat_instance_ids.push(inst_idx);
+            pb.push(splat_idx, &s, &mpm, body_id, true, false, p_mass, vol0);
         }
         let p_count = pb.pos_mass.len() - p_start;
         if is_rigid && p_count > 0 {
@@ -1019,22 +1034,27 @@ pub fn build_mpm_world_with_assets(
             static_rest_models.insert(id, resolved.model);
             let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
             let splat_offset = splats.len() as u32;
+            let mut local_chunk_splats: Vec<SplatGpu> = Vec::new();
             let mut reactions: Vec<u8> = Vec::new();
             for &aid in &resolved.chunk_asset_ids {
                 if let Some(asset) = asset_server.get(aid) {
-                    for (i, ls) in asset.splats.iter().enumerate() {
-                        let s = if is_identity {
-                            *ls
-                        } else {
-                            ls.transformed(resolved.model)
-                        };
-                        splats.push(s);
-                        splat_instance_ids.push(inst_idx);
-                        if resolved.trails_enabled {
+                    local_chunk_splats.extend_from_slice(&asset.splats);
+                    if resolved.trails_enabled {
+                        for i in 0..asset.splats.len() {
                             reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
                         }
                     }
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_chunk_splats, 0);
+            for ls in local_chunk_splats {
+                let s = if is_identity {
+                    ls
+                } else {
+                    ls.transformed(resolved.model)
+                };
+                splats.push(s);
+                splat_instance_ids.push(inst_idx);
             }
             let splat_count = (splats.len() as u32).saturating_sub(splat_offset);
             if resolved.trails_enabled && splat_count > 0 {
@@ -1075,18 +1095,21 @@ pub fn build_mpm_world_with_assets(
             static_rest_models.insert(id, resolved.model);
             let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
             let splat_offset = splats.len() as u32;
+            let mut local_brick_splats: Vec<SplatGpu> = Vec::new();
             for &aid in &resolved.brick_asset_ids {
                 if let Some(asset) = asset_server.get(aid) {
-                    for ls in &asset.splats {
-                        let s = if is_identity {
-                            *ls
-                        } else {
-                            ls.transformed(resolved.model)
-                        };
-                        splats.push(s);
-                        splat_instance_ids.push(inst_idx);
-                    }
+                    local_brick_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_brick_splats, 0);
+            for ls in local_brick_splats {
+                let s = if is_identity {
+                    ls
+                } else {
+                    ls.transformed(resolved.model)
+                };
+                splats.push(s);
+                splat_instance_ids.push(inst_idx);
             }
             let splat_count = (splats.len() as u32).saturating_sub(splat_offset);
             if splat_count > 0 {
@@ -1113,48 +1136,26 @@ pub fn build_mpm_world_with_assets(
         if eid.0 == 0 {
             continue;
         }
-        let is_csg = world
+        let (mat_base, per_splat_mat) =
+            emit_entity_materials(world, eid, &mut materials, None, false);
+        // External `.ply`/`.splat` MPM entities already applied `apply_pixel_material_to_external_splat`
+        // (preserving per-splat opacity variation); keep `override_meta` enabled for unpainted procedural
+        // entities (SDF, ParticleVolume, Cloth) so live Footprint/Ramp/Outline/Opacity edits take effect!
+        let preserve_per_splat_meta = world
             .hecs_entity(eid)
-            .map(|e| world.ecs.get::<&CsgGroupComp>(e).is_ok())
+            .map(|e| {
+                world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+                    || world.ecs.get::<&TerrainComp>(e).is_ok()
+                    || world.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
+                    || world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+            })
             .unwrap_or(false);
-        if is_csg {
-            let base = materials.len() as u32;
-            for &cid in world.entity_ids() {
-                if world.parent_of(cid) != Some(eid) || !world.is_effective_active(cid) {
-                    continue;
-                }
-                let Some(ce) = world.hecs_entity(cid) else {
-                    continue;
-                };
-                if world.ecs.get::<&ProceduralSdfComp>(ce).is_err() {
-                    continue;
-                }
-                materials.push(build_entity_material_gpu(world, cid).unwrap_or_default());
-            }
-            if materials.len() as u32 > base {
-                *inst = inst.with_material_id(base, true);
-            }
-        } else {
-            let slot = materials.len() as u32;
-            let mut m = build_entity_material_gpu(world, eid).unwrap_or_default();
-            // External `.ply`/`.splat` MPM entities already applied `apply_pixel_material_to_external_splat`
-            // (preserving per-splat opacity variation); keep `override_meta` enabled for procedural
-            // entities (SDF, ParticleVolume, Cloth) so live Footprint/Ramp/Outline/Opacity edits take effect
-            // without invalidating AssetServer's procedural cache!
-            let preserve_per_splat_meta = world
-                .hecs_entity(eid)
-                .map(|e| {
-                    world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
-                        || world.ecs.get::<&TerrainComp>(e).is_ok()
-                        || world.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
-                })
-                .unwrap_or(false);
-            if preserve_per_splat_meta {
+        if preserve_per_splat_meta {
+            if let Some(m) = materials.get_mut(mat_base as usize) {
                 m.packed_ext[2] &= 0xFFFF;
             }
-            materials.push(m);
-            *inst = inst.with_material_id(slot, false);
         }
+        *inst = inst.with_material_id(mat_base, per_splat_mat);
     }
 
     let (mut bmin, mut bmax) = (Vec3::splat(f32::INFINITY), Vec3::splat(f32::NEG_INFINITY));
@@ -1270,21 +1271,21 @@ pub fn build_mpm_world_with_assets(
     }
 }
 
-fn hash_mpm_interior(shape: &SdfShape, res: f32) -> u64 {
+fn hash_mpm_interior(shape: &SdfShape, modifiers: &[SdfModifier], res: f32) -> u64 {
     let mut h = DefaultHasher::new();
-    "mpm_interior_v1".hash(&mut h);
+    "mpm_interior_v2".hash(&mut h);
     res.to_bits().hash(&mut h);
-    let shape_bytes = format!("{shape:?}");
+    let shape_bytes = format!("{shape:?}|{modifiers:?}");
     shape_bytes.hash(&mut h);
     h.finish()
 }
 
 /// Bake hidden volumetric interior support particles (`density = 0.0`) in local SDF space so they
-/// can be cached once per `(SdfShape, res)` in `AssetServer` and reused across Transform moves!
+/// can be cached once per `(SdfShape, modifiers, res)` in `AssetServer` and reused across Transform moves!
 /// Interior particles are never rendered (`density = 0.0`, skipped in `mpm_sync.wgsl`).
-fn bake_local_sdf_interior(shape: &SdfShape, res: f32) -> Vec<SplatGpu> {
+fn bake_local_sdf_interior(shape: &SdfShape, modifiers: &[SdfModifier], res: f32) -> Vec<SplatGpu> {
     let mat = PixelMaterialComp::default();
-    let local_ext = shape.local_half_extents();
+    let local_ext = bounds_with_modifiers(shape, modifiers);
     let bmin = -local_ext;
     let bmax = local_ext;
     let step = (res * 1.15).max(0.06);
@@ -1301,7 +1302,7 @@ fn bake_local_sdf_interior(shape: &SdfShape, res: f32) -> Vec<SplatGpu> {
             for ix in 0..=nx {
                 let x = bmin.x + ix as f32 * step;
                 let loc = Vec3::new(x, y, z);
-                let d = shape.distance(loc);
+                let d = eval_shape_with_modifiers(shape, modifiers, loc);
                 if d < -res * 0.55 {
                     out.push(SplatGpu::new(
                         loc,

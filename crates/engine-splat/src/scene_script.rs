@@ -1,4 +1,4 @@
-use crate::sdf::{CsgOp, SdfShape};
+use crate::sdf::{CsgOp, SdfModifier, SdfShape};
 use crate::types::{AnimMode, FootprintShape};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -81,6 +81,8 @@ pub struct SolidNode {
     pub anim_speed: f32,
     #[serde(default)]
     pub anim_range: f32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modifiers: Vec<SdfModifier>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

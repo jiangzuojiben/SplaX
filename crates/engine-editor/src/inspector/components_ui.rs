@@ -19,7 +19,11 @@ use engine_pcg::{PcgNode, PcgWorldComp, default_whittaker_palette};
 use engine_scene::scene_doc::{
     camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
 };
-use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::paint::{
+    MAX_PAINT_PALETTE, PaintMaterialPreset, PaintOp, SplatPaintLayerComp,
+};
+use engine_splat::sdf::{CsgOp, MAX_SDF_MODIFIERS, SdfAxis, SdfModifier, SdfShape};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_terrain::{TerrainComp, TerrainSpline, TerrainSplineKind};
 use glam::Vec3;
 
@@ -50,6 +54,8 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(PcgWorldInspector),
         Box::new(EnvironmentFieldInspector),
         Box::new(DestructibleVoxelInspector),
+        Box::new(SplatPaintLayerInspector),
+        Box::new(SpriteExtrudeInspector),
     ]
 }
 
@@ -431,6 +437,7 @@ impl ComponentInspector for ProceduralSdfInspector {
             return ComponentEditOut::default();
         };
         let mut changed = false;
+        let mut discrete = false;
 
         let cur_shape_name = sdf_shape_label(&s.shape);
         let cur_ext = s.shape.local_half_extents();
@@ -447,6 +454,13 @@ impl ComponentInspector for ProceduralSdfInspector {
                     "Torus",
                     "Cone",
                     "Ellipsoid",
+                    "RoundedCone",
+                    "HexPrism",
+                    "Pyramid",
+                    "Link",
+                    "SplineTube",
+                    "LatheProfile",
+                    "ExtrudePolygon",
                 ] {
                     if ui
                         .selectable_label(cur_shape_name == name, name)
@@ -478,11 +492,66 @@ impl ComponentInspector for ProceduralSdfInspector {
                                 radius: cur_ext.x.max(0.1),
                                 height: (cur_ext.y * 2.0).max(0.2),
                             },
-                            _ => SdfShape::Ellipsoid {
+                            "Ellipsoid" => SdfShape::Ellipsoid {
                                 radii: cur_ext.to_array(),
+                            },
+                            "RoundedCone" => SdfShape::RoundedCone {
+                                r1: cur_ext.x.max(0.18),
+                                r2: (cur_ext.x * 0.45).max(0.08),
+                                height: (cur_ext.y * 2.0).max(0.6),
+                            },
+                            "HexPrism" => SdfShape::HexPrism {
+                                radius: cur_ext.x.max(0.25),
+                                half_height: cur_ext.y.max(0.45),
+                            },
+                            "Pyramid" => SdfShape::Pyramid {
+                                half_width: cur_ext.x.max(0.35),
+                                height: (cur_ext.y * 2.0).max(0.7),
+                            },
+                            "Link" => SdfShape::Link {
+                                length: (approx_r * 0.45).max(0.18),
+                                r1: (approx_r * 0.45).max(0.22),
+                                r2: (approx_r * 0.16).max(0.08),
+                            },
+                            "SplineTube" => SdfShape::SplineTube {
+                                points: vec![
+                                    [-0.65, 0.0, 0.0],
+                                    [-0.35, 0.65, 0.12],
+                                    [0.35, 0.65, -0.12],
+                                    [0.65, 0.0, 0.0],
+                                ],
+                                radii: vec![0.14, 0.11, 0.11, 0.14],
+                                closed: false,
+                            },
+                            "LatheProfile" => SdfShape::LatheProfile {
+                                points: vec![
+                                    [0.36, -0.55],
+                                    [0.10, -0.42],
+                                    [0.10, -0.05],
+                                    [0.42, 0.25],
+                                    [0.46, 0.58],
+                                    [0.34, 0.58],
+                                ],
+                            },
+                            _ => SdfShape::ExtrudePolygon {
+                                points: vec![
+                                    [0.0, 0.55],
+                                    [0.16, 0.18],
+                                    [0.54, 0.18],
+                                    [0.24, -0.06],
+                                    [0.36, -0.48],
+                                    [0.0, -0.22],
+                                    [-0.36, -0.48],
+                                    [-0.24, -0.06],
+                                    [-0.54, 0.18],
+                                    [-0.16, 0.18],
+                                ],
+                                half_depth: 0.16,
+                                bevel: 0.03,
                             },
                         };
                         changed = true;
+                        discrete = true;
                     }
                 }
             });
@@ -518,6 +587,10 @@ impl ComponentInspector for ProceduralSdfInspector {
             | SdfShape::Capsule {
                 radius,
                 half_height,
+            }
+            | SdfShape::HexPrism {
+                radius,
+                half_height,
             } => {
                 changed |= ui
                     .add(egui::Slider::new(radius, 0.04..=4.0).text("Radius"))
@@ -551,6 +624,262 @@ impl ComponentInspector for ProceduralSdfInspector {
                     changed |= drag_vec3_clamped(ui, radii, 0.02, 0.04..=5.0);
                 });
             }
+            SdfShape::RoundedCone { r1, r2, height } => {
+                changed |= ui
+                    .add(egui::Slider::new(r1, 0.03..=3.0).text("Bottom R1"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(r2, 0.03..=3.0).text("Top R2"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(height, 0.08..=6.0).text("Height"))
+                    .changed();
+            }
+            SdfShape::Pyramid { half_width, height } => {
+                changed |= ui
+                    .add(egui::Slider::new(half_width, 0.05..=4.0).text("Half Width"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(height, 0.08..=6.0).text("Height"))
+                    .changed();
+            }
+            SdfShape::Link { length, r1, r2 } => {
+                changed |= ui
+                    .add(egui::Slider::new(length, 0.0..=3.0).text("Link Len"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(r1, 0.06..=3.0).text("Major R1"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(r2, 0.02..=1.2).text("Tube R2"))
+                    .changed();
+            }
+            SdfShape::SplineTube {
+                points,
+                radii,
+                closed,
+            } => {
+                if ui.checkbox(closed, "Closed Loop").changed() {
+                    changed = true;
+                    discrete = true;
+                }
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Arch").clicked() {
+                        *points = vec![
+                            [-0.65, 0.0, 0.0],
+                            [-0.35, 0.65, 0.12],
+                            [0.35, 0.65, -0.12],
+                            [0.65, 0.0, 0.0],
+                        ];
+                        *radii = vec![0.14, 0.11, 0.11, 0.14];
+                        *closed = false;
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("Ring").clicked() {
+                        *points = vec![
+                            [0.5, 0.0, 0.0],
+                            [0.0, 0.0, 0.5],
+                            [-0.5, 0.0, 0.0],
+                            [0.0, 0.0, -0.5],
+                        ];
+                        *radii = vec![0.12, 0.12, 0.12, 0.12];
+                        *closed = true;
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("+ Point").clicked() && points.len() < 32 {
+                        let last = points.last().copied().unwrap_or([0.0; 3]);
+                        points.push([last[0] + 0.3, last[1] + 0.2, last[2]]);
+                        radii.push(radii.last().copied().unwrap_or(0.12));
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                let mut remove_idx = None;
+                egui::CollapsingHeader::new(format!("Control Points ({})", points.len()))
+                    .id_salt(("spline_pts", id.0))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        while radii.len() < points.len() {
+                            radii.push(0.12);
+                        }
+                        for i in 0..points.len() {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("{i}:"));
+                                changed |= drag_vec3_clamped(ui, &mut points[i], 0.02, -5.0..=5.0);
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut radii[i])
+                                            .speed(0.01)
+                                            .range(0.02..=1.5)
+                                            .prefix("r:"),
+                                    )
+                                    .changed();
+                                if points.len() > 2 && ui.small_button("✖").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    points.remove(i);
+                    if i < radii.len() {
+                        radii.remove(i);
+                    }
+                    changed = true;
+                    discrete = true;
+                }
+            }
+            SdfShape::LatheProfile { points } => {
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Goblet").clicked() {
+                        *points = vec![
+                            [0.36, -0.55],
+                            [0.10, -0.42],
+                            [0.10, -0.05],
+                            [0.42, 0.25],
+                            [0.46, 0.58],
+                            [0.34, 0.58],
+                        ];
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("Vase").clicked() {
+                        *points = vec![
+                            [0.24, -0.55],
+                            [0.44, -0.10],
+                            [0.22, 0.32],
+                            [0.32, 0.55],
+                        ];
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("+ Point").clicked() && points.len() < 32 {
+                        let last = points.last().copied().unwrap_or([0.25, 0.0]);
+                        points.push([last[0], (last[1] + 0.2).clamp(-4.0, 4.0)]);
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                let mut remove_idx = None;
+                egui::CollapsingHeader::new(format!("Profile Points ({})", points.len()))
+                    .id_salt(("lathe_pts", id.0))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for i in 0..points.len() {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("{i}:"));
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut points[i][0])
+                                            .speed(0.01)
+                                            .range(0.01..=4.0)
+                                            .prefix("R:"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut points[i][1])
+                                            .speed(0.01)
+                                            .range(-4.0..=4.0)
+                                            .prefix("Y:"),
+                                    )
+                                    .changed();
+                                if points.len() > 2 && ui.small_button("✖").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    points.remove(i);
+                    changed = true;
+                    discrete = true;
+                }
+            }
+            SdfShape::ExtrudePolygon {
+                points,
+                half_depth,
+                bevel,
+            } => {
+                changed |= ui
+                    .add(egui::Slider::new(half_depth, 0.02..=2.5).text("Half Depth"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(bevel, 0.0..=0.5).text("Bevel"))
+                    .changed();
+                ui.horizontal_wrapped(|ui| {
+                    if ui.small_button("Star").clicked() {
+                        *points = vec![
+                            [0.0, 0.55],
+                            [0.16, 0.18],
+                            [0.54, 0.18],
+                            [0.24, -0.06],
+                            [0.36, -0.48],
+                            [0.0, -0.22],
+                            [-0.36, -0.48],
+                            [-0.24, -0.06],
+                            [-0.54, 0.18],
+                            [-0.16, 0.18],
+                        ];
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("Shield").clicked() {
+                        *points = vec![
+                            [-0.42, 0.50],
+                            [0.42, 0.50],
+                            [0.42, -0.05],
+                            [0.0, -0.55],
+                            [-0.42, -0.05],
+                        ];
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("+ Vertex").clicked() && points.len() < 32 {
+                        let last = points.last().copied().unwrap_or([0.2, 0.2]);
+                        points.push([last[0] * 0.8 + 0.1, last[1] * 0.8]);
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                let mut remove_idx = None;
+                egui::CollapsingHeader::new(format!("Polygon Vertices ({})", points.len()))
+                    .id_salt(("poly_pts", id.0))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        for i in 0..points.len() {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("{i}:"));
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut points[i][0])
+                                            .speed(0.01)
+                                            .range(-4.0..=4.0)
+                                            .prefix("X:"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut points[i][1])
+                                            .speed(0.01)
+                                            .range(-4.0..=4.0)
+                                            .prefix("Y:"),
+                                    )
+                                    .changed();
+                                if points.len() > 3 && ui.small_button("✖").clicked() {
+                                    remove_idx = Some(i);
+                                }
+                            });
+                        }
+                    });
+                if let Some(i) = remove_idx {
+                    points.remove(i);
+                    changed = true;
+                    discrete = true;
+                }
+            }
         }
 
         ui.horizontal(|ui| {
@@ -558,7 +887,7 @@ impl ComponentInspector for ProceduralSdfInspector {
             let op_name = csg_op_label(s.op);
             egui::ComboBox::from_id_salt(("csg_op", id.0))
                 .selected_text(op_name)
-                .width(125.0)
+                .width(132.0)
                 .show_ui(ui, |ui| {
                     for name in [
                         "Union",
@@ -566,6 +895,7 @@ impl ComponentInspector for ProceduralSdfInspector {
                         "Intersect",
                         "SmoothUnion",
                         "SmoothSubtract",
+                        "SmoothIntersect",
                     ] {
                         if ui.selectable_label(op_name == name, name).clicked() && op_name != name {
                             s.op = match name {
@@ -573,14 +903,18 @@ impl ComponentInspector for ProceduralSdfInspector {
                                 "Subtract" => CsgOp::Subtract,
                                 "Intersect" => CsgOp::Intersect,
                                 "SmoothUnion" => CsgOp::SmoothUnion { k: 0.18 },
-                                _ => CsgOp::SmoothSubtract { k: 0.18 },
+                                "SmoothSubtract" => CsgOp::SmoothSubtract { k: 0.18 },
+                                _ => CsgOp::SmoothIntersect { k: 0.18 },
                             };
                             changed = true;
+                            discrete = true;
                         }
                     }
                 });
             match &mut s.op {
-                CsgOp::SmoothUnion { k } | CsgOp::SmoothSubtract { k } => {
+                CsgOp::SmoothUnion { k }
+                | CsgOp::SmoothSubtract { k }
+                | CsgOp::SmoothIntersect { k } => {
                     changed |= ui
                         .add(egui::DragValue::new(k).speed(0.01).range(0.01..=2.0).prefix("k="))
                         .changed();
@@ -589,6 +923,223 @@ impl ComponentInspector for ProceduralSdfInspector {
             }
         });
 
+        // ── Composable SDF Modifiers Stack (9 operators) ──
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.strong(format!("Modifiers ({}/{})", s.modifiers.len(), MAX_SDF_MODIFIERS));
+            if s.modifiers.len() < MAX_SDF_MODIFIERS {
+                ui.menu_button("+ Add ▾", |ui| {
+                    let presets: &[(&str, SdfModifier)] = &[
+                        (
+                            "Mirror (Symmetry)",
+                            SdfModifier::Mirror {
+                                axes: [true, false, false],
+                                offset: [0.0; 3],
+                            },
+                        ),
+                        (
+                            "Twist",
+                            SdfModifier::Twist {
+                                axis: SdfAxis::Y,
+                                strength: 1.2,
+                            },
+                        ),
+                        (
+                            "Bend",
+                            SdfModifier::Bend {
+                                axis: SdfAxis::Y,
+                                curvature: 0.5,
+                            },
+                        ),
+                        (
+                            "Taper",
+                            SdfModifier::Taper {
+                                axis: SdfAxis::Y,
+                                factor: 0.35,
+                            },
+                        ),
+                        ("OnionShell (Hollow)", SdfModifier::OnionShell { thickness: 0.08 }),
+                        ("Round (Fillet)", SdfModifier::Round { radius: 0.06 }),
+                        (
+                            "RepeatFinite (Grid)",
+                            SdfModifier::RepeatFinite {
+                                spacing: [0.9, 0.9, 0.9],
+                                count: [2, 1, 1],
+                            },
+                        ),
+                        (
+                            "RadialArray (Polar)",
+                            SdfModifier::RadialArray {
+                                axis: SdfAxis::Y,
+                                count: 6,
+                                radius_offset: 0.35,
+                            },
+                        ),
+                        (
+                            "DisplaceNoise (Organic)",
+                            SdfModifier::DisplaceNoise {
+                                amplitude: 0.06,
+                                frequency: 3.5,
+                                octaves: 3,
+                                seed: 42,
+                            },
+                        ),
+                    ];
+                    for (label, preset) in presets {
+                        if ui.button(*label).clicked() {
+                            s.modifiers.push(preset.clone());
+                            changed = true;
+                            discrete = true;
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+            if !s.modifiers.is_empty() && ui.small_button("Clear").clicked() {
+                s.modifiers.clear();
+                changed = true;
+                discrete = true;
+            }
+        });
+
+        let mut mod_swap_up: Option<usize> = None;
+        let mut mod_remove: Option<usize> = None;
+        for (mi, modifier) in s.modifiers.iter_mut().enumerate() {
+            egui::Frame::group(ui.style()).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.strong(format!("{}. {}", mi + 1, sdf_modifier_label(modifier)));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("✖").clicked() {
+                            mod_remove = Some(mi);
+                        }
+                        if mi > 0 && ui.small_button("▲").clicked() {
+                            mod_swap_up = Some(mi);
+                        }
+                    });
+                });
+                match modifier {
+                    SdfModifier::Mirror { axes, offset } => {
+                        ui.horizontal(|ui| {
+                            if ui.checkbox(&mut axes[0], "X").changed()
+                                | ui.checkbox(&mut axes[1], "Y").changed()
+                                | ui.checkbox(&mut axes[2], "Z").changed()
+                            {
+                                changed = true;
+                                discrete = true;
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Offset");
+                            changed |= drag_vec3_clamped(ui, offset, 0.02, -4.0..=4.0);
+                        });
+                    }
+                    SdfModifier::Twist { axis, strength } => {
+                        if edit_sdf_axis(ui, ("twist_ax", id.0, mi), axis) {
+                            changed = true;
+                            discrete = true;
+                        }
+                        changed |= ui
+                            .add(egui::Slider::new(strength, -8.0..=8.0).text("Strength"))
+                            .changed();
+                    }
+                    SdfModifier::Bend { axis, curvature } => {
+                        if edit_sdf_axis(ui, ("bend_ax", id.0, mi), axis) {
+                            changed = true;
+                            discrete = true;
+                        }
+                        changed |= ui
+                            .add(egui::Slider::new(curvature, -4.0..=4.0).text("Curvature"))
+                            .changed();
+                    }
+                    SdfModifier::Taper { axis, factor } => {
+                        if edit_sdf_axis(ui, ("taper_ax", id.0, mi), axis) {
+                            changed = true;
+                            discrete = true;
+                        }
+                        changed |= ui
+                            .add(egui::Slider::new(factor, -2.5..=2.5).text("Factor"))
+                            .changed();
+                    }
+                    SdfModifier::OnionShell { thickness } => {
+                        changed |= ui
+                            .add(egui::Slider::new(thickness, 0.01..=1.0).text("Thickness"))
+                            .changed();
+                    }
+                    SdfModifier::Round { radius } => {
+                        changed |= ui
+                            .add(egui::Slider::new(radius, 0.0..=0.8).text("Radius"))
+                            .changed();
+                    }
+                    SdfModifier::RepeatFinite { spacing, count } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Space");
+                            changed |= drag_vec3_clamped(ui, spacing, 0.02, 0.05..=8.0);
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Count");
+                            for (ax, lbl) in [(0, "X:"), (1, "Y:"), (2, "Z:")] {
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut count[ax])
+                                            .range(1..=16)
+                                            .prefix(lbl),
+                                    )
+                                    .changed();
+                            }
+                        });
+                    }
+                    SdfModifier::RadialArray {
+                        axis,
+                        count,
+                        radius_offset,
+                    } => {
+                        if edit_sdf_axis(ui, ("rad_ax", id.0, mi), axis) {
+                            changed = true;
+                            discrete = true;
+                        }
+                        changed |= ui
+                            .add(egui::Slider::new(count, 1..=32).text("Count"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(radius_offset, -2.0..=4.0).text("Radius Off"))
+                            .changed();
+                    }
+                    SdfModifier::DisplaceNoise {
+                        amplitude,
+                        frequency,
+                        octaves,
+                        seed,
+                    } => {
+                        changed |= ui
+                            .add(egui::Slider::new(amplitude, 0.0..=0.5).text("Amplitude"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(frequency, 0.2..=20.0).text("Frequency"))
+                            .changed();
+                        ui.horizontal(|ui| {
+                            changed |= ui
+                                .add(egui::Slider::new(octaves, 1..=5).text("Octaves"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(seed).prefix("Seed:"))
+                                .changed();
+                        });
+                    }
+                }
+            });
+        }
+        if let Some(i) = mod_swap_up {
+            s.modifiers.swap(i - 1, i);
+            changed = true;
+            discrete = true;
+        }
+        if let Some(i) = mod_remove {
+            s.modifiers.remove(i);
+            changed = true;
+            discrete = true;
+        }
+
+        ui.separator();
         changed |= ui
             .add(egui::Slider::new(&mut s.splat_scale, 0.3..=2.0).text("Splat Scale"))
             .changed();
@@ -605,7 +1156,11 @@ impl ComponentInspector for ProceduralSdfInspector {
                     sdf: Some(Some(s)),
                     ..Default::default()
                 }),
-                coalesce_key: Some(format!("sdf:{}", id.0)),
+                coalesce_key: if discrete {
+                    None
+                } else {
+                    Some(format!("sdf:{}", id.0))
+                },
             }
         } else {
             ComponentEditOut::default()
@@ -4224,6 +4779,555 @@ impl ComponentInspector for DestructibleVoxelInspector {
     }
 }
 
+// ─────────────────────────── 25. Splat Paint Layer ───────────────────────────
+
+struct SplatPaintLayerInspector;
+
+impl ComponentInspector for SplatPaintLayerInspector {
+    fn type_id(&self) -> &'static str {
+        "splat_paint_layer"
+    }
+    fn title(&self) -> &'static str {
+        "Splat Paint Layer"
+    }
+    fn icon(&self) -> &'static str {
+        "🎨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.splat_paint_layer.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            splat_paint_layer: Some(Some(SplatPaintLayerComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            splat_paint_layer: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut layer) = bp.splat_paint_layer.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+        let mut discrete = false;
+
+        ui.horizontal(|ui| {
+            if ui.checkbox(&mut layer.enabled, "Enabled").changed() {
+                changed = true;
+                discrete = true;
+            }
+            ui.weak(format!(
+                "Ops: {} | PBR Slots: {}",
+                layer.ops.len(),
+                layer.palette.len()
+            ));
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .add_enabled(!is_playing, egui::Button::new("+ Top Moss"))
+                .on_hover_text("Apply non-destructive upward-facing moss coat (Slot 5: Velvet Moss)")
+                .clicked()
+            {
+                let slot = if layer.palette.len() >= 5 { Some(5) } else { None };
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::SplatPaintStroke {
+                        entity: id,
+                        op: PaintOp::SurfaceCoat {
+                            axis: [0.0, 1.0, 0.0],
+                            min_dot: 0.45,
+                            max_dot: 1.0,
+                            min_y: None,
+                            max_y: None,
+                            color: [110, 195, 78],
+                            opacity: 0.92,
+                            noise_strength: 0.15,
+                            seed: 101,
+                            ramp_id: None,
+                            footprint: None,
+                            material_slot: slot,
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled(!is_playing, egui::Button::new("+ Snow Coat"))
+                .on_hover_text("Apply non-destructive upward-facing frosted snow coat (Slot 4)")
+                .clicked()
+            {
+                let slot = if layer.palette.len() >= 4 { Some(4) } else { None };
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::SplatPaintStroke {
+                        entity: id,
+                        op: PaintOp::SurfaceCoat {
+                            axis: [0.0, 1.0, 0.0],
+                            min_dot: 0.55,
+                            max_dot: 1.0,
+                            min_y: None,
+                            max_y: None,
+                            color: [236, 246, 255],
+                            opacity: 0.95,
+                            noise_strength: 0.10,
+                            seed: 202,
+                            ramp_id: None,
+                            footprint: None,
+                            material_slot: slot,
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .add_enabled(
+                    !is_playing && !layer.ops.is_empty(),
+                    egui::Button::new("🧹 Clear All Paint"),
+                )
+                .clicked()
+            {
+                ui_state
+                    .pending_extra_commands
+                    .push((EngineCommand::SplatPaintClear { entity: id }, None));
+            }
+        });
+
+        let mut remove_op: Option<usize> = None;
+        egui::CollapsingHeader::new(format!("Paint Operations ({})", layer.ops.len()))
+            .id_salt(("paint_ops", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                if layer.ops.is_empty() {
+                    ui.weak("No paint ops yet. Switch viewport tab to '🎨 Splat Paint' to brush or stamp.");
+                }
+                for (i, op) in layer.ops.iter().enumerate() {
+                    let summary = match op {
+                        PaintOp::Stroke { dabs, style } => format!(
+                            "Stroke ({} dabs, slot={:?}, {:?})",
+                            dabs.len(),
+                            style.material_slot,
+                            style.blend
+                        ),
+                        PaintOp::ProjectionDecal {
+                            builtin_stamp,
+                            source_uri,
+                            material_slot,
+                            ..
+                        } => {
+                            let src = source_uri
+                                .as_deref()
+                                .or_else(|| builtin_stamp.map(|s| s.label()))
+                                .unwrap_or("Stamp");
+                            format!("Decal ({src}, slot={material_slot:?})")
+                        }
+                        PaintOp::SurfaceCoat {
+                            min_dot,
+                            material_slot,
+                            ..
+                        } => format!("SurfaceCoat (dot>={min_dot:.2}, slot={material_slot:?})"),
+                    };
+                    ui.horizontal(|ui| {
+                        ui.small(format!("#{}: {summary}", i + 1));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("✖").clicked() {
+                                remove_op = Some(i);
+                            }
+                        });
+                    });
+                }
+            });
+        if let Some(idx) = remove_op {
+            layer.ops.remove(idx);
+            changed = true;
+            discrete = true;
+        }
+
+        egui::CollapsingHeader::new(format!("PBR Paint Palette ({} slots)", layer.palette.len()))
+            .id_salt(("paint_pal", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if layer.palette.len() < MAX_PAINT_PALETTE && ui.small_button("+ Add Slot").clicked() {
+                        let next_idx = layer.palette.len() + 1;
+                        layer.palette.push(PaintMaterialPreset {
+                            name: format!("Custom Slot {next_idx}"),
+                            metallic: 0.0,
+                            roughness: 0.5,
+                            specular: 0.5,
+                            emissive_intensity: 0.0,
+                            emissive_color: [1.0, 0.9, 0.5],
+                            shading_model: 1,
+                            clearcoat: 0.0,
+                            clearcoat_roughness: 0.12,
+                            subsurface_opacity: 0.0,
+                            subsurface_color: [255, 190, 150],
+                        });
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("Reset Defaults").clicked() {
+                        layer.palette = PaintMaterialPreset::default_palette();
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                let mut remove_slot: Option<usize> = None;
+                for (si, slot) in layer.palette.iter_mut().enumerate() {
+                    let slot_num = si + 1;
+                    egui::CollapsingHeader::new(format!("Slot {slot_num}: {}", slot.name))
+                        .id_salt(("paint_slot", id.0, si))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label("Name:");
+                                if ui.text_edit_singleline(&mut slot.name).changed() {
+                                    changed = true;
+                                }
+                                if ui.small_button("✖").clicked() {
+                                    remove_slot = Some(si);
+                                }
+                            });
+                            changed |= ui
+                                .add(egui::Slider::new(&mut slot.metallic, 0.0..=1.0).text("Metallic"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut slot.roughness, 0.04..=1.0).text("Roughness"))
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut slot.emissive_intensity, 0.0..=12.0)
+                                        .text("Emissive Int"),
+                                )
+                                .changed();
+                            if slot.emissive_intensity > 0.0 {
+                                changed |= edit_rgb_f32(ui, "Emissive RGB", &mut slot.emissive_color);
+                            }
+                            changed |= ui
+                                .add(egui::Slider::new(&mut slot.clearcoat, 0.0..=1.0).text("ClearCoat"))
+                                .changed();
+                            let sm_label = match slot.shading_model {
+                                0 => "Unlit",
+                                1 => "DefaultLit",
+                                2 => "Subsurface",
+                                3 => "TwoSidedFoliage",
+                                4 => "ClearCoat",
+                                _ => "Cloth",
+                            };
+                            egui::ComboBox::from_id_salt(("paint_sm", id.0, si))
+                                .selected_text(sm_label)
+                                .show_ui(ui, |ui| {
+                                    for (v, lbl) in [
+                                        (0u8, "Unlit"),
+                                        (1, "DefaultLit"),
+                                        (2, "Subsurface"),
+                                        (3, "TwoSidedFoliage"),
+                                        (4, "ClearCoat"),
+                                        (5, "Cloth"),
+                                    ] {
+                                        if ui.selectable_label(slot.shading_model == v, lbl).clicked() {
+                                            slot.shading_model = v;
+                                            changed = true;
+                                            discrete = true;
+                                        }
+                                    }
+                                });
+                        });
+                }
+                if let Some(si) = remove_slot {
+                    layer.palette.remove(si);
+                    changed = true;
+                    discrete = true;
+                }
+            });
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    splat_paint_layer: Some(Some(layer)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete {
+                    None
+                } else {
+                    Some(format!("splat_paint:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 26. 2D Sprite Extrude ───────────────────────────
+
+struct SpriteExtrudeInspector;
+
+impl ComponentInspector for SpriteExtrudeInspector {
+    fn type_id(&self) -> &'static str {
+        "sprite_extrude"
+    }
+    fn title(&self) -> &'static str {
+        "2D Sprite Extrude"
+    }
+    fn icon(&self) -> &'static str {
+        "🖼"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.sprite_extrude.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            sprite_extrude: Some(Some(SpriteExtrudeComp {
+                outline_group_id: next_kind_id,
+                ..Default::default()
+            })),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            sprite_extrude: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sp) = bp.sprite_extrude.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+        let mut discrete = false;
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Source:");
+            egui::ComboBox::from_id_salt(("sprite_builtin", id.0))
+                .selected_text(if sp.source_uri.is_some() {
+                    "Custom PNG"
+                } else {
+                    sp.builtin_sprite.label()
+                })
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    for s in BuiltInSprite::ALL {
+                        if ui
+                            .selectable_label(sp.source_uri.is_none() && sp.builtin_sprite == s, s.label())
+                            .clicked()
+                        {
+                            sp.builtin_sprite = s;
+                            sp.source_uri = None;
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
+            if ui.small_button("📂 Browse PNG...").clicked() {
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter("PNG Sprite", &["png"])
+                    .pick_file()
+                {
+                    sp.source_uri = Some(p.to_string_lossy().replace('\\', "/"));
+                    changed = true;
+                    discrete = true;
+                }
+            }
+            if sp.source_uri.is_some() && ui.small_button("Clear PNG").clicked() {
+                sp.source_uri = None;
+                changed = true;
+                discrete = true;
+            }
+        });
+        if let Some(ref uri) = sp.source_uri {
+            ui.small(format!("PNG: {uri}"));
+        }
+
+        let prof_name = match sp.profile {
+            SpriteExtrudeProfile::Flat { .. } => "Flat",
+            SpriteExtrudeProfile::Beveled { .. } => "Beveled",
+            SpriteExtrudeProfile::Inflated { .. } => "Inflated (EDT Pillow)",
+            SpriteExtrudeProfile::Heightmap { .. } => "Heightmap",
+        };
+        ui.horizontal(|ui| {
+            ui.label("Profile:");
+            egui::ComboBox::from_id_salt(("sprite_prof", id.0))
+                .selected_text(prof_name)
+                .width(148.0)
+                .show_ui(ui, |ui| {
+                    for name in ["Flat", "Beveled", "Inflated (EDT Pillow)", "Heightmap"] {
+                        if ui.selectable_label(prof_name == name, name).clicked() && prof_name != name {
+                            sp.profile = match name {
+                                "Flat" => SpriteExtrudeProfile::Flat { depth_layers: 3 },
+                                "Beveled" => SpriteExtrudeProfile::Beveled {
+                                    depth_layers: 4,
+                                    bevel_layers: 1,
+                                },
+                                "Inflated (EDT Pillow)" => SpriteExtrudeProfile::Inflated {
+                                    max_depth_layers: 6,
+                                    roundness: 0.85,
+                                },
+                                _ => SpriteExtrudeProfile::Heightmap {
+                                    height_uri: None,
+                                    max_depth_layers: 6,
+                                    mirror_back: true,
+                                },
+                            };
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
+        });
+
+        match &mut sp.profile {
+            SpriteExtrudeProfile::Flat { depth_layers } => {
+                changed |= ui
+                    .add(egui::Slider::new(depth_layers, 1..=32).text("Depth Layers"))
+                    .changed();
+            }
+            SpriteExtrudeProfile::Beveled {
+                depth_layers,
+                bevel_layers,
+            } => {
+                changed |= ui
+                    .add(egui::Slider::new(depth_layers, 1..=32).text("Depth Layers"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(bevel_layers, 0..=8).text("Bevel Layers"))
+                    .changed();
+            }
+            SpriteExtrudeProfile::Inflated {
+                max_depth_layers,
+                roundness,
+            } => {
+                changed |= ui
+                    .add(egui::Slider::new(max_depth_layers, 2..=32).text("Max Depth"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(roundness, 0.1..=2.0).text("Roundness"))
+                    .changed();
+            }
+            SpriteExtrudeProfile::Heightmap {
+                height_uri,
+                max_depth_layers,
+                mirror_back,
+            } => {
+                ui.horizontal(|ui| {
+                    if ui.small_button("📂 Heightmap PNG...").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Heightmap PNG", &["png"])
+                            .pick_file()
+                        {
+                            *height_uri = Some(p.to_string_lossy().replace('\\', "/"));
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                    if height_uri.is_some() && ui.small_button("Clear").clicked() {
+                        *height_uri = None;
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                if let Some(h) = height_uri.as_deref() {
+                    ui.small(format!("Height: {h}"));
+                }
+                changed |= ui
+                    .add(egui::Slider::new(max_depth_layers, 1..=32).text("Max Depth"))
+                    .changed();
+                changed |= ui.checkbox(mirror_back, "Mirror Back").changed();
+            }
+        }
+
+        changed |= ui
+            .add(egui::Slider::new(&mut sp.pixel_size, 0.02..=0.50).text("Pixel Size"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sp.alpha_threshold, 1..=255).text("Alpha Thresh"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sp.side_darken, 0.35..=1.0).text("Side Darken"))
+            .changed();
+        changed |= ui
+            .add(egui::Slider::new(&mut sp.outline_darken, 0.0..=0.6).text("Edge Darken"))
+            .changed();
+
+        ui.horizontal(|ui| {
+            ui.label("Footprint:");
+            egui::ComboBox::from_id_salt(("sprite_fp", id.0))
+                .selected_text(sp.footprint.label())
+                .show_ui(ui, |ui| {
+                    for fp in FootprintShape::ALL {
+                        if ui.selectable_label(sp.footprint == fp, fp.label()).clicked() {
+                            sp.footprint = fp;
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Ramp:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut sp.ramp_id).range(0..=255))
+                .changed();
+            ui.label("Outline Grp:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut sp.outline_group_id))
+                .changed();
+        });
+
+        ui.separator();
+        if ui
+            .add_enabled(
+                !is_playing,
+                egui::Button::new("💥 Convert to Destructible Voxel"),
+            )
+            .on_hover_text(
+                "Convert this 2D extruded pixel sprite into a live DestructibleVoxelComp (Undoable)!",
+            )
+            .clicked()
+        {
+            ui_state.pending_extra_commands.push((
+                EngineCommand::SpriteExtrudeToDestructible { entity: id },
+                None,
+            ));
+        }
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    sprite_extrude: Some(Some(sp)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete {
+                    None
+                } else {
+                    Some(format!("sprite_extrude:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 // ─────────────────────────── Shared UI Helpers ───────────────────────────
 
 fn edit_rgb_f32(ui: &mut egui::Ui, label: &str, col: &mut [f32; 3]) -> bool {
@@ -4299,6 +5403,13 @@ fn sdf_shape_label(s: &SdfShape) -> &'static str {
         SdfShape::Torus { .. } => "Torus",
         SdfShape::Cone { .. } => "Cone",
         SdfShape::Ellipsoid { .. } => "Ellipsoid",
+        SdfShape::RoundedCone { .. } => "RoundedCone",
+        SdfShape::HexPrism { .. } => "HexPrism",
+        SdfShape::Pyramid { .. } => "Pyramid",
+        SdfShape::Link { .. } => "Link",
+        SdfShape::SplineTube { .. } => "SplineTube",
+        SdfShape::LatheProfile { .. } => "LatheProfile",
+        SdfShape::ExtrudePolygon { .. } => "ExtrudePolygon",
     }
 }
 
@@ -4309,5 +5420,75 @@ fn csg_op_label(op: CsgOp) -> &'static str {
         CsgOp::Intersect => "Intersect",
         CsgOp::SmoothUnion { .. } => "SmoothUnion",
         CsgOp::SmoothSubtract { .. } => "SmoothSubtract",
+        CsgOp::SmoothIntersect { .. } => "SmoothIntersect",
+    }
+}
+
+fn sdf_modifier_label(m: &SdfModifier) -> &'static str {
+    match m {
+        SdfModifier::Mirror { .. } => "Mirror",
+        SdfModifier::Twist { .. } => "Twist",
+        SdfModifier::Bend { .. } => "Bend",
+        SdfModifier::Taper { .. } => "Taper",
+        SdfModifier::OnionShell { .. } => "OnionShell",
+        SdfModifier::Round { .. } => "Round",
+        SdfModifier::RepeatFinite { .. } => "RepeatFinite",
+        SdfModifier::RadialArray { .. } => "RadialArray",
+        SdfModifier::DisplaceNoise { .. } => "DisplaceNoise",
+    }
+}
+
+fn edit_sdf_axis(ui: &mut egui::Ui, salt: impl std::hash::Hash, axis: &mut SdfAxis) -> bool {
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        ui.label("Axis:");
+        let lbl = match *axis {
+            SdfAxis::X => "X",
+            SdfAxis::Y => "Y",
+            SdfAxis::Z => "Z",
+        };
+        egui::ComboBox::from_id_salt(salt)
+            .selected_text(lbl)
+            .width(52.0)
+            .show_ui(ui, |ui| {
+                for (a, name) in [(SdfAxis::X, "X"), (SdfAxis::Y, "Y"), (SdfAxis::Z, "Z")] {
+                    if ui.selectable_label(*axis == a, name).clicked() && *axis != a {
+                        *axis = a;
+                        changed = true;
+                    }
+                }
+            });
+    });
+    changed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn inspector_registry_covers_paint_and_sprite_extrude() {
+        let list = registered_component_inspectors();
+        assert_eq!(list.len(), 27);
+        let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
+        assert_eq!(ids.len(), 27, "all inspector type_ids must be unique");
+        assert!(ids.contains("splat_paint_layer"));
+        assert!(ids.contains("sprite_extrude"));
+
+        let bp = EntityBlueprint::default();
+        let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
+        assert!(!paint_insp.is_present(&bp));
+        let add_p = paint_insp.add_default(&bp, 7);
+        assert!(matches!(add_p.splat_paint_layer, Some(Some(_))));
+        let rem_p = paint_insp.remove();
+        assert!(matches!(rem_p.splat_paint_layer, Some(None)));
+
+        let sprite_insp = list.iter().find(|i| i.type_id() == "sprite_extrude").unwrap();
+        assert!(!sprite_insp.is_present(&bp));
+        let add_s = sprite_insp.add_default(&bp, 11);
+        assert!(matches!(add_s.sprite_extrude, Some(Some(ref s)) if s.outline_group_id == 11));
+        let rem_s = sprite_insp.remove();
+        assert!(matches!(rem_s.sprite_extrude, Some(None)));
     }
 }

@@ -41,6 +41,7 @@ pub const CHEM_BRUSH_ELEMENTS: [ElementKind; 6] = [
 pub enum ViewportToolTab {
     #[default]
     SelectGizmo,
+    SplatPaint,
     TerrainSculpt,
     ChemBrush,
     DestructTool,
@@ -50,6 +51,7 @@ impl ViewportToolTab {
     pub fn label(self) -> &'static str {
         match self {
             ViewportToolTab::SelectGizmo => "✥ Select",
+            ViewportToolTab::SplatPaint => "🎨 Splat Paint",
             ViewportToolTab::TerrainSculpt => "🏔 Terrain",
             ViewportToolTab::ChemBrush => "🔥 Chem Brush",
             ViewportToolTab::DestructTool => "💥 Destruct",

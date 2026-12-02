@@ -302,6 +302,30 @@ impl GpuSplatPool {
         true
     }
 
+    /// Partial GPU slice upload into `rest_splats_buf` (and `live_splats_buf` when in Edit mode),
+    /// enabling O(entity_splats) 60 FPS live viewport Splat Paint brush preview with ZERO full re-bake!
+    pub fn write_rest_splats_slice(
+        &self,
+        queue: &wgpu::Queue,
+        start_idx: usize,
+        splats: &[SplatGpu],
+    ) -> bool {
+        if splats.is_empty() {
+            return false;
+        }
+        let end = start_idx.saturating_add(splats.len());
+        if end > self.splat_count as usize {
+            return false;
+        }
+        let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let bytes = bytemuck::cast_slice(splats);
+        queue.write_buffer(&self.rest_splats_buf, byte_offset, bytes);
+        if !self.use_live {
+            queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
+        }
+        true
+    }
+
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
     /// Copies only `[0..base_splat_count]` so any dynamic Play-mode VFX overlay tail is preserved.
     pub fn copy_rest_to_live(&self, encoder: &mut wgpu::CommandEncoder) {

@@ -70,6 +70,10 @@ impl AssetServer {
         self.assets.get(&id)
     }
 
+    pub fn get_procedural_id(&self, content_hash: u64) -> Option<AssetId> {
+        self.proc_hash_index.get(&content_hash).copied()
+    }
+
     pub fn get_by_uri(&self, uri: &str) -> Option<&SplatAsset> {
         if let Some(&id) = self.uri_index.get(uri) {
             return self.assets.get(&id);

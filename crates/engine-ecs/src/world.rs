@@ -90,6 +90,10 @@ pub struct EntityBlueprint {
     pub environment_field: Option<EnvironmentFieldComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destructible_voxel: Option<DestructibleVoxelComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub splat_paint_layer: Option<SplatPaintLayerComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sprite_extrude: Option<SpriteExtrudeComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -129,6 +133,8 @@ impl Default for EntityBlueprint {
             pcg_world: None,
             environment_field: None,
             destructible_voxel: None,
+            splat_paint_layer: None,
+            sprite_extrude: None,
             components: Vec::new(),
         }
     }
@@ -166,6 +172,8 @@ pub struct EntityPatch {
     pub pcg_world: Option<Option<PcgWorldComp>>,
     pub environment_field: Option<Option<EnvironmentFieldComp>>,
     pub destructible_voxel: Option<Option<DestructibleVoxelComp>>,
+    pub splat_paint_layer: Option<Option<SplatPaintLayerComp>>,
+    pub sprite_extrude: Option<Option<SpriteExtrudeComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -330,6 +338,12 @@ impl GameWorld {
         if let Some(dv) = bp.destructible_voxel {
             let _ = self.ecs.insert_one(e, dv);
         }
+        if let Some(spl) = bp.splat_paint_layer {
+            let _ = self.ecs.insert_one(e, spl);
+        }
+        if let Some(se) = bp.sprite_extrude {
+            let _ = self.ecs.insert_one(e, se);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -444,6 +458,8 @@ impl GameWorld {
             })
         });
         apply_opt_comp(&mut self.ecs, e, patch_vox);
+        apply_opt_comp(&mut self.ecs, e, patch.splat_paint_layer);
+        apply_opt_comp(&mut self.ecs, e, patch.sprite_extrude);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -496,6 +512,16 @@ impl GameWorld {
             .get::<&DestructibleVoxelComp>(e)
             .ok()
             .map(|c| (*c).clone());
+        let splat_paint_layer = self
+            .ecs
+            .get::<&SplatPaintLayerComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let sprite_extrude = self
+            .ecs
+            .get::<&SpriteExtrudeComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -528,6 +554,8 @@ impl GameWorld {
             pcg_world,
             environment_field,
             destructible_voxel,
+            splat_paint_layer,
+            sprite_extrude,
             components: Vec::new(),
         })
     }
@@ -706,6 +734,12 @@ impl GameWorld {
         }
         if bp.destructible_voxel.is_some() {
             components.push("DestructibleVoxel".to_string());
+        }
+        if bp.splat_paint_layer.is_some() {
+            components.push("SplatPaintLayer".to_string());
+        }
+        if bp.sprite_extrude.is_some() {
+            components.push("SpriteExtrude".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -902,7 +936,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 24);
+        assert_eq!(COMPONENT_REGISTRY.len(), 26);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);

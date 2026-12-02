@@ -4,10 +4,10 @@ use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
     ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent, ParticleVolumeComp,
-    ProceduralSdfComp, Transform,
+    ProceduralSdfComp, SpriteExtrudeComp, Transform,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
-use engine_splat::sdf::CsgOp;
+use engine_splat::sdf::{CsgOp, bounds_with_modifiers};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 
@@ -120,7 +120,7 @@ impl GizmoSystem {
             if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
                 let is_sub = matches!(sdf.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. });
                 if is_sel || (self.visibility == GizmoVisibility::All && is_sub) {
-                    let ext = sdf.shape.local_half_extents();
+                    let ext = bounds_with_modifiers(&sdf.shape, &sdf.modifiers);
                     let col = if !active {
                         egui::Color32::from_rgba_unmultiplied(140, 145, 160, 130)
                     } else if is_sub {
@@ -134,6 +134,40 @@ impl GizmoSystem {
                     };
                     let width = if is_sel { 1.6 } else { 1.0 };
                     draw_obb_wireframe(&painter, &proj, global, ext, col, width);
+                }
+            }
+
+            // 2D Pixel Art SpriteExtrudeComp wireframe bounds when selected (bottom at local y = 0)
+            if is_sel {
+                if let Ok(se) = world.ecs.get::<&SpriteExtrudeComp>(e) {
+                    let ps = if se.pixel_size.is_finite() {
+                        se.pixel_size.clamp(0.01, 1.0)
+                    } else {
+                        0.09
+                    };
+                    let depth_layers = match se.profile {
+                        engine_splat::sprite_extrude::SpriteExtrudeProfile::Flat { depth_layers }
+                        | engine_splat::sprite_extrude::SpriteExtrudeProfile::Beveled {
+                            depth_layers,
+                            ..
+                        } => depth_layers.clamp(1, 32),
+                        engine_splat::sprite_extrude::SpriteExtrudeProfile::Inflated {
+                            max_depth_layers,
+                            ..
+                        }
+                        | engine_splat::sprite_extrude::SpriteExtrudeProfile::Heightmap {
+                            max_depth_layers,
+                            ..
+                        } => max_depth_layers.clamp(1, 32),
+                    } as f32;
+                    let ext = Vec3::new(ps * 8.0, ps * 8.0, ps * (depth_layers * 0.5).max(0.5));
+                    let center_m = global * Mat4::from_translation(Vec3::new(0.0, ps * 8.0, 0.0));
+                    let col = if active {
+                        egui::Color32::from_rgb(255, 200, 95)
+                    } else {
+                        egui::Color32::from_rgba_unmultiplied(140, 145, 160, 130)
+                    };
+                    draw_obb_wireframe(&painter, &proj, center_m, ext, col, 1.5);
                 }
             }
 

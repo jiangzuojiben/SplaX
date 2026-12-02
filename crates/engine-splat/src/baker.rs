@@ -1,5 +1,8 @@
 use crate::scene_script::{ParticleVolume, SceneScript, SolidNode};
-use crate::sdf::{CsgOp, SdfShape, smooth_min, smooth_sub, world_to_local};
+use crate::sdf::{
+    CsgOp, SdfShape, bounds_with_modifiers, eval_shape_with_modifiers, smooth_intersect,
+    smooth_min, smooth_sub, world_to_local,
+};
 use crate::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis, tangent_basis,
 };
@@ -44,7 +47,7 @@ struct EvalHit {
 
 fn eval_solid(node: &SolidNode, p: Vec3) -> f32 {
     let (local, min_scale) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
-    node.shape.distance(local) * min_scale
+    eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_scale
 }
 
 fn eval_scene(solids: &[SolidNode], p: Vec3) -> EvalHit {
@@ -105,6 +108,14 @@ fn eval_scene(solids: &[SolidNode], p: Vec3) -> EvalHit {
                     dist = sd;
                 }
             }
+            CsgOp::SmoothIntersect { k } => {
+                let (sd, t) = smooth_intersect(dist, d, k);
+                dist = sd;
+                blend_color = blend_color.lerp(c, t);
+                if t > 0.5 {
+                    node_idx = i;
+                }
+            }
         }
     }
 
@@ -115,11 +126,16 @@ fn eval_scene(solids: &[SolidNode], p: Vec3) -> EvalHit {
     }
 }
 
+fn estimate_gradient(solids: &[SolidNode], p: Vec3, eps: f32) -> Vec3 {
+    let inv_2e = 0.5 / eps.max(1e-5);
+    let dx = (eval_scene(solids, p + Vec3::X * eps).dist - eval_scene(solids, p - Vec3::X * eps).dist) * inv_2e;
+    let dy = (eval_scene(solids, p + Vec3::Y * eps).dist - eval_scene(solids, p - Vec3::Y * eps).dist) * inv_2e;
+    let dz = (eval_scene(solids, p + Vec3::Z * eps).dist - eval_scene(solids, p - Vec3::Z * eps).dist) * inv_2e;
+    Vec3::new(dx, dy, dz)
+}
+
 fn estimate_normal(solids: &[SolidNode], p: Vec3, eps: f32) -> Vec3 {
-    let dx = eval_scene(solids, p + Vec3::X * eps).dist - eval_scene(solids, p - Vec3::X * eps).dist;
-    let dy = eval_scene(solids, p + Vec3::Y * eps).dist - eval_scene(solids, p - Vec3::Y * eps).dist;
-    let dz = eval_scene(solids, p + Vec3::Z * eps).dist - eval_scene(solids, p - Vec3::Z * eps).dist;
-    Vec3::new(dx, dy, dz).normalize_or_zero()
+    estimate_gradient(solids, p, eps).normalize_or_zero()
 }
 
 fn scene_aabb(solids: &[SolidNode], pad: f32) -> (Vec3, Vec3) {
@@ -129,7 +145,8 @@ fn scene_aabb(solids: &[SolidNode], pad: f32) -> (Vec3, Vec3) {
         if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
             continue;
         }
-        let local_ext = node.shape.local_half_extents() * Vec3::from(node.scale).abs();
+        let local_ext =
+            bounds_with_modifiers(&node.shape, &node.modifiers) * Vec3::from(node.scale).abs();
         // Conservative rotated bounding sphere half-extent
         let r = local_ext.length();
         let c = Vec3::from(node.pos);
@@ -169,19 +186,29 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
                         continue;
                     }
 
-                    // Project voxel sample directly onto the SDF zero isosurface via 2 Newton steps
+                    // Project voxel sample directly onto the SDF zero isosurface via 3 gradient-compensated Newton steps
                     let mut p = p0;
                     let mut hit = hit0;
-                    for _ in 0..2 {
-                        let n = estimate_normal(&script.solids, p, grad_eps);
-                        if n.length_squared() < 1e-4 {
+                    let mut last_grad_len = 1.0f32;
+                    for _ in 0..3 {
+                        let g = estimate_gradient(&script.solids, p, grad_eps);
+                        let g_len = g.length();
+                        if !g_len.is_finite() || g_len < 1e-4 {
                             break;
                         }
-                        p -= n * hit.dist;
+                        last_grad_len = g_len.max(0.15);
+                        let n = g / g_len;
+                        let d_geom = hit.dist / last_grad_len;
+                        let step = d_geom.clamp(-res * 0.9, res * 0.9);
+                        p -= n * step;
                         hit = eval_scene(&script.solids, p);
+                        if (hit.dist / last_grad_len).abs() < res * 0.05 {
+                            break;
+                        }
                     }
 
-                    if hit.dist.abs() > res * 0.45 {
+                    let final_geom_dist = hit.dist / last_grad_len.max(0.15);
+                    if !final_geom_dist.is_finite() || final_geom_dist.abs() > res * 0.45 {
                         continue;
                     }
 
@@ -407,6 +434,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Secondary boulder shelf
             SolidNode {
@@ -430,6 +458,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Lush grassy top cap
             SolidNode {
@@ -454,6 +483,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Carved pond basin on top right
             SolidNode {
@@ -477,6 +507,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Pond water surface
             SolidNode {
@@ -501,6 +532,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::BobFloat,
                 anim_speed: 2.2,
                 anim_range: 0.03,
+                modifiers: Vec::new(),
             },
             // Tree trunk
             SolidNode {
@@ -525,6 +557,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Stylized tree foliage clusters (wind-swaying!)
             SolidNode {
@@ -546,6 +579,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::WindSway,
                 anim_speed: 1.8,
                 anim_range: 0.06,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "CanopyTop".into(),
@@ -566,6 +600,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::WindSway,
                 anim_speed: 2.1,
                 anim_range: 0.08,
+                modifiers: Vec::new(),
             },
             // Floating glowing magenta crystal (bobbing!)
             SolidNode {
@@ -590,6 +625,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::BobFloat,
                 anim_speed: 2.0,
                 anim_range: 0.16,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "CrystalBottom".into(),
@@ -613,6 +649,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::BobFloat,
                 anim_speed: 2.0,
                 anim_range: 0.16,
+                modifiers: Vec::new(),
             },
             // Stone lantern pedestal
             SolidNode {
@@ -637,6 +674,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             // Glowing lantern orb
             SolidNode {
@@ -658,6 +696,7 @@ pub fn preset_floating_island() -> SceneScript {
                 anim_mode: AnimMode::PulseBreath,
                 anim_speed: 3.0,
                 anim_range: 0.04,
+                modifiers: Vec::new(),
             },
         ],
         emitters: vec![
@@ -731,6 +770,7 @@ pub fn preset_retro_monolith() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "BaseStep2".into(),
@@ -754,6 +794,7 @@ pub fn preset_retro_monolith() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "PortalRing".into(),
@@ -777,6 +818,7 @@ pub fn preset_retro_monolith() -> SceneScript {
                 anim_mode: AnimMode::Static,
                 anim_speed: 0.0,
                 anim_range: 0.0,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "CoreOrb".into(),
@@ -797,6 +839,7 @@ pub fn preset_retro_monolith() -> SceneScript {
                 anim_mode: AnimMode::BobFloat,
                 anim_speed: 2.2,
                 anim_range: 0.14,
+                modifiers: Vec::new(),
             },
             SolidNode {
                 name: "MossClusterL".into(),
@@ -819,6 +862,7 @@ pub fn preset_retro_monolith() -> SceneScript {
                 anim_mode: AnimMode::WindSway,
                 anim_speed: 1.6,
                 anim_range: 0.03,
+                modifiers: Vec::new(),
             },
         ],
         emitters: vec![ParticleVolume {
@@ -875,6 +919,7 @@ pub fn preset_footprint_showcase() -> SceneScript {
             anim_mode: AnimMode::BobFloat,
             anim_speed: 1.4,
             anim_range: 0.08,
+            modifiers: Vec::new(),
         });
     }
 

@@ -9,17 +9,23 @@ use engine_ecs::components::{
     DirectionalLightComp, EntityId, EnvironmentFieldComp, ForceFieldComp, ForceFieldKind,
     GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, ParticleVolumeComp, PixelMaterialComp,
     PointLightComp, ProceduralAnimComp, ProceduralSdfComp, RectLightComp, SkyLightComp,
-    SkyLightMode, SplatAssetRefComp, SpotLightComp, TerrainComp, Transform,
+    SkyLightMode, SplatAssetRefComp, SplatPaintLayerComp, SpotLightComp, SpriteExtrudeComp,
+    TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::{
     bake_scene_script, preset_floating_island, preset_footprint_showcase, preset_retro_monolith,
 };
+use engine_splat::paint::{
+    BuiltInStamp, PaintBlendMode, PaintDab, PaintFalloff, PaintOp, PaintStrokeStyle,
+    apply_paint_layer_to_splats_with_offset,
+};
 use engine_splat::scene_script::{SceneScript, SolidNode};
-use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sdf::{CsgOp, SdfAxis, SdfModifier, SdfShape};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
 use engine_splat::types::{
-    GpuInstance, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis, pack_kind_footprint,
-    pack_rgb_ramp, tangent_basis, unpack_kind_footprint, unpack_rgb_ramp,
+    GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis,
+    pack_kind_footprint, pack_rgb_ramp, tangent_basis, unpack_kind_footprint, unpack_rgb_ramp,
 };
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
@@ -271,15 +277,110 @@ fn hash_anim(h: &mut DefaultHasher, anim: &ProceduralAnimComp) {
     hash_f32(h, anim.range);
 }
 fn hash_sdf(h: &mut DefaultHasher, sdf: &ProceduralSdfComp) {
-    if let Ok(j) = serde_json::to_string(&sdf.shape) {
-        j.hash(h);
+    match serde_json::to_string(&sdf.shape) {
+        Ok(j) => j.hash(h),
+        Err(_) => format!("{:?}", sdf.shape).hash(h),
     }
-    if let Ok(j) = serde_json::to_string(&sdf.op) {
-        j.hash(h);
+    match serde_json::to_string(&sdf.op) {
+        Ok(j) => j.hash(h),
+        Err(_) => format!("{:?}", sdf.op).hash(h),
+    }
+    if !sdf.modifiers.is_empty() {
+        match serde_json::to_string(&sdf.modifiers) {
+            Ok(j) => j.hash(h),
+            Err(_) => format!("{:?}", sdf.modifiers).hash(h),
+        }
     }
     hash_f32(h, sdf.splat_scale);
     hash_f32(h, sdf.anisotropy);
     hash_f32(h, sdf.jitter);
+}
+
+fn hash_file_meta(h: &mut DefaultHasher, uri: &str) {
+    uri.hash(h);
+    if let Ok(meta) = std::fs::metadata(uri) {
+        meta.len().hash(h);
+        if let Ok(mod_t) = meta.modified() {
+            if let Ok(dur) = mod_t.duration_since(std::time::UNIX_EPOCH) {
+                dur.as_secs().hash(h);
+                dur.subsec_nanos().hash(h);
+            }
+        }
+    }
+}
+
+fn hash_sprite_extrude(h: &mut DefaultHasher, se: &SpriteExtrudeComp) {
+    hash_str(h, "sprite_extrude_v1");
+    if let Some(ref uri) = se.source_uri {
+        hash_file_meta(h, uri);
+    }
+    if let SpriteExtrudeProfile::Heightmap {
+        height_uri: Some(ref huri),
+        ..
+    } = se.profile
+    {
+        hash_file_meta(h, huri);
+    }
+    match serde_json::to_string(&se.builtin_sprite) {
+        Ok(j) => j.hash(h),
+        Err(_) => format!("{:?}", se.builtin_sprite).hash(h),
+    }
+    match serde_json::to_string(&se.profile) {
+        Ok(j) => j.hash(h),
+        Err(_) => format!("{:?}", se.profile).hash(h),
+    }
+    hash_f32(h, se.pixel_size);
+    se.alpha_threshold.hash(h);
+    hash_f32(h, se.side_darken);
+    hash_f32(h, se.outline_darken);
+    (se.footprint as u8).hash(h);
+    se.outline_group_id.hash(h);
+    se.ramp_id.hash(h);
+}
+
+fn hash_paint_layer(h: &mut DefaultHasher, layer: &SplatPaintLayerComp) {
+    hash_str(h, "splat_paint_layer_v1");
+    layer.enabled.hash(h);
+    layer.palette.len().hash(h);
+    match serde_json::to_string(&layer.ops) {
+        Ok(j) => j.hash(h),
+        Err(_) => format!("{:?}", layer.ops).hash(h),
+    }
+    for op in &layer.ops {
+        if let PaintOp::ProjectionDecal {
+            source_uri: Some(uri),
+            ..
+        } = op
+        {
+            hash_file_meta(h, uri);
+        }
+    }
+}
+
+/// Apply an entity's active `SplatPaintLayerComp` onto local-space `splats` in place, resolving
+/// any external PNG decal textures via `engine_assets::sprite_extrude::load_paint_decal_texture`.
+pub fn apply_entity_paint_layer_in_place(
+    world: &GameWorld,
+    id: EntityId,
+    splats: &mut [SplatGpu],
+    slot_offset: u16,
+) {
+    let Some(e) = world.hecs_entity(id) else {
+        return;
+    };
+    let Ok(layer) = world.ecs.get::<&SplatPaintLayerComp>(e) else {
+        return;
+    };
+    if !layer.has_active_paint() {
+        return;
+    }
+    let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
+    apply_paint_layer_to_splats_with_offset(splats, &layer, slot_offset, |uri| {
+        decal_cache
+            .entry(uri.to_string())
+            .or_insert_with(|| engine_assets::sprite_extrude::load_paint_decal_texture(uri, None))
+            .clone()
+    });
 }
 
 /// Resolve an active entity to its cached local-space `AssetId` (baking ONLY on cache miss)
@@ -296,6 +397,8 @@ pub fn resolve_entity_local_asset(
 /// Resolve an entity to its cached local-space `AssetId`. When `include_inactive` is true,
 /// inactive standalone entities are still resolved so GPU instancing can keep them resident
 /// in `rest_splats_buf` with `INSTANCE_FLAG_ACTIVE = 0` for zero-rebake toggling.
+/// If the entity carries an active `SplatPaintLayerComp`, transparently evaluates the
+/// non-destructive paint stack onto a cached derivative asset in `AssetServer`.
 pub fn resolve_entity_local_asset_opts(
     world: &GameWorld,
     id: EntityId,
@@ -303,6 +406,88 @@ pub fn resolve_entity_local_asset_opts(
     default_res: f32,
     include_inactive: bool,
 ) -> Option<(AssetId, Mat4, Option<PixelMaterialComp>, bool)> {
+    let (base_aid, model, ext_mat, is_external, csg_child_count) =
+        resolve_entity_base_local_asset_opts(world, id, assets, default_res, include_inactive)?;
+
+    let e = world.hecs_entity(id)?;
+    let paint_layer = world
+        .ecs
+        .get::<&SplatPaintLayerComp>(e)
+        .ok()
+        .filter(|l| l.has_active_paint())
+        .map(|l| (*l).clone());
+
+    let Some(layer) = paint_layer else {
+        return Some((base_aid, model, ext_mat, is_external));
+    };
+
+    let slot_offset = csg_child_count.saturating_sub(1) as u16;
+    let mut hasher = DefaultHasher::new();
+    hash_str(&mut hasher, "painted_overlay_v1");
+    base_aid.0.hash(&mut hasher);
+    slot_offset.hash(&mut hasher);
+    is_external.hash(&mut hasher);
+    if is_external {
+        if let Some(ref m) = ext_mat {
+            m.tint_override.hash(&mut hasher);
+            m.color.hash(&mut hasher);
+            m.ramp_id.hash(&mut hasher);
+            (m.footprint as u8).hash(&mut hasher);
+            m.outline_group_id.hash(&mut hasher);
+            hash_f32(&mut hasher, m.opacity);
+        }
+    }
+    hash_paint_layer(&mut hasher, &layer);
+    let paint_hash = hasher.finish();
+
+    if let Some(cached_aid) = assets.get_procedural_id(paint_hash) {
+        return Some((cached_aid, model, None, false));
+    }
+
+    let mut painted_splats = assets.get(base_aid)?.splats.clone();
+    if is_external {
+        if let Some(ref m) = ext_mat {
+            for s in &mut painted_splats {
+                apply_pixel_material_to_external_splat(s, m);
+            }
+        }
+    }
+    let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
+    apply_paint_layer_to_splats_with_offset(&mut painted_splats, &layer, slot_offset, |uri| {
+        decal_cache
+            .entry(uri.to_string())
+            .or_insert_with(|| engine_assets::sprite_extrude::load_paint_decal_texture(uri, None))
+            .clone()
+    });
+    let name = world
+        .ecs
+        .get::<&Name>(e)
+        .map(|n| n.0.clone())
+        .unwrap_or_else(|_| format!("Entity_{}", id.0));
+    let painted_aid =
+        assets.get_or_bake_procedural(paint_hash, format!("Painted_{name}"), move || painted_splats);
+    Some((painted_aid, model, None, false))
+}
+
+/// Resolve an entity's unpainted local-space base `AssetId` directly from `AssetServer` cache
+/// (used by live 60 FPS `PaintBlendMode::Erase` viewport preview without re-baking).
+pub fn resolve_entity_unpainted_local_asset(
+    world: &GameWorld,
+    id: EntityId,
+    assets: &mut AssetServer,
+    default_res: f32,
+) -> Option<AssetId> {
+    resolve_entity_base_local_asset_opts(world, id, assets, default_res, true)
+        .map(|(aid, _, _, _, _)| aid)
+}
+
+fn resolve_entity_base_local_asset_opts(
+    world: &GameWorld,
+    id: EntityId,
+    assets: &mut AssetServer,
+    default_res: f32,
+    include_inactive: bool,
+) -> Option<(AssetId, Mat4, Option<PixelMaterialComp>, bool, usize)> {
     if !include_inactive && !world.is_effective_active(id) {
         return None;
     }
@@ -340,7 +525,7 @@ pub fn resolve_entity_local_asset_opts(
             assets.get(aref.asset).map(|a| a.id)
         };
         if let Some(aid) = resolved_id {
-            return Some((aid, global, mat, true));
+            return Some((aid, global, mat, true, 1));
         }
     }
 
@@ -423,6 +608,7 @@ pub fn resolve_entity_local_asset_opts(
         if child_solids.is_empty() {
             return None;
         }
+        let csg_count = child_solids.len();
         let hash = hasher.finish();
         let aid = assets.get_or_bake_procedural(hash, format!("CsgGroup_{name}"), move || {
             let script = SceneScript {
@@ -435,7 +621,7 @@ pub fn resolve_entity_local_asset_opts(
             };
             bake_scene_script(&script, Some(res)).splats
         });
-        return Some((aid, global, None, false));
+        return Some((aid, global, None, false, csg_count));
     }
 
     // 3. Standalone ProceduralSdfComp (NOT inside a CsgGroupComp): baked in LOCAL space at origin!
@@ -475,10 +661,23 @@ pub fn resolve_entity_local_asset_opts(
             };
             bake_scene_script(&script, Some(res)).splats
         });
-        return Some((aid, global, None, false));
+        return Some((aid, global, None, false, 1));
     }
 
-    // 4. ParticleVolumeComp: baked in local space centered at origin -> ZERO re-bake on Transform move!
+    // 4. 2D Pixel Art SpriteExtrudeComp: cached in local space, preserving per-pixel RGBA colors!
+    if let Ok(se) = world.ecs.get::<&SpriteExtrudeComp>(e) {
+        let mut hasher = DefaultHasher::new();
+        hash_sprite_extrude(&mut hasher, &se);
+        let hash = hasher.finish();
+        let se_cloned = (*se).clone();
+        let aid = assets.get_or_bake_procedural(hash, format!("Sprite_{name}"), move || {
+            engine_assets::sprite_extrude::bake_sprite_extrude_comp(&se_cloned, None)
+                .unwrap_or_default()
+        });
+        return Some((aid, global, None, false, 1));
+    }
+
+    // 5. ParticleVolumeComp: baked in local space centered at origin -> ZERO re-bake on Transform move!
     if let Ok(pv) = world.ecs.get::<&ParticleVolumeComp>(e) {
         let m = mat.clone().unwrap_or_default();
         let a = anim.unwrap_or_default();
@@ -507,10 +706,10 @@ pub fn resolve_entity_local_asset_opts(
             bake_scene_script(&script, Some(default_res)).splats
         });
         let world_pos = global.transform_point3(Vec3::ZERO);
-        return Some((aid, Mat4::from_translation(world_pos), None, false));
+        return Some((aid, Mat4::from_translation(world_pos), None, false, 1));
     }
 
-    // 5. ClothSheetComp: baked in local XY plane centered at origin -> ZERO re-bake on Transform move!
+    // 6. ClothSheetComp: baked in local XY plane centered at origin -> ZERO re-bake on Transform move!
     if let Ok(cloth) = world.ecs.get::<&ClothSheetComp>(e) {
         let m = mat.clone().unwrap_or_default();
         let mut hasher = DefaultHasher::new();
@@ -554,7 +753,7 @@ pub fn resolve_entity_local_asset_opts(
             }
             out
         });
-        return Some((aid, global, None, false));
+        return Some((aid, global, None, false, 1));
     }
 
     None
@@ -950,6 +1149,7 @@ pub fn spawn_compiled_world_plan(
                         half_height: 0.26,
                     },
                     op: CsgOp::Union,
+                    modifiers: Vec::new(),
                     res_override: Some(0.09),
                     splat_scale: 0.92,
                     anisotropy: 0.22,
@@ -982,6 +1182,7 @@ pub fn spawn_compiled_world_plan(
                         radii: [0.46, 0.34, 0.40],
                     },
                     op: CsgOp::Union,
+                    modifiers: Vec::new(),
                     res_override: Some(0.11),
                     splat_scale: 0.94,
                     anisotropy: 0.25,
@@ -1099,6 +1300,20 @@ pub fn build_entity_material_gpu(
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let is_terrain = world.ecs.get::<&TerrainComp>(e).is_ok();
     let is_destruct = world.ecs.get::<&DestructibleVoxelComp>(e).is_ok();
+    let is_sprite = world.ecs.get::<&SpriteExtrudeComp>(e).is_ok();
+    let own_active_paint = world
+        .ecs
+        .get::<&SplatPaintLayerComp>(e)
+        .ok()
+        .map(|l| l.has_active_paint())
+        .unwrap_or(false);
+    let csg_parent_active_paint = world.has_csg_group_parent(id)
+        && world
+            .parent_of(id)
+            .and_then(|pid| world.hecs_entity(pid))
+            .and_then(|pe| world.ecs.get::<&SplatPaintLayerComp>(pe).ok().map(|l| l.has_active_paint()))
+            .unwrap_or(false);
+    let has_active_paint = own_active_paint || csg_parent_active_paint;
     let mat = world
         .ecs
         .get::<&PixelMaterialComp>(e)
@@ -1111,14 +1326,100 @@ pub fn build_entity_material_gpu(
     .map(|mut gpu| {
         if is_terrain
             || is_destruct
+            || is_sprite
+            || has_active_paint
             || (is_external && world.ecs.get::<&PixelMaterialComp>(e).is_err())
         {
-            // Preserve per-biome/per-voxel baked footprints/ramps/outlines/water alpha
-            // and raw external .ply/.splat baked colors/meta when no MaterialComp is attached.
+            // Preserve per-splat baked/painted footprints, ramps, outlines, opacity, and RGB.
             gpu.packed_ext[2] &= 0xFFFF;
+        }
+        if is_sprite || has_active_paint {
+            // Clear MAT_FLAG_TINT_OVERRIDE so per-pixel sprite colors & painted RGB shine through!
+            gpu.packed_ext[0] &= !(1u32 << 31);
         }
         gpu
     })
+}
+
+/// Emit `MaterialGpu` entries for an entity into `materials`, returning `(base_material_id, per_splat_mat)`.
+/// Handles standalone entities, multi-material `CsgGroupComp`, and `SplatPaintLayerComp` PBR palettes
+/// cleanly via `INSTANCE_FLAG_PER_SPLAT_MAT` (zero WGSL shader changes!).
+pub fn emit_entity_materials(
+    world: &GameWorld,
+    id: EntityId,
+    materials: &mut Vec<MaterialGpu>,
+    mut entity_to_material: Option<&mut HashMap<EntityId, u32>>,
+    include_inactive_csg_children: bool,
+) -> (u32, bool) {
+    let Some(e) = world.hecs_entity(id) else {
+        return (0, false);
+    };
+    let is_csg = world.ecs.get::<&CsgGroupComp>(e).is_ok();
+    let paint_layer = world
+        .ecs
+        .get::<&SplatPaintLayerComp>(e)
+        .ok()
+        .filter(|l| l.has_active_paint())
+        .map(|l| (*l).clone());
+
+    let (base, mut per_splat_mat) = if is_csg {
+        let base = materials.len() as u32;
+        for &cid in world.entity_ids() {
+            let child_active = if include_inactive_csg_children {
+                world.is_self_active(cid)
+            } else {
+                world.is_effective_active(cid)
+            };
+            if world.parent_of(cid) != Some(id) || !child_active {
+                continue;
+            }
+            let Some(ce) = world.hecs_entity(cid) else {
+                continue;
+            };
+            if world.ecs.get::<&ProceduralSdfComp>(ce).is_err() {
+                continue;
+            }
+            let slot = materials.len() as u32;
+            let mut mat_gpu = build_entity_material_gpu(world, cid).unwrap_or_default();
+            if paint_layer.is_some() {
+                mat_gpu.packed_ext[2] &= 0xFFFF;
+                mat_gpu.packed_ext[0] &= !(1u32 << 31);
+            }
+            materials.push(mat_gpu);
+            if let Some(ref mut map) = entity_to_material {
+                map.insert(cid, slot);
+            }
+        }
+        if materials.len() as u32 == base {
+            (0u32, false)
+        } else {
+            (base, true)
+        }
+    } else {
+        let slot = materials.len() as u32;
+        let mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
+        materials.push(mat_gpu);
+        if let Some(ref mut map) = entity_to_material {
+            map.insert(id, slot);
+        }
+        (slot, false)
+    };
+
+    if let Some(layer) = paint_layer {
+        if !layer.palette.is_empty() {
+            let (base_outline, palette_mode, pixel_override) = world
+                .ecs
+                .get::<&PixelMaterialComp>(e)
+                .map(|m| (m.outline_group_id, m.palette_mode as u8, m.pixel_override))
+                .unwrap_or((1, 0, false));
+            for preset in layer.palette.iter().take(engine_splat::paint::MAX_PAINT_PALETTE) {
+                materials.push(preset.to_material_gpu(base_outline, palette_mode, pixel_override));
+            }
+            per_splat_mat = true;
+        }
+    }
+
+    (base, per_splat_mat)
 }
 
 /// Build the 96B `GpuInstance` for an ECS entity (capturing `GlobalTransform`, `EffectiveActive`,
@@ -1140,6 +1441,7 @@ pub fn build_entity_gpu_instance_with_mat(
         && world.ecs.get::<&SplatAssetRefComp>(e).is_err()
         && world.ecs.get::<&CsgGroupComp>(e).is_err()
         && world.ecs.get::<&ProceduralSdfComp>(e).is_err()
+        && world.ecs.get::<&SpriteExtrudeComp>(e).is_err()
     {
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }
@@ -1147,7 +1449,20 @@ pub fn build_entity_gpu_instance_with_mat(
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
-    if is_external {
+    let own_active_paint = world
+        .ecs
+        .get::<&SplatPaintLayerComp>(e)
+        .ok()
+        .map(|l| l.has_active_paint())
+        .unwrap_or(false);
+    let csg_parent_active_paint = world.has_csg_group_parent(id)
+        && world
+            .parent_of(id)
+            .and_then(|pid| world.hecs_entity(pid))
+            .and_then(|pe| world.ecs.get::<&SplatPaintLayerComp>(pe).ok().map(|l| l.has_active_paint()))
+            .unwrap_or(false);
+    let has_active_paint = own_active_paint || csg_parent_active_paint;
+    if is_external && !has_active_paint {
         if let Ok(m) = world.ecs.get::<&PixelMaterialComp>(e) {
             inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
         }
@@ -1200,13 +1515,14 @@ pub fn assemble_scene_instances(
     for &id in world.entity_ids() {
         // 0. Chunked TerrainComp entity (incremental per-chunk AssetServer cache!)
         if let Some(resolved_t) = resolve_entity_terrain_chunks(world, id, assets, true) {
-            let slot = materials.len() as u32;
-            let mut mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
-            // Preserve per-biome baked footprints, ramps, outline groups, and water alpha
-            mat_gpu.packed_ext[2] &= 0xFFFF;
-            materials.push(mat_gpu);
-            entity_to_material.insert(id, slot);
-            if let Some(inst) = build_entity_gpu_instance_with_mat(world, id, slot, false) {
+            let (mat_base, per_splat_mat) = emit_entity_materials(
+                world,
+                id,
+                &mut materials,
+                Some(&mut entity_to_material),
+                true,
+            );
+            if let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) {
                 let splat_offset = local_splats.len() as u32;
                 let mut reactions = Vec::new();
                 for aid in &resolved_t.chunk_asset_ids {
@@ -1221,6 +1537,12 @@ pub fn assemble_scene_instances(
                 }
                 let splat_count = (local_splats.len() as u32).saturating_sub(splat_offset);
                 if splat_count > 0 {
+                    apply_entity_paint_layer_in_place(
+                        world,
+                        id,
+                        &mut local_splats[splat_offset as usize..],
+                        0,
+                    );
                     let inst_idx = instances.len() as u32;
                     instances.push(inst);
                     instance_local_bounds.push(resolved_t.local_bounds);
@@ -1254,12 +1576,14 @@ pub fn assemble_scene_instances(
 
         // 0b. Incremental 8x8x8 brick-cached DestructibleVoxelComp entity
         if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, true) {
-            let slot = materials.len() as u32;
-            let mut mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
-            mat_gpu.packed_ext[2] &= 0xFFFF;
-            materials.push(mat_gpu);
-            entity_to_material.insert(id, slot);
-            if let Some(inst) = build_entity_gpu_instance_with_mat(world, id, slot, false) {
+            let (mat_base, per_splat_mat) = emit_entity_materials(
+                world,
+                id,
+                &mut materials,
+                Some(&mut entity_to_material),
+                true,
+            );
+            if let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) {
                 let splat_offset = local_splats.len() as u32;
                 for aid in &resolved_v.brick_asset_ids {
                     if let Some(asset) = assets.get(*aid) {
@@ -1268,6 +1592,12 @@ pub fn assemble_scene_instances(
                 }
                 let splat_count = (local_splats.len() as u32).saturating_sub(splat_offset);
                 if splat_count > 0 {
+                    apply_entity_paint_layer_in_place(
+                        world,
+                        id,
+                        &mut local_splats[splat_offset as usize..],
+                        0,
+                    );
                     let inst_idx = instances.len() as u32;
                     instances.push(inst);
                     instance_local_bounds.push(resolved_v.local_bounds);
@@ -1298,41 +1628,13 @@ pub fn assemble_scene_instances(
             continue;
         }
 
-        let is_csg = world
-            .hecs_entity(id)
-            .map(|e| world.ecs.get::<&CsgGroupComp>(e).is_ok())
-            .unwrap_or(false);
-
-        let (mat_base, per_splat_mat) = if is_csg {
-            let base = materials.len() as u32;
-            for &cid in world.entity_ids() {
-                if world.parent_of(cid) != Some(id) || !world.is_self_active(cid) {
-                    continue;
-                }
-                let Some(ce) = world.hecs_entity(cid) else {
-                    continue;
-                };
-                if world.ecs.get::<&ProceduralSdfComp>(ce).is_err() {
-                    continue;
-                }
-                let slot = materials.len() as u32;
-                let mat_gpu = build_entity_material_gpu(world, cid)
-                    .unwrap_or_default();
-                materials.push(mat_gpu);
-                entity_to_material.insert(cid, slot);
-            }
-            if materials.len() as u32 == base {
-                (0u32, false)
-            } else {
-                (base, true)
-            }
-        } else {
-            let slot = materials.len() as u32;
-            let mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
-            materials.push(mat_gpu);
-            entity_to_material.insert(id, slot);
-            (slot, false)
-        };
+        let (mat_base, per_splat_mat) = emit_entity_materials(
+            world,
+            id,
+            &mut materials,
+            Some(&mut entity_to_material),
+            true,
+        );
 
         let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
             continue;
@@ -1818,33 +2120,29 @@ pub fn bake_world_with_assets(
     for &id in world.entity_ids() {
         if let Some(resolved_t) = resolve_entity_terrain_chunks(world, id, assets, false) {
             let is_identity = resolved_t.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let mut local_chunk_splats = Vec::new();
             for aid in &resolved_t.chunk_asset_ids {
                 if let Some(asset) = assets.get(*aid) {
-                    for s in &asset.splats {
-                        let ws = if is_identity {
-                            *s
-                        } else {
-                            s.transformed(resolved_t.model)
-                        };
-                        splats.push(ws);
-                    }
+                    local_chunk_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_chunk_splats, 0);
+            for s in local_chunk_splats {
+                splats.push(if is_identity { s } else { s.transformed(resolved_t.model) });
             }
             continue;
         }
         if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, false) {
             let is_identity = resolved_v.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let mut local_brick_splats = Vec::new();
             for aid in &resolved_v.brick_asset_ids {
                 if let Some(asset) = assets.get(*aid) {
-                    for s in &asset.splats {
-                        let ws = if is_identity {
-                            *s
-                        } else {
-                            s.transformed(resolved_v.model)
-                        };
-                        splats.push(ws);
-                    }
+                    local_brick_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_brick_splats, 0);
+            for s in local_brick_splats {
+                splats.push(if is_identity { s } else { s.transformed(resolved_v.model) });
             }
             continue;
         }
@@ -1925,24 +2223,30 @@ pub fn collect_world_export_splats(
         if let Some(resolved_t) = resolve_entity_terrain_chunks(world, id, assets, false) {
             let model = root_inv * resolved_t.model;
             let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let mut local_chunk_splats = Vec::new();
             for aid in &resolved_t.chunk_asset_ids {
                 if let Some(asset) = assets.get(*aid) {
-                    for s in &asset.splats {
-                        splats.push(if is_identity { *s } else { s.transformed(model) });
-                    }
+                    local_chunk_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_chunk_splats, 0);
+            for s in local_chunk_splats {
+                splats.push(if is_identity { s } else { s.transformed(model) });
             }
             continue;
         }
         if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, false) {
             let model = root_inv * resolved_v.model;
             let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let mut local_brick_splats = Vec::new();
             for aid in &resolved_v.brick_asset_ids {
                 if let Some(asset) = assets.get(*aid) {
-                    for s in &asset.splats {
-                        splats.push(if is_identity { *s } else { s.transformed(model) });
-                    }
+                    local_brick_splats.extend_from_slice(&asset.splats);
                 }
+            }
+            apply_entity_paint_layer_in_place(world, id, &mut local_brick_splats, 0);
+            for s in local_brick_splats {
+                splats.push(if is_identity { s } else { s.transformed(model) });
             }
             continue;
         }
@@ -1992,6 +2296,7 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
 
 /// Canonical list of built-in scene preset names accepted by `builtin_world_by_name`.
 pub const BUILTIN_PRESETS: &[&str] = &[
+    "authoring_showcase",
     "living_world",
     "terrain_valley",
     "anim_showcase",
@@ -2005,6 +2310,9 @@ pub const BUILTIN_PRESETS: &[&str] = &[
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "authoring_showcase" | "authoring-showcase" | "authoring" | "ink_showcase" => {
+            return Some(preset_authoring_showcase())
+        }
         "living_world" | "living-world" | "living" => {
             return Some(crate::living_world_preset::living_world_preset_world())
         }
@@ -2025,6 +2333,469 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         _ => return None,
     };
     Some(import_scene_script(&script))
+}
+
+/// Ink Studio-inspired Authoring Showcase:
+/// - Advanced SDF primitives (`HexPrism`, `LatheProfile`, `SplineTube`, `RoundedCone`, `ExtrudePolygon`)
+///   + composable domain modifiers (`Twist`, `Taper`, `RadialArray`, `Mirror`, `DisplaceNoise`, `Round`)
+/// - Non-destructive per-splat PBR painting (`SplatPaintLayerComp`: Brushed Gold strokes,
+///   Emissive Cyan Rune & Star projection decals, Velvet Moss top surface coat)
+/// - 2D Pixel Art Sprite Extrusion (`BuiltInSprite::{Sword, Shield, Potion}` across `Inflated`,
+///   `Beveled`, and `Flat` profiles)
+pub fn preset_authoring_showcase() -> GameWorld {
+    let mut world = GameWorld::new(SceneMeta {
+        name: "Ink Authoring Showcase (SDF + Splat Paint + 2D Sprite Extrude)".to_string(),
+        default_res: 0.085,
+        default_palette: Some("Endesga-32".to_string()),
+        background: [0.07, 0.09, 0.16],
+    });
+
+    // 1. Hexagonal Studio Pedestal Base
+    world.spawn_blueprint(EntityBlueprint {
+        name: "StudioPedestal".into(),
+        tags: vec!["static".into(), "pedestal".into()],
+        transform: Transform {
+            pos: [0.0, -0.18, 0.0],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::HexPrism {
+                radius: 3.1,
+                half_height: 0.16,
+            },
+            op: CsgOp::Union,
+            modifiers: vec![SdfModifier::Round { radius: 0.04 }],
+            res_override: Some(0.11),
+            splat_scale: 0.92,
+            anisotropy: 0.22,
+            jitter: 0.10,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [54, 62, 86],
+            color_alt: Some([42, 49, 70]),
+            color_noise: 0.06,
+            ramp_id: 2,
+            footprint: FootprintShape::Square,
+            opacity: 0.99,
+            outline_group_id: 1,
+            roughness: 0.72,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 2. Center Hero: Hand-Painted & Decal-Projected Monolith (Brushed Gold + Emissive Rune + Velvet Moss!)
+    let mut hero_paint = SplatPaintLayerComp::default();
+    hero_paint.push_op(PaintOp::Stroke {
+        dabs: vec![
+            PaintDab { pos: [-0.36, 0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
+            PaintDab { pos: [-0.14, 0.45, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
+            PaintDab { pos: [0.14, 0.45, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
+            PaintDab { pos: [0.36, 0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
+            PaintDab { pos: [-0.36, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
+            PaintDab { pos: [0.0, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
+            PaintDab { pos: [0.36, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
+        ],
+        style: PaintStrokeStyle {
+            color: [248, 200, 72],
+            opacity: 1.0,
+            hardness: 0.75,
+            blend: PaintBlendMode::Replace,
+            falloff: PaintFalloff::Soft,
+            ramp_id: Some(6),
+            footprint: Some(FootprintShape::HardDisc),
+            material_slot: Some(2), // Brushed Gold (palette[1]: metallic 0.96, rough 0.22)
+            normal_cone_cos: 0.2,
+        },
+    });
+    hero_paint.push_op(PaintOp::ProjectionDecal {
+        origin: [0.0, 0.04, 0.42],
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        forward: [0.0, 0.0, -1.0],
+        half_extents: [0.36, 0.36, 0.35],
+        normal_fade_cos: 0.3,
+        source_uri: None,
+        builtin_stamp: Some(BuiltInStamp::Rune),
+        tint: [68, 238, 255],
+        opacity: 1.0,
+        blend: PaintBlendMode::Replace,
+        pixel_nearest: true,
+        ramp_id: Some(3),
+        footprint: Some(FootprintShape::Star),
+        material_slot: Some(3), // Emissive Rune (palette[2]: emissive 2.8)
+    });
+    hero_paint.push_op(PaintOp::SurfaceCoat {
+        axis: [0.0, 1.0, 0.0],
+        min_dot: 0.55,
+        max_dot: 1.0,
+        min_y: Some(0.42),
+        max_y: None,
+        color: [98, 198, 92],
+        opacity: 0.95,
+        noise_strength: 0.35,
+        seed: 7,
+        ramp_id: Some(1),
+        footprint: Some(FootprintShape::Chip),
+        material_slot: Some(5), // Velvet Moss (TwoSidedFoliage)
+    });
+    world.spawn_blueprint(EntityBlueprint {
+        name: "PaintedRuneMonolith".into(),
+        tags: vec!["hero".into(), "painted".into(), "sdf".into()],
+        transform: Transform {
+            pos: [0.0, 0.85, 0.0],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundBox {
+                half_extents: [0.56, 0.82, 0.42],
+                radius: 0.08,
+            },
+            op: CsgOp::Union,
+            modifiers: vec![SdfModifier::DisplaceNoise {
+                amplitude: 0.03,
+                frequency: 4.5,
+                octaves: 2,
+                seed: 19,
+            }],
+            res_override: Some(0.068),
+            splat_scale: 0.95,
+            anisotropy: 0.22,
+            jitter: 0.08,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [108, 118, 146],
+            color_alt: Some([88, 96, 122]),
+            color_noise: 0.06,
+            ramp_id: 2,
+            footprint: FootprintShape::Square,
+            opacity: 0.99,
+            outline_group_id: 2,
+            roughness: 0.78,
+            ..Default::default()
+        }),
+        splat_paint_layer: Some(hero_paint),
+        ..Default::default()
+    });
+
+    // 3. Left-Front: Twisted + Tapered Hexagonal Crystal Spire with Star Decal
+    let mut spire_paint = SplatPaintLayerComp::default();
+    spire_paint.push_op(PaintOp::ProjectionDecal {
+        origin: [0.0, 0.15, 0.32],
+        right: [1.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        forward: [0.0, 0.0, -1.0],
+        half_extents: [0.28, 0.28, 0.35],
+        normal_fade_cos: 0.2,
+        source_uri: None,
+        builtin_stamp: Some(BuiltInStamp::Star),
+        tint: [255, 224, 96],
+        opacity: 1.0,
+        blend: PaintBlendMode::Replace,
+        pixel_nearest: true,
+        ramp_id: Some(6),
+        footprint: None,
+        material_slot: Some(2), // Brushed Gold (palette[1])
+    });
+    world.spawn_blueprint(EntityBlueprint {
+        name: "TwistedHexSpire".into(),
+        tags: vec!["sdf".into(), "advanced_sdf".into(), "painted".into()],
+        transform: Transform {
+            pos: [-1.55, 0.85, 0.55],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::HexPrism {
+                radius: 0.42,
+                half_height: 0.82,
+            },
+            op: CsgOp::Union,
+            modifiers: vec![
+                SdfModifier::Twist {
+                    axis: SdfAxis::Y,
+                    strength: 1.45,
+                },
+                SdfModifier::Taper {
+                    axis: SdfAxis::Y,
+                    factor: 0.28,
+                },
+            ],
+            res_override: Some(0.072),
+            splat_scale: 0.92,
+            anisotropy: 0.24,
+            jitter: 0.08,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [122, 168, 250],
+            color_alt: Some([84, 128, 228]),
+            color_noise: 0.07,
+            ramp_id: 3,
+            footprint: FootprintShape::HardDisc,
+            opacity: 0.99,
+            outline_group_id: 3,
+            roughness: 0.22,
+            clear_coat: 0.8,
+            ..Default::default()
+        }),
+        splat_paint_layer: Some(spire_paint),
+        ..Default::default()
+    });
+
+    // 4. Left-Back: LatheProfile Royal Goblet
+    world.spawn_blueprint(EntityBlueprint {
+        name: "LatheRoyalGoblet".into(),
+        tags: vec!["sdf".into(), "advanced_sdf".into(), "lathe".into()],
+        transform: Transform {
+            pos: [-1.55, 0.62, -0.85],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::LatheProfile {
+                points: vec![
+                    [0.36, -0.58],
+                    [0.36, -0.46],
+                    [0.10, -0.34],
+                    [0.10, 0.05],
+                    [0.44, 0.28],
+                    [0.48, 0.58],
+                    [0.34, 0.58],
+                    [0.30, 0.30],
+                    [0.02, 0.14],
+                ],
+            },
+            op: CsgOp::Union,
+            modifiers: Vec::new(),
+            res_override: Some(0.068),
+            splat_scale: 0.92,
+            anisotropy: 0.22,
+            jitter: 0.06,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [242, 186, 62],
+            color_alt: Some([216, 152, 42]),
+            color_noise: 0.05,
+            ramp_id: 6,
+            footprint: FootprintShape::HardDisc,
+            opacity: 0.99,
+            outline_group_id: 4,
+            metallic: 0.88,
+            roughness: 0.24,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 5. Back-Center: RadialArray Crown Halo + SplineTube Organic Vine
+    world.spawn_blueprint(EntityBlueprint {
+        name: "RadialCrystalCrown".into(),
+        tags: vec!["sdf".into(), "advanced_sdf".into(), "radial".into()],
+        transform: Transform {
+            pos: [0.0, 2.02, 0.0],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundedCone {
+                r1: 0.11,
+                r2: 0.03,
+                height: 0.36,
+            },
+            op: CsgOp::Union,
+            modifiers: vec![SdfModifier::RadialArray {
+                axis: SdfAxis::Y,
+                count: 6,
+                radius_offset: 0.58,
+            }],
+            res_override: Some(0.068),
+            splat_scale: 0.92,
+            anisotropy: 0.22,
+            jitter: 0.06,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [255, 118, 178],
+            ramp_id: 5,
+            footprint: FootprintShape::Star,
+            opacity: 0.99,
+            outline_group_id: 5,
+            emissive_intensity: 1.4,
+            emissive_color: [1.0, 0.35, 0.72],
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.spawn_blueprint(EntityBlueprint {
+        name: "SplineVineArch".into(),
+        tags: vec!["sdf".into(), "advanced_sdf".into(), "spline".into()],
+        transform: Transform {
+            pos: [0.0, 0.05, -0.95],
+            ..Default::default()
+        },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::SplineTube {
+                points: vec![
+                    [-0.85, 0.0, 0.0],
+                    [-0.65, 1.05, 0.15],
+                    [0.0, 1.55, -0.10],
+                    [0.65, 1.05, 0.15],
+                    [0.85, 0.0, 0.0],
+                ],
+                radii: vec![0.14, 0.12, 0.10, 0.12, 0.14],
+                closed: false,
+            },
+            op: CsgOp::Union,
+            modifiers: Vec::new(),
+            res_override: Some(0.072),
+            splat_scale: 0.92,
+            anisotropy: 0.24,
+            jitter: 0.08,
+        }),
+        material: Some(PixelMaterialComp {
+            color: [86, 188, 116],
+            color_alt: Some([62, 148, 86]),
+            color_noise: 0.10,
+            ramp_id: 1,
+            footprint: FootprintShape::Chip,
+            opacity: 0.99,
+            outline_group_id: 6,
+            roughness: 0.65,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 6. Right Gallery — 2D Pixel Art Extruded Sprites (Inflated Sword, Beveled Shield, Flat Potion!)
+    world.spawn_blueprint(EntityBlueprint {
+        name: "SpriteSwordInflated".into(),
+        tags: vec!["sprite".into(), "extrude".into(), "weapon".into()],
+        transform: Transform {
+            pos: [1.45, 0.04, 0.58],
+            rot_deg: [0.0, -22.0, -10.0],
+            scale: [1.0; 3],
+        },
+        sprite_extrude: Some(SpriteExtrudeComp {
+            source_uri: None,
+            builtin_sprite: BuiltInSprite::Sword,
+            profile: SpriteExtrudeProfile::Inflated {
+                max_depth_layers: 6,
+                roundness: 0.92,
+            },
+            pixel_size: 0.085,
+            outline_group_id: 10,
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [255, 255, 255],
+            metallic: 0.55,
+            roughness: 0.32,
+            outline_group_id: 10,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.spawn_blueprint(EntityBlueprint {
+        name: "SpriteShieldBeveled".into(),
+        tags: vec!["sprite".into(), "extrude".into(), "armor".into()],
+        transform: Transform {
+            pos: [1.82, 0.04, -0.35],
+            rot_deg: [0.0, -32.0, 0.0],
+            scale: [1.0; 3],
+        },
+        sprite_extrude: Some(SpriteExtrudeComp {
+            source_uri: None,
+            builtin_sprite: BuiltInSprite::Shield,
+            profile: SpriteExtrudeProfile::Beveled {
+                depth_layers: 5,
+                bevel_layers: 1,
+            },
+            pixel_size: 0.085,
+            outline_group_id: 11,
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [255, 255, 255],
+            metallic: 0.35,
+            roughness: 0.45,
+            outline_group_id: 11,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.spawn_blueprint(EntityBlueprint {
+        name: "SpritePotionFlat".into(),
+        tags: vec!["sprite".into(), "extrude".into(), "potion".into()],
+        transform: Transform {
+            pos: [1.15, 0.04, -0.95],
+            rot_deg: [0.0, -18.0, 0.0],
+            scale: [0.88; 3],
+        },
+        sprite_extrude: Some(SpriteExtrudeComp {
+            source_uri: None,
+            builtin_sprite: BuiltInSprite::Potion,
+            profile: SpriteExtrudeProfile::Flat { depth_layers: 3 },
+            pixel_size: 0.08,
+            outline_group_id: 12,
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [255, 255, 255],
+            roughness: 0.20,
+            clear_coat: 0.75,
+            outline_group_id: 12,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 7. Studio Lighting & Framed Camera
+    world.spawn_blueprint(EntityBlueprint {
+        name: "StudioSun".into(),
+        tags: vec!["light".into(), "sun".into()],
+        transform: Transform {
+            pos: [0.0, 6.0, 0.0],
+            rot_deg: [-48.0, 34.0, 0.0],
+            scale: [1.0; 3],
+        },
+        directional_light: Some(DirectionalLightComp {
+            color: [1.0, 0.96, 0.90],
+            intensity: 1.05,
+            ambient: 0.28,
+            cast_shadows: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    world.spawn_blueprint(EntityBlueprint {
+        name: "WarmRimLight".into(),
+        tags: vec!["light".into(), "point".into()],
+        transform: Transform {
+            pos: [-2.2, 2.2, 2.2],
+            ..Default::default()
+        },
+        point_light: Some(PointLightComp {
+            color: [1.0, 0.78, 0.45],
+            intensity: 3.5,
+            radius: 7.5,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    world.spawn_blueprint(EntityBlueprint {
+        name: "StudioSky".into(),
+        tags: vec!["light".into(), "sky".into()],
+        sky_light: Some(SkyLightComp {
+            zenith_color: [0.14, 0.20, 0.36],
+            horizon_color: [0.28, 0.34, 0.48],
+            ground_color: [0.08, 0.09, 0.14],
+            intensity: 0.85,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.rebuild_children_and_transforms();
+    world
 }
 
 /// Built-in 6-Material Unified PhysGaussian MLS-MPM Playground using pure orthogonal ECS components:
@@ -2052,6 +2823,7 @@ pub fn preset_mpm_playground() -> GameWorld {
                 radius: 0.05,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.9,
             anisotropy: 0.22,
@@ -2084,6 +2856,7 @@ pub fn preset_mpm_playground() -> GameWorld {
                 radius: 0.06,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.92,
             anisotropy: 0.28,
@@ -2124,6 +2897,7 @@ pub fn preset_mpm_playground() -> GameWorld {
                 radius: 0.04,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.92,
             anisotropy: 0.24,
@@ -2163,6 +2937,7 @@ pub fn preset_mpm_playground() -> GameWorld {
                 radius: 0.04,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.92,
             anisotropy: 0.24,
@@ -2199,6 +2974,7 @@ pub fn preset_mpm_playground() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.48 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.88,
             anisotropy: 0.5,
@@ -2236,6 +3012,7 @@ pub fn preset_mpm_playground() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.44 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.4,
@@ -2426,6 +3203,7 @@ pub fn preset_gas_arena() -> GameWorld {
                 radius: 0.05,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.9,
             anisotropy: 0.22,
@@ -2544,6 +3322,7 @@ pub fn preset_gas_arena() -> GameWorld {
                 half_height: 0.36,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.25,
@@ -2579,6 +3358,7 @@ pub fn preset_gas_arena() -> GameWorld {
                 half_height: 0.52,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.25,
@@ -2616,6 +3396,7 @@ pub fn preset_gas_arena() -> GameWorld {
                 radius: 0.05,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.25,
@@ -2656,6 +3437,7 @@ pub fn preset_gas_arena() -> GameWorld {
                 radius: 0.04,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.24,
@@ -2692,6 +3474,7 @@ pub fn preset_gas_arena() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.36 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.88,
             anisotropy: 0.45,
@@ -2801,6 +3584,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 radius: 0.05,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.22,
@@ -3343,6 +4127,7 @@ pub fn preset_anim_showcase() -> GameWorld {
             sdf: Some(ProceduralSdfComp {
                 shape,
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: None,
                 splat_scale: 0.90,
                 anisotropy: 0.24,
@@ -3476,6 +4261,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 radius: 0.03,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.88,
             anisotropy: 0.22,
@@ -3508,6 +4294,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 radius: 0.04,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.22,
@@ -3544,6 +4331,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 half_height: 0.30,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.88,
             anisotropy: 0.22,
@@ -3577,6 +4365,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 radius: 0.03,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.90,
             anisotropy: 0.22,
@@ -3707,6 +4496,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 half_height: 0.62,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.92,
             anisotropy: 0.28,
@@ -3757,6 +4547,7 @@ pub fn preset_anim_showcase() -> GameWorld {
                 radius: 0.06,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: None,
             splat_scale: 0.92,
             anisotropy: 0.26,
@@ -3956,6 +4747,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 radius: 0.08,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             splat_scale: 0.95,
             anisotropy: 0.25,
@@ -3986,6 +4778,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 half_height: 0.52,
             },
             op: CsgOp::Subtract,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             ..Default::default()
         }),
@@ -4255,6 +5048,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 radius: 0.06,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.09),
             splat_scale: 0.92,
             anisotropy: 0.25,
@@ -4280,6 +5074,7 @@ pub fn preset_terrain_valley() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.22 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.09),
             splat_scale: 0.92,
             anisotropy: 0.25,
@@ -4308,6 +5103,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 half_height: 0.24,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.09),
             splat_scale: 0.92,
             anisotropy: 0.25,
@@ -4337,6 +5133,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 radius: 0.04,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.09),
             splat_scale: 0.92,
             anisotropy: 0.25,
@@ -4407,6 +5204,7 @@ pub fn preset_terrain_valley() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.42 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             splat_scale: 0.94,
             anisotropy: 0.25,
@@ -4445,6 +5243,7 @@ pub fn preset_terrain_valley() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.40 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             splat_scale: 0.94,
             anisotropy: 0.25,
@@ -4485,6 +5284,7 @@ pub fn preset_terrain_valley() -> GameWorld {
                 radius: 0.08,
             },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             splat_scale: 0.94,
             anisotropy: 0.25,

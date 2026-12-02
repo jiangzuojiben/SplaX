@@ -86,6 +86,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 splat_scale: solid.splat_scale,
                 anisotropy: solid.anisotropy,
                 jitter: solid.jitter,
+                modifiers: solid.modifiers.clone(),
             }),
             material: Some(PixelMaterialComp {
                 color: solid.color,
@@ -267,6 +268,7 @@ pub fn to_baker_solid(
         anim_mode: a.mode,
         anim_speed: a.speed,
         anim_range: a.range,
+        modifiers: sdf.modifiers.clone(),
     }
 }
 

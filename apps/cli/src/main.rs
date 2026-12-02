@@ -18,9 +18,15 @@ use engine_command::command::{
 use engine_command::schema::dump_schema;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, PixelMaterialComp, SkeletonComp,
-    SplatAssetRefComp, TerrainComp, Transform,
+    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, PixelMaterialComp,
+    ProceduralSdfComp, SkeletonComp, SplatAssetRefComp, SpriteExtrudeComp, TerrainComp, Transform,
 };
+use engine_splat::paint::{
+    BuiltInStamp, PaintBlendMode, PaintDab, PaintFalloff, PaintOp, PaintStrokeStyle,
+};
+use engine_splat::sdf::{SdfAxis, SdfModifier};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
+use engine_core::render_settings::FootprintShape;
 use engine_pcg::{
     PcgWorldRecipe, TEMP_MAX_C, TEMP_MIN_C, WhittakerBiomeKind, default_whittaker_palette,
     hash_world_recipe, temp01_to_celsius,
@@ -265,6 +271,176 @@ enum Commands {
         #[command(subcommand)]
         action: DestructAction,
     },
+    /// Non-destructive Viewport Splat Material Painting & Projection Decals (stroke, decal, coat, clear)
+    Paint {
+        #[command(subcommand)]
+        action: PaintAction,
+    },
+    /// 2D Pixel Art Sprite Extrusion (Flat / Beveled / EDT-Inflated / Heightmap) & Destructible Voxel conversion
+    Sprite {
+        #[command(subcommand)]
+        action: SpriteAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum PaintAction {
+    /// Apply a local-space 3D splat brush stroke (one dab or semicolon-separated polyline) onto an entity
+    Stroke {
+        entity_id: u64,
+        /// Local-space dab center `X,Y,Z` (or semicolon-separated polyline `X1,Y1,Z1;X2,Y2,Z2`)
+        #[arg(long, allow_hyphen_values = true)]
+        pos: String,
+        /// Local-space surface normal `X,Y,Z` (defaults to `0,0,1`)
+        #[arg(long, allow_hyphen_values = true, default_value = "0,0,1")]
+        normal: String,
+        #[arg(long, default_value_t = 0.30)]
+        radius: f32,
+        /// RGB color `R,G,B` (0..255)
+        #[arg(long, default_value = "255,205,64")]
+        color: String,
+        #[arg(long, default_value_t = 1.0)]
+        opacity: f32,
+        #[arg(long, default_value_t = 0.65)]
+        hardness: f32,
+        /// Blend mode: mix | replace | multiply | add | erase
+        #[arg(long, default_value = "replace")]
+        blend: String,
+        /// Falloff curve: soft | hard | dither
+        #[arg(long, default_value = "soft")]
+        falloff: String,
+        /// Optional PBR palette slot (0=base, 1=Matte, 2=Brushed Gold, 3=Emissive Rune, 4=Crystal, 5=Moss)
+        #[arg(long)]
+        slot: Option<u8>,
+        /// Optional footprint override: disc | square | diamond | star | chip | soft
+        #[arg(long)]
+        footprint: Option<String>,
+        /// Optional color ramp override (0..15)
+        #[arg(long)]
+        ramp: Option<u8>,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.15)]
+        normal_cone: f32,
+    },
+    /// Project a 2D pixel stamp or external PNG decal orthogonally onto an entity's curved splats
+    Decal {
+        entity_id: u64,
+        /// Local-space projector origin `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        pos: String,
+        /// Built-in 16x16 stamp: star | rune | skull | heart | crack | moss | target | stripe
+        #[arg(long)]
+        stamp: Option<String>,
+        /// Optional external PNG image path
+        #[arg(long)]
+        image: Option<PathBuf>,
+        #[arg(long, allow_hyphen_values = true, default_value = "1,0,0")]
+        right: String,
+        #[arg(long, allow_hyphen_values = true, default_value = "0,1,0")]
+        up: String,
+        #[arg(long, allow_hyphen_values = true, default_value = "0,0,-1")]
+        forward: String,
+        /// Half-extents `HX,HY,HZ`
+        #[arg(long, default_value = "0.35,0.35,0.35")]
+        extents: String,
+        /// Multiplicative RGB tint `R,G,B`
+        #[arg(long, default_value = "255,255,255")]
+        tint: String,
+        #[arg(long, default_value_t = 1.0)]
+        opacity: f32,
+        /// Blend mode: mix | replace | multiply | add | erase
+        #[arg(long, default_value = "replace")]
+        blend: String,
+        /// Optional PBR palette slot (0..16)
+        #[arg(long)]
+        slot: Option<u8>,
+        /// Optional footprint override
+        #[arg(long)]
+        footprint: Option<String>,
+        /// Optional color ramp override (0..15)
+        #[arg(long)]
+        ramp: Option<u8>,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.25)]
+        normal_fade: f32,
+        /// Use bilinear filtering instead of crisp pixel-art nearest sampling
+        #[arg(long, default_value_t = false)]
+        bilinear: bool,
+    },
+    /// Apply a directional Surface Coat (e.g. top-down moss, snow, rust) filtered by local normal & height
+    Coat {
+        entity_id: u64,
+        #[arg(long, allow_hyphen_values = true, default_value = "0,1,0")]
+        axis: String,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.55)]
+        min_dot: f32,
+        #[arg(long, allow_hyphen_values = true, default_value_t = 1.0)]
+        max_dot: f32,
+        #[arg(long, allow_hyphen_values = true)]
+        min_y: Option<f32>,
+        #[arg(long, allow_hyphen_values = true)]
+        max_y: Option<f32>,
+        #[arg(long, default_value = "98,198,92")]
+        color: String,
+        #[arg(long, default_value_t = 0.95)]
+        opacity: f32,
+        #[arg(long, default_value_t = 0.25)]
+        noise: f32,
+        #[arg(long, default_value_t = 7)]
+        seed: u32,
+        #[arg(long)]
+        slot: Option<u8>,
+        #[arg(long)]
+        footprint: Option<String>,
+        #[arg(long)]
+        ramp: Option<u8>,
+    },
+    /// Clear all paint operations from an entity's SplatPaintLayerComp
+    Clear { entity_id: u64 },
+}
+
+#[derive(Subcommand)]
+enum SpriteAction {
+    /// Spawn a 3D extruded pixel-art sprite from an external PNG or one of 6 built-in starter sprites
+    Extrude {
+        /// Optional path to a 2D RGBA8 PNG pixel sprite
+        #[arg(long)]
+        image: Option<PathBuf>,
+        /// Built-in 16x16 sprite when `--image` is omitted: sword | shield | potion | heart | key | crystal
+        #[arg(long, default_value = "sword")]
+        builtin: String,
+        #[arg(long)]
+        name: Option<String>,
+        /// Extrusion profile: flat | beveled | inflated | heightmap
+        #[arg(long, default_value = "inflated")]
+        profile: String,
+        #[arg(long, default_value_t = 5)]
+        depth: u8,
+        #[arg(long, default_value_t = 1)]
+        bevel: u8,
+        #[arg(long, default_value_t = 0.9)]
+        roundness: f32,
+        /// Optional grayscale heightmap PNG for `--profile heightmap`
+        #[arg(long)]
+        heightmap: Option<PathBuf>,
+        #[arg(long, default_value_t = 0.085)]
+        pixel_size: f32,
+        #[arg(long, default_value_t = 128)]
+        alpha_threshold: u8,
+        #[arg(long, default_value_t = 0.82)]
+        side_darken: f32,
+        #[arg(long, default_value_t = 0.0)]
+        outline_darken: f32,
+        #[arg(long, allow_hyphen_values = true, default_value = "0,0.04,0")]
+        pos: String,
+        #[arg(long, allow_hyphen_values = true, default_value = "0,0,0")]
+        rot: String,
+        #[arg(long, default_value = "1,1,1")]
+        scale: String,
+        /// Spawn directly as a blastable DestructibleVoxelComp entity
+        #[arg(long, default_value_t = false)]
+        as_destructible: bool,
+    },
+    /// Convert an existing SpriteExtrudeComp entity into a blastable DestructibleVoxelComp
+    ToDestructible { entity_id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -745,6 +921,51 @@ enum SdfAction {
         #[arg(long)]
         res: f32,
     },
+    /// Append a composable SDF domain modifier (`mirror|twist|bend|taper|onion|round|repeat|radial|noise`) to an SDF entity
+    AddModifier {
+        entity_id: u64,
+        /// Modifier kind: mirror | twist | bend | taper | onion | round | repeat | radial | noise
+        #[arg(long)]
+        kind: String,
+        /// Axis (`x|y|z`) for twist, bend, taper, or radial array
+        #[arg(long, default_value = "y")]
+        axis: String,
+        /// Strength / curvature / taper factor
+        #[arg(long, allow_hyphen_values = true, default_value_t = 1.0)]
+        strength: f32,
+        /// Shell thickness for `onion`
+        #[arg(long, default_value_t = 0.05)]
+        thickness: f32,
+        /// Corner rounding radius (`round`) or radial offset (`radial`)
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.05)]
+        radius: f32,
+        /// Mirror offset `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true, default_value = "0,0,0")]
+        offset: String,
+        /// Mirror axes `X,Y,Z` booleans (e.g. `true,false,false` or `1,0,0`)
+        #[arg(long, default_value = "true,false,false")]
+        axes: String,
+        /// Finite repeat spacing `X,Y,Z`
+        #[arg(long, default_value = "1,1,1")]
+        spacing: String,
+        /// Repeat counts `CX,CY,CZ` or radial count `N`
+        #[arg(long, default_value = "6")]
+        count: String,
+        /// Noise displacement amplitude
+        #[arg(long, default_value_t = 0.04)]
+        amplitude: f32,
+        /// Noise displacement frequency
+        #[arg(long, default_value_t = 4.0)]
+        frequency: f32,
+        /// Noise FBM octaves (1..=4)
+        #[arg(long, default_value_t = 3)]
+        octaves: u8,
+        /// Noise seed
+        #[arg(long, default_value_t = 42)]
+        seed: u32,
+    },
+    /// Clear all SDF domain modifiers on a ProceduralSdfComp entity
+    ClearModifiers { entity_id: u64 },
 }
 
 #[derive(Subcommand)]
@@ -1288,6 +1509,79 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             SdfAction::Eval { x, y, z } => query(EngineQuery::SdfEval { pos: [*x, *y, *z] }),
             SdfAction::Rebake { res } => exec(EngineCommand::RebakeSdf { resolution: *res }),
             SdfAction::Bake { .. } => Err(CliErr::validation("sdf bake runs in Offline mode")),
+            SdfAction::AddModifier {
+                entity_id,
+                kind,
+                axis,
+                strength,
+                thickness,
+                radius,
+                offset,
+                axes,
+                spacing,
+                count,
+                amplitude,
+                frequency,
+                octaves,
+                seed,
+            } => {
+                let modifier = build_cli_sdf_modifier(
+                    kind, axis, *strength, *thickness, *radius, offset, axes, spacing, count,
+                    *amplitude, *frequency, *octaves, *seed,
+                )?;
+                let cur = query(EngineQuery::EntityGet {
+                    id: EntityId(*entity_id),
+                })?;
+                let mut sdf: ProceduralSdfComp = serde_json::from_value(
+                    cur.get("sdf")
+                        .cloned()
+                        .filter(|v| !v.is_null())
+                        .ok_or_else(|| {
+                            CliErr::not_found(format!(
+                                "Entity {entity_id} has no ProceduralSdfComp"
+                            ))
+                        })?,
+                )
+                .map_err(|e| CliErr::internal(format!("Failed decoding ProceduralSdfComp: {e}")))?;
+                if sdf.modifiers.len() >= engine_splat::sdf::MAX_SDF_MODIFIERS {
+                    return Err(CliErr::validation(format!(
+                        "Entity {entity_id} already has the maximum {} SDF modifiers",
+                        engine_splat::sdf::MAX_SDF_MODIFIERS
+                    )));
+                }
+                sdf.modifiers.push(modifier);
+                exec(EngineCommand::PatchEntity {
+                    id: EntityId(*entity_id),
+                    patch: EntityPatch {
+                        sdf: Some(Some(sdf)),
+                        ..Default::default()
+                    },
+                })
+            }
+            SdfAction::ClearModifiers { entity_id } => {
+                let cur = query(EngineQuery::EntityGet {
+                    id: EntityId(*entity_id),
+                })?;
+                let mut sdf: ProceduralSdfComp = serde_json::from_value(
+                    cur.get("sdf")
+                        .cloned()
+                        .filter(|v| !v.is_null())
+                        .ok_or_else(|| {
+                            CliErr::not_found(format!(
+                                "Entity {entity_id} has no ProceduralSdfComp"
+                            ))
+                        })?,
+                )
+                .map_err(|e| CliErr::internal(format!("Failed decoding ProceduralSdfComp: {e}")))?;
+                sdf.modifiers.clear();
+                exec(EngineCommand::PatchEntity {
+                    id: EntityId(*entity_id),
+                    patch: EntityPatch {
+                        sdf: Some(Some(sdf)),
+                        ..Default::default()
+                    },
+                })
+            }
         },
         Commands::Camera { action } => match action {
             CameraAction::Get => query(EngineQuery::CameraGet),
@@ -1983,6 +2277,194 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 entity: EntityId(*entity),
             }),
         },
+        Commands::Paint { action } => match action {
+            PaintAction::Stroke {
+                entity_id,
+                pos,
+                normal,
+                radius,
+                color,
+                opacity,
+                hardness,
+                blend,
+                falloff,
+                slot,
+                footprint,
+                ramp,
+                normal_cone,
+            } => {
+                let op = build_cli_paint_stroke(
+                    pos,
+                    normal,
+                    *radius,
+                    color,
+                    *opacity,
+                    *hardness,
+                    blend,
+                    falloff,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                    *normal_cone,
+                )?;
+                rpc.call(
+                    "engine.paint_stroke",
+                    serde_json::json!({ "entity": EntityId(*entity_id), "op": op }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            PaintAction::Decal {
+                entity_id,
+                pos,
+                stamp,
+                image,
+                right,
+                up,
+                forward,
+                extents,
+                tint,
+                opacity,
+                blend,
+                slot,
+                footprint,
+                ramp,
+                normal_fade,
+                bilinear,
+            } => {
+                let img_abs = image
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let op = build_cli_paint_decal(
+                    pos,
+                    stamp.as_deref(),
+                    img_abs.as_deref(),
+                    right,
+                    up,
+                    forward,
+                    extents,
+                    tint,
+                    *opacity,
+                    blend,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                    *normal_fade,
+                    *bilinear,
+                )?;
+                rpc.call(
+                    "engine.paint_stroke",
+                    serde_json::json!({ "entity": EntityId(*entity_id), "op": op }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            PaintAction::Coat {
+                entity_id,
+                axis,
+                min_dot,
+                max_dot,
+                min_y,
+                max_y,
+                color,
+                opacity,
+                noise,
+                seed,
+                slot,
+                footprint,
+                ramp,
+            } => {
+                let op = build_cli_paint_coat(
+                    axis,
+                    *min_dot,
+                    *max_dot,
+                    *min_y,
+                    *max_y,
+                    color,
+                    *opacity,
+                    *noise,
+                    *seed,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                )?;
+                rpc.call(
+                    "engine.paint_stroke",
+                    serde_json::json!({ "entity": EntityId(*entity_id), "op": op }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            PaintAction::Clear { entity_id } => rpc
+                .call(
+                    "engine.paint_clear",
+                    serde_json::json!({ "entity": EntityId(*entity_id) }),
+                )
+                .map_err(CliErr::from_rpc),
+        },
+        Commands::Sprite { action } => match action {
+            SpriteAction::Extrude {
+                image,
+                builtin,
+                name,
+                profile,
+                depth,
+                bevel,
+                roundness,
+                heightmap,
+                pixel_size,
+                alpha_threshold,
+                side_darken,
+                outline_darken,
+                pos,
+                rot,
+                scale,
+                as_destructible,
+            } => {
+                let img_abs = image
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let hm_abs = heightmap
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let (comp, tr) = build_cli_sprite_extrude(
+                    img_abs.as_deref(),
+                    builtin,
+                    profile,
+                    *depth,
+                    *bevel,
+                    *roundness,
+                    hm_abs.as_deref(),
+                    *pixel_size,
+                    *alpha_threshold,
+                    *side_darken,
+                    *outline_darken,
+                    pos,
+                    rot,
+                    scale,
+                )?;
+                rpc.call(
+                    "engine.sprite_extrude",
+                    serde_json::json!({
+                        "name": name,
+                        "source_uri": comp.source_uri,
+                        "builtin_sprite": comp.builtin_sprite,
+                        "profile": comp.profile,
+                        "pixel_size": comp.pixel_size,
+                        "alpha_threshold": comp.alpha_threshold,
+                        "side_darken": comp.side_darken,
+                        "outline_darken": comp.outline_darken,
+                        "pos": tr.pos,
+                        "rot_deg": tr.rot_deg,
+                        "scale": tr.scale,
+                        "as_destructible": as_destructible,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            SpriteAction::ToDestructible { entity_id } => {
+                exec(EngineCommand::SpriteExtrudeToDestructible {
+                    entity: EntityId(*entity_id),
+                })
+            }
+        },
         Commands::Asset { action } => match action {
             AssetAction::Import {
                 input,
@@ -2652,6 +3134,110 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         "splats": state.baked_world.splats.len(),
                         "resolution": state.bake_resolution,
                         "bytes": state.baked_world.splats.len() * 64,
+                    }))
+                }
+                SdfAction::AddModifier {
+                    entity_id,
+                    kind,
+                    axis,
+                    strength,
+                    thickness,
+                    radius,
+                    offset,
+                    axes,
+                    spacing,
+                    count,
+                    amplitude,
+                    frequency,
+                    octaves,
+                    seed,
+                } => {
+                    let modifier = build_cli_sdf_modifier(
+                        kind, axis, *strength, *thickness, *radius, offset, axes, spacing, count,
+                        *amplitude, *frequency, *octaves, *seed,
+                    )?;
+                    let eid = EntityId(*entity_id);
+                    let e = state
+                        .world
+                        .hecs_entity(eid)
+                        .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                    let mut sdf = state
+                        .world
+                        .ecs
+                        .get::<&ProceduralSdfComp>(e)
+                        .map(|s| (*s).clone())
+                        .map_err(|_| {
+                            CliErr::not_found(format!(
+                                "Entity {entity_id} has no ProceduralSdfComp"
+                            ))
+                        })?;
+                    if sdf.modifiers.len() >= engine_splat::sdf::MAX_SDF_MODIFIERS {
+                        return Err(CliErr::validation(format!(
+                            "Entity {entity_id} already has the maximum {} SDF modifiers",
+                            engine_splat::sdf::MAX_SDF_MODIFIERS
+                        )));
+                    }
+                    sdf.modifiers.push(modifier);
+                    let mod_count = sdf.modifiers.len();
+                    let (receipt, _) = bus
+                        .execute(
+                            &mut state,
+                            CommandSource::Cli,
+                            EngineCommand::PatchEntity {
+                                id: eid,
+                                patch: EntityPatch {
+                                    sdf: Some(Some(sdf)),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        )
+                        .map_err(CliErr::validation)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({
+                        "receipt": receipt,
+                        "entity_id": eid,
+                        "modifier_count": mod_count,
+                        "saved": saved,
+                    }))
+                }
+                SdfAction::ClearModifiers { entity_id } => {
+                    let eid = EntityId(*entity_id);
+                    let e = state
+                        .world
+                        .hecs_entity(eid)
+                        .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                    let mut sdf = state
+                        .world
+                        .ecs
+                        .get::<&ProceduralSdfComp>(e)
+                        .map(|s| (*s).clone())
+                        .map_err(|_| {
+                            CliErr::not_found(format!(
+                                "Entity {entity_id} has no ProceduralSdfComp"
+                            ))
+                        })?;
+                    sdf.modifiers.clear();
+                    let (receipt, _) = bus
+                        .execute(
+                            &mut state,
+                            CommandSource::Cli,
+                            EngineCommand::PatchEntity {
+                                id: eid,
+                                patch: EntityPatch {
+                                    sdf: Some(Some(sdf)),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        )
+                        .map_err(CliErr::validation)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({
+                        "receipt": receipt,
+                        "entity_id": eid,
+                        "modifier_count": 0,
+                        "saved": saved,
                     }))
                 }
             }
@@ -4651,7 +5237,845 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }))
             }
         },
+        Commands::Paint { action } => match action {
+            PaintAction::Stroke {
+                entity_id,
+                pos,
+                normal,
+                radius,
+                color,
+                opacity,
+                hardness,
+                blend,
+                falloff,
+                slot,
+                footprint,
+                ramp,
+                normal_cone,
+            } => {
+                let op = build_cli_paint_stroke(
+                    pos,
+                    normal,
+                    *radius,
+                    color,
+                    *opacity,
+                    *hardness,
+                    blend,
+                    falloff,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                    *normal_cone,
+                )?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SplatPaintStroke { entity: eid, op },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            PaintAction::Decal {
+                entity_id,
+                pos,
+                stamp,
+                image,
+                right,
+                up,
+                forward,
+                extents,
+                tint,
+                opacity,
+                blend,
+                slot,
+                footprint,
+                ramp,
+                normal_fade,
+                bilinear,
+            } => {
+                let img_abs = image
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let op = build_cli_paint_decal(
+                    pos,
+                    stamp.as_deref(),
+                    img_abs.as_deref(),
+                    right,
+                    up,
+                    forward,
+                    extents,
+                    tint,
+                    *opacity,
+                    blend,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                    *normal_fade,
+                    *bilinear,
+                )?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SplatPaintStroke { entity: eid, op },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            PaintAction::Coat {
+                entity_id,
+                axis,
+                min_dot,
+                max_dot,
+                min_y,
+                max_y,
+                color,
+                opacity,
+                noise,
+                seed,
+                slot,
+                footprint,
+                ramp,
+            } => {
+                let op = build_cli_paint_coat(
+                    axis,
+                    *min_dot,
+                    *max_dot,
+                    *min_y,
+                    *max_y,
+                    color,
+                    *opacity,
+                    *noise,
+                    *seed,
+                    *slot,
+                    footprint.as_deref(),
+                    *ramp,
+                )?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SplatPaintStroke { entity: eid, op },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            PaintAction::Clear { entity_id } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SplatPaintClear { entity: eid },
+                        None,
+                    )
+                    .map_err(CliErr::not_found)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+        },
+        Commands::Sprite { action } => match action {
+            SpriteAction::Extrude {
+                image,
+                builtin,
+                name,
+                profile,
+                depth,
+                bevel,
+                roundness,
+                heightmap,
+                pixel_size,
+                alpha_threshold,
+                side_darken,
+                outline_darken,
+                pos,
+                rot,
+                scale,
+                as_destructible,
+            } => {
+                let img_abs = image
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let hm_abs = heightmap
+                    .as_deref()
+                    .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf()));
+                let (comp, tr) = build_cli_sprite_extrude(
+                    img_abs.as_deref(),
+                    builtin,
+                    profile,
+                    *depth,
+                    *bevel,
+                    *roundness,
+                    hm_abs.as_deref(),
+                    *pixel_size,
+                    *alpha_threshold,
+                    *side_darken,
+                    *outline_darken,
+                    pos,
+                    rot,
+                    scale,
+                )?;
+                let preview = engine_assets::sprite_extrude::bake_sprite_extrude_comp(&comp, None)
+                    .map_err(CliErr::validation)?;
+                let splat_count = preview.len();
+                let entity_name = name.clone().unwrap_or_else(|| {
+                    if let Some(ref uri) = comp.source_uri {
+                        Path::new(uri)
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .map(|s| format!("Sprite_{s}"))
+                            .unwrap_or_else(|| "ExtrudedSprite".to_string())
+                    } else {
+                        format!("Sprite_{:?}", comp.builtin_sprite)
+                    }
+                });
+                let bp = if *as_destructible {
+                    let dv = engine_assets::sprite_extrude::sprite_extrude_to_destructible(&comp, None)
+                        .map_err(CliErr::validation)?;
+                    EntityBlueprint {
+                        name: entity_name.clone(),
+                        tags: vec!["sprite".into(), "destructible".into()],
+                        transform: tr,
+                        destructible_voxel: Some(dv),
+                        ..Default::default()
+                    }
+                } else {
+                    EntityBlueprint {
+                        name: entity_name.clone(),
+                        tags: vec!["sprite".into(), "extrude".into()],
+                        transform: tr,
+                        sprite_extrude: Some(comp),
+                        material: Some(PixelMaterialComp {
+                            color: [255, 255, 255],
+                            outline_group_id: 1,
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    }
+                };
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SpawnEntity { blueprint: bp },
+                        None,
+                    )
+                    .map_err(CliErr::internal)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "entity_id": receipt.affected_entity,
+                    "name": entity_name,
+                    "splat_count": splat_count,
+                    "as_destructible": *as_destructible,
+                    "saved": saved,
+                }))
+            }
+            SpriteAction::ToDestructible { entity_id } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SpriteExtrudeToDestructible { entity: eid },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") || e.contains("no SpriteExtrudeComp") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                let summary = bus
+                    .query_cpu(&state, EngineQuery::DestructInspect { entity: eid })
+                    .unwrap_or(serde_json::Value::Null);
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "destruct": summary,
+                    "saved": saved,
+                }))
+            }
+        },
     }
+}
+
+fn parse_vec3_csv(raw: &str, label: &str) -> Result<[f32; 3], CliErr> {
+    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(CliErr::validation(format!(
+            "Expected '{label}' as 'X,Y,Z', got '{raw}'"
+        )));
+    }
+    let mut out = [0.0f32; 3];
+    for i in 0..3 {
+        let v: f32 = parts[i]
+            .parse()
+            .map_err(|_| CliErr::validation(format!("Invalid float in {label}: '{raw}'")))?;
+        if !v.is_finite() {
+            return Err(CliErr::validation(format!("{label} must be finite: '{raw}'")));
+        }
+        out[i] = v;
+    }
+    Ok(out)
+}
+
+fn parse_rgb_csv(raw: &str, label: &str) -> Result<[u8; 3], CliErr> {
+    let parts: Vec<&str> = raw.split(',').map(|s| s.trim()).collect();
+    if parts.len() != 3 {
+        return Err(CliErr::validation(format!(
+            "Expected '{label}' as 'R,G,B' (0..255), got '{raw}'"
+        )));
+    }
+    let mut out = [0u8; 3];
+    for i in 0..3 {
+        out[i] = parts[i]
+            .parse()
+            .map_err(|_| CliErr::validation(format!("Invalid u8 in {label}: '{raw}'")))?;
+    }
+    Ok(out)
+}
+
+fn parse_cli_paint_blend(raw: &str) -> Result<PaintBlendMode, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "mix" => Ok(PaintBlendMode::Mix),
+        "replace" => Ok(PaintBlendMode::Replace),
+        "multiply" | "mul" => Ok(PaintBlendMode::Multiply),
+        "add" | "additive" => Ok(PaintBlendMode::Add),
+        "erase" | "eraser" => Ok(PaintBlendMode::Erase),
+        other => Err(CliErr::validation(format!(
+            "Unknown paint blend '{other}'. Expected: mix|replace|multiply|add|erase"
+        ))),
+    }
+}
+
+fn parse_cli_paint_falloff(raw: &str) -> Result<PaintFalloff, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "soft" => Ok(PaintFalloff::Soft),
+        "hard" => Ok(PaintFalloff::Hard),
+        "dither" | "pixel_dither" | "bayer" => Ok(PaintFalloff::PixelDither),
+        other => Err(CliErr::validation(format!(
+            "Unknown paint falloff '{other}'. Expected: soft|hard|dither"
+        ))),
+    }
+}
+
+fn parse_cli_footprint_opt(raw: Option<&str>) -> Result<Option<FootprintShape>, CliErr> {
+    let Some(s) = raw else {
+        return Ok(None);
+    };
+    match s.trim().to_ascii_lowercase().as_str() {
+        "disc" | "hard_disc" | "harddisc" => Ok(Some(FootprintShape::HardDisc)),
+        "square" => Ok(Some(FootprintShape::Square)),
+        "diamond" => Ok(Some(FootprintShape::Diamond)),
+        "star" => Ok(Some(FootprintShape::Star)),
+        "chip" => Ok(Some(FootprintShape::Chip)),
+        "soft" | "soft_gaussian" | "gaussian" => Ok(Some(FootprintShape::SoftGaussian)),
+        other => Err(CliErr::validation(format!(
+            "Unknown footprint '{other}'. Expected: disc|square|diamond|star|chip|soft"
+        ))),
+    }
+}
+
+fn parse_cli_sdf_axis(raw: &str) -> Result<SdfAxis, CliErr> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "x" => Ok(SdfAxis::X),
+        "y" => Ok(SdfAxis::Y),
+        "z" => Ok(SdfAxis::Z),
+        other => Err(CliErr::validation(format!(
+            "Unknown axis '{other}'. Expected: x|y|z"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_paint_stroke(
+    pos: &str,
+    normal: &str,
+    radius: f32,
+    color: &str,
+    opacity: f32,
+    hardness: f32,
+    blend: &str,
+    falloff: &str,
+    slot: Option<u8>,
+    footprint: Option<&str>,
+    ramp: Option<u8>,
+    normal_cone: f32,
+) -> Result<PaintOp, CliErr> {
+    if !radius.is_finite() || radius <= 0.0 {
+        return Err(CliErr::validation("--radius must be finite and > 0"));
+    }
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(CliErr::validation("--opacity must be in 0..=1"));
+    }
+    if !hardness.is_finite() || !(0.0..=1.0).contains(&hardness) {
+        return Err(CliErr::validation("--hardness must be in 0..=1"));
+    }
+    if !normal_cone.is_finite() || !(-1.0..=1.0).contains(&normal_cone) {
+        return Err(CliErr::validation("--normal-cone must be in -1..=1"));
+    }
+    let n = parse_vec3_csv(normal, "--normal")?;
+    let rgb = parse_rgb_csv(color, "--color")?;
+    let blend_mode = parse_cli_paint_blend(blend)?;
+    let falloff_mode = parse_cli_paint_falloff(falloff)?;
+    let fp = parse_cli_footprint_opt(footprint)?;
+    let mut dabs = Vec::new();
+    for seg in pos.split(';') {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        dabs.push(PaintDab {
+            pos: parse_vec3_csv(trimmed, "--pos")?,
+            normal: n,
+            radius,
+        });
+    }
+    if dabs.is_empty() {
+        return Err(CliErr::validation("--pos must specify at least 1 'X,Y,Z' point"));
+    }
+    Ok(PaintOp::Stroke {
+        dabs,
+        style: PaintStrokeStyle {
+            color: rgb,
+            opacity,
+            hardness,
+            blend: blend_mode,
+            falloff: falloff_mode,
+            ramp_id: ramp.map(|r| r.min(15)),
+            footprint: fp,
+            material_slot: slot,
+            normal_cone_cos: normal_cone,
+        },
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_paint_decal(
+    pos: &str,
+    stamp: Option<&str>,
+    image: Option<&Path>,
+    right: &str,
+    up: &str,
+    forward: &str,
+    extents: &str,
+    tint: &str,
+    opacity: f32,
+    blend: &str,
+    slot: Option<u8>,
+    footprint: Option<&str>,
+    ramp: Option<u8>,
+    normal_fade: f32,
+    bilinear: bool,
+) -> Result<PaintOp, CliErr> {
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(CliErr::validation("--opacity must be in 0..=1"));
+    }
+    if !normal_fade.is_finite() || !(-1.0..=1.0).contains(&normal_fade) {
+        return Err(CliErr::validation("--normal-fade must be in -1..=1"));
+    }
+    let origin = parse_vec3_csv(pos, "--pos")?;
+    let ax_r = parse_vec3_csv(right, "--right")?;
+    let ax_u = parse_vec3_csv(up, "--up")?;
+    let ax_f = parse_vec3_csv(forward, "--forward")?;
+    if ax_r[0] * ax_r[0] + ax_r[1] * ax_r[1] + ax_r[2] * ax_r[2] <= 1e-8
+        || ax_u[0] * ax_u[0] + ax_u[1] * ax_u[1] + ax_u[2] * ax_u[2] <= 1e-8
+        || ax_f[0] * ax_f[0] + ax_f[1] * ax_f[1] + ax_f[2] * ax_f[2] <= 1e-8
+    {
+        return Err(CliErr::validation(
+            "--right, --up, and --forward must all be non-zero vectors",
+        ));
+    }
+    let he = parse_vec3_csv(extents, "--extents")?;
+    if !he.iter().all(|&v| v > 0.0) {
+        return Err(CliErr::validation("--extents components must all be > 0"));
+    }
+    let tint_rgb = parse_rgb_csv(tint, "--tint")?;
+    let blend_mode = parse_cli_paint_blend(blend)?;
+    let fp = parse_cli_footprint_opt(footprint)?;
+    let builtin_stamp = match stamp {
+        Some(s) => Some(BuiltInStamp::from_str_name(s).ok_or_else(|| {
+            CliErr::validation(format!(
+                "Unknown decal stamp '{s}'. Expected: star|rune|skull|heart|crack|moss|target|stripe"
+            ))
+        })?),
+        None => None,
+    };
+    let source_uri = if let Some(img) = image {
+        if !img.exists() {
+            return Err(CliErr::not_found(format!(
+                "Decal image not found: {}",
+                img.display()
+            )));
+        }
+        Some(img.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
+    if builtin_stamp.is_none() && source_uri.is_none() {
+        return Err(CliErr::validation(
+            "Provide either --stamp <name> or --image <path.png> for paint decal",
+        ));
+    }
+    Ok(PaintOp::ProjectionDecal {
+        origin,
+        right: ax_r,
+        up: ax_u,
+        forward: ax_f,
+        half_extents: he,
+        normal_fade_cos: normal_fade,
+        source_uri,
+        builtin_stamp,
+        tint: tint_rgb,
+        opacity,
+        blend: blend_mode,
+        pixel_nearest: !bilinear,
+        ramp_id: ramp.map(|r| r.min(15)),
+        footprint: fp,
+        material_slot: slot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_paint_coat(
+    axis: &str,
+    min_dot: f32,
+    max_dot: f32,
+    min_y: Option<f32>,
+    max_y: Option<f32>,
+    color: &str,
+    opacity: f32,
+    noise: f32,
+    seed: u32,
+    slot: Option<u8>,
+    footprint: Option<&str>,
+    ramp: Option<u8>,
+) -> Result<PaintOp, CliErr> {
+    if !min_dot.is_finite() || !max_dot.is_finite() || min_dot > max_dot {
+        return Err(CliErr::validation("--min-dot and --max-dot must be finite with min_dot <= max_dot"));
+    }
+    if !opacity.is_finite() || !(0.0..=1.0).contains(&opacity) {
+        return Err(CliErr::validation("--opacity must be in 0..=1"));
+    }
+    if !noise.is_finite() || !(0.0..=1.0).contains(&noise) {
+        return Err(CliErr::validation("--noise must be in 0..=1"));
+    }
+    if min_y.is_some_and(|v| !v.is_finite()) || max_y.is_some_and(|v| !v.is_finite()) {
+        return Err(CliErr::validation("--min-y / --max-y must be finite"));
+    }
+    if let (Some(lo), Some(hi)) = (min_y, max_y) {
+        if lo > hi {
+            return Err(CliErr::validation("--min-y must be <= --max-y"));
+        }
+    }
+    let ax = parse_vec3_csv(axis, "--axis")?;
+    if ax[0] * ax[0] + ax[1] * ax[1] + ax[2] * ax[2] <= 1e-8 {
+        return Err(CliErr::validation("--axis must be a non-zero vector"));
+    }
+    let rgb = parse_rgb_csv(color, "--color")?;
+    let fp = parse_cli_footprint_opt(footprint)?;
+    Ok(PaintOp::SurfaceCoat {
+        axis: ax,
+        min_dot,
+        max_dot,
+        min_y,
+        max_y,
+        color: rgb,
+        opacity,
+        noise_strength: noise,
+        seed,
+        ramp_id: ramp.map(|r| r.min(15)),
+        footprint: fp,
+        material_slot: slot,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_sdf_modifier(
+    kind: &str,
+    axis: &str,
+    strength: f32,
+    thickness: f32,
+    radius: f32,
+    offset: &str,
+    axes: &str,
+    spacing: &str,
+    count: &str,
+    amplitude: f32,
+    frequency: f32,
+    octaves: u8,
+    seed: u32,
+) -> Result<SdfModifier, CliErr> {
+    if !strength.is_finite()
+        || !thickness.is_finite()
+        || !radius.is_finite()
+        || !amplitude.is_finite()
+        || !frequency.is_finite()
+    {
+        return Err(CliErr::validation("Modifier numeric parameters must be finite"));
+    }
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "mirror" => {
+            let parts: Vec<&str> = axes.split(',').map(|s| s.trim()).collect();
+            if parts.len() != 3 {
+                return Err(CliErr::validation("--axes must be 'X,Y,Z' booleans (e.g. true,false,false)"));
+            }
+            let mut ab = [false; 3];
+            for i in 0..3 {
+                ab[i] = match parts[i].to_ascii_lowercase().as_str() {
+                    "true" | "1" | "t" | "yes" => true,
+                    "false" | "0" | "f" | "no" => false,
+                    other => {
+                        return Err(CliErr::validation(format!(
+                            "Invalid boolean '{other}' in --axes"
+                        )))
+                    }
+                };
+            }
+            Ok(SdfModifier::Mirror {
+                axes: ab,
+                offset: parse_vec3_csv(offset, "--offset")?,
+            })
+        }
+        "twist" => Ok(SdfModifier::Twist {
+            axis: parse_cli_sdf_axis(axis)?,
+            strength,
+        }),
+        "bend" => Ok(SdfModifier::Bend {
+            axis: parse_cli_sdf_axis(axis)?,
+            curvature: strength,
+        }),
+        "taper" => Ok(SdfModifier::Taper {
+            axis: parse_cli_sdf_axis(axis)?,
+            factor: strength,
+        }),
+        "onion" | "onion_shell" | "shell" => {
+            if thickness <= 0.0 {
+                return Err(CliErr::validation("--thickness must be > 0"));
+            }
+            Ok(SdfModifier::OnionShell { thickness })
+        }
+        "round" => {
+            if radius < 0.0 {
+                return Err(CliErr::validation("--radius must be >= 0"));
+            }
+            Ok(SdfModifier::Round { radius })
+        }
+        "repeat" | "repeat_finite" => {
+            let sp = parse_vec3_csv(spacing, "--spacing")?;
+            if !sp.iter().all(|&v| v > 0.0) {
+                return Err(CliErr::validation("--spacing components must all be > 0"));
+            }
+            let parts: Vec<&str> = count.split(',').map(|s| s.trim()).collect();
+            let cnt = if parts.len() == 3 {
+                let mut c = [1u32; 3];
+                for i in 0..3 {
+                    let v = parts[i]
+                        .parse::<u32>()
+                        .map_err(|_| CliErr::validation(format!("Invalid count in '{count}'")))?;
+                    if v == 0 || v > engine_splat::sdf::MAX_SDF_REPEAT_PER_AXIS {
+                        return Err(CliErr::validation(format!(
+                            "Repeat --count components must be in 1..={}",
+                            engine_splat::sdf::MAX_SDF_REPEAT_PER_AXIS
+                        )));
+                    }
+                    c[i] = v;
+                }
+                c
+            } else if parts.len() == 1 {
+                let n = parts[0]
+                    .parse::<u32>()
+                    .map_err(|_| CliErr::validation(format!("Invalid count '{count}'")))?;
+                if n == 0 || n > engine_splat::sdf::MAX_SDF_REPEAT_PER_AXIS {
+                    return Err(CliErr::validation(format!(
+                        "Repeat --count must be in 1..={}",
+                        engine_splat::sdf::MAX_SDF_REPEAT_PER_AXIS
+                    )));
+                }
+                [n, 1, 1]
+            } else {
+                return Err(CliErr::validation("--count for repeat must be 'N' or 'CX,CY,CZ'"));
+            };
+            Ok(SdfModifier::RepeatFinite {
+                spacing: sp,
+                count: cnt,
+            })
+        }
+        "radial" | "radial_array" => {
+            let n = count
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| CliErr::validation(format!("Invalid radial --count '{count}'")))?;
+            if n == 0 || n > engine_splat::sdf::MAX_SDF_RADIAL_COUNT {
+                return Err(CliErr::validation(format!(
+                    "Radial --count must be in 1..={}",
+                    engine_splat::sdf::MAX_SDF_RADIAL_COUNT
+                )));
+            }
+            Ok(SdfModifier::RadialArray {
+                axis: parse_cli_sdf_axis(axis)?,
+                count: n,
+                radius_offset: radius,
+            })
+        }
+        "noise" | "displace" | "displace_noise" => {
+            if amplitude < 0.0 {
+                return Err(CliErr::validation("--amplitude must be >= 0"));
+            }
+            if frequency <= 0.0 {
+                return Err(CliErr::validation("--frequency must be > 0"));
+            }
+            if octaves == 0 || octaves > 5 {
+                return Err(CliErr::validation("--octaves must be in 1..=5"));
+            }
+            Ok(SdfModifier::DisplaceNoise {
+                amplitude,
+                frequency,
+                octaves,
+                seed,
+            })
+        }
+        other => Err(CliErr::validation(format!(
+            "Unknown SDF modifier kind '{other}'. Expected: mirror|twist|bend|taper|onion|round|repeat|radial|noise"
+        ))),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_cli_sprite_extrude(
+    image: Option<&Path>,
+    builtin: &str,
+    profile: &str,
+    depth: u8,
+    bevel: u8,
+    roundness: f32,
+    heightmap: Option<&Path>,
+    pixel_size: f32,
+    alpha_threshold: u8,
+    side_darken: f32,
+    outline_darken: f32,
+    pos: &str,
+    rot: &str,
+    scale: &str,
+) -> Result<(SpriteExtrudeComp, Transform), CliErr> {
+    if !pixel_size.is_finite() || pixel_size <= 0.0 {
+        return Err(CliErr::validation("--pixel-size must be finite and > 0"));
+    }
+    if !roundness.is_finite() || roundness <= 0.0 {
+        return Err(CliErr::validation("--roundness must be finite and > 0"));
+    }
+    if !side_darken.is_finite() || !outline_darken.is_finite() {
+        return Err(CliErr::validation("--side-darken and --outline-darken must be finite"));
+    }
+    if depth == 0 || depth > engine_splat::sprite_extrude::MAX_SPRITE_DEPTH {
+        return Err(CliErr::validation(format!(
+            "--depth must be in 1..={}",
+            engine_splat::sprite_extrude::MAX_SPRITE_DEPTH
+        )));
+    }
+    let scale_vec = parse_vec3_csv(scale, "--scale")?;
+    if !scale_vec.iter().all(|&v| v > 0.0) {
+        return Err(CliErr::validation("--scale components must all be > 0"));
+    }
+    let builtin_sprite = BuiltInSprite::from_str_name(builtin).ok_or_else(|| {
+        CliErr::validation(format!(
+            "Unknown built-in sprite '{builtin}'. Expected: sword|shield|potion|heart|key|crystal"
+        ))
+    })?;
+    let source_uri = if let Some(img) = image {
+        if !img.exists() {
+            return Err(CliErr::not_found(format!(
+                "Sprite image not found: {}",
+                img.display()
+            )));
+        }
+        Some(img.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
+    let height_uri = if let Some(hm) = heightmap {
+        if !hm.exists() {
+            return Err(CliErr::not_found(format!(
+                "Heightmap image not found: {}",
+                hm.display()
+            )));
+        }
+        Some(hm.to_string_lossy().replace('\\', "/"))
+    } else {
+        None
+    };
+    let extrude_profile = match profile.trim().to_ascii_lowercase().as_str() {
+        "flat" => SpriteExtrudeProfile::Flat { depth_layers: depth },
+        "beveled" | "bevel" => SpriteExtrudeProfile::Beveled {
+            depth_layers: depth,
+            bevel_layers: bevel,
+        },
+        "inflated" | "inflate" | "edt" => SpriteExtrudeProfile::Inflated {
+            max_depth_layers: depth,
+            roundness: roundness.clamp(0.1, 2.0),
+        },
+        "heightmap" | "height" => SpriteExtrudeProfile::Heightmap {
+            height_uri,
+            max_depth_layers: depth,
+            mirror_back: true,
+        },
+        other => {
+            return Err(CliErr::validation(format!(
+                "Unknown sprite profile '{other}'. Expected: flat|beveled|inflated|heightmap"
+            )))
+        }
+    };
+    let comp = SpriteExtrudeComp {
+        source_uri,
+        builtin_sprite,
+        profile: extrude_profile,
+        pixel_size: pixel_size.clamp(0.01, 1.0),
+        alpha_threshold,
+        side_darken: side_darken.clamp(0.35, 1.0),
+        outline_darken: outline_darken.clamp(0.0, 0.6),
+        ..Default::default()
+    };
+    let tr = Transform {
+        pos: parse_vec3_csv(pos, "--pos")?,
+        rot_deg: parse_vec3_csv(rot, "--rot")?,
+        scale: scale_vec,
+    };
+    Ok((comp, tr))
 }
 
 fn parse_xz_pair(raw: &str) -> Result<[f32; 2], CliErr> {
@@ -6299,6 +7723,202 @@ mod tests {
             let cli_bad = Cli::try_parse_from(bad_args).unwrap();
             let e = dispatch_offline(&cli_bad).expect_err("invalid flag must fail");
             assert_eq!(e.code, 2);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_paint_sdf_modifier_and_sprite_extrude_offline_roundtrip_and_validation() {
+        let tmp = std::env::temp_dir().join("codeclaw_cli_authoring_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let scene_path = tmp.join("work.ron");
+
+        // 1. Save authoring_showcase -> work.ron
+        let cli_save = Cli::try_parse_from([
+            "claw",
+            "scene",
+            "preset",
+            "authoring_showcase",
+            "--out",
+            scene_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        dispatch_offline(&cli_save).expect("save authoring_showcase");
+
+        // 2. Add SDF Twist modifier to entity #2 (PaintedRuneMonolith)
+        let cli_mod = Cli::try_parse_from([
+            "claw",
+            "sdf",
+            "add-modifier",
+            "2",
+            "--kind",
+            "twist",
+            "--axis",
+            "y",
+            "--strength",
+            "0.75",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        let mod_out = dispatch_offline(&cli_mod).expect("sdf add-modifier");
+        assert!(mod_out["modifier_count"].as_u64().unwrap() >= 2);
+
+        // 3. Paint stroke + decal + coat + clear on entity #2
+        let cli_stroke = Cli::try_parse_from([
+            "claw",
+            "paint",
+            "stroke",
+            "2",
+            "--pos",
+            "0,0,0.4;0.2,0.1,0.4",
+            "--color",
+            "250,200,40",
+            "--slot",
+            "2",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        dispatch_offline(&cli_stroke).expect("paint stroke");
+
+        let cli_decal = Cli::try_parse_from([
+            "claw",
+            "paint",
+            "decal",
+            "2",
+            "--pos",
+            "0,0,0.42",
+            "--stamp",
+            "star",
+            "--slot",
+            "3",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        dispatch_offline(&cli_decal).expect("paint decal");
+
+        let cli_coat = Cli::try_parse_from([
+            "claw",
+            "paint",
+            "coat",
+            "2",
+            "--axis",
+            "0,1,0",
+            "--min-dot",
+            "0.6",
+            "--slot",
+            "5",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        dispatch_offline(&cli_coat).expect("paint coat");
+
+        // 4. Sprite extrude + convert to destructible
+        let cli_sprite = Cli::try_parse_from([
+            "claw",
+            "sprite",
+            "extrude",
+            "--builtin",
+            "heart",
+            "--profile",
+            "inflated",
+            "--depth",
+            "5",
+            "--name",
+            "CliHeart",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        let sp_out = dispatch_offline(&cli_sprite).expect("sprite extrude");
+        let sp_id = sp_out["entity_id"].as_u64().expect("sprite entity_id");
+        assert!(sp_out["splat_count"].as_u64().unwrap() > 100);
+
+        let cli_to_dest = Cli::try_parse_from([
+            "claw",
+            "sprite",
+            "to-destructible",
+            &sp_id.to_string(),
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "--in-place",
+        ])
+        .unwrap();
+        let d_out = dispatch_offline(&cli_to_dest).expect("sprite to-destructible");
+        assert!(d_out["destruct"]["current_solid_count"].as_u64().unwrap() > 50);
+
+        // 5. Validation (exit code 2) & NotFound (exit code 3) checks
+        for (bad_args, expected_code) in [
+            (
+                vec!["claw", "paint", "decal", "2", "--pos", "0,0,0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "paint", "stroke", "2", "--pos", "0,0,0", "--radius", "0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sdf", "add-modifier", "2", "--kind", "unknown_mod", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sprite", "extrude", "--builtin", "invalid_sprite", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "paint", "stroke", "99999", "--pos", "0,0,0", "--preset", "authoring_showcase"],
+                3,
+            ),
+            (
+                vec!["claw", "sprite", "to-destructible", "99999", "--preset", "authoring_showcase"],
+                3,
+            ),
+            (
+                vec!["claw", "sprite", "extrude", "--builtin", "sword", "--depth", "0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sprite", "extrude", "--builtin", "sword", "--scale", "0,1,1", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sdf", "add-modifier", "1", "--kind", "repeat", "--spacing", "0,1,1", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sdf", "add-modifier", "1", "--kind", "repeat", "--count", "0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "sdf", "add-modifier", "1", "--kind", "noise", "--octaves", "0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "paint", "decal", "1", "--pos", "0,0,0", "--stamp", "star", "--right", "0,0,0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "paint", "coat", "1", "--axis", "0,0,0", "--preset", "authoring_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "paint", "coat", "1", "--min-y", "5.0", "--max-y", "1.0", "--preset", "authoring_showcase"],
+                2,
+            ),
+        ] {
+            let cli_bad = Cli::try_parse_from(bad_args).unwrap();
+            let err = dispatch_offline(&cli_bad).expect_err("must fail");
+            assert_eq!(err.code, expected_code, "Unexpected exit code for: {}", err.message);
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

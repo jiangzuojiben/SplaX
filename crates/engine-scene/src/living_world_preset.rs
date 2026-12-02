@@ -372,6 +372,7 @@ pub fn living_world_preset_world() -> GameWorld {
             sdf: Some(ProceduralSdfComp {
                 shape,
                 op: CsgOp::Union,
+                modifiers: Vec::new(),
                 res_override: Some(0.085),
                 splat_scale: 0.92,
                 anisotropy: 0.24,
@@ -622,6 +623,7 @@ pub fn living_world_preset_world() -> GameWorld {
         sdf: Some(ProceduralSdfComp {
             shape: SdfShape::Sphere { radius: 0.38 },
             op: CsgOp::Union,
+            modifiers: Vec::new(),
             res_override: Some(0.11),
             splat_scale: 0.94,
             anisotropy: 0.25,

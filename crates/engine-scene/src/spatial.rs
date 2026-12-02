@@ -1,8 +1,14 @@
-use crate::scene_doc::collect_world_solids;
-use engine_ecs::components::{DestructibleVoxelComp, EntityId, GlobalTransform, Name, TerrainComp};
+use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
+use engine_assets::asset_server::AssetServer;
+use engine_ecs::components::{
+    DestructibleVoxelComp, EntityId, GlobalTransform, Name, SplatAssetRefComp, SpriteExtrudeComp,
+    TerrainComp,
+};
 use engine_ecs::world::GameWorld;
-use engine_splat::sdf::{CsgOp, smooth_min, smooth_sub, world_to_local};
-use engine_splat::types::{WorldBuffer, unpack_kind_footprint};
+use engine_splat::sdf::{
+    CsgOp, eval_shape_with_modifiers, smooth_intersect, smooth_min, smooth_sub, world_to_local,
+};
+use engine_splat::types::{WorldBuffer, unpack_kind_footprint, unpack_normal_anim};
 use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -45,7 +51,7 @@ fn eval_solids_raw(
 
     for (i, (_, _, node)) in solids.iter().enumerate() {
         let (local, min_s) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
-        let d = node.shape.distance(local) * min_s;
+        let d = eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_s;
         if i == 0 {
             dist = d;
             best = Some(0);
@@ -79,6 +85,13 @@ fn eval_solids_raw(
             }
             CsgOp::SmoothSubtract { k } => {
                 dist = smooth_sub(dist, d, k);
+            }
+            CsgOp::SmoothIntersect { k } => {
+                let (sd, t) = smooth_intersect(dist, d, k);
+                dist = sd;
+                if t > 0.5 {
+                    best = Some(i);
+                }
             }
         }
     }
@@ -346,6 +359,168 @@ pub fn raycast_world_sdf(
         entity_id: None,
         entity_name: None,
     })
+}
+
+/// Ray-AABB slab test returning `Some(t_near)` if the ray intersects `[bmin, bmax]` within `[0, max_t]`.
+fn ray_aabb_hit(origin: Vec3, dir: Vec3, bmin: Vec3, bmax: Vec3, max_t: f32) -> Option<f32> {
+    let mut tmin = 0.0f32;
+    let mut tmax = max_t;
+    for a in 0..3 {
+        let d = dir[a];
+        if d.abs() < 1e-8 {
+            if origin[a] < bmin[a] || origin[a] > bmax[a] {
+                return None;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (bmin[a] - origin[a]) * inv_d;
+            let mut t2 = (bmax[a] - origin[a]) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return None;
+            }
+        }
+    }
+    Some(tmin)
+}
+
+/// Full raycast across SDF solids, `TerrainComp`, `DestructibleVoxelComp`, PLUS cached local splat
+/// clouds of `SpriteExtrudeComp` and `SplatAssetRefComp` entities (used by viewport Splat Paint
+/// brushing, decal projection, and headless CLI/RPC spatial queries).
+pub fn raycast_world_with_assets(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    origin: Vec3,
+    dir: Vec3,
+    max_dist: f32,
+) -> RaycastHit {
+    let mut best = raycast_world_sdf(world, origin, dir, max_dist);
+    if !origin.is_finite() || !dir.is_finite() || !max_dist.is_finite() || max_dist <= 0.0 {
+        return best;
+    }
+    let dir = dir.normalize_or_zero();
+    if dir.length_squared() < 0.5 {
+        return best;
+    }
+    let mut limit = if best.hit { best.distance } else { max_dist };
+    let default_res = world.meta.default_res.clamp(0.035, 0.45);
+
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let is_splat_cloud = world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+            || world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
+        if !is_splat_cloud {
+            continue;
+        }
+        let Some((aid, global, _, _)) = resolve_entity_local_asset(world, id, assets, default_res)
+        else {
+            continue;
+        };
+        if !global.is_finite() || global.determinant().abs() <= 1e-8 {
+            continue;
+        }
+        let Some(asset) = assets.get(aid) else {
+            continue;
+        };
+        if asset.splats.is_empty() {
+            continue;
+        }
+        let inv = global.inverse();
+        let lo = inv.transform_point3(origin);
+        let ld_unnorm = inv.transform_vector3(dir);
+        let scale_f = ld_unnorm.length();
+        if !scale_f.is_finite() || scale_f < 1e-6 {
+            continue;
+        }
+        let ld = ld_unnorm / scale_f;
+        let local_limit = limit * scale_f;
+        let pad = Vec3::splat(0.18);
+        if ray_aabb_hit(lo, ld, asset.bounds_min - pad, asset.bounds_max + pad, local_limit)
+            .is_none()
+        {
+            continue;
+        }
+
+        // Nearest splat-sphere intersection in local space
+        let mut best_local_t = local_limit;
+        let mut best_local_pos = Vec3::ZERO;
+        let mut best_local_n = Vec3::Y;
+        let mut found_any = false;
+        for s in &asset.splats {
+            if s.pos_density[3] <= 0.01 {
+                continue;
+            }
+            let sp = s.position();
+            let cov_diag = s.cov0_color[0]
+                .max(s.cov1_kind[0])
+                .max(s.cov1_kind[2])
+                .max(1e-4);
+            let r = (cov_diag.sqrt() * 2.0).clamp(0.03, 0.35);
+            let oc = sp - lo;
+            let proj = oc.dot(ld);
+            if proj < -r || proj > best_local_t + r {
+                continue;
+            }
+            let perp2 = oc.length_squared() - proj * proj;
+            let r2 = r * r;
+            if perp2 <= r2 {
+                let t_hit = (proj - (r2 - perp2).sqrt()).max(0.0);
+                if t_hit < best_local_t {
+                    best_local_t = t_hit;
+                    best_local_pos = lo + ld * t_hit;
+                    let (sn, _) = unpack_normal_anim(s.anim_extra[3]);
+                    best_local_n = if sn.length_squared() > 0.25 {
+                        sn.normalize()
+                    } else {
+                        -ld
+                    };
+                    found_any = true;
+                }
+            }
+        }
+
+        if found_any {
+            let wp = global.transform_point3(best_local_pos);
+            let dist = wp.distance(origin);
+            if dist <= limit {
+                let wn0 = inv
+                    .transpose()
+                    .transform_vector3(best_local_n)
+                    .normalize_or_zero();
+                let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 {
+                    wn0
+                } else {
+                    -dir
+                };
+                limit = dist;
+                let name = world
+                    .ecs
+                    .get::<&Name>(e)
+                    .ok()
+                    .map(|nm| nm.0.clone())
+                    .or_else(|| Some(format!("Entity_{}", id.0)));
+                best = RaycastHit {
+                    hit: true,
+                    distance: dist,
+                    position: wp.to_array(),
+                    normal: wn.to_array(),
+                    entity_id: Some(id),
+                    entity_name: name,
+                };
+            }
+        }
+    }
+
+    best
 }
 
 /// Spatial AABB query over baked splats returning count, centroid, and `kind_id` histogram.
