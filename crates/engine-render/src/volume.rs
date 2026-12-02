@@ -5,8 +5,8 @@ use crate::lighting::GpuLight;
 use crate::volume_sim::SceneVolumeForce;
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    DebugView, RenderSettings, StylizationPipelineMode, VolumeSettings, VolumeStylizeMode,
-    VolumetricFogSettings,
+    DebugView, RenderSettings, StylizationPipelineMode, VolSplatBlendMode, VolumeSettings,
+    VolumeStylizeMode, VolumetricFogSettings,
 };
 use engine_volume::format::{BRICK_DATA_U32S_4BIT, SparseVolumeFrame};
 use glam::{Mat4, Vec3};
@@ -220,6 +220,59 @@ pub struct VolShadowSlotGpu {
     /// `x = light_index (0xFFFF = sun_c0, 0xFFFE = sun_c1)`, `y = proj_kind (0=ortho, 1=spot, 2=omni_oct)`,
     /// `z = active (0/1)`, `w = slot_res_px`.
     pub meta: [u32; 4],
+}
+
+/// 48-byte uniform controlling Track B Native Volumetric Gaussian shading, Vol3DGS / Stochastic
+/// rasterization, and Dual-Track composite (`VolSplatUniform` in `vol_splat_math.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolSplatUniform {
+    /// `x = density_scale`, `y = resolved_blend_mode (1..3)`, `z = frame_seed`, `w = is_hd2d`.
+    pub params: [f32; 4],
+    /// `x = cpu_opaque_count`, `y = cpu_vol_count`, `z = use_cpu_counts (0/1)`, `w = debug_view`.
+    pub counts: [u32; 4],
+    /// `x = virtual_w`, `y = virtual_h`, `z = stoch_scale (1 or 2)`, `w = flags (bit0=smolder_active)`.
+    pub dims: [u32; 4],
+}
+
+impl VolSplatUniform {
+    #[allow(clippy::too_many_arguments)]
+    pub fn build(
+        vol_cfg: &VolumeSettings,
+        resolved_blend: VolSplatBlendMode,
+        pipeline_mode: StylizationPipelineMode,
+        debug_view: DebugView,
+        cpu_counts: Option<(u32, u32)>,
+        virtual_w: u32,
+        virtual_h: u32,
+        smolder_active: bool,
+        frame_idx: u64,
+    ) -> Self {
+        let (cpu_op, cpu_vol, use_cpu) = match cpu_counts {
+            Some((o, v)) => (o, v, 1u32),
+            None => (0, 0, 0),
+        };
+        let stoch_scale = if resolved_blend == VolSplatBlendMode::Stochastic4Spp {
+            2u32
+        } else {
+            1u32
+        };
+        let flags = if smolder_active { 1u32 } else { 0u32 };
+        Self {
+            params: [
+                vol_cfg.vol_splat_density_scale.clamp(0.05, 16.0),
+                resolved_blend as u32 as f32,
+                (frame_idx & 0xFFFF) as f32,
+                if pipeline_mode == StylizationPipelineMode::Hd2dPbr {
+                    1.0
+                } else {
+                    0.0
+                },
+            ],
+            counts: [cpu_op, cpu_vol, use_cpu, debug_view as u32],
+            dims: [virtual_w, virtual_h, stoch_scale, flags],
+        }
+    }
 }
 
 /// 64-byte Global Froxel Volumetric Fog Uniform (Phase 4).
@@ -749,5 +802,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<VolumePassUniform>(), 64);
         assert_eq!(std::mem::size_of::<VolShadowSlotGpu>(), 176);
         assert_eq!(std::mem::size_of::<VolFogUniform>(), 64);
+        assert_eq!(std::mem::size_of::<VolSplatUniform>(), 48);
     }
 }

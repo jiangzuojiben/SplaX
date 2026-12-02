@@ -40,8 +40,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mode = style.counts_debug.z;
     let val = textureLoad(src_tex, px, 0);
 
-    // 11..=14 = Smolder Volume Diagnostics (render over sky background too!)
-    if (mode >= 11u && mode <= 14u) {
+    // 11..=16 = Smolder & Volumetric Gaussian Diagnostics (render over sky background too!)
+    if (mode >= 11u && mode <= 16u) {
         return vec4<f32>(clamp(val.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
     }
 

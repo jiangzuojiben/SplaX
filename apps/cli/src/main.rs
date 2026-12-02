@@ -488,6 +488,8 @@ enum CliPass {
     VolumeShadows,
     VolumeGroups,
     VolumeDensity,
+    VolSplatTransmittance,
+    VolSplatOverdraw,
 }
 
 impl From<CliPass> for DebugView {
@@ -508,6 +510,8 @@ impl From<CliPass> for DebugView {
             CliPass::VolumeShadows => DebugView::VolumeShadows,
             CliPass::VolumeGroups => DebugView::VolumeAdaptiveGroups,
             CliPass::VolumeDensity => DebugView::VolumeDensity,
+            CliPass::VolSplatTransmittance => DebugView::VolSplatTransmittance,
+            CliPass::VolSplatOverdraw => DebugView::VolSplatOverdraw,
         }
     }
 }
@@ -534,6 +538,9 @@ enum RenderAction {
         /// Optional render style preset: stylized | hd2d | true_color
         #[arg(long)]
         style_preset: Option<String>,
+        /// Optional Track B Volumetric Gaussian blend mode: auto | sorted | stoch1 | stoch4
+        #[arg(long)]
+        vol_splat_blend: Option<String>,
     },
     Turn {
         #[arg(long, default_value = "turnaround.png")]
@@ -1850,6 +1857,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     palette,
                     dither,
                     style_preset,
+                    vol_splat_blend,
                 } => {
                     let w = (*width).max(1);
                     let h = (*height).max(1);
@@ -1871,6 +1879,22 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         })?),
                         None => None,
                     };
+                    let vol_override = vol_splat_blend.as_deref().map(|bm| {
+                        let mut vcfg = state.settings.volume.clone();
+                        vcfg.vol_splat_blend_mode = match bm.to_ascii_lowercase().as_str() {
+                            "sorted" | "sorted_alpha" => {
+                                engine_core::render_settings::VolSplatBlendMode::SortedAlpha
+                            }
+                            "stoch1" | "stochastic1" | "stochastic_1spp" => {
+                                engine_core::render_settings::VolSplatBlendMode::Stochastic1Spp
+                            }
+                            "stoch4" | "stochastic4" | "stochastic_4spp" => {
+                                engine_core::render_settings::VolSplatBlendMode::Stochastic4Spp
+                            }
+                            _ => engine_core::render_settings::VolSplatBlendMode::Auto,
+                        };
+                        vcfg
+                    });
                     bus.execute(
                         &mut state,
                         CommandSource::Cli,
@@ -1880,6 +1904,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                                 pixel_scale: Some(sc),
                                 debug_view: Some((*pass).into()),
                                 dither_mode,
+                                volume: vol_override,
                                 ..Default::default()
                             },
                         },
