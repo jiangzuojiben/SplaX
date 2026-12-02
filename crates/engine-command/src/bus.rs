@@ -5,12 +5,16 @@ use engine_core::camera::OrbitCamera;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
 use engine_core::render_settings::RenderSettings;
+use engine_chemistry::{ElementKind, step_environment_field};
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, SkeletonComp, TerrainComp,
+    AbilitySystemComp, AnimPlayerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
+    GlobalTransform, PcgWorldComp, SkeletonComp, TerrainComp,
 };
-use engine_ecs::world::GameWorld;
+use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
-use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, builtin_world_by_name};
+use engine_scene::scene_doc::{
+    SceneDoc, bake_world_with_assets, builtin_world_by_name, spawn_compiled_world_plan,
+};
 use engine_scene::spatial::{eval_world_sdf, query_splats_aabb, raycast_world_sdf};
 use engine_splat::types::WorldBuffer;
 use engine_terrain::TrailChannel;
@@ -82,6 +86,23 @@ pub enum RuntimeHook {
         channel: TrailChannel,
         radius: f32,
         strength: f32,
+    },
+    ChemistryInject {
+        entity: Option<EntityId>,
+        pos_xz: [f32; 2],
+        radius: f32,
+        element: ElementKind,
+        strength: f32,
+    },
+    ChemistryStep {
+        steps: u32,
+        dt: Option<f32>,
+    },
+    DestructBlast {
+        entity: Option<EntityId>,
+        world_center: [f32; 3],
+        radius: f32,
+        power: f32,
     },
 }
 
@@ -302,6 +323,18 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
                 let amp = c.amplitude.max(0.5);
                 (Vec3::new(-hx, -amp, -hz), Vec3::new(hx, amp, hz))
             };
+            for &x in &[lmin.x, lmax.x] {
+                for &y in &[lmin.y, lmax.y] {
+                    for &z in &[lmin.z, lmax.z] {
+                        let p = global.transform_point3(Vec3::new(x, y, z));
+                        bmin = bmin.min(p);
+                        bmax = bmax.max(p);
+                    }
+                }
+            }
+            continue;
+        } else if let Ok(dv) = world.ecs.get::<&engine_ecs::components::DestructibleVoxelComp>(e) {
+            let (lmin, lmax) = dv.volume_cow().local_bounds();
             for &x in &[lmin.x, lmax.x] {
                 for &y in &[lmin.y, lmax.y] {
                     for &z in &[lmin.z, lmax.z] {
@@ -845,6 +878,91 @@ impl CommandBus {
                     .unwrap_or(Mat4::IDENTITY);
                 serde_json::to_value(tc.sample_world(global, x, z)).map_err(|e| e.to_string())
             }
+            EngineQuery::PcgInspect { entity } => {
+                let pid = match entity {
+                    Some(id) => id,
+                    None => state
+                        .world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .find(|&id| {
+                            state
+                                .world
+                                .hecs_entity(id)
+                                .map(|e| state.world.ecs.get::<&PcgWorldComp>(e).is_ok())
+                                .unwrap_or(false)
+                        })
+                        .ok_or_else(|| "No PcgWorldComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(pid)
+                    .ok_or_else(|| format!("Entity {} not found", pid.0))?;
+                let pcg = state
+                    .world
+                    .ecs
+                    .get::<&PcgWorldComp>(e)
+                    .map_err(|_| format!("Entity {} has no PcgWorldComp", pid.0))?;
+                let plan = engine_pcg::compile_world_recipe(&pcg.recipe);
+                serde_json::to_value(engine_pcg::inspect_compiled_plan(&plan))
+                    .map_err(|e| e.to_string())
+            }
+            EngineQuery::ChemistryInspect { entity } => {
+                let cid = match entity {
+                    Some(id) => id,
+                    None => find_chemistry_entity(&state.world)
+                        .ok_or_else(|| "No EnvironmentFieldComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let ef = state
+                    .world
+                    .ecs
+                    .get::<&EnvironmentFieldComp>(e)
+                    .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                serde_json::to_value(ef.inspect_snapshot()).map_err(|e| e.to_string())
+            }
+            EngineQuery::ChemistrySample { entity, x, z } => {
+                if !x.is_finite() || !z.is_finite() {
+                    return Err("ChemistrySample coordinates x and z must be finite".to_string());
+                }
+                let cid = match entity {
+                    Some(id) => id,
+                    None => find_chemistry_entity(&state.world)
+                        .ok_or_else(|| "No EnvironmentFieldComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let ef = state
+                    .world
+                    .ecs
+                    .get::<&EnvironmentFieldComp>(e)
+                    .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                let sample = if let Some(ref g) = ef.runtime_grid {
+                    g.sample_world(x, z)
+                } else {
+                    let mut tmp = (*ef).clone();
+                    tmp.ensure_grid().sample_world(x, z)
+                };
+                serde_json::to_value(sample).map_err(|e| e.to_string())
+            }
+            EngineQuery::DestructInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let dv = state
+                    .world
+                    .ecs
+                    .get::<&DestructibleVoxelComp>(e)
+                    .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+                serde_json::to_value(dv.inspect_snapshot()).map_err(|e| e.to_string())
+            }
             EngineQuery::ScriptLogs { .. } => Ok(serde_json::json!([])),
         }
     }
@@ -969,6 +1087,7 @@ fn apply_single_command(
                 || patch.particle_volume.is_some()
                 || patch.cloth.is_some()
                 || patch.terrain.is_some()
+                || patch.destructible_voxel.is_some()
                 || patch.anim.is_some()
                 || patch.mpm_body.is_some()
                 || patch.force_field.is_some()
@@ -1375,6 +1494,316 @@ fn apply_single_command(
                 });
             Ok((DirtyFlags::NONE, None, false))
         }
+        EngineCommand::PcgCompileWorld {
+            recipe,
+            seed_chemistry,
+            replace_world,
+        } => {
+            let clean = recipe.sanitized();
+            let plan = engine_pcg::compile_world_recipe(&clean);
+            if replace_world {
+                let mut new_world = GameWorld::new(engine_ecs::world::SceneMeta {
+                    name: clean.name.clone(),
+                    default_res: 0.12,
+                    default_palette: Some("Endesga-32".into()),
+                    background: [0.16, 0.25, 0.40],
+                });
+                let _ = new_world.spawn_blueprint(EntityBlueprint {
+                    name: "PcgController".into(),
+                    tags: vec!["pcg".into()],
+                    pcg_world: Some(PcgWorldComp {
+                        recipe: clean,
+                        auto_compile_on_load: false,
+                        last_compiled_hash: plan.recipe_hash,
+                    }),
+                    ..Default::default()
+                });
+                let rec = spawn_compiled_world_plan(&mut new_world, &plan, seed_chemistry);
+                new_world.spawn_blueprint(EntityBlueprint {
+                    name: "SunLight".into(),
+                    tags: vec!["light".into(), "sun".into()],
+                    transform: engine_ecs::components::Transform {
+                        pos: [6.0, 9.0, 4.5],
+                        rot_deg: [-44.0, 36.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    directional_light: Some(engine_ecs::components::DirectionalLightComp::default()),
+                    ..Default::default()
+                });
+                new_world.spawn_blueprint(EntityBlueprint {
+                    name: "MainCamera".into(),
+                    tags: vec!["camera".into(), "main".into()],
+                    transform: engine_ecs::components::Transform {
+                        pos: [10.8, 9.8, 11.4],
+                        rot_deg: [-35.0, 43.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    camera: Some(engine_ecs::components::CameraComp {
+                        projection: engine_core::camera::ProjectionMode::Orthographic,
+                        fov_y_deg: 40.0,
+                        ortho_half_height: 6.5,
+                        near: 0.1,
+                        far: 140.0,
+                        focus_distance: 16.0,
+                        is_primary: true,
+                    }),
+                    ..Default::default()
+                });
+                new_world.rebuild_children_and_transforms();
+                state.world = new_world;
+                Ok((
+                    DirtyFlags::REBAKE_SDF | DirtyFlags::FRAME_CAMERA,
+                    Some(rec.terrain_id),
+                    true,
+                ))
+            } else {
+                let rec = spawn_compiled_world_plan(&mut state.world, &plan, seed_chemistry);
+                Ok((DirtyFlags::REBAKE_SDF, Some(rec.terrain_id), true))
+            }
+        }
+        EngineCommand::ChemistryInject {
+            entity,
+            pos_xz,
+            radius,
+            element,
+            strength,
+            edit_persistent,
+        } => {
+            if !pos_xz[0].is_finite()
+                || !pos_xz[1].is_finite()
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !strength.is_finite()
+                || strength <= 0.0
+            {
+                return Err(
+                    "Invalid ChemistryInject parameters (pos_xz finite, radius > 0, strength > 0)"
+                        .to_string(),
+                );
+            }
+            if edit_persistent {
+                let cid = match entity {
+                    Some(id) => id,
+                    None => find_chemistry_entity(&state.world)
+                        .ok_or_else(|| "No EnvironmentFieldComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                {
+                    let mut ef = state
+                        .world
+                        .ecs
+                        .get::<&mut EnvironmentFieldComp>(e)
+                        .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                    let grid = ef.ensure_grid();
+                    grid.inject(pos_xz[0], pos_xz[1], radius, element, strength);
+                    ef.commit_overrides_from_grid();
+                    ef.dirty_texture = true;
+                }
+                Ok((DirtyFlags::TRANSFORMS, Some(cid), true))
+            } else {
+                state
+                    .pending_runtime_hooks
+                    .push(RuntimeHook::ChemistryInject {
+                        entity,
+                        pos_xz,
+                        radius,
+                        element,
+                        strength,
+                    });
+                Ok((DirtyFlags::NONE, entity, false))
+            }
+        }
+        EngineCommand::ChemistryStep {
+            steps,
+            dt,
+            edit_persistent,
+        } => {
+            if steps == 0 || steps > 2000 {
+                return Err(format!("ChemistryStep steps must be in 1..=2000 (got {steps})"));
+            }
+            if let Some(d) = dt {
+                if !d.is_finite() || d <= 0.0 || d > 1.0 {
+                    return Err(format!("ChemistryStep dt must be finite in (0, 1] (got {d})"));
+                }
+            }
+            if edit_persistent {
+                let cid = find_chemistry_entity(&state.world)
+                    .ok_or_else(|| "No EnvironmentFieldComp entity in scene".to_string())?;
+                let e = state
+                    .world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| format!("Entity {} not found", cid.0))?;
+                let step_dt = dt.unwrap_or(1.0 / 30.0);
+                {
+                    let mut ef = state
+                        .world
+                        .ecs
+                        .get::<&mut EnvironmentFieldComp>(e)
+                        .map_err(|_| format!("Entity {} has no EnvironmentFieldComp", cid.0))?;
+                    let grid = ef.ensure_grid();
+                    for _ in 0..steps {
+                        let _ = step_environment_field(grid, step_dt);
+                    }
+                    ef.commit_overrides_from_grid();
+                    ef.dirty_texture = true;
+                }
+                Ok((DirtyFlags::TRANSFORMS, Some(cid), true))
+            } else {
+                state
+                    .pending_runtime_hooks
+                    .push(RuntimeHook::ChemistryStep { steps, dt });
+                Ok((DirtyFlags::NONE, None, false))
+            }
+        }
+        EngineCommand::DestructCarve {
+            entity,
+            world_center,
+            radius,
+            power,
+        } => {
+            if !world_center.iter().all(|v| v.is_finite())
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !power.is_finite()
+                || power <= 0.0
+            {
+                return Err(
+                    "Invalid DestructCarve parameters (finite center, radius > 0, power > 0)"
+                        .to_string(),
+                );
+            }
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let global = state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+                global.inverse()
+            } else {
+                Mat4::IDENTITY
+            };
+            let local_c = inv.transform_point3(Vec3::from(world_center));
+            let avg_scale = ((global.x_axis.truncate().length()
+                + global.y_axis.truncate().length()
+                + global.z_axis.truncate().length())
+                / 3.0)
+                .max(1e-3);
+            let local_r = radius / avg_scale;
+            {
+                let mut dv = state
+                    .world
+                    .ecs
+                    .get::<&mut DestructibleVoxelComp>(e)
+                    .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+                let _ = dv.carve_sphere(local_c, local_r, power);
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::DestructBlast {
+            entity,
+            world_center,
+            radius,
+            power,
+            edit_persistent,
+        } => {
+            if !world_center.iter().all(|v| v.is_finite())
+                || !radius.is_finite()
+                || radius <= 0.0
+                || !power.is_finite()
+                || power <= 0.0
+            {
+                return Err(
+                    "Invalid DestructBlast parameters (finite center, radius > 0, power > 0)"
+                        .to_string(),
+                );
+            }
+            if edit_persistent {
+                let targets: Vec<EntityId> = match entity {
+                    Some(id) => vec![id],
+                    None => state
+                        .world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            state.world.is_effective_active(id)
+                                && state
+                                    .world
+                                    .hecs_entity(id)
+                                    .map(|e| {
+                                        state.world.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
+                                    })
+                                    .unwrap_or(false)
+                        })
+                        .collect(),
+                };
+                if targets.is_empty() {
+                    return Err("No active DestructibleVoxelComp entity found".to_string());
+                }
+                let mut affected = None;
+                for tid in targets {
+                    let Some(e) = state.world.hecs_entity(tid) else {
+                        continue;
+                    };
+                    let global = state
+                        .world
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0)
+                        .unwrap_or(Mat4::IDENTITY);
+                    let inv = if global.is_finite() && global.determinant().abs() > 1e-8 {
+                        global.inverse()
+                    } else {
+                        Mat4::IDENTITY
+                    };
+                    let local_c = inv.transform_point3(Vec3::from(world_center));
+                    let avg_scale = ((global.x_axis.truncate().length()
+                        + global.y_axis.truncate().length()
+                        + global.z_axis.truncate().length())
+                        / 3.0)
+                        .max(1e-3);
+                    let local_r = radius / avg_scale;
+                    if let Ok(mut dv) = state.world.ecs.get::<&mut DestructibleVoxelComp>(e) {
+                        let res = dv.carve_sphere(local_c, local_r, power);
+                        if res.removed_count > 0 {
+                            affected = Some(tid);
+                        }
+                    }
+                }
+                Ok((DirtyFlags::REBAKE_SDF, affected.or(entity), true))
+            } else {
+                state.pending_runtime_hooks.push(RuntimeHook::DestructBlast {
+                    entity,
+                    world_center,
+                    radius,
+                    power,
+                });
+                Ok((DirtyFlags::NONE, entity, false))
+            }
+        }
+        EngineCommand::DestructReset { entity } => {
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut dv = state
+                    .world
+                    .ecs
+                    .get::<&mut DestructibleVoxelComp>(e)
+                    .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+                dv.reset_damage();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
@@ -1411,6 +1840,10 @@ fn is_pure_light_or_camera_leaf(world: &GameWorld, id: EntityId) -> bool {
                 || world
                     .ecs
                     .get::<&engine_ecs::components::TerrainComp>(e)
+                    .is_ok()
+                || world
+                    .ecs
+                    .get::<&engine_ecs::components::DestructibleVoxelComp>(e)
                     .is_ok()
                 || world
                     .ecs
@@ -1475,6 +1908,12 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit BoneSocket on #{}", id.0)
             } else if patch.terrain.is_some() {
                 format!("Edit Terrain on #{}", id.0)
+            } else if patch.pcg_world.is_some() {
+                format!("Edit PcgWorld on #{}", id.0)
+            } else if patch.environment_field.is_some() {
+                format!("Edit EnvironmentField on #{}", id.0)
+            } else if patch.destructible_voxel.is_some() {
+                format!("Edit DestructibleVoxel on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -1546,11 +1985,44 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::TerrainAddTrail { channel, .. } => {
             format!("Terrain Trail {channel:?}")
         }
+        EngineCommand::PcgCompileWorld { recipe, .. } => {
+            format!("PCG Compile '{}' (seed={})", recipe.name, recipe.seed)
+        }
+        EngineCommand::ChemistryInject { element, .. } => {
+            format!("Chemistry Inject {element:?}")
+        }
+        EngineCommand::ChemistryStep { steps, .. } => {
+            format!("Chemistry Step ({steps}x)")
+        }
+        EngineCommand::DestructCarve { entity, .. } => {
+            format!("Destruct Carve #{}", entity.0)
+        }
+        EngineCommand::DestructBlast { entity, .. } => match entity {
+            Some(id) => format!("Destruct Blast #{}", id.0),
+            None => "Destruct Blast (Area)".to_string(),
+        },
+        EngineCommand::DestructReset { entity } => {
+            format!("Destruct Reset #{}", entity.0)
+        }
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),
         EngineCommand::Rollback { name } => format!("Rollback '{name}'"),
     }
+}
+
+fn find_chemistry_entity(world: &GameWorld) -> Option<EntityId> {
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        if let Some(e) = world.hecs_entity(id) {
+            if world.ecs.get::<&EnvironmentFieldComp>(e).is_ok() {
+                return Some(id);
+            }
+        }
+    }
+    None
 }
 
 fn find_terrain_entity_at(world: &GameWorld, world_x: f32, world_z: f32) -> Option<EntityId> {
@@ -2188,5 +2660,118 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn living_world_commands_undo_redo_queries_and_voxel_bounds() {
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+
+        // 1. PcgCompileWorld -> spawns terrain, chemistry, and destructibles with Undo support
+        let recipe = engine_pcg::PcgWorldRecipe::living_valley_default();
+        bus.execute(
+            &mut state,
+            CommandSource::Cli,
+            EngineCommand::PcgCompileWorld {
+                recipe,
+                seed_chemistry: true,
+                replace_world: true,
+            },
+            None,
+        )
+        .expect("pcg compile");
+
+        let pcg_q = bus
+            .query_cpu(&state, EngineQuery::PcgInspect { entity: None })
+            .expect("pcg inspect");
+        assert!(pcg_q["seed"].as_u64().is_some());
+
+        let chem_q = bus
+            .query_cpu(&state, EngineQuery::ChemistryInspect { entity: None })
+            .expect("chem inspect");
+        assert!(chem_q["grid_x"].as_u64().unwrap_or(0) >= 8);
+
+        // 2. Edit-persistent chemistry inject & step + sample
+        bus.execute(
+            &mut state,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [0.0, 0.0],
+                radius: 2.0,
+                element: engine_chemistry::ElementKind::Fire,
+                strength: 1.0,
+                edit_persistent: true,
+            },
+            None,
+        )
+        .expect("chem inject edit");
+        let sample = bus
+            .query_cpu(
+                &state,
+                EngineQuery::ChemistrySample {
+                    entity: None,
+                    x: 0.0,
+                    z: 0.0,
+                },
+            )
+            .expect("chem sample");
+        assert!(sample["cell"]["temperature"].as_f64().unwrap_or(0.0) > 100.0);
+
+        // 3. Destruct carve + undo + reset
+        let tower_id = state
+            .world
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name.contains("Watchtower") || e.name.contains("Tower"))
+            .expect("Watchtower")
+            .id;
+        let before_solids = bus
+            .query_cpu(&state, EngineQuery::DestructInspect { entity: tower_id })
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        let tower_pos = state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(state.world.hecs_entity(tower_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+        bus.execute(
+            &mut state,
+            CommandSource::Cli,
+            EngineCommand::DestructCarve {
+                entity: tower_id,
+                world_center: [tower_pos.x, tower_pos.y + 0.5, tower_pos.z],
+                radius: 0.9,
+                power: 8.0,
+            },
+            None,
+        )
+        .expect("destruct carve");
+        let after_solids = bus
+            .query_cpu(&state, EngineQuery::DestructInspect { entity: tower_id })
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert!(after_solids < before_solids);
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .expect("undo carve");
+        let undone_solids = bus
+            .query_cpu(&state, EngineQuery::DestructInspect { entity: tower_id })
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(undone_solids, before_solids);
+
+        // 4. Schema targets for pcg / chemistry / destruct
+        for t in ["pcg", "chemistry", "destruct"] {
+            let s = bus
+                .query_cpu(&state, EngineQuery::SchemaDump { target: t.into() })
+                .unwrap();
+            assert!(s.is_object(), "schema target '{t}' must return JSON object");
+        }
     }
 }

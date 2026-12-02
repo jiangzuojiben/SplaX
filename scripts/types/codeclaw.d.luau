@@ -138,6 +138,51 @@ export type TerrainApi = {
     add_trail: (x: number, z: number, channel: ("print" | "press" | "ripple")?, radius: number?, strength: number?) -> (),
 }
 
+export type ChemCell = {
+    temperature: number,
+    moisture: number,
+    fuel: number,
+    burn: number,
+    char_ash: number,
+    charge: number,
+    oil: number,
+    frost: number,
+}
+
+export type ChemSample = {
+    in_bounds: boolean,
+    pos_xz: { number },
+    cell: ChemCell,
+    updraft_y: number,
+    wind_xz: { number },
+    active_status_tags: { string },
+}
+
+export type ChemApi = {
+    sample: (x: number, z: number) -> ChemSample?,
+    get_temp: (x: number, z: number) -> number?,
+    get_moisture: (x: number, z: number) -> number,
+    get_burn: (x: number, z: number) -> number,
+    get_frost: (x: number, z: number) -> number,
+    get_charge: (x: number, z: number) -> number,
+    inject: (x: number, z: number, element: string, radius: number?, strength: number?) -> (),
+    inject_fire: (x: number, z: number, radius: number?, strength: number?) -> (),
+    inject_water: (x: number, z: number, radius: number?, strength: number?) -> (),
+    inject_oil: (x: number, z: number, radius: number?, strength: number?) -> (),
+    inject_frost: (x: number, z: number, radius: number?, strength: number?) -> (),
+    inject_electricity: (x: number, z: number, radius: number?, strength: number?) -> (),
+}
+
+export type DestructApi = {
+    get_integrity: (entity_id: number) -> number?,
+    remaining_voxels: (entity_id: number) -> number?,
+    blast: (pos: Vec3, radius: number, power: number?, entity_id: number?) -> (),
+}
+
+export type PcgApi = {
+    get_seed: () -> number?,
+}
+
 export type ScriptContext = {
     owner: number,
     target: number?,
@@ -149,6 +194,9 @@ export type ScriptContext = {
     gas: GasApi,
     anim: AnimApi,
     terrain: TerrainApi,
+    chem: ChemApi,
+    destruct: DestructApi,
+    pcg: PcgApi,
     input: InputApi,
     log: (msg: string) -> (),
     warn: (msg: string) -> (),

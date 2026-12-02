@@ -1019,14 +1019,31 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-chemistry"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-gas",
+ "engine-terrain",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-command"
 version = "0.2.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
+ "engine-chemistry",
  "engine-core",
+ "engine-destruct",
  "engine-ecs",
  "engine-gas",
+ "engine-pcg",
  "engine-scene",
  "engine-splat",
  "engine-terrain",
@@ -1048,12 +1065,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-destruct"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-splat",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-ecs"
 version = "0.2.0"
 dependencies = [
  "engine-anim",
+ "engine-chemistry",
  "engine-core",
+ "engine-destruct",
  "engine-gas",
+ "engine-pcg",
  "engine-splat",
  "engine-terrain",
  "glam",
@@ -1113,6 +1146,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-pcg"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-splat",
+ "engine-terrain",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-physics-mpm"
 version = "0.2.0"
 dependencies = [
@@ -1158,11 +1205,14 @@ dependencies = [
  "crossbeam-channel",
  "engine-anim",
  "engine-assets",
+ "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-destruct",
  "engine-ecs",
  "engine-gas",
  "engine-gpu",
+ "engine-pcg",
  "engine-physics-mpm",
  "engine-render",
  "engine-scene",
@@ -1184,9 +1234,12 @@ version = "0.2.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
+ "engine-chemistry",
  "engine-core",
+ "engine-destruct",
  "engine-ecs",
  "engine-gas",
+ "engine-pcg",
  "engine-splat",
  "engine-terrain",
  "glam",
@@ -1201,9 +1254,12 @@ name = "engine-script"
 version = "0.2.0"
 dependencies = [
  "engine-anim",
+ "engine-chemistry",
  "engine-core",
+ "engine-destruct",
  "engine-ecs",
  "engine-gas",
+ "engine-pcg",
  "engine-terrain",
  "glam",
  "mlua",

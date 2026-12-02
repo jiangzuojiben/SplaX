@@ -1,9 +1,11 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
 use engine_anim::{AnimInspectSnapshot, AnimParamValue, BoneMask, LayerBlendMode};
+use engine_chemistry::{ChemSample, ElementKind};
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, Name, ParticleVolumeComp,
-    PixelMaterialComp, ProceduralAnimComp, ScriptValue, SkeletonComp, Tags, TerrainComp, Transform,
+    AbilitySystemComp, AnimPlayerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
+    GlobalTransform, Name, ParticleVolumeComp, PcgWorldComp, PixelMaterialComp, ProceduralAnimComp,
+    ScriptValue, SkeletonComp, Tags, TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{
@@ -27,6 +29,9 @@ pub struct FrameBridge {
     pub ascs: HashMap<EntityId, AbilitySystemComp>,
     pub anim_snapshots: HashMap<EntityId, AnimInspectSnapshot>,
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
+    pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
+    pub destruct_snapshots: HashMap<EntityId, (f32, usize)>,
+    pub pcg_seed: Option<u32>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
     pub dt: f32,
@@ -51,6 +56,9 @@ impl FrameBridge {
         let mut ascs = HashMap::new();
         let mut anim_snapshots = HashMap::new();
         let mut terrains = Vec::new();
+        let mut chem_fields = Vec::new();
+        let mut destruct_snapshots = HashMap::new();
+        let mut pcg_seed = None;
 
         for &id in world.entity_ids() {
             let Some(e) = world.hecs_entity(id) else {
@@ -91,6 +99,18 @@ impl FrameBridge {
                         .unwrap_or(Mat4::IDENTITY);
                     terrains.push((id, global, (*tc).clone()));
                 }
+                if let Ok(ef) = world.ecs.get::<&EnvironmentFieldComp>(e) {
+                    chem_fields.push((id, (*ef).clone()));
+                }
+                if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
+                    let vol = dv.volume_cow();
+                    destruct_snapshots.insert(id, (dv.integrity(), vol.solid_count()));
+                }
+                if pcg_seed.is_none() {
+                    if let Ok(pcg) = world.ecs.get::<&PcgWorldComp>(e) {
+                        pcg_seed = Some(pcg.recipe.seed);
+                    }
+                }
             }
         }
 
@@ -103,6 +123,9 @@ impl FrameBridge {
             ascs,
             anim_snapshots,
             terrains,
+            chem_fields,
+            destruct_snapshots,
+            pcg_seed,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
             dt,
@@ -158,6 +181,27 @@ impl FrameBridge {
             let sy = global.y_axis.truncate().length().max(1e-3);
             let sz = global.z_axis.truncate().length().max(1e-3);
             tc.stamp_crater_local(lp.x, lp.z, radius / ((sx + sz) * 0.5), depth / sy);
+        }
+    }
+
+    pub fn sample_chem_at(&mut self, wx: f32, wz: f32) -> Option<ChemSample> {
+        if !wx.is_finite() || !wz.is_finite() {
+            return None;
+        }
+        let (_, ef) = self.chem_fields.first_mut()?;
+        Some(ef.ensure_grid().sample_world(wx, wz))
+    }
+
+    pub fn inject_chem_snapshot(
+        &mut self,
+        wx: f32,
+        wz: f32,
+        radius: f32,
+        element: ElementKind,
+        strength: f32,
+    ) {
+        if let Some((_, ef)) = self.chem_fields.first_mut() {
+            ef.ensure_grid().inject(wx, wz, radius, element, strength);
         }
     }
 }
@@ -1371,6 +1415,191 @@ pub fn build_script_context(
         )?,
     )?;
     ctx.set("terrain", terrain_api)?;
+
+    // ── ctx.chem (Persistent Environment Field & Elemental Chemistry API) ──
+    let chem_api = lua.create_table()?;
+    let parse_elem = |s: &str| -> ElementKind {
+        match s.to_ascii_lowercase().as_str() {
+            "fire" | "heat" | "burn" => ElementKind::Fire,
+            "water" | "rain" | "wet" => ElementKind::Water,
+            "oil" | "sludge" => ElementKind::Oil,
+            "frost" | "ice" | "cold" => ElementKind::Frost,
+            "electricity" | "electric" | "lightning" | "shock" => ElementKind::Electricity,
+            "wind" => ElementKind::Wind,
+            "fuel" | "grass" => ElementKind::Fuel,
+            "extinguish" | "douse" => ElementKind::Extinguish,
+            _ => ElementKind::Fire,
+        }
+    };
+    chem_api.set(
+        "sample",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Value> {
+            let s_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z));
+            match s_opt {
+                Some(s) => lua.to_value(&s),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    chem_api.set(
+        "get_temp",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<Option<f32>> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z).map(|s| s.cell.temperature)))
+        })?,
+    )?;
+    chem_api.set(
+        "get_moisture",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z).map(|s| s.cell.moisture))
+                .unwrap_or(0.0))
+        })?,
+    )?;
+    chem_api.set(
+        "get_burn",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z).map(|s| s.cell.burn))
+                .unwrap_or(0.0))
+        })?,
+    )?;
+    chem_api.set(
+        "get_frost",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z).map(|s| s.cell.frost))
+                .unwrap_or(0.0))
+        })?,
+    )?;
+    chem_api.set(
+        "get_charge",
+        lua.create_function(|lua, (x, z): (f32, f32)| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow_mut().sample_chem_at(x, z).map(|s| s.cell.charge))
+                .unwrap_or(0.0))
+        })?,
+    )?;
+    chem_api.set(
+        "inject",
+        lua.create_function(
+            move |lua, (x, z, element_str, radius_opt, strength_opt): (f32, f32, String, Option<f32>, Option<f32>)| {
+                let r = radius_opt.unwrap_or(1.0);
+                let s = strength_opt.unwrap_or(1.0);
+                if !x.is_finite() || !z.is_finite() || !r.is_finite() || r <= 0.0 || !s.is_finite() || s <= 0.0 {
+                    return Ok(());
+                }
+                let elem = parse_elem(&element_str);
+                let rc = r.clamp(0.05, 16.0);
+                let sc = s.clamp(0.05, 4.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.inject_chem_snapshot(x, z, rc, elem, sc);
+                    br.commands.push(ScriptCommand::ChemInject {
+                        x,
+                        z,
+                        radius: rc,
+                        element: elem,
+                        strength: sc,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    for (fn_name, elem) in [
+        ("inject_fire", ElementKind::Fire),
+        ("inject_water", ElementKind::Water),
+        ("inject_oil", ElementKind::Oil),
+        ("inject_frost", ElementKind::Frost),
+        ("inject_electricity", ElementKind::Electricity),
+    ] {
+        chem_api.set(
+            fn_name,
+            lua.create_function(move |lua, (x, z, radius_opt, strength_opt): (f32, f32, Option<f32>, Option<f32>)| {
+                let r = radius_opt.unwrap_or(1.2);
+                let s = strength_opt.unwrap_or(1.0);
+                if !x.is_finite() || !z.is_finite() || !r.is_finite() || r <= 0.0 || !s.is_finite() || s <= 0.0 {
+                    return Ok(());
+                }
+                let rc = r.clamp(0.05, 16.0);
+                let sc = s.clamp(0.05, 4.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.inject_chem_snapshot(x, z, rc, elem, sc);
+                    br.commands.push(ScriptCommand::ChemInject {
+                        x,
+                        z,
+                        radius: rc,
+                        element: elem,
+                        strength: sc,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+    ctx.set("chem", chem_api)?;
+
+    // ── ctx.destruct (Destructible Voxel & Teardown Debris API) ──
+    let destruct_api = lua.create_table()?;
+    destruct_api.set(
+        "get_integrity",
+        lua.create_function(|lua, entity_id: u64| -> LuaResult<Option<f32>> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().destruct_snapshots.get(&EntityId(entity_id)).map(|v| v.0)))
+        })?,
+    )?;
+    destruct_api.set(
+        "remaining_voxels",
+        lua.create_function(|lua, entity_id: u64| -> LuaResult<Option<usize>> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().destruct_snapshots.get(&EntityId(entity_id)).map(|v| v.1)))
+        })?,
+    )?;
+    destruct_api.set(
+        "blast",
+        lua.create_function(|lua, (pos_tbl, radius, power_opt, entity_opt): (Table, f32, Option<f32>, Option<u64>)| {
+            let x: f32 = pos_tbl.get(1).or_else(|_| pos_tbl.get("x")).unwrap_or(0.0);
+            let y: f32 = pos_tbl.get(2).or_else(|_| pos_tbl.get("y")).unwrap_or(0.0);
+            let z: f32 = pos_tbl.get(3).or_else(|_| pos_tbl.get("z")).unwrap_or(0.0);
+            let power = power_opt.unwrap_or(5.0);
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() || !radius.is_finite() || radius <= 0.0 || !power.is_finite() || power <= 0.0 {
+                return Ok(());
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::DestructBlast {
+                    entity: entity_opt.map(EntityId),
+                    pos: [x, y, z],
+                    radius: radius.clamp(0.1, 12.0),
+                    power: power.clamp(0.1, 40.0),
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("destruct", destruct_api)?;
+
+    // ── ctx.pcg ──
+    let pcg_api = lua.create_table()?;
+    pcg_api.set(
+        "get_seed",
+        lua.create_function(|lua, ()| -> LuaResult<Option<u32>> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().pcg_seed))
+        })?,
+    )?;
+    ctx.set("pcg", pcg_api)?;
 
     // ── ctx.input ──
     let input_api = lua.create_table()?;

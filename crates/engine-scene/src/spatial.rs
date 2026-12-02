@@ -1,5 +1,5 @@
 use crate::scene_doc::collect_world_solids;
-use engine_ecs::components::{EntityId, GlobalTransform, Name, TerrainComp};
+use engine_ecs::components::{DestructibleVoxelComp, EntityId, GlobalTransform, Name, TerrainComp};
 use engine_ecs::world::GameWorld;
 use engine_splat::sdf::{CsgOp, smooth_min, smooth_sub, world_to_local};
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint};
@@ -271,6 +271,66 @@ pub fn raycast_world_sdf(
                     distance: thit.distance,
                     position: thit.position,
                     normal: thit.normal,
+                    entity_id: Some(id),
+                    entity_name: name,
+                });
+            }
+        }
+    }
+
+    // 3. Exact 3D DDA raycast against active DestructibleVoxelComp entities
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) else {
+            continue;
+        };
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        if !global.is_finite() || global.determinant().abs() <= 1e-8 {
+            continue;
+        }
+        let inv = global.inverse();
+        let lo = inv.transform_point3(origin);
+        let ld_unnorm = inv.transform_vector3(dir);
+        let scale_f = ld_unnorm.length();
+        if !scale_f.is_finite() || scale_f < 1e-6 {
+            continue;
+        }
+        let ld = ld_unnorm / scale_f;
+        let vol = dv.volume_cow();
+        if let Some(vhit) = vol.raycast_local(lo, ld, limit * scale_f) {
+            let wp = global.transform_point3(Vec3::from(vhit.position));
+            let dist = wp.distance(origin);
+            if dist <= limit {
+                let wn0 = inv
+                    .transpose()
+                    .transform_vector3(Vec3::from(vhit.normal))
+                    .normalize_or_zero();
+                let wn = if wn0.is_finite() && wn0.length_squared() > 0.25 {
+                    wn0
+                } else {
+                    Vec3::Y
+                };
+                limit = dist;
+                let name = world
+                    .ecs
+                    .get::<&Name>(e)
+                    .ok()
+                    .map(|nm| nm.0.clone())
+                    .or_else(|| Some(format!("Voxel_{}", id.0)));
+                best_hit = Some(RaycastHit {
+                    hit: true,
+                    distance: dist,
+                    position: wp.to_array(),
+                    normal: wn.to_array(),
                     entity_id: Some(id),
                     entity_name: name,
                 });

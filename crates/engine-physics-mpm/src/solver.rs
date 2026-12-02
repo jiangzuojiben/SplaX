@@ -7,7 +7,9 @@ use engine_assets::asset_server::AssetServer;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
-use engine_scene::scene_doc::{SkinnedSplatBinding, TerrainTrailBinding};
+use engine_scene::scene_doc::{
+    ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding,
+};
 use engine_splat::types::WorldBuffer;
 use glam::Mat4;
 use serde::{Deserialize, Serialize};
@@ -433,6 +435,14 @@ impl MpmSolver {
         self.rest_data
             .as_ref()
             .map(|d| d.terrain_trail_bindings.as_slice())
+            .unwrap_or(&[])
+    }
+
+    /// Persistent `ChemistrySurface` bindings for static `TerrainComp` and `DestructibleVoxelComp` entities.
+    pub fn chemistry_surface_bindings(&self) -> &[ChemistrySurfaceBinding] {
+        self.rest_data
+            .as_ref()
+            .map(|d| d.chemistry_surface_bindings.as_slice())
             .unwrap_or(&[])
     }
 

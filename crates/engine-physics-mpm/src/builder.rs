@@ -4,9 +4,9 @@ use engine_ecs::components::*;
 use engine_ecs::world::GameWorld;
 pub use engine_scene::scene_doc::preset_mpm_playground;
 use engine_scene::scene_doc::{
-    SkinnedSplatBinding, TerrainTrailBinding, apply_pixel_material_to_external_splat,
-    build_entity_material_gpu, collect_world_solids, resolve_entity_local_asset,
-    resolve_entity_terrain_chunks,
+    ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding,
+    apply_pixel_material_to_external_splat, build_entity_material_gpu, collect_world_solids,
+    resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
 };
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::types::{
@@ -261,6 +261,7 @@ pub struct MpmBuildOutput {
     pub skinned_entity_ids: HashSet<EntityId>,
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
+    pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
     pub terrain_field: Option<MpmTerrainField>,
     /// Start index of tail-packed `TerrainComp` splats (all MPM particles strictly precede this offset,
     /// enabling runtime Play-mode terrain craters without shifting any MPM particle `splat_idx`!).
@@ -363,12 +364,15 @@ pub fn build_mpm_world_with_assets(
     let mut skinned_entity_ids: HashSet<EntityId> = HashSet::new();
     let mut skinned_bindings: Vec<SkinnedSplatBinding> = Vec::new();
     let mut terrain_trail_bindings: Vec<TerrainTrailBinding> = Vec::new();
+    let mut chemistry_surface_bindings: Vec<ChemistrySurfaceBinding> = Vec::new();
     let mut terrain_field: Option<MpmTerrainField> = None;
 
     let mut mpm_sdf_entities: Vec<(EntityId, ProceduralSdfComp, MpmBodyComp)> = Vec::new();
     let mut mpm_emitter_entities: Vec<(EntityId, ParticleVolumeComp, MpmBodyComp)> = Vec::new();
     let mut mpm_external_entities: Vec<(EntityId, MpmBodyComp)> = Vec::new();
+    let mut mpm_voxel_entities: Vec<(EntityId, MpmBodyComp)> = Vec::new();
     let mut terrain_entities: Vec<EntityId> = Vec::new();
+    let mut static_voxel_entities: Vec<EntityId> = Vec::new();
 
     for &id in world.entity_ids() {
         if !world.is_effective_active(id) {
@@ -406,7 +410,9 @@ pub fn build_mpm_world_with_assets(
 
         if let Ok(mpm) = world.ecs.get::<&MpmBodyComp>(e) {
             let mpm_c = (*mpm).clone();
-            if world.ecs.get::<&SplatAssetRefComp>(e).is_ok() {
+            if world.ecs.get::<&DestructibleVoxelComp>(e).is_ok() {
+                mpm_voxel_entities.push((id, mpm_c));
+            } else if world.ecs.get::<&SplatAssetRefComp>(e).is_ok() {
                 mpm_external_entities.push((id, mpm_c));
             } else if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
                 mpm_sdf_entities.push((id, (*sdf).clone(), mpm_c));
@@ -416,10 +422,14 @@ pub fn build_mpm_world_with_assets(
             continue;
         }
 
-        // Defer static heightfield TerrainComp to Step 7 (tail of `splats`) so runtime Play-mode
-        // craters can grow/shrink cliff splats without shifting any MPM particle `splat_idx`!
+        // Defer static heightfield TerrainComp & static DestructibleVoxelComp to Step 7 (tail of `splats`)
+        // so runtime Play-mode craters & voxel carvings sit cleanly after all MPM particle `splat_idx`!
         if world.ecs.get::<&TerrainComp>(e).is_ok() {
             terrain_entities.push(id);
+            continue;
+        }
+        if world.ecs.get::<&DestructibleVoxelComp>(e).is_ok() {
+            static_voxel_entities.push(id);
             continue;
         }
 
@@ -908,7 +918,95 @@ pub fn build_mpm_world_with_assets(
         }
     }
 
-    // 7. Tail-packed static heightfield `TerrainComp` entities (strictly after all MPM particles!)
+    // 6b. Dynamic MPM DestructibleVoxelComp entities (e.g., detached Teardown DebrisIsland rigid bodies!)
+    for (id, mpm) in mpm_voxel_entities {
+        let Some(resolved) = resolve_entity_destruct_bricks(world, id, asset_server, false) else {
+            continue;
+        };
+        let inst_idx = instances.len() as u32;
+        instances.push(GpuInstance::identity_live(id.0));
+        entity_to_instance.insert(id, inst_idx);
+        mpm_entity_ids.insert(id);
+        let is_rigid = matches!(
+            mpm.material,
+            MpmMaterialKind::DynamicRigid | MpmMaterialKind::KinematicRigid
+        );
+        let body_id = if is_rigid {
+            rigid_bodies.len() as u32
+        } else {
+            0
+        };
+        let p_start = pb.pos_mass.len();
+        let vol0 = (res * res * res).max(1e-5);
+        let p_mass = (mpm.density.max(0.1) * vol0 * 90.0)
+            * if mpm.material == MpmMaterialKind::KinematicRigid {
+                8.0
+            } else {
+                1.0
+            };
+        let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+        for &aid in &resolved.brick_asset_ids {
+            if let Some(asset) = asset_server.get(aid) {
+                for ls in &asset.splats {
+                    let s = if is_identity {
+                        *ls
+                    } else {
+                        ls.transformed(resolved.model)
+                    };
+                    let splat_idx = splats.len() as u32;
+                    splats.push(s);
+                    splat_instance_ids.push(inst_idx);
+                    pb.push(splat_idx, &s, &mpm, body_id, true, false, p_mass, vol0);
+                }
+            }
+        }
+        let p_count = pb.pos_mass.len() - p_start;
+        if is_rigid && p_count > 0 {
+            let mut sum_mx = Vec3::ZERO;
+            let mut total_m = 0.0f32;
+            for pm in &pb.pos_mass[p_start..p_start + p_count] {
+                sum_mx += Vec3::new(pm[0], pm[1], pm[2]) * pm[3];
+                total_m += pm[3];
+            }
+            let com = sum_mx / total_m.max(1e-5);
+            for i in p_start..p_start + p_count {
+                let p = Vec3::new(pb.pos_mass[i][0], pb.pos_mass[i][1], pb.pos_mass[i][2]);
+                let off = p - com;
+                pb.rigid_rest_offset[i] = [off.x, off.y, off.z, f32::from_bits(body_id)];
+            }
+            let is_kin = if mpm.material == MpmMaterialKind::KinematicRigid {
+                1u32
+            } else {
+                0u32
+            };
+            rigid_bodies.push(RigidBodyGpu {
+                com_mass: [com.x, com.y, com.z, total_m],
+                vel_is_kinematic: [
+                    mpm.initial_velocity[0],
+                    mpm.initial_velocity[1],
+                    mpm.initial_velocity[2],
+                    is_kin as f32,
+                ],
+                quat: [0.0, 0.0, 0.0, 1.0],
+                osc_amp_freq: [
+                    mpm.kinematic_osc_amp[0],
+                    mpm.kinematic_osc_amp[1],
+                    mpm.kinematic_osc_amp[2],
+                    mpm.kinematic_osc_freq,
+                ],
+                rest_com_pad: [com.x, com.y, com.z, 0.0],
+                kin_vel_pad: [
+                    mpm.kinematic_vel[0],
+                    mpm.kinematic_vel[1],
+                    mpm.kinematic_vel[2],
+                    0.0,
+                ],
+                range: [p_start as u32, p_count as u32, is_kin, body_id],
+            });
+        }
+    }
+
+    // 7. Tail-packed static heightfield `TerrainComp` & `DestructibleVoxelComp` entities (strictly after all MPM particles!)
     let terrain_tail_splat_offset = splats.len() as u32;
     for id in terrain_entities {
         let Some(e) = world.hecs_entity(id) else {
@@ -952,10 +1050,54 @@ pub fn build_mpm_world_with_assets(
                     press_displacement: resolved.press_displacement,
                 });
             }
+            if splat_count > 0 {
+                chemistry_surface_bindings.push(ChemistrySurfaceBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    model: resolved.model,
+                    is_world_space: true,
+                    reactivity: 0b111,
+                });
+            }
             if terrain_field.is_none() {
                 if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
                     terrain_field = Some(extract_mpm_terrain_field(&tc, resolved.model));
                 }
+            }
+        }
+    }
+    for id in static_voxel_entities {
+        if let Some(resolved) = resolve_entity_destruct_bricks(world, id, asset_server, false) {
+            let inst_idx = instances.len() as u32;
+            instances.push(GpuInstance::identity_live(id.0));
+            entity_to_instance.insert(id, inst_idx);
+            static_rest_models.insert(id, resolved.model);
+            let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let splat_offset = splats.len() as u32;
+            for &aid in &resolved.brick_asset_ids {
+                if let Some(asset) = asset_server.get(aid) {
+                    for ls in &asset.splats {
+                        let s = if is_identity {
+                            *ls
+                        } else {
+                            ls.transformed(resolved.model)
+                        };
+                        splats.push(s);
+                        splat_instance_ids.push(inst_idx);
+                    }
+                }
+            }
+            let splat_count = (splats.len() as u32).saturating_sub(splat_offset);
+            if splat_count > 0 {
+                chemistry_surface_bindings.push(ChemistrySurfaceBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    model: resolved.model,
+                    is_world_space: true,
+                    reactivity: 0b111,
+                });
             }
         }
     }
@@ -1004,6 +1146,7 @@ pub fn build_mpm_world_with_assets(
                 .map(|e| {
                     world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
                         || world.ecs.get::<&TerrainComp>(e).is_ok()
+                        || world.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
                 })
                 .unwrap_or(false);
             if preserve_per_splat_meta {
@@ -1106,6 +1249,7 @@ pub fn build_mpm_world_with_assets(
         skinned_entity_ids,
         skinned_bindings,
         terrain_trail_bindings,
+        chemistry_surface_bindings,
         terrain_field,
         terrain_tail_splat_offset,
         materials,

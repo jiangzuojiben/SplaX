@@ -1,4 +1,5 @@
 use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
+use engine_chemistry::ElementKind;
 use engine_ecs::components::{EntityId, Transform};
 use engine_ecs::world::EntityBlueprint;
 use engine_gas::{GameplayCueEvent, GameplayEffectDef, GameplayEvent, GameplayTag};
@@ -150,6 +151,19 @@ pub enum ScriptCommand {
         radius: f32,
         strength: f32,
     },
+    ChemInject {
+        x: f32,
+        z: f32,
+        radius: f32,
+        element: ElementKind,
+        strength: f32,
+    },
+    DestructBlast {
+        entity: Option<EntityId>,
+        pos: [f32; 3],
+        radius: f32,
+        power: f32,
+    },
 }
 
 /// Aggregated side-effects returned by `LuauRuntime::step_tick` for `EngineHost` reconciliation.
@@ -161,5 +175,7 @@ pub struct ScriptStepOutput {
     pub structure_changed: bool,
     pub terrain_craters: Vec<([f32; 2], f32, f32)>,
     pub terrain_trails: Vec<([f32; 2], TrailChannel, f32, f32)>,
+    pub chem_injects: Vec<([f32; 2], f32, ElementKind, f32)>,
+    pub destruct_blasts: Vec<(Option<EntityId>, [f32; 3], f32, f32)>,
     pub logs: Vec<ScriptLogEntry>,
 }

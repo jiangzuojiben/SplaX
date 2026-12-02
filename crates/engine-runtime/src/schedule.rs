@@ -215,6 +215,26 @@ impl EngineSchedule {
                 } => host
                     .inject_play_terrain_trail(pos_xz[0], pos_xz[1], channel, radius, strength)
                     .map(Some),
+                RuntimeHook::ChemistryInject {
+                    entity,
+                    pos_xz,
+                    radius,
+                    element,
+                    strength,
+                } => host
+                    .handle_chemistry_inject(device, queue, entity, pos_xz, radius, element, strength)
+                    .map(Some),
+                RuntimeHook::ChemistryStep { steps, dt } => host
+                    .handle_chemistry_step(device, queue, steps, dt.unwrap_or(1.0 / 60.0))
+                    .map(Some),
+                RuntimeHook::DestructBlast {
+                    entity,
+                    world_center,
+                    radius,
+                    power,
+                } => host
+                    .handle_destruct_blast(device, queue, entity, world_center, radius, power)
+                    .map(Some),
             };
             match hook_res {
                 Ok(Some(msg)) => hook_status = Some(msg),

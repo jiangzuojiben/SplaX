@@ -5,11 +5,11 @@ use engine_assets::importers::ink_studio::{
 use engine_core::camera::OrbitCamera;
 use engine_core::render_settings::{AnimMode, AssetId, FootprintShape, RenderSettings};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId,
-    ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Name,
-    ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp,
-    RectLightComp, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, TerrainComp,
-    Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DestructibleVoxelComp,
+    DirectionalLightComp, EntityId, EnvironmentFieldComp, ForceFieldComp, ForceFieldKind,
+    GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, ParticleVolumeComp, PixelMaterialComp,
+    PointLightComp, ProceduralAnimComp, ProceduralSdfComp, RectLightComp, SkyLightComp,
+    SkyLightMode, SplatAssetRefComp, SpotLightComp, TerrainComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::{
@@ -624,6 +624,364 @@ pub fn resolve_entity_terrain_chunks(
     })
 }
 
+/// Per-entity GPU `ChemistrySurface` binding produced during scene/MPM assembly for
+/// `TerrainComp` and `DestructibleVoxelComp` entities so `chemistry_surface.wgsl` overlays
+/// live burn/char/frost/charge tints with 0 extra Storage Buffers on `project_splats.wgsl`.
+#[derive(Clone, Debug)]
+pub struct ChemistrySurfaceBinding {
+    pub entity_id: EntityId,
+    pub splat_offset: u32,
+    pub splat_count: u32,
+    pub model: Mat4,
+    pub is_world_space: bool,
+    /// Bitmask: bit 0 = burn/char, bit 1 = frost, bit 2 = charge
+    pub reactivity: u32,
+}
+
+/// Brick-level cached resolution output for a `DestructibleVoxelComp` entity.
+#[derive(Clone, Debug)]
+pub struct ResolvedDestructBricks {
+    pub brick_asset_ids: Vec<AssetId>,
+    pub model: Mat4,
+    pub local_bounds: (Vec3, Vec3),
+}
+
+/// Resolve a `DestructibleVoxelComp` entity into its per-`8x8x8`-brick `AssetId`s inside `AssetServer`,
+/// baking ONLY bricks whose halo content hash missed the cache (incremental O(dirty bricks) baking!).
+pub fn resolve_entity_destruct_bricks(
+    world: &GameWorld,
+    id: EntityId,
+    assets: &mut AssetServer,
+    include_inactive: bool,
+) -> Option<ResolvedDestructBricks> {
+    if !include_inactive && !world.is_effective_active(id) {
+        return None;
+    }
+    let e = world.hecs_entity(id)?;
+    let dv = world.ecs.get::<&DestructibleVoxelComp>(e).ok()?;
+    let global = world
+        .ecs
+        .get::<&GlobalTransform>(e)
+        .map(|g| g.0)
+        .unwrap_or(Mat4::IDENTITY);
+    let name = world
+        .ecs
+        .get::<&Name>(e)
+        .map(|n| n.0.clone())
+        .unwrap_or_else(|_| format!("Voxel_{}", id.0));
+
+    let vol = dv.volume_cow();
+    let [bx_n, by_n, bz_n] = vol.brick_counts();
+    let mut brick_asset_ids = Vec::with_capacity((bx_n * by_n * bz_n) as usize);
+    let scale_bits = dv.splat_scale.to_bits() as u64;
+    let outline_bits = dv.outline_group_id as u64;
+
+    for bz in 0..bz_n {
+        for by in 0..by_n {
+            for bx in 0..bx_n {
+                let bc = engine_destruct::BrickCoord::new(bx, by, bz);
+                let mut h = vol.brick_content_hash(bc);
+                h ^= scale_bits.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                h ^= outline_bits.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                let aid = assets.get_or_bake_procedural(
+                    h.max(1),
+                    format!("{name}_brick_{bx}_{by}_{bz}"),
+                    || {
+                        engine_destruct::bake_voxel_brick_splats(
+                            &vol,
+                            bc,
+                            dv.splat_scale,
+                            dv.outline_group_id,
+                        )
+                    },
+                );
+                brick_asset_ids.push(aid);
+            }
+        }
+    }
+
+    Some(ResolvedDestructBricks {
+        brick_asset_ids,
+        model: global,
+        local_bounds: vol.local_bounds(),
+    })
+}
+
+/// Receipt returned after spawning a compiled `engine_pcg::CompiledWorldPlan` into a `GameWorld`.
+#[derive(Clone, Debug)]
+pub struct CompiledSpawnReceipt {
+    pub terrain_id: EntityId,
+    pub chemistry_id: Option<EntityId>,
+    pub prop_ids: Vec<EntityId>,
+}
+
+/// Instantiate a deterministic `CompiledWorldPlan` (`engine-pcg`) into `world`,
+/// spawning its Whittaker `TerrainComp`, seeded `EnvironmentFieldComp`, and all
+/// grammar-placed destructible structures (Watchtower, WoodenBridge flush with riverbanks,
+/// StoneWall, OilBarrels, CampfireBrazier, boulders/pillars).
+pub fn spawn_compiled_world_plan(
+    world: &mut GameWorld,
+    plan: &engine_pcg::CompiledWorldPlan,
+    seed_chemistry: bool,
+) -> CompiledSpawnReceipt {
+    let terrain_id = world.spawn_blueprint(EntityBlueprint {
+        name: "PcgTerrain".into(),
+        tags: vec!["terrain".into(), "ground".into(), "pcg".into()],
+        terrain: Some(plan.terrain.clone()),
+        ..Default::default()
+    });
+
+    let chemistry_id = if seed_chemistry {
+        let mut cfg = engine_chemistry::EnvironmentFieldConfig {
+            grid_x: plan.chem_grid_x,
+            grid_z: plan.chem_grid_z,
+            cell_size: plan.chem_cell_size,
+            auto_center: true,
+            ..Default::default()
+        };
+        cfg = cfg.sanitized();
+        let mut ef = EnvironmentFieldComp::new(cfg.clone());
+        let baseline = engine_chemistry::ChemCell::ambient(cfg.ambient_temp_c);
+        for (idx, seed) in plan.chem_seeds.iter().enumerate() {
+            let cell = engine_chemistry::ChemCell {
+                temperature: seed.temperature,
+                moisture: seed.moisture,
+                fuel: seed.fuel,
+                oil: seed.oil,
+                ..baseline
+            }
+            .sanitized();
+            if !cell.approx_eq(&baseline, 0.25, 1e-3) {
+                ef.sparse_overrides.insert(idx as u32, cell);
+            }
+        }
+        Some(world.spawn_blueprint(EntityBlueprint {
+            name: "EnvironmentChemistry".into(),
+            tags: vec!["chemistry".into(), "environment".into(), "pcg".into()],
+            environment_field: Some(ef),
+            ..Default::default()
+        }))
+    } else {
+        None
+    };
+
+    let mut prop_ids = Vec::with_capacity(plan.props.len());
+    for (idx, prop) in plan.props.iter().enumerate() {
+        let outline_id = 300u16.saturating_add(idx as u16);
+        let bp = match prop.kind {
+            engine_pcg::PcgLandmarkKind::DestructibleWatchtower => {
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::Watchtower {
+                        width: 10,
+                        height: 16,
+                        depth: 10,
+                    },
+                    0.18,
+                );
+                dv.outline_group_id = outline_id;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "watchtower".into(), "pcg".into()],
+                    transform: Transform {
+                        pos: prop.pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+            engine_pcg::PcgLandmarkKind::DestructibleWoodenBridge => {
+                let pillar_height = 5u32;
+                let voxel_size = 0.18f32;
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::WoodenBridge {
+                        length: 16,
+                        width: 8,
+                        thickness: 2,
+                        pillar_height,
+                    },
+                    voxel_size,
+                );
+                dv.outline_group_id = outline_id;
+                // Offset Y by `-pillar_height * voxel_size` so the wood deck sits flush with riverbanks!
+                let mut pos = prop.pos;
+                pos[1] -= (pillar_height as f32) * voxel_size * prop.scale;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "bridge".into(), "wood".into(), "pcg".into()],
+                    transform: Transform {
+                        pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+            engine_pcg::PcgLandmarkKind::DestructibleStoneWall => {
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::StoneWall {
+                        width: 12,
+                        height: 8,
+                        depth: 3,
+                        arch_opening: true,
+                    },
+                    0.18,
+                );
+                dv.outline_group_id = outline_id;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "wall".into(), "pcg".into()],
+                    transform: Transform {
+                        pos: prop.pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+            engine_pcg::PcgLandmarkKind::DestructibleArchGate => {
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::StoneWall {
+                        width: 10,
+                        height: 10,
+                        depth: 4,
+                        arch_opening: true,
+                    },
+                    0.18,
+                );
+                dv.outline_group_id = outline_id;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "arch".into(), "pcg".into()],
+                    transform: Transform {
+                        pos: prop.pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+            engine_pcg::PcgLandmarkKind::ExplosiveOilBarrel => {
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::OilBarrel {
+                        radius_vox: 2,
+                        height: 5,
+                    },
+                    0.16,
+                );
+                dv.outline_group_id = outline_id;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "explosive".into(), "oil".into(), "pcg".into()],
+                    transform: Transform {
+                        pos: prop.pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+            engine_pcg::PcgLandmarkKind::CampfireBrazier => EntityBlueprint {
+                name: prop.name.clone(),
+                tags: vec!["campfire".into(), "fire".into(), "pcg".into()],
+                transform: Transform {
+                    pos: [prop.pos[0], prop.pos[1] + 0.28, prop.pos[2]],
+                    rot_deg: [0.0, prop.yaw_deg, 0.0],
+                    scale: [prop.scale; 3],
+                },
+                sdf: Some(ProceduralSdfComp {
+                    shape: SdfShape::Cylinder {
+                        radius: 0.34,
+                        half_height: 0.26,
+                    },
+                    op: CsgOp::Union,
+                    res_override: Some(0.09),
+                    splat_scale: 0.92,
+                    anisotropy: 0.22,
+                    jitter: 0.14,
+                }),
+                material: Some(PixelMaterialComp {
+                    color: [248, 128, 36],
+                    color_alt: Some([255, 224, 96]),
+                    color_noise: 0.18,
+                    ramp_id: 6,
+                    footprint: FootprintShape::HardDisc,
+                    opacity: 0.99,
+                    outline_group_id: outline_id,
+                    emissive_intensity: 2.2,
+                    emissive_color: [1.0, 0.52, 0.12],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            engine_pcg::PcgLandmarkKind::BoulderCluster => EntityBlueprint {
+                name: prop.name.clone(),
+                tags: vec!["boulder".into(), "pcg".into()],
+                transform: Transform {
+                    pos: [prop.pos[0], prop.pos[1] + 0.30, prop.pos[2]],
+                    rot_deg: [0.0, prop.yaw_deg, 0.0],
+                    scale: [prop.scale; 3],
+                },
+                sdf: Some(ProceduralSdfComp {
+                    shape: SdfShape::Ellipsoid {
+                        radii: [0.46, 0.34, 0.40],
+                    },
+                    op: CsgOp::Union,
+                    res_override: Some(0.11),
+                    splat_scale: 0.94,
+                    anisotropy: 0.25,
+                    jitter: 0.18,
+                }),
+                material: Some(PixelMaterialComp {
+                    color: [132, 138, 148],
+                    color_alt: Some([98, 104, 114]),
+                    color_noise: 0.16,
+                    ramp_id: 2,
+                    footprint: FootprintShape::Square,
+                    opacity: 0.99,
+                    outline_group_id: outline_id,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            engine_pcg::PcgLandmarkKind::AncientPillar => {
+                let mut dv = DestructibleVoxelComp::new(
+                    engine_destruct::VoxelRecipe::CrateStack {
+                        width: 4,
+                        height: 8,
+                        depth: 4,
+                    },
+                    0.18,
+                );
+                dv.outline_group_id = outline_id;
+                EntityBlueprint {
+                    name: prop.name.clone(),
+                    tags: vec!["destructible".into(), "pillar".into(), "pcg".into()],
+                    transform: Transform {
+                        pos: prop.pos,
+                        rot_deg: [0.0, prop.yaw_deg, 0.0],
+                        scale: [prop.scale; 3],
+                    },
+                    destructible_voxel: Some(dv),
+                    ..Default::default()
+                }
+            }
+        };
+        prop_ids.push(world.spawn_blueprint(bp));
+    }
+
+    CompiledSpawnReceipt {
+        terrain_id,
+        chemistry_id,
+        prop_ids,
+    }
+}
+
 /// GPU-instanced scene assembly: keeps all splats in asset-local space, maps each splat to its
 /// entity's 96B `GpuInstance`, and records `entity_to_instance` + `instance_local_bounds` so
 /// Transform/Active/Material edits update a single 96B GPU instance slot and recompute world
@@ -639,6 +997,7 @@ pub struct AssembledScene {
     pub entity_to_material: HashMap<EntityId, u32>,
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
+    pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -689,6 +1048,7 @@ pub fn build_entity_material_gpu(
     let e = world.hecs_entity(id)?;
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let is_terrain = world.ecs.get::<&TerrainComp>(e).is_ok();
+    let is_destruct = world.ecs.get::<&DestructibleVoxelComp>(e).is_ok();
     let mat = world
         .ecs
         .get::<&PixelMaterialComp>(e)
@@ -699,8 +1059,11 @@ pub fn build_entity_material_gpu(
         None => Some(engine_splat::types::MaterialGpu::default()),
     }
     .map(|mut gpu| {
-        if is_terrain || (is_external && world.ecs.get::<&PixelMaterialComp>(e).is_err()) {
-            // Preserve per-biome baked footprints/ramps/outlines/water alpha on TerrainComp
+        if is_terrain
+            || is_destruct
+            || (is_external && world.ecs.get::<&PixelMaterialComp>(e).is_err())
+        {
+            // Preserve per-biome/per-voxel baked footprints/ramps/outlines/water alpha
             // and raw external .ply/.splat baked colors/meta when no MaterialComp is attached.
             gpu.packed_ext[2] &= 0xFFFF;
         }
@@ -782,6 +1145,7 @@ pub fn assemble_scene_instances(
     let mut entity_to_material = HashMap::new();
     let mut skinned_bindings = Vec::new();
     let mut terrain_trail_bindings = Vec::new();
+    let mut chemistry_surface_bindings = Vec::new();
 
     for &id in world.entity_ids() {
         // 0. Chunked TerrainComp entity (incremental per-chunk AssetServer cache!)
@@ -825,6 +1189,48 @@ pub fn assemble_scene_instances(
                             press_displacement: resolved_t.press_displacement,
                         });
                     }
+                    chemistry_surface_bindings.push(ChemistrySurfaceBinding {
+                        entity_id: id,
+                        splat_offset,
+                        splat_count,
+                        model: resolved_t.model,
+                        is_world_space: false,
+                        reactivity: 0b111,
+                    });
+                }
+            }
+            continue;
+        }
+
+        // 0b. Incremental 8x8x8 brick-cached DestructibleVoxelComp entity
+        if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, true) {
+            let slot = materials.len() as u32;
+            let mut mat_gpu = build_entity_material_gpu(world, id).unwrap_or_default();
+            mat_gpu.packed_ext[2] &= 0xFFFF;
+            materials.push(mat_gpu);
+            entity_to_material.insert(id, slot);
+            if let Some(inst) = build_entity_gpu_instance_with_mat(world, id, slot, false) {
+                let splat_offset = local_splats.len() as u32;
+                for aid in &resolved_v.brick_asset_ids {
+                    if let Some(asset) = assets.get(*aid) {
+                        local_splats.extend_from_slice(&asset.splats);
+                    }
+                }
+                let splat_count = (local_splats.len() as u32).saturating_sub(splat_offset);
+                if splat_count > 0 {
+                    let inst_idx = instances.len() as u32;
+                    instances.push(inst);
+                    instance_local_bounds.push(resolved_v.local_bounds);
+                    entity_to_instance.insert(id, inst_idx);
+                    splat_instance_ids.resize(local_splats.len(), inst_idx);
+                    chemistry_surface_bindings.push(ChemistrySurfaceBinding {
+                        entity_id: id,
+                        splat_offset,
+                        splat_count,
+                        model: resolved_v.model,
+                        is_world_space: false,
+                        reactivity: 0b111,
+                    });
                 }
             }
             continue;
@@ -922,6 +1328,7 @@ pub fn assemble_scene_instances(
         entity_to_material,
         skinned_bindings,
         terrain_trail_bindings,
+        chemistry_surface_bindings,
         bounds_min,
         bounds_max,
     }
@@ -1368,6 +1775,22 @@ pub fn bake_world_with_assets(
                             *s
                         } else {
                             s.transformed(resolved_t.model)
+                        };
+                        splats.push(ws);
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some(resolved_v) = resolve_entity_destruct_bricks(world, id, assets, false) {
+            let is_identity = resolved_v.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            for aid in &resolved_v.brick_asset_ids {
+                if let Some(asset) = assets.get(*aid) {
+                    for s in &asset.splats {
+                        let ws = if is_identity {
+                            *s
+                        } else {
+                            s.transformed(resolved_v.model)
                         };
                         splats.push(ws);
                     }

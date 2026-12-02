@@ -84,6 +84,12 @@ pub struct EntityBlueprint {
     pub bone_socket: Option<BoneSocketComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terrain: Option<TerrainComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pcg_world: Option<PcgWorldComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub environment_field: Option<EnvironmentFieldComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destructible_voxel: Option<DestructibleVoxelComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -120,6 +126,9 @@ impl Default for EntityBlueprint {
             anim_player: None,
             bone_socket: None,
             terrain: None,
+            pcg_world: None,
+            environment_field: None,
+            destructible_voxel: None,
             components: Vec::new(),
         }
     }
@@ -154,6 +163,9 @@ pub struct EntityPatch {
     pub anim_player: Option<Option<AnimPlayerComp>>,
     pub bone_socket: Option<Option<BoneSocketComp>>,
     pub terrain: Option<Option<TerrainComp>>,
+    pub pcg_world: Option<Option<PcgWorldComp>>,
+    pub environment_field: Option<Option<EnvironmentFieldComp>>,
+    pub destructible_voxel: Option<Option<DestructibleVoxelComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -309,6 +321,15 @@ impl GameWorld {
         if let Some(tc) = bp.terrain {
             let _ = self.ecs.insert_one(e, tc);
         }
+        if let Some(pcg) = bp.pcg_world {
+            let _ = self.ecs.insert_one(e, pcg);
+        }
+        if let Some(ef) = bp.environment_field {
+            let _ = self.ecs.insert_one(e, ef);
+        }
+        if let Some(dv) = bp.destructible_voxel {
+            let _ = self.ecs.insert_one(e, dv);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -402,6 +423,27 @@ impl GameWorld {
             })
         });
         apply_opt_comp(&mut self.ecs, e, patch_terrain);
+        let patch_pcg = patch.pcg_world.map(|opt| {
+            opt.map(|mut pcg| {
+                pcg.reset_runtime_state();
+                pcg
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_pcg);
+        let patch_env = patch.environment_field.map(|opt| {
+            opt.map(|mut ef| {
+                ef.reset_runtime_state();
+                ef
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_env);
+        let patch_vox = patch.destructible_voxel.map(|opt| {
+            opt.map(|mut dv| {
+                dv.reset_runtime_state();
+                dv
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_vox);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -443,6 +485,17 @@ impl GameWorld {
         let anim_player = self.ecs.get::<&AnimPlayerComp>(e).ok().map(|c| (*c).clone());
         let bone_socket = self.ecs.get::<&BoneSocketComp>(e).ok().map(|c| (*c).clone());
         let terrain = self.ecs.get::<&TerrainComp>(e).ok().map(|c| (*c).clone());
+        let pcg_world = self.ecs.get::<&PcgWorldComp>(e).ok().map(|c| (*c).clone());
+        let environment_field = self
+            .ecs
+            .get::<&EnvironmentFieldComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let destructible_voxel = self
+            .ecs
+            .get::<&DestructibleVoxelComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -472,6 +525,9 @@ impl GameWorld {
             anim_player,
             bone_socket,
             terrain,
+            pcg_world,
+            environment_field,
+            destructible_voxel,
             components: Vec::new(),
         })
     }
@@ -553,6 +609,15 @@ impl GameWorld {
             if let Some(ref mut tc) = bp.terrain {
                 tc.reset_runtime_state();
             }
+            if let Some(ref mut pcg) = bp.pcg_world {
+                pcg.reset_runtime_state();
+            }
+            if let Some(ref mut ef) = bp.environment_field {
+                ef.reset_runtime_state();
+            }
+            if let Some(ref mut dv) = bp.destructible_voxel {
+                dv.reset_runtime_state();
+            }
             cloned.spawn_blueprint_deferred(bp);
         }
         cloned.next_id = self.next_id;
@@ -632,6 +697,15 @@ impl GameWorld {
         }
         if bp.terrain.is_some() {
             components.push("Terrain".to_string());
+        }
+        if bp.pcg_world.is_some() {
+            components.push("PcgWorld".to_string());
+        }
+        if bp.environment_field.is_some() {
+            components.push("EnvironmentField".to_string());
+        }
+        if bp.destructible_voxel.is_some() {
+            components.push("DestructibleVoxel".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -828,7 +902,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 21);
+        assert_eq!(COMPONENT_REGISTRY.len(), 24);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);
@@ -1068,5 +1142,54 @@ mod tests {
         assert!(patched_tc.cached_grid.is_none());
         assert!(patched_tc.active_trails.is_empty());
         assert_eq!(patched_tc.config.seed, 999);
+    }
+
+    #[test]
+    fn living_world_components_snapshot_isolation_and_patch_reset() {
+        let mut edit_world = GameWorld::default();
+        let id = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "LivingWorldHub".into(),
+            pcg_world: Some(PcgWorldComp::default()),
+            environment_field: Some(EnvironmentFieldComp::default()),
+            destructible_voxel: Some(DestructibleVoxelComp::default()),
+            ..Default::default()
+        });
+        let summary = edit_world.entity_summary(id).unwrap();
+        assert!(summary.components.contains(&"PcgWorld".to_string()));
+        assert!(summary.components.contains(&"EnvironmentField".to_string()));
+        assert!(summary.components.contains(&"DestructibleVoxel".to_string()));
+
+        // Materialize transient runtime caches on edit_world
+        {
+            let e = edit_world.hecs_entity(id).unwrap();
+            edit_world.ecs.get::<&mut PcgWorldComp>(e).unwrap().last_compiled_hash = 0xDEAD_BEEF;
+            edit_world.ecs.get::<&mut EnvironmentFieldComp>(e).unwrap().ensure_grid();
+            edit_world.ecs.get::<&mut DestructibleVoxelComp>(e).unwrap().ensure_volume();
+        }
+
+        // clone_snapshot MUST clear transient caches cleanly
+        let snap = edit_world.clone_snapshot();
+        let snap_bp = snap.export_blueprint(id).unwrap();
+        assert_eq!(snap_bp.pcg_world.unwrap().last_compiled_hash, 0);
+        assert!(snap_bp.environment_field.unwrap().runtime_grid.is_none());
+        assert!(snap_bp.destructible_voxel.unwrap().cached_volume.is_none());
+
+        // patch_entity MUST also clear stale transient caches
+        let bp_dirty = edit_world.export_blueprint(id).unwrap();
+        edit_world
+            .patch_entity(
+                id,
+                EntityPatch {
+                    pcg_world: Some(bp_dirty.pcg_world),
+                    environment_field: Some(bp_dirty.environment_field),
+                    destructible_voxel: Some(bp_dirty.destructible_voxel),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let patched = edit_world.export_blueprint(id).unwrap();
+        assert_eq!(patched.pcg_world.unwrap().last_compiled_hash, 0);
+        assert!(patched.environment_field.unwrap().runtime_grid.is_none());
+        assert!(patched.destructible_voxel.unwrap().cached_volume.is_none());
     }
 }

@@ -12,13 +12,22 @@ use engine_core::camera::OrbitCamera;
 use engine_core::clock::FixedTimestep;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::input::InputState;
-use engine_core::render_settings::RenderSettings;
-use engine_ecs::components::{
-    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, Name, Parent,
-    PixelMaterialComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
+use engine_chemistry::{
+    ChemistryEventKind, ElementKind, EnvironmentFieldComp, pack_chemistry_rgba32f,
+    render_heatmap_rgba8, step_environment_field,
 };
-use engine_ecs::world::GameWorld;
+use engine_core::render_settings::RenderSettings;
+use engine_destruct::{BlastResult, DestructibleVoxelComp};
+use engine_ecs::components::{
+    AbilitySystemComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp,
+    MpmMaterialKind, Name, Parent, PcgWorldComp, PixelMaterialComp, ProceduralSdfComp,
+    SplatAssetRefComp, Transform,
+};
+use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gas::{GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gpu::chemistry_surface::{
+    ChemSplatMetaGpu, GpuChemistrySurface, MAX_GPU_CHEM_MODELS,
+};
 use engine_gpu::skinning::{GpuSplatSkinner, SkinnedEntitySlice, SplatSkinWeightGpu};
 use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool, INSTANCE_FLAG_ACTIVE};
 use engine_gpu::terrain_trails::{
@@ -31,11 +40,12 @@ use engine_render::observability::{render_diagnostic_passes, render_turnaround_c
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
 use engine_scene::scene_doc::{
-    SceneDoc, SkinnedSplatBinding, TerrainTrailBinding, assemble_scene_instances,
-    build_entity_gpu_instance_with_mat, build_entity_material_gpu, collect_scene_lighting_input,
-    compute_instances_world_bounds, resolve_active_directional_light,
-    resolve_effective_render_settings, resolve_entity_local_asset, resolve_entity_terrain_chunks,
-    resolve_picked_entity, resolve_primary_camera, world_from_external_splat_file,
+    ChemistrySurfaceBinding, SceneDoc, SkinnedSplatBinding, TerrainTrailBinding,
+    assemble_scene_instances, build_entity_gpu_instance_with_mat, build_entity_material_gpu,
+    collect_scene_lighting_input, compute_instances_world_bounds, resolve_active_directional_light,
+    resolve_effective_render_settings, resolve_entity_destruct_bricks, resolve_entity_local_asset,
+    resolve_entity_terrain_chunks, resolve_picked_entity, resolve_primary_camera,
+    world_from_external_splat_file,
 };
 use engine_scene::spatial::query_splats_aabb_instanced;
 use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
@@ -82,6 +92,9 @@ pub struct EngineHost {
     /// Dedicated GPU interactive `TerrainTrails` Compute Pass (`Print`/`Press`/`Ripple`)
     /// writing `rest_splats_buf` -> `live_splats_buf` BEFORE `project_splats.wgsl` (4/8 storage buffers).
     pub terrain_trails: GpuTerrainTrails,
+    /// Dedicated GPU `ChemistrySurface` Compute Pass (`burn`/`char_ash`/`frost`/`charge`)
+    /// sampling `Rgba32Float` chemistry field texture (3/8 storage buffers, 0 impact on project_splats/mpm!).
+    pub chemistry_surface: GpuChemistrySurface,
     pub mpm: MpmSolver,
     pub renderer: SplatRenderer,
     pub reloader: SceneHotReloader,
@@ -124,6 +137,9 @@ pub struct EngineHost {
     /// Viewport 3D bone & socket gizmos track the scrubbed pose without mutating `state.world`.
     pub edit_anim_preview_bones: HashMap<EntityId, Vec<Mat4>>,
     prev_kinematic_collider_pos: HashMap<EntityId, Vec3>,
+    /// Tracks environment-applied GAS status tags per entity (bit 0=Burning, 1=Wet, 2=Frozen, 3=Electrified)
+    /// so stepping off a hazard removes only environment-granted tags without clobbering manual GAS tags.
+    env_status_tags: HashMap<EntityId, u8>,
     last_viewport_size: (u32, u32),
 }
 
@@ -158,6 +174,7 @@ impl EngineHost {
         let pool = GpuSplatPool::new(device, 256);
         let skinner = GpuSplatSkinner::new(device);
         let terrain_trails = GpuTerrainTrails::new(device);
+        let chemistry_surface = GpuChemistrySurface::new(device);
         let mpm = MpmSolver::new(device);
         let vw = width.max(64);
         let vh = height.max(64);
@@ -185,6 +202,7 @@ impl EngineHost {
             pool,
             skinner,
             terrain_trails,
+            chemistry_surface,
             mpm,
             renderer,
             reloader,
@@ -215,6 +233,7 @@ impl EngineHost {
             edit_anim_preview_active: false,
             edit_anim_preview_bones: HashMap::new(),
             prev_kinematic_collider_pos: HashMap::new(),
+            env_status_tags: HashMap::new(),
             last_viewport_size: (vw, vh),
         };
         // Execute initial sync stages ONCE — zero double-baking!
@@ -249,8 +268,8 @@ impl EngineHost {
         self.edit_anim_preview_bones.clear();
         self.pending_mpm_rest_instance_restore = false;
         self.prev_kinematic_collider_pos.clear();
-        // Warm TerrainComp cached grids once per scene/edit rebuild so Studio brush raycasts,
-        // Inspector stats, and GPU chunk baking all hit zero-copy `grid_cow()` at 60 FPS.
+        // Warm TerrainComp & DestructibleVoxelComp caches once per scene/edit rebuild so Studio
+        // brush raycasts, Inspector stats, and GPU baking hit zero-copy `*_cow()` at 60 FPS.
         for (_, tc) in self
             .state
             .world
@@ -258,6 +277,14 @@ impl EngineHost {
             .query_mut::<&mut engine_terrain::TerrainComp>()
         {
             tc.ensure_grid();
+        }
+        for (_, dv) in self
+            .state
+            .world
+            .ecs
+            .query_mut::<&mut DestructibleVoxelComp>()
+        {
+            dv.ensure_volume();
         }
         if MpmSolver::world_has_mpm(&self.state.world) {
             self.entity_to_material.clear();
@@ -279,6 +306,8 @@ impl EngineHost {
             self.upload_skin_bindings(device, queue, &bindings);
             let trail_bindings = self.mpm.terrain_trail_bindings().to_vec();
             self.upload_terrain_trail_bindings(device, &trail_bindings);
+            let chem_bindings = self.mpm.chemistry_surface_bindings().to_vec();
+            self.upload_chemistry_surface_bindings(device, &chem_bindings);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
             self.pool_splats_cpu = wb.splats;
@@ -300,6 +329,7 @@ impl EngineHost {
                 .upload_materials(device, queue, &assembled.materials);
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
+            self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
             self.state.set_scene_metrics(
                 assembled.bounds_min,
                 assembled.bounds_max,
@@ -310,9 +340,13 @@ impl EngineHost {
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
         }
+        if find_active_chemistry_entity(&self.state.world).is_none() {
+            self.chemistry_surface.deactivate_and_restore();
+        }
         if self.mode.is_playing() {
             self.play_world = Some(clone_play_world_initialized(&self.state.world));
             self.scripts.reset_for_play();
+            self.env_status_tags.clear();
             self.pending_rest_to_live_copy = true;
             self.pending_mpm_reset = true;
             self.pending_anim_init_pose = true;
@@ -416,6 +450,78 @@ impl EngineHost {
             .upload_bindings_multi(device, &meta, &terrains, &entity_ids);
     }
 
+    fn upload_chemistry_surface_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[ChemistrySurfaceBinding],
+    ) {
+        if bindings.is_empty() {
+            self.chemistry_surface.clear();
+            return;
+        }
+        let mut models: Vec<(u64, Mat4)> = Vec::new();
+        let mut meta: Vec<ChemSplatMetaGpu> = Vec::new();
+        for b in bindings {
+            let slot = if b.is_world_space {
+                0u32
+            } else {
+                if models.len() >= MAX_GPU_CHEM_MODELS {
+                    continue;
+                }
+                let s = models.len() as u32;
+                models.push((b.entity_id.0, b.model));
+                s
+            };
+            let flags = u32::from(b.is_world_space);
+            for i in 0..b.splat_count {
+                meta.push(ChemSplatMetaGpu {
+                    splat_idx: b.splat_offset + i,
+                    flags,
+                    slot_idx: slot,
+                    reactivity: b.reactivity,
+                });
+            }
+        }
+        self.chemistry_surface
+            .upload_bindings(device, &meta, &models);
+    }
+
+    fn upload_world_chemistry_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        world: &mut GameWorld,
+        sim_time: f32,
+    ) -> bool {
+        let Some(cid) = find_active_chemistry_entity(world) else {
+            self.chemistry_surface.deactivate_and_restore();
+            return false;
+        };
+        let Some(e) = world.hecs_entity(cid) else {
+            return false;
+        };
+        let Ok(mut ef) = world.ecs.get::<&mut EnvironmentFieldComp>(e) else {
+            return false;
+        };
+        if !ef.enabled {
+            self.chemistry_surface.deactivate_and_restore();
+            return false;
+        }
+        let grid = ef.ensure_grid();
+        let rgba = pack_chemistry_rgba32f(grid);
+        let gx = grid.config.grid_x;
+        let gz = grid.config.grid_z;
+        let ox = grid.origin_x();
+        let oz = grid.origin_z();
+        let sx = grid.world_size_x();
+        let sz = grid.world_size_z();
+        ef.dirty_texture = false;
+        self.chemistry_surface.upload_field_texture(
+            device, queue, gx, gz, ox, oz, sx, sz, &rgba, sim_time,
+        );
+        true
+    }
+
     /// Reconcile Edit-mode Skeleton bind-pose / BoneSocket attachments onto child transforms.
     /// Always evaluates from bind/rest pose so moving a Skeleton root never uses stale world_bones.
     pub(crate) fn sync_edit_mode_skeleton_attachments(&mut self) -> bool {
@@ -514,7 +620,15 @@ impl EngineHost {
                         .state
                         .world
                         .hecs_entity(eid)
-                        .map(|e| self.state.world.ecs.get::<&TerrainComp>(e).is_ok())
+                        .map(|e| {
+                            self.state.world.ecs.get::<&TerrainComp>(e).is_ok()
+                                || self
+                                    .state
+                                    .world
+                                    .ecs
+                                    .get::<&DestructibleVoxelComp>(e)
+                                    .is_ok()
+                        })
                         .unwrap_or(false)
                     {
                         let model = self
@@ -531,6 +645,7 @@ impl EngineHost {
                             })
                             .unwrap_or(Mat4::IDENTITY);
                         self.terrain_trails.update_terrain_transform(eid.0, model);
+                        self.chemistry_surface.update_entity_model(eid.0, model);
                     }
                 }
             }
@@ -542,6 +657,7 @@ impl EngineHost {
         if self.mode.is_playing() {
             self.play_world = Some(clone_play_world_initialized(&self.state.world));
             self.scripts.reset_for_play();
+            self.env_status_tags.clear();
         }
     }
 
@@ -712,8 +828,10 @@ impl EngineHost {
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
+        self.env_status_tags.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
+        self.chemistry_surface.mark_dirty();
         self.mpm.clear_kinematic_colliders();
         self.clock.reset();
         self.pool.set_use_live(true);
@@ -769,8 +887,10 @@ impl EngineHost {
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
+        self.env_status_tags.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
+        self.chemistry_surface.deactivate_and_restore();
         self.mpm.clear_kinematic_colliders();
         self.pool.clear_live_overlay();
         self.pool_splats_cpu
@@ -998,6 +1118,8 @@ impl EngineHost {
                 merged_out.structure_changed |= out.structure_changed;
                 merged_out.terrain_craters.extend(out.terrain_craters);
                 merged_out.terrain_trails.extend(out.terrain_trails);
+                merged_out.chem_injects.extend(out.chem_injects);
+                merged_out.destruct_blasts.extend(out.destruct_blasts);
                 merged_out.logs.extend(out.logs);
             }
             self.play_world = Some(pw);
@@ -1025,6 +1147,16 @@ impl EngineHost {
             // Luau `flush_commands` already stamped the crater onto `play_world` so same-tick
             // callbacks observe it; reconcile GPU splats + MPM heightfield + shockwave trails ONCE!
             let _ = self.apply_play_terrain_crater_inner(device, queue, x, z, radius, depth, true);
+        }
+        if !out.chem_injects.is_empty() {
+            // Luau `flush_commands` already injected into `play_world`; refresh GPU chemistry texture!
+            if let Some(mut pw) = self.play_world.take() {
+                self.upload_world_chemistry_texture(device, queue, &mut pw, self.clock.sim_time);
+                self.play_world = Some(pw);
+            }
+        }
+        for &(entity_opt, pos, radius, power) in &out.destruct_blasts {
+            let _ = self.handle_destruct_blast(device, queue, entity_opt, pos, radius, power);
         }
     }
 
@@ -1157,6 +1289,7 @@ impl EngineHost {
                 self.skinner.update_entity_bones(eid.0, &mats);
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
+            self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
@@ -1164,6 +1297,7 @@ impl EngineHost {
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
         } else {
             // Mirror `sync_instances_fast`: diff ALL instanced entities so parent->child
             // transforms, active cascades, and live tint/flash overrides propagate in O(1)!
@@ -1640,8 +1774,9 @@ impl EngineHost {
         let sim_time = self.clock.sim_time;
         let ran_cpu = self.step_animation_ticks_cpu(device, queue, ticks, tick_dt, sim_time);
 
-        let need_live_pass =
-            self.skinner.has_skinned_splats() || self.terrain_trails.has_terrain_splats();
+        let need_live_pass = self.skinner.has_skinned_splats()
+            || self.terrain_trails.has_terrain_splats()
+            || self.chemistry_surface.needs_pass();
         if need_live_pass {
             if self.pending_rest_to_live_copy {
                 // If PhysicsStage is about to submit multi-tick sub-encoders before `encoder`,
@@ -1658,6 +1793,7 @@ impl EngineHost {
                 self.pending_rest_to_live_copy = false;
                 self.skinner.mark_dirty();
                 self.terrain_trails.mark_dirty();
+                self.chemistry_surface.mark_dirty();
             }
             let skinned = if self.skinner.has_skinned_splats() {
                 self.skinner
@@ -1671,7 +1807,14 @@ impl EngineHost {
             } else {
                 false
             };
-            return ran_cpu || skinned || trails_ran;
+            let chem_ran = if self.chemistry_surface.needs_pass() {
+                self.chemistry_surface
+                    .encode_pass(device, queue, encoder, &self.pool, trails_ran);
+                true
+            } else {
+                false
+            };
+            return ran_cpu || skinned || trails_ran || chem_ran;
         }
         ran_cpu
     }
@@ -1925,76 +2068,8 @@ impl EngineHost {
                     self.mpm.upload_terrain_field(device, queue, Some(&field));
                 }
             }
-            let tail_offset = self.mpm.terrain_tail_splat_offset() as usize;
-            let base_inst_ids: Vec<u32> = self
-                .mpm
-                .rest_splat_instance_ids()
-                .map(|ids| ids[..ids.len().min(tail_offset)].to_vec())
-                .unwrap_or_default();
-            if tail_offset <= self.pool_splats_cpu.len() && base_inst_ids.len() == tail_offset {
-                let mut new_splats = self.pool_splats_cpu[..tail_offset].to_vec();
-                let mut new_inst_ids = base_inst_ids;
-                // Strictly slice BASE instances only (never bake live VFX overlays into base_instance_count!)
-                let base_inst_count = (self.pool.base_instance_count as usize)
-                    .min(self.pool.instances_cpu.len());
-                let cur_base_instances = self.pool.instances_cpu[..base_inst_count].to_vec();
-                let mut trail_bindings = Vec::new();
-                for &id in pw.entity_ids() {
-                    if !pw.is_effective_active(id) {
-                        continue;
-                    }
-                    let Some(resolved) =
-                        resolve_entity_terrain_chunks(&pw, id, &mut self.state.assets, false)
-                    else {
-                        continue;
-                    };
-                    let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
-                    let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
-                    let splat_offset = new_splats.len() as u32;
-                    let mut reactions = Vec::new();
-                    for &aid in &resolved.chunk_asset_ids {
-                        if let Some(asset) = self.state.assets.get(aid) {
-                            for (i, ls) in asset.splats.iter().enumerate() {
-                                let s = if is_identity {
-                                    *ls
-                                } else {
-                                    ls.transformed(resolved.model)
-                                };
-                                new_splats.push(s);
-                                new_inst_ids.push(inst_idx);
-                                if resolved.trails_enabled {
-                                    reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
-                                }
-                            }
-                        }
-                    }
-                    let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
-                    if resolved.trails_enabled && splat_count > 0 {
-                        trail_bindings.push(TerrainTrailBinding {
-                            entity_id: id,
-                            splat_offset,
-                            splat_count,
-                            reactions,
-                            model: resolved.model,
-                            is_world_space: true,
-                            ripple_speed: resolved.ripple_speed,
-                            print_depth: resolved.print_depth,
-                            press_displacement: resolved.press_displacement,
-                        });
-                    }
-                }
-                self.pool.upload_rest_instanced(
-                    device,
-                    queue,
-                    &new_splats,
-                    &new_inst_ids,
-                    &cur_base_instances,
-                );
-                self.pool_splats_cpu = new_splats;
-                self.upload_terrain_trail_bindings(device, &trail_bindings);
-                // Re-attach any active Play-mode VFX live overlay tail cleanly!
-                self.sync_play_mpm_live_overlay(device, queue, &pw);
-                self.pending_rest_to_live_copy = true;
+            if !self.rebuild_mpm_static_tail_gpu(device, queue, &pw) {
+                self.rebuild_play_gpu_world(device, queue, &mut pw);
             }
         } else {
             let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
@@ -2029,6 +2104,7 @@ impl EngineHost {
                 self.skinner.update_entity_bones(eid.0, &mats);
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
+            self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
@@ -2036,6 +2112,7 @@ impl EngineHost {
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
         }
 
         self.step_play_terrain_trails_cpu(&mut pw, 0.0);
@@ -2046,6 +2123,1058 @@ impl EngineHost {
         );
         self.status_message = msg.clone();
         Ok(msg)
+    }
+
+    /// Inject an elemental chemistry impulse (`Fire`, `Water`, `Oil`, `Frost`, `Electricity`, `Fuel`, `Extinguish`)
+    /// into Play mode's persistent `EnvironmentFieldComp` without mutating Edit `state.world`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn handle_chemistry_inject(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: Option<EntityId>,
+        pos_xz: [f32; 2],
+        radius: f32,
+        element: ElementKind,
+        strength: f32,
+    ) -> Result<String, String> {
+        if !pos_xz[0].is_finite()
+            || !pos_xz[1].is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !strength.is_finite()
+            || strength <= 0.0
+        {
+            return Err(
+                "Invalid chemistry inject parameters (pos_xz finite, radius > 0, strength > 0)"
+                    .to_string(),
+            );
+        }
+        let target_id = {
+            let w = self.active_world();
+            match entity {
+                Some(id) => {
+                    let e = w
+                        .hecs_entity(id)
+                        .ok_or_else(|| format!("Entity {} not found", id.0))?;
+                    if w.ecs.get::<&EnvironmentFieldComp>(e).is_err() {
+                        return Err(format!("Entity {} has no EnvironmentFieldComp", id.0));
+                    }
+                    id
+                }
+                None => find_active_chemistry_entity(w)
+                    .ok_or_else(|| "No active EnvironmentFieldComp entity in scene".to_string())?,
+            }
+        };
+
+        self.ensure_play_world_for_gas();
+        let Some(mut pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+        let affected = if let Some(e) = pw.hecs_entity(target_id) {
+            if let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(e) {
+                let grid = ef.ensure_grid();
+                let n = grid.inject(pos_xz[0], pos_xz[1], radius, element, strength);
+                ef.dirty_texture = true;
+                n
+            } else {
+                0
+            }
+        } else {
+            0
+        };
+        let sim_time = self.clock.sim_time;
+        self.upload_world_chemistry_texture(device, queue, &mut pw, sim_time);
+        self.play_world = Some(pw);
+        self.play_world_visuals_dirty = true;
+        let msg = format!(
+            "Injected {:?} (r={radius:.2}, s={strength:.2}) at ({:.2}, {:.2}) -> {affected} cell(s)",
+            element, pos_xz[0], pos_xz[1]
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Deterministically advance Play mode's persistent chemistry field & cross-system reactions
+    /// (wildfire voxel burning, GAS exposure tags, updrafts, GPU texture upload) by `steps` ticks.
+    pub(crate) fn handle_chemistry_step(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        steps: u32,
+        dt: f32,
+    ) -> Result<String, String> {
+        if !dt.is_finite() || dt <= 0.0 {
+            return Err("Chemistry step dt must be finite and > 0".to_string());
+        }
+        if find_active_chemistry_entity(self.active_world()).is_none() {
+            return Err("No active EnvironmentFieldComp entity in scene".to_string());
+        }
+        let n_steps = steps.clamp(1, 600);
+        let step_dt = dt.clamp(0.001, 0.1);
+        self.ensure_play_world_for_gas();
+        let Some(mut pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+        let mut sim_t = self.clock.sim_time;
+        for _ in 0..n_steps {
+            sim_t += step_dt;
+            self.step_play_living_world_cpu(device, queue, &mut pw, step_dt, sim_t);
+        }
+        self.play_world = Some(pw);
+        self.play_world_visuals_dirty = true;
+        let msg = format!("Stepped chemistry field by {n_steps} tick(s) (dt={step_dt:.4}s)");
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Execute a Play-mode explosive destruction blast against one or all `DestructibleVoxelComp`
+    /// entities, propagating bounded `Explosive` chain reactions, spawning detached `DebrisIsland`s
+    /// as independent secondarily-destructible `MpmBodyComp(DynamicRigid)` entities, and rebuilding
+    /// Play GPU/MPM buffers while keeping Edit `state.world` 100% untouched for lossless Stop rollback.
+    pub(crate) fn handle_destruct_blast(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: Option<EntityId>,
+        world_center: [f32; 3],
+        radius: f32,
+        power: f32,
+    ) -> Result<String, String> {
+        if !world_center[0].is_finite()
+            || !world_center[1].is_finite()
+            || !world_center[2].is_finite()
+            || !radius.is_finite()
+            || radius <= 0.0
+            || !power.is_finite()
+            || power <= 0.0
+        {
+            return Err(
+                "Invalid destruct blast parameters (center finite, radius > 0, power > 0)"
+                    .to_string(),
+            );
+        }
+        {
+            let w = self.active_world();
+            if let Some(eid) = entity {
+                let e = w
+                    .hecs_entity(eid)
+                    .ok_or_else(|| format!("Entity {} not found", eid.0))?;
+                if w.ecs.get::<&DestructibleVoxelComp>(e).is_err() {
+                    return Err(format!("Entity {} has no DestructibleVoxelComp", eid.0));
+                }
+            } else {
+                let has_any = w.entity_ids().iter().any(|&id| {
+                    w.is_effective_active(id)
+                        && w.hecs_entity(id)
+                            .map(|e| w.ecs.get::<&DestructibleVoxelComp>(e).is_ok())
+                            .unwrap_or(false)
+                });
+                if !has_any {
+                    return Err("No active DestructibleVoxelComp entity in scene".to_string());
+                }
+            }
+        }
+
+        self.ensure_play_world_for_gas();
+        let Some(mut pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+        let (removed_total, islands_spawned, sec_count) = self.apply_destruct_blast_in_play_world(
+            device,
+            queue,
+            &mut pw,
+            entity,
+            Vec3::from(world_center),
+            radius,
+            power,
+        );
+        self.play_world = Some(pw);
+        let msg = format!(
+            "Destruct blast at ({:.2}, {:.2}, {:.2}, r={radius:.2}, p={power:.2}): removed {removed_total} voxel(s), spawned {islands_spawned} rigid island(s), {sec_count} secondary detonation(s)",
+            world_center[0], world_center[1], world_center[2]
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    fn apply_destruct_blast_in_play_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pw: &mut GameWorld,
+        target_entity: Option<EntityId>,
+        world_center: Vec3,
+        radius: f32,
+        power: f32,
+    ) -> (usize, usize, usize) {
+        let (total_removed, islands_spawned, total_secondary, any_mpm_voxel_modified, fire_ignitions) =
+            self.apply_destruct_blasts_cpu(pw, vec![(world_center, radius, power, target_entity)]);
+
+        // Secondary explosive detonations ignite the persistent chemistry field as well!
+        if !fire_ignitions.is_empty() {
+            if let Some(cid) = find_active_chemistry_entity(pw) {
+                if let Some(ce) = pw.hecs_entity(cid) {
+                    if let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(ce) {
+                        let grid = ef.ensure_grid();
+                        for (pos_xz, r) in &fire_ignitions {
+                            grid.inject(pos_xz[0], pos_xz[1], *r, ElementKind::Fire, 1.0);
+                            grid.inject(pos_xz[0], pos_xz[1], *r * 0.85, ElementKind::Oil, 0.5);
+                        }
+                        ef.dirty_texture = true;
+                    }
+                }
+            }
+            let sim_t = self.clock.sim_time;
+            self.upload_world_chemistry_texture(device, queue, pw, sim_t);
+        }
+
+        if total_removed > 0 || islands_spawned > 0 {
+            if self.mpm.particle_count() > 0 && islands_spawned == 0 && !any_mpm_voxel_modified {
+                if !self.rebuild_mpm_static_tail_gpu(device, queue, pw) {
+                    self.rebuild_play_gpu_world(device, queue, pw);
+                }
+            } else {
+                self.rebuild_play_gpu_world(device, queue, pw);
+            }
+            self.mpm.queue_impulse(
+                world_center.to_array(),
+                [0.0, (power * 0.45).clamp(0.8, 5.0), 0.0],
+                radius.max(0.75),
+            );
+        }
+
+        (total_removed, islands_spawned, total_secondary)
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn apply_destruct_blasts_cpu(
+        &self,
+        pw: &mut GameWorld,
+        seeds: Vec<(Vec3, f32, f32, Option<EntityId>)>,
+    ) -> (usize, usize, usize, bool, Vec<([f32; 2], f32)>) {
+        use std::collections::VecDeque;
+
+        const MAX_CHAIN_EPICENTERS: usize = 16;
+        let mut queue_blasts: VecDeque<(Vec3, f32, f32, Option<EntityId>)> = VecDeque::new();
+        let mut processed_epicenters: Vec<Vec3> = Vec::new();
+        for seed in seeds {
+            if processed_epicenters.len() < MAX_CHAIN_EPICENTERS {
+                processed_epicenters.push(seed.0);
+                queue_blasts.push_back(seed);
+            }
+        }
+
+        let mut total_removed = 0usize;
+        let mut total_secondary = 0usize;
+        let mut any_mpm_voxel_modified = false;
+        let mut pending_islands: Vec<(
+            String,
+            Mat4,
+            f32,
+            u16,
+            u32,
+            engine_destruct::DebrisIsland,
+        )> = Vec::new();
+        let mut fire_ignitions: Vec<([f32; 2], f32)> = Vec::new();
+
+        while let Some((center, rad, pwr, explicit_target)) = queue_blasts.pop_front() {
+            let candidates: Vec<EntityId> = match explicit_target {
+                Some(eid) => vec![eid],
+                None => pw
+                    .entity_ids()
+                    .iter()
+                    .copied()
+                    .filter(|&id| {
+                        pw.is_effective_active(id)
+                            && pw
+                                .hecs_entity(id)
+                                .map(|e| pw.ecs.get::<&DestructibleVoxelComp>(e).is_ok())
+                                .unwrap_or(false)
+                    })
+                    .collect(),
+            };
+
+            for eid in candidates {
+                let Some(e) = pw.hecs_entity(eid) else {
+                    continue;
+                };
+                let global = pw
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                if !global.is_finite() || global.determinant().abs() <= 1e-8 {
+                    continue;
+                }
+                let inv = global.inverse();
+                let sx = global.x_axis.truncate().length();
+                let sy = global.y_axis.truncate().length();
+                let sz = global.z_axis.truncate().length();
+                let scale_avg = ((sx + sy + sz) / 3.0).max(1e-4);
+                let local_center = inv.transform_point3(center);
+                let local_radius = rad / scale_avg;
+
+                let parent_name = pw
+                    .ecs
+                    .get::<&Name>(e)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|_| format!("Voxel_{}", eid.0));
+                let is_mpm_ent = self.mpm.is_mpm_entity(eid)
+                    || pw.ecs.get::<&MpmBodyComp>(e).is_ok();
+
+                let (res, splat_scale, outline_group, generation): (BlastResult, f32, u16, u32) = {
+                    let Ok(mut dv) = pw.ecs.get::<&mut DestructibleVoxelComp>(e) else {
+                        continue;
+                    };
+                    let r = dv.carve_sphere(local_center, local_radius, pwr);
+                    (r, dv.splat_scale, dv.outline_group_id, dv.generation)
+                };
+
+                if res.removed_count == 0 && res.detached_islands.is_empty() {
+                    continue;
+                }
+
+                total_removed += res.removed_count;
+                if is_mpm_ent {
+                    any_mpm_voxel_modified = true;
+                }
+                for sec_local in &res.secondary_explosions {
+                    let sec_world = global.transform_point3(Vec3::from(*sec_local));
+                    if !sec_world.is_finite() {
+                        continue;
+                    }
+                    total_secondary += 1;
+                    fire_ignitions.push(([sec_world.x, sec_world.z], (rad * 1.15).clamp(1.2, 4.0)));
+                    let far_enough = processed_epicenters
+                        .iter()
+                        .all(|&p| p.distance_squared(sec_world) >= 0.65 * 0.65);
+                    if far_enough && processed_epicenters.len() < MAX_CHAIN_EPICENTERS {
+                        processed_epicenters.push(sec_world);
+                        queue_blasts.push_back((sec_world, 2.2, 6.0, None));
+                    }
+                }
+                for island in res.detached_islands {
+                    pending_islands.push((
+                        parent_name.clone(),
+                        global,
+                        splat_scale,
+                        outline_group,
+                        generation,
+                        island,
+                    ));
+                }
+            }
+        }
+
+        let islands_spawned = Self::spawn_detached_islands_in_play_world(pw, pending_islands);
+        (
+            total_removed,
+            islands_spawned,
+            total_secondary,
+            any_mpm_voxel_modified,
+            fire_ignitions,
+        )
+    }
+
+    /// Incrementally rebuild ONLY the tail-packed static `TerrainComp` + static `DestructibleVoxelComp`
+    /// splats and their GPU `TerrainTrails` / `ChemistrySurface` bindings in an active MPM scene —
+    /// preserving all live MPM particles & falling `DynamicRigid` debris with ZERO reset or teleportation!
+    fn rebuild_mpm_static_tail_gpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pw: &GameWorld,
+    ) -> bool {
+        let tail_offset = self.mpm.terrain_tail_splat_offset() as usize;
+        let base_inst_ids: Vec<u32> = self
+            .mpm
+            .rest_splat_instance_ids()
+            .map(|ids| ids[..ids.len().min(tail_offset)].to_vec())
+            .unwrap_or_default();
+        if tail_offset > self.pool_splats_cpu.len() || base_inst_ids.len() != tail_offset {
+            return false;
+        }
+        let mut new_splats = self.pool_splats_cpu[..tail_offset].to_vec();
+        let mut new_inst_ids = base_inst_ids;
+        // Strictly slice BASE instances only (never bake live VFX overlays into base_instance_count!)
+        let base_inst_count =
+            (self.pool.base_instance_count as usize).min(self.pool.instances_cpu.len());
+        let cur_base_instances = self.pool.instances_cpu[..base_inst_count].to_vec();
+        let mut trail_bindings = Vec::new();
+        let mut chem_bindings = Vec::new();
+
+        // 1. Re-append all active TerrainComp splats (matches builder.rs Step 7 order)
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            let Some(resolved) =
+                resolve_entity_terrain_chunks(pw, id, &mut self.state.assets, false)
+            else {
+                continue;
+            };
+            let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
+            let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let splat_offset = new_splats.len() as u32;
+            let mut reactions = Vec::new();
+            for &aid in &resolved.chunk_asset_ids {
+                if let Some(asset) = self.state.assets.get(aid) {
+                    for (i, ls) in asset.splats.iter().enumerate() {
+                        let s = if is_identity {
+                            *ls
+                        } else {
+                            ls.transformed(resolved.model)
+                        };
+                        new_splats.push(s);
+                        new_inst_ids.push(inst_idx);
+                        if resolved.trails_enabled {
+                            reactions.push(asset.extra_meta.get(i).copied().unwrap_or(0));
+                        }
+                    }
+                }
+            }
+            let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
+            if resolved.trails_enabled && splat_count > 0 {
+                trail_bindings.push(TerrainTrailBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    reactions,
+                    model: resolved.model,
+                    is_world_space: true,
+                    ripple_speed: resolved.ripple_speed,
+                    print_depth: resolved.print_depth,
+                    press_displacement: resolved.press_displacement,
+                });
+            }
+            if splat_count > 0 {
+                chem_bindings.push(ChemistrySurfaceBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    model: resolved.model,
+                    is_world_space: true,
+                    reactivity: 0b111,
+                });
+            }
+        }
+
+        // 2. Re-append all active static (non-MPM) DestructibleVoxelComp splats!
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) || self.mpm.is_mpm_entity(id) {
+                continue;
+            }
+            let is_mpm_body = pw
+                .hecs_entity(id)
+                .map(|e| pw.ecs.get::<&MpmBodyComp>(e).is_ok())
+                .unwrap_or(false);
+            if is_mpm_body {
+                continue;
+            }
+            let Some(resolved) =
+                resolve_entity_destruct_bricks(pw, id, &mut self.state.assets, false)
+            else {
+                continue;
+            };
+            let inst_idx = self.entity_to_instance.get(&id).copied().unwrap_or(0);
+            let is_identity = resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+            let splat_offset = new_splats.len() as u32;
+            for &aid in &resolved.brick_asset_ids {
+                if let Some(asset) = self.state.assets.get(aid) {
+                    for ls in &asset.splats {
+                        let s = if is_identity {
+                            *ls
+                        } else {
+                            ls.transformed(resolved.model)
+                        };
+                        new_splats.push(s);
+                        new_inst_ids.push(inst_idx);
+                    }
+                }
+            }
+            let splat_count = (new_splats.len() as u32).saturating_sub(splat_offset);
+            if splat_count > 0 {
+                chem_bindings.push(ChemistrySurfaceBinding {
+                    entity_id: id,
+                    splat_offset,
+                    splat_count,
+                    model: resolved.model,
+                    is_world_space: true,
+                    reactivity: 0b111,
+                });
+            }
+        }
+
+        self.pool.upload_rest_instanced(
+            device,
+            queue,
+            &new_splats,
+            &new_inst_ids,
+            &cur_base_instances,
+        );
+        self.pool_splats_cpu = new_splats;
+        self.upload_terrain_trail_bindings(device, &trail_bindings);
+        self.upload_chemistry_surface_bindings(device, &chem_bindings);
+        // Re-attach any active Play-mode VFX live overlay tail cleanly!
+        self.sync_play_mpm_live_overlay(device, queue, pw);
+        self.pending_rest_to_live_copy = true;
+        self.terrain_trails.mark_dirty();
+        self.chemistry_surface.mark_dirty();
+        self.play_world_structure_dirty = true;
+        self.play_world_visuals_dirty = true;
+        true
+    }
+
+    fn spawn_detached_islands_in_play_world(
+        pw: &mut GameWorld,
+        islands: Vec<(
+            String,
+            Mat4,
+            f32,
+            u16,
+            u32,
+            engine_destruct::DebrisIsland,
+        )>,
+    ) -> usize {
+        if islands.is_empty() {
+            return 0;
+        }
+        let mut spawned = 0usize;
+        for (idx, (parent_name, parent_global, splat_scale, outline_group, parent_gen, island)) in
+            islands.into_iter().enumerate()
+        {
+            if island.voxel_count == 0 {
+                continue;
+            }
+            let island_world = parent_global * Mat4::from_translation(island.local_offset);
+            let tr = decompose_local_mat4_safe(island_world);
+            let world_vel = parent_global
+                .transform_vector3(island.linear_vel)
+                .clamp(Vec3::splat(-14.0), Vec3::splat(14.0));
+            let dv = DestructibleVoxelComp::from_fragment_volume(
+                island.volume,
+                splat_scale,
+                outline_group,
+                parent_gen.saturating_add(1),
+            );
+            let mpm_body = MpmBodyComp {
+                material: MpmMaterialKind::DynamicRigid,
+                youngs_modulus: 600.0,
+                poissons_ratio: 0.25,
+                density: (island.mass / (island.voxel_count as f32).max(1.0)).clamp(0.8, 4.0),
+                friction_angle_deg: 40.0,
+                fill_interior: false,
+                initial_velocity: world_vel.to_array(),
+                ..MpmBodyComp::default()
+            };
+            let bp = EntityBlueprint {
+                name: format!("{parent_name}_Debris_{}", idx + 1),
+                transform: tr,
+                material: Some(PixelMaterialComp {
+                    color: [220, 214, 204],
+                    ramp_id: 2,
+                    outline_group_id: outline_group,
+                    ..PixelMaterialComp::default()
+                }),
+                mpm_body: Some(mpm_body),
+                destructible_voxel: Some(dv),
+                ..EntityBlueprint::default()
+            };
+            pw.spawn_blueprint(bp);
+            spawned += 1;
+        }
+        if spawned > 0 {
+            pw.rebuild_children_and_transforms();
+        }
+        spawned
+    }
+
+    /// Rebuild Play-mode GPU splat/instance/MPM buffers directly from `pw` (used when runtime voxel
+    /// destruction or wildfire collapses carve geometry or spawn new `DynamicRigid` debris islands),
+    /// while leaving Edit `state.world` completely untouched for 100% lossless Stop rollback.
+    fn rebuild_play_gpu_world(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pw: &mut GameWorld,
+    ) {
+        pw.rebuild_children_and_transforms();
+        let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
+            .entity_ids()
+            .iter()
+            .filter_map(|&eid| {
+                let e = pw.hecs_entity(eid)?;
+                let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
+                if sk.skinned && !sk.skin_matrices.is_empty() {
+                    Some((eid, sk.skin_matrices.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        if MpmSolver::world_has_mpm(pw) {
+            self.entity_to_material.clear();
+            self.instance_local_bounds.clear();
+            let wb = self.mpm.rebuild_from_world_with_assets(
+                device,
+                queue,
+                pw,
+                Some(&mut self.state.assets),
+                Some(self.state.bake_resolution),
+                &mut self.pool,
+            );
+            self.entity_to_instance = self
+                .mpm
+                .entity_to_instance()
+                .cloned()
+                .unwrap_or_default();
+            let bindings = self.mpm.skinned_bindings().to_vec();
+            self.upload_skin_bindings(device, queue, &bindings);
+            for (eid, mats) in live_skin_palettes {
+                self.skinner.update_entity_bones(eid.0, &mats);
+            }
+            let trail_bindings = self.mpm.terrain_trail_bindings().to_vec();
+            self.upload_terrain_trail_bindings(device, &trail_bindings);
+            let chem_bindings = self.mpm.chemistry_surface_bindings().to_vec();
+            self.upload_chemistry_surface_bindings(device, &chem_bindings);
+            self.pool_splats_cpu = wb.splats;
+            self.sync_play_mpm_live_overlay(device, queue, pw);
+        } else {
+            self.mpm.clear();
+            let assembled = assemble_scene_instances(
+                pw,
+                &mut self.state.assets,
+                Some(self.state.bake_resolution),
+            );
+            self.pool.upload_rest_instanced(
+                device,
+                queue,
+                &assembled.local_splats,
+                &assembled.splat_instance_ids,
+                &assembled.instances,
+            );
+            self.pool
+                .upload_materials(device, queue, &assembled.materials);
+            self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
+            for (eid, mats) in live_skin_palettes {
+                self.skinner.update_entity_bones(eid.0, &mats);
+            }
+            self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
+            self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
+            self.pool_splats_cpu = assembled.local_splats;
+            self.instance_local_bounds = assembled.instance_local_bounds;
+            self.entity_to_instance = assembled.entity_to_instance;
+            self.entity_to_material = assembled.entity_to_material;
+        }
+        self.pool.set_use_live(true);
+        self.pending_rest_to_live_copy = true;
+        self.pending_mpm_reset = false;
+        self.skinner.mark_dirty();
+        self.terrain_trails.mark_dirty();
+        self.chemistry_surface.mark_dirty();
+        self.play_world_structure_dirty = true;
+        self.play_world_visuals_dirty = true;
+    }
+
+    /// Step Play mode's persistent 2.5D chemistry field, upload `Rgba32Float` GPU texture,
+    /// apply thermal updrafts to MPM, sync canonical elemental GAS status tags (`State.Burning`,
+    /// `State.Wet`, `State.Frozen`, `State.Electrified`), and burn/melt overlapping flammable/ice
+    /// `DestructibleVoxelComp` entities (allowing wildfire to collapse wooden bridges!).
+    fn step_play_living_world_cpu(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        pw: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+    ) -> bool {
+        let Some(cid) = find_active_chemistry_entity(pw) else {
+            self.chemistry_surface.deactivate_and_restore();
+            return false;
+        };
+        let Some(ce) = pw.hecs_entity(cid) else {
+            return false;
+        };
+
+        let (events, enabled, cell_size, origin_xz, grid_dims) = {
+            let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(ce) else {
+                return false;
+            };
+            if !ef.enabled {
+                self.chemistry_surface.deactivate_and_restore();
+                return false;
+            }
+            let (evs, cell_size, origin_xz, grid_dims) = {
+                let grid = ef.ensure_grid();
+                let evs = if dt > 0.0 {
+                    step_environment_field(grid, dt).events
+                } else {
+                    Vec::new()
+                };
+                (
+                    evs,
+                    grid.cell_size(),
+                    [grid.origin_x(), grid.origin_z()],
+                    [grid.grid_x(), grid.grid_z()],
+                )
+            };
+            if dt > 0.0 {
+                ef.dirty_texture = true;
+            }
+            (evs, true, cell_size, origin_xz, grid_dims)
+        };
+        if !enabled {
+            return false;
+        }
+
+        // 1. Upload Rgba32Float chemistry texture for `chemistry_surface.wgsl`
+        self.upload_world_chemistry_texture(device, queue, pw, sim_time);
+
+        if dt <= 0.0 {
+            return true;
+        }
+
+        // 2. Route thermal updraft events to MPM velocity impulses (capped per tick for stability)
+        let mut updrafts_emitted = 0usize;
+        for ev in &events {
+            if ev.kind == ChemistryEventKind::ThermalUpdraft && updrafts_emitted < 4 {
+                let ground_y = find_terrain_at_world_xz(pw, ev.pos_xz[0], ev.pos_xz[1])
+                    .and_then(|tid| {
+                        let te = pw.hecs_entity(tid)?;
+                        let tc = pw.ecs.get::<&TerrainComp>(te).ok()?;
+                        let g = pw
+                            .ecs
+                            .get::<&GlobalTransform>(te)
+                            .map(|gt| gt.0)
+                            .unwrap_or(Mat4::IDENTITY);
+                        Some(tc.sample_world(g, ev.pos_xz[0], ev.pos_xz[1]).pos[1])
+                    })
+                    .unwrap_or(0.0);
+                self.mpm.queue_impulse(
+                    [ev.pos_xz[0], ground_y + 0.5, ev.pos_xz[1]],
+                    [0.0, (ev.intensity * 5.0).clamp(0.5, 7.5), 0.0],
+                    ev.radius.max(1.2),
+                );
+                updrafts_emitted += 1;
+            }
+        }
+
+        // 3. Synchronize elemental exposure GAS status tags on active AbilitySystemComp entities
+        let asc_positions: Vec<(EntityId, [f32; 2])> = pw
+            .entity_ids()
+            .iter()
+            .filter_map(|&id| {
+                if !pw.is_effective_active(id) {
+                    return None;
+                }
+                let e = pw.hecs_entity(id)?;
+                if pw.ecs.get::<&AbilitySystemComp>(e).is_err() {
+                    return None;
+                }
+                let pos = pw
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0.w_axis.truncate())
+                    .unwrap_or(Vec3::ZERO);
+                Some((id, [pos.x, pos.z]))
+            })
+            .collect();
+
+        if !asc_positions.is_empty() {
+            let hints: Vec<(EntityId, engine_chemistry::ChemStatusHint)> = {
+                if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
+                    if let Some(ref grid) = ef.runtime_grid {
+                        asc_positions
+                            .iter()
+                            .map(|&(id, xz)| (id, grid.status_hint_at(xz[0], xz[1])))
+                            .collect()
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            };
+            const TAG_SPECS: [(u8, &str); 4] = [
+                (1 << 0, engine_chemistry::TAG_STATE_BURNING),
+                (1 << 1, engine_chemistry::TAG_STATE_WET),
+                (1 << 2, engine_chemistry::TAG_STATE_FROZEN),
+                (1 << 3, engine_chemistry::TAG_STATE_ELECTRIFIED),
+            ];
+            for (id, hint) in hints {
+                let mut want_mask = 0u8;
+                if hint.burning >= 0.15 {
+                    want_mask |= 1 << 0;
+                }
+                if hint.wet >= 0.35 && hint.frozen < 0.35 {
+                    want_mask |= 1 << 1;
+                }
+                if hint.frozen >= 0.35 {
+                    want_mask |= 1 << 2;
+                }
+                if hint.electrified >= 0.15 {
+                    want_mask |= 1 << 3;
+                }
+                let prev_mask = self.env_status_tags.get(&id).copied().unwrap_or(0);
+                if want_mask == prev_mask {
+                    continue;
+                }
+                if let Some(e) = pw.hecs_entity(id) {
+                    if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
+                        for &(bit, tag_str) in &TAG_SPECS {
+                            let had = (prev_mask & bit) != 0;
+                            let want = (want_mask & bit) != 0;
+                            if want && !had {
+                                asc.add_loose_tag(&GameplayTag::new(tag_str));
+                            } else if !want && had {
+                                asc.remove_loose_tag(&GameplayTag::new(tag_str));
+                            }
+                        }
+                    }
+                }
+                if want_mask == 0 {
+                    self.env_status_tags.remove(&id);
+                } else {
+                    self.env_status_tags.insert(id, want_mask);
+                }
+            }
+        }
+
+        // 4. Wildfire / heat <-> flammable & ice `DestructibleVoxelComp` cross-system coupling!
+        let voxel_ids: Vec<EntityId> = pw
+            .entity_ids()
+            .iter()
+            .copied()
+            .filter(|&id| {
+                pw.is_effective_active(id)
+                    && pw
+                        .hecs_entity(id)
+                        .and_then(|e| pw.ecs.get::<&DestructibleVoxelComp>(e).ok())
+                        .map(|dv| dv.generation < 2)
+                        .unwrap_or(false)
+            })
+            .collect();
+
+        if !voxel_ids.is_empty() && grid_dims[0] >= 2 && grid_dims[1] >= 2 && cell_size > 1e-4 {
+            // Collect hot burning cells overlapping each voxel structure's world XZ footprint
+            let mut burn_tasks: Vec<(EntityId, Vec<([f32; 2], f32, f32)>)> = Vec::new();
+            for &vid in &voxel_ids {
+                let Some(ve) = pw.hecs_entity(vid) else {
+                    continue;
+                };
+                let global = pw
+                    .ecs
+                    .get::<&GlobalTransform>(ve)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                let (lmin, lmax) = match pw.ecs.get::<&DestructibleVoxelComp>(ve) {
+                    Ok(dv) => dv.volume_cow().local_bounds(),
+                    Err(_) => continue,
+                };
+                let corners = [
+                    Vec3::new(lmin.x, lmin.y, lmin.z),
+                    Vec3::new(lmax.x, lmin.y, lmin.z),
+                    Vec3::new(lmin.x, lmax.y, lmin.z),
+                    Vec3::new(lmax.x, lmax.y, lmin.z),
+                    Vec3::new(lmin.x, lmin.y, lmax.z),
+                    Vec3::new(lmax.x, lmin.y, lmax.z),
+                    Vec3::new(lmin.x, lmax.y, lmax.z),
+                    Vec3::new(lmax.x, lmax.y, lmax.z),
+                ];
+                let mut wmin = Vec3::splat(f32::INFINITY);
+                let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+                for c in corners {
+                    let wc = global.transform_point3(c);
+                    wmin = wmin.min(wc);
+                    wmax = wmax.max(wc);
+                }
+                let pad = cell_size * 0.75;
+                let max_ix = (grid_dims[0] - 1) as i32;
+                let max_iz = (grid_dims[1] - 1) as i32;
+                let raw_ix0 = ((wmin.x - pad - origin_xz[0]) / cell_size).floor() as i32;
+                let raw_ix1 = ((wmax.x + pad - origin_xz[0]) / cell_size).ceil() as i32;
+                let raw_iz0 = ((wmin.z - pad - origin_xz[1]) / cell_size).floor() as i32;
+                let raw_iz1 = ((wmax.z + pad - origin_xz[1]) / cell_size).ceil() as i32;
+                if raw_ix1 < 0 || raw_ix0 > max_ix || raw_iz1 < 0 || raw_iz0 > max_iz {
+                    continue;
+                }
+                let ix0 = raw_ix0.clamp(0, max_ix) as u32;
+                let ix1 = raw_ix1.clamp(0, max_ix) as u32;
+                let iz0 = raw_iz0.clamp(0, max_iz) as u32;
+                let iz1 = raw_iz1.clamp(0, max_iz) as u32;
+                if ix0 > ix1 || iz0 > iz1 {
+                    continue;
+                }
+                let mut hot_spots: Vec<([f32; 2], f32, f32)> = Vec::new();
+                if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
+                    if let Some(ref grid) = ef.runtime_grid {
+                        for iz in iz0..=iz1 {
+                            for ix in ix0..=ix1 {
+                                if let Some(cell) = grid.cell_at(ix, iz) {
+                                    if cell.burn >= 0.25 || cell.temperature >= 180.0 {
+                                        let pos = grid.cell_to_world(ix, iz);
+                                        hot_spots.push((pos, cell.burn, cell.temperature));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if !hot_spots.is_empty() {
+                    // Prioritize hottest cells first (capped to keep per-tick cost bounded)
+                    hot_spots.sort_by(|a, b| {
+                        b.1.partial_cmp(&a.1)
+                            .unwrap_or(std::cmp::Ordering::Equal)
+                    });
+                    hot_spots.truncate(6);
+                    burn_tasks.push((vid, hot_spots));
+                }
+            }
+
+            let mut any_voxel_changed = false;
+            let mut any_mpm_voxel_modified = false;
+            let mut spawned_islands: Vec<(
+                String,
+                Mat4,
+                f32,
+                u16,
+                u32,
+                engine_destruct::DebrisIsland,
+            )> = Vec::new();
+            let mut secondary_blasts: Vec<Vec3> = Vec::new();
+
+            for (vid, hot_spots) in burn_tasks {
+                let Some(ve) = pw.hecs_entity(vid) else {
+                    continue;
+                };
+                let is_mpm_ent = self.mpm.is_mpm_entity(vid)
+                    || pw.ecs.get::<&MpmBodyComp>(ve).is_ok();
+                let global = pw
+                    .ecs
+                    .get::<&GlobalTransform>(ve)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                if !global.is_finite() || global.determinant().abs() <= 1e-8 {
+                    continue;
+                }
+                let inv = global.inverse();
+                let sx = global.x_axis.truncate().length();
+                let sy = global.y_axis.truncate().length();
+                let sz = global.z_axis.truncate().length();
+                let scale_avg = ((sx + sy + sz) / 3.0).max(1e-4);
+                let parent_name = pw
+                    .ecs
+                    .get::<&Name>(ve)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|_| format!("Voxel_{}", vid.0));
+
+                let Ok(mut dv) = pw.ecs.get::<&mut DestructibleVoxelComp>(ve) else {
+                    continue;
+                };
+                let (lmin, lmax) = dv.volume_cow().local_bounds();
+                let local_mid_y = 0.5 * (lmin.y + lmax.y);
+                let vs = dv.voxel_size;
+                let world_high_y = global
+                    .transform_point3(Vec3::new(0.0, (lmax.y - vs * 0.5).max(lmin.y), 0.0))
+                    .y;
+                let world_mid_y = global.transform_point3(Vec3::new(0.0, local_mid_y, 0.0)).y;
+                let world_low_y = global
+                    .transform_point3(Vec3::new(0.0, (lmin.y + vs * 1.5).min(lmax.y), 0.0))
+                    .y;
+                let burn_rad_world = (cell_size * 1.15).max(0.65);
+                let local_rad = burn_rad_world / scale_avg;
+                let splat_scale = dv.splat_scale;
+                let outline_group = dv.outline_group_id;
+                let generation = dv.generation;
+
+                for (pos_xz, burn, temp) in hot_spots {
+                    let intensity = (burn.max((temp - 150.0) / 300.0).clamp(0.0, 1.0))
+                        * (dt * 12.0).clamp(0.35, 1.5);
+                    for sample_y in [world_high_y, world_mid_y, world_low_y] {
+                        let lp = inv.transform_point3(Vec3::new(pos_xz[0], sample_y, pos_xz[1]));
+                        let res = dv.burn_flammable_sphere(lp, local_rad, intensity);
+                        if res.removed_count > 0 || !res.detached_islands.is_empty() {
+                            any_voxel_changed = true;
+                            if is_mpm_ent {
+                                any_mpm_voxel_modified = true;
+                            }
+                            for sec in res.secondary_explosions {
+                                secondary_blasts.push(global.transform_point3(Vec3::from(sec)));
+                            }
+                            for island in res.detached_islands {
+                                spawned_islands.push((
+                                    parent_name.clone(),
+                                    global,
+                                    splat_scale,
+                                    outline_group,
+                                    generation,
+                                    island,
+                                ));
+                            }
+                        }
+                        if temp >= 45.0 {
+                            let melt_res = dv.melt_ice_sphere(lp, local_rad);
+                            if melt_res.removed_count > 0 || !melt_res.detached_islands.is_empty() {
+                                any_voxel_changed = true;
+                                if is_mpm_ent {
+                                    any_mpm_voxel_modified = true;
+                                }
+                                for island in melt_res.detached_islands {
+                                    spawned_islands.push((
+                                        parent_name.clone(),
+                                        global,
+                                        splat_scale,
+                                        outline_group,
+                                        generation,
+                                        island,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut spawned_n = Self::spawn_detached_islands_in_play_world(pw, spawned_islands);
+            if !secondary_blasts.is_empty() {
+                let seeds: Vec<(Vec3, f32, f32, Option<EntityId>)> = secondary_blasts
+                    .into_iter()
+                    .take(4)
+                    .map(|p| (p, 2.2, 6.0, None))
+                    .collect();
+                let (sec_rem, sec_isl, _, sec_mpm_mod, fire_ignitions) =
+                    self.apply_destruct_blasts_cpu(pw, seeds);
+                if sec_rem > 0 {
+                    any_voxel_changed = true;
+                }
+                spawned_n += sec_isl;
+                any_mpm_voxel_modified |= sec_mpm_mod;
+                if !fire_ignitions.is_empty() {
+                    if let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(ce) {
+                        let grid = ef.ensure_grid();
+                        for (pos_xz, r) in &fire_ignitions {
+                            grid.inject(pos_xz[0], pos_xz[1], *r, ElementKind::Fire, 1.0);
+                            grid.inject(pos_xz[0], pos_xz[1], *r * 0.85, ElementKind::Oil, 0.5);
+                        }
+                        ef.dirty_texture = true;
+                    }
+                    self.upload_world_chemistry_texture(device, queue, pw, sim_time);
+                }
+            }
+            if any_voxel_changed || spawned_n > 0 {
+                if self.mpm.particle_count() > 0 && spawned_n == 0 && !any_mpm_voxel_modified {
+                    if !self.rebuild_mpm_static_tail_gpu(device, queue, pw) {
+                        self.rebuild_play_gpu_world(device, queue, pw);
+                    }
+                } else {
+                    self.rebuild_play_gpu_world(device, queue, pw);
+                }
+            }
+        }
+
+        true
     }
 
     /// Evaluate CPU animation state (clips, state machine, IK/Aim/Springs, bound/socketed transforms,
@@ -2080,13 +3209,19 @@ impl EngineHost {
             }
         }
         if !has_any_rig_or_socket {
+            let step_total_dt = (ticks as f32) * tick_dt;
             let trails_active = if ticks > 0 || init_pose {
-                self.step_play_terrain_trails_cpu(&mut pw, (ticks as f32) * tick_dt)
+                self.step_play_terrain_trails_cpu(&mut pw, step_total_dt)
+            } else {
+                false
+            };
+            let living_active = if ticks > 0 || init_pose {
+                self.step_play_living_world_cpu(device, queue, &mut pw, step_total_dt, sim_time)
             } else {
                 false
             };
             self.play_world = Some(pw);
-            return trails_active;
+            return trails_active || living_active;
         }
 
         // Run `ticks` animation steps (or 1 zero-dt Frame-0 pose pass right after Enter Play!)
@@ -2247,18 +3382,24 @@ impl EngineHost {
                     cue_merged_out.structure_changed |= out.structure_changed;
                     cue_merged_out.terrain_craters.extend(out.terrain_craters);
                     cue_merged_out.terrain_trails.extend(out.terrain_trails);
+                    cue_merged_out.chem_injects.extend(out.chem_injects);
+                    cue_merged_out.destruct_blasts.extend(out.destruct_blasts);
                     cue_merged_out.logs.extend(out.logs);
                 }
             }
         }
 
-        self.step_play_terrain_trails_cpu(&mut pw, (eval_steps as f32) * step_dt);
+        let step_total_dt = (eval_steps as f32) * step_dt;
+        self.step_play_terrain_trails_cpu(&mut pw, step_total_dt);
+        self.step_play_living_world_cpu(device, queue, &mut pw, step_total_dt, sim_time);
         self.play_world = Some(pw);
         if !cue_merged_out.impulses.is_empty()
             || !cue_merged_out.dirty_instances.is_empty()
             || cue_merged_out.structure_changed
             || !cue_merged_out.terrain_craters.is_empty()
             || !cue_merged_out.terrain_trails.is_empty()
+            || !cue_merged_out.chem_injects.is_empty()
+            || !cue_merged_out.destruct_blasts.is_empty()
         {
             self.apply_play_world_script_output(device, queue, &cue_merged_out);
         }
@@ -2590,6 +3731,7 @@ impl EngineHost {
             self.pending_rest_to_live_copy = false;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
             live_copied_needs_mpm_sync = has_mpm;
         }
 
@@ -2633,35 +3775,40 @@ impl EngineHost {
                         any_anim = true;
                     }
                 }
-                if has_mpm && rem_sim > 0 {
+                if rem_sim > 0 {
                     rem_sim -= 1;
-                    let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mpm_lockstep_tick"),
-                    });
-                    if self.pending_rest_to_live_copy {
-                        self.pool.copy_rest_to_live(&mut enc);
-                        self.pending_rest_to_live_copy = false;
-                        self.skinner.mark_dirty();
-                        self.terrain_trails.mark_dirty();
+                    if self.mode.is_playing() && self.mpm.particle_count() > 0 {
+                        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("mpm_lockstep_tick"),
+                        });
+                        if self.pending_rest_to_live_copy {
+                            self.pool.copy_rest_to_live(&mut enc);
+                            self.pending_rest_to_live_copy = false;
+                            self.skinner.mark_dirty();
+                            self.terrain_trails.mark_dirty();
+                            self.chemistry_surface.mark_dirty();
+                        }
+                        self.mpm.encode_step(
+                            device,
+                            queue,
+                            &mut enc,
+                            &self.pool,
+                            1,
+                            tick_dt,
+                            start_t + (t as f32) * tick_dt,
+                            debug_mode,
+                        );
+                        queue.submit(Some(enc.finish()));
+                        any_phys = true;
+                        live_copied_needs_mpm_sync = false;
                     }
-                    self.mpm.encode_step(
-                        device,
-                        queue,
-                        &mut enc,
-                        &self.pool,
-                        1,
-                        tick_dt,
-                        start_t + (t as f32) * tick_dt,
-                        debug_mode,
-                    );
-                    queue.submit(Some(enc.finish()));
-                    any_phys = true;
-                    live_copied_needs_mpm_sync = false;
                 }
             }
+            let cur_has_mpm = self.mode.is_playing() && self.mpm.particle_count() > 0;
             if self.pending_rest_to_live_copy
                 || self.skinner.has_skinned_splats()
                 || self.terrain_trails.has_terrain_splats()
+                || self.chemistry_surface.needs_pass()
                 || live_copied_needs_mpm_sync
             {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -2672,9 +3819,10 @@ impl EngineHost {
                     self.pending_rest_to_live_copy = false;
                     self.skinner.mark_dirty();
                     self.terrain_trails.mark_dirty();
-                    live_copied_needs_mpm_sync = has_mpm;
+                    self.chemistry_surface.mark_dirty();
+                    live_copied_needs_mpm_sync = cur_has_mpm;
                 }
-                if live_copied_needs_mpm_sync && has_mpm {
+                if live_copied_needs_mpm_sync && cur_has_mpm {
                     // 0-tick MPM sync (`cs_sync_splats` only) preserves live MPM particle positions after rest->live copy!
                     self.mpm.encode_step(
                         device,
@@ -2690,10 +3838,20 @@ impl EngineHost {
                 if self.skinner.encode_skin_pass(device, queue, &mut enc, &self.pool) {
                     any_anim = true;
                 }
-                if self
+                let trails_ran = self
                     .terrain_trails
-                    .encode_pass(device, queue, &mut enc, &self.pool)
-                {
+                    .encode_pass(device, queue, &mut enc, &self.pool);
+                if trails_ran {
+                    any_anim = true;
+                }
+                if self.chemistry_surface.needs_pass() {
+                    self.chemistry_surface.encode_pass(
+                        device,
+                        queue,
+                        &mut enc,
+                        &self.pool,
+                        trails_ran,
+                    );
                     any_anim = true;
                 }
                 queue.submit(Some(enc.finish()));
@@ -2713,6 +3871,7 @@ impl EngineHost {
             if any_phys
                 || self.skinner.has_skinned_splats()
                 || self.terrain_trails.has_terrain_splats()
+                || self.chemistry_surface.needs_pass()
             {
                 device.poll(wgpu::Maintain::Wait);
             }
@@ -2724,6 +3883,7 @@ impl EngineHost {
                 self.schedule.metrics.script_gas_runs.saturating_add(1);
         }
         {
+            let had_rest_copy = self.pending_rest_to_live_copy;
             let mut anim_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("anim_flush_pass"),
             });
@@ -2732,6 +3892,10 @@ impl EngineHost {
                 queue.submit(Some(anim_enc.finish()));
                 self.schedule.metrics.animation_runs =
                     self.schedule.metrics.animation_runs.saturating_add(1);
+            }
+            if had_rest_copy && !self.pending_rest_to_live_copy {
+                live_copied_needs_mpm_sync |=
+                    self.mode.is_playing() && self.mpm.particle_count() > 0;
             }
         }
         if self.pending_rest_to_live_copy {
@@ -2742,14 +3906,19 @@ impl EngineHost {
             self.pending_rest_to_live_copy = false;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
             self.skinner
                 .encode_skin_pass(device, queue, &mut enc, &self.pool);
-            self.terrain_trails
+            let trails_ran = self
+                .terrain_trails
                 .encode_pass(device, queue, &mut enc, &self.pool);
+            self.chemistry_surface
+                .encode_pass(device, queue, &mut enc, &self.pool, trails_ran);
             queue.submit(Some(enc.finish()));
-            live_copied_needs_mpm_sync = has_mpm;
+            live_copied_needs_mpm_sync = self.mode.is_playing() && self.mpm.particle_count() > 0;
         }
-        if has_mpm && (self.pending_sim_ticks > 0 || live_copied_needs_mpm_sync) {
+        let cur_has_mpm = self.mode.is_playing() && self.mpm.particle_count() > 0;
+        if cur_has_mpm && (self.pending_sim_ticks > 0 || live_copied_needs_mpm_sync) {
             let ticks = self.pending_sim_ticks;
             self.pending_sim_ticks = 0;
             let tick_dt = self.pending_sim_dt;
@@ -2938,7 +4107,8 @@ impl EngineHost {
                     "engine.render_turn",
                     "engine.render_passes",
                     "engine.physics_stats",
-                    "engine.terrain_export_heightmap"
+                    "engine.terrain_export_heightmap",
+                    "engine.chem_export_heatmap"
                 ]
             })),
             "engine.physics_stats" => {
@@ -3084,6 +4254,105 @@ impl EngineHost {
                             .map(|g| g.0)
                             .unwrap_or(Mat4::IDENTITY);
                         serde_json::to_value(tc.sample_world(global, x, z))
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::PcgInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let pid = match entity {
+                            Some(id) => id,
+                            None => world
+                                .entity_ids()
+                                .iter()
+                                .copied()
+                                .find(|&id| {
+                                    world.is_effective_active(id)
+                                        && world
+                                            .hecs_entity(id)
+                                            .map(|e| world.ecs.get::<&PcgWorldComp>(e).is_ok())
+                                            .unwrap_or(false)
+                                })
+                                .ok_or_else(|| {
+                                    (-32000, "No active PcgWorldComp entity in scene".to_string())
+                                })?,
+                        };
+                        let e = world
+                            .hecs_entity(pid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", pid.0)))?;
+                        let pcg = world.ecs.get::<&PcgWorldComp>(e).map_err(|_| {
+                            (-32000, format!("Entity {} has no PcgWorldComp", pid.0))
+                        })?;
+                        let plan = engine_pcg::compile_world_recipe(&pcg.recipe);
+                        serde_json::to_value(engine_pcg::inspect_compiled_plan(&plan))
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::ChemistryInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let cid = match entity {
+                            Some(id) => id,
+                            None => find_active_chemistry_entity(world).ok_or_else(|| {
+                                (
+                                    -32000,
+                                    "No active EnvironmentFieldComp entity in scene".to_string(),
+                                )
+                            })?,
+                        };
+                        let e = world
+                            .hecs_entity(cid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", cid.0)))?;
+                        let ef = world.ecs.get::<&EnvironmentFieldComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no EnvironmentFieldComp", cid.0),
+                            )
+                        })?;
+                        serde_json::to_value(ef.inspect_snapshot())
+                            .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::ChemistrySample { entity, x, z } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let cid = match entity {
+                            Some(id) => id,
+                            None => find_active_chemistry_entity(world).ok_or_else(|| {
+                                (
+                                    -32000,
+                                    "No active EnvironmentFieldComp entity in scene".to_string(),
+                                )
+                            })?,
+                        };
+                        let e = world
+                            .hecs_entity(cid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", cid.0)))?;
+                        let ef = world.ecs.get::<&EnvironmentFieldComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no EnvironmentFieldComp", cid.0),
+                            )
+                        })?;
+                        let sample = if let Some(ref grid) = ef.runtime_grid {
+                            grid.sample_world(x, z)
+                        } else {
+                            let mut cloned = (*ef).clone();
+                            seed_env_field_from_world_terrain(world, &mut cloned);
+                            cloned.ensure_grid().sample_world(x, z)
+                        };
+                        serde_json::to_value(sample).map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::DestructInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let e = world
+                            .hecs_entity(entity)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", entity.0)))?;
+                        let dv = world.ecs.get::<&DestructibleVoxelComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no DestructibleVoxelComp", entity.0),
+                            )
+                        })?;
+                        serde_json::to_value(dv.inspect_snapshot())
                             .map_err(|e| (-32603, e.to_string()))
                     }
                     EngineQuery::ScriptLogs { limit } => {
@@ -3245,6 +4514,58 @@ impl EngineHost {
                     "height": h,
                     "min_height": min_h,
                     "max_height": max_h,
+                }))
+            }
+            "engine.chem_export_heatmap" => {
+                self.flush_pending_gpu_state(device, queue);
+                #[derive(serde::Deserialize)]
+                struct ChemHeatReq {
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                    out: PathBuf,
+                }
+                let req: ChemHeatReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid chem_export_heatmap params: {e}")))?;
+                let world = self.active_world();
+                let cid = match req.entity {
+                    Some(id) => id,
+                    None => find_active_chemistry_entity(world).ok_or_else(|| {
+                        (
+                            -32000,
+                            "No active EnvironmentFieldComp entity in scene".to_string(),
+                        )
+                    })?,
+                };
+                let e = world
+                    .hecs_entity(cid)
+                    .ok_or_else(|| (-32000, format!("Entity {} not found", cid.0)))?;
+                let ef = world.ecs.get::<&EnvironmentFieldComp>(e).map_err(|_| {
+                    (
+                        -32000,
+                        format!("Entity {} has no EnvironmentFieldComp", cid.0),
+                    )
+                })?;
+                let (w, h, rgba, snap) = if let Some(ref grid) = ef.runtime_grid {
+                    let (w, h, rgba) = render_heatmap_rgba8(grid);
+                    (w, h, rgba, ef.inspect_snapshot())
+                } else {
+                    let mut cloned = (*ef).clone();
+                    seed_env_field_from_world_terrain(world, &mut cloned);
+                    let snap = cloned.inspect_snapshot();
+                    let (w, h, rgba) = render_heatmap_rgba8(cloned.ensure_grid());
+                    (w, h, rgba, snap)
+                };
+                engine_render::observability::save_rgba8_png(&req.out, w, h, &rgba)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "output": req.out.display().to_string(),
+                    "width": w,
+                    "height": h,
+                    "active_burn_cells": snap.active_burn_cells,
+                    "charred_cells": snap.charred_cells,
+                    "wet_cells": snap.wet_cells,
+                    "frozen_cells": snap.frozen_cells,
+                    "charged_cells": snap.charged_cells,
                 }))
             }
             _ => Err((-32601, format!("Method '{method}' not found"))),
@@ -8003,6 +9324,401 @@ return M
         assert!((edit_hp_base - 150.0).abs() < 1e-4);
         assert!((edit_hp_curr - 150.0).abs() < 1e-4);
     }
+
+    #[test]
+    fn living_world_wave2_pcg_chemistry_wildfire_and_watchtower_collapse_rollback() {
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless GPU");
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+
+        // 1. Compile deterministic PCG Living Valley recipe into Edit world
+        let recipe = engine_pcg::PcgWorldRecipe::living_valley_default();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::PcgCompileWorld {
+                recipe,
+                seed_chemistry: true,
+                replace_world: true,
+            },
+            None,
+        )
+        .expect("pcg compile world");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let edit_entity_count = host.state.world.entity_count();
+        let entities = host.state.world.list_entities(None);
+        let bridge_id = entities
+            .iter()
+            .find(|e| e.name.contains("WoodenBridge") || e.name.contains("Bridge"))
+            .expect("PCG WoodenBridge entity")
+            .id;
+        let tower_id = entities
+            .iter()
+            .find(|e| e.name.contains("Watchtower") || e.name.contains("Tower"))
+            .expect("PCG Watchtower entity")
+            .id;
+
+        let bridge_edit_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: bridge_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        let tower_edit_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: tower_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert!(bridge_edit_voxels > 40 && tower_edit_voxels > 100);
+
+        let bridge_pos = host
+            .state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(host.state.world.hecs_entity(bridge_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+        let tower_pos = host
+            .state
+            .world
+            .ecs
+            .get::<&GlobalTransform>(host.state.world.hecs_entity(tower_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+
+        // 2. Enter Play mode -> EnvironmentField seeds from ValleyTerrain & uploads Rgba32Float GPU texture
+        host.enter_play();
+        host.step_sim(2, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(
+            host.chemistry_surface.is_active(),
+            "GpuChemistrySurface must activate in Play mode"
+        );
+        assert!(
+            host.chemistry_surface.dispatch_count() > 0,
+            "chemistry_surface.wgsl must dispatch in Play mode"
+        );
+        let chem_snap0 = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::ChemistryInspect { entity: None }).unwrap(),
+            )
+            .unwrap();
+        assert!(
+            chem_snap0["wet_cells"].as_u64().unwrap_or(0) > 0,
+            "Terrain-seeded river must populate wet_cells: {chem_snap0}"
+        );
+
+        // 3. Inject wildfire onto the WoodenBridge and step chemistry -> flammable wood burns!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryInject {
+                entity: None,
+                pos_xz: [bridge_pos.x, bridge_pos.z],
+                radius: 2.2,
+                element: ElementKind::Fire,
+                strength: 1.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("inject fire on bridge");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::ChemistryStep {
+                steps: 12,
+                dt: Some(1.0 / 20.0),
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("step chemistry");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let bridge_play_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: bridge_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            bridge_play_voxels < bridge_edit_voxels,
+            "Wildfire chemistry must burn flammable WoodenBridge voxels: before={bridge_edit_voxels}, after={bridge_play_voxels}"
+        );
+
+        // 4. Blast Watchtower base pillars -> upper watchtower detaches as DynamicRigid MPM debris!
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::DestructBlast {
+                entity: Some(tower_id),
+                world_center: [tower_pos.x, tower_pos.y + 0.6, tower_pos.z],
+                radius: 1.9,
+                power: 8.0,
+                edit_persistent: false,
+            },
+            None,
+        )
+        .expect("blast watchtower base");
+        host.step_sim(16, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        let tower_play_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: tower_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            tower_play_voxels < tower_edit_voxels,
+            "Blast must remove Watchtower voxels & detach upper island: before={tower_edit_voxels}, after={tower_play_voxels}"
+        );
+        let play_entity_count = host.play_world.as_ref().unwrap().entity_count();
+        assert!(
+            play_entity_count > edit_entity_count,
+            "Watchtower collapse must spawn independent DynamicRigid DebrisIsland entities: edit={edit_entity_count}, play={play_entity_count}"
+        );
+        assert!(
+            host.mpm.rigid_body_count() > 0 && host.mpm.particle_count() > 0,
+            "Detached DebrisIsland must activate GPU MPM DynamicRigid solver (rb={}, p={})",
+            host.mpm.rigid_body_count(),
+            host.mpm.particle_count()
+        );
+        let mpm_stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(mpm_stats.nan_count, 0, "Zero NaNs in falling voxel rigid debris");
+
+        // 5. Export live chemistry heatmap PNG via RPC
+        let heatmap_path = std::env::temp_dir().join("codeclaw_wave2_chem_heatmap_test.png");
+        let _ = std::fs::remove_file(&heatmap_path);
+        let heat_res = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.chem_export_heatmap",
+                serde_json::json!({ "out": heatmap_path }),
+            )
+            .expect("export chemistry heatmap");
+        assert!(heatmap_path.exists(), "Heatmap PNG must be written: {heat_res}");
+        let _ = std::fs::remove_file(&heatmap_path);
+
+        // 6. Stop Play -> 100% lossless rollback of Edit entities, voxel volumes, and GPU chemistry surface!
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(host.play_world.is_none());
+        assert_eq!(
+            host.state.world.entity_count(),
+            edit_entity_count,
+            "Stop must remove all Play-spawned DebrisIsland entities"
+        );
+        let bridge_restored_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: bridge_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        let tower_restored_voxels = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.query",
+                serde_json::to_value(EngineQuery::DestructInspect { entity: tower_id }).unwrap(),
+            )
+            .unwrap()["current_solid_count"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(bridge_restored_voxels, bridge_edit_voxels);
+        assert_eq!(tower_restored_voxels, tower_edit_voxels);
+        assert!(!host.chemistry_surface.is_active());
+    }
+
+    #[test]
+    fn living_world_wave2_mpm_crater_preserves_voxels_and_chemistry_deactivate_restores() {
+        let gpu = engine_gpu::context::GpuContext::new_headless().expect("headless GPU");
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+
+        let recipe = engine_pcg::PcgWorldRecipe::living_valley_default();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::PcgCompileWorld {
+                recipe,
+                seed_chemistry: true,
+                replace_world: true,
+            },
+            None,
+        )
+        .expect("pcg compile world");
+
+        // Add an MPM dynamic elastic sphere high above the valley so MPM solver is active
+        let ball_bp = EntityBlueprint {
+            name: "TestMpmSphere".into(),
+            transform: Transform {
+                pos: [0.0, 4.5, 0.0],
+                rot_deg: [0.0; 3],
+                scale: [1.0; 3],
+            },
+            sdf: Some(ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.45 },
+                op: CsgOp::Union,
+                res_override: Some(0.14),
+                ..ProceduralSdfComp::default()
+            }),
+            material: Some(PixelMaterialComp::default()),
+            mpm_body: Some(MpmBodyComp {
+                material: MpmMaterialKind::Elastic,
+                ..MpmBodyComp::default()
+            }),
+            ..EntityBlueprint::default()
+        };
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::SpawnEntity { blueprint: ball_bp },
+            None,
+        )
+        .expect("spawn mpm sphere");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        // Verify Finding #4: bake_world_with_assets includes DestructibleVoxelComp splats
+        let mut tmp_assets = AssetServer::new();
+        let baked_cpu = engine_scene::scene_doc::bake_world_with_assets(
+            &host.state.world,
+            &mut tmp_assets,
+            Some(host.state.bake_resolution),
+        );
+        assert!(
+            baked_cpu.splats.len() > 2000,
+            "bake_world_with_assets must emit terrain + voxel splats (got {})",
+            baked_cpu.splats.len()
+        );
+
+        host.enter_play();
+        host.step_sim(10, Some(1.0 / 60.0));
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(host.mpm.particle_count() > 0);
+        let splats_before_crater = host.pool_splats_cpu.len();
+        let chem_meta_before = host.chemistry_surface.total_meta();
+        let stats_before = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert!(stats_before.avg_speed > 0.1, "MPM sphere should be falling");
+
+        // Finding #1: Play terrain crater in MPM scene must preserve static voxel splats & chem bindings
+        host.apply_play_terrain_crater(&gpu.device, &gpu.queue, 2.0, 2.0, 1.0, 0.4)
+            .expect("apply play crater");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let splats_after_crater = host.pool_splats_cpu.len();
+        assert!(
+            splats_after_crater + 500 >= splats_before_crater,
+            "MPM terrain crater must NOT erase static DestructibleVoxelComp splats: before={splats_before_crater}, after={splats_after_crater}"
+        );
+        assert!(
+            host.chemistry_surface.total_meta() > 0
+                && host.chemistry_surface.total_meta() + 500 >= chem_meta_before,
+            "MPM terrain crater must rebuild chemistry_surface_bindings cleanly"
+        );
+
+        // Finding #2: Static voxel carve with 0 spawned islands must NOT reset live MPM particle motion!
+        let tower_id = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .list_entities(None)
+            .into_iter()
+            .find(|e| e.name.contains("Watchtower") || e.name.contains("Tower"))
+            .expect("Watchtower")
+            .id;
+        let tower_pos = host
+            .play_world
+            .as_ref()
+            .unwrap()
+            .ecs
+            .get::<&GlobalTransform>(host.play_world.as_ref().unwrap().hecs_entity(tower_id).unwrap())
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+        host.handle_destruct_blast(
+            &gpu.device,
+            &gpu.queue,
+            Some(tower_id),
+            [tower_pos.x, tower_pos.y + 0.3, tower_pos.z + 0.9],
+            0.45,
+            5.0,
+        )
+        .expect("small corner carve");
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        let stats_after_carve = host.mpm.readback_stats(&gpu.device, &gpu.queue);
+        assert!(
+            stats_after_carve.avg_speed > 0.1,
+            "Static voxel carve with 0 islands must preserve live MPM velocities (avg_speed={:.3})",
+            stats_after_carve.avg_speed
+        );
+
+        // Finding #3: Deactivating chemistry mid-Play must still dispatch its GPU restore pass!
+        let dispatches_before = host.chemistry_surface.dispatch_count();
+        host.chemistry_surface.deactivate_and_restore();
+        assert!(
+            host.chemistry_surface.needs_pass(),
+            "deactivate_and_restore must request a one-shot restore pass"
+        );
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        assert!(
+            host.chemistry_surface.dispatch_count() > dispatches_before,
+            "EngineHost must dispatch the chemistry restore pass when deactivated"
+        );
+        assert!(!host.chemistry_surface.needs_pass());
+
+        host.stop_play();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -8222,9 +9938,149 @@ fn play_material_override(
     }
 }
 
-/// Clone an Edit `GameWorld` into a Play snapshot with every `AbilitySystemComp` and `AnimPlayerComp` runtime-initialized.
+fn find_active_chemistry_entity(world: &GameWorld) -> Option<EntityId> {
+    world.entity_ids().iter().copied().find(|&id| {
+        world.is_effective_active(id)
+            && world
+                .hecs_entity(id)
+                .map(|e| world.ecs.get::<&EnvironmentFieldComp>(e).is_ok())
+                .unwrap_or(false)
+    })
+}
+
+fn seed_env_field_from_flammable_voxels(world: &GameWorld, ef: &mut EnvironmentFieldComp) {
+    use engine_destruct::VoxelMaterialKind;
+    let grid = ef.ensure_grid();
+    let cs = grid.cell_size();
+    let gx = grid.grid_x();
+    let gz = grid.grid_z();
+    if cs <= 1e-4 || gx < 2 || gz < 2 {
+        return;
+    }
+    let ox = grid.origin_x();
+    let oz = grid.origin_z();
+
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) else {
+            continue;
+        };
+        let vol = dv.volume_cow();
+        let has_wood = vol.cells.iter().any(|&c| c == VoxelMaterialKind::Wood as u8);
+        let has_explosive = vol
+            .cells
+            .iter()
+            .any(|&c| c == VoxelMaterialKind::Explosive as u8);
+        let has_metal = vol
+            .cells
+            .iter()
+            .any(|&c| c == VoxelMaterialKind::Metal as u8);
+        if !has_wood && !has_explosive && !has_metal {
+            continue;
+        }
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let (lmin, lmax) = vol.local_bounds();
+        let corners = [
+            Vec3::new(lmin.x, lmin.y, lmin.z),
+            Vec3::new(lmax.x, lmin.y, lmin.z),
+            Vec3::new(lmin.x, lmax.y, lmin.z),
+            Vec3::new(lmax.x, lmax.y, lmin.z),
+            Vec3::new(lmin.x, lmin.y, lmax.z),
+            Vec3::new(lmax.x, lmin.y, lmax.z),
+            Vec3::new(lmin.x, lmax.y, lmax.z),
+            Vec3::new(lmax.x, lmax.y, lmax.z),
+        ];
+        let mut wmin = Vec3::splat(f32::INFINITY);
+        let mut wmax = Vec3::splat(f32::NEG_INFINITY);
+        for c in corners {
+            let wc = global.transform_point3(c);
+            wmin = wmin.min(wc);
+            wmax = wmax.max(wc);
+        }
+        let ix0 = (((wmin.x - ox) / cs).floor().max(0.0) as u32).min(gx - 1);
+        let ix1 = (((wmax.x - ox) / cs).ceil().max(0.0) as u32).min(gx - 1);
+        let iz0 = (((wmin.z - oz) / cs).floor().max(0.0) as u32).min(gz - 1);
+        let iz1 = (((wmax.z - oz) / cs).ceil().max(0.0) as u32).min(gz - 1);
+        for iz in iz0..=iz1 {
+            for ix in ix0..=ix1 {
+                if let Some(cell) = grid.cell_mut(ix, iz) {
+                    if has_wood {
+                        // Dry timber bridge decks & crates above terrain/water carry combustible wood fuel.
+                        cell.fuel = cell.fuel.max(0.82);
+                        cell.moisture = cell.moisture.min(0.10);
+                    }
+                    if has_explosive {
+                        cell.oil = cell.oil.max(0.55);
+                        cell.fuel = cell.fuel.max(0.65);
+                        cell.moisture = cell.moisture.min(0.10);
+                    }
+                }
+                if has_metal {
+                    let idx = grid.idx(ix, iz);
+                    if idx < grid.conductive_mask.len() {
+                        grid.conductive_mask[idx] = 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn seed_env_field_from_world_terrain(world: &GameWorld, ef: &mut EnvironmentFieldComp) {
+    if !ef.seed_from_scene_terrain {
+        ef.ensure_grid();
+        return;
+    }
+    let first_terrain = world.entity_ids().iter().find_map(|&tid| {
+        if !world.is_effective_active(tid) {
+            return None;
+        }
+        let te = world.hecs_entity(tid)?;
+        let tc = world.ecs.get::<&TerrainComp>(te).ok()?;
+        let g = world
+            .ecs
+            .get::<&GlobalTransform>(te)
+            .map(|gt| gt.0)
+            .unwrap_or(Mat4::IDENTITY);
+        Some(((*tc).clone(), g))
+    });
+    if let Some((tc, g)) = first_terrain {
+        ef.seed_from_terrain_with_overrides(&tc, g);
+    } else {
+        ef.ensure_grid();
+    }
+    seed_env_field_from_flammable_voxels(world, ef);
+}
+
+/// Clone an Edit `GameWorld` into a Play snapshot with every `AbilitySystemComp`, `AnimPlayerComp`,
+/// `TerrainComp`, `DestructibleVoxelComp`, and `EnvironmentFieldComp` runtime-initialized.
 pub(crate) fn clone_play_world_initialized(world: &GameWorld) -> GameWorld {
     let pw = world.clone_snapshot();
+    // Snapshot first active terrain (if any) before mutating EnvironmentFieldComp so Play chemistry
+    // automatically inherits river moisture, shoreline dampness, and biome fuel/frost!
+    let first_terrain: Option<(TerrainComp, Mat4)> = pw.entity_ids().iter().find_map(|&tid| {
+        if !pw.is_effective_active(tid) {
+            return None;
+        }
+        let te = pw.hecs_entity(tid)?;
+        let tc = pw.ecs.get::<&TerrainComp>(te).ok()?;
+        let g = pw
+            .ecs
+            .get::<&GlobalTransform>(te)
+            .map(|gt| gt.0)
+            .unwrap_or(Mat4::IDENTITY);
+        Some(((*tc).clone(), g))
+    });
+    let mut chem_ids: Vec<EntityId> = Vec::new();
     for &id in pw.entity_ids() {
         if let Some(e) = pw.hecs_entity(id) {
             if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
@@ -8235,6 +10091,28 @@ pub(crate) fn clone_play_world_initialized(world: &GameWorld) -> GameWorld {
             }
             if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(e) {
                 tc.ensure_grid();
+            }
+            if let Ok(mut dv) = pw.ecs.get::<&mut DestructibleVoxelComp>(e) {
+                dv.ensure_volume();
+            }
+            if let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(e) {
+                if ef.seed_from_scene_terrain {
+                    if let Some((ref tc, g)) = first_terrain {
+                        ef.seed_from_terrain_with_overrides(tc, g);
+                    } else {
+                        ef.ensure_grid();
+                    }
+                    chem_ids.push(id);
+                } else {
+                    ef.ensure_grid();
+                }
+            }
+        }
+    }
+    for cid in chem_ids {
+        if let Some(ce) = pw.hecs_entity(cid) {
+            if let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(ce) {
+                seed_env_field_from_flammable_voxels(&pw, &mut ef);
             }
         }
     }

@@ -2038,6 +2038,54 @@ impl LuauRuntime {
                 } => {
                     out.terrain_trails.push(([x, z], channel, radius, strength));
                 }
+                ScriptCommand::ChemInject {
+                    x,
+                    z,
+                    radius,
+                    element,
+                    strength,
+                } => {
+                    if x.is_finite()
+                        && z.is_finite()
+                        && radius.is_finite()
+                        && radius > 0.0
+                        && strength.is_finite()
+                        && strength > 0.0
+                    {
+                        // Apply immediately onto `play_world` so same-tick sibling scripts see it!
+                        for &eid in world.entity_ids() {
+                            if !world.is_effective_active(eid) {
+                                continue;
+                            }
+                            if let Some(e) = world.hecs_entity(eid) {
+                                if let Ok(mut ef) = world
+                                    .ecs
+                                    .get::<&mut engine_ecs::components::EnvironmentFieldComp>(e)
+                                {
+                                    ef.ensure_grid().inject(x, z, radius, element, strength);
+                                    ef.dirty_texture = true;
+                                    break;
+                                }
+                            }
+                        }
+                        out.chem_injects.push(([x, z], radius, element, strength));
+                    }
+                }
+                ScriptCommand::DestructBlast {
+                    entity,
+                    pos,
+                    radius,
+                    power,
+                } => {
+                    if pos.iter().all(|v| v.is_finite())
+                        && radius.is_finite()
+                        && radius > 0.0
+                        && power.is_finite()
+                        && power > 0.0
+                    {
+                        out.destruct_blasts.push((entity, pos, radius, power));
+                    }
+                }
             }
         }
         if transform_dirty {
@@ -2413,5 +2461,100 @@ mod terrain_bridge_tests {
         );
         assert_eq!(out.terrain_craters.len(), 1, "NaN & negative-radius craters must be dropped");
         assert!(out.terrain_trails.is_empty(), "NaN trail must be dropped");
+    }
+
+    #[test]
+    fn luau_living_world_chem_destruct_pcg_bridge_same_tick_and_nan_guards() {
+        use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
+        use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
+        use engine_ecs::components::{PcgWorldComp, ScriptComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_pcg::PcgWorldRecipe;
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(EntityBlueprint {
+            name: "PcgRoot".into(),
+            pcg_world: Some(PcgWorldComp {
+                recipe: PcgWorldRecipe::living_valley_default(),
+                ..PcgWorldComp::default()
+            }),
+            ..EntityBlueprint::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "ChemField".into(),
+            environment_field: Some(EnvironmentFieldComp::new(EnvironmentFieldConfig {
+                grid_x: 16,
+                grid_z: 16,
+                cell_size: 1.0,
+                ..Default::default()
+            })),
+            ..EntityBlueprint::default()
+        });
+        let tower_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Watchtower".into(),
+            transform: Transform::default(),
+            destructible_voxel: Some(DestructibleVoxelComp::new(
+                VoxelRecipe::Watchtower {
+                    width: 8,
+                    height: 12,
+                    depth: 8,
+                },
+                0.25,
+            )),
+            ..EntityBlueprint::default()
+        });
+        world.spawn_blueprint(EntityBlueprint {
+            name: "Caster".into(),
+            script: Some(ScriptComp {
+                script_path: "inline/living_world_caster".into(),
+                enabled: true,
+                params: Default::default(),
+            }),
+            ..EntityBlueprint::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/living_world_caster",
+            &format!(
+                r#"
+                return {{
+                    on_init = function(ctx)
+                        local nan = 0/0
+                        local seed = ctx.pcg.get_seed()
+                        assert(seed ~= nil and seed > 0, "pcg seed missing")
+                        local integ = ctx.destruct.get_integrity({tid})
+                        local rem = ctx.destruct.remaining_voxels({tid})
+                        assert(integ ~= nil and integ > 0.99 and rem ~= nil and rem > 100, "destruct snapshot missing")
+                        -- NaN / invalid calls must safely no-op
+                        ctx.chem.inject(nan, 0.0, "fire", 2.0, 1.0)
+                        ctx.destruct.blast({{ x = nan, y = 0.0, z = 0.0 }}, 2.0, 6.0)
+                        -- Valid inject + named-field table blast
+                        ctx.chem.inject(0.0, 0.0, "fire", 2.0, 1.0)
+                        ctx.destruct.blast({{ x = 1.5, y = 0.5, z = -1.0 }}, 1.8, 7.0, {tid})
+                    end,
+                    on_tick = function(ctx, dt)
+                        local s = ctx.chem.sample(0.0, 0.0)
+                        local t = ctx.chem.get_temp(0.0, 0.0)
+                        assert(s ~= nil and s.cell ~= nil and s.cell.temperature > 100.0 and t ~= nil and t > 100.0, "same-tick chem sample must see fire inject")
+                    end
+                }}
+                "#,
+                tid = tower_id.0
+            ),
+        );
+
+        let keys = HashSet::new();
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 1.0 / 60.0, &keys, &keys);
+        assert!(
+            out.logs.iter().all(|l| l.level != ScriptLogLevel::Error),
+            "Luau errors: {:?}",
+            out.logs
+        );
+        assert_eq!(out.chem_injects.len(), 1, "NaN chem inject must be dropped");
+        assert_eq!(out.destruct_blasts.len(), 1, "NaN destruct blast must be dropped");
+        assert_eq!(out.destruct_blasts[0].0, Some(tower_id));
+        assert_eq!(out.destruct_blasts[0].1, [1.5, 0.5, -1.0]);
     }
 }

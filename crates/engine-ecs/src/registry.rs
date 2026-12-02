@@ -28,6 +28,9 @@ pub enum ComponentKind {
     AnimPlayer,
     BoneSocket,
     Terrain,
+    PcgWorld,
+    EnvironmentField,
+    DestructibleVoxel,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -66,6 +69,9 @@ pub enum ComponentData {
     AnimPlayer(AnimPlayerComp),
     BoneSocket(BoneSocketComp),
     Terrain(TerrainComp),
+    PcgWorld(PcgWorldComp),
+    EnvironmentField(EnvironmentFieldComp),
+    DestructibleVoxel(DestructibleVoxelComp),
 }
 
 impl ComponentData {
@@ -92,6 +98,9 @@ impl ComponentData {
             ComponentData::AnimPlayer(_) => ComponentKind::AnimPlayer,
             ComponentData::BoneSocket(_) => ComponentKind::BoneSocket,
             ComponentData::Terrain(_) => ComponentKind::Terrain,
+            ComponentData::PcgWorld(_) => ComponentKind::PcgWorld,
+            ComponentData::EnvironmentField(_) => ComponentKind::EnvironmentField,
+            ComponentData::DestructibleVoxel(_) => ComponentKind::DestructibleVoxel,
         }
     }
 
@@ -128,6 +137,13 @@ impl ComponentData {
             ComponentKind::AnimPlayer => ComponentData::AnimPlayer(AnimPlayerComp::default()),
             ComponentKind::BoneSocket => ComponentData::BoneSocket(BoneSocketComp::default()),
             ComponentKind::Terrain => ComponentData::Terrain(TerrainComp::default()),
+            ComponentKind::PcgWorld => ComponentData::PcgWorld(PcgWorldComp::default()),
+            ComponentKind::EnvironmentField => {
+                ComponentData::EnvironmentField(EnvironmentFieldComp::default())
+            }
+            ComponentKind::DestructibleVoxel => {
+                ComponentData::DestructibleVoxel(DestructibleVoxelComp::default())
+            }
         }
     }
 }
@@ -282,6 +298,27 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "🏔",
         triggers_asset_rebuild: true,
     },
+    ComponentMeta {
+        kind: ComponentKind::PcgWorld,
+        type_id: "pcg_world",
+        display_name: "PCG World Compiler",
+        icon: "🌍",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::EnvironmentField,
+        type_id: "environment_field",
+        display_name: "Environment Chemistry",
+        icon: "🔥",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::DestructibleVoxel,
+        type_id: "destructible_voxel",
+        display_name: "Destructible Voxels",
+        icon: "🧱",
+        triggers_asset_rebuild: true,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -358,6 +395,15 @@ impl EntityBlueprint {
         if let Some(ref c) = self.terrain {
             out.push(ComponentData::Terrain(c.clone()));
         }
+        if let Some(ref c) = self.pcg_world {
+            out.push(ComponentData::PcgWorld(c.clone()));
+        }
+        if let Some(ref c) = self.environment_field {
+            out.push(ComponentData::EnvironmentField(c.clone()));
+        }
+        if let Some(ref c) = self.destructible_voxel {
+            out.push(ComponentData::DestructibleVoxel(c.clone()));
+        }
         out
     }
 
@@ -386,6 +432,9 @@ impl EntityBlueprint {
                 ComponentData::AnimPlayer(v) => self.anim_player = Some(v),
                 ComponentData::BoneSocket(v) => self.bone_socket = Some(v),
                 ComponentData::Terrain(v) => self.terrain = Some(v),
+                ComponentData::PcgWorld(v) => self.pcg_world = Some(v),
+                ComponentData::EnvironmentField(v) => self.environment_field = Some(v),
+                ComponentData::DestructibleVoxel(v) => self.destructible_voxel = Some(v),
             }
         }
     }
@@ -417,6 +466,9 @@ impl EntityPatch {
             ComponentData::AnimPlayer(v) => p.anim_player = Some(Some(v)),
             ComponentData::BoneSocket(v) => p.bone_socket = Some(Some(v)),
             ComponentData::Terrain(v) => p.terrain = Some(Some(v)),
+            ComponentData::PcgWorld(v) => p.pcg_world = Some(Some(v)),
+            ComponentData::EnvironmentField(v) => p.environment_field = Some(Some(v)),
+            ComponentData::DestructibleVoxel(v) => p.destructible_voxel = Some(Some(v)),
         }
         p
     }
@@ -446,6 +498,9 @@ impl EntityPatch {
             ComponentKind::AnimPlayer => p.anim_player = Some(None),
             ComponentKind::BoneSocket => p.bone_socket = Some(None),
             ComponentKind::Terrain => p.terrain = Some(None),
+            ComponentKind::PcgWorld => p.pcg_world = Some(None),
+            ComponentKind::EnvironmentField => p.environment_field = Some(None),
+            ComponentKind::DestructibleVoxel => p.destructible_voxel = Some(None),
         }
         p
     }

@@ -5,9 +5,11 @@ use engine_core::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, FootprintShape, LightingSettings,
     PostProcessSettings, RenderSettings, SortMode, StylizationPipelineMode,
 };
+use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_pcg::PcgWorldRecipe;
 use engine_scene::scene_doc::SceneDoc;
 use engine_terrain::{TerrainBrushOp, TerrainGenConfig, TerrainSpline, TrailChannel};
 use schemars::JsonSchema;
@@ -333,6 +335,52 @@ pub enum EngineCommand {
         #[serde(default = "default_trail_strength")]
         strength: f32,
     },
+    PcgCompileWorld {
+        recipe: PcgWorldRecipe,
+        #[serde(default = "default_true")]
+        seed_chemistry: bool,
+        #[serde(default)]
+        replace_world: bool,
+    },
+    ChemistryInject {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        pos_xz: [f32; 2],
+        radius: f32,
+        element: ElementKind,
+        #[serde(default = "default_trail_strength")]
+        strength: f32,
+        #[serde(default)]
+        edit_persistent: bool,
+    },
+    ChemistryStep {
+        #[serde(default = "default_one_step")]
+        steps: u32,
+        #[serde(default)]
+        dt: Option<f32>,
+        #[serde(default)]
+        edit_persistent: bool,
+    },
+    DestructCarve {
+        entity: EntityId,
+        world_center: [f32; 3],
+        radius: f32,
+        #[serde(default = "default_blast_power")]
+        power: f32,
+    },
+    DestructBlast {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        world_center: [f32; 3],
+        radius: f32,
+        #[serde(default = "default_blast_power")]
+        power: f32,
+        #[serde(default)]
+        edit_persistent: bool,
+    },
+    DestructReset {
+        entity: EntityId,
+    },
     Undo { steps: usize },
     Redo { steps: usize },
     Checkpoint { name: String },
@@ -365,6 +413,23 @@ pub enum EngineQuery {
         x: f32,
         z: f32,
     },
+    PcgInspect {
+        #[serde(default)]
+        entity: Option<EntityId>,
+    },
+    ChemistryInspect {
+        #[serde(default)]
+        entity: Option<EntityId>,
+    },
+    ChemistrySample {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        x: f32,
+        z: f32,
+    },
+    DestructInspect {
+        entity: EntityId,
+    },
     ScriptLogs {
         #[serde(default)]
         limit: Option<usize>,
@@ -376,6 +441,15 @@ fn default_trail_radius() -> f32 {
 }
 fn default_trail_strength() -> f32 {
     1.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_one_step() -> u32 {
+    1
+}
+fn default_blast_power() -> f32 {
+    5.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
