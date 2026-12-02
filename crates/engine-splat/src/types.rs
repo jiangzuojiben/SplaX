@@ -63,6 +63,54 @@ impl SplatGpu {
         Vec3::new(self.pos_density[0], self.pos_density[1], self.pos_density[2])
     }
 
+    /// Construct a first-class Track B `VolumetricMedia` 3D Gaussian splat (still 64 bytes!).
+    /// Sets `SPLAT_KIND_VOLUMETRIC_MEDIA` (bit 15 of `kind_id`) and packs per-splat
+    /// `(temp_norm, phase_g, absorb, anim_mode)` into `anim_extra.w`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_volumetric(
+        pos: Vec3,
+        peak_density: f32,
+        cov: [f32; 6],
+        albedo_srgb: [u8; 3],
+        ramp_id: u8,
+        kind_id: u16,
+        seed: u8,
+        temp_norm: f32,
+        phase_g: f32,
+        absorb: f32,
+        anim_mode: AnimMode,
+        phase: f32,
+        speed: f32,
+        range: f32,
+    ) -> Self {
+        Self {
+            pos_density: [pos.x, pos.y, pos.z, peak_density.max(0.0)],
+            cov0_color: [cov[0], cov[1], cov[2], pack_rgb_ramp(albedo_srgb, ramp_id)],
+            cov1_kind: [
+                cov[3],
+                cov[4],
+                cov[5],
+                pack_kind_footprint(
+                    (kind_id & 0x7FFF) | SPLAT_KIND_VOLUMETRIC_MEDIA,
+                    FootprintShape::SoftGaussian,
+                    seed,
+                ),
+            ],
+            anim_extra: [
+                phase,
+                speed,
+                range,
+                pack_vol_splat_meta(temp_norm, phase_g, absorb, anim_mode),
+            ],
+        }
+    }
+
+    /// True if this splat carries the `SPLAT_KIND_VOLUMETRIC_MEDIA` (bit 15) participating-media tag.
+    #[inline]
+    pub fn is_volumetric_media(&self) -> bool {
+        (self.cov1_kind[3].to_bits() & (SPLAT_KIND_VOLUMETRIC_MEDIA as u32)) != 0
+    }
+
     pub fn cov3d(&self) -> [f32; 6] {
         [
             self.cov0_color[0],
@@ -87,13 +135,19 @@ impl SplatGpu {
         );
         let s2 = a * sigma * a.transpose();
         let (n, anim) = unpack_normal_anim(self.anim_extra[3]);
-        let n_mat = if a.determinant().abs() > 1e-6 {
-            a.inverse().transpose()
+        let anim_w = if self.is_volumetric_media() {
+            // Preserve per-splat (temp_norm, phase_g, absorb, anim_mode) untouched under affine transforms!
+            self.anim_extra[3]
         } else {
-            a
+            let n_mat = if a.determinant().abs() > 1e-6 {
+                a.inverse().transpose()
+            } else {
+                a
+            };
+            let n2 = (n_mat * n).normalize_or_zero();
+            let n2 = if n2.length_squared() > 1e-4 { n2 } else { Vec3::Y };
+            pack_normal_anim(n2, AnimMode::from_u8(anim))
         };
-        let n2 = (n_mat * n).normalize_or_zero();
-        let n2 = if n2.length_squared() > 1e-4 { n2 } else { Vec3::Y };
         Self {
             pos_density: [p.x, p.y, p.z, self.pos_density[3]],
             cov0_color: [s2.x_axis.x, s2.x_axis.y, s2.x_axis.z, self.cov0_color[3]],
@@ -102,11 +156,18 @@ impl SplatGpu {
                 self.anim_extra[0],
                 self.anim_extra[1],
                 self.anim_extra[2],
-                pack_normal_anim(n2, AnimMode::from_u8(anim)),
+                anim_w,
             ],
         }
     }
 }
+
+/// Bit 15 of `SplatGpu::cov1_kind.w` (`kind_id`): marks a splat as a Track B `VolumetricMedia`
+/// participating-media 3D Gaussian (Beer-Lambert analytical integration + MBOIT shadow write-back).
+pub const SPLAT_KIND_VOLUMETRIC_MEDIA: u16 = 0x8000;
+
+/// Material shading model discriminant matching WGSL `SHADING_VOLUMETRIC_MEDIA`.
+pub const SHADING_MODEL_VOLUMETRIC_MEDIA: u8 = 6;
 
 /// Bit flags packed into `GpuInstance::entity_id_flags[2]`.
 pub const INSTANCE_FLAG_ACTIVE: u32 = 1 << 0;
@@ -115,6 +176,8 @@ pub const INSTANCE_FLAG_TINT_OVERRIDE: u32 = 1 << 2;
 pub const INSTANCE_FLAG_MAT_OVERRIDE: u32 = 1 << 3;
 /// When set, each splat adds its 11-bit `local_mat_slot` packed in `cov1_kind.w` to `GpuInstance::material_id`.
 pub const INSTANCE_FLAG_PER_SPLAT_MAT: u32 = 1 << 4;
+/// When set, all splats in this instance route to Track B Native Volumetric Gaussian rendering.
+pub const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 1 << 5;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
@@ -235,6 +298,45 @@ impl MaterialGpu {
             packed_ext: [p0, p1, p2, 0],
         }
     }
+
+    /// Pack Track B `VolumetricMedia` optical parameters into this 64-byte `MaterialGpu` entry
+    /// (O(1) live editing via `queue.write_buffer` with zero CPU splat re-baking).
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_volumetric_media_params(
+        mut self,
+        density_scale: f32,
+        absorption_scale: f32,
+        phase_g_fwd: f32,
+        phase_g_back: f32,
+        phase_lobe_blend: f32,
+        blackbody_temp_k: f32,
+        blackbody_intensity: f32,
+        multi_scatter: f32,
+        stylize_mode: u8,
+        cast_vol_shadow: bool,
+        receive_shadows: bool,
+    ) -> Self {
+        self.base_color_opacity[3] = density_scale.clamp(0.0, 32.0);
+        self.pbr_params = [
+            absorption_scale.clamp(0.05, 8.0),
+            phase_g_fwd.clamp(-0.92, 0.92),
+            phase_g_back.clamp(-0.92, 0.92),
+            phase_lobe_blend.clamp(0.0, 1.0),
+        ];
+        self.emissive_sss[3] = blackbody_intensity.clamp(0.0, 16.0);
+        let temp_u16 = (blackbody_temp_k.clamp(0.0, 65000.0)).round() as u32;
+        let ms_u8 = (multi_scatter.clamp(0.0, 1.0) * 255.0).round() as u32;
+        let vflags = ((stylize_mode as u32) & 0x3)
+            | (if cast_vol_shadow { 1 << 2 } else { 0 })
+            | (if receive_shadows { 1 << 3 } else { 0 });
+        self.packed_ext[3] = (temp_u16 & 0xFFFF) | ((ms_u8 & 0xFF) << 16) | ((vflags & 0xFF) << 24);
+        self
+    }
+
+    #[inline]
+    pub fn is_volumetric_media(&self) -> bool {
+        ((self.packed_ext[0] >> 24) & 0xF) == (SHADING_MODEL_VOLUMETRIC_MEDIA as u32)
+    }
 }
 
 /// Per-entity GPU instance transform, visibility, exact `EntityId`, and base `material_id` (96B).
@@ -285,6 +387,21 @@ impl GpuInstance {
             self.entity_id_flags[2] |= INSTANCE_FLAG_PER_SPLAT_MAT;
         }
         self
+    }
+
+    /// Tag this instance as Track B `VolumetricMedia` (or clear the bit).
+    pub fn with_volumetric_media(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_VOLUMETRIC_MEDIA;
+        } else {
+            self.entity_id_flags[2] &= !INSTANCE_FLAG_VOLUMETRIC_MEDIA;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn is_volumetric_media(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0
     }
 
     /// Attach GPU-side tint & opacity override on this instance (referencing `material_id` for full PBR/pixel overrides).
@@ -437,6 +554,36 @@ pub fn unpack_normal_anim(v: f32) -> (Vec3, u8) {
     (if n.length_squared() > 1e-4 { n } else { Vec3::Y }, mode)
 }
 
+/// Pack per-splat `VolumetricMedia` attributes into `SplatGpu::anim_extra.w` (32 bits):
+/// - `bits 0..8`: `temp_norm_u8` (`[0, 1]` Blackbody temperature multiplier)
+/// - `bits 8..16`: `phase_g_u8` (`[-0.92, 0.92]` mapped to `0..255`, `128` = neutral/material default)
+/// - `bits 16..24`: `absorb_u8` (`[0, 1]` soot/absorption modulation)
+/// - `bits 24..32`: `anim_mode` (preserved identically to surface splats!)
+#[inline]
+pub fn pack_vol_splat_meta(temp_norm: f32, phase_g: f32, absorb: f32, anim_mode: AnimMode) -> f32 {
+    let t_u8 = (temp_norm.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g_u8 = (((phase_g.clamp(-0.92, 0.92) / 0.92) * 0.5 + 0.5) * 255.0).round() as u32;
+    let a_u8 = (absorb.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let bits = (t_u8 & 0xFF)
+        | ((g_u8 & 0xFF) << 8)
+        | ((a_u8 & 0xFF) << 16)
+        | ((anim_mode as u32) << 24);
+    f32::from_bits(bits)
+}
+
+/// Unpack per-splat `VolumetricMedia` attributes from `SplatGpu::anim_extra.w`.
+/// Returns `(temp_norm, phase_g, absorb, anim_mode)`.
+#[inline]
+pub fn unpack_vol_splat_meta(v: f32) -> (f32, f32, f32, u8) {
+    let bits = v.to_bits();
+    let temp_norm = (bits & 0xFF) as f32 / 255.0;
+    let g_norm = ((bits >> 8) & 0xFF) as f32 / 255.0;
+    let phase_g = (g_norm * 2.0 - 1.0) * 0.92;
+    let absorb = ((bits >> 16) & 0xFF) as f32 / 255.0;
+    let mode = ((bits >> 24) & 0xFF) as u8;
+    (temp_norm, phase_g, absorb, mode)
+}
+
 pub fn covariance_from_basis(
     t1: Vec3,
     t2: Vec3,
@@ -576,5 +723,68 @@ mod tests {
         let det = m.determinant();
         let expected = 0.12f32.powi(4) * 0.03f32.powi(2);
         assert!((det - expected).abs() < 1e-7, "det={det} expected={expected}");
+    }
+
+    #[test]
+    fn volumetric_media_bit15_and_material_packing_roundtrip() {
+        let cov = covariance_from_quat_scale(Quat::IDENTITY, Vec3::splat(0.25));
+        let sp = SplatGpu::new_volumetric(
+            Vec3::new(1.0, 2.0, -3.0),
+            2.5,
+            cov,
+            [230, 240, 255],
+            2,
+            7,
+            1,
+            0.75,
+            0.62,
+            0.35,
+            AnimMode::BobFloat,
+            0.5,
+            1.2,
+            0.4,
+        );
+        assert!(sp.is_volumetric_media());
+        let (kind_raw, fp, seed) = unpack_kind_footprint(sp.cov1_kind[3]);
+        assert_eq!(kind_raw, 7 | SPLAT_KIND_VOLUMETRIC_MEDIA);
+        assert_eq!(fp, FootprintShape::SoftGaussian);
+        assert_eq!(seed, 1);
+        let (t, g, a, am) = unpack_vol_splat_meta(sp.anim_extra[3]);
+        assert!((t - 0.75).abs() < 0.01);
+        assert!((g - 0.62).abs() < 0.01);
+        assert!((a - 0.35).abs() < 0.01);
+        assert_eq!(am, AnimMode::BobFloat as u8);
+        // Affine transform must preserve per-splat volumetric meta!
+        let moved = sp.transformed(Mat4::from_translation(Vec3::new(4.0, 0.0, 0.0)));
+        assert!(moved.is_volumetric_media());
+        assert_eq!(moved.anim_extra[3].to_bits(), sp.anim_extra[3].to_bits());
+
+        let mat = MaterialGpu::from_params(
+            [240, 245, 255],
+            1.0,
+            0.0,
+            0.5,
+            0.5,
+            1.0,
+            [1.0, 0.4, 0.1],
+            0.5,
+            SHADING_MODEL_VOLUMETRIC_MEDIA,
+            0.0,
+            0.1,
+            [255, 255, 255],
+            0.0,
+            FootprintShape::SoftGaussian,
+            0,
+            1,
+            0,
+            false,
+            true,
+            true,
+        )
+        .with_volumetric_media_params(2.4, 0.85, 0.65, -0.25, 0.78, 2800.0, 1.5, 0.6, 2, true, true);
+        assert!(mat.is_volumetric_media());
+        assert_eq!(mat.packed_ext[3] & 0xFFFF, 2800);
+        assert_eq!((mat.packed_ext[3] >> 24) & 0x3, 2);
+        assert_ne!((mat.packed_ext[3] >> 26) & 1, 0);
     }
 }

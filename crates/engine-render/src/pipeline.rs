@@ -288,7 +288,7 @@ struct Phase3LightingOutputs {
 }
 
 struct FramePrep {
-    cpu_draw_count: Option<u32>,
+    cpu_draw_count: Option<(u32, u32)>,
     dir_jobs: Vec<ShadowDrawJob>,
     local_jobs: Vec<ShadowDrawJob>,
     shadow_dirty: bool,
@@ -359,6 +359,10 @@ struct StaticPipelines {
     project_bgl: wgpu::BindGroupLayout,
     project_layout_key: LayoutKey,
     project_pipeline: wgpu::ComputePipeline,
+
+    vol_splat_fixup_bgl: wgpu::BindGroupLayout,
+    vol_splat_fixup_layout_key: LayoutKey,
+    vol_splat_fixup_pipeline: wgpu::ComputePipeline,
 
     radix_sorter: GpuRadixSorter,
 
@@ -1015,6 +1019,31 @@ impl SplatRenderer {
             compilation_options: Default::default(),
             cache: None,
         });
+
+        let vol_splat_fixup_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vol_splat_fixup_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/vol_splat_fixup.wgsl").into()),
+        });
+        let vol_splat_fixup_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vol_splat_fixup_bgl"),
+                entries: &[storage_entry(0, wgpu::ShaderStages::COMPUTE, false)],
+            });
+        let vol_splat_fixup_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vol_splat_fixup_layout"),
+                bind_group_layouts: &[&vol_splat_fixup_bgl],
+                push_constant_ranges: &[],
+            });
+        let vol_splat_fixup_pipeline =
+            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: Some("vol_splat_fixup_pipeline"),
+                layout: Some(&vol_splat_fixup_layout),
+                module: &vol_splat_fixup_shader,
+                entry_point: Some("cs_vol_splat_fixup"),
+                compilation_options: Default::default(),
+                cache: None,
+            });
 
         // Pass 2: GPU Radix Sort
         let radix_sorter = GpuRadixSorter::new(device);
@@ -2381,6 +2410,9 @@ impl SplatRenderer {
                 project_bgl,
                 project_layout_key: LayoutKey::next(),
                 project_pipeline,
+                vol_splat_fixup_bgl,
+                vol_splat_fixup_layout_key: LayoutKey::next(),
+                vol_splat_fixup_pipeline,
                 radix_sorter,
                 raster_bgl,
                 raster_layout_key: LayoutKey::next(),
@@ -3015,15 +3047,17 @@ impl SplatRenderer {
                 None
             }
             SortMode::CpuCounting => {
-                let visible = cpu_counting_sort_back_to_front(
+                let (op_vis, vol_vis) = cpu_counting_sort_back_to_front(
                     cpu_splats_for_cpu_sort,
                     &pool.instances_cpu,
+                    &pool.materials_cpu,
                     &pool.splat_instance_ids_cpu,
                     camera,
                     vw,
                     vh,
                     &mut self.cpu_sorted_indices,
                 );
+                let visible = op_vis + vol_vis;
                 if visible > 0 {
                     if visible > self.cpu_sort_staging_cap {
                         let new_cap = visible.next_power_of_two().max(RADIX_BLOCK_SIZE);
@@ -3045,7 +3079,7 @@ impl SplatRenderer {
                     );
                 }
                 self.last_visible_estimate = visible;
-                Some(visible)
+                Some((op_vis, vol_vis))
             }
         };
 
@@ -3083,7 +3117,7 @@ impl SplatRenderer {
         pool: &'a GpuSplatPool,
         virtual_w: u32,
         virtual_h: u32,
-        cpu_draw_count: Option<u32>,
+        cpu_draw_count: Option<(u32, u32)>,
     ) -> (SceneGBuffer, ImportedSplatPoolBuffers) {
         let pool_gen = pool.generation;
         let ids = &res.ids;
@@ -3254,7 +3288,48 @@ impl SplatRenderer {
                 },
             );
 
-            // Pass 2: Back-to-Front Depth Sort
+            // Pass 1B: 1-thread dual-draw indirect fixup (`vol.first_instance = opaque.instance_count`)
+            // Only scheduled when the pool actually contains VolumetricMedia splats (zero cost otherwise!).
+            if pool.has_vol_media() && cpu_draw_count.is_none() {
+                graph.add_pass(
+                    "vol_splat_fixup_pass",
+                    RgPassFlags::NONE,
+                    |pb| {
+                        pb.read_write_buf(imported.draw_indirect);
+                    },
+                    move |ctx| {
+                        let keys = [ctx.resources.buf_binding_key(imported.draw_indirect)];
+                        let bg = ctx.bind_cache.get_or_create(
+                            res.vol_splat_fixup_layout_key,
+                            &keys,
+                            || {
+                                ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                    label: Some("vol_splat_fixup_bg"),
+                                    layout: &res.vol_splat_fixup_bgl,
+                                    entries: &[wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: ctx
+                                            .resources
+                                            .buffer(imported.draw_indirect)
+                                            .as_entire_binding(),
+                                    }],
+                                })
+                            },
+                        );
+                        let mut cpass =
+                            ctx.encoder
+                                .begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                    label: Some("vol_splat_fixup_pass"),
+                                    timestamp_writes: None,
+                                });
+                        cpass.set_pipeline(&res.vol_splat_fixup_pipeline);
+                        cpass.set_bind_group(0, bg.as_ref(), &[]);
+                        cpass.dispatch_workgroups(1, 1, 1);
+                    },
+                );
+            }
+
+            // Pass 2: Back-to-Front Depth Sort (single 16-bit pass partitions Opaque [0..op) and VolumetricMedia [op..op+vol))
             match cpu_draw_count {
                 None => {
                     graph.add_pass(
@@ -3269,7 +3344,8 @@ impl SplatRenderer {
                         },
                     );
                 }
-                Some(visible) if visible > 0 => {
+                Some((op_vis, vol_vis)) if op_vis + vol_vis > 0 => {
+                    let visible = op_vis + vol_vis;
                     let staging = graph.import_buffer(
                         "cpu_sort_staging",
                         cpu_sort_staging_buf,
@@ -3418,9 +3494,9 @@ impl SplatRenderer {
                     rpass.set_pipeline(&res.raster_pipeline);
                     rpass.set_bind_group(0, bg.as_ref(), &[]);
                     match cpu_draw_count {
-                        Some(n) => {
-                            if n > 0 {
-                                rpass.draw(0..6, 0..n);
+                        Some((op_n, _)) => {
+                            if op_n > 0 {
+                                rpass.draw(0..6, 0..op_n);
                             }
                         }
                         None => rpass.draw_indirect(ctx.resources.buffer(imported.draw_indirect), 0),

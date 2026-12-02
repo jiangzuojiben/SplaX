@@ -82,6 +82,16 @@ fn vs_main(
     let mat = materials[mat_id];
     let mat_ext_flags = (mat.packed_ext.z >> 16u) & 0xFFFFu;
     let override_meta = (mat_ext_flags & 1u) != 0u;
+    let shading_model = unpack_material_shading_model(mat) & 0xFu;
+
+    // VolumetricMedia splats cast soft translucent 4-Moment MBOIT shadows (Phase C), not hard opaque depth!
+    if ((meta_bits & SPLAT_KIND_VOLUMETRIC_MEDIA_BIT) != 0u
+        || (inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0u
+        || shading_model == SHADING_VOLUMETRIC_MEDIA)
+    {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
 
     var opacity = s.pos_density.w;
     if ((inst_flags & 8u) != 0u) {

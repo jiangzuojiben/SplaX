@@ -1,7 +1,8 @@
 use bytemuck::{Pod, Zeroable};
 pub use engine_splat::types::{
     GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_MAT_OVERRIDE, INSTANCE_FLAG_PER_SPLAT_MAT,
-    INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_WORLD_SPACE_LIVE, MaterialGpu,
+    INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE,
+    MaterialGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
 };
 use engine_splat::types::{ProjectedSplat, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -23,6 +24,16 @@ pub struct DrawIndirectArgs {
     pub instance_count: u32,
     pub first_vertex: u32,
     pub first_instance: u32,
+}
+
+/// 32-byte dual draw-indirect layout sharing a single storage buffer (keeps `project_splats` at 8/8!):
+/// - Offset 0:  `opaque` (`first_instance = 0`, `instance_count = opaque_count`)
+/// - Offset 16: `vol`    (`first_instance = opaque_count`, `instance_count = vol_count`)
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct DualDrawIndirectArgs {
+    pub opaque: DrawIndirectArgs,
+    pub vol: DrawIndirectArgs,
 }
 
 /// Centralized GPU storage pool shared zero-copy between `engine-physics-mpm` and `engine-render`.
@@ -60,6 +71,12 @@ pub struct GpuSplatPool {
     pub instances_cpu: Vec<GpuInstance>,
     pub materials_cpu: Vec<MaterialGpu>,
     pub splat_instance_ids_cpu: Vec<u32>,
+    /// True if any uploaded rest/overlay splat carries `SPLAT_KIND_VOLUMETRIC_MEDIA` (bit 15).
+    has_vol_tagged_splats: bool,
+    /// Conservative world-space AABB covering volumetric-media splats (for MBOIT shadow slot bounds).
+    vol_tagged_bounds: Option<([f32; 3], [f32; 3])>,
+    /// Conservative world-space AABB covering ALL uploaded splats (fallback when an instance switches to VolumetricMedia at runtime).
+    scene_splat_bounds: Option<([f32; 3], [f32; 3])>,
     /// Monotonic counters (used to assert zero-reupload on Transform/Active/Material edits).
     splat_upload_count: u64,
     instance_write_count: u64,
@@ -79,7 +96,7 @@ impl GpuSplatPool {
         let materials_buf = allocate_materials_buffer(device, INITIAL_MATERIAL_CAPACITY);
         let draw_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_draw_indirect"),
-            size: std::mem::size_of::<DrawIndirectArgs>() as u64,
+            size: std::mem::size_of::<DualDrawIndirectArgs>() as u64,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::INDIRECT
                 | wgpu::BufferUsages::COPY_DST,
@@ -110,10 +127,46 @@ impl GpuSplatPool {
             instances_cpu: vec![GpuInstance::identity_live(0)],
             materials_cpu: vec![MaterialGpu::default()],
             splat_instance_ids_cpu: vec![0; initial_count],
+            has_vol_tagged_splats: false,
+            vol_tagged_bounds: None,
+            scene_splat_bounds: None,
             splat_upload_count: 0,
             instance_write_count: 0,
             material_write_count: 0,
         }
+    }
+
+    /// True if any splat, active instance, or material in the pool routes to Track B `VolumetricMedia`.
+    pub fn has_vol_media(&self) -> bool {
+        if self.splat_count == 0 {
+            return false;
+        }
+        if self.has_vol_tagged_splats {
+            return true;
+        }
+        for inst in &self.instances_cpu {
+            if !inst.is_active() {
+                continue;
+            }
+            if inst.is_volumetric_media() {
+                return true;
+            }
+            let mid = inst.material_id() as usize;
+            if let Some(m) = self.materials_cpu.get(mid) {
+                if m.is_volumetric_media() {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Conservative world-space AABB for Track B `VolumetricMedia` splats (used to size MBOIT shadow slots).
+    pub fn vol_media_world_bounds(&self) -> Option<([f32; 3], [f32; 3])> {
+        if !self.has_vol_media() {
+            return None;
+        }
+        self.vol_tagged_bounds.or(self.scene_splat_bounds)
     }
 
     pub fn splat_upload_count(&self) -> u64 {
@@ -204,6 +257,61 @@ impl GpuSplatPool {
         self.upload_instances(device, queue, instances);
         self.base_instance_count = self.instance_count;
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+
+        // Scan once on upload for bit-15 volumetric media splats & conservative world AABB
+        let mut any_vol = false;
+        let mut vmin = [f32::INFINITY; 3];
+        let mut vmax = [f32::NEG_INFINITY; 3];
+        let mut smin = [f32::INFINITY; 3];
+        let mut smax = [f32::NEG_INFINITY; 3];
+        for (i, s) in splats.iter().enumerate() {
+            let mut wp = [s.pos_density[0], s.pos_density[1], s.pos_density[2]];
+            let mut inst_vol = false;
+            if let Some(&iid) = splat_instance_ids.get(i) {
+                if let Some(inst) = self.instances_cpu.get(iid as usize) {
+                    inst_vol = inst.is_volumetric_media();
+                    if !inst.is_world_space_live() {
+                        let m = inst.model;
+                        let x = wp[0];
+                        let y = wp[1];
+                        let z = wp[2];
+                        wp = [
+                            m[0][0] * x + m[1][0] * y + m[2][0] * z + m[3][0],
+                            m[0][1] * x + m[1][1] * y + m[2][1] * z + m[3][1],
+                            m[0][2] * x + m[1][2] * y + m[2][2] * z + m[3][2],
+                        ];
+                    }
+                }
+            }
+            for k in 0..3 {
+                smin[k] = smin[k].min(wp[k]);
+                smax[k] = smax[k].max(wp[k]);
+            }
+            if s.is_volumetric_media() || inst_vol {
+                any_vol = true;
+                for k in 0..3 {
+                    vmin[k] = vmin[k].min(wp[k]);
+                    vmax[k] = vmax[k].max(wp[k]);
+                }
+            }
+        }
+        self.has_vol_tagged_splats = any_vol;
+        self.vol_tagged_bounds = if any_vol && vmin[0].is_finite() {
+            Some((
+                [vmin[0] - 0.5, vmin[1] - 0.5, vmin[2] - 0.5],
+                [vmax[0] + 0.5, vmax[1] + 0.5, vmax[2] + 0.5],
+            ))
+        } else {
+            None
+        };
+        self.scene_splat_bounds = if smin[0].is_finite() {
+            Some((
+                [smin[0] - 0.5, smin[1] - 0.5, smin[2] - 0.5],
+                [smax[0] + 0.5, smax[1] + 0.5, smax[2] + 0.5],
+            ))
+        } else {
+            None
+        };
 
         SplatSliceHandle {
             offset: 0,
@@ -419,11 +527,19 @@ impl GpuSplatPool {
     }
 
     pub fn reset_draw_indirect(&self, queue: &wgpu::Queue) {
-        let reset_args = DrawIndirectArgs {
-            vertex_count: 6,
-            instance_count: 0,
-            first_vertex: 0,
-            first_instance: 0,
+        let reset_args = DualDrawIndirectArgs {
+            opaque: DrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            vol: DrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
     }

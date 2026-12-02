@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::camera::OrbitCamera;
-use engine_splat::types::{GpuInstance, SplatGpu};
+use engine_splat::types::{GpuInstance, MaterialGpu, SplatGpu};
 use glam::{Mat4, Vec4};
 
 pub const RADIX_BLOCK_SIZE: u32 = 256;
@@ -14,35 +14,50 @@ struct SortParams {
     hist_len: u32,
 }
 
-/// Fast O(N) 12-bit CPU Counting Sort (back-to-front), respecting GPU instance transforms and Active flags.
+/// Fast O(N) 12-bit CPU Counting Sort (back-to-front), respecting GPU instance transforms,
+/// Active flags, and Track A/B partitioning:
+/// - `[0 .. opaque_count)`: visible opaque surface splats sorted back-to-front
+/// - `[opaque_count .. opaque_count + vol_count)`: visible `VolumetricMedia` splats sorted back-to-front
+/// Returns `(opaque_count, vol_count)`.
+#[allow(clippy::too_many_arguments)]
 pub fn cpu_counting_sort_back_to_front(
     splats: &[SplatGpu],
     instances: &[GpuInstance],
+    materials: &[MaterialGpu],
     splat_instance_ids: &[u32],
     camera: &OrbitCamera,
     virt_w: u32,
     virt_h: u32,
     out_indices: &mut Vec<u32>,
-) -> u32 {
+) -> (u32, u32) {
     const BUCKETS: usize = 4096;
     let u = camera.build_uniform(virt_w, virt_h, 0.0);
     let view = Mat4::from_cols_array_2d(&u.view);
     let near = camera.near;
     let inv_range = 1.0 / (camera.far - camera.near).max(1e-4);
 
-    let mut counts = [0u32; BUCKETS];
-    let mut keys = Vec::with_capacity(splats.len());
-    let mut visible = 0usize;
+    let mut counts_op = [0u32; BUCKETS];
+    let mut counts_vol = [0u32; BUCKETS];
+    let mut keys_op = Vec::with_capacity(splats.len());
+    let mut keys_vol = Vec::new();
 
     for (idx, s) in splats.iter().enumerate() {
         if s.pos_density[3] <= 0.001 {
             continue;
         }
         let mut world_p = Vec4::new(s.pos_density[0], s.pos_density[1], s.pos_density[2], 1.0);
+        let mut is_vol = s.is_volumetric_media();
         if let Some(&inst_idx) = splat_instance_ids.get(idx) {
             if let Some(inst) = instances.get(inst_idx as usize) {
                 if !inst.is_active() {
                     continue;
+                }
+                if inst.is_volumetric_media() {
+                    is_vol = true;
+                } else if let Some(mat) = materials.get(inst.material_id() as usize) {
+                    if mat.is_volumetric_media() {
+                        is_vol = true;
+                    }
                 }
                 if !inst.is_world_space_live() {
                     let m = Mat4::from_cols_array_2d(&inst.model);
@@ -57,26 +72,43 @@ pub fn cpu_counting_sort_back_to_front(
         }
         let norm = ((depth - near) * inv_range).clamp(0.0, 1.0);
         let bucket = ((1.0 - norm) * (BUCKETS - 1) as f32) as usize;
-        counts[bucket] += 1;
-        keys.push((bucket as u16, idx as u32));
-        visible += 1;
+        if is_vol {
+            counts_vol[bucket] += 1;
+            keys_vol.push((bucket as u16, idx as u32));
+        } else {
+            counts_op[bucket] += 1;
+            keys_op.push((bucket as u16, idx as u32));
+        }
     }
+
+    let op_count = keys_op.len();
+    let vol_count = keys_vol.len();
+    out_indices.resize(op_count + vol_count, 0);
 
     let mut offsets = [0u32; BUCKETS];
     let mut sum = 0u32;
     for b in 0..BUCKETS {
         offsets[b] = sum;
-        sum += counts[b];
+        sum += counts_op[b];
     }
-
-    out_indices.resize(visible, 0);
-    for (bucket, idx) in keys {
+    for (bucket, idx) in keys_op {
         let dst = offsets[bucket as usize] as usize;
         out_indices[dst] = idx;
         offsets[bucket as usize] += 1;
     }
 
-    visible as u32
+    let mut vsum = op_count as u32;
+    for b in 0..BUCKETS {
+        offsets[b] = vsum;
+        vsum += counts_vol[b];
+    }
+    for (bucket, idx) in keys_vol {
+        let dst = offsets[bucket as usize] as usize;
+        out_indices[dst] = idx;
+        offsets[bucket as usize] += 1;
+    }
+
+    (op_count as u32, vol_count as u32)
 }
 
 /// Full-GPU 2-pass 8-bit LSD Radix Sort (16-bit depth keys, 256 buckets, 100% stable).

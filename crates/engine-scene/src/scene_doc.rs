@@ -636,8 +636,14 @@ pub fn build_entity_gpu_instance_with_mat(
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }
     let active = world.is_effective_active(id);
+    let is_vol_mat = world
+        .ecs
+        .get::<&PixelMaterialComp>(e)
+        .map(|m| m.shading_model == engine_ecs::components::ShadingModel::VolumetricMedia)
+        .unwrap_or(false);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
-        .with_material_id(material_id, per_splat_mat);
+        .with_material_id(material_id, per_splat_mat)
+        .with_volumetric_media(is_vol_mat);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     if is_external {
         if let Ok(m) = world.ecs.get::<&PixelMaterialComp>(e) {

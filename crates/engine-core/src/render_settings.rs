@@ -155,10 +155,12 @@ pub enum DebugView {
     VolumeShadows = 12,
     VolumeAdaptiveGroups = 13,
     VolumeDensity = 14,
+    VolSplatTransmittance = 15,
+    VolSplatOverdraw = 16,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 15] = [
+    pub const ALL: [DebugView; 17] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::Normals,
@@ -174,6 +176,8 @@ impl DebugView {
         DebugView::VolumeShadows,
         DebugView::VolumeAdaptiveGroups,
         DebugView::VolumeDensity,
+        DebugView::VolSplatTransmittance,
+        DebugView::VolSplatOverdraw,
     ];
 
     pub fn label(self) -> &'static str {
@@ -193,6 +197,53 @@ impl DebugView {
             DebugView::VolumeShadows => "Volumetric Shadows (4-Moment)",
             DebugView::VolumeAdaptiveGroups => "Volume Adaptive Groups",
             DebugView::VolumeDensity => "Volume Integrated Density",
+            DebugView::VolSplatTransmittance => "Volumetric Gaussian Transmittance",
+            DebugView::VolSplatOverdraw => "Volumetric Gaussian Overdraw",
+        }
+    }
+}
+
+/// Blending & anti-popping mode for Track B Native Volumetric Gaussian Splats.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VolSplatBlendMode {
+    /// Automatic per-preset: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
+    /// `Hd2dPbr` / `True-Color` -> `SortedAlpha` (Vol3DGS analytical Beer-Lambert + erf depth clip).
+    #[default]
+    Auto = 0,
+    /// Back-to-front sorted Vol3DGS analytical Beer-Lambert alpha blending with erf opaque depth clip.
+    SortedAlpha = 1,
+    /// Sorting-free 1-SPP Blue-Noise Stochastic Transparency (StochasticSplats ICCV 2025, crisp 1-bit pixel dither).
+    Stochastic1Spp = 2,
+    /// Sorting-free 4-SPP (2x2 sub-pixel) Blue-Noise Stochastic Transparency with exact t_max Depth32Float.
+    Stochastic4Spp = 3,
+}
+
+impl VolSplatBlendMode {
+    pub const ALL: [VolSplatBlendMode; 4] = [
+        VolSplatBlendMode::Auto,
+        VolSplatBlendMode::SortedAlpha,
+        VolSplatBlendMode::Stochastic1Spp,
+        VolSplatBlendMode::Stochastic4Spp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Stylized=4SPP, HD2D=Sorted)",
+            Self::SortedAlpha => "Sorted Alpha (Vol3DGS)",
+            Self::Stochastic1Spp => "Stochastic 1-SPP (Retro Blue-Noise)",
+            Self::Stochastic4Spp => "Stochastic 4-SPP (2x2 Zero-Pop)",
+        }
+    }
+
+    pub fn resolve(self, pipeline_mode: StylizationPipelineMode) -> VolSplatBlendMode {
+        match self {
+            Self::Auto => match pipeline_mode {
+                StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
+                StylizationPipelineMode::Hd2dPbr => Self::SortedAlpha,
+            },
+            other => other,
         }
     }
 }
@@ -252,6 +303,10 @@ pub struct VolumeSettings {
     pub use_mip1: bool,
     /// Multi-scattering GI intensity multiplier on volumes.
     pub gi_intensity: f32,
+    /// Blending / anti-popping mode for Track B Native Volumetric Gaussian Splats.
+    pub vol_splat_blend_mode: VolSplatBlendMode,
+    /// Global optical extinction multiplier for Track B Native Volumetric Gaussian Splats.
+    pub vol_splat_density_scale: f32,
 }
 
 impl Default for VolumeSettings {
@@ -268,6 +323,8 @@ impl Default for VolumeSettings {
             shadow_atlas_res: 1024,
             use_mip1: false,
             gi_intensity: 1.0,
+            vol_splat_blend_mode: VolSplatBlendMode::Auto,
+            vol_splat_density_scale: 1.0,
         }
     }
 }

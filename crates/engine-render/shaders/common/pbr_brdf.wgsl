@@ -13,6 +13,11 @@ const SHADING_SUBSURFACE: u32 = 2u;
 const SHADING_TWOSIDED_FOLIAGE: u32 = 3u;
 const SHADING_CLEAR_COAT: u32 = 4u;
 const SHADING_CLOTH: u32 = 5u;
+const SHADING_VOLUMETRIC_MEDIA: u32 = 6u;
+
+const SPLAT_KIND_VOLUMETRIC_MEDIA_BIT: u32 = 0x8000u;
+const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 32u;
+const PROJ_FLAG_VOLUMETRIC_MEDIA: u32 = 1u << 19u;
 
 struct MaterialGpu {
     base_color_opacity: vec4<f32>, // xyz = linear base_color, w = opacity

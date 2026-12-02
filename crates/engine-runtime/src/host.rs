@@ -4066,6 +4066,42 @@ mod tests {
             host.pool.material_write_count() >= mat_writes_before + 6,
             "Each shading model update should write O(1) MaterialGpu slot"
         );
+        // Switching to VolumetricMedia in loop must have flagged pool.has_vol_media() with zero re-uploads!
+        assert!(host.pool.has_vol_media());
+
+        // Restore surface DefaultLit before testing opaque G-Buffer RT5 picking!
+        let restore_mat = MaterialComp {
+            shading_model: ShadingModel::DefaultLit,
+            outline_group_id: 7,
+            ..Default::default()
+        };
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: sphere_id,
+                patch: EntityPatch {
+                    material: Some(Some(restore_mat)),
+                    ..Default::default()
+                },
+            },
+            Some("pbr_restore"),
+        )
+        .unwrap();
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        let eff_cam = host.effective_camera();
+        let eff_settings = host.effective_render_settings();
+        let _ = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            0.0,
+            1,
+        );
 
         // Exact 64-bit EntityId pick through RT5 (R32Uint instance_idx+1) must still resolve sphere_id!
         let (vw, vh) = host.renderer.virtual_size();
