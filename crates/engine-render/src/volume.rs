@@ -148,6 +148,17 @@ pub const VOL_PASS_FLAG_ADAPTIVE: u32 = 1 << 1;
 pub const VOL_PASS_FLAG_VOL_SHADOWS: u32 = 1 << 2;
 pub const VOL_PASS_FLAG_HD2D_MODE: u32 = 1 << 3;
 pub const VOL_PASS_FLAG_FOG_ENABLED: u32 = 1 << 4;
+pub const VOL_PASS_FLAG_VOL_SPLAT_SHADOWS: u32 = 1 << 5;
+
+/// 32-byte uniform (written at 256B dynamic-offset stride per slot) for `vol_splat_shadow.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct VolSplatShadowUniform {
+    /// `x = slot_idx`, `y = splat_count`, `z = anim_enabled`, `w = pad`.
+    pub meta: [u32; 4],
+    /// `x = global_density_scale`, `y = elapsed_time`, `z = splat_scale_mult`, `w = pad`.
+    pub params: [f32; 4],
+}
 
 impl VolumePassUniform {
     #[allow(clippy::too_many_arguments)]
@@ -600,23 +611,39 @@ impl GpuVolumePool {
 /// - Slots 1..13 (`128x128`): Spot perspective & Single-Pass Omni Point Octahedral shadows for local lights
 ///   whose bounding spheres intersect at least one shadow-casting volume.
 /// Returns `(slots, max_slot_res, signature)`.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_vol_shadow_slots(
     volumes: &[SceneVolumeItem],
+    vol_splat_bounds: Option<([f32; 3], [f32; 3])>,
+    vol_splats_animated: bool,
     gpu_lights: &[GpuLight],
     local_light_count: u32,
     settings: &RenderSettings,
     volume_sig: u64,
     elapsed_time: f32,
 ) -> (Vec<VolShadowSlotGpu>, u32, u64) {
-    if !settings.volume.enabled || !settings.volume.volumetric_shadows || volumes.is_empty() {
+    if !settings.volume.enabled
+        || !settings.volume.volumetric_shadows
+        || (volumes.is_empty() && vol_splat_bounds.is_none())
+    {
         return (Vec::new(), 0, 0);
     }
 
-    // Collect world bounding spheres & union AABB of all shadow-casting volumes
+    // Collect world bounding spheres & union AABB of all shadow-casting Smolder volumes + Track B VolSplats
     let mut casters: Vec<(Vec3, f32)> = Vec::new();
     let mut union_min = Vec3::splat(f32::INFINITY);
     let mut union_max = Vec3::splat(f32::NEG_INFINITY);
-    let mut is_animated = false;
+    let mut is_animated = vol_splats_animated;
+
+    if let Some((vb_min, vb_max)) = vol_splat_bounds {
+        let bmin = Vec3::from(vb_min);
+        let bmax = Vec3::from(vb_max);
+        let center = (bmin + bmax) * 0.5;
+        let radius = ((bmax - bmin) * 0.5).length().max(0.25);
+        casters.push((center, radius));
+        union_min = union_min.min(bmin);
+        union_max = union_max.max(bmax);
+    }
 
     for v in volumes.iter().take(MAX_GPU_VOLUMES) {
         if !v.cast_volumetric_shadow || v.density_scale <= 1e-4 {
@@ -803,5 +830,6 @@ mod tests {
         assert_eq!(std::mem::size_of::<VolShadowSlotGpu>(), 176);
         assert_eq!(std::mem::size_of::<VolFogUniform>(), 64);
         assert_eq!(std::mem::size_of::<VolSplatUniform>(), 48);
+        assert_eq!(std::mem::size_of::<VolSplatShadowUniform>(), 32);
     }
 }

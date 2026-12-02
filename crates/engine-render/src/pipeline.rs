@@ -19,9 +19,10 @@ use crate::radix_sort::{
 use crate::settings::{DebugView, GiTier, RenderSettings, SortMode, StyleUniform};
 use crate::targets::VirtualTargets;
 use crate::volume::{
-    GpuVolumePool, SceneVolumeInput, TileSegmentGpu, VOL_SHADOW_ATLAS_H, VOL_SHADOW_ATLAS_W,
+    GpuVolumePool, MAX_VOL_SHADOW_SLOTS, SceneVolumeInput, TileSegmentGpu,
+    VOL_PASS_FLAG_VOL_SPLAT_SHADOWS, VOL_SHADOW_ATLAS_H, VOL_SHADOW_ATLAS_W,
     VOL_SOURCE_DYNAMIC_SIM, VOL_TILE_SIZE, VOLFOG_D, VOLFOG_H, VOLFOG_W, VolFogUniform,
-    VolSplatUniform, VolumePassUniform, prepare_vol_shadow_slots,
+    VolSplatShadowUniform, VolSplatUniform, VolumePassUniform, prepare_vol_shadow_slots,
 };
 use crate::volume_sim::{
     DynamicVolumePool, FluidForceGpu, FluidSimSlotGpu, MAX_SIM_SLOTS, SIM_ATLAS_DEPTH,
@@ -195,6 +196,7 @@ struct StaticPhysicalIds {
     vol_sim_forces_buf: PhysicalId,
     vol_sim_mpm_accum_buf: PhysicalId,
     vol_splat_buf: PhysicalId,
+    vol_splat_shadow_buf: PhysicalId,
     output_view: PhysicalId,
     pool_active_splats: PhysicalId,
     pool_projected: PhysicalId,
@@ -254,6 +256,7 @@ impl StaticPhysicalIds {
             vol_sim_forces_buf: PhysicalId::next(),
             vol_sim_mpm_accum_buf: PhysicalId::next(),
             vol_splat_buf: PhysicalId::next(),
+            vol_splat_shadow_buf: PhysicalId::next(),
             output_view: PhysicalId::next(),
             pool_active_splats: PhysicalId::next(),
             pool_projected: PhysicalId::next(),
@@ -343,6 +346,7 @@ struct FramePrep {
     sim_final_ping: bool,
     vol_splats_active: bool,
     vol_splat_blend: VolSplatBlendMode,
+    vol_shadow_slot_rects: Vec<[u32; 4]>,
 }
 
 /// Immutable-during-execution pipelines, layouts, static LUTs, and uniform buffers.
@@ -365,6 +369,7 @@ struct StaticPipelines {
     export_composite_buf: wgpu::Buffer,
     vol_pass_buf: wgpu::Buffer,
     vol_splat_buf: wgpu::Buffer,
+    vol_splat_shadow_buf: wgpu::Buffer,
 
     _footprint_tex: wgpu::Texture,
     footprint_view: wgpu::TextureView,
@@ -555,6 +560,11 @@ struct StaticPipelines {
     vol_dual_comp_bgl: wgpu::BindGroupLayout,
     vol_dual_comp_layout_key: LayoutKey,
     vol_dual_composite_pipeline: wgpu::ComputePipeline,
+
+    // Phase C: Bidirectional 4-Moment MBOIT Volumetric Gaussian Shadow Caster
+    vol_splat_shadow_bgl: wgpu::BindGroupLayout,
+    vol_splat_shadow_layout_key: LayoutKey,
+    vol_splat_shadow_pipeline: wgpu::RenderPipeline,
 }
 
 /// Pure WebGPU Pixel Gaussian Splat + UE 5.9 PBR Deferred Renderer powered by RenderGraph.
@@ -734,6 +744,12 @@ impl SplatRenderer {
         let vol_splat_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("track_b_vol_splat_uniform"),
             size: std::mem::size_of::<VolSplatUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let vol_splat_shadow_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("track_b_vol_splat_shadow_uniform"),
+            size: (MAX_VOL_SHADOW_SLOTS as u64) * SHADOW_UNIFORM_STRIDE,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -2187,6 +2203,36 @@ impl SplatRenderer {
                         },
                         count: None,
                     },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 8,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 9,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let vol_shadow_gen_layout =
@@ -2661,6 +2707,121 @@ impl SplatRenderer {
                 cache: None,
             });
 
+        // ─── Phase C: Bidirectional 4-Moment MBOIT Volumetric Gaussian Shadow Caster ─
+        let vol_splat_shadow_src = {
+            let body = include_str!("../shaders/vol_splat_shadow.wgsl");
+            let mut s = String::with_capacity(
+                PBR_COMMON_WGSL.len()
+                    + VOLUME_SHADOW_COMMON_WGSL.len()
+                    + VOL_SPLAT_MATH_WGSL.len()
+                    + body.len()
+                    + 6,
+            );
+            s.push_str(PBR_COMMON_WGSL);
+            s.push('\n');
+            s.push_str(VOLUME_SHADOW_COMMON_WGSL);
+            s.push('\n');
+            s.push_str(VOL_SPLAT_MATH_WGSL);
+            s.push('\n');
+            s.push_str(body);
+            s
+        };
+        let vol_splat_shadow_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("vol_splat_shadow_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(vol_splat_shadow_src.into()),
+        });
+        let vol_splat_shadow_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("vol_splat_shadow_bgl"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: true,
+                            min_binding_size: std::num::NonZeroU64::new(
+                                std::mem::size_of::<VolSplatShadowUniform>() as u64,
+                            ),
+                        },
+                        count: None,
+                    },
+                    storage_entry(1, wgpu::ShaderStages::VERTEX, true),
+                    storage_entry(2, wgpu::ShaderStages::VERTEX, true),
+                    storage_entry(3, wgpu::ShaderStages::VERTEX, true),
+                    storage_entry(4, wgpu::ShaderStages::VERTEX, true),
+                    storage_entry(5, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
+                ],
+            });
+        let vol_splat_shadow_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("vol_splat_shadow_layout"),
+                bind_group_layouts: &[&vol_splat_shadow_bgl],
+                push_constant_ranges: &[],
+            });
+        let add_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Add,
+            },
+        };
+        let min_blend = wgpu::BlendState {
+            color: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+            alpha: wgpu::BlendComponent {
+                src_factor: wgpu::BlendFactor::One,
+                dst_factor: wgpu::BlendFactor::One,
+                operation: wgpu::BlendOperation::Min,
+            },
+        };
+        let vol_splat_shadow_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("vol_splat_shadow_pipeline"),
+                layout: Some(&vol_splat_shadow_layout),
+                vertex: wgpu::VertexState {
+                    module: &vol_splat_shadow_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &vol_splat_shadow_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rgba16Float,
+                            blend: Some(add_blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rg16Float,
+                            blend: Some(add_blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                        Some(wgpu::ColorTargetState {
+                            format: wgpu::TextureFormat::Rg16Float,
+                            blend: Some(min_blend),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        }),
+                    ],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
         let vol_pool = GpuVolumePool::new(device);
 
         let retained_materials_cap = 256u32;
@@ -2702,6 +2863,7 @@ impl SplatRenderer {
                 export_composite_buf,
                 vol_pass_buf,
                 vol_splat_buf,
+                vol_splat_shadow_buf,
                 _footprint_tex: footprint_tex,
                 footprint_view,
                 atlas_sampler,
@@ -2850,6 +3012,9 @@ impl SplatRenderer {
                 vol_dual_comp_bgl,
                 vol_dual_comp_layout_key: LayoutKey::next(),
                 vol_dual_composite_pipeline,
+                vol_splat_shadow_bgl,
+                vol_splat_shadow_layout_key: LayoutKey::next(),
+                vol_splat_shadow_pipeline,
             },
             virtual_w,
             virtual_h,
@@ -3214,21 +3379,45 @@ impl SplatRenderer {
         self.last_smooth_vol_active = smooth_vol_active;
         self.last_fog_active = fog_active;
 
+        let vol_splat_bounds = if vol_splats_active {
+            pool.vol_media_world_bounds()
+        } else {
+            None
+        };
+        let vol_splats_animated = vol_splats_active && (pool.use_live || style_u.counts_debug[3] != 0);
         let (vol_shadow_slots, vol_shadow_max_res, vol_shadow_sig) = if settings.volume.enabled
             && settings.volume.volumetric_shadows
-            && self.vol_pool.volume_count > 0
+            && (self.vol_pool.volume_count > 0 || vol_splat_bounds.is_some())
         {
             prepare_vol_shadow_slots(
                 &self.scene_volumes.volumes,
+                vol_splat_bounds,
+                vol_splats_animated,
                 &prepared.gpu_lights,
                 prepared.uniform.gi_flags[2],
                 settings,
-                self.vol_pool.last_signature(),
+                self.vol_pool.last_signature()
+                    ^ (pool.splat_upload_count().wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ (pool.instance_write_count().wrapping_mul(0xBF58_476D_1CE4_E5B9))
+                    ^ (pool.material_write_count().wrapping_mul(0x94D0_49BB_1331_11EB)),
                 elapsed_time,
             )
         } else {
             (Vec::new(), 0, 0)
         };
+        let vol_shadow_slot_rects: Vec<[u32; 4]> = vol_shadow_slots
+            .iter()
+            .map(|sl| {
+                let px = (sl.atlas_rect[0] * VOL_SHADOW_ATLAS_W as f32).round() as u32;
+                let py = (sl.atlas_rect[1] * VOL_SHADOW_ATLAS_H as f32).round() as u32;
+                let pw = (sl.atlas_rect[2] * VOL_SHADOW_ATLAS_W as f32).round().max(1.0) as u32;
+                let ph = (sl.atlas_rect[3] * VOL_SHADOW_ATLAS_H as f32).round().max(1.0) as u32;
+                [px, py, pw, ph]
+            })
+            .collect();
+        // If user views VolumeShadows and Volumetric Gaussian shadows are active, run volume_raymarch debug resolve!
+        let volumes_active = volumes_active
+            || (settings.debug_view == DebugView::VolumeShadows && !vol_shadow_slots.is_empty());
 
         // Phase 5: Real-Time GPU 3D Fluid/Smoke Simulation & MLS-MPM Particle Volume Injection
         let mut sim_slots = [FluidSimSlotGpu::default(); MAX_SIM_SLOTS];
@@ -3324,9 +3513,32 @@ impl SplatRenderer {
                 self.vol_shadows_never_rendered = false;
             }
         }
+        if vol_shadows_dirty && vol_splats_active {
+            for si in 0..(vol_shadow_slot_count as usize).min(MAX_VOL_SHADOW_SLOTS) {
+                let ssu = VolSplatShadowUniform {
+                    meta: [
+                        si as u32,
+                        pool.splat_count,
+                        style_u.counts_debug[3],
+                        0,
+                    ],
+                    params: [
+                        settings.volume.vol_splat_density_scale.clamp(0.05, 16.0),
+                        elapsed_time,
+                        settings.splat_scale.clamp(0.2, 4.0),
+                        0.0,
+                    ],
+                };
+                queue.write_buffer(
+                    &self.res.vol_splat_shadow_buf,
+                    (si as u64) * SHADOW_UNIFORM_STRIDE,
+                    bytemuck::bytes_of(&ssu),
+                );
+            }
+        }
         self.last_vol_shadow_pass_ran = vol_shadows_dirty;
 
-        let vol_u = if volumes_active || vol_splats_active {
+        let mut vol_u = if volumes_active || vol_splats_active {
             VolumePassUniform::from_settings(
                 &settings.volume,
                 &settings.volumetric_fog,
@@ -3341,6 +3553,9 @@ impl SplatRenderer {
         } else {
             VolumePassUniform::default()
         };
+        if vol_splats_active && vol_shadow_slot_count > 0 {
+            vol_u.counts[2] |= VOL_PASS_FLAG_VOL_SPLAT_SHADOWS;
+        }
         queue.write_buffer(&self.res.vol_pass_buf, 0, bytemuck::bytes_of(&vol_u));
 
         if fog_active {
@@ -3468,6 +3683,7 @@ impl SplatRenderer {
             sim_final_ping,
             vol_splats_active,
             vol_splat_blend,
+            vol_shadow_slot_rects,
         }
     }
 
@@ -4782,6 +4998,163 @@ impl SplatRenderer {
             let sparse_rg = sparse_rg_opt.expect("sparse_rg imported when vol_shadows_dirty");
             let slot_count = prep.vol_shadow_slot_count;
             let wg_xy = prep.vol_shadow_max_res.div_ceil(8).max(1);
+
+            // Phase C: Optional Bidirectional Track B Volumetric Gaussian MBOIT Moment Rasterization!
+            // Completely culled when `!prep.vol_splats_active` (zero cost on pure Smolder scenes!).
+            let splat_shadow_rts = if prep.vol_splats_active && prep.splat_count > 0 {
+                if let Some(imp) = imported {
+                    let s_m14 = graph.create_texture(
+                        RgTextureDesc::d2(
+                            "vol_splat_shadow_m14",
+                            VOL_SHADOW_ATLAS_W,
+                            VOL_SHADOW_ATLAS_H,
+                            wgpu::TextureFormat::Rgba16Float,
+                        )
+                        .with_usage(
+                            wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                        ),
+                    );
+                    let s_b0 = graph.create_texture(
+                        RgTextureDesc::d2(
+                            "vol_splat_shadow_b0",
+                            VOL_SHADOW_ATLAS_W,
+                            VOL_SHADOW_ATLAS_H,
+                            wgpu::TextureFormat::Rg16Float,
+                        )
+                        .with_usage(
+                            wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                        ),
+                    );
+                    let s_zb = graph.create_texture(
+                        RgTextureDesc::d2(
+                            "vol_splat_shadow_zb",
+                            VOL_SHADOW_ATLAS_W,
+                            VOL_SHADOW_ATLAS_H,
+                            wgpu::TextureFormat::Rg16Float,
+                        )
+                        .with_usage(
+                            wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::TEXTURE_BINDING,
+                        ),
+                    );
+                    let rects = prep.vol_shadow_slot_rects.clone();
+                    let splat_n = prep.splat_count;
+                    graph.add_pass(
+                        "vol_splat_shadow_pass",
+                        RgPassFlags::NONE,
+                        |pb| {
+                            pb.read_buf(imp.active_splats)
+                                .read_buf(imp.instances)
+                                .read_buf(imp.splat_instance_ids)
+                                .read_buf(materials_buf)
+                                .read_buf(vol_shadow_slots_rg)
+                                .color_target(s_m14)
+                                .color_target(s_b0)
+                                .color_target(s_zb);
+                        },
+                        move |ctx| {
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.vol_splat_shadow_buf, 0),
+                                ctx.resources.buf_binding_key(imp.active_splats),
+                                ctx.resources.buf_binding_key(imp.instances),
+                                ctx.resources.buf_binding_key(imp.splat_instance_ids),
+                                ctx.resources.buf_binding_key(materials_buf),
+                                ctx.resources.buf_binding_key(vol_shadow_slots_rg),
+                            ];
+                            let bg = ctx.bind_cache.get_or_create(
+                                res.vol_splat_shadow_layout_key,
+                                &keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("vol_splat_shadow_bg"),
+                                        layout: &res.vol_splat_shadow_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: wgpu::BindingResource::Buffer(
+                                                    wgpu::BufferBinding {
+                                                        buffer: &res.vol_splat_shadow_buf,
+                                                        offset: 0,
+                                                        size: std::num::NonZeroU64::new(
+                                                            std::mem::size_of::<VolSplatShadowUniform>() as u64,
+                                                        ),
+                                                    },
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry { binding: 1, resource: ctx.resources.buffer(imp.active_splats).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 2, resource: ctx.resources.buffer(imp.instances).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 3, resource: ctx.resources.buffer(imp.splat_instance_ids).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 4, resource: ctx.resources.buffer(materials_buf).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 5, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
+                                        ],
+                                    })
+                                },
+                            );
+                            let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("vol_splat_shadow_pass"),
+                                color_attachments: &[
+                                    Some(wgpu::RenderPassColorAttachment {
+                                        view: ctx.resources.texture_view(s_m14),
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    }),
+                                    Some(wgpu::RenderPassColorAttachment {
+                                        view: ctx.resources.texture_view(s_b0),
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    }),
+                                    Some(wgpu::RenderPassColorAttachment {
+                                        view: ctx.resources.texture_view(s_zb),
+                                        resolve_target: None,
+                                        ops: wgpu::Operations {
+                                            // Clear (min_z=1.0, 1-max_z=1.0) for hardware BlendOp::Min!
+                                            load: wgpu::LoadOp::Clear(wgpu::Color {
+                                                r: 1.0,
+                                                g: 1.0,
+                                                b: 1.0,
+                                                a: 1.0,
+                                            }),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    }),
+                                ],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                            });
+                            rpass.set_pipeline(&res.vol_splat_shadow_pipeline);
+                            for (si, r) in rects.iter().enumerate().take(MAX_VOL_SHADOW_SLOTS) {
+                                let dyn_off = (si as u32) * (SHADOW_UNIFORM_STRIDE as u32);
+                                rpass.set_viewport(
+                                    r[0] as f32,
+                                    r[1] as f32,
+                                    r[2] as f32,
+                                    r[3] as f32,
+                                    0.0,
+                                    1.0,
+                                );
+                                rpass.set_scissor_rect(r[0], r[1], r[2], r[3]);
+                                rpass.set_bind_group(0, bg.as_ref(), &[dyn_off]);
+                                rpass.draw(0..6, 0..splat_n);
+                            }
+                        },
+                    );
+                    Some((s_m14, s_b0, s_zb))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
             graph.add_pass(
                 "volume_shadow_gen_pass",
                 RgPassFlags::NONE,
@@ -4794,11 +5167,26 @@ impl SplatRenderer {
                     if let Some(sim_rg) = sim_scalar_final_rg {
                         pb.sample_tex(sim_rg);
                     }
+                    if let Some((s_m14, s_b0, s_zb)) = splat_shadow_rts {
+                        pb.sample_tex(s_m14).sample_tex(s_b0).sample_tex(s_zb);
+                    }
                 },
                 move |ctx| {
                     let sim_key = sim_scalar_final_rg
                         .map(|id| ctx.resources.tex_binding_key(id))
                         .unwrap_or_else(|| PhysicalBindingKey::texture(res.ids.vol_dummy_3d, 0));
+                    let (sm14_key, sb0_key, szb_key) = match splat_shadow_rts {
+                        Some((a, b, c)) => (
+                            ctx.resources.tex_binding_key(a),
+                            ctx.resources.tex_binding_key(b),
+                            ctx.resources.tex_binding_key(c),
+                        ),
+                        None => (
+                            PhysicalBindingKey::texture(res.ids.vol_dummy_rgba16f, 0),
+                            PhysicalBindingKey::texture(res.ids.vol_dummy_rgba16f, 0),
+                            PhysicalBindingKey::texture(res.ids.vol_dummy_rgba16f, 0),
+                        ),
+                    };
                     let keys = [
                         PhysicalBindingKey::buffer(res.ids.vol_pass_buf, 0),
                         ctx.resources.buf_binding_key(volumes_rg),
@@ -4808,6 +5196,9 @@ impl SplatRenderer {
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         ctx.resources.tex_binding_key(vol_shadow_m0_rg),
                         ctx.resources.tex_binding_key(vol_shadow_m14_rg),
+                        sm14_key,
+                        sb0_key,
+                        szb_key,
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.vol_shadow_gen_layout_key,
@@ -4816,6 +5207,18 @@ impl SplatRenderer {
                             let sim_view = sim_scalar_final_rg
                                 .map(|id| ctx.resources.texture_view(id))
                                 .unwrap_or(&res.vol_dummy_3d_view);
+                            let (sm14_v, sb0_v, szb_v) = match splat_shadow_rts {
+                                Some((a, b, c)) => (
+                                    ctx.resources.texture_view(a),
+                                    ctx.resources.texture_view(b),
+                                    ctx.resources.texture_view(c),
+                                ),
+                                None => (
+                                    &res.vol_dummy_rgba16f_view,
+                                    &res.vol_dummy_rgba16f_view,
+                                    &res.vol_dummy_rgba16f_view,
+                                ),
+                            };
                             ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
                                 label: Some("vol_shadow_gen_bg"),
                                 layout: &res.vol_shadow_gen_bgl,
@@ -4828,6 +5231,9 @@ impl SplatRenderer {
                                     wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
                                     wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m0_rg)) },
                                     wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(vol_shadow_m14_rg)) },
+                                    wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(sm14_v) },
+                                    wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(sb0_v) },
+                                    wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(szb_v) },
                                 ],
                             })
                         },
@@ -6998,6 +7404,7 @@ impl SplatRenderer {
             sim_final_ping: self.vol_sim_ping,
             vol_splats_active: false,
             vol_splat_blend: VolSplatBlendMode::Auto,
+            vol_shadow_slot_rects: Vec::new(),
         };
 
         let mut graph = RenderGraphBuilder::new();
@@ -9499,6 +9906,8 @@ mod tests {
         let prep_l = prepare_frame_lighting(&lighting_in, &camera, &settings, pool.splat_count, 0);
         let (slots, _, _) = prepare_vol_shadow_slots(
             &vol_input.volumes,
+            None,
+            false,
             &prep_l.gpu_lights,
             prep_l.uniform.gi_flags[2],
             &settings,
@@ -10131,5 +10540,189 @@ mod tests {
         );
         assert_ne!(stoch4_px, no_vol_px, "VolumetricMedia splats must visibly contribute to final image");
         world.splats.clear();
+    }
+
+    #[test]
+    fn phase_c_volumetric_gaussian_mboit_bidirectional_shadows() {
+        use engine_core::palette::builtin_palettes;
+        use engine_gpu::context::GpuContext;
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SHADING_MODEL_VOLUMETRIC_MEDIA, SplatGpu,
+            covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Opaque 3DGS flat ground plane + overhead Volumetric Gaussian cloud (ZERO Smolder VolumeComps!)
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        let tile_cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.22, 0.05, 0.22));
+        for ix in -8..=8 {
+            for iz in -8..=8 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.28, 0.0, iz as f32 * 0.28),
+                    0.98,
+                    tile_cov,
+                    [220, 224, 232],
+                    0,
+                    1,
+                    engine_core::render_settings::FootprintShape::HardDisc,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        // Overhead thick VolumetricMedia Gaussian cloud directly under the Sun!
+        let cloud_cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.55, 0.42, 0.55));
+        for i in 0..18u32 {
+            let a = (i as f32) * 0.7;
+            let r = ((i % 3) as f32) * 0.24;
+            splats.push(SplatGpu::new_volumetric(
+                glam::Vec3::new(a.cos() * r, 1.9 + ((i % 2) as f32) * 0.18, a.sin() * r),
+                3.0,
+                cloud_cov,
+                [240, 245, 255],
+                0,
+                25,
+                (i & 3) as u8,
+                0.0,
+                0.6,
+                0.3,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+            inst_ids.push(1u32);
+        }
+
+        let instances = [
+            GpuInstance::identity_live(1).with_material_id(0, false),
+            GpuInstance::identity_live(2)
+                .with_material_id(1, false)
+                .with_volumetric_media(true),
+        ];
+        let mat_cloud = MaterialGpu::from_params(
+            [240, 245, 255],
+            1.0,
+            0.0,
+            0.5,
+            0.5,
+            1.0,
+            [0.0; 3],
+            0.0,
+            SHADING_MODEL_VOLUMETRIC_MEDIA,
+            0.0,
+            0.1,
+            [255, 255, 255],
+            0.0,
+            engine_core::render_settings::FootprintShape::SoftGaussian,
+            0,
+            25,
+            0,
+            false,
+            true,
+            true,
+        )
+        .with_volumetric_media_params(3.4, 1.2, 0.6, -0.2, 0.72, 0.0, 0.0, 0.5, 0, true, true);
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[MaterialGpu::default(), mat_cloud]);
+
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.apply_hd2d_pbr_preset();
+        settings.sun_elevation_deg = 78.0; // Nearly overhead sun -> cloud casts shadow straight onto floor!
+        settings.sun_azimuth_deg = 25.0;
+        settings.relight_strength = 2.6;
+        settings.volume.enabled = true;
+        settings.volume.volumetric_shadows = true;
+
+        // Camera looking down at the floor beneath the overhead cloud
+        let mut camera = OrbitCamera::new_isometric();
+        camera.target = glam::Vec3::new(0.0, 0.0, 0.0);
+        camera.distance = 4.8;
+        camera.pitch = 0.78;
+        camera.yaw = 0.3;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            90,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        let (_, _, with_shad_px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let live_names = renderer.last_graph_stats().live_pass_names.clone();
+        assert!(
+            live_names.contains(&"vol_splat_shadow_pass")
+                && live_names.contains(&"volume_shadow_gen_pass"),
+            "Standalone Volumetric Gaussian cloud must trigger vol_splat_shadow_pass + volume_shadow_gen_pass: {:?}",
+            live_names
+        );
+
+        // Verify DebugView::VolumeShadows shows the cloud's soft MBOIT shadow cast onto the ground!
+        settings.debug_view = DebugView::VolumeShadows;
+        let (_, _, dbg_shad_px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        // Shadowed ground pixels have blue-violet tint (b > r + 15) in VolumeShadows diagnostic!
+        let shadow_cast_px = dbg_shad_px
+            .chunks_exact(4)
+            .filter(|p| p[2] > p[0].saturating_add(12))
+            .count();
+        assert!(
+            shadow_cast_px > 40,
+            "Volumetric Gaussian cloud must cast measurable MBOIT shadow onto opaque 3DGS floor ({shadow_cast_px} px)"
+        );
+
+        // Compare Final image WITH vs WITHOUT volumetric shadows -> shadows visibly darken ground + cloud self-shadow!
+        settings.debug_view = DebugView::Final;
+        settings.volume.volumetric_shadows = false;
+        let (_, _, no_shad_px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let sum_with: u64 = with_shad_px.chunks_exact(4).map(|p| (p[0] as u64) + (p[1] as u64) + (p[2] as u64)).sum();
+        let sum_without: u64 = no_shad_px.chunks_exact(4).map(|p| (p[0] as u64) + (p[1] as u64) + (p[2] as u64)).sum();
+        assert!(
+            sum_with < sum_without,
+            "4-Moment MBOIT volumetric Gaussian shadow must attenuate scene radiance (with={sum_with} vs without={sum_without})"
+        );
     }
 }

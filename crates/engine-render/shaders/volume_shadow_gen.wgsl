@@ -15,6 +15,10 @@
 @group(0) @binding(5) var linear_sampler: sampler;
 @group(0) @binding(6) var out_m0: texture_storage_2d<rgba16float, write>;
 @group(0) @binding(7) var out_m14: texture_storage_2d<rgba16float, write>;
+// Phase C: Track B Volumetric Gaussian pre-accumulated MBOIT moments (1024x512, hardware Add/Min)
+@group(0) @binding(8) var splat_shadow_m14: texture_2d<f32>;
+@group(0) @binding(9) var splat_shadow_b0: texture_2d<f32>;
+@group(0) @binding(10) var splat_shadow_zb: texture_2d<f32>;
 
 fn unpack_shadow_nibble(base_word: u32, li: u32) -> f32 {
     let w = vol_sparse_u32[base_word + (li >> 3u)];
@@ -128,6 +132,22 @@ fn cs_volume_shadow_gen(@builtin(global_invocation_id) gid: vec3<u32>) {
     var m4 = 0.0;
     var min_z = 1.0;
     var max_z = 0.0;
+
+    // Seed with Track B Volumetric Gaussian pre-accumulated analytical Gaussian moments (bit 5 = VOL_SPLAT_SHADOWS)!
+    if ((vol_u.counts.z & 32u) != 0u) {
+        let sb0 = textureLoad(splat_shadow_b0, atlas_px, 0).r;
+        if (sb0 > 1e-4) {
+            let sm14 = textureLoad(splat_shadow_m14, atlas_px, 0);
+            let szb = textureLoad(splat_shadow_zb, atlas_px, 0);
+            b0 = sb0;
+            m1 = sm14.x;
+            m2 = sm14.y;
+            m3 = sm14.z;
+            m4 = sm14.w;
+            min_z = clamp(szb.x, 0.0, 1.0);
+            max_z = clamp(1.0 - szb.y, min_z, 1.0);
+        }
+    }
 
     for (var vi = 0u; vi < vol_count; vi = vi + 1u) {
         let vol = volumes[vi];
