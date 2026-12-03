@@ -1,11 +1,12 @@
 use engine_anim::SkeletonComp;
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
+use engine_audio::AudioRoomShape;
 use engine_ecs::components::{
-    CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp, DirectionalLightComp,
-    EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind,
-    NavAgentComp, NavGridComp, Parent, ParticleVolumeComp, ProceduralSdfComp, SpriteExtrudeComp,
-    Transform, TriggerVolumeComp,
+    AudioListenerComp, AudioRoomComp, AudioSourceComp, CameraComp, CharacterControllerComp,
+    ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind,
+    GlobalTransform, MpmBodyComp, MpmMaterialKind, NavAgentComp, NavGridComp, Parent,
+    ParticleVolumeComp, ProceduralSdfComp, SpriteExtrudeComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
 use engine_gameplay::{NavGoal, TriggerShape};
@@ -264,6 +265,27 @@ impl GizmoSystem {
             if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
                     draw_nav_agent_gizmo(&painter, &proj, world_pos, &na, is_sel, active);
+                }
+            }
+
+            // AudioListenerComp: cyan directional listener diamond + forward indicator
+            if let Ok(al) = world.ecs.get::<&AudioListenerComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_audio_listener_gizmo(&painter, &proj, global, &al, is_sel, active);
+                }
+            }
+
+            // AudioSourceComp: attenuation rings + directivity cone + live obstruction tint
+            if let Ok(asrc) = world.ecs.get::<&AudioSourceComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_audio_source_gizmo(&painter, &proj, global, &asrc, is_sel, active);
+                }
+            }
+
+            // AudioRoomComp: purple reverb zone + golden/emerald Spatial Portal frame
+            if let Ok(aroom) = world.ecs.get::<&AudioRoomComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_audio_room_gizmo(&painter, &proj, global, &aroom, is_sel, active);
                 }
             }
         }
@@ -1350,6 +1372,235 @@ fn draw_nav_agent_gizmo(
             }
         }
         _ => {}
+    }
+}
+
+fn draw_wire_circle_3d(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    center: Vec3,
+    axis_u: Vec3,
+    axis_v: Vec3,
+    radius: f32,
+    segments: usize,
+    stroke: egui::Stroke,
+) {
+    if !center.is_finite() || !radius.is_finite() || radius <= 1e-4 {
+        return;
+    }
+    let segs = segments.clamp(8, 64);
+    let mut prev = center + axis_u * radius;
+    for i in 1..=segs {
+        let ang = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let cur = center + (axis_u * ang.cos() + axis_v * ang.sin()) * radius;
+        proj.line(painter, prev, cur, stroke);
+        prev = cur;
+    }
+}
+
+fn draw_audio_listener_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    al: &AudioListenerComp,
+    selected: bool,
+    active: bool,
+) {
+    if !global.is_finite() {
+        return;
+    }
+    let origin = global.w_axis.truncate();
+    let fwd = (-global.z_axis.truncate()).normalize_or_zero();
+    let right = global.x_axis.truncate().normalize_or_zero();
+    let up = global.y_axis.truncate().normalize_or_zero();
+    let fwd = if fwd.length_squared() > 1e-6 { fwd } else { Vec3::NEG_Z };
+    let right = if right.length_squared() > 1e-6 { right } else { Vec3::X };
+    let up = if up.length_squared() > 1e-6 { up } else { Vec3::Y };
+
+    let alpha = if !active || !al.enabled {
+        70
+    } else if selected {
+        250
+    } else {
+        170
+    };
+    let col = egui::Color32::from_rgba_unmultiplied(64, 226, 255, alpha);
+    let stroke = egui::Stroke::new(if selected { 2.0 } else { 1.3 }, col);
+
+    // Compact head/ear ring + forward directional chevron
+    draw_wire_circle_3d(painter, proj, origin, right, fwd, 0.28, 16, stroke);
+    let tip = origin + fwd * 0.65;
+    proj.line(painter, origin, tip, stroke);
+    proj.line(painter, tip, tip - fwd * 0.16 + right * 0.12, stroke);
+    proj.line(painter, tip, tip - fwd * 0.16 - right * 0.12, stroke);
+    // Ear markers on +/-X
+    for sgn in [-1.0f32, 1.0] {
+        let ear = origin + right * (0.32 * sgn);
+        proj.line(painter, ear - up * 0.12, ear + up * 0.12, stroke);
+    }
+}
+
+fn draw_audio_source_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    asrc: &AudioSourceComp,
+    selected: bool,
+    active: bool,
+) {
+    if !global.is_finite() {
+        return;
+    }
+    let origin = global.w_axis.truncate();
+    if !origin.is_finite() {
+        return;
+    }
+    let alpha = if !active || !asrc.enabled {
+        65
+    } else if selected {
+        235
+    } else {
+        125
+    };
+    // Shift outer ring color from cyan toward amber-orange when obstructed/occluded in Play!
+    let obs = if asrc.runtime.current_obstruction.is_finite() {
+        asrc.runtime.current_obstruction
+    } else {
+        0.0
+    };
+    let occ = if asrc.runtime.current_occlusion.is_finite() {
+        asrc.runtime.current_occlusion
+    } else {
+        0.0
+    };
+    let muffle = obs.max(occ).clamp(0.0, 1.0);
+    let r = (78.0 + muffle * 175.0).round() as u8;
+    let g = (224.0 - muffle * 90.0).round() as u8;
+    let b = (255.0 - muffle * 200.0).round() as u8;
+    let outer_col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+    let inner_col = egui::Color32::from_rgba_unmultiplied(88, 240, 162, alpha);
+
+    // Center speaker diamond
+    if let Some(p2) = proj.project(origin) {
+        painter.circle_stroke(
+            p2,
+            if selected { 6.0 } else { 4.2 },
+            egui::Stroke::new(1.5, inner_col),
+        );
+    }
+
+    if asrc.is_3d {
+        let min_d = if asrc.min_distance.is_finite() {
+            asrc.min_distance.clamp(0.1, 500.0)
+        } else {
+            1.5
+        };
+        let max_d = if asrc.max_distance.is_finite() {
+            asrc.max_distance.clamp(min_d + 0.1, 2_000.0)
+        } else {
+            (min_d + 0.1).max(16.0)
+        };
+        // Visually cap attenuation rings safely so outer ring never inverts inside inner ring
+        let vis_min = min_d.min(31.5);
+        let vis_max = max_d.min(32.0).max(vis_min + 0.25);
+        let inner_stroke = egui::Stroke::new(if selected { 1.6 } else { 1.0 }, inner_col);
+        draw_wire_circle_3d(painter, proj, origin, Vec3::X, Vec3::Z, vis_min, 24, inner_stroke);
+        if selected {
+            draw_wire_circle_3d(painter, proj, origin, Vec3::X, Vec3::Y, vis_min, 20, inner_stroke);
+            let outer_stroke = egui::Stroke::new(1.2, outer_col);
+            draw_wire_circle_3d(painter, proj, origin, Vec3::X, Vec3::Z, vis_max, 32, outer_stroke);
+        }
+
+        // Directivity cone rays when directional (< 359 deg)
+        if asrc.cone_outer_deg.is_finite() && asrc.cone_outer_deg < 359.0 {
+            let fwd = (-global.z_axis.truncate()).normalize_or_zero();
+            let right = global.x_axis.truncate().normalize_or_zero();
+            let up = global.y_axis.truncate().normalize_or_zero();
+            let fwd = if fwd.length_squared() > 1e-6 { fwd } else { Vec3::NEG_Z };
+            let right = if right.length_squared() > 1e-6 { right } else { Vec3::X };
+            let up = if up.length_squared() > 1e-6 { up } else { Vec3::Y };
+            let half_rad = (asrc.cone_outer_deg.clamp(5.0, 359.0) * 0.5).to_radians();
+            let cone_len = min_d.clamp(1.0, 6.0);
+            let ring_center = origin + fwd * (cone_len * half_rad.cos());
+            let ring_r = cone_len * half_rad.sin();
+            let cone_stroke = egui::Stroke::new(1.1, outer_col);
+            draw_wire_circle_3d(painter, proj, ring_center, right, up, ring_r, 18, cone_stroke);
+            for dir in [right, -right, up, -up] {
+                proj.line(painter, origin, ring_center + dir * ring_r, cone_stroke);
+            }
+        }
+    }
+}
+
+fn draw_audio_room_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    room: &AudioRoomComp,
+    selected: bool,
+    active: bool,
+) {
+    if !global.is_finite() {
+        return;
+    }
+    let alpha = if !active || !room.enabled {
+        55
+    } else if selected {
+        225
+    } else {
+        115
+    };
+    let room_col = egui::Color32::from_rgba_unmultiplied(186, 128, 255, alpha);
+    let width = if selected { 1.8 } else { 1.1 };
+
+    match room.shape {
+        AudioRoomShape::Box { half_extents } => {
+            if half_extents.iter().all(|v| v.is_finite() && *v > 0.0) {
+                draw_obb_wireframe(
+                    painter,
+                    proj,
+                    global,
+                    Vec3::from(half_extents),
+                    room_col,
+                    width,
+                );
+            }
+        }
+        AudioRoomShape::Sphere { radius } => {
+            if radius.is_finite() && radius > 0.05 {
+                let origin = global.w_axis.truncate();
+                let st = egui::Stroke::new(width, room_col);
+                draw_wire_circle_3d(painter, proj, origin, Vec3::X, Vec3::Z, radius, 28, st);
+                draw_wire_circle_3d(painter, proj, origin, Vec3::X, Vec3::Y, radius, 24, st);
+                draw_wire_circle_3d(painter, proj, origin, Vec3::Z, Vec3::Y, radius, 24, st);
+            }
+        }
+    }
+
+    // Spatial Portal frame (bright emerald when open, amber-gold when closed)
+    if room.portal_enabled
+        && room.portal_local_offset.iter().all(|v| v.is_finite())
+        && room.portal_half_extents.iter().all(|v| v.is_finite() && *v > 0.0)
+    {
+        let portal_m = global * Mat4::from_translation(Vec3::from(room.portal_local_offset));
+        let opening = if room.runtime.synced_to_wwise {
+            room.runtime.effective_portal_opening
+        } else {
+            room.portal_opening
+        };
+        let portal_col = if opening >= 0.5 {
+            egui::Color32::from_rgba_unmultiplied(72, 242, 165, alpha.max(170))
+        } else {
+            egui::Color32::from_rgba_unmultiplied(255, 186, 68, alpha.max(170))
+        };
+        draw_obb_wireframe(
+            painter,
+            proj,
+            portal_m,
+            Vec3::from(room.portal_half_extents),
+            portal_col,
+            if selected { 2.2 } else { 1.5 },
+        );
     }
 }
 

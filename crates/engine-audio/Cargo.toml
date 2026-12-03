@@ -1,0 +1,19 @@
+[package]
+name = "engine-audio"
+version.workspace = true
+edition.workspace = true
+description = "Headless Godot 4.x-inspired Audio Framework (AudioServer, AudioBus DSP, 3D Spatialization, cpal + symphonia) with native Audiokinetic Wwise middleware dynamic C-ABI bridge"
+
+[dependencies]
+glam = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+schemars = { workspace = true }
+log = { workspace = true }
+libloading = { workspace = true }
+cpal = { workspace = true }
+symphonia = { workspace = true }
+ureq = { workspace = true }
+
+[dev-dependencies]
+ron = { workspace = true }

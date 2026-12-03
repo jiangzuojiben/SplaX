@@ -102,6 +102,14 @@ pub struct EntityBlueprint {
     pub nav_grid: Option<NavGridComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nav_agent: Option<NavAgentComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_listener: Option<AudioListenerComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_source: Option<AudioSourceComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_room: Option<AudioRoomComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub audio_bank: Option<AudioBankComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -147,6 +155,10 @@ impl Default for EntityBlueprint {
             trigger_volume: None,
             nav_grid: None,
             nav_agent: None,
+            audio_listener: None,
+            audio_source: None,
+            audio_room: None,
+            audio_bank: None,
             components: Vec::new(),
         }
     }
@@ -190,6 +202,10 @@ pub struct EntityPatch {
     pub trigger_volume: Option<Option<TriggerVolumeComp>>,
     pub nav_grid: Option<Option<NavGridComp>>,
     pub nav_agent: Option<Option<NavAgentComp>>,
+    pub audio_listener: Option<Option<AudioListenerComp>>,
+    pub audio_source: Option<Option<AudioSourceComp>>,
+    pub audio_room: Option<Option<AudioRoomComp>>,
+    pub audio_bank: Option<Option<AudioBankComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -372,6 +388,22 @@ impl GameWorld {
         if let Some(na) = bp.nav_agent {
             let _ = self.ecs.insert_one(e, na);
         }
+        if let Some(mut al) = bp.audio_listener {
+            al.sanitize();
+            let _ = self.ecs.insert_one(e, al);
+        }
+        if let Some(mut asrc) = bp.audio_source {
+            asrc.sanitize();
+            let _ = self.ecs.insert_one(e, asrc);
+        }
+        if let Some(mut ar) = bp.audio_room {
+            ar.sanitize();
+            let _ = self.ecs.insert_one(e, ar);
+        }
+        if let Some(mut ab) = bp.audio_bank {
+            ab.sanitize();
+            let _ = self.ecs.insert_one(e, ab);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -516,6 +548,38 @@ impl GameWorld {
             })
         });
         apply_opt_comp(&mut self.ecs, e, patch_nav_agent);
+        let patch_audio_listener = patch.audio_listener.map(|opt| {
+            opt.map(|mut al| {
+                al.sanitize();
+                al.reset_runtime();
+                al
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_audio_listener);
+        let patch_audio_source = patch.audio_source.map(|opt| {
+            opt.map(|mut asrc| {
+                asrc.sanitize();
+                asrc.reset_runtime();
+                asrc
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_audio_source);
+        let patch_audio_room = patch.audio_room.map(|opt| {
+            opt.map(|mut ar| {
+                ar.sanitize();
+                ar.reset_runtime();
+                ar
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_audio_room);
+        let patch_audio_bank = patch.audio_bank.map(|opt| {
+            opt.map(|mut ab| {
+                ab.sanitize();
+                ab.reset_runtime();
+                ab
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_audio_bank);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -598,6 +662,26 @@ impl GameWorld {
             .get::<&NavAgentComp>(e)
             .ok()
             .map(|c| (*c).clone());
+        let audio_listener = self
+            .ecs
+            .get::<&AudioListenerComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let audio_source = self
+            .ecs
+            .get::<&AudioSourceComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let audio_room = self
+            .ecs
+            .get::<&AudioRoomComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let audio_bank = self
+            .ecs
+            .get::<&AudioBankComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -636,6 +720,10 @@ impl GameWorld {
             trigger_volume,
             nav_grid,
             nav_agent,
+            audio_listener,
+            audio_source,
+            audio_room,
+            audio_bank,
             components: Vec::new(),
         })
     }
@@ -737,6 +825,18 @@ impl GameWorld {
             }
             if let Some(ref mut na) = bp.nav_agent {
                 na.reset_runtime();
+            }
+            if let Some(ref mut al) = bp.audio_listener {
+                al.reset_runtime();
+            }
+            if let Some(ref mut asrc) = bp.audio_source {
+                asrc.reset_runtime();
+            }
+            if let Some(ref mut ar) = bp.audio_room {
+                ar.reset_runtime();
+            }
+            if let Some(ref mut ab) = bp.audio_bank {
+                ab.reset_runtime();
             }
             cloned.spawn_blueprint_deferred(bp);
         }
@@ -844,6 +944,18 @@ impl GameWorld {
         }
         if bp.nav_agent.is_some() {
             components.push("NavAgent".to_string());
+        }
+        if bp.audio_listener.is_some() {
+            components.push("AudioListener".to_string());
+        }
+        if bp.audio_source.is_some() {
+            components.push("AudioSource".to_string());
+        }
+        if bp.audio_room.is_some() {
+            components.push("AudioRoom".to_string());
+        }
+        if bp.audio_bank.is_some() {
+            components.push("AudioBank".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -1040,7 +1152,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 30);
+        assert_eq!(COMPONENT_REGISTRY.len(), 34);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);
@@ -1383,5 +1495,73 @@ mod tests {
         assert!(patched.trigger_volume.unwrap().runtime.overlapping.is_empty());
         assert_eq!(patched.nav_grid.unwrap().runtime.generation, 0);
         assert_eq!(patched.nav_agent.unwrap().runtime.patrol_index, 0);
+    }
+
+    #[test]
+    fn audio_components_snapshot_isolation_and_patch_reset() {
+        let mut edit_world = GameWorld::default();
+        let mut bad_src = AudioSourceComp::default();
+        bad_src.volume_db = f32::NAN;
+        let id = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "AudioNode".into(),
+            audio_listener: Some(AudioListenerComp::default()),
+            audio_source: Some(bad_src),
+            audio_room: Some(AudioRoomComp::default()),
+            audio_bank: Some(AudioBankComp::default()),
+            ..Default::default()
+        });
+        let summary = edit_world.entity_summary(id).unwrap();
+        for name in ["AudioListener", "AudioSource", "AudioRoom", "AudioBank"] {
+            assert!(summary.components.contains(&name.to_string()));
+        }
+        assert!(
+            edit_world
+                .export_blueprint(id)
+                .unwrap()
+                .audio_source
+                .unwrap()
+                .volume_db
+                .is_finite()
+        );
+
+        // Dirty transient runtime states on edit_world
+        {
+            let e = edit_world.hecs_entity(id).unwrap();
+            edit_world.ecs.get::<&mut AudioListenerComp>(e).unwrap().runtime.registered_in_wwise = true;
+            edit_world.ecs.get::<&mut AudioSourceComp>(e).unwrap().runtime.is_playing = true;
+            edit_world.ecs.get::<&mut AudioRoomComp>(e).unwrap().runtime.occupant_count = 7;
+            edit_world.ecs.get::<&mut AudioBankComp>(e).unwrap().runtime.synced_on_play = true;
+        }
+
+        // clone_snapshot MUST clear all transient runtime states
+        let snap = edit_world.clone_snapshot();
+        let sbp = snap.export_blueprint(id).unwrap();
+        assert!(!sbp.audio_listener.unwrap().runtime.registered_in_wwise);
+        assert!(!sbp.audio_source.unwrap().runtime.is_playing);
+        assert_eq!(sbp.audio_room.unwrap().runtime.occupant_count, 0);
+        assert!(!sbp.audio_bank.unwrap().runtime.synced_on_play);
+
+        // patch_entity MUST also clear stale transient runtime states & sanitize NaN
+        let mut bp_dirty = edit_world.export_blueprint(id).unwrap();
+        bp_dirty.audio_source.as_mut().unwrap().pitch_scale = f32::INFINITY;
+        edit_world
+            .patch_entity(
+                id,
+                EntityPatch {
+                    audio_listener: Some(bp_dirty.audio_listener),
+                    audio_source: Some(bp_dirty.audio_source),
+                    audio_room: Some(bp_dirty.audio_room),
+                    audio_bank: Some(bp_dirty.audio_bank),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let patched = edit_world.export_blueprint(id).unwrap();
+        assert!(!patched.audio_listener.unwrap().runtime.registered_in_wwise);
+        let psrc = patched.audio_source.unwrap();
+        assert!(!psrc.runtime.is_playing);
+        assert!(psrc.pitch_scale.is_finite());
+        assert_eq!(patched.audio_room.unwrap().runtime.occupant_count, 0);
+        assert!(!patched.audio_bank.unwrap().runtime.synced_on_play);
     }
 }

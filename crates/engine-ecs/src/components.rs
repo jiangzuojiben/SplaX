@@ -927,6 +927,7 @@ pub struct ScriptComp {
     pub params: std::collections::BTreeMap<String, ScriptValue>,
 }
 
+pub use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 pub use engine_chemistry::EnvironmentFieldComp;
 pub use engine_destruct::DestructibleVoxelComp;
 pub use engine_gameplay::{

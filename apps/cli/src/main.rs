@@ -8,6 +8,11 @@ use engine_assets::codecs::{
     export_splats_to_path, import_splats_from_path, inspect_asset_file, vox_codec,
 };
 use engine_assets::loader::save_ink_raw_buffer;
+use engine_audio::{
+    AudioBackendKind, AudioBusLayout, AudioDriverMode, AudioEngine, CODECLAW_WWISE_ABI_VERSION,
+    VoiceSpatialParams, WaapiClient, WwiseDynamicBridge, WwiseManifest, linear_to_db,
+    measure_energy, render_waveform_spectrum_rgba8, write_wav_file, wwise_fnv1_hash,
+};
 use engine_chemistry::{
     ElementKind, EnvironmentFieldComp, render_heatmap_rgba8, step_environment_field,
 };
@@ -299,6 +304,11 @@ enum Commands {
         #[command(subcommand)]
         action: TriggerAction,
     },
+    /// Godot-style Multi-Bus Audio Mixer, 3D Spatial Occlusion & Native Audiokinetic Wwise Middleware
+    Audio {
+        #[command(subcommand)]
+        action: AudioAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -409,6 +419,138 @@ enum TriggerAction {
     Inspect {
         #[arg(long)]
         entity: Option<u64>,
+    },
+}
+
+#[derive(Subcommand)]
+enum AudioAction {
+    /// Inspect audio engine backend, driver, buses, active voices, Wwise states/RTPCs & recent events
+    Status,
+    /// List mixer buses with volume dB, Mute/Solo/Bypass state & live stereo VU peaks
+    Buses,
+    /// Modify a Godot-style audio mixer bus (`Master`, `SFX`, `Music`, `Ambient`, `UI`, `Voice`)
+    BusSet {
+        /// Bus name (case-insensitive)
+        bus: String,
+        /// Bus gain in dB `[-80, 12]`
+        #[arg(long, allow_hyphen_values = true)]
+        volume_db: Option<f32>,
+        /// Mute bus (`true` / `false`)
+        #[arg(long)]
+        mute: Option<bool>,
+        /// Solo bus (`true` / `false`)
+        #[arg(long)]
+        solo: Option<bool>,
+        /// Bypass all DSP effects on this bus (`true` / `false`)
+        #[arg(long)]
+        bypass_fx: Option<bool>,
+    },
+    /// Post a Wwise Event (or Native emulated event) globally, on an entity, or at a 3D world position
+    Play {
+        /// Event name (e.g. `Play_Bell_Toll`, `Play_Fireball`, `Play_Footstep`, `Play_Fountain_Loop`)
+        event: String,
+        /// Optional emitter entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Optional 3D world position `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        pos: Option<String>,
+        /// Optional simulation frames to advance after posting (default 0 live, 6 offline; max 3600)
+        #[arg(long, default_value_t = 0)]
+        step_frames: u32,
+    },
+    /// Stop all currently active audio voices
+    Stop,
+    /// Set a Wwise RTPC / GameParameter globally or on a specific entity
+    Rtpc {
+        /// RTPC name (e.g. `PlayerSpeed`, `FireIntensity`, `MasterVolume`)
+        name: String,
+        /// Finite numeric value
+        #[arg(allow_hyphen_values = true)]
+        value: f32,
+        /// Optional entity ID (global RTPC if omitted)
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Set a per-entity Wwise Switch (e.g. `Surface Stone|Wood|Water|Ice`)
+    Switch {
+        /// Switch group name
+        group: String,
+        /// Switch state name
+        state: String,
+        /// Target entity ID
+        #[arg(long)]
+        entity: u64,
+    },
+    /// Set a global Wwise State (e.g. `MusicState Explore|Combat`)
+    State {
+        /// State group name
+        group: String,
+        /// State value name
+        state: String,
+    },
+    /// Manage Wwise SoundBanks (`load`, `unload`, `inspect`)
+    Bank {
+        #[command(subcommand)]
+        action: AudioBankAction,
+    },
+    /// Switch active audio backend (`auto | native | wwise | null`)
+    Backend {
+        /// Backend kind: `auto`, `native`, `wwise`, or `null`
+        kind: String,
+    },
+    /// Deterministically bounce scene audio to a 48 kHz stereo PCM16 `.wav` (+ optional waveform/spectrogram PNG)
+    Bounce {
+        /// Output `.wav` file path
+        #[arg(long)]
+        out: PathBuf,
+        /// Number of 60 Hz simulation frames to bounce (`1..=3600`, default 90 = 1.5s)
+        #[arg(long, default_value_t = 90)]
+        frames: u32,
+        /// Optional Wwise/Native event to post at frame 0 (e.g. `Play_Bell_Toll`)
+        #[arg(long)]
+        event: Option<String>,
+        /// Optional output path for an RGBA8 waveform + FFT spectrogram PNG
+        #[arg(long)]
+        viz_png: Option<PathBuf>,
+    },
+    /// Audiokinetic Wwise middleware diagnostics, manifest parser (`SoundBanksInfo.json` / `Wwise_IDs.h`) & WAAPI
+    Wwise {
+        #[command(subcommand)]
+        action: WwiseAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum AudioBankAction {
+    /// Load a Wwise SoundBank (e.g. `Main.bnk`)
+    Load { name: String },
+    /// Unload a Wwise SoundBank
+    Unload { name: String },
+    /// Inspect loaded SoundBanks & scene `AudioBankComp` configuration
+    Inspect,
+}
+
+#[derive(Subcommand)]
+enum WwiseAction {
+    /// Show Wwise C-ABI version, expected shared library path, discovery status & FNV-1 hash check
+    Info,
+    /// Parse a Wwise `SoundBanksInfo.json` or `Wwise_IDs.h` file into structured JSON
+    ParseManifest {
+        /// Path to `SoundBanksInfo.json` or `Wwise_IDs.h`
+        path: PathBuf,
+    },
+    /// Send a lightweight HTTP JSON-RPC call to Wwise Authoring API (WAAPI)
+    Waapi {
+        /// WAAPI HTTP endpoint URL
+        #[arg(long, default_value = "http://127.0.0.1:8080/waapi")]
+        endpoint: String,
+        /// WAAPI procedure URI
+        #[arg(long, default_value = "ak.wwise.core.getInfo")]
+        uri: String,
+        /// Optional JSON object string for WAAPI `args`
+        #[arg(long, default_value = "{}")]
+        args_json: String,
     },
 }
 
@@ -2735,6 +2877,216 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     serde_json::json!({ "entity": entity.map(EntityId) }),
                 )
                 .map_err(CliErr::from_rpc),
+        },
+        Commands::Audio { action } => match action {
+            AudioAction::Status => rpc
+                .call("engine.audio_inspect", serde_json::json!({}))
+                .map_err(CliErr::from_rpc),
+            AudioAction::Buses => {
+                let snap = rpc
+                    .call("engine.audio_inspect", serde_json::json!({}))
+                    .map_err(CliErr::from_rpc)?;
+                Ok(serde_json::json!({
+                    "active_backend": snap.get("active_backend").cloned().unwrap_or(serde_json::Value::Null),
+                    "mix_rate": snap.get("mix_rate").cloned().unwrap_or(serde_json::Value::Null),
+                    "buses": snap.get("buses").cloned().unwrap_or_else(|| serde_json::json!([])),
+                }))
+            }
+            AudioAction::BusSet {
+                bus,
+                volume_db,
+                mute,
+                solo,
+                bypass_fx,
+            } => {
+                validate_cli_audio_bus_set(bus, *volume_db)?;
+                rpc.call(
+                    "engine.audio_bus_set",
+                    serde_json::json!({
+                        "bus": bus.trim(),
+                        "volume_db": volume_db,
+                        "mute": mute,
+                        "solo": solo,
+                        "bypass_fx": bypass_fx,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AudioAction::Play {
+                event,
+                entity,
+                pos,
+                step_frames,
+            } => {
+                if event.trim().is_empty() {
+                    return Err(CliErr::validation("Audio event name cannot be empty"));
+                }
+                if *step_frames > 3600 {
+                    return Err(CliErr::validation(
+                        "--step-frames must be <= 3600 (60s @ 60Hz)",
+                    ));
+                }
+                let pos_v = match pos.as_deref() {
+                    Some(raw) => Some(parse_vec3_csv(raw, "--pos")?),
+                    None => None,
+                };
+                let res = rpc
+                    .call(
+                        "engine.audio_post_event",
+                        serde_json::json!({
+                            "event": event.trim(),
+                            "entity": entity.map(EntityId),
+                            "pos": pos_v,
+                        }),
+                    )
+                    .map_err(CliErr::from_rpc)?;
+                if *step_frames > 0 {
+                    let _ = exec(EngineCommand::StepSim {
+                        frames: *step_frames,
+                        dt: Some(1.0 / 60.0),
+                    })?;
+                    let snap = rpc
+                        .call("engine.audio_inspect", serde_json::json!({}))
+                        .map_err(CliErr::from_rpc)?;
+                    Ok(serde_json::json!({ "receipt": res, "audio": snap }))
+                } else {
+                    Ok(res)
+                }
+            }
+            AudioAction::Stop => rpc
+                .call("engine.audio_stop_all", serde_json::json!({}))
+                .map_err(CliErr::from_rpc),
+            AudioAction::Rtpc {
+                name,
+                value,
+                entity,
+            } => {
+                if name.trim().is_empty() {
+                    return Err(CliErr::validation("RTPC name cannot be empty"));
+                }
+                if !value.is_finite() {
+                    return Err(CliErr::validation("RTPC value must be a finite number"));
+                }
+                rpc.call(
+                    "engine.audio_set_rtpc",
+                    serde_json::json!({
+                        "name": name.trim(),
+                        "value": value,
+                        "entity": entity.map(EntityId),
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AudioAction::Switch {
+                group,
+                state,
+                entity,
+            } => {
+                if group.trim().is_empty() || state.trim().is_empty() {
+                    return Err(CliErr::validation(
+                        "Switch group and state cannot be empty",
+                    ));
+                }
+                rpc.call(
+                    "engine.audio_set_switch",
+                    serde_json::json!({
+                        "group": group.trim(),
+                        "state": state.trim(),
+                        "entity": EntityId(*entity),
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AudioAction::State { group, state } => {
+                if group.trim().is_empty() || state.trim().is_empty() {
+                    return Err(CliErr::validation(
+                        "State group and value cannot be empty",
+                    ));
+                }
+                rpc.call(
+                    "engine.audio_set_state",
+                    serde_json::json!({
+                        "group": group.trim(),
+                        "state": state.trim(),
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AudioAction::Bank { action } => match action {
+                AudioBankAction::Load { name } => {
+                    if name.trim().is_empty() {
+                        return Err(CliErr::validation("SoundBank name cannot be empty"));
+                    }
+                    exec(EngineCommand::AudioLoadBank {
+                        bank: name.trim().to_string(),
+                    })
+                }
+                AudioBankAction::Unload { name } => {
+                    if name.trim().is_empty() {
+                        return Err(CliErr::validation("SoundBank name cannot be empty"));
+                    }
+                    exec(EngineCommand::AudioUnloadBank {
+                        bank: name.trim().to_string(),
+                    })
+                }
+                AudioBankAction::Inspect => {
+                    let snap = rpc
+                        .call("engine.audio_inspect", serde_json::json!({}))
+                        .map_err(CliErr::from_rpc)?;
+                    Ok(serde_json::json!({
+                        "active_backend": snap.get("active_backend").cloned().unwrap_or(serde_json::Value::Null),
+                        "wwise_bridge_loaded": snap.get("wwise_bridge_loaded").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                        "loaded_banks": snap.get("loaded_banks").cloned().unwrap_or_else(|| serde_json::json!([])),
+                    }))
+                }
+            },
+            AudioAction::Backend { kind } => {
+                let backend = parse_cli_audio_backend(kind)?;
+                let receipt = exec(EngineCommand::AudioSwitchBackend { backend })?;
+                let snap = rpc
+                    .call("engine.audio_inspect", serde_json::json!({}))
+                    .map_err(CliErr::from_rpc)?;
+                Ok(serde_json::json!({
+                    "receipt": receipt,
+                    "active_backend": snap.get("active_backend").cloned().unwrap_or(serde_json::Value::Null),
+                    "wwise_bridge_loaded": snap.get("wwise_bridge_loaded").cloned().unwrap_or(serde_json::Value::Bool(false)),
+                }))
+            }
+            AudioAction::Bounce {
+                out,
+                frames,
+                event,
+                viz_png,
+            } => {
+                validate_cli_audio_bounce(out, *frames, event.as_deref(), viz_png.as_deref())?;
+                let out_abs = resolve_cli_abs_path(out)?;
+                let viz_abs = match viz_png.as_deref() {
+                    Some(p) => Some(resolve_cli_abs_path(p)?),
+                    None => None,
+                };
+                rpc.call(
+                    "engine.audio_bounce_wav",
+                    serde_json::json!({
+                        "out": out_abs.display().to_string(),
+                        "frames": frames,
+                        "event": event.as_deref().map(str::trim),
+                        "viz_png": viz_abs.as_ref().map(|p| p.display().to_string()),
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            AudioAction::Wwise { action } => match action {
+                WwiseAction::Info => {
+                    let live = rpc.call("engine.audio_inspect", serde_json::json!({})).ok();
+                    Ok(build_wwise_info_json(live))
+                }
+                WwiseAction::ParseManifest { path } => parse_cli_wwise_manifest(path),
+                WwiseAction::Waapi {
+                    endpoint,
+                    uri,
+                    args_json,
+                } => run_cli_waapi(endpoint, uri, args_json),
+            },
         },
         Commands::Asset { action } => match action {
             AssetAction::Import {
@@ -6065,6 +6417,520 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 })
             }
         },
+        Commands::Audio { action } => match action {
+            AudioAction::Status => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Auto, AudioDriverMode::CaptureOffline);
+                engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                let scene_info = bus
+                    .query_cpu(&state, EngineQuery::AudioInspect)
+                    .unwrap_or(serde_json::Value::Null);
+                let mut val = serde_json::to_value(audio.inspect_snapshot())
+                    .map_err(|e| CliErr::internal(e.to_string()))?;
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("scene".to_string(), scene_info);
+                }
+                Ok(val)
+            }
+            AudioAction::Buses => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                let snap = audio.inspect_snapshot();
+                Ok(serde_json::json!({
+                    "active_backend": snap.active_backend,
+                    "mix_rate": snap.mix_rate,
+                    "buses": snap.buses,
+                }))
+            }
+            AudioAction::BusSet {
+                bus: bus_name,
+                volume_db,
+                mute,
+                solo,
+                bypass_fx,
+            } => {
+                validate_cli_audio_bus_set(bus_name, *volume_db)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let b_trim = bus_name.trim();
+                let bank_id = find_scene_audio_bank_entity(&state.world);
+                let updated_bus = if let Some(bid) = bank_id {
+                    let e = state
+                        .world
+                        .hecs_entity(bid)
+                        .ok_or_else(|| CliErr::not_found(format!("Entity {} not found", bid.0)))?;
+                    let mut bank = state
+                        .world
+                        .ecs
+                        .get::<&engine_ecs::components::AudioBankComp>(e)
+                        .map(|b| (*b).clone())
+                        .map_err(|_| CliErr::not_found("AudioBankComp missing"))?;
+                    let bdef = bank.bus_layout.find_bus_mut(b_trim).ok_or_else(|| {
+                        CliErr::not_found(format!("Audio bus '{b_trim}' not found"))
+                    })?;
+                    if let Some(v) = *volume_db {
+                        bdef.volume_db = v.clamp(-80.0, 12.0);
+                    }
+                    if let Some(m) = *mute {
+                        bdef.mute = m;
+                    }
+                    if let Some(s) = *solo {
+                        bdef.solo = s;
+                    }
+                    if let Some(bp) = *bypass_fx {
+                        bdef.bypass_fx = bp;
+                    }
+                    let snapshot = bdef.clone();
+                    bank.sanitize();
+                    let _ = bus
+                        .execute(
+                            &mut state,
+                            CommandSource::Cli,
+                            EngineCommand::PatchEntity {
+                                id: bid,
+                                patch: EntityPatch {
+                                    audio_bank: Some(Some(bank)),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        )
+                        .map_err(CliErr::internal)?;
+                    snapshot
+                } else {
+                    let mut layout = AudioBusLayout::default();
+                    let bdef = layout.find_bus_mut(b_trim).ok_or_else(|| {
+                        CliErr::not_found(format!("Audio bus '{b_trim}' not found"))
+                    })?;
+                    if let Some(v) = *volume_db {
+                        bdef.volume_db = v.clamp(-80.0, 12.0);
+                    }
+                    if let Some(m) = *mute {
+                        bdef.mute = m;
+                    }
+                    if let Some(s) = *solo {
+                        bdef.solo = s;
+                    }
+                    if let Some(bp) = *bypass_fx {
+                        bdef.bypass_fx = bp;
+                    }
+                    bdef.clone()
+                };
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "bus": updated_bus,
+                    "saved": saved,
+                }))
+            }
+            AudioAction::Play {
+                event,
+                entity,
+                pos,
+                step_frames,
+            } => {
+                if event.trim().is_empty() {
+                    return Err(CliErr::validation("Audio event name cannot be empty"));
+                }
+                if *step_frames > 3600 {
+                    return Err(CliErr::validation(
+                        "--step-frames must be <= 3600 (60s @ 60Hz)",
+                    ));
+                }
+                let mut pos_v = match pos.as_deref() {
+                    Some(raw) => Some(parse_vec3_csv(raw, "--pos")?),
+                    None => None,
+                };
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                state.world.rebuild_children_and_transforms();
+                if let Some(eid) = *entity {
+                    let e = state
+                        .world
+                        .hecs_entity(EntityId(eid))
+                        .ok_or_else(|| CliErr::not_found(format!("Entity {eid} not found")))?;
+                    if pos_v.is_none() {
+                        pos_v = state
+                            .world
+                            .ecs
+                            .get::<&GlobalTransform>(e)
+                            .ok()
+                            .map(|g| g.0.w_axis.truncate().to_array())
+                            .or_else(|| {
+                                state
+                                    .world
+                                    .ecs
+                                    .get::<&Transform>(e)
+                                    .ok()
+                                    .map(|t| t.pos)
+                            });
+                    }
+                }
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                if audio.backend_preference != AudioBackendKind::Null {
+                    audio.select_backend(AudioBackendKind::Native, "", false, 24024);
+                }
+                // Sync scene listener pose once before posting 3D event, then clear pre-event silence
+                let dt = 1.0 / 60.0;
+                engine_runtime::audio::step_play_audio_tick(
+                    &mut state.world,
+                    &mut audio,
+                    &state.camera,
+                    dt,
+                );
+                audio.take_captured_frames();
+
+                let spatial = pos_v.map(|p| VoiceSpatialParams {
+                    is_3d: true,
+                    transform: engine_audio::AudioTransform3D {
+                        pos: p,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                });
+                let pid = audio
+                    .post_event(event.trim(), *entity, spatial)
+                    .map_err(|e| {
+                        if e.contains("no Native event_map entry") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let frames_to_step = (*step_frames).max(6);
+                let mut captured = Vec::new();
+                for _ in 0..frames_to_step {
+                    engine_runtime::audio::step_play_audio_tick(
+                        &mut state.world,
+                        &mut audio,
+                        &state.camera,
+                        dt,
+                    );
+                    captured.extend(audio.take_captured_frames());
+                }
+                let metrics = measure_energy(&captured);
+                let snap = audio.inspect_snapshot();
+                Ok(serde_json::json!({
+                    "event": event.trim(),
+                    "playing_id": pid.0,
+                    "stepped_frames": frames_to_step,
+                    "sample_count": captured.len(),
+                    "rms_db": linear_to_db(metrics.rms_total),
+                    "peak_db": linear_to_db(metrics.peak),
+                    "active_voices": snap.active_voice_count,
+                    "recent_events": snap.recent_events,
+                }))
+            }
+            AudioAction::Stop => {
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                audio.stop_all();
+                Ok(serde_json::json!({
+                    "stopped": true,
+                    "active_voices": 0,
+                }))
+            }
+            AudioAction::Rtpc {
+                name,
+                value,
+                entity,
+            } => {
+                if name.trim().is_empty() {
+                    return Err(CliErr::validation("RTPC name cannot be empty"));
+                }
+                if !value.is_finite() {
+                    return Err(CliErr::validation("RTPC value must be a finite number"));
+                }
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                if let Some(eid) = *entity {
+                    let e = state
+                        .world
+                        .hecs_entity(EntityId(eid))
+                        .ok_or_else(|| CliErr::not_found(format!("Entity {eid} not found")))?;
+                    if let Ok(mut src) = state
+                        .world
+                        .ecs
+                        .get::<&mut engine_ecs::components::AudioSourceComp>(e)
+                    {
+                        src.wwise_rtpcs.insert(name.trim().to_string(), *value);
+                        src.sanitize();
+                    }
+                }
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                audio
+                    .set_rtpc(name.trim(), *value, *entity)
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "name": name.trim(),
+                    "value": value,
+                    "entity": entity,
+                    "saved": saved,
+                }))
+            }
+            AudioAction::Switch {
+                group,
+                state: sw_state,
+                entity,
+            } => {
+                if group.trim().is_empty() || sw_state.trim().is_empty() {
+                    return Err(CliErr::validation(
+                        "Switch group and state cannot be empty",
+                    ));
+                }
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let e = state
+                    .world
+                    .hecs_entity(EntityId(*entity))
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity} not found")))?;
+                if let Ok(mut src) = state
+                    .world
+                    .ecs
+                    .get::<&mut engine_ecs::components::AudioSourceComp>(e)
+                {
+                    src.wwise_switches
+                        .insert(group.trim().to_string(), sw_state.trim().to_string());
+                }
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                audio
+                    .set_switch(group.trim(), sw_state.trim(), *entity)
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "group": group.trim(),
+                    "state": sw_state.trim(),
+                    "entity": entity,
+                    "saved": saved,
+                }))
+            }
+            AudioAction::State {
+                group,
+                state: st_val,
+            } => {
+                if group.trim().is_empty() || st_val.trim().is_empty() {
+                    return Err(CliErr::validation(
+                        "State group and value cannot be empty",
+                    ));
+                }
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                audio
+                    .set_state(group.trim(), st_val.trim())
+                    .map_err(CliErr::validation)?;
+                Ok(serde_json::json!({
+                    "group": group.trim(),
+                    "state": st_val.trim(),
+                    "global_states": audio.global_states,
+                }))
+            }
+            AudioAction::Bank { action } => match action {
+                AudioBankAction::Load { name } => {
+                    if name.trim().is_empty() {
+                        return Err(CliErr::validation("SoundBank name cannot be empty"));
+                    }
+                    let mut state =
+                        load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                    if let Some(bid) = find_scene_audio_bank_entity(&state.world) {
+                        if let Some(e) = state.world.hecs_entity(bid) {
+                            if let Ok(mut bank) = state
+                                .world
+                                .ecs
+                                .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                            {
+                                if !bank
+                                    .preload_banks
+                                    .iter()
+                                    .any(|b| b.eq_ignore_ascii_case(name.trim()))
+                                {
+                                    bank.preload_banks.push(name.trim().to_string());
+                                }
+                                bank.sanitize();
+                            }
+                        }
+                    }
+                    let mut audio = AudioEngine::new(
+                        AudioBackendKind::Native,
+                        AudioDriverMode::CaptureOffline,
+                    );
+                    engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                    audio.load_bank(name.trim()).map_err(CliErr::validation)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({
+                        "loaded": name.trim(),
+                        "loaded_banks": audio.loaded_banks,
+                        "saved": saved,
+                    }))
+                }
+                AudioBankAction::Unload { name } => {
+                    if name.trim().is_empty() {
+                        return Err(CliErr::validation("SoundBank name cannot be empty"));
+                    }
+                    let mut state =
+                        load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                    if let Some(bid) = find_scene_audio_bank_entity(&state.world) {
+                        if let Some(e) = state.world.hecs_entity(bid) {
+                            if let Ok(mut bank) = state
+                                .world
+                                .ecs
+                                .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                            {
+                                bank.preload_banks
+                                    .retain(|b| !b.eq_ignore_ascii_case(name.trim()));
+                            }
+                        }
+                    }
+                    let mut audio = AudioEngine::new(
+                        AudioBackendKind::Native,
+                        AudioDriverMode::CaptureOffline,
+                    );
+                    engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                    audio.unload_bank(name.trim()).map_err(CliErr::validation)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({
+                        "unloaded": name.trim(),
+                        "loaded_banks": audio.loaded_banks,
+                        "saved": saved,
+                    }))
+                }
+                AudioBankAction::Inspect => {
+                    let mut state =
+                        load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                    let mut audio = AudioEngine::new(
+                        AudioBackendKind::Auto,
+                        AudioDriverMode::CaptureOffline,
+                    );
+                    engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                    let snap = audio.inspect_snapshot();
+                    let scene_info = bus
+                        .query_cpu(&state, EngineQuery::AudioInspect)
+                        .unwrap_or(serde_json::Value::Null);
+                    Ok(serde_json::json!({
+                        "active_backend": snap.active_backend,
+                        "wwise_bridge_loaded": snap.wwise_bridge_loaded,
+                        "loaded_banks": snap.loaded_banks,
+                        "scene": scene_info,
+                    }))
+                }
+            },
+            AudioAction::Backend { kind } => {
+                let backend = parse_cli_audio_backend(kind)?;
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                if let Some(bid) = find_scene_audio_bank_entity(&state.world) {
+                    if let Some(e) = state.world.hecs_entity(bid) {
+                        if let Ok(mut bank) = state
+                            .world
+                            .ecs
+                            .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                        {
+                            bank.backend_preference = backend;
+                        }
+                    }
+                }
+                let audio = AudioEngine::new(backend, AudioDriverMode::CaptureOffline);
+                let snap = audio.inspect_snapshot();
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({
+                    "preference": backend,
+                    "active_backend": snap.active_backend,
+                    "wwise_bridge_loaded": snap.wwise_bridge_loaded,
+                    "wwise_bridge_path": snap.wwise_bridge_path,
+                    "saved": saved,
+                }))
+            }
+            AudioAction::Bounce {
+                out,
+                frames,
+                event,
+                viz_png,
+            } => {
+                validate_cli_audio_bounce(out, *frames, event.as_deref(), viz_png.as_deref())?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                state.world.rebuild_children_and_transforms();
+                let mut audio =
+                    AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::CaptureOffline);
+                engine_runtime::audio::sync_audio_bank_for_play(&mut state.world, &mut audio);
+                // Preserve explicit Null backend preference; otherwise force Native CaptureOffline so PCM is captured
+                if audio.backend_preference != AudioBackendKind::Null {
+                    audio.select_backend(AudioBackendKind::Native, "", false, 24024);
+                }
+                audio.take_captured_frames();
+
+                // Post optional trigger event BEFORE frame 0 (matching live `bounce_audio_wav`)
+                if let Some(ev) = event.as_deref() {
+                    audio.post_event(ev.trim(), None, None).map_err(|e| {
+                        if e.contains("no Native event_map entry") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                }
+
+                let mut captured = Vec::with_capacity((*frames as usize) * 800);
+                let dt = 1.0 / 60.0;
+                for _ in 0..*frames {
+                    // `step_play_audio_tick` already drives `audio.tick_frame(dt)` once per frame!
+                    engine_runtime::audio::step_play_audio_tick(
+                        &mut state.world,
+                        &mut audio,
+                        &state.camera,
+                        dt,
+                    );
+                    captured.extend(audio.take_captured_frames());
+                }
+                let mix_rate = audio.mix_rate();
+                write_wav_file(out, &captured, mix_rate).map_err(CliErr::internal)?;
+                let metrics = measure_energy(&captured);
+                let viz_written = if let Some(png_path) = viz_png.as_deref() {
+                    let (w, h) = (1024u32, 512u32);
+                    let rgba = render_waveform_spectrum_rgba8(
+                        &captured,
+                        mix_rate,
+                        w,
+                        h,
+                        &[],
+                    );
+                    engine_render::observability::save_rgba8_png(png_path, w, h, &rgba)
+                        .map_err(CliErr::internal)?;
+                    Some(png_path.display().to_string())
+                } else {
+                    None
+                };
+                let duration_sec = (captured.len() as f64) / (mix_rate.max(1) as f64);
+                let out_str = out.display().to_string();
+                Ok(serde_json::json!({
+                    "out": out_str,
+                    "wav": out.display().to_string(),
+                    "viz_png": viz_written,
+                    "frames": frames,
+                    "sample_rate": mix_rate,
+                    "sample_frames": captured.len(),
+                    "samples": captured.len(),
+                    "duration_sec": duration_sec,
+                    "duration_seconds": duration_sec,
+                    "rms_db": linear_to_db(metrics.rms_total),
+                    "peak_db": linear_to_db(metrics.peak),
+                    "rms_left": metrics.rms_left,
+                    "rms_right": metrics.rms_right,
+                    "rms_total": metrics.rms_total,
+                    "peak": metrics.peak,
+                    "high_freq_rms": metrics.high_freq_rms,
+                }))
+            }
+            AudioAction::Wwise { action } => match action {
+                WwiseAction::Info => Ok(build_wwise_info_json(None)),
+                WwiseAction::ParseManifest { path } => parse_cli_wwise_manifest(path),
+                WwiseAction::Waapi {
+                    endpoint,
+                    uri,
+                    args_json,
+                } => run_cli_waapi(endpoint, uri, args_json),
+            },
+        },
     }
 }
 
@@ -8628,6 +9494,364 @@ mod tests {
             assert_eq!(err.code, expected_code, "Unexpected code for: {}", err.message);
         }
     }
+
+    #[test]
+    fn cli_audio_offline_bounce_wwise_and_validation() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codeclaw_cli_audio_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).expect("create tmp dir");
+
+        // 1. Status & Buses on audio_showcase preset (flat top-level snapshot matching Live mode!)
+        let cli_status = Cli::try_parse_from(["claw", "audio", "status", "--preset", "audio_showcase"])
+            .expect("parse audio status");
+        let st = dispatch_offline(&cli_status).expect("audio status");
+        assert_eq!(st["mix_rate"], 48_000);
+        assert!(st["buses"].as_array().unwrap().len() >= 6);
+        assert!(st["scene"].is_object());
+
+        let cli_buses = Cli::try_parse_from(["claw", "audio", "buses", "--preset", "audio_showcase"])
+            .expect("parse audio buses");
+        let buses = dispatch_offline(&cli_buses).expect("audio buses");
+        assert!(buses["buses"].as_array().unwrap().iter().any(|b| b["name"] == "SFX"));
+
+        // 2. BusSet + Play + RTPC + Switch + State + Bank + Backend
+        let cli_bset = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "bus-set",
+            "SFX",
+            "--volume-db",
+            "-6.5",
+            "--mute",
+            "false",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio bus-set");
+        let bset_out = dispatch_offline(&cli_bset).expect("audio bus-set");
+        assert!((bset_out["bus"]["volume_db"].as_f64().unwrap() - (-6.5)).abs() < 1e-4);
+
+        let cli_play = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "play",
+            "Play_Bell_Toll",
+            "--pos",
+            "0.0,1.0,-2.0",
+            "--step-frames",
+            "12",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio play");
+        let play_out = dispatch_offline(&cli_play).expect("audio play");
+        assert!(play_out["playing_id"].as_u64().unwrap() >= 1);
+        assert!(
+            play_out["rms_db"].as_f64().unwrap() > -50.0,
+            "Bell toll should produce audible PCM energy: {play_out}"
+        );
+
+        let cli_rtpc = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "rtpc",
+            "FireIntensity",
+            "0.85",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio rtpc");
+        dispatch_offline(&cli_rtpc).expect("audio rtpc");
+
+        let cli_state = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "state",
+            "MusicState",
+            "Combat",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio state");
+        let st_out = dispatch_offline(&cli_state).expect("audio state");
+        assert_eq!(st_out["global_states"]["MusicState"], "Combat");
+
+        let cli_bank = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "bank",
+            "inspect",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio bank inspect");
+        let bk_out = dispatch_offline(&cli_bank).expect("audio bank inspect");
+        assert!(!bk_out["loaded_banks"].as_array().unwrap().is_empty());
+
+        let cli_backend = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "backend",
+            "native",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio backend");
+        let be_out = dispatch_offline(&cli_backend).expect("audio backend");
+        assert_eq!(be_out["active_backend"], "native_wwise_emulation");
+
+        // 3. Deterministic offline WAV bounce + waveform/spectrogram PNG
+        let wav_path = tmp.join("bounce.wav");
+        let viz_path = tmp.join("bounce_viz.png");
+        let cli_bounce = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "bounce",
+            "--out",
+            wav_path.to_str().unwrap(),
+            "--viz-png",
+            viz_path.to_str().unwrap(),
+            "--frames",
+            "24",
+            "--event",
+            "Play_Bell_Toll",
+            "--preset",
+            "audio_showcase",
+        ])
+        .expect("parse audio bounce");
+        let bounce_out = dispatch_offline(&cli_bounce).expect("audio bounce");
+        assert!(wav_path.exists(), "WAV file must exist");
+        assert!(viz_path.exists(), "Waveform/spectrogram PNG must exist");
+        assert!(std::fs::metadata(&wav_path).unwrap().len() > 10_000);
+        assert_eq!(
+            bounce_out["sample_frames"].as_u64().unwrap(),
+            24 * 800,
+            "24 frames @ 60Hz must capture exactly 19200 stereo frames (no double-tick!): {bounce_out}"
+        );
+        assert!(
+            (bounce_out["duration_sec"].as_f64().unwrap() - 0.4).abs() < 1e-3,
+            "24 frames @ 60Hz must be 0.4s: {bounce_out}"
+        );
+        assert!(bounce_out["rms_db"].as_f64().unwrap() > -50.0);
+
+        // 4. Wwise info & SoundBanksInfo.json manifest parser
+        let cli_winfo = Cli::try_parse_from(["claw", "audio", "wwise", "info"]).expect("wwise info");
+        let winfo = dispatch_offline(&cli_winfo).expect("wwise info");
+        assert_eq!(winfo["abi_version"], CODECLAW_WWISE_ABI_VERSION);
+
+        let manifest_path = tmp.join("SoundBanksInfo.json");
+        std::fs::write(
+            &manifest_path,
+            r#"{
+              "SoundBanksInfo": {
+                "Platform": "Windows",
+                "BasePlatform": "Windows",
+                "SoundBanks": [{
+                  "Id": "1355168291",
+                  "ShortName": "Main",
+                  "Path": "Main.bnk",
+                  "IncludedEvents": [
+                    { "Id": "2385628198", "Name": "Play_Footstep" },
+                    { "Id": "111222333", "Name": "Play_Bell_Toll" }
+                  ]
+                }]
+              }
+            }"#,
+        )
+        .expect("write SoundBanksInfo.json");
+        let cli_parse = Cli::try_parse_from([
+            "claw",
+            "audio",
+            "wwise",
+            "parse-manifest",
+            manifest_path.to_str().unwrap(),
+        ])
+        .expect("parse wwise manifest");
+        let parsed_manifest = dispatch_offline(&cli_parse).expect("wwise parse-manifest");
+        assert_eq!(parsed_manifest["events"].as_array().unwrap().len(), 2);
+
+        // 5. Validation errors (exit code 2) & NotFound errors (exit code 3)
+        let missing_manifest = tmp.join("does_not_exist.json");
+        for (bad_args, expected_code) in [
+            (
+                vec!["claw", "audio", "bus-set", "SFX", "--volume-db", "NaN", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "bus-set", "SFX", "--volume-db", "99.0", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "bus-set", "NoSuchBus", "--volume-db", "-3.0", "--preset", "audio_showcase"],
+                3,
+            ),
+            (
+                vec!["claw", "audio", "play", "   ", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "play", "Play_Bell_Toll", "--entity", "999999", "--preset", "audio_showcase"],
+                3,
+            ),
+            (
+                vec!["claw", "audio", "rtpc", "PlayerSpeed", "NaN", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "switch", "Surface", "Stone", "--entity", "999999", "--preset", "audio_showcase"],
+                3,
+            ),
+            (
+                vec!["claw", "audio", "backend", "bogus_backend", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "0", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "9999", "--preset", "audio_showcase"],
+                2,
+            ),
+            (
+                vec!["claw", "audio", "wwise", "parse-manifest", missing_manifest.to_str().unwrap()],
+                3,
+            ),
+            (
+                vec!["claw", "audio", "wwise", "waapi", "--args-json", "[1,2,3]"],
+                2,
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(bad_args).unwrap();
+            let err = dispatch_offline(&parsed).expect_err("must fail");
+            assert_eq!(err.code, expected_code, "Unexpected exit code for: {}", err.message);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}
+
+fn find_scene_audio_bank_entity(world: &engine_ecs::world::GameWorld) -> Option<EntityId> {
+    world.entity_ids().iter().copied().find(|&id| {
+        world.is_effective_active(id)
+            && world
+                .hecs_entity(id)
+                .map(|e| world.ecs.get::<&engine_ecs::components::AudioBankComp>(e).is_ok())
+                .unwrap_or(false)
+    })
+}
+
+fn parse_cli_audio_backend(kind: &str) -> Result<AudioBackendKind, CliErr> {
+    match kind.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(AudioBackendKind::Auto),
+        "native" | "godot" => Ok(AudioBackendKind::Native),
+        "wwise" | "ak" => Ok(AudioBackendKind::Wwise),
+        "null" | "silent" | "none" => Ok(AudioBackendKind::Null),
+        other => Err(CliErr::validation(format!(
+            "Unknown audio backend '{other}' (expected: auto, native, wwise, null)"
+        ))),
+    }
+}
+
+fn validate_cli_audio_bus_set(bus: &str, volume_db: Option<f32>) -> Result<(), CliErr> {
+    if bus.trim().is_empty() {
+        return Err(CliErr::validation("Audio bus name cannot be empty"));
+    }
+    if let Some(db) = volume_db {
+        if !db.is_finite() || !(-80.0..=12.0).contains(&db) {
+            return Err(CliErr::validation(
+                "--volume-db must be a finite number in [-80, 12]",
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn validate_cli_audio_bounce(
+    out: &Path,
+    frames: u32,
+    event: Option<&str>,
+    viz_png: Option<&Path>,
+) -> Result<(), CliErr> {
+    if out.as_os_str().to_string_lossy().trim().is_empty() {
+        return Err(CliErr::validation("--out path cannot be empty"));
+    }
+    if frames == 0 || frames > 3600 {
+        return Err(CliErr::validation(format!(
+            "--frames must be in 1..=3600 (got {frames})"
+        )));
+    }
+    if let Some(ev) = event {
+        if ev.trim().is_empty() {
+            return Err(CliErr::validation("--event cannot be empty"));
+        }
+    }
+    if let Some(p) = viz_png {
+        if p.as_os_str().to_string_lossy().trim().is_empty() {
+            return Err(CliErr::validation("--viz-png path cannot be empty"));
+        }
+    }
+    Ok(())
+}
+
+fn build_wwise_info_json(live_inspect: Option<serde_json::Value>) -> serde_json::Value {
+    let expected_lib = WwiseDynamicBridge::default_library_filename();
+    let discovered = WwiseDynamicBridge::discover_library_path().map(|p| p.display().to_string());
+    serde_json::json!({
+        "abi_version": CODECLAW_WWISE_ABI_VERSION,
+        "expected_library": expected_lib,
+        "discovered_library_path": discovered,
+        "bridge_source_dir": "native/wwise_capi",
+        "fnv1_play_footstep": wwise_fnv1_hash("Play_Footstep"),
+        "live_audio_inspect": live_inspect,
+    })
+}
+
+fn parse_cli_wwise_manifest(path: &Path) -> Result<serde_json::Value, CliErr> {
+    if !path.exists() {
+        return Err(CliErr::not_found(format!(
+            "Wwise manifest file '{}' not found",
+            path.display()
+        )));
+    }
+    let manifest = WwiseManifest::load_from_path(path).map_err(CliErr::validation)?;
+    serde_json::to_value(manifest).map_err(|e| CliErr::internal(e.to_string()))
+}
+
+fn resolve_cli_abs_path(p: &Path) -> Result<PathBuf, CliErr> {
+    if p.is_absolute() {
+        Ok(p.to_path_buf())
+    } else {
+        let cwd = std::env::current_dir()
+            .map_err(|e| CliErr::internal(format!("Failed to get current_dir: {e}")))?;
+        Ok(cwd.join(p))
+    }
+}
+
+fn run_cli_waapi(
+    endpoint: &str,
+    uri: &str,
+    args_json: &str,
+) -> Result<serde_json::Value, CliErr> {
+    if endpoint.trim().is_empty() || uri.trim().is_empty() {
+        return Err(CliErr::validation(
+            "--endpoint and --uri cannot be empty",
+        ));
+    }
+    let args: serde_json::Value = serde_json::from_str(args_json)
+        .map_err(|e| CliErr::validation(format!("Invalid --args-json: {e}")))?;
+    if !args.is_object() {
+        return Err(CliErr::validation(
+            "--args-json must be a JSON object (e.g. '{\"from\": ...}')",
+        ));
+    }
+    let client = WaapiClient::new(endpoint.trim());
+    client
+        .call(uri.trim(), args, serde_json::json!({}))
+        .map_err(CliErr::internal)
 }
 
 fn is_missing_entity_or_component_err(msg: &str) -> bool {

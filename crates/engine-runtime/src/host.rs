@@ -1,7 +1,15 @@
+use crate::audio::{
+    apply_script_audio_actions, dispatch_gameplay_cue_audio, step_play_audio_tick,
+    sync_audio_bank_for_play, sync_luau_audio_telemetry,
+};
 use crate::gameplay::{
     CharMoveHold, bake_auto_nav_grids, rebuild_play_nav_for_dirty_static_entities,
     rebuild_play_nav_region, refresh_play_nav_chemistry_costs, register_builtin_gameplay_scripts,
     step_play_gameplay_tick,
+};
+use engine_audio::{
+    AudioBackendKind, AudioDriverMode, AudioEngine, AudioTransform3D, VoiceSpatialParams,
+    measure_energy, render_waveform_spectrum_rgba8, write_wav_file,
 };
 use crate::ipc::PendingRpc;
 use crate::schedule::EngineSchedule;
@@ -126,6 +134,8 @@ pub struct EngineHost {
     pub reloader: SceneHotReloader,
     /// Sandboxed Luau VM + Unreal GAS Coroutine AbilityTask runtime (Play mode only, clean rollback on Stop).
     pub scripts: LuauRuntime,
+    /// Unified Godot 4.x AudioServer + native Audiokinetic Wwise middleware engine.
+    pub audio: AudioEngine,
     /// Normalized keyboard input state fed by Studio/Player and exposed to Luau & GAS input bindings.
     pub input: InputState,
     /// Explicit 8-stage frame & reconciliation scheduler.
@@ -227,6 +237,19 @@ impl EngineHost {
         scripts.register_cue_handler_module("cues/combat_cues");
         register_builtin_gameplay_scripts(&mut scripts);
 
+        let driver_mode = match std::env::var("CODECLAW_AUDIO_DRIVER")
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "capture" => AudioDriverMode::CaptureOffline,
+            "null" | "silent" => AudioDriverMode::Null,
+            "hardware" => AudioDriverMode::HardwareOrNull,
+            _ if cfg!(test) => AudioDriverMode::CaptureOffline,
+            _ => AudioDriverMode::HardwareOrNull,
+        };
+        let audio = AudioEngine::new(AudioBackendKind::Auto, driver_mode);
+
         let mut host = Self {
             state,
             play_world: None,
@@ -241,6 +264,7 @@ impl EngineHost {
             renderer,
             reloader,
             scripts,
+            audio,
             input: InputState::new(),
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
@@ -759,7 +783,10 @@ impl EngineHost {
             self.chemistry_surface.deactivate_and_restore();
         }
         if self.mode.is_playing() {
-            self.play_world = Some(clone_play_world_initialized(&self.state.world));
+            let mut pw = clone_play_world_initialized(&self.state.world);
+            self.audio.reset_play_session();
+            sync_audio_bank_for_play(&mut pw, &mut self.audio);
+            self.play_world = Some(pw);
             self.scripts.reset_for_play();
             self.env_status_tags.clear();
             self.char_move_holds.clear();
@@ -1071,7 +1098,10 @@ impl EngineHost {
         self.state
             .set_scene_metrics(bmin, bmax, self.pool_splats_cpu.len());
         if self.mode.is_playing() {
-            self.play_world = Some(clone_play_world_initialized(&self.state.world));
+            let mut pw = clone_play_world_initialized(&self.state.world);
+            self.audio.reset_play_session();
+            sync_audio_bank_for_play(&mut pw, &mut self.audio);
+            self.play_world = Some(pw);
             self.scripts.reset_for_play();
             self.env_status_tags.clear();
             self.char_move_holds.clear();
@@ -1237,7 +1267,10 @@ impl EngineHost {
             return;
         }
         let had_edit_preview = self.edit_anim_preview_active;
-        self.play_world = Some(clone_play_world_initialized(&self.state.world));
+        let mut pw = clone_play_world_initialized(&self.state.world);
+        self.audio.reset_play_session();
+        sync_audio_bank_for_play(&mut pw, &mut self.audio);
+        self.play_world = Some(pw);
         self.scripts.reset_for_play();
         self.input.clear_all();
         self.play_world_visuals_dirty = had_edit_preview;
@@ -1284,6 +1317,7 @@ impl EngineHost {
 
     pub fn stop_play(&mut self) {
         self.play_world = None;
+        self.audio.reset_play_session();
         self.scripts.reset_for_play();
         self.input.clear_all();
         if self.play_world_structure_dirty {
@@ -1787,6 +1821,7 @@ impl EngineHost {
         if let Some(mut pw) = self.play_world.take() {
             for t in 0..ticks {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                 let out = self.scripts.step_tick(
                     &mut pw,
                     tick_dt,
@@ -1802,6 +1837,7 @@ impl EngineHost {
                 merged_out.terrain_trails.extend(out.terrain_trails);
                 merged_out.chem_injects.extend(out.chem_injects);
                 merged_out.destruct_blasts.extend(out.destruct_blasts);
+                merged_out.audio_actions.extend(out.audio_actions);
                 merged_out.logs.extend(out.logs);
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
@@ -1815,6 +1851,19 @@ impl EngineHost {
                     step_time,
                     &mut merged_out,
                 );
+
+                // Dispatch same-tick Luau audio actions & cues, then step AudioServer / Wwise Spatial Audio!
+                if !merged_out.audio_actions.is_empty() {
+                    let actions = std::mem::take(&mut merged_out.audio_actions);
+                    apply_script_audio_actions(&pw, &mut self.audio, &actions);
+                }
+                if !merged_out.cues.is_empty() {
+                    for cue in &merged_out.cues {
+                        dispatch_gameplay_cue_audio(&pw, &mut self.audio, cue);
+                    }
+                    merged_out.cues.clear();
+                }
+                step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
 
                 // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
                 self.input.clear_edge_triggers();
@@ -1862,6 +1911,149 @@ impl EngineHost {
         for &(entity_opt, pos, radius, power) in &out.destruct_blasts {
             let _ = self.handle_destruct_blast(device, queue, entity_opt, pos, radius, power);
         }
+        if !out.audio_actions.is_empty() {
+            let w = self.play_world.as_ref().unwrap_or(&self.state.world);
+            apply_script_audio_actions(w, &mut self.audio, &out.audio_actions);
+        }
+        if !out.cues.is_empty() {
+            let w = self.play_world.as_ref().unwrap_or(&self.state.world);
+            for cue in &out.cues {
+                dispatch_gameplay_cue_audio(w, &mut self.audio, cue);
+            }
+        }
+    }
+
+    pub(crate) fn handle_audio_post_event(
+        &mut self,
+        event: &str,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+    ) -> Result<String, String> {
+        let w = self.play_world.as_ref().unwrap_or(&self.state.world);
+        let resolved_pos = pos.or_else(|| {
+            entity.and_then(|eid| {
+                w.hecs_entity(eid).and_then(|e| {
+                    w.ecs
+                        .get::<&GlobalTransform>(e)
+                        .ok()
+                        .map(|g| g.0.w_axis.truncate().to_array())
+                        .or_else(|| w.ecs.get::<&Transform>(e).ok().map(|t| t.pos))
+                })
+            })
+        });
+        let spatial = resolved_pos.map(|p| VoiceSpatialParams {
+            is_3d: true,
+            transform: AudioTransform3D {
+                pos: p,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let pid = self
+            .audio
+            .post_event(event, entity.map(|e| e.0), spatial)?;
+        Ok(format!("Posted audio event '{event}' (playing_id={})", pid.0))
+    }
+
+    /// Deterministically bounce `frames` of audio to a 16-bit stereo `.wav` (and optional waveform/spectrum PNG)
+    /// using an isolated cloned world snapshot & `CaptureOffline` Native engine so live Play state is never disturbed.
+    pub fn bounce_audio_wav(
+        &mut self,
+        _device: &wgpu::Device,
+        _queue: &wgpu::Queue,
+        out_wav: &Path,
+        viz_png: Option<&Path>,
+        frames: u32,
+        event: Option<&str>,
+    ) -> Result<serde_json::Value, String> {
+        if frames == 0 || frames > 3600 {
+            return Err(format!(
+                "Invalid bounce frame count {frames} (expected 1..=3600)"
+            ));
+        }
+        if out_wav.as_os_str().is_empty() || out_wav.to_string_lossy().trim().is_empty() {
+            return Err("out_wav path cannot be empty".to_string());
+        }
+        if let Some(vp) = viz_png {
+            if vp.as_os_str().is_empty() || vp.to_string_lossy().trim().is_empty() {
+                return Err("viz_png path cannot be empty".to_string());
+            }
+        }
+        if let Some(ev) = event {
+            if ev.trim().is_empty() {
+                return Err("event name cannot be empty".to_string());
+            }
+        }
+
+        // Clone the active world (Play if playing, else Edit) so live Play state & voices are NEVER disturbed,
+        // and force Native CaptureOffline (unless Null) so PCM capture always works even when a Wwise DLL is loaded!
+        let mut snap_world = self.active_world().clone_snapshot();
+        let bounce_backend = if self.audio.backend_preference == AudioBackendKind::Null {
+            AudioBackendKind::Null
+        } else {
+            AudioBackendKind::Native
+        };
+        let mut cap = AudioEngine::new(bounce_backend, AudioDriverMode::CaptureOffline);
+        sync_audio_bank_for_play(&mut snap_world, &mut cap);
+        // Re-apply live bus layout, event_map, and Wwise GameSyncs AFTER bank sync so live tweaks are honored!
+        cap.select_backend(bounce_backend, "", false, 24024);
+        if let Ok(guard) = self.audio.core.lock() {
+            cap.set_bus_layout(guard.layout.clone());
+        }
+        cap.event_map = self.audio.event_map.clone();
+        cap.global_states = self.audio.global_states.clone();
+        cap.global_rtpcs = self.audio.global_rtpcs.clone();
+        cap.object_switches = self.audio.object_switches.clone();
+        cap.object_rtpcs = self.audio.object_rtpcs.clone();
+
+        let eff_cam = self.effective_camera();
+        let dt = 1.0 / 60.0;
+        if let Some(ev) = event {
+            let _ = cap.post_event(ev, None, None)?;
+        }
+        for _ in 0..frames {
+            step_play_audio_tick(&mut snap_world, &mut cap, &eff_cam, dt);
+        }
+
+        let pcm = cap.take_captured_frames();
+        let rate = cap.mix_rate();
+        write_wav_file(out_wav, &pcm, rate)?;
+        let metrics = measure_energy(&pcm);
+
+        if let Some(png_path) = viz_png {
+            let (w, h) = (1024u32, 512u32);
+            let rgba = render_waveform_spectrum_rgba8(&pcm, rate, w, h, &[]);
+            if let Some(parent) = png_path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+            }
+            let img = image::RgbaImage::from_raw(w, h, rgba)
+                .ok_or_else(|| "Failed to construct waveform PNG buffer".to_string())?;
+            img.save(png_path)
+                .map_err(|e| format!("Failed to save '{}': {e}", png_path.display()))?;
+        }
+
+        let duration_sec = (pcm.len() as f64) / (rate.max(1) as f64);
+        let out_str = out_wav.display().to_string();
+        Ok(serde_json::json!({
+            "out": out_str,
+            "wav": out_wav.display().to_string(),
+            "viz_png": viz_png.map(|p| p.display().to_string()),
+            "frames": frames,
+            "sample_rate": rate,
+            "sample_frames": pcm.len(),
+            "samples": pcm.len(),
+            "duration_sec": duration_sec,
+            "duration_seconds": duration_sec,
+            "rms_db": engine_audio::linear_to_db(metrics.rms_total),
+            "peak_db": engine_audio::linear_to_db(metrics.peak),
+            "rms_left": metrics.rms_left,
+            "rms_right": metrics.rms_right,
+            "rms_total": metrics.rms_total,
+            "peak": metrics.peak,
+            "high_freq_rms": metrics.high_freq_rms,
+        }))
     }
 
     fn apply_play_world_visual_script_output(
@@ -3058,6 +3250,18 @@ impl EngineHost {
                 pw,
                 [world_center.x - pad, world_center.z - pad],
                 [world_center.x + pad, world_center.z + pad],
+            );
+            let _ = self.audio.post_event(
+                "Play_Fireball",
+                target_entity.map(|e| e.0),
+                Some(VoiceSpatialParams {
+                    is_3d: true,
+                    transform: AudioTransform3D {
+                        pos: world_center.to_array(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }),
             );
         }
 
@@ -4326,6 +4530,7 @@ impl EngineHost {
                     cue_merged_out.terrain_trails.extend(out.terrain_trails);
                     cue_merged_out.chem_injects.extend(out.chem_injects);
                     cue_merged_out.destruct_blasts.extend(out.destruct_blasts);
+                    cue_merged_out.audio_actions.extend(out.audio_actions);
                     cue_merged_out.logs.extend(out.logs);
                 }
             }
@@ -4336,6 +4541,8 @@ impl EngineHost {
         self.step_play_living_world_cpu(device, queue, &mut pw, step_total_dt, sim_time);
         self.play_world = Some(pw);
         if !cue_merged_out.impulses.is_empty()
+            || !cue_merged_out.cues.is_empty()
+            || !cue_merged_out.audio_actions.is_empty()
             || !cue_merged_out.dirty_instances.is_empty()
             || cue_merged_out.structure_changed
             || !cue_merged_out.terrain_craters.is_empty()
@@ -4701,6 +4908,7 @@ impl EngineHost {
                     rem_script -= 1;
                     let eff_cam = self.effective_camera();
                     if let Some(mut pw) = self.play_world.take() {
+                        sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                         let mut out = self.scripts.step_tick(
                             &mut pw,
                             tick_dt,
@@ -4718,6 +4926,17 @@ impl EngineHost {
                             step_time,
                             &mut out,
                         );
+                        if !out.audio_actions.is_empty() {
+                            let actions = std::mem::take(&mut out.audio_actions);
+                            apply_script_audio_actions(&pw, &mut self.audio, &actions);
+                        }
+                        if !out.cues.is_empty() {
+                            for cue in &out.cues {
+                                dispatch_gameplay_cue_audio(&pw, &mut self.audio, cue);
+                            }
+                            out.cues.clear();
+                        }
+                        step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
                         self.input.clear_edge_triggers();
                         self.play_world = Some(pw);
                         self.apply_play_world_script_output(device, queue, &out);
@@ -5075,7 +5294,15 @@ impl EngineHost {
                     "engine.nav_set_goal",
                     "engine.char_move",
                     "engine.char_state",
-                    "engine.trigger_inspect"
+                    "engine.trigger_inspect",
+                    "engine.audio_inspect",
+                    "engine.audio_post_event",
+                    "engine.audio_stop_all",
+                    "engine.audio_set_rtpc",
+                    "engine.audio_set_switch",
+                    "engine.audio_set_state",
+                    "engine.audio_bus_set",
+                    "engine.audio_bounce_wav"
                 ]
             })),
             "engine.physics_stats" => {
@@ -5489,6 +5716,16 @@ impl EngineHost {
                             }
                             Ok(serde_json::Value::Array(list))
                         }
+                    }
+                    EngineQuery::AudioInspect => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let snap = self.audio.inspect_snapshot();
+                        serde_json::to_value(snap).map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::AudioParseWwiseManifest { path } => {
+                        let m = engine_audio::WwiseManifest::load_from_path(Path::new(&path))
+                            .map_err(|e| (-32000, e))?;
+                        serde_json::to_value(m).map_err(|e| (-32603, e.to_string()))
                     }
                     EngineQuery::ScriptLogs { limit } => {
                         self.flush_pending_gpu_state(device, queue);
@@ -6271,6 +6508,193 @@ impl EngineHost {
                     "engine.query",
                     serde_json::to_value(q).map_err(|e| (-32603, e.to_string()))?,
                 )
+            }
+            "engine.audio_inspect" => {
+                self.flush_pending_gpu_state(device, queue);
+                let snap = self.audio.inspect_snapshot();
+                serde_json::to_value(snap).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_post_event" => {
+                #[derive(serde::Deserialize)]
+                struct PostEvReq {
+                    event: String,
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                    #[serde(default)]
+                    pos: Option<[f32; 3]>,
+                }
+                let req: PostEvReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_post_event params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioPostEvent {
+                            event: req.event,
+                            entity: req.entity,
+                            pos: req.pos,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_stop_all" => {
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioStopAll,
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_set_rtpc" => {
+                #[derive(serde::Deserialize)]
+                struct RtpcReq {
+                    name: String,
+                    value: f32,
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                }
+                let req: RtpcReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_set_rtpc params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioSetRtpc {
+                            name: req.name,
+                            value: req.value,
+                            entity: req.entity,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_set_switch" => {
+                #[derive(serde::Deserialize)]
+                struct SwitchReq {
+                    group: String,
+                    state: String,
+                    entity: EntityId,
+                }
+                let req: SwitchReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_set_switch params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioSetSwitch {
+                            group: req.group,
+                            state: req.state,
+                            entity: req.entity,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_set_state" => {
+                #[derive(serde::Deserialize)]
+                struct StateReq {
+                    group: String,
+                    state: String,
+                }
+                let req: StateReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_set_state params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioSetState {
+                            group: req.group,
+                            state: req.state,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_bus_set" => {
+                #[derive(serde::Deserialize)]
+                struct BusSetReq {
+                    bus: String,
+                    #[serde(default)]
+                    volume_db: Option<f32>,
+                    #[serde(default)]
+                    mute: Option<bool>,
+                    #[serde(default)]
+                    solo: Option<bool>,
+                    #[serde(default)]
+                    bypass_fx: Option<bool>,
+                }
+                let req: BusSetReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_bus_set params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::AudioBusSet {
+                            bus: req.bus,
+                            volume_db: req.volume_db,
+                            mute: req.mute,
+                            solo: req.solo,
+                            bypass_fx: req.bypass_fx,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.audio_bounce_wav" => {
+                #[derive(serde::Deserialize)]
+                struct BounceReq {
+                    out: String,
+                    #[serde(default)]
+                    viz_png: Option<String>,
+                    #[serde(default = "default_bounce_frames")]
+                    frames: u32,
+                    #[serde(default)]
+                    event: Option<String>,
+                }
+                fn default_bounce_frames() -> u32 {
+                    60
+                }
+                let req: BounceReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid audio_bounce_wav params: {e}")))?;
+                if req.out.trim().is_empty() {
+                    return Err((-32602, "out path cannot be empty".to_string()));
+                }
+                if req.frames == 0 || req.frames > 3600 {
+                    return Err((
+                        -32602,
+                        format!("Invalid bounce frames {} (expected 1..=3600)", req.frames),
+                    ));
+                }
+                if req.viz_png.as_deref().is_some_and(|p| p.trim().is_empty()) {
+                    return Err((-32602, "viz_png path cannot be empty".to_string()));
+                }
+                if req.event.as_deref().is_some_and(|e| e.trim().is_empty()) {
+                    return Err((-32602, "event name cannot be empty".to_string()));
+                }
+                self.bounce_audio_wav(
+                    device,
+                    queue,
+                    Path::new(&req.out),
+                    req.viz_png.as_deref().map(Path::new),
+                    req.frames,
+                    req.event.as_deref(),
+                )
+                .map_err(|e| (-32000, e))
             }
             _ => Err((-32601, format!("Method '{method}' not found"))),
         }

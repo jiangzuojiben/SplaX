@@ -31,6 +31,7 @@ local M = {}
 
 function M.on_trigger_enter(ctx, other_id, trigger_id)
     ctx.log("HealShrine activated by #" .. tostring(other_id))
+    ctx.audio.post_event("Play_HealShrine", trigger_id)
     ctx.gas.apply_effect(other_id, {
         id = "GE.ShrineHeal",
         policy = "instant",
@@ -74,6 +75,7 @@ function M.on_trigger_enter(ctx, other_id, trigger_id)
     if pos then
         ctx.chem.inject_fire(pos[1], pos[3], 1.55, 2.0)
     end
+    ctx.audio.post_event("Play_Fireball", trigger_id)
     ctx.log("FireTrap ignited by #" .. tostring(other_id))
     ctx.gas.apply_effect(other_id, {
         id = "GE.FireTrapBurn",
@@ -99,6 +101,7 @@ function M.on_trigger_enter(ctx, other_id, trigger_id)
     local gate = ctx.world.find_by_name("CrystalGate")
     if gate then
         ctx.world.set_active(gate, false)
+        ctx.audio.post_event("Play_GateOpen", gate)
         ctx.log("GateSensor opened CrystalGate (#" .. tostring(gate) .. ") for #" .. tostring(other_id))
     end
     local pad = ctx.world.find_by_name("GateSensorPad")
@@ -851,6 +854,7 @@ pub(crate) fn step_play_gameplay_tick(
             out.terrain_trails.extend(trig_out.terrain_trails);
             out.chem_injects.extend(trig_out.chem_injects);
             out.destruct_blasts.extend(trig_out.destruct_blasts);
+            out.audio_actions.extend(trig_out.audio_actions);
             out.logs.extend(trig_out.logs);
         }
     }

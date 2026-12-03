@@ -1,3 +1,4 @@
+use crate::audio_panel::{AudioMixerUiState, draw_audio_mixer_panel};
 use crate::gizmos::GizmoSystem;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
 use crate::living_world_tools::{
@@ -56,6 +57,7 @@ pub enum EditorTab {
     WorldSettings,
     ConsoleAndHistory,
     Timeline,
+    AudioMixer,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -110,6 +112,7 @@ pub struct EditorShell {
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub timeline_ui: TimelineUiState,
+    pub audio_mixer_ui: AudioMixerUiState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
@@ -134,7 +137,11 @@ impl EditorShell {
         let [_, _bottom] = surface.split_below(
             center_left,
             0.75,
-            vec![EditorTab::ConsoleAndHistory, EditorTab::Timeline],
+            vec![
+                EditorTab::ConsoleAndHistory,
+                EditorTab::Timeline,
+                EditorTab::AudioMixer,
+            ],
         );
 
         Self {
@@ -149,6 +156,7 @@ impl EditorShell {
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             timeline_ui: TimelineUiState::default(),
+            audio_mixer_ui: AudioMixerUiState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
@@ -303,6 +311,7 @@ impl EditorShell {
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             timeline_ui: &mut self.timeline_ui,
+            audio_mixer_ui: &mut self.audio_mixer_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             export_gltf_mode: &mut self.export_gltf_mode,
@@ -625,6 +634,7 @@ struct StudioTabViewer<'a> {
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     timeline_ui: &'a mut TimelineUiState,
+    audio_mixer_ui: &'a mut AudioMixerUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     export_gltf_mode: &'a mut GltfExportMode,
@@ -643,6 +653,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::WorldSettings => "World Settings".into(),
             EditorTab::ConsoleAndHistory => "Console & History".into(),
             EditorTab::Timeline => "Timeline".into(),
+            EditorTab::AudioMixer => "🔊 Audio".into(),
         }
     }
 
@@ -655,6 +666,14 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::WorldSettings => self.ui_world_settings(ui),
             EditorTab::ConsoleAndHistory => self.ui_console(ui),
             EditorTab::Timeline => self.ui_timeline(ui),
+            EditorTab::AudioMixer => {
+                draw_audio_mixer_panel(
+                    ui,
+                    self.host,
+                    self.audio_mixer_ui,
+                    &mut self.out.commands,
+                );
+            }
         }
     }
 
@@ -1663,6 +1682,92 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui
+                .button("+ Audio Source")
+                .on_hover_text("Spawn a 3D Godot/Wwise AudioSourceComp emitter")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("AudioSource_{id_hint}"),
+                            tags: vec!["audio".into(), "source".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.0, 0.0],
+                                ..Default::default()
+                            },
+                            audio_source: Some(engine_ecs::components::AudioSourceComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("+ Audio Listener")
+                .on_hover_text("Spawn a 3D AudioListenerComp (Godot AudioListener3D / Wwise AkListener)")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("AudioListener_{id_hint}"),
+                            tags: vec!["audio".into(), "listener".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.6, 3.0],
+                                ..Default::default()
+                            },
+                            audio_listener: Some(
+                                engine_ecs::components::AudioListenerComp::default(),
+                            ),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("+ Audio Room")
+                .on_hover_text("Spawn an acoustic Reverb Zone + optional Spatial Portal (AkRoom/AkPortal)")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("AudioRoom_{id_hint}"),
+                            tags: vec!["audio".into(), "room".into()],
+                            transform: Transform {
+                                pos: [0.0, 1.5, 0.0],
+                                ..Default::default()
+                            },
+                            audio_room: Some(engine_ecs::components::AudioRoomComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("+ Audio Bank")
+                .on_hover_text("Spawn a scene AudioBankComp (Godot BusLayout + Wwise SoundBanks)")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("AudioBank_{id_hint}"),
+                            tags: vec!["audio".into(), "bank".into()],
+                            audio_bank: Some(engine_ecs::components::AudioBankComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             });
         });
 
@@ -1792,6 +1897,7 @@ impl StudioTabViewer<'_> {
                 ("+ Living World", "living_world"),
                 ("🎨 Authoring", "authoring_showcase"),
                 ("🎮 Gameplay", "gameplay_arena"),
+                ("🔊 Audio", "audio_showcase"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -2845,6 +2951,14 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("🧭 ");
         } else if c == "NavAgent" {
             out.push_str("🤖 ");
+        } else if c == "AudioListener" {
+            out.push_str("👂 ");
+        } else if c == "AudioSource" {
+            out.push_str("🔊 ");
+        } else if c == "AudioRoom" {
+            out.push_str("🏛 ");
+        } else if c == "AudioBank" {
+            out.push_str("🎚 ");
         }
     }
     out.trim_end().to_string()
@@ -2867,6 +2981,10 @@ mod tests {
             "TriggerVolume".to_string(),
             "NavGrid".to_string(),
             "NavAgent".to_string(),
+            "AudioListener".to_string(),
+            "AudioSource".to_string(),
+            "AudioRoom".to_string(),
+            "AudioBank".to_string(),
         ];
         let badges = component_badges(&comps);
         assert!(badges.contains("PCG"));
@@ -2878,5 +2996,9 @@ mod tests {
         assert!(badges.contains("🎯"));
         assert!(badges.contains("🧭"));
         assert!(badges.contains("🤖"));
+        assert!(badges.contains("👂"));
+        assert!(badges.contains("🔊"));
+        assert!(badges.contains("🏛"));
+        assert!(badges.contains("🎚"));
     }
 }

@@ -2,13 +2,17 @@ pub mod components_ui;
 
 use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
 use engine_assets::codecs::{AssetFormat, GltfExportMode};
+use engine_audio::{
+    AudioBankRuntime, AudioListenerRuntime, AudioRoomRuntime, AudioSourceRuntime,
+};
 use engine_chemistry::ChemistryInspectSnapshot;
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_destruct::DestructInspectSnapshot;
 use engine_ecs::components::{
-    AbilitySystemComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
-    EnvironmentFieldComp, GlobalTransform, NavAgentComp, NavGridComp, TriggerVolumeComp,
+    AbilitySystemComp, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
+    CharacterControllerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
+    GlobalTransform, NavAgentComp, NavGridComp, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_gameplay::{
@@ -44,6 +48,12 @@ pub struct InspectorViewportContext {
     pub trigger_snapshot: Option<TriggerInspectSnapshot>,
     pub nav_grid_snapshot: Option<NavGridInspectSnapshot>,
     pub nav_agent_snapshot: Option<NavAgentInspectSnapshot>,
+    pub audio_listener_rt: Option<AudioListenerRuntime>,
+    pub audio_source_rt: Option<AudioSourceRuntime>,
+    pub audio_room_rt: Option<AudioRoomRuntime>,
+    pub audio_bank_rt: Option<AudioBankRuntime>,
+    /// Scene-wide known Wwise/Native audio event names (from `AudioBankComp` event_map).
+    pub audio_known_events: Vec<String>,
     /// Scene skeleton catalog `(entity_id, name, bone_and_socket_names)` for `BoneSocketInspector`.
     pub skeleton_entities: Vec<(EntityId, String, Vec<String>)>,
     /// Nearest ancestor entity with `SkeletonComp` for the currently selected entity (for `(Auto Ancestor)`).
@@ -67,6 +77,11 @@ impl Default for InspectorViewportContext {
             trigger_snapshot: None,
             nav_grid_snapshot: None,
             nav_agent_snapshot: None,
+            audio_listener_rt: None,
+            audio_source_rt: None,
+            audio_room_rt: None,
+            audio_bank_rt: None,
+            audio_known_events: Vec::new(),
             skeleton_entities: Vec::new(),
             ancestor_skeleton_id: None,
         }
@@ -86,6 +101,11 @@ pub struct InspectorUiState {
     pub new_attr_val_draft: f32,
     pub new_param_name_draft: String,
     pub new_param_val_draft: String,
+    pub audio_new_sw_group: String,
+    pub audio_new_sw_state: String,
+    pub audio_new_rtpc_name: String,
+    pub audio_new_rtpc_val: f32,
+    pub audio_new_bank_name: String,
     pub emitter_count_draft: Option<usize>,
     pub cloth_cols_draft: Option<u32>,
     pub cloth_rows_draft: Option<u32>,
@@ -116,6 +136,11 @@ impl InspectorUiState {
             self.new_attr_val_draft = 0.0;
             self.new_param_name_draft.clear();
             self.new_param_val_draft.clear();
+            self.audio_new_sw_group.clear();
+            self.audio_new_sw_state.clear();
+            self.audio_new_rtpc_name.clear();
+            self.audio_new_rtpc_val = 0.0;
+            self.audio_new_bank_name.clear();
             self.emitter_count_draft = bp.particle_volume.as_ref().map(|e| e.count);
             self.cloth_cols_draft = bp.cloth.as_ref().map(|c| c.cols);
             self.cloth_rows_draft = bp.cloth.as_ref().map(|c| c.rows);
@@ -244,6 +269,53 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|na| na.inspect_snapshot())
     });
+    let audio_listener_rt = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&AudioListenerComp>(e)
+            .ok()
+            .map(|al| al.runtime.clone())
+    });
+    let audio_source_rt = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&AudioSourceComp>(e)
+            .ok()
+            .map(|asrc| asrc.runtime.clone())
+    });
+    let audio_room_rt = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&AudioRoomComp>(e)
+            .ok()
+            .map(|ar| ar.runtime.clone())
+    });
+    let audio_bank_rt = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&AudioBankComp>(e)
+            .ok()
+            .map(|ab| ab.runtime.clone())
+    });
+    let mut audio_known_events: Vec<String> = engine_audio::default_gameplay_event_map()
+        .into_iter()
+        .map(|m| m.event_name)
+        .collect();
+    for &eid in world.entity_ids() {
+        if let Some(e) = world.hecs_entity(eid) {
+            if let Ok(ab) = world.ecs.get::<&AudioBankComp>(e) {
+                for rule in &ab.event_map {
+                    if !audio_known_events
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&rule.event_name))
+                    {
+                        audio_known_events.push(rule.event_name.clone());
+                    }
+                }
+            }
+        }
+    }
+    audio_known_events.sort();
     let mut skeleton_entities = Vec::new();
     for &eid in world.entity_ids() {
         if let Some(e) = world.hecs_entity(eid) {
@@ -294,6 +366,11 @@ pub fn draw_entity_inspector(
         trigger_snapshot,
         nav_grid_snapshot,
         nav_agent_snapshot,
+        audio_listener_rt,
+        audio_source_rt,
+        audio_room_rt,
+        audio_bank_rt,
+        audio_known_events,
         skeleton_entities,
         ancestor_skeleton_id,
     };

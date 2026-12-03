@@ -2296,6 +2296,7 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
 
 /// Canonical list of built-in scene preset names accepted by `builtin_world_by_name`.
 pub const BUILTIN_PRESETS: &[&str] = &[
+    "audio_showcase",
     "gameplay_arena",
     "authoring_showcase",
     "living_world",
@@ -2311,6 +2312,9 @@ pub const BUILTIN_PRESETS: &[&str] = &[
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
     let lower = name.to_ascii_lowercase();
     match lower.as_str() {
+        "audio_showcase" | "audio-showcase" | "audio" | "wwise_showcase" => {
+            return Some(crate::audio_preset::preset_audio_showcase())
+        }
         "gameplay_arena" | "gameplay-arena" | "gameplay" | "kcc_arena" => {
             return Some(crate::gameplay_preset::preset_gameplay_arena())
         }

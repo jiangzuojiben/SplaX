@@ -1,18 +1,23 @@
 use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
 use crate::living_world_tools::{CHEM_BRUSH_ELEMENTS, element_label, element_ring_color};
 use engine_anim::{AnimParamValue, AnimPlayerComp, BoneDef, BoneSocketComp, SkeletonComp, SkeletonRig};
+use engine_audio::{
+    AttenuationModel, AudioBackendKind, AudioEffectDef, AudioReverbPreset, AudioRoomShape,
+    AudioStreamSource, FilterMode, SynthPreset,
+};
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
-    AbilitySystemComp, CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp,
-    CsgGroupComp, DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind,
-    MaterialPaletteMode, MpmBodyComp, MpmMaterialKind, NavAgentComp, NavGridComp,
-    ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp,
-    RectLightComp, ScriptComp, ScriptValue, ShadingModel, SkyLightComp, SkyLightMode,
-    SplatAssetRefComp, SpotLightComp, Transform, TriggerVolumeComp,
+    AbilitySystemComp, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
+    CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp, CsgGroupComp,
+    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MaterialPaletteMode,
+    MpmBodyComp, MpmMaterialKind, NavAgentComp, NavGridComp, ParticleVolumeComp,
+    PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp, RectLightComp,
+    ScriptComp, ScriptValue, ShadingModel, SkyLightComp, SkyLightMode, SplatAssetRefComp,
+    SpotLightComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gameplay::{CharacterControlMode, NavGoal, NavPathStatus, OffMeshLink, TriggerShape};
@@ -62,6 +67,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(TriggerVolumeInspector),
         Box::new(NavGridInspector),
         Box::new(NavAgentInspector),
+        Box::new(AudioListenerInspector),
+        Box::new(AudioSourceInspector),
+        Box::new(AudioRoomInspector),
+        Box::new(AudioBankInspector),
     ]
 }
 
@@ -6185,6 +6194,1072 @@ impl ComponentInspector for NavAgentInspector {
     }
 }
 
+// ─────────────────────────── 32. Audio Listener ───────────────────────────
+
+struct AudioListenerInspector;
+
+impl ComponentInspector for AudioListenerInspector {
+    fn type_id(&self) -> &'static str {
+        "audio_listener"
+    }
+    fn title(&self) -> &'static str {
+        "Audio Listener (3D)"
+    }
+    fn icon(&self) -> &'static str {
+        "👂"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.audio_listener.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            audio_listener: Some(Some(AudioListenerComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            audio_listener: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut al) = bp.audio_listener.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        if let Some(ref rt) = ui_state.viewport_ctx.audio_listener_rt {
+            ui.small(format!(
+                "Room: {} | Vel: ({:.2}, {:.2}, {:.2}) | Wwise: {}",
+                rt.active_room_entity
+                    .map(|r| format!("#{r}"))
+                    .unwrap_or_else(|| "Outdoor".to_string()),
+                rt.velocity[0],
+                rt.velocity[1],
+                rt.velocity[2],
+                if rt.registered_in_wwise { "Reg" } else { "-" }
+            ));
+        }
+
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut al.enabled, "Enabled").changed();
+                discrete_changed |= ui.checkbox(&mut al.is_primary, "Primary").changed();
+                discrete_changed |= ui
+                    .checkbox(&mut al.doppler_tracking, "Doppler")
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Gain (dB):");
+                continuous_changed |= ui
+                    .add(egui::Slider::new(&mut al.gain_db, -40.0..=12.0))
+                    .changed();
+            });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            al.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    audio_listener: Some(Some(al)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("audio_listener:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 33. Audio Source ───────────────────────────
+
+struct AudioSourceInspector;
+
+impl ComponentInspector for AudioSourceInspector {
+    fn type_id(&self) -> &'static str {
+        "audio_source"
+    }
+    fn title(&self) -> &'static str {
+        "Audio Source (Godot / Wwise)"
+    }
+    fn icon(&self) -> &'static str {
+        "🔊"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.audio_source.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            audio_source: Some(Some(AudioSourceComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            audio_source: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut src) = bp.audio_source.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+
+        // Live Play telemetry + 1-click Test Play / Stop (works in Edit & Play!)
+        ui.horizontal(|ui| {
+            let preview_ev = src
+                .wwise_event
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| default_event_for_stream(&src.stream).to_string());
+            if ui
+                .button("▶ Test Play")
+                .on_hover_text(format!("Post '{preview_ev}' at this entity's 3D position"))
+                .clicked()
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::AudioPostEvent {
+                        event: preview_ev,
+                        entity: Some(id),
+                        pos: world_pos.map(|p| p.to_array()),
+                    },
+                    None,
+                ));
+            }
+            if ui.button("⏹ Stop All").clicked() {
+                ui_state
+                    .pending_extra_commands
+                    .push((EngineCommand::AudioStopAll, None));
+            }
+            if let Some(ref rt) = ui_state.viewport_ctx.audio_source_rt {
+                let obs = rt.current_obstruction;
+                let occ = rt.current_occlusion;
+                let col = if obs > 0.35 || occ > 0.35 {
+                    egui::Color32::from_rgb(255, 178, 72)
+                } else if rt.is_playing {
+                    egui::Color32::from_rgb(88, 240, 152)
+                } else {
+                    egui::Color32::from_rgb(155, 162, 178)
+                };
+                ui.colored_label(
+                    col,
+                    format!(
+                        "{} | Obs:{:.2} Occ:{:.2} Rm:{}",
+                        if rt.is_playing { "LIVE" } else { "IDLE" },
+                        obs,
+                        occ,
+                        rt.current_room_entity
+                            .map(|r| format!("#{r}"))
+                            .unwrap_or_else(|| "-".to_string())
+                    ),
+                );
+            }
+        });
+
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut src.enabled, "Enabled").changed();
+                discrete_changed |= ui.checkbox(&mut src.is_3d, "3D").changed();
+                discrete_changed |= ui.checkbox(&mut src.looping, "Loop").changed();
+                discrete_changed |= ui.checkbox(&mut src.play_on_start, "Autoplay").changed();
+            });
+
+            // Stream source kind
+            let stream_kind = match &src.stream {
+                AudioStreamSource::Procedural { .. } => "Procedural Synth",
+                AudioStreamSource::File { .. } => "Audio File (symphonia)",
+                AudioStreamSource::Randomizer { .. } => "Randomizer",
+            };
+            ui.horizontal(|ui| {
+                ui.label("Stream:");
+                egui::ComboBox::from_id_salt(("audio_src_stream_kind", id.0))
+                    .selected_text(stream_kind)
+                    .show_ui(ui, |ui| {
+                        if ui
+                            .selectable_label(stream_kind == "Procedural Synth", "Procedural Synth")
+                            .clicked()
+                            && stream_kind != "Procedural Synth"
+                        {
+                            src.stream = AudioStreamSource::Procedural {
+                                preset: SynthPreset::BellToll,
+                            };
+                            discrete_changed = true;
+                        }
+                        if ui
+                            .selectable_label(
+                                stream_kind == "Audio File (symphonia)",
+                                "Audio File (symphonia)",
+                            )
+                            .clicked()
+                            && stream_kind != "Audio File (symphonia)"
+                        {
+                            src.stream = AudioStreamSource::File { uri: String::new() };
+                            discrete_changed = true;
+                        }
+                        if ui
+                            .selectable_label(stream_kind == "Randomizer", "Randomizer")
+                            .clicked()
+                            && stream_kind != "Randomizer"
+                        {
+                            src.stream = AudioStreamSource::Randomizer {
+                                variants: vec![AudioStreamSource::Procedural {
+                                    preset: SynthPreset::FootstepStone,
+                                }],
+                                pitch_jitter: 0.1,
+                                volume_jitter_db: 1.5,
+                            };
+                            discrete_changed = true;
+                        }
+                    });
+            });
+
+            match &mut src.stream {
+                AudioStreamSource::Procedural { preset } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Preset:");
+                        egui::ComboBox::from_id_salt(("audio_src_synth", id.0))
+                            .selected_text(preset.label())
+                            .show_ui(ui, |ui| {
+                                for p in SynthPreset::ALL {
+                                    discrete_changed |=
+                                        ui.selectable_value(preset, p, p.label()).changed();
+                                }
+                            });
+                    });
+                }
+                AudioStreamSource::File { uri } => {
+                    ui.horizontal(|ui| {
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(uri)
+                                    .desired_width(150.0)
+                                    .hint_text("path/to/sound.wav|.ogg|.mp3|.flac"),
+                            )
+                            .changed()
+                        {
+                            continuous_changed = true;
+                        }
+                        if ui.small_button("📂...").clicked() {
+                            if let Some(p) = rfd::FileDialog::new()
+                                .add_filter("Audio Files", &["wav", "ogg", "mp3", "flac", "m4a"])
+                                .pick_file()
+                            {
+                                *uri = p.display().to_string();
+                                discrete_changed = true;
+                            }
+                        }
+                    });
+                }
+                AudioStreamSource::Randomizer {
+                    variants,
+                    pitch_jitter,
+                    volume_jitter_db,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.small(format!("{} variants", variants.len()));
+                        ui.label("Pitch ±");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(pitch_jitter).speed(0.01).range(0.0..=0.5))
+                            .changed();
+                        ui.label("dB ±");
+                        continuous_changed |= ui
+                            .add(
+                                egui::DragValue::new(volume_jitter_db)
+                                    .speed(0.1)
+                                    .range(0.0..=12.0),
+                            )
+                            .changed();
+                    });
+                }
+            }
+
+            // Bus & Gain / Pitch
+            ui.horizontal(|ui| {
+                ui.label("Bus:");
+                egui::ComboBox::from_id_salt(("audio_src_bus", id.0))
+                    .width(86.0)
+                    .selected_text(&src.bus)
+                    .show_ui(ui, |ui| {
+                        for b in ["Master", "SFX", "Music", "Ambient", "UI", "Voice"] {
+                            if ui.selectable_label(src.bus.eq_ignore_ascii_case(b), b).clicked() {
+                                src.bus = b.to_string();
+                                discrete_changed = true;
+                            }
+                        }
+                    });
+                ui.label("Vol dB:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut src.volume_db).speed(0.25).range(-60.0..=12.0))
+                    .changed();
+                ui.label("Pitch:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut src.pitch_scale).speed(0.02).range(0.2..=3.0))
+                    .changed();
+            });
+
+            if src.is_3d {
+                egui::CollapsingHeader::new("3D Spatial & Obstruction")
+                    .id_salt(("audio_src_3d", id.0))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Rolloff:");
+                            egui::ComboBox::from_id_salt(("audio_src_atten", id.0))
+                                .selected_text(format!("{:?}", src.attenuation))
+                                .show_ui(ui, |ui| {
+                                    for a in [
+                                        AttenuationModel::InverseDistance,
+                                        AttenuationModel::InverseSquare,
+                                        AttenuationModel::Logarithmic,
+                                        AttenuationModel::Linear,
+                                        AttenuationModel::Disabled,
+                                    ] {
+                                        discrete_changed |= ui
+                                            .selectable_value(
+                                                &mut src.attenuation,
+                                                a,
+                                                format!("{a:?}"),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Min / Max Dist:");
+                            continuous_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut src.min_distance)
+                                        .speed(0.1)
+                                        .range(0.1..=200.0),
+                                )
+                                .changed();
+                            continuous_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut src.max_distance)
+                                        .speed(0.25)
+                                        .range(0.5..=500.0),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Cone In / Out:");
+                            continuous_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut src.cone_inner_deg)
+                                        .speed(2.0)
+                                        .range(10.0..=360.0),
+                                )
+                                .changed();
+                            continuous_changed |= ui
+                                .add(
+                                    egui::DragValue::new(&mut src.cone_outer_deg)
+                                        .speed(2.0)
+                                        .range(10.0..=360.0),
+                                )
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            discrete_changed |= ui
+                                .checkbox(&mut src.enable_obstruction, "3-Source Obstruction")
+                                .changed();
+                            discrete_changed |= ui
+                                .checkbox(&mut src.enable_spatial_audio, "Wwise SpatialAudio")
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Doppler:");
+                            continuous_changed |= ui
+                                .add(egui::Slider::new(&mut src.doppler_factor, 0.0..=2.0))
+                                .changed();
+                        });
+                    });
+            }
+
+            // Wwise Event / Stop Event / AuxBus / Switches / RTPCs
+            egui::CollapsingHeader::new("Wwise Middleware Bindings")
+                .id_salt(("audio_src_wwise", id.0))
+                .default_open(true)
+                .show(ui, |ui| {
+                    let mut ev_str = src.wwise_event.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Event:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut ev_str)
+                                    .desired_width(120.0)
+                                    .hint_text("Play_..."),
+                            )
+                            .changed()
+                        {
+                            src.wwise_event = if ev_str.trim().is_empty() {
+                                None
+                            } else {
+                                Some(ev_str.clone())
+                            };
+                            continuous_changed = true;
+                        }
+                        egui::ComboBox::from_id_salt(("audio_src_ev_pick", id.0))
+                            .width(24.0)
+                            .selected_text("▾")
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(src.wwise_event.is_none(), "(None)").clicked() {
+                                    src.wwise_event = None;
+                                    discrete_changed = true;
+                                }
+                                for known in &ui_state.viewport_ctx.audio_known_events {
+                                    if ui
+                                        .selectable_label(
+                                            src.wwise_event.as_deref() == Some(known.as_str()),
+                                            known,
+                                        )
+                                        .clicked()
+                                    {
+                                        src.wwise_event = Some(known.clone());
+                                        discrete_changed = true;
+                                    }
+                                }
+                            });
+                    });
+                    let mut stop_str = src.wwise_stop_event.clone().unwrap_or_default();
+                    ui.horizontal(|ui| {
+                        ui.label("Stop Event:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut stop_str)
+                                    .desired_width(120.0)
+                                    .hint_text("Stop_..."),
+                            )
+                            .changed()
+                        {
+                            src.wwise_stop_event = if stop_str.trim().is_empty() {
+                                None
+                            } else {
+                                Some(stop_str)
+                            };
+                            continuous_changed = true;
+                        }
+                    });
+                    // Switches list + quick add
+                    if !src.wwise_switches.is_empty() {
+                        let mut rm_sw: Option<String> = None;
+                        for (g, st) in &src.wwise_switches {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("Switch: {g} = {st}"));
+                                if ui.small_button("×").clicked() {
+                                    rm_sw = Some(g.clone());
+                                }
+                            });
+                        }
+                        if let Some(k) = rm_sw {
+                            src.wwise_switches.remove(&k);
+                            discrete_changed = true;
+                        }
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_state.audio_new_sw_group)
+                                .desired_width(68.0)
+                                .hint_text("Group"),
+                        );
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_state.audio_new_sw_state)
+                                .desired_width(68.0)
+                                .hint_text("State"),
+                        );
+                        if ui.small_button("+ Sw").clicked()
+                            && !ui_state.audio_new_sw_group.trim().is_empty()
+                            && !ui_state.audio_new_sw_state.trim().is_empty()
+                        {
+                            src.wwise_switches.insert(
+                                ui_state.audio_new_sw_group.trim().to_string(),
+                                ui_state.audio_new_sw_state.trim().to_string(),
+                            );
+                            ui_state.audio_new_sw_group.clear();
+                            ui_state.audio_new_sw_state.clear();
+                            discrete_changed = true;
+                        }
+                    });
+                    // Per-object Wwise RTPCs list + quick add
+                    if !src.wwise_rtpcs.is_empty() {
+                        let mut rm_rtpc: Option<String> = None;
+                        for (k, v) in src.wwise_rtpcs.iter_mut() {
+                            ui.horizontal(|ui| {
+                                ui.small(format!("RTPC: {k}"));
+                                if !v.is_finite() {
+                                    *v = 0.0;
+                                }
+                                continuous_changed |= ui
+                                    .add(egui::DragValue::new(v).speed(0.05).range(-1000.0..=1000.0))
+                                    .changed();
+                                if ui.small_button("×").clicked() {
+                                    rm_rtpc = Some(k.clone());
+                                }
+                            });
+                        }
+                        if let Some(k) = rm_rtpc {
+                            src.wwise_rtpcs.remove(&k);
+                            discrete_changed = true;
+                        }
+                    }
+                    if !ui_state.audio_new_rtpc_val.is_finite() {
+                        ui_state.audio_new_rtpc_val = 0.0;
+                    }
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut ui_state.audio_new_rtpc_name)
+                                .desired_width(82.0)
+                                .hint_text("RTPC name"),
+                        );
+                        ui.add(
+                            egui::DragValue::new(&mut ui_state.audio_new_rtpc_val)
+                                .speed(0.05)
+                                .range(-1000.0..=1000.0),
+                        );
+                        if ui.small_button("+ RTPC").clicked()
+                            && !ui_state.audio_new_rtpc_name.trim().is_empty()
+                        {
+                            src.wwise_rtpcs.insert(
+                                ui_state.audio_new_rtpc_name.trim().to_string(),
+                                ui_state.audio_new_rtpc_val,
+                            );
+                            ui_state.audio_new_rtpc_name.clear();
+                            ui_state.audio_new_rtpc_val = 0.0;
+                            discrete_changed = true;
+                        }
+                    });
+                });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            src.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    audio_source: Some(Some(src)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("audio_source:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+fn default_event_for_stream(stream: &AudioStreamSource) -> &'static str {
+    match stream {
+        AudioStreamSource::Procedural { preset } => match preset {
+            SynthPreset::FootstepStone
+            | SynthPreset::FootstepWood
+            | SynthPreset::FootstepWater
+            | SynthPreset::FootstepIce => "Play_Footstep",
+            SynthPreset::SwordSlash => "Play_SwordSlash",
+            SynthPreset::FireballExplosion => "Play_Fireball",
+            SynthPreset::FrostChime => "Play_FrostNova",
+            SynthPreset::LightningZap => "Play_Lightning",
+            SynthPreset::HealShrineChord => "Play_HealShrine",
+            SynthPreset::GateRumble => "Play_GateOpen",
+            SynthPreset::AmbientWindLoop => "Play_Wind_Loop",
+            SynthPreset::AmbientFountainLoop => "Play_Fountain_Loop",
+            SynthPreset::CampfireCrackleLoop => "Play_Campfire_Loop",
+            SynthPreset::BellToll => "Play_Bell_Toll",
+        },
+        AudioStreamSource::Randomizer { variants, .. } => variants
+            .first()
+            .map(default_event_for_stream)
+            .unwrap_or("Play_Bell_Toll"),
+        AudioStreamSource::File { .. } => "Play_Bell_Toll",
+    }
+}
+
+// ─────────────────────────── 34. Audio Room & Portal ───────────────────────────
+
+struct AudioRoomInspector;
+
+impl ComponentInspector for AudioRoomInspector {
+    fn type_id(&self) -> &'static str {
+        "audio_room"
+    }
+    fn title(&self) -> &'static str {
+        "Audio Room & Portal"
+    }
+    fn icon(&self) -> &'static str {
+        "🏛"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.audio_room.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            audio_room: Some(Some(AudioRoomComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            audio_room: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut room) = bp.audio_room.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        if let Some(ref rt) = ui_state.viewport_ctx.audio_room_rt {
+            let portal_lbl = if !room.portal_enabled {
+                "No Portal"
+            } else if rt.effective_portal_opening >= 0.5 {
+                "Portal OPEN"
+            } else {
+                "Portal CLOSED"
+            };
+            ui.small(format!(
+                "Occupants: {} | {portal_lbl} ({:.2})",
+                rt.occupant_count, rt.effective_portal_opening
+            ));
+        }
+
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut room.enabled, "Enabled").changed();
+                ui.label("Priority:");
+                continuous_changed |= ui.add(egui::DragValue::new(&mut room.priority)).changed();
+            });
+
+            // Shape selector
+            let shape_lbl = match room.shape {
+                AudioRoomShape::Box { .. } => "Box",
+                AudioRoomShape::Sphere { .. } => "Sphere",
+            };
+            ui.horizontal(|ui| {
+                ui.label("Shape:");
+                egui::ComboBox::from_id_salt(("audio_room_shape", id.0))
+                    .selected_text(shape_lbl)
+                    .show_ui(ui, |ui| {
+                        if ui.selectable_label(shape_lbl == "Box", "Box").clicked()
+                            && shape_lbl != "Box"
+                        {
+                            room.shape = AudioRoomShape::Box {
+                                half_extents: [4.0, 2.5, 4.0],
+                            };
+                            discrete_changed = true;
+                        }
+                        if ui.selectable_label(shape_lbl == "Sphere", "Sphere").clicked()
+                            && shape_lbl != "Sphere"
+                        {
+                            room.shape = AudioRoomShape::Sphere { radius: 4.5 };
+                            discrete_changed = true;
+                        }
+                    });
+            });
+            match &mut room.shape {
+                AudioRoomShape::Box { half_extents } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Half Ext:");
+                        continuous_changed |= drag_vec3(ui, half_extents, 0.1);
+                    });
+                }
+                AudioRoomShape::Sphere { radius } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(radius).speed(0.1).range(0.3..=200.0))
+                            .changed();
+                    });
+                }
+            }
+
+            // Reverb Preset + Freeverb params
+            ui.horizontal(|ui| {
+                ui.label("Reverb:");
+                let prev = room.reverb_preset;
+                egui::ComboBox::from_id_salt(("audio_room_preset", id.0))
+                    .selected_text(format!("{:?}", room.reverb_preset))
+                    .show_ui(ui, |ui| {
+                        for p in [
+                            AudioReverbPreset::StoneHall,
+                            AudioReverbPreset::Cathedral,
+                            AudioReverbPreset::Cave,
+                            AudioReverbPreset::Courtyard,
+                            AudioReverbPreset::SmallRoom,
+                            AudioReverbPreset::Custom,
+                        ] {
+                            ui.selectable_value(&mut room.reverb_preset, p, format!("{p:?}"));
+                        }
+                    });
+                if room.reverb_preset != prev {
+                    let (rs, dm, wet) = room.reverb_preset.default_params();
+                    room.room_size = rs;
+                    room.damping = dm;
+                    room.wet_mix = wet;
+                    discrete_changed = true;
+                }
+            });
+            continuous_changed |= ui
+                .add(egui::Slider::new(&mut room.room_size, 0.05..=0.98).text("Room Size"))
+                .changed();
+            continuous_changed |= ui
+                .add(egui::Slider::new(&mut room.damping, 0.0..=0.98).text("Damping"))
+                .changed();
+            continuous_changed |= ui
+                .add(egui::Slider::new(&mut room.wet_mix, 0.0..=1.0).text("Wet Mix"))
+                .changed();
+            continuous_changed |= ui
+                .add(egui::Slider::new(&mut room.wall_occlusion, 0.0..=1.0).text("Wall Occlusion"))
+                .changed();
+            ui.horizontal(|ui| {
+                ui.label("Wwise AuxBus:");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut room.wwise_aux_bus).desired_width(135.0))
+                    .changed()
+                {
+                    continuous_changed = true;
+                }
+            });
+
+            // Spatial Portal section
+            ui.separator();
+            discrete_changed |= ui
+                .checkbox(&mut room.portal_enabled, "Enable Spatial Portal (AkPortal)")
+                .changed();
+            if room.portal_enabled {
+                ui.horizontal(|ui| {
+                    ui.label("Portal Offset:");
+                    continuous_changed |= drag_vec3(ui, &mut room.portal_local_offset, 0.05);
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Portal Ext:");
+                    continuous_changed |= drag_vec3(ui, &mut room.portal_half_extents, 0.05);
+                });
+                continuous_changed |= ui
+                    .add(egui::Slider::new(&mut room.portal_opening, 0.0..=1.0).text("Manual Opening"))
+                    .changed();
+                let mut door_str = room.portal_linked_door_name.clone().unwrap_or_default();
+                ui.horizontal(|ui| {
+                    ui.label("Linked Door:");
+                    if ui
+                        .add(
+                            egui::TextEdit::singleline(&mut door_str)
+                                .desired_width(120.0)
+                                .hint_text("e.g. CrystalGate"),
+                        )
+                        .changed()
+                    {
+                        room.portal_linked_door_name = if door_str.trim().is_empty() {
+                            None
+                        } else {
+                            Some(door_str)
+                        };
+                        continuous_changed = true;
+                    }
+                });
+            }
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            room.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    audio_room: Some(Some(room)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("audio_room:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 35. Audio Bank & Bus Layout ───────────────────────────
+
+struct AudioBankInspector;
+
+impl ComponentInspector for AudioBankInspector {
+    fn type_id(&self) -> &'static str {
+        "audio_bank"
+    }
+    fn title(&self) -> &'static str {
+        "Audio Bank & Mixer Layout"
+    }
+    fn icon(&self) -> &'static str {
+        "🎚"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.audio_bank.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            audio_bank: Some(Some(AudioBankComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            audio_bank: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut bank) = bp.audio_bank.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        if let Some(ref rt) = ui_state.viewport_ctx.audio_bank_rt {
+            ui.small(format!(
+                "Loaded Banks: {} | Manifest Events: {}",
+                if rt.loaded_banks.is_empty() {
+                    "-".to_string()
+                } else {
+                    rt.loaded_banks.join(", ")
+                },
+                rt.manifest_event_count
+            ));
+        }
+
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut bank.enabled, "Enabled").changed();
+                ui.label("Backend:");
+                egui::ComboBox::from_id_salt(("audio_bank_backend", id.0))
+                    .selected_text(format!("{:?}", bank.backend_preference))
+                    .show_ui(ui, |ui| {
+                        for b in [
+                            AudioBackendKind::Auto,
+                            AudioBackendKind::Native,
+                            AudioBackendKind::Wwise,
+                            AudioBackendKind::Null,
+                        ] {
+                            discrete_changed |= ui
+                                .selectable_value(&mut bank.backend_preference, b, format!("{b:?}"))
+                                .changed();
+                        }
+                    });
+            });
+
+            ui.horizontal(|ui| {
+                ui.label("SoundBanks:");
+                if ui
+                    .add(egui::TextEdit::singleline(&mut bank.soundbanks_root).desired_width(145.0))
+                    .changed()
+                {
+                    continuous_changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Manifest:");
+                let mut mstr = bank.manifest_path.clone().unwrap_or_default();
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut mstr)
+                            .desired_width(120.0)
+                            .hint_text("SoundBanksInfo.json"),
+                    )
+                    .changed()
+                {
+                    bank.manifest_path = if mstr.trim().is_empty() {
+                        None
+                    } else {
+                        Some(mstr)
+                    };
+                    continuous_changed = true;
+                }
+                if ui.small_button("📂...").clicked() {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("Wwise Manifest", &["json", "h", "hpp"])
+                        .pick_file()
+                    {
+                        bank.manifest_path = Some(p.display().to_string());
+                        discrete_changed = true;
+                    }
+                }
+            });
+
+            ui.horizontal(|ui| {
+                discrete_changed |= ui
+                    .checkbox(&mut bank.profiler_enabled, "Wwise Profiler")
+                    .changed();
+                ui.label("Port:");
+                continuous_changed |= ui.add(egui::DragValue::new(&mut bank.profiler_port)).changed();
+            });
+
+            // Preload SoundBanks list
+            ui.horizontal_wrapped(|ui| {
+                ui.small(format!("Init: {} | Preload:", bank.init_bank));
+                let mut rm_idx: Option<usize> = None;
+                for (i, b) in bank.preload_banks.iter().enumerate() {
+                    ui.small(b);
+                    if ui.small_button("×").clicked() {
+                        rm_idx = Some(i);
+                    }
+                }
+                if let Some(i) = rm_idx {
+                    bank.preload_banks.remove(i);
+                    discrete_changed = true;
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut ui_state.audio_new_bank_name)
+                        .desired_width(110.0)
+                        .hint_text("Main.bnk"),
+                );
+                if ui.small_button("+ Bank").clicked()
+                    && !ui_state.audio_new_bank_name.trim().is_empty()
+                {
+                    let name = ui_state.audio_new_bank_name.trim().to_string();
+                    if !bank
+                        .preload_banks
+                        .iter()
+                        .any(|x| x.eq_ignore_ascii_case(&name))
+                    {
+                        bank.preload_banks.push(name);
+                        discrete_changed = true;
+                    }
+                    ui_state.audio_new_bank_name.clear();
+                }
+            });
+
+            // Godot Bus Layout & quick DSP effect add/toggle
+            egui::CollapsingHeader::new(format!(
+                "Godot Bus Layout ({} buses, {} mapped events)",
+                bank.bus_layout.buses.len(),
+                bank.event_map.len()
+            ))
+            .id_salt(("audio_bank_buses", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                for b in &mut bank.bus_layout.buses {
+                    ui.horizontal(|ui| {
+                        ui.strong(&b.name);
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(&mut b.volume_db).speed(0.2).range(-60.0..=12.0).suffix(" dB"))
+                            .changed();
+                        discrete_changed |= ui.checkbox(&mut b.mute, "M").changed();
+                        discrete_changed |= ui.checkbox(&mut b.solo, "S").changed();
+                        if ui.small_button("+ LPF").clicked() && b.effects.len() < 8 {
+                            b.effects.push(AudioEffectDef::Filter {
+                                mode: FilterMode::LowPass,
+                                cutoff_hz: 2_400.0,
+                                resonance: 0.707,
+                                enabled: true,
+                            });
+                            discrete_changed = true;
+                        }
+                        if ui.small_button("+ Rev").clicked() && b.effects.len() < 8 {
+                            b.effects.push(AudioEffectDef::Reverb {
+                                room_size: 0.68,
+                                damping: 0.45,
+                                spread: 0.85,
+                                wet: 0.25,
+                                dry: 0.85,
+                                enabled: true,
+                            });
+                            discrete_changed = true;
+                        }
+                    });
+                    if !b.effects.is_empty() {
+                        let mut rm_fx: Option<usize> = None;
+                        for (idx, fx) in b.effects.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.add_space(12.0);
+                                ui.small(format!("- {}", fx.label()));
+                                if ui.small_button("×").clicked() {
+                                    rm_fx = Some(idx);
+                                }
+                            });
+                        }
+                        if let Some(i) = rm_fx {
+                            b.effects.remove(i);
+                            discrete_changed = true;
+                        }
+                    }
+                }
+            });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            bank.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    audio_bank: Some(Some(bank)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("audio_bank:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -6193,15 +7268,19 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 31);
+        assert_eq!(list.len(), 35);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 31, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 35, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
         assert!(ids.contains("trigger_volume"));
         assert!(ids.contains("nav_grid"));
         assert!(ids.contains("nav_agent"));
+        assert!(ids.contains("audio_listener"));
+        assert!(ids.contains("audio_source"));
+        assert!(ids.contains("audio_room"));
+        assert!(ids.contains("audio_bank"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
@@ -6233,5 +7312,21 @@ mod tests {
         let na_insp = list.iter().find(|i| i.type_id() == "nav_agent").unwrap();
         assert!(matches!(na_insp.add_default(&bp, 1).nav_agent, Some(Some(_))));
         assert!(matches!(na_insp.remove().nav_agent, Some(None)));
+
+        let al_insp = list.iter().find(|i| i.type_id() == "audio_listener").unwrap();
+        assert!(matches!(al_insp.add_default(&bp, 1).audio_listener, Some(Some(_))));
+        assert!(matches!(al_insp.remove().audio_listener, Some(None)));
+
+        let as_insp = list.iter().find(|i| i.type_id() == "audio_source").unwrap();
+        assert!(matches!(as_insp.add_default(&bp, 1).audio_source, Some(Some(_))));
+        assert!(matches!(as_insp.remove().audio_source, Some(None)));
+
+        let ar_insp = list.iter().find(|i| i.type_id() == "audio_room").unwrap();
+        assert!(matches!(ar_insp.add_default(&bp, 1).audio_room, Some(Some(_))));
+        assert!(matches!(ar_insp.remove().audio_room, Some(None)));
+
+        let ab_insp = list.iter().find(|i| i.type_id() == "audio_bank").unwrap();
+        assert!(matches!(ab_insp.add_default(&bp, 1).audio_bank, Some(Some(_))));
+        assert!(matches!(ab_insp.remove().audio_bank, Some(None)));
     }
 }

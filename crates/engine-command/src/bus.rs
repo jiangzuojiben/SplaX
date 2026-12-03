@@ -127,6 +127,42 @@ pub enum RuntimeHook {
         entity: EntityId,
         pos: [f32; 3],
     },
+    AudioPostEvent {
+        event: String,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+    },
+    AudioStopAll,
+    AudioSetRtpc {
+        name: String,
+        value: f32,
+        entity: Option<EntityId>,
+    },
+    AudioSetSwitch {
+        group: String,
+        state: String,
+        entity: EntityId,
+    },
+    AudioSetState {
+        group: String,
+        state: String,
+    },
+    AudioLoadBank {
+        bank: String,
+    },
+    AudioUnloadBank {
+        bank: String,
+    },
+    AudioBusSet {
+        bus: String,
+        volume_db: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        bypass_fx: Option<bool>,
+    },
+    AudioSwitchBackend {
+        backend: engine_audio::AudioBackendKind,
+    },
 }
 
 /// Authoritative engine document state mutated exclusively through `CommandBus`.
@@ -1167,6 +1203,67 @@ impl CommandBus {
                     Ok(serde_json::Value::Array(list))
                 }
             }
+            EngineQuery::AudioInspect => {
+                // Offline headless fallback returns scene audio component summary (live EngineHost returns full AudioTelemetrySnapshot)
+                let mut sources = 0usize;
+                let mut rooms = 0usize;
+                let mut listeners = 0usize;
+                let mut bank_info = None;
+                for &id in state.world.entity_ids() {
+                    if let Some(e) = state.world.hecs_entity(id) {
+                        if state
+                            .world
+                            .ecs
+                            .get::<&engine_ecs::components::AudioSourceComp>(e)
+                            .is_ok()
+                        {
+                            sources += 1;
+                        }
+                        if state
+                            .world
+                            .ecs
+                            .get::<&engine_ecs::components::AudioRoomComp>(e)
+                            .is_ok()
+                        {
+                            rooms += 1;
+                        }
+                        if state
+                            .world
+                            .ecs
+                            .get::<&engine_ecs::components::AudioListenerComp>(e)
+                            .is_ok()
+                        {
+                            listeners += 1;
+                        }
+                        if bank_info.is_none() {
+                            if let Ok(b) = state
+                                .world
+                                .ecs
+                                .get::<&engine_ecs::components::AudioBankComp>(e)
+                            {
+                                bank_info = Some(serde_json::json!({
+                                    "backend_preference": b.backend_preference,
+                                    "soundbanks_root": b.soundbanks_root,
+                                    "preload_banks": b.preload_banks,
+                                    "bus_count": b.bus_layout.buses.len(),
+                                    "event_map_count": b.event_map.len(),
+                                }));
+                            }
+                        }
+                    }
+                }
+                Ok(serde_json::json!({
+                    "mode": "offline_scene",
+                    "listeners": listeners,
+                    "sources": sources,
+                    "rooms": rooms,
+                    "bank": bank_info,
+                }))
+            }
+            EngineQuery::AudioParseWwiseManifest { path } => {
+                let m = engine_audio::WwiseManifest::load_from_path(std::path::Path::new(&path))?;
+                serde_json::to_value(m).map_err(|e| e.to_string())
+            }
             EngineQuery::ScriptLogs { .. } => Ok(serde_json::json!([])),
         }
     }
@@ -1363,6 +1460,10 @@ fn apply_single_command(
                     || patch.trigger_volume.is_some()
                     || patch.nav_grid.is_some()
                     || patch.nav_agent.is_some()
+                    || patch.audio_listener.is_some()
+                    || patch.audio_source.is_some()
+                    || patch.audio_room.is_some()
+                    || patch.audio_bank.is_some()
                     || skeleton_only_non_spatial);
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
@@ -2242,6 +2343,115 @@ fn apply_single_command(
                 Ok((DirtyFlags::NONE, Some(entity), false))
             }
         }
+        EngineCommand::AudioPostEvent { event, entity, pos } => {
+            if event.trim().is_empty() {
+                return Err("AudioPostEvent event name cannot be empty".to_string());
+            }
+            if let Some(p) = pos {
+                if !p.iter().all(|v| v.is_finite()) {
+                    return Err("AudioPostEvent pos must be finite".to_string());
+                }
+            }
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AudioPostEvent { event, entity, pos });
+            Ok((DirtyFlags::NONE, entity, false))
+        }
+        EngineCommand::AudioStopAll => {
+            state.pending_runtime_hooks.push(RuntimeHook::AudioStopAll);
+            Ok((DirtyFlags::NONE, None, false))
+        }
+        EngineCommand::AudioSetRtpc {
+            name,
+            value,
+            entity,
+        } => {
+            if name.trim().is_empty() || !value.is_finite() {
+                return Err("AudioSetRtpc requires non-empty name and finite value".to_string());
+            }
+            state.pending_runtime_hooks.push(RuntimeHook::AudioSetRtpc {
+                name,
+                value,
+                entity,
+            });
+            Ok((DirtyFlags::NONE, entity, false))
+        }
+        EngineCommand::AudioSetSwitch {
+            group,
+            state: sw_state,
+            entity,
+        } => {
+            if group.trim().is_empty() || sw_state.trim().is_empty() {
+                return Err("AudioSetSwitch requires non-empty group and state".to_string());
+            }
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AudioSetSwitch {
+                    group,
+                    state: sw_state,
+                    entity,
+                });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::AudioSetState {
+            group,
+            state: st_val,
+        } => {
+            if group.trim().is_empty() || st_val.trim().is_empty() {
+                return Err("AudioSetState requires non-empty group and state".to_string());
+            }
+            state.pending_runtime_hooks.push(RuntimeHook::AudioSetState {
+                group,
+                state: st_val,
+            });
+            Ok((DirtyFlags::NONE, None, false))
+        }
+        EngineCommand::AudioLoadBank { bank } => {
+            if bank.trim().is_empty() {
+                return Err("AudioLoadBank bank name cannot be empty".to_string());
+            }
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AudioLoadBank { bank });
+            Ok((DirtyFlags::NONE, None, false))
+        }
+        EngineCommand::AudioUnloadBank { bank } => {
+            if bank.trim().is_empty() {
+                return Err("AudioUnloadBank bank name cannot be empty".to_string());
+            }
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AudioUnloadBank { bank });
+            Ok((DirtyFlags::NONE, None, false))
+        }
+        EngineCommand::AudioBusSet {
+            bus,
+            volume_db,
+            mute,
+            solo,
+            bypass_fx,
+        } => {
+            if bus.trim().is_empty() {
+                return Err("AudioBusSet bus name cannot be empty".to_string());
+            }
+            if volume_db.is_some_and(|v| !v.is_finite()) {
+                return Err("AudioBusSet volume_db must be finite".to_string());
+            }
+            state.pending_runtime_hooks.push(RuntimeHook::AudioBusSet {
+                bus,
+                volume_db,
+                mute,
+                solo,
+                bypass_fx,
+            });
+            Ok((DirtyFlags::NONE, None, false))
+        }
+        EngineCommand::AudioSwitchBackend { backend } => {
+            state
+                .pending_runtime_hooks
+                .push(RuntimeHook::AudioSwitchBackend { backend });
+            Ok((DirtyFlags::NONE, None, false))
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
@@ -2571,6 +2781,14 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit NavGrid on #{}", id.0)
             } else if patch.nav_agent.is_some() {
                 format!("Edit NavAgent on #{}", id.0)
+            } else if patch.audio_listener.is_some() {
+                format!("Edit AudioListener on #{}", id.0)
+            } else if patch.audio_source.is_some() {
+                format!("Edit AudioSource on #{}", id.0)
+            } else if patch.audio_room.is_some() {
+                format!("Edit AudioRoom on #{}", id.0)
+            } else if patch.audio_bank.is_some() {
+                format!("Edit AudioBank on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -2688,6 +2906,17 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::NavSetGoal { entity, .. } => format!("Nav Set Goal #{}", entity.0),
         EngineCommand::CharMove { entity, .. } => format!("Char Move #{}", entity.0),
         EngineCommand::CharTeleport { entity, .. } => format!("Char Teleport #{}", entity.0),
+        EngineCommand::AudioPostEvent { event, .. } => format!("Audio Event '{event}'"),
+        EngineCommand::AudioStopAll => "Audio Stop All".to_string(),
+        EngineCommand::AudioSetRtpc { name, value, .. } => format!("Audio RTPC '{name}'={value:.2}"),
+        EngineCommand::AudioSetSwitch { group, state, .. } => {
+            format!("Audio Switch '{group}'='{state}'")
+        }
+        EngineCommand::AudioSetState { group, state } => format!("Audio State '{group}'='{state}'"),
+        EngineCommand::AudioLoadBank { bank } => format!("Audio Load Bank '{bank}'"),
+        EngineCommand::AudioUnloadBank { bank } => format!("Audio Unload Bank '{bank}'"),
+        EngineCommand::AudioBusSet { bus, .. } => format!("Audio Bus '{bus}'"),
+        EngineCommand::AudioSwitchBackend { backend } => format!("Audio Backend {backend:?}"),
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),
@@ -3458,5 +3687,155 @@ mod tests {
                 .unwrap();
             assert!(s.is_object(), "schema target '{t}' must return JSON object");
         }
+    }
+
+    #[test]
+    fn audio_commands_validation_labels_and_zero_rebake_patches() {
+        use engine_audio::AudioBackendKind;
+        use engine_ecs::components::{
+            AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
+        };
+        use engine_ecs::world::EntityPatch;
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+        let eid = state.world.entity_ids()[0];
+
+        // Patching all 4 audio components must be zero-rebake (DirtyFlags::NONE) with clear labels!
+        for (patch, expected_prefix) in [
+            (
+                EntityPatch {
+                    audio_listener: Some(Some(AudioListenerComp::default())),
+                    ..Default::default()
+                },
+                "Edit AudioListener",
+            ),
+            (
+                EntityPatch {
+                    audio_source: Some(Some(AudioSourceComp::default())),
+                    ..Default::default()
+                },
+                "Edit AudioSource",
+            ),
+            (
+                EntityPatch {
+                    audio_room: Some(Some(AudioRoomComp::default())),
+                    ..Default::default()
+                },
+                "Edit AudioRoom",
+            ),
+            (
+                EntityPatch {
+                    audio_bank: Some(Some(AudioBankComp::default())),
+                    ..Default::default()
+                },
+                "Edit AudioBank",
+            ),
+        ] {
+            let (receipt, dirty) = bus
+                .execute(
+                    &mut state,
+                    CommandSource::Ui,
+                    EngineCommand::PatchEntity { id: eid, patch },
+                    None,
+                )
+                .expect("patch audio comp");
+            assert_eq!(dirty, DirtyFlags::NONE);
+            assert!(receipt.label.starts_with(expected_prefix), "got {}", receipt.label);
+        }
+
+        // All 9 Audio runtime commands validate bad inputs & emit RuntimeHooks cleanly
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Cli,
+                EngineCommand::AudioPostEvent {
+                    event: "".into(),
+                    entity: None,
+                    pos: None,
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Cli,
+                EngineCommand::AudioSetRtpc {
+                    name: "Speed".into(),
+                    value: f32::NAN,
+                    entity: None,
+                },
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            bus.execute(
+                &mut state,
+                CommandSource::Cli,
+                EngineCommand::AudioBusSet {
+                    bus: "SFX".into(),
+                    volume_db: Some(f32::INFINITY),
+                    mute: None,
+                    solo: None,
+                    bypass_fx: None,
+                },
+                None,
+            )
+            .is_err()
+        );
+
+        let before_hooks = state.pending_runtime_hooks.len();
+        for cmd in [
+            EngineCommand::AudioPostEvent {
+                event: "Play_Bell_Toll".into(),
+                entity: Some(eid),
+                pos: Some([1.0, 0.0, 0.0]),
+            },
+            EngineCommand::AudioStopAll,
+            EngineCommand::AudioSetRtpc {
+                name: "FireIntensity".into(),
+                value: 0.75,
+                entity: None,
+            },
+            EngineCommand::AudioSetSwitch {
+                group: "Surface".into(),
+                state: "Stone".into(),
+                entity: eid,
+            },
+            EngineCommand::AudioSetState {
+                group: "Environment".into(),
+                state: "Cathedral".into(),
+            },
+            EngineCommand::AudioLoadBank {
+                bank: "Main.bnk".into(),
+            },
+            EngineCommand::AudioUnloadBank {
+                bank: "Main.bnk".into(),
+            },
+            EngineCommand::AudioBusSet {
+                bus: "SFX".into(),
+                volume_db: Some(-3.0),
+                mute: Some(false),
+                solo: Some(false),
+                bypass_fx: Some(false),
+            },
+            EngineCommand::AudioSwitchBackend {
+                backend: AudioBackendKind::Auto,
+            },
+        ] {
+            let (_rec, dirty) = bus
+                .execute(&mut state, CommandSource::Cli, cmd, None)
+                .expect("valid audio command");
+            assert_eq!(dirty, DirtyFlags::NONE);
+        }
+        assert_eq!(state.pending_runtime_hooks.len(), before_hooks + 9);
+
+        let q = bus.query_cpu(&state, EngineQuery::AudioInspect).unwrap();
+        assert_eq!(q["listeners"].as_u64(), Some(1));
+        assert_eq!(q["sources"].as_u64(), Some(1));
+        assert_eq!(q["rooms"].as_u64(), Some(1));
     }
 }

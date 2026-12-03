@@ -10,6 +10,7 @@ members = [
     "crates/engine-gas",
     "crates/engine-destruct",
     "crates/engine-gameplay",
+    "crates/engine-audio",
     "crates/engine-ecs",
     "crates/engine-scene",
     "crates/engine-assets",
@@ -49,6 +50,11 @@ env_logger = "0.11"
 hecs = "0.10"
 crossbeam-channel = "0.5"
 
+# Audio & Dynamic Middleware Loading (Godot-style AudioServer + Wwise C-ABI)
+cpal = "0.15"
+symphonia = { version = "0.5", default-features = false, features = ["pcm", "wav", "ogg", "vorbis", "mp3", "flac", "isomp4", "aac"] }
+libloading = "0.8"
+
 # Graphics, Windowing & UI
 wgpu = "24"
 winit = "0.30"
@@ -78,6 +84,7 @@ engine-anim = { path = "crates/engine-anim" }
 engine-gas = { path = "crates/engine-gas" }
 engine-destruct = { path = "crates/engine-destruct" }
 engine-gameplay = { path = "crates/engine-gameplay" }
+engine-audio = { path = "crates/engine-audio" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
 engine-assets = { path = "crates/engine-assets" }

@@ -51,6 +51,8 @@ pub struct LuauRuntime {
     interrupt_counter: Arc<AtomicU64>,
     interrupt_limit: Arc<AtomicU64>,
     pub logs: Vec<ScriptLogEntry>,
+    pub audio_backend_label: String,
+    pub audio_bus_peaks_db: HashMap<String, f32>,
 }
 
 impl LuauRuntime {
@@ -129,7 +131,36 @@ impl LuauRuntime {
             interrupt_counter,
             interrupt_limit,
             logs: Vec::new(),
+            audio_backend_label: "Native + Wwise Emulation".to_string(),
+            audio_bus_peaks_db: HashMap::new(),
         })
+    }
+
+    /// Refresh read-only audio telemetry mirrored to Luau `ctx.audio.backend_kind()` / `get_bus_peak_db()`.
+    pub fn set_audio_telemetry(
+        &mut self,
+        backend_label: impl Into<String>,
+        bus_peaks_db: HashMap<String, f32>,
+    ) {
+        self.audio_backend_label = backend_label.into();
+        self.audio_bus_peaks_db = bus_peaks_db;
+    }
+
+    fn make_frame_bridge(
+        &self,
+        world: &GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> FrameBridge {
+        let mut bridge = FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        bridge.audio_backend_label = self.audio_backend_label.clone();
+        bridge.audio_bus_peaks_db = self.audio_bus_peaks_db.clone();
+        for (&eid, fl) in &self.active_flashes {
+            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
+        }
+        bridge
     }
 
     pub fn set_interrupt_limit(&self, limit: u64) {
@@ -951,11 +982,7 @@ impl LuauRuntime {
             }
         };
 
-        let mut bridge =
-            FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
-        for (&eid, fl) in &self.active_flashes {
-            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
-        }
+        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
         self.lua.set_app_data(RefCell::new(bridge));
 
         let ctx_res = build_script_context(
@@ -1164,8 +1191,7 @@ impl LuauRuntime {
             }
 
             let mut task = self.running_tasks.remove(pos);
-            let bridge =
-                FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
             self.lua.set_app_data(RefCell::new(bridge));
 
             let resume_res: mlua::Result<(ThreadStatus, Value)> = (|| {
@@ -1352,7 +1378,7 @@ impl LuauRuntime {
         if let Ok(tbl) = self.load_module_table(module_path) {
             if let Ok(on_end) = tbl.get::<Function>("on_end") {
                 let bridge =
-                    FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
                 self.lua.set_app_data(RefCell::new(bridge));
                 if let Ok(ctx) = build_script_context(
                     &self.lua,
@@ -1421,11 +1447,7 @@ impl LuauRuntime {
             return Vec::new();
         };
 
-        let mut bridge =
-            FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
-        for (&eid, fl) in &self.active_flashes {
-            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
-        }
+        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
         self.lua.set_app_data(RefCell::new(bridge));
 
         let call_res: mlua::Result<()> = (|| {
@@ -1488,11 +1510,7 @@ impl LuauRuntime {
             return Vec::new();
         };
 
-        let mut bridge =
-            FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
-        for (&eid, fl) in &self.active_flashes {
-            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
-        }
+        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
         self.lua.set_app_data(RefCell::new(bridge));
 
         let call_res: mlua::Result<()> = (|| {
@@ -1719,11 +1737,7 @@ impl LuauRuntime {
             return Vec::new();
         };
 
-        let mut bridge =
-            FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
-        for (&eid, fl) in &self.active_flashes {
-            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
-        }
+        let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
         self.lua.set_app_data(RefCell::new(bridge));
 
         let call_res: mlua::Result<()> = (|| {
@@ -2373,6 +2387,77 @@ impl LuauRuntime {
                             na.reset_runtime();
                         }
                     }
+                }
+                ScriptCommand::AudioPostEvent { event, entity, pos } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::PostEvent {
+                        event,
+                        entity,
+                        pos,
+                    });
+                }
+                ScriptCommand::AudioStopPlaying {
+                    playing_id,
+                    transition_ms,
+                } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::StopPlaying {
+                        playing_id,
+                        transition_ms,
+                    });
+                }
+                ScriptCommand::AudioStopAll => {
+                    out.audio_actions
+                        .push(crate::commands::ScriptAudioAction::StopAll);
+                }
+                ScriptCommand::AudioSetRtpc {
+                    name,
+                    value,
+                    entity,
+                } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::SetRtpc {
+                        name,
+                        value,
+                        entity,
+                    });
+                }
+                ScriptCommand::AudioSetSwitch {
+                    group,
+                    state,
+                    entity,
+                } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::SetSwitch {
+                        group,
+                        state,
+                        entity,
+                    });
+                }
+                ScriptCommand::AudioSetState { group, state } => {
+                    out.audio_actions
+                        .push(crate::commands::ScriptAudioAction::SetState { group, state });
+                }
+                ScriptCommand::AudioPostTrigger { trigger, entity } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::PostTrigger {
+                        trigger,
+                        entity,
+                    });
+                }
+                ScriptCommand::AudioLoadBank { bank } => {
+                    out.audio_actions
+                        .push(crate::commands::ScriptAudioAction::LoadBank { bank });
+                }
+                ScriptCommand::AudioSetBus {
+                    bus,
+                    volume_db,
+                    mute,
+                    solo,
+                    bypass_fx,
+                } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::SetBus {
+                        bus,
+                        volume_db,
+                        mute,
+                        solo,
+                        bypass_fx,
+                    });
                 }
             }
         }

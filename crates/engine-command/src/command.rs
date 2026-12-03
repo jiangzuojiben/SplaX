@@ -425,6 +425,49 @@ pub enum EngineCommand {
         #[serde(default)]
         edit_persistent: bool,
     },
+    AudioPostEvent {
+        event: String,
+        #[serde(default)]
+        entity: Option<EntityId>,
+        #[serde(default)]
+        pos: Option<[f32; 3]>,
+    },
+    AudioStopAll,
+    AudioSetRtpc {
+        name: String,
+        value: f32,
+        #[serde(default)]
+        entity: Option<EntityId>,
+    },
+    AudioSetSwitch {
+        group: String,
+        state: String,
+        entity: EntityId,
+    },
+    AudioSetState {
+        group: String,
+        state: String,
+    },
+    AudioLoadBank {
+        bank: String,
+    },
+    AudioUnloadBank {
+        bank: String,
+    },
+    AudioBusSet {
+        bus: String,
+        #[serde(default)]
+        volume_db: Option<f32>,
+        #[serde(default)]
+        mute: Option<bool>,
+        #[serde(default)]
+        solo: Option<bool>,
+        #[serde(default)]
+        bypass_fx: Option<bool>,
+    },
+    AudioSwitchBackend {
+        backend: engine_audio::AudioBackendKind,
+    },
     Undo { steps: usize },
     Redo { steps: usize },
     Checkpoint { name: String },
@@ -492,6 +535,10 @@ pub enum EngineQuery {
     TriggerInspect {
         #[serde(default)]
         entity: Option<EntityId>,
+    },
+    AudioInspect,
+    AudioParseWwiseManifest {
+        path: String,
     },
     ScriptLogs {
         #[serde(default)]

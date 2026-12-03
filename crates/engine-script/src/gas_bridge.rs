@@ -40,6 +40,8 @@ pub struct FrameBridge {
     pub nav_agent_snapshots: HashMap<EntityId, NavAgentInspectSnapshot>,
     pub nav_grids: Vec<(EntityId, NavGridComp)>,
     pub trigger_snapshots: HashMap<EntityId, TriggerInspectSnapshot>,
+    pub audio_backend_label: String,
+    pub audio_bus_peaks_db: HashMap<String, f32>,
     pub pcg_seed: Option<u32>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
@@ -156,6 +158,8 @@ impl FrameBridge {
             nav_agent_snapshots,
             nav_grids,
             trigger_snapshots,
+            audio_backend_label: "Native + Wwise Emulation".to_string(),
+            audio_bus_peaks_db: HashMap::new(),
             pcg_seed,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
@@ -1839,6 +1843,189 @@ pub fn build_script_context(
         })?,
     )?;
     ctx.set("trigger", trigger_api)?;
+
+    // ── ctx.audio (Godot AudioServer + Native Wwise Middleware Scripting API) ──
+    let audio_api = lua.create_table()?;
+    audio_api.set(
+        "post_event",
+        lua.create_function(
+            |lua, (event, entity_opt, pos_opt): (String, Option<u64>, Option<Value>)| -> LuaResult<bool> {
+                if event.trim().is_empty() {
+                    return Ok(false);
+                }
+                let pos = match pos_opt {
+                    Some(Value::Nil) | None => None,
+                    Some(v) => Some(parse_vec3(&v)?),
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AudioPostEvent {
+                        event,
+                        entity: entity_opt.map(EntityId),
+                        pos,
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+        )?,
+    )?;
+    audio_api.set(
+        "stop",
+        lua.create_function(
+            |lua, (playing_id, transition_ms): (u32, Option<i32>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AudioStopPlaying {
+                        playing_id,
+                        transition_ms: transition_ms.unwrap_or(50).clamp(0, 10_000),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    audio_api.set(
+        "stop_all",
+        lua.create_function(|lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::AudioStopAll);
+            }
+            Ok(())
+        })?,
+    )?;
+    audio_api.set(
+        "set_rtpc",
+        lua.create_function(
+            |lua, (name, value, entity_opt): (String, f32, Option<u64>)| -> LuaResult<bool> {
+                if name.trim().is_empty() || !value.is_finite() {
+                    return Ok(false);
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AudioSetRtpc {
+                        name,
+                        value,
+                        entity: entity_opt.map(EntityId),
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+        )?,
+    )?;
+    audio_api.set(
+        "set_switch",
+        lua.create_function(
+            |lua, (group, state, entity): (String, String, u64)| -> LuaResult<bool> {
+                if group.trim().is_empty() || state.trim().is_empty() {
+                    return Ok(false);
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AudioSetSwitch {
+                        group,
+                        state,
+                        entity: EntityId(entity),
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+        )?,
+    )?;
+    audio_api.set(
+        "set_state",
+        lua.create_function(|lua, (group, state): (String, String)| -> LuaResult<bool> {
+            if group.trim().is_empty() || state.trim().is_empty() {
+                return Ok(false);
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::AudioSetState { group, state });
+                return Ok(true);
+            }
+            Ok(false)
+        })?,
+    )?;
+    audio_api.set(
+        "post_trigger",
+        lua.create_function(|lua, (trigger, entity_opt): (String, Option<u64>)| -> LuaResult<bool> {
+            if trigger.trim().is_empty() {
+                return Ok(false);
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::AudioPostTrigger {
+                    trigger,
+                    entity: entity_opt.map(EntityId),
+                });
+                return Ok(true);
+            }
+            Ok(false)
+        })?,
+    )?;
+    audio_api.set(
+        "load_bank",
+        lua.create_function(|lua, bank: String| -> LuaResult<bool> {
+            if bank.trim().is_empty() {
+                return Ok(false);
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::AudioLoadBank { bank });
+                return Ok(true);
+            }
+            Ok(false)
+        })?,
+    )?;
+    audio_api.set(
+        "set_bus",
+        lua.create_function(
+            |lua, (bus, opts): (String, Table)| -> LuaResult<bool> {
+                if bus.trim().is_empty() {
+                    return Ok(false);
+                }
+                let volume_db: Option<f32> = opts.get("volume_db").ok();
+                if volume_db.is_some_and(|v| !v.is_finite()) {
+                    return Ok(false);
+                }
+                let mute: Option<bool> = opts.get("mute").ok();
+                let solo: Option<bool> = opts.get("solo").ok();
+                let bypass_fx: Option<bool> = opts.get("bypass_fx").ok();
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::AudioSetBus {
+                        bus,
+                        volume_db,
+                        mute,
+                        solo,
+                        bypass_fx,
+                    });
+                    return Ok(true);
+                }
+                Ok(false)
+            },
+        )?,
+    )?;
+    audio_api.set(
+        "backend_kind",
+        lua.create_function(|lua, ()| -> LuaResult<String> {
+            let label = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().audio_backend_label.clone())
+                .unwrap_or_else(|| "Unknown".to_string());
+            Ok(label)
+        })?,
+    )?;
+    audio_api.set(
+        "get_bus_peak_db",
+        lua.create_function(|lua, bus: String| -> LuaResult<f32> {
+            let key = bus.to_ascii_lowercase();
+            let peak = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().audio_bus_peaks_db.get(&key).copied())
+                .unwrap_or(engine_audio::SILENCE_DB);
+            Ok(peak)
+        })?,
+    )?;
+    ctx.set("audio", audio_api)?;
 
     // ── ctx.input ──
     let input_api = lua.create_table()?;

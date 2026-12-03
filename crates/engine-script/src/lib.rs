@@ -4,7 +4,9 @@ pub mod reloader;
 pub mod tasks;
 pub mod vm;
 
-pub use commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
+pub use commands::{
+    ScriptAudioAction, ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput,
+};
 pub use reloader::ScriptHotReloader;
 pub use tasks::{RunningAbilityTask, TaskWaitCondition};
 pub use vm::{LuauRuntime, normalize_module_name};
@@ -550,6 +552,92 @@ mod tests {
             out.logs.iter().any(|l| l.message == "end:false:saw_post=true"),
             "Expected on_end to observe on_activate commands causally, logs={:?}",
             out.logs
+        );
+    }
+
+    #[test]
+    fn luau_ctx_audio_api_emits_wwise_and_bus_actions_and_reads_telemetry() {
+        let mut rt = LuauRuntime::new("scripts").expect("LuauRuntime");
+        let mut peaks = std::collections::HashMap::new();
+        peaks.insert("master".to_string(), -6.5);
+        rt.set_audio_telemetry("Wwise Native SDK (C-ABI)", peaks);
+        rt.register_inline_module(
+            "behaviors/audio_tester",
+            r#"
+            local M = {}
+            function M.on_init(ctx)
+                ctx.audio.set_switch("Surface", "Ice", ctx.owner)
+                ctx.audio.set_rtpc("FireIntensity", 0.85, ctx.owner)
+                ctx.audio.set_state("Environment", "Cathedral")
+                ctx.audio.post_event("Play_Footstep", ctx.owner, { 1.0, 0.0, -2.0 })
+                ctx.audio.set_bus("SFX", { volume_db = -3.0, mute = false })
+                ctx.log("backend=" .. ctx.audio.backend_kind() .. "|peak=" .. string.format("%.1f", ctx.audio.get_bus_peak_db("Master")))
+            end
+            return M
+            "#,
+        );
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(EntityBlueprint {
+            name: "AudioHero".into(),
+            script: Some(ScriptComp {
+                script_path: "behaviors/audio_tester".into(),
+                enabled: true,
+                params: BTreeMap::new(),
+            }),
+            ..Default::default()
+        });
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.0, &HashSet::new(), &HashSet::new());
+        assert!(
+            out.logs
+                .iter()
+                .any(|l| l.message == "backend=Wwise Native SDK (C-ABI)|peak=-6.5"),
+            "Unexpected logs: {:?}",
+            out.logs
+        );
+        assert_eq!(out.audio_actions.len(), 5);
+
+        // Verify suspended ability coroutines (resume_ready_tasks) & on_end preserve audio telemetry!
+        rt.register_inline_module(
+            "abilities/audio_coro",
+            r#"
+            local A = {}
+            function A.on_activate(ctx)
+                ctx.task.wait_delay(0.05)
+                ctx.log("coro_resume:" .. ctx.audio.backend_kind() .. "|" .. string.format("%.1f", ctx.audio.get_bus_peak_db("Master")))
+            end
+            function A.on_end(ctx, cancelled)
+                ctx.log("coro_end:" .. ctx.audio.backend_kind() .. "|" .. string.format("%.1f", ctx.audio.get_bus_peak_db("Master")))
+            end
+            return A
+            "#,
+        );
+        let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
+        asc.grant_ability(AbilityDef {
+            id: "Ability.AudioCoro".into(),
+            script_module: Some("abilities/audio_coro".into()),
+            ..Default::default()
+        });
+        let caster = world.spawn_blueprint(EntityBlueprint {
+            name: "AudioCaster".into(),
+            ability_system: Some(asc),
+            ..Default::default()
+        });
+        rt.try_activate_ability(&mut world, caster, "Ability.AudioCoro", None, 0.0)
+            .unwrap();
+        let out2 = rt.step_tick(&mut world, 0.10, 0.10, &HashSet::new(), &HashSet::new());
+        assert!(
+            out2.logs
+                .iter()
+                .any(|l| l.message == "coro_resume:Wwise Native SDK (C-ABI)|-6.5"),
+            "Coroutine resume lost audio telemetry: {:?}",
+            out2.logs
+        );
+        assert!(
+            out2.logs
+                .iter()
+                .any(|l| l.message == "coro_end:Wwise Native SDK (C-ABI)|-6.5"),
+            "Coroutine on_end lost audio telemetry: {:?}",
+            out2.logs
         );
     }
 }

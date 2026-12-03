@@ -37,6 +37,10 @@ pub enum ComponentKind {
     TriggerVolume,
     NavGrid,
     NavAgent,
+    AudioListener,
+    AudioSource,
+    AudioRoom,
+    AudioBank,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -84,6 +88,10 @@ pub enum ComponentData {
     TriggerVolume(TriggerVolumeComp),
     NavGrid(NavGridComp),
     NavAgent(NavAgentComp),
+    AudioListener(AudioListenerComp),
+    AudioSource(AudioSourceComp),
+    AudioRoom(AudioRoomComp),
+    AudioBank(AudioBankComp),
 }
 
 impl ComponentData {
@@ -119,6 +127,10 @@ impl ComponentData {
             ComponentData::TriggerVolume(_) => ComponentKind::TriggerVolume,
             ComponentData::NavGrid(_) => ComponentKind::NavGrid,
             ComponentData::NavAgent(_) => ComponentKind::NavAgent,
+            ComponentData::AudioListener(_) => ComponentKind::AudioListener,
+            ComponentData::AudioSource(_) => ComponentKind::AudioSource,
+            ComponentData::AudioRoom(_) => ComponentKind::AudioRoom,
+            ComponentData::AudioBank(_) => ComponentKind::AudioBank,
         }
     }
 
@@ -176,6 +188,12 @@ impl ComponentData {
             }
             ComponentKind::NavGrid => ComponentData::NavGrid(NavGridComp::default()),
             ComponentKind::NavAgent => ComponentData::NavAgent(NavAgentComp::default()),
+            ComponentKind::AudioListener => {
+                ComponentData::AudioListener(AudioListenerComp::default())
+            }
+            ComponentKind::AudioSource => ComponentData::AudioSource(AudioSourceComp::default()),
+            ComponentKind::AudioRoom => ComponentData::AudioRoom(AudioRoomComp::default()),
+            ComponentKind::AudioBank => ComponentData::AudioBank(AudioBankComp::default()),
         }
     }
 }
@@ -393,6 +411,34 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "🤖",
         triggers_asset_rebuild: false,
     },
+    ComponentMeta {
+        kind: ComponentKind::AudioListener,
+        type_id: "audio_listener",
+        display_name: "Audio Listener",
+        icon: "👂",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::AudioSource,
+        type_id: "audio_source",
+        display_name: "Audio Source",
+        icon: "🔊",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::AudioRoom,
+        type_id: "audio_room",
+        display_name: "Audio Room / Portal",
+        icon: "🏛",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::AudioBank,
+        type_id: "audio_bank",
+        display_name: "Audio Bank & Mixer",
+        icon: "🎚",
+        triggers_asset_rebuild: false,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -496,6 +542,18 @@ impl EntityBlueprint {
         if let Some(ref c) = self.nav_agent {
             out.push(ComponentData::NavAgent(c.clone()));
         }
+        if let Some(ref c) = self.audio_listener {
+            out.push(ComponentData::AudioListener(c.clone()));
+        }
+        if let Some(ref c) = self.audio_source {
+            out.push(ComponentData::AudioSource(c.clone()));
+        }
+        if let Some(ref c) = self.audio_room {
+            out.push(ComponentData::AudioRoom(c.clone()));
+        }
+        if let Some(ref c) = self.audio_bank {
+            out.push(ComponentData::AudioBank(c.clone()));
+        }
         out
     }
 
@@ -533,6 +591,10 @@ impl EntityBlueprint {
                 ComponentData::TriggerVolume(v) => self.trigger_volume = Some(v),
                 ComponentData::NavGrid(v) => self.nav_grid = Some(v),
                 ComponentData::NavAgent(v) => self.nav_agent = Some(v),
+                ComponentData::AudioListener(v) => self.audio_listener = Some(v),
+                ComponentData::AudioSource(v) => self.audio_source = Some(v),
+                ComponentData::AudioRoom(v) => self.audio_room = Some(v),
+                ComponentData::AudioBank(v) => self.audio_bank = Some(v),
             }
         }
     }
@@ -573,6 +635,10 @@ impl EntityPatch {
             ComponentData::TriggerVolume(v) => p.trigger_volume = Some(Some(v)),
             ComponentData::NavGrid(v) => p.nav_grid = Some(Some(v)),
             ComponentData::NavAgent(v) => p.nav_agent = Some(Some(v)),
+            ComponentData::AudioListener(v) => p.audio_listener = Some(Some(v)),
+            ComponentData::AudioSource(v) => p.audio_source = Some(Some(v)),
+            ComponentData::AudioRoom(v) => p.audio_room = Some(Some(v)),
+            ComponentData::AudioBank(v) => p.audio_bank = Some(Some(v)),
         }
         p
     }
@@ -611,6 +677,10 @@ impl EntityPatch {
             ComponentKind::TriggerVolume => p.trigger_volume = Some(None),
             ComponentKind::NavGrid => p.nav_grid = Some(None),
             ComponentKind::NavAgent => p.nav_agent = Some(None),
+            ComponentKind::AudioListener => p.audio_listener = Some(None),
+            ComponentKind::AudioSource => p.audio_source = Some(None),
+            ComponentKind::AudioRoom => p.audio_room = Some(None),
+            ComponentKind::AudioBank => p.audio_bank = Some(None),
         }
         p
     }

@@ -1,3 +1,4 @@
+pub mod audio_panel;
 pub mod gizmos;
 pub mod inspector;
 pub mod living_world_tools;

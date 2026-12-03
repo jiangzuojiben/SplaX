@@ -251,6 +251,80 @@ impl EngineSchedule {
                 RuntimeHook::CharTeleport { entity, pos } => host
                     .handle_char_teleport(device, queue, entity, pos)
                     .map(Some),
+                RuntimeHook::AudioPostEvent { event, entity, pos } => host
+                    .handle_audio_post_event(&event, entity, pos)
+                    .map(Some),
+                RuntimeHook::AudioStopAll => {
+                    host.audio.stop_all();
+                    Ok(Some("Stopped all audio voices".to_string()))
+                }
+                RuntimeHook::AudioSetRtpc {
+                    name,
+                    value,
+                    entity,
+                } => host
+                    .audio
+                    .set_rtpc(&name, value, entity.map(|e| e.0))
+                    .map(|()| Some(format!("Audio RTPC '{name}' = {value:.3}"))),
+                RuntimeHook::AudioSetSwitch {
+                    group,
+                    state,
+                    entity,
+                } => host
+                    .audio
+                    .set_switch(&group, &state, entity.0)
+                    .map(|()| Some(format!("Audio Switch '{group}' = '{state}' on #{}", entity.0))),
+                RuntimeHook::AudioSetState { group, state } => host
+                    .audio
+                    .set_state(&group, &state)
+                    .map(|()| Some(format!("Audio State '{group}' = '{state}'"))),
+                RuntimeHook::AudioLoadBank { bank } => host
+                    .audio
+                    .load_bank(&bank)
+                    .map(|()| Some(format!("Loaded SoundBank '{bank}'"))),
+                RuntimeHook::AudioUnloadBank { bank } => host
+                    .audio
+                    .unload_bank(&bank)
+                    .map(|()| Some(format!("Unloaded SoundBank '{bank}'"))),
+                RuntimeHook::AudioBusSet {
+                    bus,
+                    volume_db,
+                    mute,
+                    solo,
+                    bypass_fx,
+                } => host
+                    .audio
+                    .set_bus_params(&bus, volume_db, mute, solo, bypass_fx)
+                    .map(|()| Some(format!("Updated audio bus '{bus}'"))),
+                RuntimeHook::AudioSwitchBackend { backend } => {
+                    let (root, prof_en, prof_port) = host
+                        .active_world()
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .find_map(|id| {
+                            if !host.active_world().is_effective_active(id) {
+                                return None;
+                            }
+                            let e = host.active_world().hecs_entity(id)?;
+                            let b = host
+                                .active_world()
+                                .ecs
+                                .get::<&engine_ecs::components::AudioBankComp>(e)
+                                .ok()?;
+                            Some((
+                                b.soundbanks_root.clone(),
+                                b.profiler_enabled,
+                                b.profiler_port,
+                            ))
+                        })
+                        .unwrap_or_else(|| (String::new(), false, 24024));
+                    host.audio.select_backend(backend, &root, prof_en, prof_port);
+                    Ok(Some(format!(
+                        "Audio backend: {}",
+                        host.audio.active_backend.label()
+                    )))
+                }
             };
             match hook_res {
                 Ok(Some(msg)) => hook_status = Some(msg),

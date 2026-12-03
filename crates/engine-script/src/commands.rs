@@ -192,6 +192,87 @@ pub enum ScriptCommand {
     NavStop {
         entity: EntityId,
     },
+    AudioPostEvent {
+        event: String,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+    },
+    AudioStopPlaying {
+        playing_id: u32,
+        transition_ms: i32,
+    },
+    AudioStopAll,
+    AudioSetRtpc {
+        name: String,
+        value: f32,
+        entity: Option<EntityId>,
+    },
+    AudioSetSwitch {
+        group: String,
+        state: String,
+        entity: EntityId,
+    },
+    AudioSetState {
+        group: String,
+        state: String,
+    },
+    AudioPostTrigger {
+        trigger: String,
+        entity: Option<EntityId>,
+    },
+    AudioLoadBank {
+        bank: String,
+    },
+    AudioSetBus {
+        bus: String,
+        volume_db: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        bypass_fx: Option<bool>,
+    },
+}
+
+/// Deferred audio action emitted by Luau `ctx.audio.*` and executed by `EngineHost::audio`.
+#[derive(Clone, Debug)]
+pub enum ScriptAudioAction {
+    PostEvent {
+        event: String,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+    },
+    StopPlaying {
+        playing_id: u32,
+        transition_ms: i32,
+    },
+    StopAll,
+    SetRtpc {
+        name: String,
+        value: f32,
+        entity: Option<EntityId>,
+    },
+    SetSwitch {
+        group: String,
+        state: String,
+        entity: EntityId,
+    },
+    SetState {
+        group: String,
+        state: String,
+    },
+    PostTrigger {
+        trigger: String,
+        entity: Option<EntityId>,
+    },
+    LoadBank {
+        bank: String,
+    },
+    SetBus {
+        bus: String,
+        volume_db: Option<f32>,
+        mute: Option<bool>,
+        solo: Option<bool>,
+        bypass_fx: Option<bool>,
+    },
 }
 
 /// Aggregated side-effects returned by `LuauRuntime::step_tick` for `EngineHost` reconciliation.
@@ -205,5 +286,6 @@ pub struct ScriptStepOutput {
     pub terrain_trails: Vec<([f32; 2], TrailChannel, f32, f32)>,
     pub chem_injects: Vec<([f32; 2], f32, ElementKind, f32)>,
     pub destruct_blasts: Vec<(Option<EntityId>, [f32; 3], f32, f32)>,
+    pub audio_actions: Vec<ScriptAudioAction>,
     pub logs: Vec<ScriptLogEntry>,
 }
