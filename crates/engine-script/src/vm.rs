@@ -5,9 +5,11 @@ use crate::tasks::{
     RunningAbilityTask, TASK_API_BOOTSTRAP_LUAU, TaskWaitCondition, parse_wait_condition,
 };
 use engine_ecs::components::{
-    AbilitySystemComp, Active, EntityId, PixelMaterialComp, ScriptComp, ScriptValue, Transform,
+    AbilitySystemComp, Active, CharacterControllerComp, EntityId, NavAgentComp, PixelMaterialComp,
+    ScriptComp, ScriptValue, Transform,
 };
 use engine_ecs::world::GameWorld;
+use engine_gameplay::{NavGoal, TriggerEvent, TriggerEventKind};
 use engine_gas::{
     AttributeSet, EffectApplyResult, GameplayCueEvent, GameplayEffectDef, GameplayEvent,
     GameplayTag, ModifierMagnitude,
@@ -1560,6 +1562,204 @@ impl LuauRuntime {
         out
     }
 
+    /// Dispatch spatial `TriggerEvent`s (`Enter`, `Stay`, `Exit`) to Luau `ScriptComp` callbacks
+    /// (`on_trigger_enter`, `on_trigger_stay`, `on_trigger_exit`) on BOTH the trigger entity and
+    /// the entering/exiting entity (when present & enabled), flushing all emitted `ScriptCommand`s!
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_trigger_events(
+        &mut self,
+        world: &mut GameWorld,
+        events: &[TriggerEvent],
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        if events.is_empty() {
+            return out;
+        }
+        for ev in events {
+            let trigger_id = EntityId(ev.trigger_id);
+            let other_id = EntityId(ev.other_id);
+            let hook_name = match ev.kind {
+                TriggerEventKind::Enter => "on_trigger_enter",
+                TriggerEventKind::Stay => "on_trigger_stay",
+                TriggerEventKind::Exit => "on_trigger_exit",
+            };
+            let allow_inactive = matches!(ev.kind, TriggerEventKind::Exit);
+
+            // 1. Trigger entity's own ScriptComp: on_trigger_*(ctx, other_id, trigger_id[, stay_dt])
+            let mut targets: Vec<(EntityId, EntityId, u64)> =
+                vec![(trigger_id, other_id, other_id.0)];
+            // 2. Entering/exiting entity's ScriptComp (if distinct): on_trigger_*(ctx, trigger_id, trigger_id[, stay_dt])
+            if other_id != trigger_id {
+                targets.push((other_id, trigger_id, trigger_id.0));
+            }
+
+            for (script_owner, ctx_target, counterparty_u64) in targets {
+                if !allow_inactive && !world.is_effective_active(script_owner) {
+                    continue;
+                }
+                let Some(e) = world.hecs_entity(script_owner) else {
+                    continue;
+                };
+                if world.is_effective_active(script_owner) {
+                    self.ensure_script_initialized(
+                        world,
+                        script_owner,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                    );
+                }
+                let sc_opt = world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone());
+                let Some(sc) = sc_opt else {
+                    continue;
+                };
+                if !sc.enabled || sc.script_path.trim().is_empty() {
+                    continue;
+                }
+                let cmds = self.invoke_trigger_hook(
+                    world,
+                    script_owner,
+                    ctx_target,
+                    &sc.script_path,
+                    hook_name,
+                    &sc.params,
+                    counterparty_u64,
+                    trigger_id.0,
+                    ev.kind,
+                    ev.dt,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                );
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    &mut out,
+                    0,
+                );
+            }
+        }
+        // Drain any GameplayCueEvents emitted during trigger callbacks on the same tick!
+        let cues_batch = std::mem::take(&mut self.pending_cues);
+        if !cues_batch.is_empty() {
+            out.cues.extend(cues_batch.iter().cloned());
+            let handlers = self.cue_handler_modules.clone();
+            for cue in &cues_batch {
+                for mod_name in &handlers {
+                    let cmds = self.invoke_cue_handler(
+                        world,
+                        mod_name,
+                        cue,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                    );
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                        0,
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn invoke_trigger_hook(
+        &mut self,
+        world: &GameWorld,
+        owner: EntityId,
+        target: EntityId,
+        module_path: &str,
+        hook_name: &str,
+        params: &BTreeMap<String, ScriptValue>,
+        counterparty_id: u64,
+        trigger_id: u64,
+        kind: TriggerEventKind,
+        stay_dt: f32,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) -> Vec<ScriptCommand> {
+        let tbl = match self.load_module_table(module_path) {
+            Ok(t) => t,
+            Err(err) => {
+                self.push_log(ScriptLogLevel::Error, module_path, err.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: module_path.to_string(),
+                    message: err,
+                });
+                return Vec::new();
+            }
+        };
+        let Ok(func) = tbl.get::<Function>(hook_name) else {
+            return Vec::new();
+        };
+
+        let mut bridge =
+            FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
+        for (&eid, fl) in &self.active_flashes {
+            bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
+        }
+        self.lua.set_app_data(RefCell::new(bridge));
+
+        let call_res: mlua::Result<()> = (|| {
+            let ctx = build_script_context(
+                &self.lua,
+                owner,
+                Some(target),
+                None,
+                module_path,
+                params,
+                None,
+            )?;
+            self.reset_interrupt_budget();
+            if matches!(kind, TriggerEventKind::Stay) {
+                func.call::<()>((ctx, counterparty_id, trigger_id, stay_dt))?;
+            } else {
+                func.call::<()>((ctx, counterparty_id, trigger_id))?;
+            }
+            Ok(())
+        })();
+
+        let (cmds, logs) = self.take_bridge_outputs();
+        self.record_logs(&logs, out);
+
+        if let Err(err) = call_res {
+            let msg = format!("{module_path}.{hook_name} error: {err}");
+            self.push_log(ScriptLogLevel::Error, module_path, msg.clone());
+            out.logs.push(ScriptLogEntry {
+                level: ScriptLogLevel::Error,
+                source: module_path.to_string(),
+                message: msg,
+            });
+        }
+        cmds
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn flush_commands(
         &mut self,
@@ -2086,6 +2286,94 @@ impl LuauRuntime {
                         out.destruct_blasts.push((entity, pos, radius, power));
                     }
                 }
+                ScriptCommand::CharMove {
+                    entity,
+                    wish_xz,
+                    jump,
+                    sprint,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut cc) = world.ecs.get::<&mut CharacterControllerComp>(e) {
+                            cc.runtime.scripted_wish_xz = wish_xz;
+                            if jump {
+                                cc.runtime.scripted_jump = true;
+                            }
+                            cc.runtime.scripted_sprint = sprint;
+                        }
+                    }
+                }
+                ScriptCommand::CharTeleport { entity, pos } => {
+                    if pos.iter().all(|v| v.is_finite()) {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
+                                tr.pos = pos;
+                                transform_dirty = true;
+                                out.dirty_instances.push(entity);
+                            }
+                            if let Ok(mut cc) = world.ecs.get::<&mut CharacterControllerComp>(e) {
+                                cc.runtime.velocity = [0.0; 3];
+                                cc.runtime.grounded = false;
+                                cc.runtime.coyote_timer = 0.0;
+                                cc.runtime.jump_buffer_timer = 0.0;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::NavSetPoint { entity, pos } => {
+                    if pos.iter().all(|v| v.is_finite()) {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut na) = world.ecs.get::<&mut NavAgentComp>(e) {
+                                na.goal = NavGoal::Point { pos };
+                                na.runtime.repath_timer = 0.0;
+                                na.runtime.last_goal_pos = None;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::NavFollowEntity {
+                    entity,
+                    target,
+                    repath_distance,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut na) = world.ecs.get::<&mut NavAgentComp>(e) {
+                            na.goal = NavGoal::FollowEntity {
+                                target_entity: target.0,
+                                repath_distance,
+                            };
+                            na.runtime.repath_timer = 0.0;
+                            na.runtime.last_goal_pos = None;
+                        }
+                    }
+                }
+                ScriptCommand::NavSetPatrol {
+                    entity,
+                    waypoints,
+                    loop_patrol,
+                    wait_seconds,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut na) = world.ecs.get::<&mut NavAgentComp>(e) {
+                            na.goal = NavGoal::Patrol {
+                                waypoints,
+                                loop_patrol,
+                                wait_seconds,
+                            };
+                            na.runtime.patrol_index = 0;
+                            na.runtime.patrol_wait_timer = 0.0;
+                            na.runtime.repath_timer = 0.0;
+                            na.runtime.last_goal_pos = None;
+                        }
+                    }
+                }
+                ScriptCommand::NavStop { entity } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut na) = world.ecs.get::<&mut NavAgentComp>(e) {
+                            na.goal = NavGoal::Idle;
+                            na.reset_runtime();
+                        }
+                    }
+                }
             }
         }
         if transform_dirty {
@@ -2556,5 +2844,131 @@ mod terrain_bridge_tests {
         assert_eq!(out.destruct_blasts.len(), 1, "NaN destruct blast must be dropped");
         assert_eq!(out.destruct_blasts[0].0, Some(tower_id));
         assert_eq!(out.destruct_blasts[0].1, [1.5, 0.5, -1.0]);
+    }
+
+    #[test]
+    fn luau_gameplay_trigger_callbacks_and_char_nav_api() {
+        use engine_ecs::components::{
+            CharacterControllerComp, NavAgentComp, ScriptComp, Transform, TriggerVolumeComp,
+        };
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_gameplay::{NavGoal, TriggerEvent, TriggerEventKind};
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let hero_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Hero".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            character_controller: Some(CharacterControllerComp::default()),
+            nav_agent: Some(NavAgentComp::default()),
+            ..EntityBlueprint::default()
+        });
+        let trig_id = world.spawn_blueprint(EntityBlueprint {
+            name: "Zone".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            trigger_volume: Some(TriggerVolumeComp::default()),
+            script: Some(ScriptComp {
+                script_path: "inline/trig_zone".into(),
+                enabled: true,
+                params: Default::default(),
+            }),
+            ..EntityBlueprint::default()
+        });
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/trig_zone",
+            r#"
+            return {
+                on_trigger_enter = function(ctx, other_id, trigger_id)
+                    assert(trigger_id == ctx.owner, "trigger_id must equal ctx.owner")
+                    local cs = ctx.char.state(other_id)
+                    assert(cs ~= nil, "ctx.char.state must return table")
+                    local ns = ctx.nav.state(other_id)
+                    assert(ns ~= nil and ns.status == "idle", "ctx.nav.state must return idle")
+                    ctx.char.move(other_id, 1.0, 0.0, true, true)
+                    ctx.nav.set_point(other_id, { 4.0, 0.0, 2.0 })
+                    ctx.log("ENTER:" .. tostring(other_id))
+                end,
+                on_trigger_stay = function(ctx, other_id, trigger_id, stay_dt)
+                    assert(stay_dt > 0.0, "stay_dt must be positive")
+                    ctx.log("STAY:" .. tostring(other_id))
+                end,
+                on_trigger_exit = function(ctx, other_id, trigger_id)
+                    ctx.nav.stop(other_id)
+                    ctx.char.teleport(other_id, { -2.0, 0.0, 0.0 })
+                    ctx.log("EXIT:" .. tostring(other_id))
+                end,
+            }
+            "#,
+        );
+
+        let keys = HashSet::new();
+        let out_enter = rt.dispatch_trigger_events(
+            &mut world,
+            &[TriggerEvent {
+                trigger_id: trig_id.0,
+                other_id: hero_id.0,
+                kind: TriggerEventKind::Enter,
+                dt: 1.0 / 60.0,
+            }],
+            1.0 / 60.0,
+            0.1,
+            &keys,
+            &keys,
+        );
+        assert!(out_enter.logs.iter().all(|l| l.level != ScriptLogLevel::Error));
+        assert!(out_enter.logs.iter().any(|l| l.message == format!("ENTER:{}", hero_id.0)));
+        {
+            let he = world.hecs_entity(hero_id).unwrap();
+            let cc = world.ecs.get::<&CharacterControllerComp>(he).unwrap();
+            assert_eq!(cc.runtime.scripted_wish_xz, [1.0, 0.0]);
+            assert!(cc.runtime.scripted_jump && cc.runtime.scripted_sprint);
+            let na = world.ecs.get::<&NavAgentComp>(he).unwrap();
+            assert!(matches!(na.goal, NavGoal::Point { pos } if pos == [4.0, 0.0, 2.0]));
+        }
+
+        let out_stay = rt.dispatch_trigger_events(
+            &mut world,
+            &[TriggerEvent {
+                trigger_id: trig_id.0,
+                other_id: hero_id.0,
+                kind: TriggerEventKind::Stay,
+                dt: 1.0 / 60.0,
+            }],
+            1.0 / 60.0,
+            0.12,
+            &keys,
+            &keys,
+        );
+        assert!(out_stay.logs.iter().any(|l| l.message == format!("STAY:{}", hero_id.0)));
+
+        let out_exit = rt.dispatch_trigger_events(
+            &mut world,
+            &[TriggerEvent {
+                trigger_id: trig_id.0,
+                other_id: hero_id.0,
+                kind: TriggerEventKind::Exit,
+                dt: 1.0 / 60.0,
+            }],
+            1.0 / 60.0,
+            0.2,
+            &keys,
+            &keys,
+        );
+        assert!(out_exit.logs.iter().any(|l| l.message == format!("EXIT:{}", hero_id.0)));
+        {
+            let he = world.hecs_entity(hero_id).unwrap();
+            let tr = world.ecs.get::<&Transform>(he).unwrap();
+            assert_eq!(tr.pos, [-2.0, 0.0, 0.0]);
+            let na = world.ecs.get::<&NavAgentComp>(he).unwrap();
+            assert!(matches!(na.goal, NavGoal::Idle));
+        }
     }
 }

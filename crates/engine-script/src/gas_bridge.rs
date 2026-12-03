@@ -3,11 +3,16 @@ use engine_anim::{AnimInspectSnapshot, AnimParamValue, BoneMask, LayerBlendMode}
 use engine_chemistry::{ChemSample, ElementKind};
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
-    GlobalTransform, Name, ParticleVolumeComp, PcgWorldComp, PixelMaterialComp, ProceduralAnimComp,
-    ScriptValue, SkeletonComp, Tags, TerrainComp, Transform,
+    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
+    EnvironmentFieldComp, GlobalTransform, Name, NavAgentComp, NavGridComp, ParticleVolumeComp,
+    PcgWorldComp, PixelMaterialComp, ProceduralAnimComp, ScriptValue, SkeletonComp, Tags,
+    TerrainComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gameplay::{
+    CharacterInspectSnapshot, GameplayCollisionWorld, NavAgentInspectSnapshot, NavPathStatus,
+    TriggerInspectSnapshot,
+};
 use engine_gas::{
     DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEffectModifier,
     GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp, StackingPolicy,
@@ -31,6 +36,10 @@ pub struct FrameBridge {
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
     pub destruct_snapshots: HashMap<EntityId, (f32, usize)>,
+    pub char_snapshots: HashMap<EntityId, CharacterInspectSnapshot>,
+    pub nav_agent_snapshots: HashMap<EntityId, NavAgentInspectSnapshot>,
+    pub nav_grids: Vec<(EntityId, NavGridComp)>,
+    pub trigger_snapshots: HashMap<EntityId, TriggerInspectSnapshot>,
     pub pcg_seed: Option<u32>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
@@ -58,6 +67,10 @@ impl FrameBridge {
         let mut terrains = Vec::new();
         let mut chem_fields = Vec::new();
         let mut destruct_snapshots = HashMap::new();
+        let mut char_snapshots = HashMap::new();
+        let mut nav_agent_snapshots = HashMap::new();
+        let mut nav_grids = Vec::new();
+        let mut trigger_snapshots = HashMap::new();
         let mut pcg_seed = None;
 
         for &id in world.entity_ids() {
@@ -90,7 +103,21 @@ impl FrameBridge {
                 let sk = world.ecs.get::<&SkeletonComp>(e).ok().map(|s| (*s).clone());
                 anim_snapshots.insert(id, ap.inspect_snapshot(sk.as_ref()));
             }
+            if let Ok(cc) = world.ecs.get::<&CharacterControllerComp>(e) {
+                char_snapshots.insert(id, cc.inspect_snapshot());
+            }
+            if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
+                nav_agent_snapshots.insert(id, na.inspect_snapshot());
+            }
+            if let Ok(tv) = world.ecs.get::<&TriggerVolumeComp>(e) {
+                trigger_snapshots.insert(id, tv.inspect_snapshot());
+            }
             if world.is_effective_active(id) {
+                if let Ok(ng) = world.ecs.get::<&NavGridComp>(e) {
+                    if ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                        nav_grids.push((id, (*ng).clone()));
+                    }
+                }
                 if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
                     let global = world
                         .ecs
@@ -125,6 +152,10 @@ impl FrameBridge {
             terrains,
             chem_fields,
             destruct_snapshots,
+            char_snapshots,
+            nav_agent_snapshots,
+            nav_grids,
+            trigger_snapshots,
             pcg_seed,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
@@ -1600,6 +1631,214 @@ pub fn build_script_context(
         })?,
     )?;
     ctx.set("pcg", pcg_api)?;
+
+    // ── ctx.char (Kinematic Character Controller API) ──
+    let char_api = lua.create_table()?;
+    char_api.set(
+        "move",
+        lua.create_function(
+            |lua, (eid, dx, dz, jump_opt, sprint_opt): (u64, f32, f32, Option<bool>, Option<bool>)| {
+                let wx = finite_f32(dx, 0.0).clamp(-1.0, 1.0);
+                let wz = finite_f32(dz, 0.0).clamp(-1.0, 1.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::CharMove {
+                        entity: EntityId(eid),
+                        wish_xz: [wx, wz],
+                        jump: jump_opt.unwrap_or(false),
+                        sprint: sprint_opt.unwrap_or(false),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    char_api.set(
+        "teleport",
+        lua.create_function(|lua, (eid, pos_val): (u64, Value)| {
+            let pos = parse_vec3(&pos_val)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.positions.insert(EntityId(eid), pos);
+                br.commands.push(ScriptCommand::CharTeleport {
+                    entity: EntityId(eid),
+                    pos,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    char_api.set(
+        "state",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+            let snap_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().char_snapshots.get(&EntityId(eid)).cloned());
+            let Some(snap) = snap_opt else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("grounded", snap.grounded)?;
+            t.set("vx", snap.velocity[0])?;
+            t.set("vy", snap.velocity[1])?;
+            t.set("vz", snap.velocity[2])?;
+            t.set("speed", snap.horizontal_speed)?;
+            t.set("ground_entity", snap.ground_entity)?;
+            t.set("coyote_timer", snap.coyote_timer)?;
+            t.set("jump_buffer_timer", snap.jump_buffer_timer)?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
+    ctx.set("char", char_api)?;
+
+    // ── ctx.nav (2.5D Layered Navigation & AI Agent API) ──
+    let nav_api = lua.create_table()?;
+    nav_api.set(
+        "set_point",
+        lua.create_function(|lua, (eid, pos_val): (u64, Value)| {
+            let pos = parse_vec3(&pos_val)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::NavSetPoint {
+                    entity: EntityId(eid),
+                    pos,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    nav_api.set(
+        "follow",
+        lua.create_function(|lua, (eid, target_id, repath_opt): (u64, u64, Option<f32>)| {
+            let repath_distance = finite_f32(repath_opt.unwrap_or(0.65), 0.65).clamp(0.1, 20.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::NavFollowEntity {
+                    entity: EntityId(eid),
+                    target: EntityId(target_id),
+                    repath_distance,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    nav_api.set(
+        "set_patrol",
+        lua.create_function(
+            |lua, (eid, wp_tbl, loop_opt, wait_opt): (u64, Table, Option<bool>, Option<f32>)| {
+                let mut waypoints = Vec::new();
+                for item in wp_tbl.sequence_values::<Value>() {
+                    let v = item?;
+                    if let Ok(p) = parse_vec3(&v) {
+                        waypoints.push(p);
+                    }
+                }
+                let wait_seconds = finite_f32(wait_opt.unwrap_or(0.5), 0.5).clamp(0.0, 60.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::NavSetPatrol {
+                        entity: EntityId(eid),
+                        waypoints,
+                        loop_patrol: loop_opt.unwrap_or(true),
+                        wait_seconds,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    nav_api.set(
+        "stop",
+        lua.create_function(|lua, eid: u64| {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::NavStop {
+                    entity: EntityId(eid),
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    nav_api.set(
+        "state",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+            let snap_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().nav_agent_snapshots.get(&EntityId(eid)).cloned());
+            let Some(snap) = snap_opt else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            let status_str = match snap.status {
+                NavPathStatus::Idle => "idle",
+                NavPathStatus::Moving => "moving",
+                NavPathStatus::Arrived => "arrived",
+                NavPathStatus::Unreachable => "unreachable",
+            };
+            t.set("status", status_str)?;
+            t.set("remaining_waypoints", snap.remaining_waypoints)?;
+            t.set("patrol_index", snap.patrol_index)?;
+            t.set("path_len", snap.current_path.len())?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
+    nav_api.set(
+        "find_path",
+        lua.create_function(
+            |lua, (from_val, to_val, avoid_hazards_opt): (Value, Value, Option<bool>)| -> LuaResult<Value> {
+                let from = Vec3::from(parse_vec3(&from_val)?);
+                let to = Vec3::from(parse_vec3(&to_val)?);
+                let avoid_hazards = avoid_hazards_opt.unwrap_or(true);
+                let grid_opt = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().nav_grids.first().map(|(_, ng)| ng.clone()));
+                let Some(ng) = grid_opt else {
+                    return Ok(Value::Nil);
+                };
+                let empty_cw = GameplayCollisionWorld::new();
+                let res = ng.find_path(&empty_cw, from, to, avoid_hazards);
+                if !res.found {
+                    return Ok(Value::Nil);
+                }
+                let out = lua.create_table()?;
+                for (i, wp) in res.waypoints.into_iter().enumerate() {
+                    out.set(i + 1, vec3_to_table(lua, wp)?)?;
+                }
+                Ok(Value::Table(out))
+            },
+        )?,
+    )?;
+    ctx.set("nav", nav_api)?;
+
+    // ── ctx.trigger (Spatial Trigger Volume Query API) ──
+    let trigger_api = lua.create_table()?;
+    trigger_api.set(
+        "overlapping",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
+            let out = lua.create_table()?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                if let Some(snap) = b.borrow().trigger_snapshots.get(&EntityId(eid)) {
+                    for (i, &oid) in snap.overlapping_entities.iter().enumerate() {
+                        out.set(i + 1, oid)?;
+                    }
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+    trigger_api.set(
+        "state",
+        lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+            let snap_opt = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().trigger_snapshots.get(&EntityId(eid)).cloned());
+            let Some(snap) = snap_opt else {
+                return Ok(Value::Nil);
+            };
+            let t = lua.create_table()?;
+            t.set("trigger_count", snap.trigger_count)?;
+            t.set("cooldown_remaining", snap.cooldown_remaining)?;
+            t.set("exhausted", snap.exhausted)?;
+            t.set("overlapping_count", snap.overlapping_entities.len())?;
+            Ok(Value::Table(t))
+        })?,
+    )?;
+    ctx.set("trigger", trigger_api)?;
 
     // ── ctx.input ──
     let input_api = lua.create_table()?;

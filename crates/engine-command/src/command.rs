@@ -8,6 +8,7 @@ use engine_core::render_settings::{
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gameplay::NavGoal;
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_pcg::PcgWorldRecipe;
 use engine_scene::scene_doc::SceneDoc;
@@ -396,6 +397,34 @@ pub enum EngineCommand {
     SpriteExtrudeToDestructible {
         entity: EntityId,
     },
+    NavBake {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        #[serde(default)]
+        edit_persistent: bool,
+    },
+    NavSetGoal {
+        entity: EntityId,
+        goal: NavGoal,
+        #[serde(default)]
+        edit_persistent: bool,
+    },
+    CharMove {
+        entity: EntityId,
+        wish_xz: [f32; 2],
+        #[serde(default)]
+        jump: bool,
+        #[serde(default)]
+        sprint: bool,
+        #[serde(default)]
+        duration: Option<f32>,
+    },
+    CharTeleport {
+        entity: EntityId,
+        pos: [f32; 3],
+        #[serde(default)]
+        edit_persistent: bool,
+    },
     Undo { steps: usize },
     Redo { steps: usize },
     Checkpoint { name: String },
@@ -444,6 +473,25 @@ pub enum EngineQuery {
     },
     DestructInspect {
         entity: EntityId,
+    },
+    NavInspect {
+        #[serde(default)]
+        entity: Option<EntityId>,
+    },
+    NavFindPath {
+        #[serde(default)]
+        entity: Option<EntityId>,
+        from: [f32; 3],
+        to: [f32; 3],
+        #[serde(default = "default_true")]
+        avoid_hazards: bool,
+    },
+    CharInspect {
+        entity: EntityId,
+    },
+    TriggerInspect {
+        #[serde(default)]
+        entity: Option<EntityId>,
     },
     ScriptLogs {
         #[serde(default)]

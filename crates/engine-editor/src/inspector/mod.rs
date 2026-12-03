@@ -7,9 +7,14 @@ use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_destruct::DestructInspectSnapshot;
 use engine_ecs::components::{
-    AbilitySystemComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp, GlobalTransform,
+    AbilitySystemComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
+    EnvironmentFieldComp, GlobalTransform, NavAgentComp, NavGridComp, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
+use engine_gameplay::{
+    CharacterInspectSnapshot, NavAgentInspectSnapshot, NavGridInspectSnapshot,
+    TriggerInspectSnapshot,
+};
 use engine_gas::GasInspectSnapshot;
 use glam::{Mat4, Vec3};
 use std::path::PathBuf;
@@ -35,6 +40,10 @@ pub struct InspectorViewportContext {
     pub anim_snapshot: Option<AnimInspectSnapshot>,
     pub chem_snapshot: Option<ChemistryInspectSnapshot>,
     pub destruct_snapshot: Option<DestructInspectSnapshot>,
+    pub char_snapshot: Option<CharacterInspectSnapshot>,
+    pub trigger_snapshot: Option<TriggerInspectSnapshot>,
+    pub nav_grid_snapshot: Option<NavGridInspectSnapshot>,
+    pub nav_agent_snapshot: Option<NavAgentInspectSnapshot>,
     /// Scene skeleton catalog `(entity_id, name, bone_and_socket_names)` for `BoneSocketInspector`.
     pub skeleton_entities: Vec<(EntityId, String, Vec<String>)>,
     /// Nearest ancestor entity with `SkeletonComp` for the currently selected entity (for `(Auto Ancestor)`).
@@ -54,6 +63,10 @@ impl Default for InspectorViewportContext {
             anim_snapshot: None,
             chem_snapshot: None,
             destruct_snapshot: None,
+            char_snapshot: None,
+            trigger_snapshot: None,
+            nav_grid_snapshot: None,
+            nav_agent_snapshot: None,
             skeleton_entities: Vec::new(),
             ancestor_skeleton_id: None,
         }
@@ -203,6 +216,34 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|dv| dv.inspect_snapshot())
     });
+    let char_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&CharacterControllerComp>(e)
+            .ok()
+            .map(|cc| cc.inspect_snapshot())
+    });
+    let trigger_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&TriggerVolumeComp>(e)
+            .ok()
+            .map(|tv| tv.inspect_snapshot())
+    });
+    let nav_grid_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&NavGridComp>(e)
+            .ok()
+            .map(|ng| ng.inspect_snapshot())
+    });
+    let nav_agent_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+        world
+            .ecs
+            .get::<&NavAgentComp>(e)
+            .ok()
+            .map(|na| na.inspect_snapshot())
+    });
     let mut skeleton_entities = Vec::new();
     for &eid in world.entity_ids() {
         if let Some(e) = world.hecs_entity(eid) {
@@ -249,6 +290,10 @@ pub fn draw_entity_inspector(
         anim_snapshot,
         chem_snapshot,
         destruct_snapshot,
+        char_snapshot,
+        trigger_snapshot,
+        nav_grid_snapshot,
+        nav_agent_snapshot,
         skeleton_entities,
         ancestor_skeleton_id,
     };

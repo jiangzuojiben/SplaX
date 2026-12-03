@@ -640,6 +640,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-gpu",
  "engine-pcg",
@@ -1051,6 +1052,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-pcg",
  "engine-scene",
@@ -1094,6 +1096,7 @@ dependencies = [
  "engine-chemistry",
  "engine-core",
  "engine-destruct",
+ "engine-gameplay",
  "engine-gas",
  "engine-pcg",
  "engine-splat",
@@ -1119,6 +1122,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-gpu",
  "engine-pcg",
@@ -1133,6 +1137,22 @@ dependencies = [
  "log",
  "rfd",
  "wgpu",
+]
+
+[[package]]
+name = "engine-gameplay"
+version = "0.2.0"
+dependencies = [
+ "engine-chemistry",
+ "engine-core",
+ "engine-destruct",
+ "engine-splat",
+ "engine-terrain",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1222,6 +1242,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-gpu",
  "engine-pcg",
@@ -1250,6 +1271,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-pcg",
  "engine-splat",
@@ -1270,6 +1292,7 @@ dependencies = [
  "engine-core",
  "engine-destruct",
  "engine-ecs",
+ "engine-gameplay",
  "engine-gas",
  "engine-pcg",
  "engine-terrain",

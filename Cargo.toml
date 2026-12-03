@@ -9,6 +9,7 @@ members = [
     "crates/engine-anim",
     "crates/engine-gas",
     "crates/engine-destruct",
+    "crates/engine-gameplay",
     "crates/engine-ecs",
     "crates/engine-scene",
     "crates/engine-assets",
@@ -76,6 +77,7 @@ engine-chemistry = { path = "crates/engine-chemistry" }
 engine-anim = { path = "crates/engine-anim" }
 engine-gas = { path = "crates/engine-gas" }
 engine-destruct = { path = "crates/engine-destruct" }
+engine-gameplay = { path = "crates/engine-gameplay" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
 engine-assets = { path = "crates/engine-assets" }

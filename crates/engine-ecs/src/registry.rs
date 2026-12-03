@@ -33,6 +33,10 @@ pub enum ComponentKind {
     DestructibleVoxel,
     SplatPaintLayer,
     SpriteExtrude,
+    CharacterController,
+    TriggerVolume,
+    NavGrid,
+    NavAgent,
 }
 
 /// Static metadata describing a registered ECS component for Inspector, CLI schema, and Serialization.
@@ -76,6 +80,10 @@ pub enum ComponentData {
     DestructibleVoxel(DestructibleVoxelComp),
     SplatPaintLayer(SplatPaintLayerComp),
     SpriteExtrude(SpriteExtrudeComp),
+    CharacterController(CharacterControllerComp),
+    TriggerVolume(TriggerVolumeComp),
+    NavGrid(NavGridComp),
+    NavAgent(NavAgentComp),
 }
 
 impl ComponentData {
@@ -107,6 +115,10 @@ impl ComponentData {
             ComponentData::DestructibleVoxel(_) => ComponentKind::DestructibleVoxel,
             ComponentData::SplatPaintLayer(_) => ComponentKind::SplatPaintLayer,
             ComponentData::SpriteExtrude(_) => ComponentKind::SpriteExtrude,
+            ComponentData::CharacterController(_) => ComponentKind::CharacterController,
+            ComponentData::TriggerVolume(_) => ComponentKind::TriggerVolume,
+            ComponentData::NavGrid(_) => ComponentKind::NavGrid,
+            ComponentData::NavAgent(_) => ComponentKind::NavAgent,
         }
     }
 
@@ -156,6 +168,14 @@ impl ComponentData {
             ComponentKind::SpriteExtrude => {
                 ComponentData::SpriteExtrude(SpriteExtrudeComp::default())
             }
+            ComponentKind::CharacterController => {
+                ComponentData::CharacterController(CharacterControllerComp::default())
+            }
+            ComponentKind::TriggerVolume => {
+                ComponentData::TriggerVolume(TriggerVolumeComp::default())
+            }
+            ComponentKind::NavGrid => ComponentData::NavGrid(NavGridComp::default()),
+            ComponentKind::NavAgent => ComponentData::NavAgent(NavAgentComp::default()),
         }
     }
 }
@@ -345,6 +365,34 @@ pub const COMPONENT_REGISTRY: &[ComponentMeta] = &[
         icon: "🗡",
         triggers_asset_rebuild: true,
     },
+    ComponentMeta {
+        kind: ComponentKind::CharacterController,
+        type_id: "character_controller",
+        display_name: "Character Controller",
+        icon: "🏃",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::TriggerVolume,
+        type_id: "trigger_volume",
+        display_name: "Trigger Volume",
+        icon: "⚡",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::NavGrid,
+        type_id: "nav_grid",
+        display_name: "2.5D NavGrid",
+        icon: "🧭",
+        triggers_asset_rebuild: false,
+    },
+    ComponentMeta {
+        kind: ComponentKind::NavAgent,
+        type_id: "nav_agent",
+        display_name: "Nav Agent",
+        icon: "🤖",
+        triggers_asset_rebuild: false,
+    },
 ];
 
 pub fn component_meta(kind: ComponentKind) -> &'static ComponentMeta {
@@ -436,6 +484,18 @@ impl EntityBlueprint {
         if let Some(ref c) = self.sprite_extrude {
             out.push(ComponentData::SpriteExtrude(c.clone()));
         }
+        if let Some(ref c) = self.character_controller {
+            out.push(ComponentData::CharacterController(c.clone()));
+        }
+        if let Some(ref c) = self.trigger_volume {
+            out.push(ComponentData::TriggerVolume(c.clone()));
+        }
+        if let Some(ref c) = self.nav_grid {
+            out.push(ComponentData::NavGrid(c.clone()));
+        }
+        if let Some(ref c) = self.nav_agent {
+            out.push(ComponentData::NavAgent(c.clone()));
+        }
         out
     }
 
@@ -469,6 +529,10 @@ impl EntityBlueprint {
                 ComponentData::DestructibleVoxel(v) => self.destructible_voxel = Some(v),
                 ComponentData::SplatPaintLayer(v) => self.splat_paint_layer = Some(v),
                 ComponentData::SpriteExtrude(v) => self.sprite_extrude = Some(v),
+                ComponentData::CharacterController(v) => self.character_controller = Some(v),
+                ComponentData::TriggerVolume(v) => self.trigger_volume = Some(v),
+                ComponentData::NavGrid(v) => self.nav_grid = Some(v),
+                ComponentData::NavAgent(v) => self.nav_agent = Some(v),
             }
         }
     }
@@ -505,6 +569,10 @@ impl EntityPatch {
             ComponentData::DestructibleVoxel(v) => p.destructible_voxel = Some(Some(v)),
             ComponentData::SplatPaintLayer(v) => p.splat_paint_layer = Some(Some(v)),
             ComponentData::SpriteExtrude(v) => p.sprite_extrude = Some(Some(v)),
+            ComponentData::CharacterController(v) => p.character_controller = Some(Some(v)),
+            ComponentData::TriggerVolume(v) => p.trigger_volume = Some(Some(v)),
+            ComponentData::NavGrid(v) => p.nav_grid = Some(Some(v)),
+            ComponentData::NavAgent(v) => p.nav_agent = Some(Some(v)),
         }
         p
     }
@@ -539,6 +607,10 @@ impl EntityPatch {
             ComponentKind::DestructibleVoxel => p.destructible_voxel = Some(None),
             ComponentKind::SplatPaintLayer => p.splat_paint_layer = Some(None),
             ComponentKind::SpriteExtrude => p.sprite_extrude = Some(None),
+            ComponentKind::CharacterController => p.character_controller = Some(None),
+            ComponentKind::TriggerVolume => p.trigger_volume = Some(None),
+            ComponentKind::NavGrid => p.nav_grid = Some(None),
+            ComponentKind::NavAgent => p.nav_agent = Some(None),
         }
         p
     }

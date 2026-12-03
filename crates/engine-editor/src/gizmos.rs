@@ -2,11 +2,13 @@ use engine_anim::SkeletonComp;
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent, ParticleVolumeComp,
-    ProceduralSdfComp, SpriteExtrudeComp, Transform,
+    CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp, DirectionalLightComp,
+    EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind,
+    NavAgentComp, NavGridComp, Parent, ParticleVolumeComp, ProceduralSdfComp, SpriteExtrudeComp,
+    Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
+use engine_gameplay::{NavGoal, TriggerShape};
 use engine_splat::sdf::{CsgOp, bounds_with_modifiers};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
@@ -234,6 +236,34 @@ impl GizmoSystem {
                         is_sel,
                         active,
                     );
+                }
+            }
+
+            // CharacterControllerComp: green capsule rings + vertical ribs + foot ring + forward yaw arrow
+            if let Ok(kcc) = world.ecs.get::<&CharacterControllerComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_character_controller_gizmo(&painter, &proj, global, &kcc, is_sel, active);
+                }
+            }
+
+            // TriggerVolumeComp: cyan/amber wireframe shape (pulses bright emerald when overlapping in Play!)
+            if let Ok(tv) = world.ecs.get::<&TriggerVolumeComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_trigger_volume_gizmo(&painter, &proj, global, &tv, is_sel, active);
+                }
+            }
+
+            // NavGridComp: walkable bounds + baked span markers (hazard-colored) + OffMeshLink jump arcs
+            if let Ok(ng) = world.ecs.get::<&NavGridComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_nav_grid_gizmo(&painter, &proj, &ng, is_sel, active);
+                }
+            }
+
+            // NavAgentComp: live A* path polyline + Patrol waypoint circuit / Point goal marker
+            if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_nav_agent_gizmo(&painter, &proj, world_pos, &na, is_sel, active);
                 }
             }
         }
@@ -969,6 +999,357 @@ fn draw_skeleton_gizmo(
                 painter.circle_stroke(p2, 3.5, egui::Stroke::new(1.1, ik_col));
             }
         }
+    }
+}
+
+fn draw_character_controller_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    cc: &CharacterControllerComp,
+    selected: bool,
+    active: bool,
+) {
+    let foot = global.transform_point3(Vec3::ZERO);
+    if !foot.is_finite() {
+        return;
+    }
+    let r = if cc.radius.is_finite() {
+        cc.radius.clamp(0.08, 4.0)
+    } else {
+        0.32
+    };
+    let h = if cc.height.is_finite() {
+        cc.height.clamp(r * 2.0, 10.0)
+    } else {
+        (r * 2.0).max(1.35)
+    };
+    let alpha = if !active || !cc.enabled {
+        70
+    } else if selected {
+        245
+    } else {
+        165
+    };
+    let col = if cc.runtime.step_count > 0 && !cc.runtime.grounded {
+        egui::Color32::from_rgba_unmultiplied(255, 195, 72, alpha)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(88, 242, 138, alpha)
+    };
+    let stroke = egui::Stroke::new(if selected { 1.7 } else { 1.15 }, col);
+
+    let segs = 16usize;
+    let draw_ring = |y_off: f32, rad: f32| {
+        let mut prev: Option<Vec3> = None;
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let p = foot + Vec3::new(rad * a.cos(), y_off, rad * a.sin());
+            if let Some(p0) = prev {
+                proj.line(painter, p0, p, stroke);
+            }
+            prev = Some(p);
+        }
+    };
+    // Foot ground ring + lower hemisphere equator + upper hemisphere equator
+    draw_ring(0.02, r * 0.85);
+    draw_ring(r, r);
+    draw_ring((h - r).max(r), r);
+    // 4 vertical capsule ribs
+    for i in 0..4 {
+        let a = (i as f32) * std::f32::consts::FRAC_PI_2;
+        let off = Vec3::new(r * a.cos(), 0.0, r * a.sin());
+        proj.line(
+            painter,
+            foot + off + Vec3::Y * r,
+            foot + off + Vec3::Y * (h - r).max(r),
+            stroke,
+        );
+    }
+    // Facing yaw arrow along local +Z
+    let mut fwd = global.transform_vector3(Vec3::Z);
+    fwd.y = 0.0;
+    let fwd = if fwd.length_squared() > 1e-4 {
+        fwd.normalize()
+    } else {
+        Vec3::Z
+    };
+    proj.arrow(
+        painter,
+        foot + Vec3::Y * (h * 0.5),
+        foot + Vec3::Y * (h * 0.5) + fwd * (r + 0.55),
+        col,
+        if selected { 1.9 } else { 1.2 },
+    );
+}
+
+fn draw_trigger_volume_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    tv: &TriggerVolumeComp,
+    selected: bool,
+    active: bool,
+) {
+    let triggered = !tv.runtime.overlapping.is_empty();
+    let alpha = if !active || !tv.enabled {
+        65
+    } else if triggered {
+        255
+    } else if selected {
+        235
+    } else {
+        155
+    };
+    let col = if triggered {
+        egui::Color32::from_rgba_unmultiplied(92, 255, 162, alpha)
+    } else if selected {
+        egui::Color32::from_rgba_unmultiplied(78, 228, 255, alpha)
+    } else {
+        egui::Color32::from_rgba_unmultiplied(250, 186, 68, alpha)
+    };
+    let width = if triggered || selected { 1.75 } else { 1.1 };
+    let stroke = egui::Stroke::new(width, col);
+
+    let draw_local_ring = |y: f32, rad: f32, axis_mode: u8| {
+        let segs = 20usize;
+        let mut prev: Option<Vec3> = None;
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+            let lp = match axis_mode {
+                0 => Vec3::new(rad * a.cos(), y, rad * a.sin()), // XZ
+                1 => Vec3::new(rad * a.cos(), rad * a.sin(), 0.0), // XY
+                _ => Vec3::new(0.0, rad * a.sin(), rad * a.cos()), // YZ
+            };
+            let wp = global.transform_point3(lp);
+            if let Some(p0) = prev {
+                proj.line(painter, p0, wp, stroke);
+            }
+            prev = Some(wp);
+        }
+    };
+
+    let draw_local_arc = |y_center: f32, rad: f32, plane: u8, top_half: bool| {
+        let segs = 10usize;
+        let mut prev: Option<Vec3> = None;
+        let sign = if top_half { 1.0 } else { -1.0 };
+        for i in 0..=segs {
+            let a = (i as f32 / segs as f32) * std::f32::consts::PI;
+            let c = rad * a.cos();
+            let s = sign * rad * a.sin();
+            let lp = if plane == 0 {
+                Vec3::new(c, y_center + s, 0.0)
+            } else {
+                Vec3::new(0.0, y_center + s, c)
+            };
+            let wp = global.transform_point3(lp);
+            if let Some(p0) = prev {
+                proj.line(painter, p0, wp, stroke);
+            }
+            prev = Some(wp);
+        }
+    };
+
+    let safe_dim = |v: f32, def: f32, lo: f32, hi: f32| {
+        if v.is_finite() {
+            v.clamp(lo, hi)
+        } else {
+            def
+        }
+    };
+
+    match tv.shape {
+        TriggerShape::Box { .. } => {
+            draw_obb_wireframe(painter, proj, global, tv.shape.local_half_extents(), col, width);
+        }
+        TriggerShape::Sphere { radius } => {
+            let r = safe_dim(radius, 1.0, 0.05, 50.0);
+            draw_local_ring(0.0, r, 0);
+            draw_local_ring(0.0, r, 1);
+            draw_local_ring(0.0, r, 2);
+        }
+        TriggerShape::Cylinder {
+            radius,
+            half_height,
+        } => {
+            let r = safe_dim(radius, 0.8, 0.05, 50.0);
+            let hh = safe_dim(half_height, 0.8, 0.05, 50.0);
+            draw_local_ring(-hh, r, 0);
+            draw_local_ring(hh, r, 0);
+            for i in 0..4 {
+                let a = (i as f32) * std::f32::consts::FRAC_PI_2;
+                let p0 = global.transform_point3(Vec3::new(r * a.cos(), -hh, r * a.sin()));
+                let p1 = global.transform_point3(Vec3::new(r * a.cos(), hh, r * a.sin()));
+                proj.line(painter, p0, p1, stroke);
+            }
+        }
+        TriggerShape::Capsule {
+            radius,
+            half_height,
+        } => {
+            let r = safe_dim(radius, 0.6, 0.05, 50.0);
+            let hh = safe_dim(half_height, 0.8, 0.0, 50.0);
+            draw_local_ring(-hh, r, 0);
+            if hh > 1e-3 {
+                draw_local_ring(hh, r, 0);
+                for i in 0..4 {
+                    let a = (i as f32) * std::f32::consts::FRAC_PI_2;
+                    let p0 = global.transform_point3(Vec3::new(r * a.cos(), -hh, r * a.sin()));
+                    let p1 = global.transform_point3(Vec3::new(r * a.cos(), hh, r * a.sin()));
+                    proj.line(painter, p0, p1, stroke);
+                }
+            }
+            // Hemispherical top & bottom end-caps (`±(hh + r)` — renders a clean sphere when hh == 0!)
+            draw_local_arc(hh, r, 0, true);
+            draw_local_arc(hh, r, 1, true);
+            draw_local_arc(-hh, r, 0, false);
+            draw_local_arc(-hh, r, 1, false);
+        }
+    }
+}
+
+fn draw_nav_grid_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    ng: &NavGridComp,
+    selected: bool,
+    active: bool,
+) {
+    let alpha = if !active || !ng.enabled {
+        55
+    } else if selected {
+        220
+    } else {
+        110
+    };
+    let bounds_col = egui::Color32::from_rgba_unmultiplied(72, 212, 245, alpha);
+    let b_stroke = egui::Stroke::new(if selected { 1.5 } else { 0.9 }, bounds_col);
+    if ng.bounds_min.iter().all(|v| v.is_finite()) && ng.bounds_max.iter().all(|v| v.is_finite()) {
+        let x0 = ng.bounds_min[0].min(ng.bounds_max[0]);
+        let x1 = ng.bounds_min[0].max(ng.bounds_max[0]);
+        let z0 = ng.bounds_min[1].min(ng.bounds_max[1]);
+        let z1 = ng.bounds_min[1].max(ng.bounds_max[1]);
+        let corners = [
+            Vec3::new(x0, 0.04, z0),
+            Vec3::new(x1, 0.04, z0),
+            Vec3::new(x1, 0.04, z1),
+            Vec3::new(x0, 0.04, z1),
+        ];
+        for i in 0..4 {
+            proj.line(painter, corners[i], corners[(i + 1) % 4], b_stroke);
+        }
+    }
+
+    // Subsampled walkable span dots when baked (capped at ~400 dots so Viewport stays 60fps!)
+    let w = ng.runtime.width;
+    let d = ng.runtime.depth;
+    if w > 0 && d > 0 && (selected || ng.runtime.walkable_span_count > 0) {
+        let total = w.saturating_mul(d);
+        let stride = (((total as f32) / 360.0).sqrt().ceil() as usize).max(1);
+        let dot_r = if selected { 2.1 } else { 1.4 };
+        for gz in (0..d).step_by(stride) {
+            for gx in (0..w).step_by(stride) {
+                let Some(cell) = ng.runtime.cells.get(gz * w + gx) else {
+                    continue;
+                };
+                if cell.spans.is_empty() {
+                    continue;
+                }
+                let [wx, wz] = ng.runtime.cell_center_xz(gx, gz);
+                for sp in &cell.spans {
+                    if let Some(p2) = proj.project(Vec3::new(wx, sp.y + 0.03, wz)) {
+                        let col = if sp.hazard_cost > 3.0 {
+                            egui::Color32::from_rgba_unmultiplied(255, 92, 62, alpha)
+                        } else if sp.hazard_cost > 1.3 {
+                            egui::Color32::from_rgba_unmultiplied(252, 190, 64, alpha)
+                        } else {
+                            egui::Color32::from_rgba_unmultiplied(72, 232, 180, alpha)
+                        };
+                        painter.circle_filled(p2, dot_r, col);
+                    }
+                }
+            }
+        }
+    }
+
+    // OffMeshLink jump arcs (golden parabola)
+    let link_col = egui::Color32::from_rgba_unmultiplied(255, 214, 74, if selected { 245 } else { 165 });
+    let link_stroke = egui::Stroke::new(if selected { 1.8 } else { 1.2 }, link_col);
+    for link in &ng.off_mesh_links {
+        let a = Vec3::from(link.start);
+        let b = Vec3::from(link.end);
+        let mut prev = a;
+        for step in 1..=8 {
+            let t = step as f32 / 8.0;
+            let arc = 4.0 * t * (1.0 - t) * 0.65;
+            let cur = a.lerp(b, t) + Vec3::Y * arc;
+            proj.line(painter, prev, cur, link_stroke);
+            prev = cur;
+        }
+    }
+}
+
+fn draw_nav_agent_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    world_pos: Vec3,
+    na: &NavAgentComp,
+    selected: bool,
+    active: bool,
+) {
+    let alpha = if !active || !na.enabled {
+        60
+    } else if selected {
+        245
+    } else {
+        165
+    };
+
+    // 1. Live A* path polyline (bright cyan)
+    if !na.runtime.current_path.is_empty() {
+        let path_col = egui::Color32::from_rgba_unmultiplied(52, 240, 255, alpha);
+        let stroke = egui::Stroke::new(if selected { 2.2 } else { 1.4 }, path_col);
+        let mut prev = world_pos + Vec3::Y * 0.14;
+        for wp in na.runtime.current_path.iter().skip(na.runtime.waypoint_idx) {
+            let p = Vec3::from(*wp) + Vec3::Y * 0.14;
+            proj.line(painter, prev, p, stroke);
+            if let Some(p2) = proj.project(p) {
+                painter.circle_filled(p2, 2.6, path_col);
+            }
+            prev = p;
+        }
+    }
+
+    // 2. Authored Patrol circuit or Point goal pin
+    match &na.goal {
+        NavGoal::Patrol {
+            waypoints,
+            loop_patrol,
+            ..
+        } if !waypoints.is_empty() => {
+            let patrol_col = egui::Color32::from_rgba_unmultiplied(238, 122, 255, alpha);
+            let pstroke = egui::Stroke::new(if selected { 1.6 } else { 1.0 }, patrol_col);
+            for i in 0..waypoints.len() {
+                let a = Vec3::from(waypoints[i]) + Vec3::Y * 0.10;
+                if let Some(p2) = proj.project(a) {
+                    painter.circle_stroke(p2, 4.0, pstroke);
+                }
+                if i + 1 < waypoints.len() {
+                    let b = Vec3::from(waypoints[i + 1]) + Vec3::Y * 0.10;
+                    proj.line(painter, a, b, pstroke);
+                } else if *loop_patrol && waypoints.len() > 2 {
+                    let b = Vec3::from(waypoints[0]) + Vec3::Y * 0.10;
+                    proj.line(painter, a, b, pstroke);
+                }
+            }
+        }
+        NavGoal::Point { pos } => {
+            let goal_col = egui::Color32::from_rgba_unmultiplied(255, 224, 72, alpha);
+            let p = Vec3::from(*pos) + Vec3::Y * 0.12;
+            if let Some(p2) = proj.project(p) {
+                painter.circle_stroke(p2, 5.0, egui::Stroke::new(1.5, goal_col));
+            }
+        }
+        _ => {}
     }
 }
 

@@ -94,6 +94,14 @@ pub struct EntityBlueprint {
     pub splat_paint_layer: Option<SplatPaintLayerComp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sprite_extrude: Option<SpriteExtrudeComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub character_controller: Option<CharacterControllerComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_volume: Option<TriggerVolumeComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_grid: Option<NavGridComp>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nav_agent: Option<NavAgentComp>,
     /// Optional dynamic tagged component list (merged automatically on spawn so scenes can use
     /// either concise tagged `components: [...]` or flat typed fields interchangeably).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -135,6 +143,10 @@ impl Default for EntityBlueprint {
             destructible_voxel: None,
             splat_paint_layer: None,
             sprite_extrude: None,
+            character_controller: None,
+            trigger_volume: None,
+            nav_grid: None,
+            nav_agent: None,
             components: Vec::new(),
         }
     }
@@ -174,6 +186,10 @@ pub struct EntityPatch {
     pub destructible_voxel: Option<Option<DestructibleVoxelComp>>,
     pub splat_paint_layer: Option<Option<SplatPaintLayerComp>>,
     pub sprite_extrude: Option<Option<SpriteExtrudeComp>>,
+    pub character_controller: Option<Option<CharacterControllerComp>>,
+    pub trigger_volume: Option<Option<TriggerVolumeComp>>,
+    pub nav_grid: Option<Option<NavGridComp>>,
+    pub nav_agent: Option<Option<NavAgentComp>>,
 }
 
 /// Lightweight structured summary returned by `query entities` and `scene inspect`.
@@ -344,6 +360,18 @@ impl GameWorld {
         if let Some(se) = bp.sprite_extrude {
             let _ = self.ecs.insert_one(e, se);
         }
+        if let Some(cc) = bp.character_controller {
+            let _ = self.ecs.insert_one(e, cc);
+        }
+        if let Some(tv) = bp.trigger_volume {
+            let _ = self.ecs.insert_one(e, tv);
+        }
+        if let Some(ng) = bp.nav_grid {
+            let _ = self.ecs.insert_one(e, ng);
+        }
+        if let Some(na) = bp.nav_agent {
+            let _ = self.ecs.insert_one(e, na);
+        }
 
         self.id_to_entity.insert(id, e);
         self.order.push(id);
@@ -460,6 +488,34 @@ impl GameWorld {
         apply_opt_comp(&mut self.ecs, e, patch_vox);
         apply_opt_comp(&mut self.ecs, e, patch.splat_paint_layer);
         apply_opt_comp(&mut self.ecs, e, patch.sprite_extrude);
+        let patch_kcc = patch.character_controller.map(|opt| {
+            opt.map(|mut c| {
+                c.reset_runtime();
+                c
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_kcc);
+        let patch_trig = patch.trigger_volume.map(|opt| {
+            opt.map(|mut t| {
+                t.reset_runtime();
+                t
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_trig);
+        let patch_nav_grid = patch.nav_grid.map(|opt| {
+            opt.map(|mut g| {
+                g.reset_runtime();
+                g
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_nav_grid);
+        let patch_nav_agent = patch.nav_agent.map(|opt| {
+            opt.map(|mut a| {
+                a.reset_runtime();
+                a
+            })
+        });
+        apply_opt_comp(&mut self.ecs, e, patch_nav_agent);
 
         self.rebuild_children_and_transforms();
         Ok(before)
@@ -522,6 +578,26 @@ impl GameWorld {
             .get::<&SpriteExtrudeComp>(e)
             .ok()
             .map(|c| (*c).clone());
+        let character_controller = self
+            .ecs
+            .get::<&CharacterControllerComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let trigger_volume = self
+            .ecs
+            .get::<&TriggerVolumeComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let nav_grid = self
+            .ecs
+            .get::<&NavGridComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
+        let nav_agent = self
+            .ecs
+            .get::<&NavAgentComp>(e)
+            .ok()
+            .map(|c| (*c).clone());
 
         Some(EntityBlueprint {
             id: Some(id),
@@ -556,6 +632,10 @@ impl GameWorld {
             destructible_voxel,
             splat_paint_layer,
             sprite_extrude,
+            character_controller,
+            trigger_volume,
+            nav_grid,
+            nav_agent,
             components: Vec::new(),
         })
     }
@@ -645,6 +725,18 @@ impl GameWorld {
             }
             if let Some(ref mut dv) = bp.destructible_voxel {
                 dv.reset_runtime_state();
+            }
+            if let Some(ref mut cc) = bp.character_controller {
+                cc.reset_runtime();
+            }
+            if let Some(ref mut tv) = bp.trigger_volume {
+                tv.reset_runtime();
+            }
+            if let Some(ref mut ng) = bp.nav_grid {
+                ng.reset_runtime();
+            }
+            if let Some(ref mut na) = bp.nav_agent {
+                na.reset_runtime();
             }
             cloned.spawn_blueprint_deferred(bp);
         }
@@ -740,6 +832,18 @@ impl GameWorld {
         }
         if bp.sprite_extrude.is_some() {
             components.push("SpriteExtrude".to_string());
+        }
+        if bp.character_controller.is_some() {
+            components.push("CharacterController".to_string());
+        }
+        if bp.trigger_volume.is_some() {
+            components.push("TriggerVolume".to_string());
+        }
+        if bp.nav_grid.is_some() {
+            components.push("NavGrid".to_string());
+        }
+        if bp.nav_agent.is_some() {
+            components.push("NavAgent".to_string());
         }
         let kind_id = bp.material.as_ref().map(|m| m.outline_group_id);
         let active_in_hierarchy = self.is_effective_active(id);
@@ -936,7 +1040,7 @@ mod tests {
     fn dynamic_component_registry_and_tagged_components_roundtrip() {
         use crate::registry::{COMPONENT_REGISTRY, ComponentData, ComponentKind, component_meta};
 
-        assert_eq!(COMPONENT_REGISTRY.len(), 26);
+        assert_eq!(COMPONENT_REGISTRY.len(), 30);
         for meta in COMPONENT_REGISTRY {
             let def = ComponentData::default_for(meta.kind);
             assert_eq!(def.kind(), meta.kind);
@@ -1225,5 +1329,59 @@ mod tests {
         assert_eq!(patched.pcg_world.unwrap().last_compiled_hash, 0);
         assert!(patched.environment_field.unwrap().runtime_grid.is_none());
         assert!(patched.destructible_voxel.unwrap().cached_volume.is_none());
+    }
+
+    #[test]
+    fn gameplay_components_snapshot_isolation_and_patch_reset() {
+        let mut edit_world = GameWorld::default();
+        let id = edit_world.spawn_blueprint(EntityBlueprint {
+            name: "GameplayActor".into(),
+            character_controller: Some(CharacterControllerComp::default()),
+            trigger_volume: Some(TriggerVolumeComp::default()),
+            nav_grid: Some(NavGridComp::default()),
+            nav_agent: Some(NavAgentComp::default()),
+            ..Default::default()
+        });
+        let summary = edit_world.entity_summary(id).unwrap();
+        for name in ["CharacterController", "TriggerVolume", "NavGrid", "NavAgent"] {
+            assert!(summary.components.contains(&name.to_string()));
+        }
+
+        // Dirty transient runtime states on edit_world
+        {
+            let e = edit_world.hecs_entity(id).unwrap();
+            edit_world.ecs.get::<&mut CharacterControllerComp>(e).unwrap().runtime.grounded = true;
+            edit_world.ecs.get::<&mut TriggerVolumeComp>(e).unwrap().runtime.overlapping.insert(99);
+            edit_world.ecs.get::<&mut NavGridComp>(e).unwrap().runtime.generation = 42;
+            edit_world.ecs.get::<&mut NavAgentComp>(e).unwrap().runtime.patrol_index = 3;
+        }
+
+        // clone_snapshot MUST clear all transient runtime states cleanly
+        let snap = edit_world.clone_snapshot();
+        let sbp = snap.export_blueprint(id).unwrap();
+        assert!(!sbp.character_controller.unwrap().runtime.grounded);
+        assert!(sbp.trigger_volume.unwrap().runtime.overlapping.is_empty());
+        assert_eq!(sbp.nav_grid.unwrap().runtime.generation, 0);
+        assert_eq!(sbp.nav_agent.unwrap().runtime.patrol_index, 0);
+
+        // patch_entity MUST also clear stale transient runtime states
+        let bp_dirty = edit_world.export_blueprint(id).unwrap();
+        edit_world
+            .patch_entity(
+                id,
+                EntityPatch {
+                    character_controller: Some(bp_dirty.character_controller),
+                    trigger_volume: Some(bp_dirty.trigger_volume),
+                    nav_grid: Some(bp_dirty.nav_grid),
+                    nav_agent: Some(bp_dirty.nav_agent),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let patched = edit_world.export_blueprint(id).unwrap();
+        assert!(!patched.character_controller.unwrap().runtime.grounded);
+        assert!(patched.trigger_volume.unwrap().runtime.overlapping.is_empty());
+        assert_eq!(patched.nav_grid.unwrap().runtime.generation, 0);
+        assert_eq!(patched.nav_agent.unwrap().runtime.patrol_index, 0);
     }
 }

@@ -1597,6 +1597,72 @@ impl StudioTabViewer<'_> {
                     None,
                 ));
             }
+            if ui
+                .button("+ Character")
+                .on_hover_text("Spawn a Kinematic Character Controller (KCC) capsule entity")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("Character_{id_hint}"),
+                            tags: vec!["player".into(), "character".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.2, 0.0],
+                                ..Default::default()
+                            },
+                            character_controller: Some(
+                                engine_ecs::components::CharacterControllerComp::default(),
+                            ),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("+ Trigger")
+                .on_hover_text("Spawn a pure Luau-callback spatial TriggerVolumeComp sensor")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("TriggerZone_{id_hint}"),
+                            tags: vec!["trigger".into()],
+                            transform: Transform {
+                                pos: [0.0, 0.5, 0.0],
+                                ..Default::default()
+                            },
+                            trigger_volume: Some(
+                                engine_ecs::components::TriggerVolumeComp::default(),
+                            ),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+            if ui
+                .button("+ NavGrid")
+                .on_hover_text("Spawn a 2.5D layered dynamic NavGridComp pathfinding volume")
+                .clicked()
+            {
+                let id_hint = self.host.state.world.entity_count() as u16 + 1;
+                self.out.commands.push((
+                    EngineCommand::SpawnEntity {
+                        blueprint: EntityBlueprint {
+                            name: format!("NavGrid_{id_hint}"),
+                            tags: vec!["nav".into(), "navgrid".into()],
+                            nav_grid: Some(engine_ecs::components::NavGridComp::default()),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
             });
         });
 
@@ -1725,6 +1791,7 @@ impl StudioTabViewer<'_> {
                 ("Terrain Valley", "terrain_valley"),
                 ("+ Living World", "living_world"),
                 ("🎨 Authoring", "authoring_showcase"),
+                ("🎮 Gameplay", "gameplay_arena"),
             ] {
                 if ui.small_button(label).clicked() {
                     self.out.commands.push((
@@ -2770,6 +2837,14 @@ fn component_badges(comps: &[String]) -> String {
             out.push_str("🎨 ");
         } else if c == "SpriteExtrude" {
             out.push_str("🖼 ");
+        } else if c == "CharacterController" {
+            out.push_str("🏃 ");
+        } else if c == "TriggerVolume" {
+            out.push_str("🎯 ");
+        } else if c == "NavGrid" {
+            out.push_str("🧭 ");
+        } else if c == "NavAgent" {
+            out.push_str("🤖 ");
         }
     }
     out.trim_end().to_string()
@@ -2788,6 +2863,10 @@ mod tests {
             "DestructibleVoxel".to_string(),
             "SplatPaintLayer".to_string(),
             "SpriteExtrude".to_string(),
+            "CharacterController".to_string(),
+            "TriggerVolume".to_string(),
+            "NavGrid".to_string(),
+            "NavAgent".to_string(),
         ];
         let badges = component_badges(&comps);
         assert!(badges.contains("PCG"));
@@ -2795,5 +2874,9 @@ mod tests {
         assert!(badges.contains("VOX"));
         assert!(badges.contains("🎨"));
         assert!(badges.contains("🖼"));
+        assert!(badges.contains("🏃"));
+        assert!(badges.contains("🎯"));
+        assert!(badges.contains("🧭"));
+        assert!(badges.contains("🤖"));
     }
 }

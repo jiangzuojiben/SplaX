@@ -7,12 +7,14 @@ use engine_core::palette::{PalettePreset, builtin_palettes};
 use engine_core::render_settings::RenderSettings;
 use engine_chemistry::{ElementKind, step_environment_field};
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
-    GlobalTransform, PcgWorldComp, SkeletonComp, SplatPaintLayerComp, SpriteExtrudeComp,
-    TerrainComp,
+    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
+    EnvironmentFieldComp, GlobalTransform, NavAgentComp, NavGridComp, PcgWorldComp, SkeletonComp,
+    SplatPaintLayerComp, SpriteExtrudeComp, TerrainComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gameplay::NavGoal;
 use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_scene::gameplay_preset::build_gameplay_collision_world;
 use engine_scene::scene_doc::{
     SceneDoc, bake_world_with_assets, builtin_world_by_name, spawn_compiled_world_plan,
 };
@@ -106,6 +108,24 @@ pub enum RuntimeHook {
         world_center: [f32; 3],
         radius: f32,
         power: f32,
+    },
+    NavBake {
+        entity: Option<EntityId>,
+    },
+    NavSetGoal {
+        entity: EntityId,
+        goal: NavGoal,
+    },
+    CharMove {
+        entity: EntityId,
+        wish_xz: [f32; 2],
+        jump: bool,
+        sprint: bool,
+        duration: f32,
+    },
+    CharTeleport {
+        entity: EntityId,
+        pos: [f32; 3],
     },
 }
 
@@ -572,6 +592,14 @@ impl CommandBus {
         let scene_changed = batch_dirty.needs_asset_sync() || batch_dirty.needs_instance_sync();
         if scene_changed {
             state.baked_world_stale = true;
+            // Invalidate any cached Edit-mode NavGridComp runtime so Edit queries never serve stale geometry!
+            for &eid in state.world.entity_ids() {
+                if let Some(e) = state.world.hecs_entity(eid) {
+                    if let Ok(mut ng) = state.world.ecs.get::<&mut NavGridComp>(e) {
+                        ng.reset_runtime();
+                    }
+                }
+            }
         }
         state.dirty.merge(&batch_dirty);
 
@@ -1006,6 +1034,139 @@ impl CommandBus {
                     .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
                 serde_json::to_value(dv.inspect_snapshot()).map_err(|e| e.to_string())
             }
+            EngineQuery::NavInspect { entity } => {
+                let nid = match entity {
+                    Some(id) => id,
+                    None => find_nav_grid_entity(&state.world)
+                        .ok_or_else(|| "No NavGridComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(nid)
+                    .ok_or_else(|| format!("Entity {} not found", nid.0))?;
+                if let Ok(ng) = state.world.ecs.get::<&NavGridComp>(e) {
+                    let mut snap = ng.inspect_snapshot();
+                    if snap.width == 0 || snap.depth == 0 {
+                        let cw = build_gameplay_collision_world(&state.world);
+                        let mut tmp = (*ng).clone();
+                        tmp.bake_full(&cw);
+                        snap = tmp.inspect_snapshot();
+                    }
+                    return Ok(serde_json::json!({
+                        "entity": nid.0,
+                        "kind": "nav_grid",
+                        "snapshot": snap,
+                    }));
+                }
+                if let Ok(na) = state.world.ecs.get::<&NavAgentComp>(e) {
+                    return Ok(serde_json::json!({
+                        "entity": nid.0,
+                        "kind": "nav_agent",
+                        "goal": na.goal,
+                        "snapshot": na.inspect_snapshot(),
+                    }));
+                }
+                Err(format!("Entity {} has neither NavGridComp nor NavAgentComp", nid.0))
+            }
+            EngineQuery::NavFindPath {
+                entity,
+                from,
+                to,
+                avoid_hazards,
+            } => {
+                if !from.iter().all(|v| v.is_finite()) || !to.iter().all(|v| v.is_finite()) {
+                    return Err("NavFindPath from/to coordinates must be finite".to_string());
+                }
+                let nid = match entity {
+                    Some(id) => id,
+                    None => find_nav_grid_entity(&state.world)
+                        .ok_or_else(|| "No NavGridComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(nid)
+                    .ok_or_else(|| format!("Entity {} not found", nid.0))?;
+                let ng = state
+                    .world
+                    .ecs
+                    .get::<&NavGridComp>(e)
+                    .map_err(|_| format!("Entity {} has no NavGridComp", nid.0))?;
+                let cw = build_gameplay_collision_world(&state.world);
+                let res = if ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                    ng.find_path(&cw, Vec3::from(from), Vec3::from(to), avoid_hazards)
+                } else {
+                    let mut tmp = (*ng).clone();
+                    tmp.bake_full(&cw);
+                    tmp.find_path(&cw, Vec3::from(from), Vec3::from(to), avoid_hazards)
+                };
+                serde_json::to_value(res).map_err(|e| e.to_string())
+            }
+            EngineQuery::CharInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let cc = state
+                    .world
+                    .ecs
+                    .get::<&CharacterControllerComp>(e)
+                    .map_err(|_| format!("Entity {} has no CharacterControllerComp", entity.0))?;
+                let pos = state
+                    .world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+                    .unwrap_or([0.0; 3]);
+                Ok(serde_json::json!({
+                    "entity": entity.0,
+                    "pos": pos,
+                    "enabled": cc.enabled,
+                    "control_mode": cc.control_mode,
+                    "snapshot": cc.inspect_snapshot(),
+                }))
+            }
+            EngineQuery::TriggerInspect { entity } => {
+                if let Some(tid) = entity {
+                    let e = state
+                        .world
+                        .hecs_entity(tid)
+                        .ok_or_else(|| format!("Entity {} not found", tid.0))?;
+                    let tv = state
+                        .world
+                        .ecs
+                        .get::<&TriggerVolumeComp>(e)
+                        .map_err(|_| format!("Entity {} has no TriggerVolumeComp", tid.0))?;
+                    Ok(serde_json::json!({
+                        "entity": tid.0,
+                        "enabled": tv.enabled,
+                        "shape": tv.shape,
+                        "filter_tags": tv.filter_tags,
+                        "snapshot": tv.inspect_snapshot(),
+                    }))
+                } else {
+                    let mut list = Vec::new();
+                    for &id in state.world.entity_ids() {
+                        if let Some(e) = state.world.hecs_entity(id) {
+                            if let Ok(tv) = state.world.ecs.get::<&TriggerVolumeComp>(e) {
+                                let name = state
+                                    .world
+                                    .entity_summary(id)
+                                    .map(|s| s.name)
+                                    .unwrap_or_default();
+                                list.push(serde_json::json!({
+                                    "entity": id.0,
+                                    "name": name,
+                                    "enabled": tv.enabled,
+                                    "shape": tv.shape,
+                                    "filter_tags": tv.filter_tags,
+                                    "snapshot": tv.inspect_snapshot(),
+                                }));
+                            }
+                        }
+                    }
+                    Ok(serde_json::Value::Array(list))
+                }
+            }
             EngineQuery::ScriptLogs { .. } => Ok(serde_json::json!([])),
         }
     }
@@ -1198,6 +1359,10 @@ fn apply_single_command(
                 && (patch.ability_system.is_some()
                     || patch.script.is_some()
                     || patch.anim_player.is_some()
+                    || patch.character_controller.is_some()
+                    || patch.trigger_volume.is_some()
+                    || patch.nav_grid.is_some()
+                    || patch.nav_agent.is_some()
                     || skeleton_only_non_spatial);
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
@@ -1958,6 +2123,125 @@ fn apply_single_command(
             let _ = state.world.ecs.insert_one(e, dv);
             Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
         }
+        EngineCommand::NavBake {
+            entity,
+            edit_persistent,
+        } => {
+            if edit_persistent {
+                let nid = match entity {
+                    Some(id) => id,
+                    None => find_nav_grid_entity(&state.world)
+                        .ok_or_else(|| "No NavGridComp entity in scene".to_string())?,
+                };
+                let e = state
+                    .world
+                    .hecs_entity(nid)
+                    .ok_or_else(|| format!("Entity {} not found", nid.0))?;
+                let cw = build_gameplay_collision_world(&state.world);
+                {
+                    let mut ng = state
+                        .world
+                        .ecs
+                        .get::<&mut NavGridComp>(e)
+                        .map_err(|_| format!("Entity {} has no NavGridComp", nid.0))?;
+                    ng.bake_full(&cw);
+                }
+                Ok((DirtyFlags::NONE, Some(nid), false))
+            } else {
+                state
+                    .pending_runtime_hooks
+                    .push(RuntimeHook::NavBake { entity });
+                Ok((DirtyFlags::NONE, entity, false))
+            }
+        }
+        EngineCommand::NavSetGoal {
+            entity,
+            goal,
+            edit_persistent,
+        } => {
+            validate_nav_goal(&goal)?;
+            if edit_persistent {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let mut na = state
+                    .world
+                    .ecs
+                    .get::<&mut NavAgentComp>(e)
+                    .map_err(|_| format!("Entity {} has no NavAgentComp", entity.0))?;
+                na.goal = goal;
+                na.reset_runtime();
+                Ok((DirtyFlags::NONE, Some(entity), true))
+            } else {
+                state
+                    .pending_runtime_hooks
+                    .push(RuntimeHook::NavSetGoal { entity, goal });
+                Ok((DirtyFlags::NONE, Some(entity), false))
+            }
+        }
+        EngineCommand::CharMove {
+            entity,
+            wish_xz,
+            jump,
+            sprint,
+            duration,
+        } => {
+            if !wish_xz.iter().all(|v| v.is_finite()) {
+                return Err("CharMove wish_xz must be finite".to_string());
+            }
+            let dur = match duration {
+                Some(d) => {
+                    if !d.is_finite() || d < 0.0 || d > 60.0 {
+                        return Err("CharMove duration must be finite in [0, 60]".to_string());
+                    }
+                    d
+                }
+                None => 0.0,
+            };
+            state.pending_runtime_hooks.push(RuntimeHook::CharMove {
+                entity,
+                wish_xz: [wish_xz[0].clamp(-1.0, 1.0), wish_xz[1].clamp(-1.0, 1.0)],
+                jump,
+                sprint,
+                duration: dur,
+            });
+            Ok((DirtyFlags::NONE, Some(entity), false))
+        }
+        EngineCommand::CharTeleport {
+            entity,
+            pos,
+            edit_persistent,
+        } => {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err("CharTeleport pos must be finite".to_string());
+            }
+            if edit_persistent {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                if let Ok(mut tr) = state.world.ecs.get::<&mut Transform>(e) {
+                    tr.pos = pos;
+                } else {
+                    return Err(format!("Entity {} has no Transform", entity.0));
+                }
+                if let Ok(mut cc) = state.world.ecs.get::<&mut CharacterControllerComp>(e) {
+                    cc.reset_runtime();
+                }
+                state.world.rebuild_children_and_transforms();
+                Ok((
+                    DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES,
+                    Some(entity),
+                    true,
+                ))
+            } else {
+                state
+                    .pending_runtime_hooks
+                    .push(RuntimeHook::CharTeleport { entity, pos });
+                Ok((DirtyFlags::NONE, Some(entity), false))
+            }
+        }
         EngineCommand::Undo { .. }
         | EngineCommand::Redo { .. }
         | EngineCommand::Checkpoint { .. }
@@ -1974,6 +2258,58 @@ fn resolve_paint_owner(world: &GameWorld, entity: EntityId) -> EntityId {
         }
     }
     entity
+}
+
+fn find_nav_grid_entity(world: &GameWorld) -> Option<EntityId> {
+    world.entity_ids().iter().copied().find(|&id| {
+        world.is_effective_active(id)
+            && world
+                .hecs_entity(id)
+                .map(|e| world.ecs.get::<&NavGridComp>(e).is_ok())
+                .unwrap_or(false)
+    })
+}
+
+fn validate_nav_goal(goal: &NavGoal) -> Result<(), String> {
+    match goal {
+        NavGoal::Idle => Ok(()),
+        NavGoal::Point { pos } => {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err("NavGoal::Point pos must be finite".to_string());
+            }
+            Ok(())
+        }
+        NavGoal::FollowEntity {
+            repath_distance, ..
+        } => {
+            if !repath_distance.is_finite() || *repath_distance <= 0.0 {
+                return Err("NavGoal::FollowEntity repath_distance must be finite and > 0".to_string());
+            }
+            Ok(())
+        }
+        NavGoal::Patrol {
+            waypoints,
+            wait_seconds,
+            ..
+        } => {
+            const MAX_PATROL_WAYPOINTS: usize = 256;
+            if waypoints.len() > MAX_PATROL_WAYPOINTS {
+                return Err(format!(
+                    "NavGoal::Patrol exceeds maximum {MAX_PATROL_WAYPOINTS} waypoints (got {})",
+                    waypoints.len()
+                ));
+            }
+            if !wait_seconds.is_finite() || *wait_seconds < 0.0 {
+                return Err("NavGoal::Patrol wait_seconds must be finite and >= 0".to_string());
+            }
+            for (i, wp) in waypoints.iter().enumerate() {
+                if !wp.iter().all(|v| v.is_finite()) {
+                    return Err(format!("NavGoal::Patrol waypoint[{i}] must be finite"));
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 fn validate_paint_palette(palette: &[engine_splat::paint::PaintMaterialPreset]) -> Result<(), String> {
@@ -2227,6 +2563,14 @@ fn command_label(cmd: &EngineCommand) -> String {
                 format!("Edit SplatPaintLayer on #{}", id.0)
             } else if patch.sprite_extrude.is_some() {
                 format!("Edit SpriteExtrude on #{}", id.0)
+            } else if patch.character_controller.is_some() {
+                format!("Edit CharacterController on #{}", id.0)
+            } else if patch.trigger_volume.is_some() {
+                format!("Edit TriggerVolume on #{}", id.0)
+            } else if patch.nav_grid.is_some() {
+                format!("Edit NavGrid on #{}", id.0)
+            } else if patch.nav_agent.is_some() {
+                format!("Edit NavAgent on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -2337,6 +2681,13 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::SpriteExtrudeToDestructible { entity } => {
             format!("Sprite -> Destructible #{}", entity.0)
         }
+        EngineCommand::NavBake { entity, .. } => match entity {
+            Some(id) => format!("Bake NavGrid #{}", id.0),
+            None => "Bake NavGrid".to_string(),
+        },
+        EngineCommand::NavSetGoal { entity, .. } => format!("Nav Set Goal #{}", entity.0),
+        EngineCommand::CharMove { entity, .. } => format!("Char Move #{}", entity.0),
+        EngineCommand::CharTeleport { entity, .. } => format!("Char Teleport #{}", entity.0),
         EngineCommand::Undo { .. } => "Undo".to_string(),
         EngineCommand::Redo { .. } => "Redo".to_string(),
         EngineCommand::Checkpoint { name } => format!("Checkpoint '{name}'"),

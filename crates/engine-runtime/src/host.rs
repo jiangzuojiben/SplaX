@@ -1,3 +1,8 @@
+use crate::gameplay::{
+    CharMoveHold, bake_auto_nav_grids, rebuild_play_nav_for_dirty_static_entities,
+    rebuild_play_nav_region, refresh_play_nav_chemistry_costs, register_builtin_gameplay_scripts,
+    step_play_gameplay_tick,
+};
 use crate::ipc::PendingRpc;
 use crate::schedule::EngineSchedule;
 use engine_anim::{
@@ -23,11 +28,13 @@ use engine_chemistry::{
 use engine_core::render_settings::RenderSettings;
 use engine_destruct::{BlastResult, DestructibleVoxelComp};
 use engine_ecs::components::{
-    AbilitySystemComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp,
-    MpmMaterialKind, Name, Parent, PcgWorldComp, PixelMaterialComp, ProceduralSdfComp,
-    SplatAssetRefComp, SplatPaintLayerComp, SpriteExtrudeComp, Transform,
+    AbilitySystemComp, CharacterControllerComp, CsgGroupComp, DirectionalLightComp, EntityId,
+    GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, NavAgentComp, NavGridComp, Parent,
+    PcgWorldComp, PixelMaterialComp, ProceduralSdfComp, SplatAssetRefComp, SplatPaintLayerComp,
+    SpriteExtrudeComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gameplay::NavGoal;
 use engine_gas::{GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_gpu::chemistry_surface::{
     ChemSplatMetaGpu, GpuChemistrySurface, MAX_GPU_CHEM_MODELS,
@@ -43,6 +50,7 @@ use engine_physics_mpm::solver::MpmSolver;
 use engine_render::observability::{render_diagnostic_passes, render_turnaround_contact_sheet};
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
+use engine_scene::gameplay_preset::build_gameplay_collision_world;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SceneDoc, SkinnedSplatBinding, TerrainTrailBinding,
     apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat,
@@ -163,6 +171,8 @@ pub struct EngineHost {
     paint_preview_palette_ready: HashSet<EntityId>,
     /// True whenever `preview_paint_dab_gpu` has mutated `pool.rest_splats_buf` without a commit.
     paint_preview_dirty: bool,
+    /// Active timed `CharMove` holds queued via CLI / RPC (`duration > 0`), cleared on Stop.
+    char_move_holds: HashMap<EntityId, CharMoveHold>,
     last_viewport_size: (u32, u32),
 }
 
@@ -215,6 +225,7 @@ impl EngineHost {
         let mut scripts =
             LuauRuntime::new(PathBuf::from("scripts")).expect("LuauRuntime initialization");
         scripts.register_cue_handler_module("cues/combat_cues");
+        register_builtin_gameplay_scripts(&mut scripts);
 
         let mut host = Self {
             state,
@@ -259,6 +270,7 @@ impl EngineHost {
             env_status_tags: HashMap::new(),
             paint_preview_palette_ready: HashSet::new(),
             paint_preview_dirty: false,
+            char_move_holds: HashMap::new(),
             last_viewport_size: (vw, vh),
         };
         // Execute initial sync stages ONCE — zero double-baking!
@@ -750,6 +762,7 @@ impl EngineHost {
             self.play_world = Some(clone_play_world_initialized(&self.state.world));
             self.scripts.reset_for_play();
             self.env_status_tags.clear();
+            self.char_move_holds.clear();
             self.pending_rest_to_live_copy = true;
             self.pending_mpm_reset = true;
             self.pending_anim_init_pose = true;
@@ -1061,6 +1074,7 @@ impl EngineHost {
             self.play_world = Some(clone_play_world_initialized(&self.state.world));
             self.scripts.reset_for_play();
             self.env_status_tags.clear();
+            self.char_move_holds.clear();
         }
     }
 
@@ -1232,6 +1246,7 @@ impl EngineHost {
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
         self.env_status_tags.clear();
+        self.char_move_holds.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.chemistry_surface.mark_dirty();
@@ -1291,6 +1306,7 @@ impl EngineHost {
         self.edit_anim_preview_bones.clear();
         self.prev_kinematic_collider_pos.clear();
         self.env_status_tags.clear();
+        self.char_move_holds.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.chemistry_surface.deactivate_and_restore();
@@ -1767,6 +1783,7 @@ impl EngineHost {
         let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
 
         let mut merged_out = ScriptStepOutput::default();
+        let eff_cam = self.effective_camera();
         if let Some(mut pw) = self.play_world.take() {
             for t in 0..ticks {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
@@ -1777,8 +1794,6 @@ impl EngineHost {
                     &self.input.pressed,
                     &self.input.just_pressed,
                 );
-                // Consume edge triggers after the first fixed tick so 1 keypress fires once
-                self.input.clear_edge_triggers();
                 merged_out.impulses.extend(out.impulses);
                 merged_out.cues.extend(out.cues);
                 merged_out.dirty_instances.extend(out.dirty_instances);
@@ -1788,6 +1803,21 @@ impl EngineHost {
                 merged_out.chem_injects.extend(out.chem_injects);
                 merged_out.destruct_blasts.extend(out.destruct_blasts);
                 merged_out.logs.extend(out.logs);
+
+                // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
+                step_play_gameplay_tick(
+                    &mut pw,
+                    &mut self.scripts,
+                    &self.input,
+                    &eff_cam,
+                    &mut self.char_move_holds,
+                    tick_dt,
+                    step_time,
+                    &mut merged_out,
+                );
+
+                // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
+                self.input.clear_edge_triggers();
             }
             self.play_world = Some(pw);
         }
@@ -1806,6 +1836,12 @@ impl EngineHost {
         }
         if !out.dirty_instances.is_empty() || out.structure_changed {
             self.apply_play_world_visual_script_output(device, queue, out);
+            if !out.dirty_instances.is_empty() {
+                if let Some(mut pw) = self.play_world.take() {
+                    rebuild_play_nav_for_dirty_static_entities(&mut pw, &out.dirty_instances);
+                    self.play_world = Some(pw);
+                }
+            }
         }
         for &([x, z], channel, radius, strength) in &out.terrain_trails {
             let _ = self.inject_play_terrain_trail(x, z, channel, radius, strength);
@@ -1816,8 +1852,9 @@ impl EngineHost {
             let _ = self.apply_play_terrain_crater_inner(device, queue, x, z, radius, depth, true);
         }
         if !out.chem_injects.is_empty() {
-            // Luau `flush_commands` already injected into `play_world`; refresh GPU chemistry texture!
+            // Luau `flush_commands` already injected into `play_world`; refresh GPU chemistry texture & NavGrid costs!
             if let Some(mut pw) = self.play_world.take() {
+                refresh_play_nav_chemistry_costs(&mut pw);
                 self.upload_world_chemistry_texture(device, queue, &mut pw, self.clock.sim_time);
                 self.play_world = Some(pw);
             }
@@ -2783,6 +2820,11 @@ impl EngineHost {
         }
 
         self.step_play_terrain_trails_cpu(&mut pw, 0.0);
+        rebuild_play_nav_region(
+            &mut pw,
+            [world_x - radius - 0.35, world_z - radius - 0.35],
+            [world_x + radius + 0.35, world_z + radius + 0.35],
+        );
         self.play_world = Some(pw);
         self.play_world_structure_dirty = true;
         let msg = format!(
@@ -2851,6 +2893,7 @@ impl EngineHost {
             0
         };
         let sim_time = self.clock.sim_time;
+        refresh_play_nav_chemistry_costs(&mut pw);
         self.upload_world_chemistry_texture(device, queue, &mut pw, sim_time);
         self.play_world = Some(pw);
         self.play_world_visuals_dirty = true;
@@ -3009,9 +3052,206 @@ impl EngineHost {
                 [0.0, (power * 0.45).clamp(0.8, 5.0), 0.0],
                 radius.max(0.75),
             );
+            // Incrementally rebuild local 2.5D NavGrid spans around the blast so AI reroutes immediately!
+            let pad = radius + 0.65;
+            rebuild_play_nav_region(
+                pw,
+                [world_center.x - pad, world_center.z - pad],
+                [world_center.x + pad, world_center.z + pad],
+            );
         }
 
         (total_removed, islands_spawned, total_secondary)
+    }
+
+    /// Bake one (or the first active) `NavGridComp` strictly inside Play mode's `play_world`
+    /// (`edit_persistent == false` NEVER mutates Edit `state.world`!).
+    pub(crate) fn handle_nav_bake(&mut self, entity: Option<EntityId>) -> Result<String, String> {
+        let target_id = {
+            let w = self.active_world();
+            match entity {
+                Some(id) => {
+                    let e = w
+                        .hecs_entity(id)
+                        .ok_or_else(|| format!("Entity {} not found", id.0))?;
+                    if w.ecs.get::<&NavGridComp>(e).is_err() {
+                        return Err(format!("Entity {} has no NavGridComp", id.0));
+                    }
+                    id
+                }
+                None => find_active_nav_grid_entity(w)
+                    .ok_or_else(|| "No active NavGridComp entity in scene".to_string())?,
+            }
+        };
+
+        self.ensure_play_world_for_gas();
+        let Some(pw) = self.play_world.take() else {
+            return Err("No active Play world".to_string());
+        };
+        let cw = build_gameplay_collision_world(&pw);
+        let bake_res: Result<(usize, u64, usize, usize), String> = (|| {
+            let e = pw
+                .hecs_entity(target_id)
+                .ok_or_else(|| format!("Entity {} not found in Play world", target_id.0))?;
+            let mut ng = pw
+                .ecs
+                .get::<&mut NavGridComp>(e)
+                .map_err(|_| format!("Entity {} has no NavGridComp", target_id.0))?;
+            ng.bake_full(&cw);
+            Ok((
+                ng.runtime.walkable_span_count,
+                ng.runtime.generation,
+                ng.runtime.width,
+                ng.runtime.depth,
+            ))
+        })();
+        // Always restore `play_world` even if lookup returned Err!
+        self.play_world = Some(pw);
+        let (spans, gen_id, w_cells, d_cells) = bake_res?;
+        let msg = format!(
+            "Baked NavGrid #{} ({w_cells}x{d_cells}, {spans} walkable spans, gen={gen_id})",
+            target_id.0
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Update a `NavAgentComp`'s runtime `NavGoal` in Play mode (never mutates Edit `state.world`).
+    pub(crate) fn handle_nav_set_goal(
+        &mut self,
+        entity: EntityId,
+        goal: NavGoal,
+    ) -> Result<String, String> {
+        {
+            let w = self.active_world();
+            let e = w
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            if w.ecs.get::<&NavAgentComp>(e).is_err() {
+                return Err(format!("Entity {} has no NavAgentComp", entity.0));
+            }
+        }
+        self.ensure_play_world_for_gas();
+        let Some(ref mut pw) = self.play_world else {
+            return Err("No active Play world".to_string());
+        };
+        let e = pw
+            .hecs_entity(entity)
+            .ok_or_else(|| format!("Entity {} not found in Play world", entity.0))?;
+        let mut na = pw
+            .ecs
+            .get::<&mut NavAgentComp>(e)
+            .map_err(|_| format!("Entity {} has no NavAgentComp", entity.0))?;
+        na.goal = goal;
+        na.reset_runtime();
+        let msg = format!("Updated NavAgent #{} goal (Play runtime)", entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Queue a Play-mode movement/jump/sprint impulse (or timed hold) onto a `CharacterControllerComp`.
+    pub(crate) fn handle_char_move(
+        &mut self,
+        entity: EntityId,
+        wish_xz: [f32; 2],
+        jump: bool,
+        sprint: bool,
+        duration: f32,
+    ) -> Result<String, String> {
+        {
+            let w = self.active_world();
+            let e = w
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            if w.ecs.get::<&CharacterControllerComp>(e).is_err() {
+                return Err(format!("Entity {} has no CharacterControllerComp", entity.0));
+            }
+        }
+        self.ensure_play_world_for_gas();
+        let Some(ref mut pw) = self.play_world else {
+            return Err("No active Play world".to_string());
+        };
+        let e = pw
+            .hecs_entity(entity)
+            .ok_or_else(|| format!("Entity {} not found in Play world", entity.0))?;
+        let mut cc = pw
+            .ecs
+            .get::<&mut CharacterControllerComp>(e)
+            .map_err(|_| format!("Entity {} has no CharacterControllerComp", entity.0))?;
+        if duration > 1e-4 {
+            self.char_move_holds.insert(
+                entity,
+                CharMoveHold {
+                    wish_xz,
+                    jump,
+                    sprint,
+                    remaining: duration,
+                },
+            );
+        } else {
+            cc.runtime.scripted_wish_xz = wish_xz;
+            if jump {
+                cc.runtime.scripted_jump = true;
+            }
+            cc.runtime.scripted_sprint = sprint;
+        }
+        let msg = format!(
+            "Queued CharMove #{} wish=({:.2},{:.2}) jump={jump} sprint={sprint} dur={duration:.2}s",
+            entity.0, wish_xz[0], wish_xz[1]
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Teleport an entity in Play mode (resets KCC velocity/grounded and syncs GPU instances).
+    pub(crate) fn handle_char_teleport(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+        pos: [f32; 3],
+    ) -> Result<String, String> {
+        {
+            let w = self.active_world();
+            if w.hecs_entity(entity).is_none() {
+                return Err(format!("Entity {} not found", entity.0));
+            }
+        }
+        self.ensure_play_world_for_gas();
+        self.char_move_holds.remove(&entity);
+        let mut dirty_out = ScriptStepOutput::default();
+        if let Some(ref mut pw) = self.play_world {
+            let e = pw
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found in Play world", entity.0))?;
+            if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
+                tr.pos = pos;
+            } else {
+                return Err(format!("Entity {} has no Transform", entity.0));
+            }
+            if let Ok(mut cc) = pw.ecs.get::<&mut CharacterControllerComp>(e) {
+                cc.runtime.velocity = [0.0; 3];
+                cc.runtime.grounded = false;
+                cc.runtime.ground_entity = None;
+                cc.runtime.coyote_timer = 0.0;
+                cc.runtime.jump_buffer_timer = 0.0;
+                cc.runtime.scripted_jump_rising = false;
+            }
+            pw.rebuild_children_and_transforms();
+            dirty_out.dirty_instances.push(entity);
+            let mut stack: Vec<EntityId> = pw.children_of(entity).to_vec();
+            while let Some(cid) = stack.pop() {
+                dirty_out.dirty_instances.push(cid);
+                stack.extend(pw.children_of(cid));
+            }
+        }
+        self.apply_play_world_visual_script_output(device, queue, &dirty_out);
+        let msg = format!(
+            "Teleported entity #{} to ({:.2}, {:.2}, {:.2}) (Play runtime)",
+            entity.0, pos[0], pos[1], pos[2]
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
     }
 
     #[allow(clippy::type_complexity)]
@@ -3846,6 +4086,33 @@ impl EngineHost {
                 } else {
                     self.rebuild_play_gpu_world(device, queue, pw);
                 }
+                // Incrementally rebuild NavGrid spans covering destructible voxel structures
+                // so wildfire collapse / ice-melt gaps immediately reroute AI NavAgents!
+                let mut min_x = f32::INFINITY;
+                let mut min_z = f32::INFINITY;
+                let mut max_x = f32::NEG_INFINITY;
+                let mut max_z = f32::NEG_INFINITY;
+                for &vid in pw.entity_ids() {
+                    if !pw.is_effective_active(vid) {
+                        continue;
+                    }
+                    if let Some(ve) = pw.hecs_entity(vid) {
+                        if pw.ecs.get::<&DestructibleVoxelComp>(ve).is_ok() {
+                            if let Ok(g) = pw.ecs.get::<&GlobalTransform>(ve) {
+                                let p = g.0.transform_point3(Vec3::ZERO);
+                                if p.is_finite() {
+                                    min_x = min_x.min(p.x - 4.0);
+                                    min_z = min_z.min(p.z - 4.0);
+                                    max_x = max_x.max(p.x + 4.0);
+                                    max_z = max_z.max(p.z + 4.0);
+                                }
+                            }
+                        }
+                    }
+                }
+                if min_x.is_finite() && max_x.is_finite() {
+                    rebuild_play_nav_region(pw, [min_x, min_z], [max_x, max_z]);
+                }
             }
         }
 
@@ -4378,7 +4645,7 @@ impl EngineHost {
         }
     }
 
-    fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub(crate) fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if !self.state.dirty.is_empty()
             || !self.state.pending_runtime_hooks.is_empty()
             || self.pending_mpm_rest_instance_restore
@@ -4432,13 +4699,24 @@ impl EngineHost {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
                 if rem_script > 0 {
                     rem_script -= 1;
+                    let eff_cam = self.effective_camera();
                     if let Some(mut pw) = self.play_world.take() {
-                        let out = self.scripts.step_tick(
+                        let mut out = self.scripts.step_tick(
                             &mut pw,
                             tick_dt,
                             step_time,
                             &self.input.pressed,
                             &self.input.just_pressed,
+                        );
+                        step_play_gameplay_tick(
+                            &mut pw,
+                            &mut self.scripts,
+                            &self.input,
+                            &eff_cam,
+                            &mut self.char_move_holds,
+                            tick_dt,
+                            step_time,
+                            &mut out,
                         );
                         self.input.clear_edge_triggers();
                         self.play_world = Some(pw);
@@ -4791,7 +5069,13 @@ impl EngineHost {
                     "engine.paint_stroke",
                     "engine.paint_decal",
                     "engine.paint_clear",
-                    "engine.sprite_extrude"
+                    "engine.sprite_extrude",
+                    "engine.nav_bake",
+                    "engine.nav_find_path",
+                    "engine.nav_set_goal",
+                    "engine.char_move",
+                    "engine.char_state",
+                    "engine.trigger_inspect"
                 ]
             })),
             "engine.physics_stats" => {
@@ -5062,6 +5346,149 @@ impl EngineHost {
                         })?;
                         serde_json::to_value(dv.inspect_snapshot())
                             .map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::NavInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let nid = match entity {
+                            Some(id) => id,
+                            None => find_active_nav_grid_entity(world).ok_or_else(|| {
+                                (-32000, "No active NavGridComp entity in scene".to_string())
+                            })?,
+                        };
+                        let e = world
+                            .hecs_entity(nid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", nid.0)))?;
+                        if let Ok(ng) = world.ecs.get::<&NavGridComp>(e) {
+                            let mut snap = ng.inspect_snapshot();
+                            if snap.width == 0 || snap.depth == 0 {
+                                let cw = build_gameplay_collision_world(world);
+                                let mut tmp = (*ng).clone();
+                                tmp.bake_full(&cw);
+                                snap = tmp.inspect_snapshot();
+                            }
+                            return Ok(serde_json::json!({
+                                "entity": nid.0,
+                                "kind": "nav_grid",
+                                "snapshot": snap,
+                            }));
+                        }
+                        if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
+                            return Ok(serde_json::json!({
+                                "entity": nid.0,
+                                "kind": "nav_agent",
+                                "goal": na.goal,
+                                "snapshot": na.inspect_snapshot(),
+                            }));
+                        }
+                        Err((
+                            -32000,
+                            format!("Entity {} has neither NavGridComp nor NavAgentComp", nid.0),
+                        ))
+                    }
+                    EngineQuery::NavFindPath {
+                        entity,
+                        from,
+                        to,
+                        avoid_hazards,
+                    } => {
+                        if !from.iter().all(|v| v.is_finite()) || !to.iter().all(|v| v.is_finite()) {
+                            return Err((
+                                -32602,
+                                "NavFindPath from/to coordinates must be finite".to_string(),
+                            ));
+                        }
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let nid = match entity {
+                            Some(id) => id,
+                            None => find_active_nav_grid_entity(world).ok_or_else(|| {
+                                (-32000, "No active NavGridComp entity in scene".to_string())
+                            })?,
+                        };
+                        let e = world
+                            .hecs_entity(nid)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", nid.0)))?;
+                        let ng = world.ecs.get::<&NavGridComp>(e).map_err(|_| {
+                            (-32000, format!("Entity {} has no NavGridComp", nid.0))
+                        })?;
+                        let cw = build_gameplay_collision_world(world);
+                        let res = if ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                            ng.find_path(&cw, Vec3::from(from), Vec3::from(to), avoid_hazards)
+                        } else {
+                            let mut tmp = (*ng).clone();
+                            tmp.bake_full(&cw);
+                            tmp.find_path(&cw, Vec3::from(from), Vec3::from(to), avoid_hazards)
+                        };
+                        serde_json::to_value(res).map_err(|e| (-32603, e.to_string()))
+                    }
+                    EngineQuery::CharInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        let e = world
+                            .hecs_entity(entity)
+                            .ok_or_else(|| (-32000, format!("Entity {} not found", entity.0)))?;
+                        let cc = world.ecs.get::<&CharacterControllerComp>(e).map_err(|_| {
+                            (
+                                -32000,
+                                format!("Entity {} has no CharacterControllerComp", entity.0),
+                            )
+                        })?;
+                        let pos = world
+                            .ecs
+                            .get::<&GlobalTransform>(e)
+                            .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+                            .unwrap_or([0.0; 3]);
+                        Ok(serde_json::json!({
+                            "entity": entity.0,
+                            "pos": pos,
+                            "enabled": cc.enabled,
+                            "control_mode": cc.control_mode,
+                            "snapshot": cc.inspect_snapshot(),
+                        }))
+                    }
+                    EngineQuery::TriggerInspect { entity } => {
+                        self.flush_pending_gpu_state(device, queue);
+                        let world = self.active_world();
+                        if let Some(tid) = entity {
+                            let e = world
+                                .hecs_entity(tid)
+                                .ok_or_else(|| (-32000, format!("Entity {} not found", tid.0)))?;
+                            let tv = world.ecs.get::<&TriggerVolumeComp>(e).map_err(|_| {
+                                (
+                                    -32000,
+                                    format!("Entity {} has no TriggerVolumeComp", tid.0),
+                                )
+                            })?;
+                            Ok(serde_json::json!({
+                                "entity": tid.0,
+                                "enabled": tv.enabled,
+                                "shape": tv.shape,
+                                "filter_tags": tv.filter_tags,
+                                "snapshot": tv.inspect_snapshot(),
+                            }))
+                        } else {
+                            let mut list = Vec::new();
+                            for &id in world.entity_ids() {
+                                if let Some(e) = world.hecs_entity(id) {
+                                    if let Ok(tv) = world.ecs.get::<&TriggerVolumeComp>(e) {
+                                        let name = world
+                                            .entity_summary(id)
+                                            .map(|s| s.name)
+                                            .unwrap_or_default();
+                                        list.push(serde_json::json!({
+                                            "entity": id.0,
+                                            "name": name,
+                                            "enabled": tv.enabled,
+                                            "shape": tv.shape,
+                                            "filter_tags": tv.filter_tags,
+                                            "snapshot": tv.inspect_snapshot(),
+                                        }));
+                                    }
+                                }
+                            }
+                            Ok(serde_json::Value::Array(list))
+                        }
                     }
                     EngineQuery::ScriptLogs { limit } => {
                         self.flush_pending_gpu_state(device, queue);
@@ -5697,6 +6124,153 @@ impl EngineHost {
                     "splat_count": splat_count,
                     "as_destructible": req.as_destructible,
                 }))
+            }
+            "engine.nav_bake" => {
+                #[derive(serde::Deserialize, Default)]
+                struct NavBakeReq {
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                    #[serde(default)]
+                    edit_persistent: bool,
+                }
+                let req: NavBakeReq = if params.is_null() {
+                    NavBakeReq::default()
+                } else {
+                    serde_json::from_value(params)
+                        .map_err(|e| (-32602, format!("Invalid nav_bake params: {e}")))?
+                };
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::NavBake {
+                            entity: req.entity,
+                            edit_persistent: req.edit_persistent,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.nav_find_path" => {
+                #[derive(serde::Deserialize)]
+                struct NavPathReq {
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                    from: [f32; 3],
+                    to: [f32; 3],
+                    #[serde(default = "def_true_rpc")]
+                    avoid_hazards: bool,
+                }
+                fn def_true_rpc() -> bool {
+                    true
+                }
+                let req: NavPathReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid nav_find_path params: {e}")))?;
+                let q = EngineQuery::NavFindPath {
+                    entity: req.entity,
+                    from: req.from,
+                    to: req.to,
+                    avoid_hazards: req.avoid_hazards,
+                };
+                self.handle_rpc(
+                    device,
+                    queue,
+                    "engine.query",
+                    serde_json::to_value(q).map_err(|e| (-32603, e.to_string()))?,
+                )
+            }
+            "engine.nav_set_goal" => {
+                #[derive(serde::Deserialize)]
+                struct NavGoalReq {
+                    entity: EntityId,
+                    goal: NavGoal,
+                    #[serde(default)]
+                    edit_persistent: bool,
+                }
+                let req: NavGoalReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid nav_set_goal params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::NavSetGoal {
+                            entity: req.entity,
+                            goal: req.goal,
+                            edit_persistent: req.edit_persistent,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.char_move" => {
+                #[derive(serde::Deserialize)]
+                struct CharMoveReq {
+                    entity: EntityId,
+                    wish_xz: [f32; 2],
+                    #[serde(default)]
+                    jump: bool,
+                    #[serde(default)]
+                    sprint: bool,
+                    #[serde(default)]
+                    duration: Option<f32>,
+                }
+                let req: CharMoveReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid char_move params: {e}")))?;
+                let receipt = self
+                    .execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::CharMove {
+                            entity: req.entity,
+                            wish_xz: req.wish_xz,
+                            jump: req.jump,
+                            sprint: req.sprint,
+                            duration: req.duration,
+                        },
+                        None,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.char_state" => {
+                #[derive(serde::Deserialize)]
+                struct CharStateReq {
+                    entity: EntityId,
+                }
+                let req: CharStateReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid char_state params: {e}")))?;
+                let q = EngineQuery::CharInspect { entity: req.entity };
+                self.handle_rpc(
+                    device,
+                    queue,
+                    "engine.query",
+                    serde_json::to_value(q).map_err(|e| (-32603, e.to_string()))?,
+                )
+            }
+            "engine.trigger_inspect" => {
+                #[derive(serde::Deserialize, Default)]
+                struct TriggerInspectReq {
+                    #[serde(default)]
+                    entity: Option<EntityId>,
+                }
+                let req: TriggerInspectReq = if params.is_null() {
+                    TriggerInspectReq::default()
+                } else {
+                    serde_json::from_value(params)
+                        .map_err(|e| (-32602, format!("Invalid trigger_inspect params: {e}")))?
+                };
+                let q = EngineQuery::TriggerInspect { entity: req.entity };
+                self.handle_rpc(
+                    device,
+                    queue,
+                    "engine.query",
+                    serde_json::to_value(q).map_err(|e| (-32603, e.to_string()))?,
+                )
             }
             _ => Err((-32601, format!("Method '{method}' not found"))),
         }
@@ -12221,5 +12795,17 @@ pub(crate) fn clone_play_world_initialized(world: &GameWorld) -> GameWorld {
             }
         }
     }
+    let mut pw = pw;
+    bake_auto_nav_grids(&mut pw);
     pw
+}
+
+fn find_active_nav_grid_entity(world: &GameWorld) -> Option<EntityId> {
+    world.entity_ids().iter().copied().find(|&id| {
+        world.is_effective_active(id)
+            && world
+                .hecs_entity(id)
+                .map(|e| world.ecs.get::<&NavGridComp>(e).is_ok())
+                .unwrap_or(false)
+    })
 }

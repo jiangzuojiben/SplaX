@@ -1,0 +1,857 @@
+use engine_core::camera::OrbitCamera;
+use engine_core::input::InputState;
+use engine_ecs::components::{
+    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, CsgGroupComp,
+    DestructibleVoxelComp, EntityId, GlobalTransform, MpmBodyComp, NavAgentComp, NavGridComp,
+    ProceduralSdfComp, Tags, TerrainComp, Transform, TriggerVolumeComp,
+};
+use engine_ecs::world::GameWorld;
+use engine_gameplay::{
+    CharacterControlMode, CharacterStepInput, NavGoal, NavPeer, TriggerCandidate,
+    step_character_controller, step_nav_agent, step_trigger_volume,
+};
+use engine_gas::GameplayTag;
+use engine_scene::gameplay_preset::build_gameplay_collision_world;
+use engine_script::{LuauRuntime, ScriptStepOutput};
+use engine_terrain::TrailChannel;
+use glam::{Mat4, Vec3};
+use std::collections::HashMap;
+
+/// Active timed movement hold queued via `EngineCommand::CharMove { duration: Some(t) }`.
+#[derive(Copy, Clone, Debug)]
+pub(crate) struct CharMoveHold {
+    pub wish_xz: [f32; 2],
+    pub jump: bool,
+    pub sprint: bool,
+    pub remaining: f32,
+}
+
+const HEAL_SHRINE_LUAU: &str = r#"
+local M = {}
+
+function M.on_trigger_enter(ctx, other_id, trigger_id)
+    ctx.log("HealShrine activated by #" .. tostring(other_id))
+    ctx.gas.apply_effect(other_id, {
+        id = "GE.ShrineHeal",
+        policy = "instant",
+        modifiers = {
+            { attr = "Health", op = "Add", value = 25.0 },
+        },
+    })
+    ctx.world.flash_color(other_id, {90, 255, 165}, 0.45)
+    local body = ctx.world.find_by_name("PlayerKnightBody")
+    if body then
+        ctx.world.flash_color(body, {90, 255, 165}, 0.45)
+    end
+    local crystal = ctx.world.find_by_name("HealShrineCrystal")
+    if crystal then
+        ctx.world.flash_color(crystal, {180, 255, 220}, 0.45)
+    end
+end
+
+function M.on_trigger_stay(ctx, other_id, trigger_id, dt)
+    ctx.gas.apply_effect(other_id, {
+        id = "GE.ShrineRegen",
+        policy = "instant",
+        modifiers = {
+            { attr = "Health", op = "Add", value = 8.0 * dt },
+        },
+    })
+end
+
+function M.on_trigger_exit(ctx, other_id, trigger_id)
+    ctx.log("HealShrine exited by #" .. tostring(other_id))
+end
+
+return M
+"#;
+
+const FIRE_TRAP_LUAU: &str = r#"
+local M = {}
+
+function M.on_trigger_enter(ctx, other_id, trigger_id)
+    local pos = ctx.world.get_pos(trigger_id)
+    if pos then
+        ctx.chem.inject_fire(pos[1], pos[3], 1.55, 2.0)
+    end
+    ctx.log("FireTrap ignited by #" .. tostring(other_id))
+    ctx.gas.apply_effect(other_id, {
+        id = "GE.FireTrapBurn",
+        policy = "instant",
+        modifiers = {
+            { attr = "Health", op = "Add", value = -15.0 },
+        },
+    })
+    ctx.world.flash_color(other_id, {255, 92, 48}, 0.35)
+    local body = ctx.world.find_by_name("PlayerKnightBody")
+    if body then
+        ctx.world.flash_color(body, {255, 92, 48}, 0.35)
+    end
+end
+
+return M
+"#;
+
+const GATE_SENSOR_LUAU: &str = r#"
+local M = {}
+
+function M.on_trigger_enter(ctx, other_id, trigger_id)
+    local gate = ctx.world.find_by_name("CrystalGate")
+    if gate then
+        ctx.world.set_active(gate, false)
+        ctx.log("GateSensor opened CrystalGate (#" .. tostring(gate) .. ") for #" .. tostring(other_id))
+    end
+    local pad = ctx.world.find_by_name("GateSensorPad")
+    if pad then
+        ctx.world.set_color(pad, {96, 255, 175})
+    end
+end
+
+function M.on_trigger_exit(ctx, other_id, trigger_id)
+    ctx.log("GateSensor exited by #" .. tostring(other_id))
+end
+
+return M
+"#;
+
+/// Register built-in Luau behavior modules for `gameplay_arena` triggers (disk files under `scripts/`
+/// still override inline modules for live hot-reload!).
+pub(crate) fn register_builtin_gameplay_scripts(scripts: &mut LuauRuntime) {
+    scripts.register_inline_module("behaviors/heal_shrine", HEAL_SHRINE_LUAU);
+    scripts.register_inline_module("behaviors/fire_trap", FIRE_TRAP_LUAU);
+    scripts.register_inline_module("behaviors/gate_sensor", GATE_SENSOR_LUAU);
+}
+
+/// Auto-bake all active `NavGridComp`s with `auto_bake_on_play == true` when entering Play mode.
+pub(crate) fn bake_auto_nav_grids(pw: &mut GameWorld) {
+    let nav_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
+                    .map(|ng| ng.enabled && ng.auto_bake_on_play)
+                    .unwrap_or(false)
+        })
+        .collect();
+    if nav_ids.is_empty() {
+        return;
+    }
+    let cw = build_gameplay_collision_world(pw);
+    for nid in nav_ids {
+        if let Some(e) = pw.hecs_entity(nid) {
+            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+                ng.bake_full(&cw);
+            }
+        }
+    }
+}
+
+/// Incrementally rebuild affected cells on all active `NavGridComp`s in `pw` after a terrain crater
+/// or destructible voxel blast (sub-millisecond local rebuild; bumps `generation` so active agents repath!).
+pub(crate) fn rebuild_play_nav_region(pw: &mut GameWorld, min_xz: [f32; 2], max_xz: [f32; 2]) {
+    let nav_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
+                    .map(|ng| ng.enabled)
+                    .unwrap_or(false)
+        })
+        .collect();
+    if nav_ids.is_empty() {
+        return;
+    }
+    let cw = build_gameplay_collision_world(pw);
+    for nid in nav_ids {
+        if let Some(e) = pw.hecs_entity(nid) {
+            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+                ng.rebuild_region(&cw, min_xz, max_xz);
+            }
+        }
+    }
+}
+
+/// Refresh chemistry hazard weights across all active baked `NavGridComp`s in `pw` (`< 0.1 ms`).
+pub(crate) fn refresh_play_nav_chemistry_costs(pw: &mut GameWorld) {
+    let nav_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
+                    .map(|ng| ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0)
+                    .unwrap_or(false)
+        })
+        .collect();
+    if nav_ids.is_empty() {
+        return;
+    }
+    let cw = build_gameplay_collision_world(pw);
+    for nid in nav_ids {
+        if let Some(e) = pw.hecs_entity(nid) {
+            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+                ng.refresh_chemistry_costs(&cw);
+            }
+        }
+    }
+}
+
+/// Incrementally rebuild `NavGridComp` spans whenever Luau scripts toggle, move, or remove
+/// static solid obstacles (e.g. `GateSensorTrigger` deactivating `CrystalGate`).
+pub(crate) fn rebuild_play_nav_for_dirty_static_entities(
+    pw: &mut GameWorld,
+    dirty_ids: &[EntityId],
+) {
+    if dirty_ids.is_empty() {
+        return;
+    }
+    let has_baked_nav = pw.entity_ids().iter().any(|&id| {
+        pw.is_effective_active(id)
+            && pw
+                .hecs_entity(id)
+                .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
+                .map(|ng| ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0)
+                .unwrap_or(false)
+    });
+    if !has_baked_nav {
+        return;
+    }
+    let mut min_x = f32::INFINITY;
+    let mut min_z = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut max_z = f32::NEG_INFINITY;
+    let mut any_static = false;
+
+    for &id in dirty_ids {
+        let Some(e) = pw.hecs_entity(id) else {
+            continue;
+        };
+        let is_dynamic_or_marker = pw.ecs.get::<&CharacterControllerComp>(e).is_ok()
+            || pw.ecs.get::<&NavAgentComp>(e).is_ok()
+            || pw.ecs.get::<&TriggerVolumeComp>(e).is_ok()
+            || pw.ecs.get::<&MpmBodyComp>(e).is_ok()
+            || pw
+                .ecs
+                .get::<&Tags>(e)
+                .ok()
+                .map(|t| {
+                    t.0.iter().any(|tag| {
+                        tag.eq_ignore_ascii_case("trigger_marker")
+                            || tag.eq_ignore_ascii_case("non_solid")
+                            || tag.eq_ignore_ascii_case("cue_vfx")
+                            || tag.eq_ignore_ascii_case("player_visual")
+                            || tag.eq_ignore_ascii_case("npc_visual")
+                    })
+                })
+                .unwrap_or(false);
+        if is_dynamic_or_marker {
+            continue;
+        }
+        let is_static_collider = pw.ecs.get::<&ProceduralSdfComp>(e).is_ok()
+            || pw.ecs.get::<&CsgGroupComp>(e).is_ok()
+            || pw.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
+            || pw.ecs.get::<&TerrainComp>(e).is_ok();
+        if !is_static_collider {
+            continue;
+        }
+        let global = pw
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let pos = global.transform_point3(Vec3::ZERO);
+        if !pos.is_finite() {
+            continue;
+        }
+        let sx = global.x_axis.truncate().length().max(1.0);
+        let sz = global.z_axis.truncate().length().max(1.0);
+        let pad = 2.0 * sx.max(sz);
+        min_x = min_x.min(pos.x - pad);
+        min_z = min_z.min(pos.z - pad);
+        max_x = max_x.max(pos.x + pad);
+        max_z = max_z.max(pos.z + pad);
+        any_static = true;
+    }
+
+    if any_static && min_x.is_finite() && max_x.is_finite() {
+        rebuild_play_nav_region(pw, [min_x, min_z], [max_x, max_z]);
+    }
+}
+
+/// Returns true if `pw` contains any Gameplay component that should participate in Play stepping.
+pub(crate) fn world_has_gameplay_components(pw: &GameWorld) -> bool {
+    pw.entity_ids().iter().any(|&id| {
+        pw.hecs_entity(id)
+            .map(|e| {
+                pw.ecs.get::<&CharacterControllerComp>(e).is_ok()
+                    || pw.ecs.get::<&NavAgentComp>(e).is_ok()
+                    || pw.ecs.get::<&TriggerVolumeComp>(e).is_ok()
+                    || pw.ecs.get::<&NavGridComp>(e).is_ok()
+            })
+            .unwrap_or(false)
+    })
+}
+
+fn mark_entity_and_descendants_dirty(
+    pw: &GameWorld,
+    root: EntityId,
+    dirty_instances: &mut Vec<EntityId>,
+) {
+    dirty_instances.push(root);
+    let mut stack: Vec<EntityId> = pw.children_of(root).to_vec();
+    while let Some(cid) = stack.pop() {
+        dirty_instances.push(cid);
+        stack.extend(pw.children_of(cid));
+    }
+}
+
+fn camera_horizontal_basis(cam: &OrbitCamera) -> ([f32; 2], [f32; 2]) {
+    let eye = cam.eye_position();
+    let mut fwd = Vec3::new(cam.target.x - eye.x, 0.0, cam.target.z - eye.z);
+    if fwd.length_squared() < 1e-6 {
+        fwd = Vec3::new(0.0, 0.0, -1.0);
+    } else {
+        fwd = fwd.normalize();
+    }
+    let right = Vec3::new(-fwd.z, 0.0, fwd.x);
+    ([fwd.x, fwd.z], [right.x, right.z])
+}
+
+/// Execute one fixed-timestep Gameplay tick on `play_world`:
+/// `NavGrid hazard refresh -> NavAgent RVO steering -> CharacterController (3-source KCC + GAS + Chem + Anim sync)
+///  -> Hierarchy transform update -> TriggerVolume Enter/Stay/Exit -> Luau trigger callbacks`.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn step_play_gameplay_tick(
+    pw: &mut GameWorld,
+    scripts: &mut LuauRuntime,
+    input: &InputState,
+    effective_cam: &OrbitCamera,
+    char_move_holds: &mut HashMap<EntityId, CharMoveHold>,
+    dt: f32,
+    sim_time: f32,
+    out: &mut ScriptStepOutput,
+) {
+    if !world_has_gameplay_components(pw) {
+        return;
+    }
+
+    // 1. Build unified 3-source collision world (Terrain + Static SDF/CSG + Destructible Voxels + Chemistry)
+    let cw = build_gameplay_collision_world(pw);
+
+    // 2. Ensure auto-bake NavGrids are baked and chemistry hazard costs are up to date
+    let mut first_baked_nav: Option<NavGridComp> = None;
+    let nav_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .map(|e| pw.ecs.get::<&NavGridComp>(e).is_ok())
+                    .unwrap_or(false)
+        })
+        .collect();
+    for nid in nav_ids {
+        if let Some(e) = pw.hecs_entity(nid) {
+            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+                if !ng.enabled {
+                    continue;
+                }
+                if (ng.runtime.width == 0 || ng.runtime.depth == 0) && ng.auto_bake_on_play {
+                    ng.bake_full(&cw);
+                } else if ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                    ng.refresh_chemistry_costs(&cw);
+                }
+                if first_baked_nav.is_none() && ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                    first_baked_nav = Some((*ng).clone());
+                }
+            }
+        }
+    }
+
+    // 3. Collect RVO peers (all active KCCs & NavAgents) + current positions
+    let mut entity_positions: HashMap<EntityId, [f32; 3]> = HashMap::new();
+    let mut peers: Vec<NavPeer> = Vec::new();
+    for &id in pw.entity_ids() {
+        if !pw.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = pw.hecs_entity(id) else {
+            continue;
+        };
+        let pos = pw
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+            .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| t.pos))
+            .unwrap_or([0.0; 3]);
+        entity_positions.insert(id, pos);
+
+        let kcc_info = pw
+            .ecs
+            .get::<&CharacterControllerComp>(e)
+            .ok()
+            .filter(|c| c.enabled)
+            .map(|c| ([c.runtime.velocity[0], c.runtime.velocity[2]], c.radius));
+        let nav_info = pw
+            .ecs
+            .get::<&NavAgentComp>(e)
+            .ok()
+            .filter(|a| a.enabled)
+            .map(|a| (a.runtime.desired_velocity_xz, a.avoidance_radius));
+        if let Some((vel_xz, radius)) = kcc_info.or(nav_info) {
+            peers.push(NavPeer {
+                entity_id: id.0,
+                pos,
+                vel_xz,
+                radius,
+            });
+        }
+    }
+
+    // 4. Step all active NavAgentComps against the first baked NavGrid
+    let mut nav_wish_xz: HashMap<EntityId, [f32; 2]> = HashMap::new();
+    let mut any_transform_changed = false;
+    if let Some(ref nav_grid) = first_baked_nav {
+        let agent_ids: Vec<EntityId> = pw
+            .entity_ids()
+            .iter()
+            .copied()
+            .filter(|&id| {
+                pw.is_effective_active(id)
+                    && pw
+                        .hecs_entity(id)
+                        .map(|e| pw.ecs.get::<&NavAgentComp>(e).is_ok())
+                        .unwrap_or(false)
+            })
+            .collect();
+
+        for aid in agent_ids {
+            let Some(e) = pw.hecs_entity(aid) else {
+                continue;
+            };
+            let agent_pos = entity_positions.get(&aid).copied().unwrap_or([0.0; 3]);
+            let follow_target_pos = pw
+                .ecs
+                .get::<&NavAgentComp>(e)
+                .ok()
+                .and_then(|na| match na.goal {
+                    NavGoal::FollowEntity { target_entity, .. } => {
+                        entity_positions.get(&EntityId(target_entity)).copied()
+                    }
+                    _ => None,
+                });
+            let has_kcc = pw
+                .ecs
+                .get::<&CharacterControllerComp>(e)
+                .ok()
+                .map(|c| c.enabled)
+                .unwrap_or(false);
+
+            let step_out = {
+                let Ok(mut na) = pw.ecs.get::<&mut NavAgentComp>(e) else {
+                    continue;
+                };
+                if !na.enabled {
+                    continue;
+                }
+                step_nav_agent(
+                    aid.0,
+                    &mut na,
+                    agent_pos,
+                    nav_grid,
+                    &cw,
+                    follow_target_pos,
+                    &peers,
+                    dt,
+                )
+            };
+
+            nav_wish_xz.insert(aid, step_out.wish_move_xz);
+
+            // Standalone NavAgent (no KCC): advance Transform with slope & wall penetration guards
+            if !has_kcc {
+                let vx = step_out.desired_velocity_xz[0];
+                let vz = step_out.desired_velocity_xz[1];
+                if vx.hypot(vz) > 1e-4 {
+                    let slope_cos = nav_grid.max_slope_deg.to_radians().cos();
+                    let agent_r = nav_grid.agent_radius.clamp(0.12, 1.5);
+                    let agent_h = nav_grid.agent_height.clamp(0.5, 4.0);
+                    let mut moved_standalone = false;
+                    if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
+                        let next_x = tr.pos[0] + vx * dt;
+                        let next_z = tr.pos[2] + vz * dt;
+                        let probe = cw
+                            .ground_probe(
+                                Vec3::new(next_x, tr.pos[1] + nav_grid.max_step_height, next_z),
+                                agent_r,
+                                nav_grid.max_step_height + nav_grid.max_drop_height,
+                                Some(aid.0),
+                            )
+                            .filter(|gh| gh.normal.y >= slope_cos);
+                        if let Some(gh) = probe {
+                            let cand = Vec3::new(next_x, gh.y, next_z);
+                            if cw
+                                .capsule_penetration(cand + Vec3::Y * 0.04, agent_r * 0.9, agent_h, Some(aid.0))
+                                .is_none()
+                            {
+                                tr.pos = cand.to_array();
+                                tr.rot_deg[1] = vx.atan2(vz).to_degrees();
+                                any_transform_changed = true;
+                                moved_standalone = true;
+                            }
+                        }
+                    }
+                    if moved_standalone {
+                        mark_entity_and_descendants_dirty(pw, aid, &mut out.dirty_instances);
+                    }
+                }
+            }
+        }
+    }
+
+    // 5. Step all active CharacterControllerComps (PlayerInput / NavAgent / ScriptOnly)
+    let (cam_fwd, cam_right) = camera_horizontal_basis(effective_cam);
+    let kcc_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .map(|e| pw.ecs.get::<&CharacterControllerComp>(e).is_ok())
+                    .unwrap_or(false)
+        })
+        .collect();
+
+    for cid in kcc_ids {
+        let Some(e) = pw.hecs_entity(cid) else {
+            continue;
+        };
+        let (cur_pos, cur_yaw) = pw
+            .ecs
+            .get::<&Transform>(e)
+            .map(|t| (t.pos, t.rot_deg[1]))
+            .unwrap_or(([0.0; 3], 0.0));
+
+        // Read GAS movement modifiers & status gates (normalized `current / base` so standard
+        // `combat_starter` MoveSpeed=4.0 yields 1.0x baseline and haste/snare/0-speed GEs scale cleanly!)
+        let (gas_speed_mult, gas_blocked, gas_frozen) = pw
+            .ecs
+            .get::<&AbilitySystemComp>(e)
+            .ok()
+            .map(|asc| {
+                let speed = match (
+                    asc.attributes.get_base("MoveSpeed"),
+                    asc.attributes.get_current("MoveSpeed"),
+                ) {
+                    (Some(base), Some(cur))
+                        if base.is_finite() && base > 1e-4 && cur.is_finite() =>
+                    {
+                        (cur / base).clamp(0.0, 4.0)
+                    }
+                    (_, Some(cur)) if cur.is_finite() => cur.clamp(0.0, 4.0),
+                    _ => 1.0,
+                };
+                let blocked = asc.has_tag(&GameplayTag::new("State.Debuff.Stun"))
+                    || asc.has_tag(&GameplayTag::new("State.Movement.Rooted"));
+                let frozen = asc.has_tag(&GameplayTag::new("State.Debuff.Frozen"))
+                    || asc.has_tag(&GameplayTag::new(engine_chemistry::TAG_STATE_FROZEN));
+                (speed, blocked, frozen)
+            })
+            .unwrap_or((1.0, false, false));
+
+        // Check active timed CharMove hold (from CLI / RPC `duration`)
+        let hold_input = if let Some(h) = char_move_holds.get_mut(&cid) {
+            let snap = (h.wish_xz, h.jump, h.sprint);
+            h.jump = false; // edge-trigger jump on first tick of hold
+            h.remaining -= dt;
+            if h.remaining <= 1e-5 {
+                char_move_holds.remove(&cid);
+            }
+            Some(snap)
+        } else {
+            None
+        };
+
+        let (step_out, auto_drive_anim) = {
+            let Ok(mut cc) = pw.ecs.get::<&mut CharacterControllerComp>(e) else {
+                continue;
+            };
+            if !cc.enabled {
+                continue;
+            }
+            let scripted_wish = cc.runtime.scripted_wish_xz;
+            let scripted_jump = cc.runtime.scripted_jump;
+            let scripted_sprint = cc.runtime.scripted_sprint;
+            // Consume 1-tick scripted impulse cleanly
+            cc.runtime.scripted_wish_xz = [0.0; 2];
+            cc.runtime.scripted_jump = false;
+            cc.runtime.scripted_sprint = false;
+
+            let (wish_move_xz, jump_pressed, mut jump_held, sprint) = match cc.control_mode {
+                CharacterControlMode::PlayerInput => {
+                    let mut fwd_in = 0.0f32;
+                    let mut right_in = 0.0f32;
+                    if input.pressed.contains("w") || input.pressed.contains("arrowup") {
+                        fwd_in += 1.0;
+                    }
+                    if input.pressed.contains("s") || input.pressed.contains("arrowdown") {
+                        fwd_in -= 1.0;
+                    }
+                    if input.pressed.contains("d") || input.pressed.contains("arrowright") {
+                        right_in += 1.0;
+                    }
+                    if input.pressed.contains("a") || input.pressed.contains("arrowleft") {
+                        right_in -= 1.0;
+                    }
+                    let mut wx = cam_fwd[0] * fwd_in + cam_right[0] * right_in;
+                    let mut wz = cam_fwd[1] * fwd_in + cam_right[1] * right_in;
+                    let mut jp = input.just_pressed.contains("space") || scripted_jump;
+                    let mut jh = input.pressed.contains("space") || scripted_jump;
+                    let mut sp = input.pressed.contains("shift")
+                        || input.pressed.contains("shiftleft")
+                        || scripted_sprint;
+
+                    if scripted_jump {
+                        cc.runtime.scripted_jump_rising = true;
+                    }
+                    if wx.hypot(wz) < 1e-4 {
+                        if scripted_wish[0].hypot(scripted_wish[1]) > 1e-4 {
+                            wx = scripted_wish[0];
+                            wz = scripted_wish[1];
+                        } else if let Some((hw, hj, hs)) = hold_input {
+                            wx = hw[0];
+                            wz = hw[1];
+                            if hj {
+                                cc.runtime.scripted_jump_rising = true;
+                            }
+                            jp |= hj;
+                            jh |= hj;
+                            sp |= hs;
+                        }
+                    }
+                    ([wx, wz], jp, jh, sp)
+                }
+                CharacterControlMode::NavAgent => {
+                    let mut wish = nav_wish_xz.get(&cid).copied().unwrap_or([0.0; 2]);
+                    let mut jp = scripted_jump;
+                    let mut sp = scripted_sprint;
+                    if scripted_wish[0].hypot(scripted_wish[1]) > 1e-4 {
+                        wish = scripted_wish;
+                    } else if let Some((hw, hj, hs)) = hold_input {
+                        wish = hw;
+                        jp |= hj;
+                        sp |= hs;
+                    }
+                    if jp {
+                        cc.runtime.scripted_jump_rising = true;
+                    }
+                    (wish, jp, jp, sp)
+                }
+                CharacterControlMode::ScriptOnly => {
+                    let (wish, jp, sp) = if scripted_wish[0].hypot(scripted_wish[1]) > 1e-4
+                        || scripted_jump
+                        || scripted_sprint
+                    {
+                        (scripted_wish, scripted_jump, scripted_sprint)
+                    } else if let Some(h) = hold_input {
+                        h
+                    } else {
+                        ([0.0; 2], false, false)
+                    };
+                    if jp {
+                        cc.runtime.scripted_jump_rising = true;
+                    }
+                    (wish, jp, jp, sp)
+                }
+            };
+
+            // Keep programmatic jumps (`CharMove` / `ctx.char.move`) at full height while ascending!
+            if cc.runtime.scripted_jump_rising {
+                jump_held = true;
+            }
+
+            let step_in = CharacterStepInput {
+                dt,
+                wish_move_xz,
+                jump_pressed,
+                jump_held,
+                sprint,
+                gas_speed_mult,
+                gas_movement_blocked: gas_blocked,
+                gas_frozen,
+                ignore_entity_id: Some(cid.0),
+            };
+            let res = step_character_controller(&mut cc, cur_pos, cur_yaw, &cw, &step_in);
+            if cc.runtime.scripted_jump_rising && (res.grounded || res.vertical_speed <= 0.0) {
+                cc.runtime.scripted_jump_rising = false;
+            }
+            (res, cc.auto_drive_anim)
+        };
+
+        let moved = (step_out.new_pos[0] - cur_pos[0]).abs() > 1e-5
+            || (step_out.new_pos[1] - cur_pos[1]).abs() > 1e-5
+            || (step_out.new_pos[2] - cur_pos[2]).abs() > 1e-5;
+        let rotated = step_out
+            .new_yaw_deg
+            .map(|y| (y - cur_yaw).abs() > 1e-3)
+            .unwrap_or(false);
+
+        if moved || rotated {
+            if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
+                tr.pos = step_out.new_pos;
+                if let Some(yaw) = step_out.new_yaw_deg {
+                    tr.rot_deg[1] = yaw;
+                }
+                any_transform_changed = true;
+            }
+            mark_entity_and_descendants_dirty(pw, cid, &mut out.dirty_instances);
+        }
+
+        // Emit interactive Terrain footprint trail when walking on TerrainComp
+        if let Some(trail_xz) = step_out.emit_trail_xz {
+            if !cw.terrains.is_empty() {
+                out.terrain_trails
+                    .push((trail_xz, TrailChannel::Print, 0.30, 0.75));
+            }
+        }
+
+        // Automatically drive AnimPlayerComp locomotion parameters (`Speed`, `Grounded`, `VerticalVel`, `Moving`)
+        if auto_drive_anim {
+            if let Ok(mut ap) = pw.ecs.get::<&mut AnimPlayerComp>(e) {
+                ap.set_float("Speed", step_out.horizontal_speed);
+                ap.set_bool("Grounded", step_out.grounded);
+                ap.set_float("VerticalVel", step_out.vertical_speed);
+                ap.set_bool("Moving", step_out.horizontal_speed > 0.15);
+            }
+        }
+    }
+
+    // 6. Rebuild hierarchy transforms so children & moved characters have exact GlobalTransforms before triggers!
+    if any_transform_changed {
+        pw.rebuild_children_and_transforms();
+    }
+
+    // 7. Evaluate TriggerVolumeComps -> emit deterministic Enter / Stay / Exit events -> Luau callbacks!
+    let trigger_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.hecs_entity(id)
+                .and_then(|e| pw.ecs.get::<&TriggerVolumeComp>(e).ok())
+                .map(|tv| {
+                    (pw.is_effective_active(id) && tv.enabled)
+                        || !tv.runtime.overlapping.is_empty()
+                })
+                .unwrap_or(false)
+        })
+        .collect();
+
+    if !trigger_ids.is_empty() {
+        let mut candidates: Vec<TriggerCandidate> = Vec::new();
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = pw.hecs_entity(id) else {
+                continue;
+            };
+            let pos = pw
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0.transform_point3(Vec3::ZERO))
+                .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| Vec3::from(t.pos)))
+                .unwrap_or(Vec3::ZERO);
+            let (radius, height, has_kcc) = pw
+                .ecs
+                .get::<&CharacterControllerComp>(e)
+                .ok()
+                .map(|c| (c.radius, c.height, true))
+                .unwrap_or((0.30, 1.20, false));
+            let is_dynamic_actor = has_kcc
+                || pw.ecs.get::<&NavAgentComp>(e).is_ok()
+                || pw.ecs.get::<&MpmBodyComp>(e).is_ok()
+                || pw.ecs.get::<&AbilitySystemComp>(e).is_ok();
+            let mut tags: Vec<String> = pw
+                .ecs
+                .get::<&Tags>(e)
+                .ok()
+                .map(|t| t.0.clone())
+                .unwrap_or_default();
+            if let Ok(asc) = pw.ecs.get::<&AbilitySystemComp>(e) {
+                for (gt, _) in asc.inspect_snapshot().active_tags {
+                    tags.push(gt);
+                }
+            }
+            candidates.push(TriggerCandidate {
+                entity_id: id.0,
+                pos,
+                radius,
+                height,
+                tags,
+                is_dynamic_actor,
+            });
+        }
+
+        let mut all_events = Vec::new();
+        for tid in trigger_ids {
+            let Some(e) = pw.hecs_entity(tid) else {
+                continue;
+            };
+            let active = pw.is_effective_active(tid);
+            let global = pw
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .unwrap_or(Mat4::IDENTITY);
+            if let Ok(mut tv) = pw.ecs.get::<&mut TriggerVolumeComp>(e) {
+                if !active {
+                    // Entity deactivated: temporarily treat as disabled to emit clean Exit events
+                    let prev_enabled = tv.enabled;
+                    tv.enabled = false;
+                    let evs = step_trigger_volume(tid.0, &mut tv, global, &candidates, dt);
+                    tv.enabled = prev_enabled;
+                    all_events.extend(evs);
+                } else {
+                    let evs = step_trigger_volume(tid.0, &mut tv, global, &candidates, dt);
+                    all_events.extend(evs);
+                }
+            }
+        }
+
+        if !all_events.is_empty() {
+            let trig_out = scripts.dispatch_trigger_events(
+                pw,
+                &all_events,
+                dt,
+                sim_time,
+                &input.pressed,
+                &input.just_pressed,
+            );
+            out.impulses.extend(trig_out.impulses);
+            out.cues.extend(trig_out.cues);
+            out.dirty_instances.extend(trig_out.dirty_instances);
+            out.structure_changed |= trig_out.structure_changed;
+            out.terrain_craters.extend(trig_out.terrain_craters);
+            out.terrain_trails.extend(trig_out.terrain_trails);
+            out.chem_injects.extend(trig_out.chem_injects);
+            out.destruct_blasts.extend(trig_out.destruct_blasts);
+            out.logs.extend(trig_out.logs);
+        }
+    }
+}

@@ -235,6 +235,22 @@ impl EngineSchedule {
                 } => host
                     .handle_destruct_blast(device, queue, entity, world_center, radius, power)
                     .map(Some),
+                RuntimeHook::NavBake { entity } => host.handle_nav_bake(entity).map(Some),
+                RuntimeHook::NavSetGoal { entity, goal } => {
+                    host.handle_nav_set_goal(entity, goal).map(Some)
+                }
+                RuntimeHook::CharMove {
+                    entity,
+                    wish_xz,
+                    jump,
+                    sprint,
+                    duration,
+                } => host
+                    .handle_char_move(entity, wish_xz, jump, sprint, duration)
+                    .map(Some),
+                RuntimeHook::CharTeleport { entity, pos } => host
+                    .handle_char_teleport(device, queue, entity, pos)
+                    .map(Some),
             };
             match hook_res {
                 Ok(Some(msg)) => hook_status = Some(msg),

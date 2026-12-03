@@ -7,13 +7,15 @@ use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
-    AbilitySystemComp, CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp,
-    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MaterialPaletteMode,
-    MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, PixelMaterialComp, PointLightComp,
-    ProceduralAnimComp, ProceduralSdfComp, RectLightComp, ScriptComp, ScriptValue, ShadingModel,
-    SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Transform,
+    AbilitySystemComp, CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp,
+    CsgGroupComp, DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind,
+    MaterialPaletteMode, MpmBodyComp, MpmMaterialKind, NavAgentComp, NavGridComp,
+    ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp,
+    RectLightComp, ScriptComp, ScriptValue, ShadingModel, SkyLightComp, SkyLightMode,
+    SplatAssetRefComp, SpotLightComp, Transform, TriggerVolumeComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gameplay::{CharacterControlMode, NavGoal, NavPathStatus, OffMeshLink, TriggerShape};
 use engine_gas::{AbilityDef, AbilitySpec, GameplayTag};
 use engine_pcg::{PcgNode, PcgWorldComp, default_whittaker_palette};
 use engine_scene::scene_doc::{
@@ -56,6 +58,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(DestructibleVoxelInspector),
         Box::new(SplatPaintLayerInspector),
         Box::new(SpriteExtrudeInspector),
+        Box::new(CharacterControllerInspector),
+        Box::new(TriggerVolumeInspector),
+        Box::new(NavGridInspector),
+        Box::new(NavAgentInspector),
     ]
 }
 
@@ -5462,6 +5468,723 @@ fn edit_sdf_axis(ui: &mut egui::Ui, salt: impl std::hash::Hash, axis: &mut SdfAx
     changed
 }
 
+// ─────────────────────────── 28. CharacterController ───────────────────────────
+
+struct CharacterControllerInspector;
+
+impl ComponentInspector for CharacterControllerInspector {
+    fn type_id(&self) -> &'static str {
+        "character_controller"
+    }
+    fn title(&self) -> &'static str {
+        "Character Controller (KCC)"
+    }
+    fn icon(&self) -> &'static str {
+        "🏃"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.character_controller.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            character_controller: Some(Some(CharacterControllerComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            character_controller: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut cc) = bp.character_controller.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+
+        if is_playing {
+            if let Some(ref snap) = ui_state.viewport_ctx.char_snapshot {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let status = if snap.grounded { "GROUNDED" } else { "AIRBORNE" };
+                        let col = if snap.grounded {
+                            egui::Color32::from_rgb(95, 240, 140)
+                        } else {
+                            egui::Color32::from_rgb(255, 195, 72)
+                        };
+                        ui.colored_label(col, status);
+                        ui.label(format!("Speed: {:.2} m/s", snap.horizontal_speed));
+                    });
+                    ui.small(format!(
+                        "Vel: ({:.2}, {:.2}, {:.2}) | Ground: {:?}",
+                        snap.velocity[0], snap.velocity[1], snap.velocity[2], snap.ground_entity
+                    ));
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            discrete_changed |= ui.checkbox(&mut cc.enabled, "Enabled").changed();
+            ui.horizontal(|ui| {
+                ui.label("Mode:");
+                egui::ComboBox::from_id_salt(("kcc_mode", id.0))
+                    .selected_text(cc.control_mode.label())
+                    .show_ui(ui, |ui| {
+                        for m in [
+                            CharacterControlMode::PlayerInput,
+                            CharacterControlMode::NavAgent,
+                            CharacterControlMode::ScriptOnly,
+                        ] {
+                            if ui.selectable_label(cc.control_mode == m, m.label()).clicked()
+                                && cc.control_mode != m
+                            {
+                                cc.control_mode = m;
+                                discrete_changed = true;
+                            }
+                        }
+                    });
+            });
+            ui.horizontal(|ui| {
+                ui.label("Capsule R/H:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.radius).speed(0.01).range(0.08..=3.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.height).speed(0.02).range(0.3..=8.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Speed / Sprint:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.move_speed).speed(0.1).range(0.1..=30.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cc.sprint_multiplier)
+                            .speed(0.05)
+                            .range(1.0..=3.5),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Jump / Gravity:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.jump_speed).speed(0.1).range(0.0..=30.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.gravity).speed(0.2).range(0.0..=80.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Slope° / Step:");
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut cc.max_slope_deg)
+                            .speed(0.5)
+                            .range(5.0..=80.0),
+                    )
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut cc.step_height).speed(0.01).range(0.0..=1.5))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut cc.auto_drive_anim, "Anim Sync").changed();
+                discrete_changed |= ui.checkbox(&mut cc.interact_chemistry, "Chem").changed();
+                discrete_changed |= ui.checkbox(&mut cc.emit_terrain_trails, "Trails").changed();
+            });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            cc.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    character_controller: Some(Some(cc)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("kcc:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 29. TriggerVolume ───────────────────────────
+
+struct TriggerVolumeInspector;
+
+impl ComponentInspector for TriggerVolumeInspector {
+    fn type_id(&self) -> &'static str {
+        "trigger_volume"
+    }
+    fn title(&self) -> &'static str {
+        "Trigger Volume (Luau Sensor)"
+    }
+    fn icon(&self) -> &'static str {
+        "🎯"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.trigger_volume.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            trigger_volume: Some(Some(TriggerVolumeComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            trigger_volume: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut tv) = bp.trigger_volume.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+
+        if is_playing {
+            if let Some(ref snap) = ui_state.viewport_ctx.trigger_snapshot {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let active_hit = !snap.overlapping_entities.is_empty();
+                    let col = if active_hit {
+                        egui::Color32::from_rgb(95, 255, 155)
+                    } else {
+                        egui::Color32::from_rgb(175, 195, 215)
+                    };
+                    ui.colored_label(
+                        col,
+                        format!(
+                            "Overlapping: {} | Fired: {} | CD: {:.2}s{}",
+                            snap.overlapping_entities.len(),
+                            snap.trigger_count,
+                            snap.cooldown_remaining,
+                            if snap.exhausted { " [EXHAUSTED]" } else { "" }
+                        ),
+                    );
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            discrete_changed |= ui.checkbox(&mut tv.enabled, "Enabled").changed();
+            ui.horizontal(|ui| {
+                ui.label("Shape:");
+                let cur_lbl = match tv.shape {
+                    TriggerShape::Box { .. } => "Box",
+                    TriggerShape::Sphere { .. } => "Sphere",
+                    TriggerShape::Capsule { .. } => "Capsule",
+                    TriggerShape::Cylinder { .. } => "Cylinder",
+                };
+                egui::ComboBox::from_id_salt(("trig_shape", id.0))
+                    .selected_text(cur_lbl)
+                    .show_ui(ui, |ui| {
+                        for (lbl, next_shape) in [
+                            ("Box", TriggerShape::Box { half_extents: [0.85, 0.75, 0.85] }),
+                            ("Sphere", TriggerShape::Sphere { radius: 1.0 }),
+                            ("Capsule", TriggerShape::Capsule { radius: 0.6, half_height: 0.8 }),
+                            ("Cylinder", TriggerShape::Cylinder { radius: 0.85, half_height: 0.75 }),
+                        ] {
+                            if ui.selectable_label(cur_lbl == lbl, lbl).clicked() && cur_lbl != lbl {
+                                tv.shape = next_shape;
+                                discrete_changed = true;
+                            }
+                        }
+                    });
+            });
+            match &mut tv.shape {
+                TriggerShape::Box { half_extents } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Half Extents:");
+                        for c in half_extents.iter_mut() {
+                            continuous_changed |= ui
+                                .add(egui::DragValue::new(c).speed(0.02).range(0.05..=50.0))
+                                .changed();
+                        }
+                    });
+                }
+                TriggerShape::Sphere { radius } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
+                            .changed();
+                    });
+                }
+                TriggerShape::Capsule {
+                    radius,
+                    half_height,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius / HalfH:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
+                            .changed();
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(half_height).speed(0.02).range(0.0..=50.0))
+                            .changed();
+                    });
+                }
+                TriggerShape::Cylinder {
+                    radius,
+                    half_height,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Radius / HalfH:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(radius).speed(0.02).range(0.05..=50.0))
+                            .changed();
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(half_height).speed(0.02).range(0.05..=50.0))
+                            .changed();
+                    });
+                }
+            }
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut tv.one_shot, "One-Shot").changed();
+                discrete_changed |= ui.checkbox(&mut tv.detect_all_entities, "Detect All").changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Cooldown (s):");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut tv.cooldown).speed(0.05).range(0.0..=300.0))
+                    .changed();
+            });
+            ui.small(format!(
+                "Filter Tags: {} (dispatches Luau on_trigger_enter/stay/exit)",
+                if tv.filter_tags.is_empty() {
+                    "(any dynamic actor)".to_string()
+                } else {
+                    tv.filter_tags.join(", ")
+                }
+            ));
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            tv.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    trigger_volume: Some(Some(tv)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("trigger:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 30. NavGrid ───────────────────────────
+
+struct NavGridInspector;
+
+impl ComponentInspector for NavGridInspector {
+    fn type_id(&self) -> &'static str {
+        "nav_grid"
+    }
+    fn title(&self) -> &'static str {
+        "NavGrid (2.5D Layered)"
+    }
+    fn icon(&self) -> &'static str {
+        "🧭"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.nav_grid.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            nav_grid: Some(Some(NavGridComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            nav_grid: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut ng) = bp.nav_grid.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+
+        ui.horizontal(|ui| {
+            if ui
+                .small_button("🧭 Bake NavGrid")
+                .on_hover_text("Bake 2.5D layered walkable spans from Terrain + SDF + Destructible Voxels")
+                .clicked()
+            {
+                ui_state.pending_extra_commands.push((
+                    EngineCommand::NavBake {
+                        entity: Some(id),
+                        edit_persistent: !is_playing,
+                    },
+                    None,
+                ));
+            }
+            if let Some(ref snap) = ui_state.viewport_ctx.nav_grid_snapshot {
+                ui.small(format!(
+                    "{}×{} | {} spans | gen #{}",
+                    snap.width, snap.depth, snap.walkable_spans, snap.generation
+                ));
+            }
+        });
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut ng.enabled, "Enabled").changed();
+                discrete_changed |= ui
+                    .checkbox(&mut ng.auto_bake_on_play, "Auto-Bake on Play")
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bounds Min XZ:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.bounds_min[0]).speed(0.1))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.bounds_min[1]).speed(0.1))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Bounds Max XZ:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.bounds_max[0]).speed(0.1))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.bounds_max[1]).speed(0.1))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Cell / Agent R:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.cell_size).speed(0.02).range(0.15..=4.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.agent_radius).speed(0.02).range(0.1..=2.0))
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Step / Slope° / Hazard:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.max_step_height).speed(0.02).range(0.05..=2.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut ng.max_slope_deg).speed(0.5).range(10.0..=75.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut ng.hazard_cost_weight)
+                            .speed(0.2)
+                            .range(0.0..=50.0),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.small(format!("Off-Mesh Links: {}/64", ng.off_mesh_links.len()));
+                if ui
+                    .add_enabled(ng.off_mesh_links.len() < 64, egui::Button::new("+ Jump Link").small())
+                    .clicked()
+                {
+                    ng.off_mesh_links.push(OffMeshLink {
+                        start: [0.0, 0.0, 0.0],
+                        end: [2.0, 1.0, 0.0],
+                        bidirectional: true,
+                        cost_mult: 1.3,
+                    });
+                    discrete_changed = true;
+                }
+            });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            ng.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    nav_grid: Some(Some(ng)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("nav_grid:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 31. NavAgent ───────────────────────────
+
+struct NavAgentInspector;
+
+impl ComponentInspector for NavAgentInspector {
+    fn type_id(&self) -> &'static str {
+        "nav_agent"
+    }
+    fn title(&self) -> &'static str {
+        "NavAgent (AI Pathing + RVO)"
+    }
+    fn icon(&self) -> &'static str {
+        "🤖"
+    }
+    fn interactive_in_play(&self) -> bool {
+        true
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.nav_agent.is_some()
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch {
+            nav_agent: Some(Some(NavAgentComp::default())),
+            ..Default::default()
+        }
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch {
+            nav_agent: Some(None),
+            ..Default::default()
+        }
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut na) = bp.nav_agent.clone() else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut continuous_changed = false;
+        let mut discrete_changed = false;
+
+        if is_playing {
+            if let Some(ref snap) = ui_state.viewport_ctx.nav_agent_snapshot {
+                egui::Frame::group(ui.style()).show(ui, |ui| {
+                    let status_str = match snap.status {
+                        NavPathStatus::Idle => "IDLE",
+                        NavPathStatus::Moving => "MOVING",
+                        NavPathStatus::Arrived => "ARRIVED",
+                        NavPathStatus::Unreachable => "UNREACHABLE",
+                    };
+                    ui.small(format!(
+                        "Status: {status_str} | Remaining WPs: {} | Patrol #{}",
+                        snap.remaining_waypoints, snap.patrol_index
+                    ));
+                });
+                ui.add_space(4.0);
+            }
+        }
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.horizontal(|ui| {
+                discrete_changed |= ui.checkbox(&mut na.enabled, "Enabled").changed();
+                discrete_changed |= ui.checkbox(&mut na.avoid_hazards, "Avoid Hazards").changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("Goal:");
+                let cur_goal = match na.goal {
+                    NavGoal::Idle => "Idle",
+                    NavGoal::Point { .. } => "Point",
+                    NavGoal::FollowEntity { .. } => "FollowEntity",
+                    NavGoal::Patrol { .. } => "Patrol",
+                };
+                egui::ComboBox::from_id_salt(("nav_agent_goal", id.0))
+                    .selected_text(cur_goal)
+                    .show_ui(ui, |ui| {
+                        for (lbl, g) in [
+                            ("Idle", NavGoal::Idle),
+                            ("Point", NavGoal::Point { pos: [0.0, 0.0, 0.0] }),
+                            (
+                                "FollowEntity",
+                                NavGoal::FollowEntity {
+                                    target_entity: 1,
+                                    repath_distance: 0.65,
+                                },
+                            ),
+                            (
+                                "Patrol",
+                                NavGoal::Patrol {
+                                    waypoints: vec![[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+                                    loop_patrol: true,
+                                    wait_seconds: 0.5,
+                                },
+                            ),
+                        ] {
+                            if ui.selectable_label(cur_goal == lbl, lbl).clicked()
+                                && cur_goal != lbl
+                            {
+                                na.goal = g;
+                                discrete_changed = true;
+                            }
+                        }
+                    });
+            });
+            match &mut na.goal {
+                NavGoal::Idle => {}
+                NavGoal::Point { pos } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Target:");
+                        continuous_changed |= drag_vec3(ui, pos, 0.05);
+                    });
+                }
+                NavGoal::FollowEntity {
+                    target_entity,
+                    repath_distance,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Target ID / Repath:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(target_entity).speed(1.0))
+                            .changed();
+                        continuous_changed |= ui
+                            .add(
+                                egui::DragValue::new(repath_distance)
+                                    .speed(0.05)
+                                    .range(0.1..=20.0),
+                            )
+                            .changed();
+                    });
+                }
+                NavGoal::Patrol {
+                    waypoints,
+                    loop_patrol,
+                    wait_seconds,
+                } => {
+                    ui.horizontal(|ui| {
+                        discrete_changed |= ui.checkbox(loop_patrol, "Loop").changed();
+                        ui.label("Wait:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(wait_seconds).speed(0.05).range(0.0..=30.0))
+                            .changed();
+                        if ui.small_button("+ WP").clicked() && waypoints.len() < 256 {
+                            waypoints.push([0.0, 0.0, 0.0]);
+                            discrete_changed = true;
+                        }
+                    });
+                    let mut rm_idx: Option<usize> = None;
+                    for (idx, wp) in waypoints.iter_mut().enumerate() {
+                        ui.horizontal(|ui| {
+                            ui.small(format!("#{idx}"));
+                            continuous_changed |= drag_vec3(ui, wp, 0.05);
+                            if ui.small_button("×").clicked() {
+                                rm_idx = Some(idx);
+                            }
+                        });
+                    }
+                    if let Some(i) = rm_idx {
+                        waypoints.remove(i);
+                        discrete_changed = true;
+                    }
+                }
+            }
+            ui.horizontal(|ui| {
+                ui.label("Speed / Stop Dist:");
+                continuous_changed |= ui
+                    .add(egui::DragValue::new(&mut na.speed).speed(0.1).range(0.1..=25.0))
+                    .changed();
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut na.stopping_distance)
+                            .speed(0.02)
+                            .range(0.05..=5.0),
+                    )
+                    .changed();
+            });
+            ui.horizontal(|ui| {
+                ui.label("RVO Rad / Str:");
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut na.avoidance_radius)
+                            .speed(0.02)
+                            .range(0.1..=4.0),
+                    )
+                    .changed();
+                continuous_changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut na.avoidance_strength)
+                            .speed(0.05)
+                            .range(0.0..=4.0),
+                    )
+                    .changed();
+            });
+        });
+
+        if !is_playing && (continuous_changed || discrete_changed) {
+            na.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch {
+                    nav_agent: Some(Some(na)),
+                    ..Default::default()
+                }),
+                coalesce_key: if discrete_changed {
+                    None
+                } else {
+                    Some(format!("nav_agent:{}", id.0))
+                },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5470,11 +6193,15 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 27);
+        assert_eq!(list.len(), 31);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 27, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 31, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
+        assert!(ids.contains("character_controller"));
+        assert!(ids.contains("trigger_volume"));
+        assert!(ids.contains("nav_grid"));
+        assert!(ids.contains("nav_agent"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
@@ -5490,5 +6217,21 @@ mod tests {
         assert!(matches!(add_s.sprite_extrude, Some(Some(ref s)) if s.outline_group_id == 11));
         let rem_s = sprite_insp.remove();
         assert!(matches!(rem_s.sprite_extrude, Some(None)));
+
+        let kcc_insp = list.iter().find(|i| i.type_id() == "character_controller").unwrap();
+        assert!(matches!(kcc_insp.add_default(&bp, 1).character_controller, Some(Some(_))));
+        assert!(matches!(kcc_insp.remove().character_controller, Some(None)));
+
+        let trig_insp = list.iter().find(|i| i.type_id() == "trigger_volume").unwrap();
+        assert!(matches!(trig_insp.add_default(&bp, 1).trigger_volume, Some(Some(_))));
+        assert!(matches!(trig_insp.remove().trigger_volume, Some(None)));
+
+        let ng_insp = list.iter().find(|i| i.type_id() == "nav_grid").unwrap();
+        assert!(matches!(ng_insp.add_default(&bp, 1).nav_grid, Some(Some(_))));
+        assert!(matches!(ng_insp.remove().nav_grid, Some(None)));
+
+        let na_insp = list.iter().find(|i| i.type_id() == "nav_agent").unwrap();
+        assert!(matches!(na_insp.add_default(&bp, 1).nav_agent, Some(Some(_))));
+        assert!(matches!(na_insp.remove().nav_agent, Some(None)));
     }
 }

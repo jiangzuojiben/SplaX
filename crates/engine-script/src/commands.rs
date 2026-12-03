@@ -164,6 +164,34 @@ pub enum ScriptCommand {
         radius: f32,
         power: f32,
     },
+    CharMove {
+        entity: EntityId,
+        wish_xz: [f32; 2],
+        jump: bool,
+        sprint: bool,
+    },
+    CharTeleport {
+        entity: EntityId,
+        pos: [f32; 3],
+    },
+    NavSetPoint {
+        entity: EntityId,
+        pos: [f32; 3],
+    },
+    NavFollowEntity {
+        entity: EntityId,
+        target: EntityId,
+        repath_distance: f32,
+    },
+    NavSetPatrol {
+        entity: EntityId,
+        waypoints: Vec<[f32; 3]>,
+        loop_patrol: bool,
+        wait_seconds: f32,
+    },
+    NavStop {
+        entity: EntityId,
+    },
 }
 
 /// Aggregated side-effects returned by `LuauRuntime::step_tick` for `EngineHost` reconciliation.

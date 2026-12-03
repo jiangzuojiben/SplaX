@@ -18,9 +18,12 @@ use engine_command::command::{
 use engine_command::schema::dump_schema;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, EntityId, GlobalTransform, PixelMaterialComp,
-    ProceduralSdfComp, SkeletonComp, SplatAssetRefComp, SpriteExtrudeComp, TerrainComp, Transform,
+    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, EntityId, GlobalTransform,
+    PixelMaterialComp, ProceduralSdfComp, SkeletonComp, SplatAssetRefComp, SpriteExtrudeComp,
+    TerrainComp, Transform,
 };
+use engine_gameplay::{CharacterStepInput, NavGoal, step_character_controller};
+use engine_scene::gameplay_preset::build_gameplay_collision_world;
 use engine_splat::paint::{
     BuiltInStamp, PaintBlendMode, PaintDab, PaintFalloff, PaintOp, PaintStrokeStyle,
 };
@@ -280,6 +283,132 @@ enum Commands {
     Sprite {
         #[command(subcommand)]
         action: SpriteAction,
+    },
+    /// 2.5D Layered Navigation Grid & AI Pathing (bake, path, inspect, set-goal)
+    Nav {
+        #[command(subcommand)]
+        action: NavAction,
+    },
+    /// Standard Kinematic Character Controller (move, teleport, inspect)
+    Char {
+        #[command(subcommand)]
+        action: CharAction,
+    },
+    /// Pure Luau-Callback Spatial Trigger Volumes (list, inspect)
+    Trigger {
+        #[command(subcommand)]
+        action: TriggerAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum NavAction {
+    /// Bake a 2.5D layered NavGridComp from Terrain + Static SDF/CSG + Destructible Voxels
+    Bake {
+        /// Optional NavGridComp entity ID (defaults to first active NavGridComp)
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Persist bake on Edit world (live mode defaults to Play runtime)
+        #[arg(long)]
+        edit_persistent: bool,
+    },
+    /// Compute a 2.5D A* string-pulled path between two world points
+    Path {
+        /// Optional NavGridComp entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+        /// Start point `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        from: String,
+        /// Goal point `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        to: String,
+        /// Ignore EnvironmentFieldComp chemistry hazard costs
+        #[arg(long)]
+        ignore_hazards: bool,
+    },
+    /// Inspect NavGridComp (baked cells/spans/generation) or NavAgentComp (goal/status/path)
+    Inspect {
+        /// Optional entity ID (defaults to first active NavGridComp)
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Set a NavAgentComp goal (`idle`, `point`, `follow`, `patrol`)
+    SetGoal {
+        entity_id: u64,
+        /// Goal mode: idle | point | follow | patrol
+        #[arg(long)]
+        mode: String,
+        /// Target world position `X,Y,Z` for `--mode point`
+        #[arg(long, allow_hyphen_values = true)]
+        pos: Option<String>,
+        /// Target entity ID for `--mode follow`
+        #[arg(long)]
+        target: Option<u64>,
+        /// Semicolon-separated waypoints `X1,Y1,Z1;X2,Y2,Z2` for `--mode patrol`
+        #[arg(long, allow_hyphen_values = true)]
+        waypoints: Option<String>,
+        /// Loop patrol waypoints (default true)
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        loop_patrol: bool,
+        /// Seconds to pause at each patrol waypoint
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.5)]
+        wait: f32,
+        /// Repath distance threshold for `--mode follow`
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.65)]
+        repath_dist: f32,
+        /// Persist goal onto Edit world
+        #[arg(long)]
+        edit_persistent: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum CharAction {
+    /// Drive a CharacterControllerComp with wish direction XZ, jump, sprint, and optional duration/frames
+    Move {
+        entity_id: u64,
+        /// World-space wish X in [-1, 1]
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        dx: f32,
+        /// World-space wish Z in [-1, 1]
+        #[arg(long, allow_hyphen_values = true, default_value_t = 0.0)]
+        dz: f32,
+        /// Trigger jump
+        #[arg(long)]
+        jump: bool,
+        /// Hold sprint multiplier
+        #[arg(long)]
+        sprint: bool,
+        /// Optional hold duration in seconds (live mode / offline multi-frame)
+        #[arg(long, allow_hyphen_values = true)]
+        duration: Option<f32>,
+        /// Optional simulation frames to advance immediately (default 0 live, 1 offline; max 3600)
+        #[arg(long, default_value_t = 0)]
+        step_frames: u32,
+    },
+    /// Teleport a CharacterControllerComp to world position `X,Y,Z`
+    Teleport {
+        entity_id: u64,
+        /// Target world position `X,Y,Z`
+        #[arg(long, allow_hyphen_values = true)]
+        pos: String,
+        /// Persist teleport onto Edit world
+        #[arg(long)]
+        edit_persistent: bool,
+    },
+    /// Inspect CharacterControllerComp position, velocity, grounded & ground_entity state
+    Inspect { entity_id: u64 },
+}
+
+#[derive(Subcommand)]
+enum TriggerAction {
+    /// List all TriggerVolumeComp entities with shapes, filter tags & live overlap counts
+    List,
+    /// Inspect one TriggerVolumeComp (or all triggers if `--entity` omitted)
+    Inspect {
+        #[arg(long)]
+        entity: Option<u64>,
     },
 }
 
@@ -2464,6 +2593,148 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     entity: EntityId(*entity_id),
                 })
             }
+        },
+        Commands::Nav { action } => match action {
+            NavAction::Bake {
+                entity,
+                edit_persistent,
+            } => rpc
+                .call(
+                    "engine.nav_bake",
+                    serde_json::json!({
+                        "entity": entity.map(EntityId),
+                        "edit_persistent": edit_persistent,
+                    }),
+                )
+                .map_err(CliErr::from_rpc),
+            NavAction::Path {
+                entity,
+                from,
+                to,
+                ignore_hazards,
+            } => {
+                let from_v = parse_vec3_csv(from, "--from")?;
+                let to_v = parse_vec3_csv(to, "--to")?;
+                rpc.call(
+                    "engine.nav_find_path",
+                    serde_json::json!({
+                        "entity": entity.map(EntityId),
+                        "from": from_v,
+                        "to": to_v,
+                        "avoid_hazards": !*ignore_hazards,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            NavAction::Inspect { entity } => query(EngineQuery::NavInspect {
+                entity: entity.map(EntityId),
+            }),
+            NavAction::SetGoal {
+                entity_id,
+                mode,
+                pos,
+                target,
+                waypoints,
+                loop_patrol,
+                wait,
+                repath_dist,
+                edit_persistent,
+            } => {
+                let goal = build_cli_nav_goal(
+                    mode,
+                    pos.as_deref(),
+                    *target,
+                    waypoints.as_deref(),
+                    *loop_patrol,
+                    *wait,
+                    *repath_dist,
+                )?;
+                rpc.call(
+                    "engine.nav_set_goal",
+                    serde_json::json!({
+                        "entity": EntityId(*entity_id),
+                        "goal": goal,
+                        "edit_persistent": edit_persistent,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+        },
+        Commands::Char { action } => match action {
+            CharAction::Move {
+                entity_id,
+                dx,
+                dz,
+                jump,
+                sprint,
+                duration,
+                step_frames,
+            } => {
+                validate_cli_char_move(*dx, *dz, *duration, *step_frames)?;
+                // Maintain Live <-> Offline parity: if `--step-frames N` is supplied without explicit
+                // `--duration`, hold the wish input across all N stepped frames (`N / 60s`)!
+                let effective_duration = match (*duration, *step_frames) {
+                    (Some(d), _) => Some(d),
+                    (None, n) if n > 1 => Some(((n as f32) / 60.0).min(60.0)),
+                    _ => None,
+                };
+                let move_res = rpc
+                    .call(
+                        "engine.char_move",
+                        serde_json::json!({
+                            "entity": EntityId(*entity_id),
+                            "wish_xz": [*dx, *dz],
+                            "jump": jump,
+                            "sprint": sprint,
+                            "duration": effective_duration,
+                        }),
+                    )
+                    .map_err(CliErr::from_rpc)?;
+                if *step_frames > 0 {
+                    let _ = exec(EngineCommand::StepSim {
+                        frames: *step_frames,
+                        dt: Some(1.0 / 60.0),
+                    })?;
+                    let state = rpc
+                        .call(
+                            "engine.char_state",
+                            serde_json::json!({ "entity": EntityId(*entity_id) }),
+                        )
+                        .map_err(CliErr::from_rpc)?;
+                    Ok(serde_json::json!({ "receipt": move_res, "state": state }))
+                } else {
+                    Ok(move_res)
+                }
+            }
+            CharAction::Teleport {
+                entity_id,
+                pos,
+                edit_persistent,
+            } => {
+                let pos_v = parse_vec3_csv(pos, "--pos")?;
+                exec(EngineCommand::CharTeleport {
+                    entity: EntityId(*entity_id),
+                    pos: pos_v,
+                    edit_persistent: *edit_persistent,
+                })
+            }
+            CharAction::Inspect { entity_id } => rpc
+                .call(
+                    "engine.char_state",
+                    serde_json::json!({ "entity": EntityId(*entity_id) }),
+                )
+                .map_err(CliErr::from_rpc),
+        },
+        Commands::Trigger { action } => match action {
+            TriggerAction::List => rpc
+                .call("engine.trigger_inspect", serde_json::json!({}))
+                .map_err(CliErr::from_rpc),
+            TriggerAction::Inspect { entity } => rpc
+                .call(
+                    "engine.trigger_inspect",
+                    serde_json::json!({ "entity": entity.map(EntityId) }),
+                )
+                .map_err(CliErr::from_rpc),
         },
         Commands::Asset { action } => match action {
             AssetAction::Import {
@@ -5531,6 +5802,269 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }))
             }
         },
+        Commands::Nav { action } => match action {
+            NavAction::Bake { entity, .. } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::NavBake {
+                            entity: entity.map(EntityId),
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if is_missing_entity_or_component_err(&e) {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let info = bus
+                    .query_cpu(
+                        &state,
+                        EngineQuery::NavInspect {
+                            entity: entity.map(EntityId),
+                        },
+                    )
+                    .map_err(CliErr::internal)?;
+                Ok(serde_json::json!({ "receipt": receipt, "nav": info }))
+            }
+            NavAction::Path {
+                entity,
+                from,
+                to,
+                ignore_hazards,
+            } => {
+                let from_v = parse_vec3_csv(from, "--from")?;
+                let to_v = parse_vec3_csv(to, "--to")?;
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::NavFindPath {
+                        entity: entity.map(EntityId),
+                        from: from_v,
+                        to: to_v,
+                        avoid_hazards: !*ignore_hazards,
+                    },
+                )
+                .map_err(|e| {
+                    if is_missing_entity_or_component_err(&e) {
+                        CliErr::not_found(e)
+                    } else {
+                        CliErr::validation(e)
+                    }
+                })
+            }
+            NavAction::Inspect { entity } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::NavInspect {
+                        entity: entity.map(EntityId),
+                    },
+                )
+                .map_err(|e| {
+                    if is_missing_entity_or_component_err(&e) {
+                        CliErr::not_found(e)
+                    } else {
+                        CliErr::validation(e)
+                    }
+                })
+            }
+            NavAction::SetGoal {
+                entity_id,
+                mode,
+                pos,
+                target,
+                waypoints,
+                loop_patrol,
+                wait,
+                repath_dist,
+                ..
+            } => {
+                let goal = build_cli_nav_goal(
+                    mode,
+                    pos.as_deref(),
+                    *target,
+                    waypoints.as_deref(),
+                    *loop_patrol,
+                    *wait,
+                    *repath_dist,
+                )?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::NavSetGoal {
+                            entity: EntityId(*entity_id),
+                            goal,
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") || e.contains("has no NavAgentComp") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+        },
+        Commands::Char { action } => match action {
+            CharAction::Move {
+                entity_id,
+                dx,
+                dz,
+                jump,
+                sprint,
+                duration,
+                step_frames,
+            } => {
+                validate_cli_char_move(*dx, *dz, *duration, *step_frames)?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let eid = EntityId(*entity_id);
+                let e = state
+                    .world
+                    .hecs_entity(eid)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {} not found", eid.0)))?;
+                let mut cc = state
+                    .world
+                    .ecs
+                    .get::<&CharacterControllerComp>(e)
+                    .map(|c| (*c).clone())
+                    .map_err(|_| {
+                        CliErr::not_found(format!("Entity {} has no CharacterControllerComp", eid.0))
+                    })?;
+                let (mut cur_pos, mut cur_yaw) = state
+                    .world
+                    .ecs
+                    .get::<&Transform>(e)
+                    .map(|t| (t.pos, t.rot_deg[1]))
+                    .unwrap_or(([0.0; 3], 0.0));
+                let cw = build_gameplay_collision_world(&state.world);
+                let dt = 1.0 / 60.0;
+                let frames = if *step_frames > 0 {
+                    *step_frames
+                } else if let Some(dur) = *duration {
+                    ((dur / dt).round() as u32).clamp(1, 1800)
+                } else {
+                    1
+                };
+                for f in 0..frames {
+                    let hold_j = *jump && cc.runtime.velocity[1] >= 0.0;
+                    let out = step_character_controller(
+                        &mut cc,
+                        cur_pos,
+                        cur_yaw,
+                        &cw,
+                        &CharacterStepInput {
+                            dt,
+                            wish_move_xz: [dx.clamp(-1.0, 1.0), dz.clamp(-1.0, 1.0)],
+                            jump_pressed: *jump && f == 0,
+                            jump_held: hold_j,
+                            sprint: *sprint,
+                            ignore_entity_id: Some(eid.0),
+                            ..Default::default()
+                        },
+                    );
+                    cur_pos = out.new_pos;
+                    if let Some(y) = out.new_yaw_deg {
+                        cur_yaw = y;
+                    }
+                }
+                if let Ok(mut tr) = state.world.ecs.get::<&mut Transform>(e) {
+                    tr.pos = cur_pos;
+                    tr.rot_deg[1] = cur_yaw;
+                }
+                if let Ok(mut live_cc) = state.world.ecs.get::<&mut CharacterControllerComp>(e) {
+                    *live_cc = cc;
+                }
+                state.world.rebuild_children_and_transforms();
+                let saved = save_if_requested(cli, &state)?;
+                let info = bus
+                    .query_cpu(&state, EngineQuery::CharInspect { entity: eid })
+                    .map_err(CliErr::internal)?;
+                Ok(serde_json::json!({
+                    "frames_stepped": frames,
+                    "character": info,
+                    "saved": saved,
+                }))
+            }
+            CharAction::Teleport {
+                entity_id,
+                pos,
+                ..
+            } => {
+                let pos_v = parse_vec3_csv(pos, "--pos")?;
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::CharTeleport {
+                            entity: EntityId(*entity_id),
+                            pos: pos_v,
+                            edit_persistent: true,
+                        },
+                        None,
+                    )
+                    .map_err(|e| {
+                        if e.contains("not found") {
+                            CliErr::not_found(e)
+                        } else {
+                            CliErr::validation(e)
+                        }
+                    })?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+            CharAction::Inspect { entity_id } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::CharInspect {
+                        entity: EntityId(*entity_id),
+                    },
+                )
+                .map_err(|e| {
+                    if e.contains("not found") || e.contains("has no CharacterControllerComp") {
+                        CliErr::not_found(e)
+                    } else {
+                        CliErr::validation(e)
+                    }
+                })
+            }
+        },
+        Commands::Trigger { action } => match action {
+            TriggerAction::List => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(&state, EngineQuery::TriggerInspect { entity: None })
+                    .map_err(CliErr::internal)
+            }
+            TriggerAction::Inspect { entity } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                bus.query_cpu(
+                    &state,
+                    EngineQuery::TriggerInspect {
+                        entity: entity.map(EntityId),
+                    },
+                )
+                .map_err(|e| {
+                    if e.contains("not found") || e.contains("has no TriggerVolumeComp") {
+                        CliErr::not_found(e)
+                    } else {
+                        CliErr::validation(e)
+                    }
+                })
+            }
+        },
     }
 }
 
@@ -7922,6 +8456,276 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_gameplay_nav_char_trigger_offline_and_validation() {
+        // 1. Trigger list on gameplay_arena
+        let cli_trig = Cli::try_parse_from(["claw", "trigger", "list", "--preset", "gameplay_arena"])
+            .expect("parse trigger list");
+        let trig_res = dispatch_offline(&cli_trig).expect("trigger list");
+        let trigs = trig_res.as_array().expect("trigger array");
+        assert_eq!(trigs.len(), 3, "gameplay_arena must list 3 TriggerVolumeComp zones");
+
+        // 2. Nav bake & path across WoodenBridge
+        let cli_bake = Cli::try_parse_from(["claw", "nav", "bake", "--preset", "gameplay_arena"])
+            .expect("parse nav bake");
+        let bake_res = dispatch_offline(&cli_bake).expect("nav bake");
+        assert!(
+            bake_res["nav"]["snapshot"]["walkable_spans"]
+                .as_u64()
+                .unwrap_or(0)
+                > 100
+        );
+
+        let cli_path = Cli::try_parse_from([
+            "claw",
+            "nav",
+            "path",
+            "--from",
+            "-2.0,0.0,0.2",
+            "--to",
+            "2.4,0.0,0.2",
+            "--preset",
+            "gameplay_arena",
+        ])
+        .expect("parse nav path");
+        let path_res = dispatch_offline(&cli_path).expect("nav path");
+        assert_eq!(path_res["found"], true);
+        assert!(path_res["waypoints"].as_array().unwrap().len() >= 2);
+
+        // 3. Find PlayerKnight & PatrolGuard IDs via scene inspect
+        let cli_list = Cli::try_parse_from(["claw", "scene", "inspect", "--preset", "gameplay_arena"])
+            .expect("parse scene inspect");
+        let ents = dispatch_offline(&cli_list).expect("scene inspect");
+        let player_id = ents["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "PlayerKnight")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+        let guard_id = ents["entities"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["name"] == "PatrolGuard")
+            .unwrap()["id"]
+            .as_u64()
+            .unwrap();
+
+        // 4. Char inspect, move (offline headless KCC step!), & teleport
+        let cli_move = Cli::try_parse_from([
+            "claw",
+            "char",
+            "move",
+            &player_id.to_string(),
+            "--dx",
+            "1.0",
+            "--dz",
+            "0.0",
+            "--step-frames",
+            "15",
+            "--preset",
+            "gameplay_arena",
+        ])
+        .expect("parse char move");
+        let move_res = dispatch_offline(&cli_move).expect("char move");
+        assert!(
+            move_res["character"]["pos"][0].as_f64().unwrap() > -3.0,
+            "PlayerKnight should move +X from -3.2: {move_res}"
+        );
+
+        let cli_goal = Cli::try_parse_from([
+            "claw",
+            "nav",
+            "set-goal",
+            &guard_id.to_string(),
+            "--mode",
+            "point",
+            "--pos",
+            "1.5,0.0,0.2",
+            "--preset",
+            "gameplay_arena",
+        ])
+        .expect("parse nav set-goal");
+        dispatch_offline(&cli_goal).expect("nav set-goal");
+
+        let cli_tp = Cli::try_parse_from([
+            "claw",
+            "char",
+            "teleport",
+            &player_id.to_string(),
+            "--pos",
+            "1.25,0.0,0.5",
+            "--preset",
+            "gameplay_arena",
+        ])
+        .expect("parse char teleport");
+        dispatch_offline(&cli_tp).expect("char teleport");
+
+        let trig_id = trigs[0]["entity"].as_u64().unwrap();
+        let cli_trig_one = Cli::try_parse_from([
+            "claw",
+            "trigger",
+            "inspect",
+            "--entity",
+            &trig_id.to_string(),
+            "--preset",
+            "gameplay_arena",
+        ])
+        .expect("parse trigger inspect");
+        let trig_one = dispatch_offline(&cli_trig_one).expect("trigger inspect");
+        assert_eq!(trig_one["entity"], trig_id);
+
+        // 5. Validation errors must exit with code 2, missing entity/component with code 3
+        let too_many_wps = (0..260).map(|i| format!("{i},0,0")).collect::<Vec<_>>().join(";");
+        for (bad_args, expected_code) in [
+            (
+                vec!["claw", "nav", "path", "--from", "NaN,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
+                2,
+            ),
+            (
+                vec!["claw", "nav", "set-goal", &guard_id.to_string(), "--mode", "bogus", "--preset", "gameplay_arena"],
+                2,
+            ),
+            (
+                vec!["claw", "nav", "set-goal", &guard_id.to_string(), "--mode", "patrol", "--waypoints", &too_many_wps, "--preset", "gameplay_arena"],
+                2,
+            ),
+            (
+                vec!["claw", "char", "move", &player_id.to_string(), "--dx", "NaN", "--preset", "gameplay_arena"],
+                2,
+            ),
+            (
+                vec!["claw", "char", "move", &player_id.to_string(), "--dx", "1.0", "--step-frames", "99999", "--preset", "gameplay_arena"],
+                2,
+            ),
+            (
+                vec!["claw", "char", "inspect", "999999", "--preset", "gameplay_arena"],
+                3,
+            ),
+            (
+                vec!["claw", "trigger", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                3,
+            ),
+            (
+                vec!["claw", "nav", "bake", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                3,
+            ),
+            (
+                vec!["claw", "nav", "path", "--entity", &player_id.to_string(), "--from", "0,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
+                3,
+            ),
+            (
+                vec!["claw", "nav", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                3,
+            ),
+        ] {
+            let parsed = Cli::try_parse_from(bad_args).unwrap();
+            let err = dispatch_offline(&parsed).expect_err("must fail");
+            assert_eq!(err.code, expected_code, "Unexpected code for: {}", err.message);
+        }
+    }
+}
+
+fn is_missing_entity_or_component_err(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("has no ")
+        || lower.contains("has neither ")
+        || lower.contains("no navgridcomp")
+        || lower.contains("no active navgridcomp")
+}
+
+fn validate_cli_char_move(
+    dx: f32,
+    dz: f32,
+    duration: Option<f32>,
+    step_frames: u32,
+) -> Result<(), CliErr> {
+    if !dx.is_finite() || !dz.is_finite() {
+        return Err(CliErr::validation("--dx and --dz must be finite numbers"));
+    }
+    if let Some(d) = duration {
+        if !d.is_finite() || d < 0.0 || d > 60.0 {
+            return Err(CliErr::validation(
+                "--duration must be a finite number in [0, 60]",
+            ));
+        }
+    }
+    if step_frames > 3600 {
+        return Err(CliErr::validation(
+            "--step-frames must be <= 3600 (60s @ 60Hz)",
+        ));
+    }
+    Ok(())
+}
+
+fn build_cli_nav_goal(
+    mode: &str,
+    pos: Option<&str>,
+    target: Option<u64>,
+    waypoints: Option<&str>,
+    loop_patrol: bool,
+    wait: f32,
+    repath_dist: f32,
+) -> Result<NavGoal, CliErr> {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "idle" | "stop" => Ok(NavGoal::Idle),
+        "point" | "goto" => {
+            let raw = pos.ok_or_else(|| CliErr::validation("--mode point requires --pos X,Y,Z"))?;
+            let p = parse_vec3_csv(raw, "--pos")?;
+            Ok(NavGoal::Point { pos: p })
+        }
+        "follow" | "entity" => {
+            let tid = target.ok_or_else(|| {
+                CliErr::validation("--mode follow requires --target <ENTITY_ID>")
+            })?;
+            if !repath_dist.is_finite() || repath_dist <= 0.0 {
+                return Err(CliErr::validation("--repath-dist must be finite and > 0"));
+            }
+            Ok(NavGoal::FollowEntity {
+                target_entity: tid,
+                repath_distance: repath_dist,
+            })
+        }
+        "patrol" => {
+            let raw = waypoints.ok_or_else(|| {
+                CliErr::validation("--mode patrol requires --waypoints X1,Y1,Z1;X2,Y2,Z2")
+            })?;
+            if !wait.is_finite() || wait < 0.0 {
+                return Err(CliErr::validation("--wait must be finite and >= 0"));
+            }
+            let mut wps = Vec::new();
+            for seg in raw.split(';') {
+                let s = seg.trim();
+                if s.is_empty() {
+                    continue;
+                }
+                wps.push(parse_vec3_csv(s, "--waypoints")?);
+            }
+            if wps.is_empty() {
+                return Err(CliErr::validation(
+                    "--waypoints must contain at least 1 valid X,Y,Z point",
+                ));
+            }
+            if wps.len() > 256 {
+                return Err(CliErr::validation(format!(
+                    "--waypoints exceeds maximum 256 points (got {})",
+                    wps.len()
+                )));
+            }
+            Ok(NavGoal::Patrol {
+                waypoints: wps,
+                loop_patrol,
+                wait_seconds: wait,
+            })
+        }
+        other => Err(CliErr::validation(format!(
+            "Unknown --mode '{other}' (expected: idle, point, follow, patrol)"
+        ))),
     }
 }
 

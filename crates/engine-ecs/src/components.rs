@@ -929,6 +929,9 @@ pub struct ScriptComp {
 
 pub use engine_chemistry::EnvironmentFieldComp;
 pub use engine_destruct::DestructibleVoxelComp;
+pub use engine_gameplay::{
+    CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp,
+};
 pub use engine_pcg::PcgWorldComp;
 pub use engine_splat::paint::SplatPaintLayerComp;
 pub use engine_splat::sprite_extrude::SpriteExtrudeComp;
