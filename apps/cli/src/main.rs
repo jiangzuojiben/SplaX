@@ -1,7 +1,9 @@
+mod project_cmds;
 mod rpc_client;
+mod sdk_cmds;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use engine_anim::AnimParamValue;
+use engine_anim::{AnimParamValue, AnimPlayerComp, SkeletonComp};
 use engine_assets::asset_server::AssetServer;
 use engine_assets::codecs::{
     AssetExportOptions, AssetFileStats, AssetFormat, AssetImportOptions, GltfExportMode,
@@ -9,44 +11,46 @@ use engine_assets::codecs::{
 };
 use engine_assets::loader::save_ink_raw_buffer;
 use engine_audio::{
-    AudioBackendKind, AudioBusLayout, AudioDriverMode, AudioEngine, CODECLAW_WWISE_ABI_VERSION,
-    VoiceSpatialParams, WaapiClient, WwiseDynamicBridge, WwiseManifest, linear_to_db,
-    measure_energy, render_waveform_spectrum_rgba8, write_wav_file, wwise_fnv1_hash,
+    AudioBackendKind, AudioBankComp, AudioBusLayout, AudioDriverMode, AudioEngine,
+    AudioSourceComp, CODECLAW_WWISE_ABI_VERSION, VoiceSpatialParams, WaapiClient,
+    WwiseDynamicBridge, WwiseManifest, linear_to_db, measure_energy,
+    render_waveform_spectrum_rgba8, write_wav_file, wwise_fnv1_hash,
 };
 use engine_chemistry::{
     ElementKind, EnvironmentFieldComp, render_heatmap_rgba8, step_environment_field,
 };
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{
-    CameraPreset, CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch, SimControl,
+    CameraPatch, CameraPreset, CommandSource, EngineCommand, EngineQuery, RenderSettingsPatch,
+    SimControl,
 };
-use engine_command::schema::dump_schema;
+use engine_command::schema::try_dump_schema;
+use project_cmds::InitTemplate;
 use engine_destruct::DestructibleVoxelComp;
-use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, EntityId, GlobalTransform,
-    PixelMaterialComp, ProceduralSdfComp, SkeletonComp, SplatAssetRefComp, SpriteExtrudeComp,
-    TerrainComp, Transform,
+use engine_ecs::components::{EntityId, GlobalTransform, SplatAssetRefComp, Transform};
+use engine_gameplay::{
+    CharacterControllerComp, CharacterStepInput, NavGoal, step_character_controller,
 };
-use engine_gameplay::{CharacterStepInput, NavGoal, step_character_controller};
-use engine_scene::gameplay_preset::build_gameplay_collision_world;
+use engine_scene::collision::build_gameplay_collision_world;
 use engine_splat::paint::{
     BuiltInStamp, PaintBlendMode, PaintDab, PaintFalloff, PaintOp, PaintStrokeStyle,
 };
 use engine_splat::sdf::{SdfAxis, SdfModifier};
-use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_core::render_settings::FootprintShape;
 use engine_pcg::{
     PcgWorldRecipe, TEMP_MAX_C, TEMP_MIN_C, WhittakerBiomeKind, default_whittaker_palette,
     hash_world_recipe, temp01_to_celsius,
 };
 use engine_terrain::{
-    TerrainBrushKind, TerrainBrushOp, TerrainGenConfig, TerrainSpline, TerrainSplineKind,
-    TrailChannel,
+    TerrainBrushKind, TerrainBrushOp, TerrainComp, TerrainGenConfig, TerrainSpline,
+    TerrainSplineKind, TrailChannel,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gas::{
-    DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent, GameplayTag,
-    ModifierMagnitude, ModifierOp,
+    AbilitySystemComp, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent,
+    GameplayTag, ModifierMagnitude, ModifierOp,
 };
 use engine_gpu::context::GpuContext;
 use engine_gpu::splat_pool::GpuSplatPool;
@@ -57,10 +61,12 @@ use engine_render::observability::{
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::{DebugView, DitherMode};
 use engine_runtime::ipc::discover_instances;
+use engine_runtime::mpm_builder::rebuild_mpm_from_world_with_assets;
+use engine_samples::builtin_world_by_name;
 use engine_scene::scene_doc::{
-    SceneDoc, assemble_scene_instances, builtin_world_by_name, collect_scene_lighting_input,
-    collect_world_export_splats, resolve_effective_render_settings, resolve_picked_entity,
-    resolve_primary_camera, world_from_external_splat_file,
+    SceneDoc, assemble_scene_instances, collect_scene_lighting_input, collect_world_export_splats,
+    resolve_effective_render_settings, resolve_picked_entity, resolve_primary_camera,
+    world_from_external_splat_file,
 };
 use engine_script::LuauRuntime;
 use rpc_client::RpcClient;
@@ -177,6 +183,14 @@ struct Cli {
     /// Save mutated scene to a specific output .ron / .json path in Offline mode
     #[arg(long, global = true)]
     out: Option<PathBuf>,
+
+    /// Explicit CodeClaw game project root directory containing `claw.project.ron`
+    #[arg(long, global = true)]
+    project: Option<PathBuf>,
+
+    /// Live IPC HTTP request timeout in milliseconds (overrides `CODECLAW_IPC_TIMEOUT_MS`, default 30000)
+    #[arg(long, global = true)]
+    timeout_ms: Option<u64>,
 
     #[command(subcommand)]
     command: Commands,
@@ -309,6 +323,158 @@ enum Commands {
         #[command(subcommand)]
         action: AudioAction,
     },
+    /// Scaffold a standalone closed-source CodeClaw game project (`claw.project.ron`, scenes, Luau scripts, `.d.luau`)
+    Init {
+        /// Project display name
+        name: String,
+        /// Target directory (defaults to `./<name>`)
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Starter game template
+        #[arg(long, value_enum, default_value_t = InitTemplate::ActionRpg)]
+        template: InitTemplate,
+    },
+    /// Diagnose project manifest, startup scene, Luau script syntax, and asset references
+    Doctor,
+    /// Pack a game project into a shipping `.clawpak` archive (verified with SHA-256)
+    Pack {
+        /// Output `.clawpak` file path
+        #[arg(long, default_value = "dist/game.clawpak")]
+        out: PathBuf,
+    },
+    /// Launch `claw-player` on a game project or `.clawpak` archive
+    Run {
+        /// Shipping `.clawpak` archive to boot
+        #[arg(long)]
+        pak: Option<PathBuf>,
+        /// Optional startup scene URI override (e.g. `res://scenes/main.ron`)
+        #[arg(long)]
+        scene_uri: Option<String>,
+        /// Enable dev JSON-RPC IPC server inside Player
+        #[arg(long)]
+        dev_ipc: bool,
+    },
+    /// Launch `claw-studio` editor on a game project
+    Studio {
+        /// Optional startup scene path or URI
+        #[arg(long)]
+        scene_uri: Option<String>,
+    },
+    /// Headless & Live Retained Pixel UI (`UiCanvasComp`): inspect, click, set-text
+    Ui {
+        #[command(subcommand)]
+        action: UiAction,
+    },
+    /// Live synthetic keyboard/mouse/action input injection (`--attach auto`)
+    Input {
+        #[command(subcommand)]
+        action: InputAction,
+    },
+    /// Reusable Prefab workflows (`create`, `instantiate`, `inspect`)
+    Prefab {
+        #[command(subcommand)]
+        action: PrefabAction,
+    },
+    /// Inspect or clear sandboxed `user://` persistent game save storage
+    Save {
+        #[command(subcommand)]
+        action: SaveAction,
+    },
+    /// OpenRPC 1.3.2 service discovery
+    Rpc {
+        #[command(subcommand)]
+        action: RpcAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum UiAction {
+    /// Inspect all `UiCanvasComp` trees and nodes
+    Inspect {
+        /// Optional specific canvas entity ID
+        #[arg(long)]
+        entity: Option<u64>,
+    },
+    /// Trigger a UI button click by node ID
+    Click { node_id: String },
+    /// Update text on a UI Label/Button/Panel node by ID
+    SetText { node_id: String, text: String },
+}
+
+#[derive(Subcommand)]
+enum InputAction {
+    /// Hold a key down (`W`, `A`, `S`, `D`, `Space`, `Enter`, `Up`, ...)
+    KeyDown { key: String },
+    /// Release a held key
+    KeyUp { key: String },
+    /// Press a key for N simulation ticks and release it
+    Tap {
+        key: String,
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+    /// Move virtual mouse cursor to viewport coordinates (px)
+    MouseMove { x: f32, y: f32 },
+    /// Click a mouse button (`left` | `right` | `middle`) at optional viewport coordinates
+    Click {
+        #[arg(long, default_value = "left")]
+        button: String,
+        #[arg(long)]
+        x: Option<f32>,
+        #[arg(long)]
+        y: Option<f32>,
+    },
+    /// Trigger a named action from `claw.project.ron` `input_actions` (e.g. `jump`, `attack`)
+    Action {
+        name: String,
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
+}
+
+#[derive(Subcommand)]
+enum PrefabAction {
+    /// Save an existing entity as a reusable `.prefab.ron` file
+    Create {
+        entity_id: u64,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Instantiate a `.prefab.ron` (or `res://prefabs/...`) into the scene
+    Instantiate {
+        path: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        x: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        y: f32,
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        z: f32,
+    },
+    /// Inspect a `.prefab.ron` file metadata and components
+    Inspect { path: PathBuf },
+}
+
+#[derive(Subcommand)]
+enum SaveAction {
+    /// Inspect files in the project's `user://` persistent save directory
+    Inspect,
+    /// Clear one key or all save files (`--all`) in `user://`
+    Clear {
+        /// Specific relative save key (e.g. `save.json`)
+        #[arg(long)]
+        key: Option<String>,
+        /// Delete all files inside `user://`
+        #[arg(long)]
+        all: bool,
+    },
+}
+
+#[derive(Subcommand)]
+enum RpcAction {
+    /// Emit the machine-readable OpenRPC 1.3.2 specification document
+    Discover,
 }
 
 #[derive(Subcommand)]
@@ -1132,8 +1298,20 @@ enum GasAction {
 
 #[derive(Subcommand)]
 enum ScriptAction {
-    /// Syntax-check a `.luau` script file offline without executing it
-    Check { path: PathBuf },
+    /// Syntax-check a `.luau` script file (or all project `.luau` scripts when omitted)
+    Check { path: Option<PathBuf> },
+    /// Run all `*_test.luau` unit tests in the project inside a sandboxed headless Luau VM
+    Test,
+    /// Invoke a function on a loaded Luau module in a live instance (`--attach auto`)
+    Run {
+        module: String,
+        #[arg(long, default_value = "run")]
+        func: String,
+        #[arg(long)]
+        args: Option<String>,
+    },
+    /// Generate `.codeclaw/types/codeclaw.d.luau` and `.luaurc` Luau type stubs for the project
+    Types,
     /// Hot-reload Luau scripts (all or a specific module) on a live instance
     Reload {
         #[arg(long)]
@@ -1155,6 +1333,19 @@ enum InstancesAction {
 enum SceneAction {
     Inspect,
     Validate,
+    /// Create a fresh empty SceneDoc v1 file (offline) or reset live scene (live)
+    New {
+        /// Output `.ron` / `.json` path (optional in live mode)
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Scene display name
+        #[arg(long, default_value = "Untitled Scene")]
+        name: String,
+    },
+    /// Load a `.ron`/`.json` or `res://scenes/...` scene into a live instance or inspect offline
+    Load { path: String },
+    /// List available sample scene presets
+    Presets,
     Preset { name: String },
     Save { path: PathBuf },
     EntityList {
@@ -1323,6 +1514,12 @@ enum CameraAction {
         #[arg(value_enum)]
         preset: CliCameraPreset,
     },
+    /// Patch any `CameraPatch` fields via JSON (all 10 fields: target, yaw, pitch, distance, fov_y_deg, ortho_half_height, projection, pixel_snap, auto_turntable, turntable_speed)
+    Set {
+        /// JSON object matching `CameraPatch`
+        #[arg(long, alias = "patch-json")]
+        patch: String,
+    },
 }
 
 #[derive(Copy, Clone, ValueEnum)]
@@ -1352,6 +1549,9 @@ enum StyleAction {
     PaletteList,
     PaletteSelect { name: String },
     Set {
+        /// Optional JSON object matching full `RenderSettingsPatch` (all 27 fields)
+        #[arg(long, alias = "patch-json")]
+        patch: Option<String>,
         #[arg(long)]
         pixel_scale: Option<u32>,
         #[arg(long)]
@@ -1459,6 +1659,8 @@ enum RenderAction {
         #[arg(long, default_value_t = 1.0)]
         max_diff_pct: f64,
     },
+    /// Report RenderGraph pass culling and TransientResourcePool aliasing statistics
+    Stats,
 }
 
 #[derive(Subcommand)]
@@ -1601,6 +1803,7 @@ enum SchemaAction {
 }
 
 fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<EngineState, CliErr> {
+    engine_scene::plugins::ensure_builtin_components_registered();
     if let Some(p) = scene {
         if !p.exists() {
             return Err(CliErr::not_found(format!(
@@ -1615,7 +1818,14 @@ fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<Engi
             .to_ascii_lowercase();
         if ext == "ron" || ext == "json" {
             let doc = SceneDoc::load_from_path(p).map_err(CliErr::validation)?;
-            return Ok(EngineState::from_world(doc.to_world()));
+            let mut st = EngineState::from_world(doc.to_world());
+            if let Some(rs) = doc.render_settings {
+                st.settings = rs;
+            }
+            if let Some(cam) = doc.editor_camera {
+                st.camera = cam;
+            }
+            return Ok(st);
         }
         let mut assets = AssetServer::new();
         let world = world_from_external_splat_file(p, &mut assets).map_err(CliErr::internal)?;
@@ -1642,7 +1852,11 @@ fn save_if_requested(cli: &Cli, state: &EngineState) -> Result<Option<String>, C
     let Some(path) = target else {
         return Ok(None);
     };
-    let doc = SceneDoc::from_world(&state.world);
+    let doc = SceneDoc::from_world_with_settings(
+        &state.world,
+        Some(state.settings.clone()),
+        Some(state.camera.clone()),
+    );
     let ext = path
         .extension()
         .and_then(|s| s.to_str())
@@ -1661,13 +1875,79 @@ fn save_if_requested(cli: &Cli, state: &EngineState) -> Result<Option<String>, C
     Ok(Some(path.display().to_string()))
 }
 
+fn build_style_patch(
+    json: Option<&str>,
+    pixel_scale: Option<u32>,
+    splat_scale: Option<f32>,
+    dither: Option<&str>,
+    dither_strength: Option<f32>,
+    outline: Option<bool>,
+) -> Result<RenderSettingsPatch, CliErr> {
+    let mut patch: RenderSettingsPatch = if let Some(raw) = json {
+        serde_json::from_str(raw)
+            .map_err(|e| CliErr::validation(format!("Invalid RenderSettingsPatch JSON: {e}")))?
+    } else {
+        RenderSettingsPatch::default()
+    };
+    if let Some(ps) = pixel_scale {
+        patch.pixel_scale = Some(ps);
+    }
+    if let Some(ss) = splat_scale {
+        patch.splat_scale = Some(ss);
+    }
+    if let Some(d) = dither {
+        patch.dither_mode = Some(parse_dither(d).ok_or_else(|| {
+            CliErr::validation(format!("Unknown dither mode '{d}'"))
+        })?);
+    }
+    if let Some(ds) = dither_strength {
+        patch.dither_strength = Some(ds);
+    }
+    if let Some(o) = outline {
+        patch.outline_enabled = Some(o);
+    }
+    Ok(patch)
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    engine_scene::plugins::ensure_builtin_components_registered();
     let t0 = Instant::now();
-    let cli = Cli::parse();
+    let raw_wants_json = std::env::args().any(|a| a == "--json");
+    let cli = match Cli::try_parse() {
+        Ok(c) => c,
+        Err(e) => {
+            use clap::error::ErrorKind;
+            if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
+                let _ = e.print();
+                std::process::exit(exit_code::OK);
+            }
+            if raw_wants_json {
+                let env: CliEnvelope<serde_json::Value> = CliEnvelope {
+                    ok: false,
+                    mode: "parse".to_string(),
+                    elapsed_ms: t0.elapsed().as_millis() as u64,
+                    data: None,
+                    error: Some(CliErrorBody {
+                        code: "cli_parse_error",
+                        message: e.to_string(),
+                    }),
+                };
+                println!("{}", serde_json::to_string_pretty(&env).unwrap());
+                std::process::exit(exit_code::VALIDATION);
+            }
+            let _ = e.print();
+            std::process::exit(exit_code::VALIDATION);
+        }
+    };
 
     let (mode_label, res) = if let Some(ref target) = cli.attach {
-        match RpcClient::resolve(target, cli.token.as_deref()) {
+        match RpcClient::resolve(
+            target,
+            cli.token.as_deref(),
+            cli.project.as_deref(),
+            cli.timeout_ms,
+        ) {
             Ok(client) => {
                 let label = match client.pid {
                     Some(pid) => format!("live_attached(pid={pid}, {})", client.endpoint),
@@ -1742,12 +2022,43 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             .map_err(CliErr::from_rpc),
         Commands::Schema {
             action: SchemaAction::Dump { target },
-        } => query(EngineQuery::SchemaDump {
-            target: target.clone(),
-        }),
+        } => {
+            if target.eq_ignore_ascii_case("openrpc") {
+                rpc.call("rpc.openrpc", serde_json::Value::Null)
+                    .map_err(CliErr::from_rpc)
+            } else {
+                // Validate target locally so unknown schema targets return Exit Code 2 consistently
+                try_dump_schema(target).map_err(CliErr::validation)?;
+                query(EngineQuery::SchemaDump {
+                    target: target.clone(),
+                })
+            }
+        }
+        Commands::Rpc {
+            action: RpcAction::Discover,
+        } => rpc
+            .call("rpc.openrpc", serde_json::Value::Null)
+            .map_err(CliErr::from_rpc),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
             SceneAction::Validate => query(EngineQuery::SceneInspect),
+            SceneAction::New { name, .. } => rpc
+                .call("engine.scene_new", serde_json::json!({ "name": name }))
+                .map_err(CliErr::from_rpc),
+            SceneAction::Load { path } => {
+                let resolved = if path.starts_with("res://") {
+                    path.clone()
+                } else {
+                    resolve_cli_abs_path(Path::new(path))?
+                        .display()
+                        .to_string()
+                };
+                rpc.call("engine.scene_load", serde_json::json!({ "path": resolved }))
+                    .map_err(CliErr::from_rpc)
+            }
+            SceneAction::Presets => Ok(serde_json::json!({
+                "presets": engine_samples::BUILTIN_PRESETS,
+            })),
             SceneAction::Preset { name } => exec(EngineCommand::LoadPreset { name: name.clone() }),
             SceneAction::EntityList { tag } => query(EngineQuery::EntityList { tag: tag.clone() }),
             SceneAction::EntityGet { id } => query(EngineQuery::EntityGet { id: EntityId(*id) }),
@@ -1772,9 +2083,14 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 },
             }),
             SceneAction::EntityDelete { id } => exec(EngineCommand::DeleteEntity { id: EntityId(*id) }),
-            SceneAction::Save { .. } => Err(CliErr::validation(
-                "Use Offline mode or Studio UI to save scene files to disk",
-            )),
+            SceneAction::Save { path } => {
+                let abs = resolve_cli_abs_path(path)?;
+                rpc.call(
+                    "engine.scene_save",
+                    serde_json::json!({ "path": abs.display().to_string() }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
         },
         Commands::Sdf { action } => match action {
             SdfAction::Eval { x, y, z } => query(EngineQuery::SdfEval { pos: [*x, *y, *z] }),
@@ -1823,10 +2139,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 sdf.modifiers.push(modifier);
                 exec(EngineCommand::PatchEntity {
                     id: EntityId(*entity_id),
-                    patch: EntityPatch {
-                        sdf: Some(Some(sdf)),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("sdf", &sdf),
                 })
             }
             SdfAction::ClearModifiers { entity_id } => {
@@ -1847,10 +2160,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 sdf.modifiers.clear();
                 exec(EngineCommand::PatchEntity {
                     id: EntityId(*entity_id),
-                    patch: EntityPatch {
-                        sdf: Some(Some(sdf)),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("sdf", &sdf),
                 })
             }
         },
@@ -1860,6 +2170,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             CameraAction::Preset { preset } => exec(EngineCommand::SetCameraPreset {
                 preset: (*preset).into(),
             }),
+            CameraAction::Set { patch } => {
+                let patch: CameraPatch = serde_json::from_str(patch)
+                    .map_err(|e| CliErr::validation(format!("Invalid CameraPatch JSON: {e}")))?;
+                rpc.call("engine.camera_set", serde_json::to_value(&patch).unwrap())
+                    .map_err(CliErr::from_rpc)
+            }
         },
         Commands::Style { action } => match action {
             StyleAction::Get => query(EngineQuery::StyleGet),
@@ -1868,28 +2184,23 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 exec(EngineCommand::SelectPalette { name: name.clone() })
             }
             StyleAction::Set {
+                patch,
                 pixel_scale,
                 splat_scale,
                 dither,
                 dither_strength,
                 outline,
             } => {
-                let dither_mode = match dither.as_deref() {
-                    Some(d) => Some(parse_dither(d).ok_or_else(|| {
-                        CliErr::validation(format!("Unknown dither mode '{d}'"))
-                    })?),
-                    None => None,
-                };
-                exec(EngineCommand::SetRenderSettings {
-                    patch: RenderSettingsPatch {
-                        pixel_scale: *pixel_scale,
-                        splat_scale: *splat_scale,
-                        dither_mode,
-                        dither_strength: *dither_strength,
-                        outline_enabled: *outline,
-                        ..Default::default()
-                    },
-                })
+                let patch = build_style_patch(
+                    patch.as_deref(),
+                    *pixel_scale,
+                    *splat_scale,
+                    dither.as_deref(),
+                    *dither_strength,
+                    *outline,
+                )?;
+                rpc.call("engine.style_set", serde_json::to_value(&patch).unwrap())
+                    .map_err(CliErr::from_rpc)
             }
         },
         Commands::Runtime { action } => match action {
@@ -1940,11 +2251,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     dt: Some(*dt),
                 })?;
                 let shot = if let Some(out) = out_png {
+                    let abs_out = resolve_cli_abs_path(out)?;
                     let pass_dv: DebugView = (*pass).into();
                     Some(
                         rpc.call(
                             "engine.render_shot",
-                            serde_json::json!({ "out": out, "scale": scale, "pass": pass_dv }),
+                            serde_json::json!({ "out": abs_out.display().to_string(), "scale": scale, "pass": pass_dv }),
                         )
                         .map_err(CliErr::from_rpc)?,
                     )
@@ -2024,10 +2336,11 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             RenderAction::Shot {
                 out, scale, pass, ..
             } => {
+                let abs_out = resolve_cli_abs_path(out)?;
                 let pass_dv: DebugView = (*pass).into();
                 rpc.call(
                     "engine.render_shot",
-                    serde_json::json!({ "out": out, "scale": scale, "pass": pass_dv }),
+                    serde_json::json!({ "out": abs_out.display().to_string(), "scale": scale, "pass": pass_dv }),
                 )
                 .map_err(CliErr::from_rpc)
             }
@@ -2038,32 +2351,39 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 tile_width,
                 tile_height,
                 ..
-            } => rpc
-                .call(
+            } => {
+                let abs_out = resolve_cli_abs_path(out)?;
+                rpc.call(
                     "engine.render_turn",
                     serde_json::json!({
-                        "out": out,
+                        "out": abs_out.display().to_string(),
                         "angles": angles,
                         "cols": cols,
                         "tile_width": tile_width,
                         "tile_height": tile_height,
                     }),
                 )
-                .map_err(CliErr::from_rpc),
+                .map_err(CliErr::from_rpc)
+            }
             RenderAction::Passes {
                 out_dir,
                 width,
                 height,
                 ..
-            } => rpc
-                .call(
+            } => {
+                let abs_dir = resolve_cli_abs_path(out_dir)?;
+                rpc.call(
                     "engine.render_passes",
                     serde_json::json!({
-                        "out_dir": out_dir,
+                        "out_dir": abs_dir.display().to_string(),
                         "width": width,
                         "height": height,
                     }),
                 )
+                .map_err(CliErr::from_rpc)
+            }
+            RenderAction::Stats => rpc
+                .call("engine.render_stats", serde_json::Value::Null)
                 .map_err(CliErr::from_rpc),
             RenderAction::Diff { .. } => dispatch_offline(cli),
         },
@@ -2163,13 +2483,38 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             }
         },
         Commands::Script { action } => match action {
-            ScriptAction::Check { .. } => dispatch_offline(cli),
-            ScriptAction::Reload { module } => exec(EngineCommand::ScriptReload {
-                module: module.clone(),
-            }),
-            ScriptAction::Logs { limit } => query(EngineQuery::ScriptLogs {
-                limit: Some(*limit),
-            }),
+            ScriptAction::Check { path } => {
+                if let Some(p) = path {
+                    let abs = resolve_cli_abs_path(p)?;
+                    rpc.call(
+                        "engine.script_check",
+                        serde_json::json!({ "path": abs.display().to_string() }),
+                    )
+                    .map_err(CliErr::from_rpc)
+                } else {
+                    rpc.call("engine.script_check", serde_json::json!({}))
+                        .map_err(CliErr::from_rpc)
+                }
+            }
+            ScriptAction::Test | ScriptAction::Types => dispatch_offline(cli),
+            ScriptAction::Run { module, func, args } => {
+                let parsed_args = parse_optional_json_payload(args.as_deref())?;
+                rpc.call(
+                    "engine.script_run",
+                    serde_json::json!({
+                        "module": module,
+                        "func": func,
+                        "args": parsed_args,
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            ScriptAction::Reload { module } => rpc
+                .call("engine.script_reload", serde_json::json!({ "module": module }))
+                .map_err(CliErr::from_rpc),
+            ScriptAction::Logs { limit } => rpc
+                .call("engine.script_logs", serde_json::json!({ "limit": limit }))
+                .map_err(CliErr::from_rpc),
         },
         Commands::Anim { action } => match action {
             AnimAction::Inspect { entity_id } => query(EngineQuery::AnimInspect {
@@ -2225,11 +2570,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     time: *time,
                 })?;
                 if let Some(out) = out_png {
+                    let abs_out = resolve_cli_abs_path(out)?;
                     let shot = rpc
                         .call(
                             "engine.render_shot",
                             serde_json::json!({
-                                "out": out,
+                                "out": abs_out.display().to_string(),
                                 "scale": scale,
                             }),
                         )
@@ -2407,15 +2753,17 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     z,
                 })
             }
-            TerrainAction::ExportHeightmap { entity_id, out } => rpc
-                .call(
+            TerrainAction::ExportHeightmap { entity_id, out } => {
+                let abs_out = resolve_cli_abs_path(out)?;
+                rpc.call(
                     "engine.terrain_export_heightmap",
                     serde_json::json!({
                         "entity": EntityId(*entity_id),
-                        "out": out,
+                        "out": abs_out.display().to_string(),
                     }),
                 )
-                .map_err(CliErr::from_rpc),
+                .map_err(CliErr::from_rpc)
+            }
         },
         Commands::Pcg { action } => match action {
             PcgAction::Compile {
@@ -2496,11 +2844,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                         edit_persistent: false,
                     })?;
                 }
+                let abs_out = resolve_cli_abs_path(out)?;
                 rpc.call(
                     "engine.chem_export_heatmap",
                     serde_json::json!({
                         "entity": entity.map(EntityId),
-                        "out": out,
+                        "out": abs_out.display().to_string(),
                     }),
                 )
                 .map_err(CliErr::from_rpc)
@@ -3174,11 +3523,97 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             }
             AssetAction::Stats { .. } | AssetAction::Convert { .. } => dispatch_offline(cli),
         },
+        Commands::Init { .. }
+        | Commands::Doctor
+        | Commands::Pack { .. }
+        | Commands::Run { .. }
+        | Commands::Studio { .. }
+        | Commands::Save { .. } => dispatch_offline(cli),
+        Commands::Ui { action } => match action {
+            UiAction::Inspect { entity } => rpc
+                .call("engine.ui_inspect", serde_json::json!({ "entity": entity }))
+                .map_err(CliErr::from_rpc),
+            UiAction::Click { node_id } => rpc
+                .call("engine.ui_click", serde_json::json!({ "node_id": node_id }))
+                .map_err(CliErr::from_rpc),
+            UiAction::SetText { node_id, text } => rpc
+                .call(
+                    "engine.ui_set_text",
+                    serde_json::json!({ "node_id": node_id, "text": text }),
+                )
+                .map_err(CliErr::from_rpc),
+        },
+        Commands::Input { action } => match action {
+            InputAction::KeyDown { key } => rpc
+                .call("engine.input", serde_json::json!({ "op": "key_down", "key": key }))
+                .map_err(CliErr::from_rpc),
+            InputAction::KeyUp { key } => rpc
+                .call("engine.input", serde_json::json!({ "op": "key_up", "key": key }))
+                .map_err(CliErr::from_rpc),
+            InputAction::Tap { key, frames } => rpc
+                .call(
+                    "engine.input",
+                    serde_json::json!({ "op": "tap", "key": key, "frames": frames }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::MouseMove { x, y } => rpc
+                .call(
+                    "engine.input",
+                    serde_json::json!({ "op": "mouse_move", "x": x, "y": y }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::Click { button, x, y } => rpc
+                .call(
+                    "engine.input",
+                    serde_json::json!({ "op": "click", "button": button, "x": x, "y": y }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::Action { name, frames } => rpc
+                .call(
+                    "engine.input",
+                    serde_json::json!({ "op": "action", "action": name, "frames": frames }),
+                )
+                .map_err(CliErr::from_rpc),
+        },
+        Commands::Prefab { action } => match action {
+            PrefabAction::Create { entity_id, out } => {
+                let abs = resolve_cli_abs_path(out)?;
+                rpc.call(
+                    "engine.prefab_create",
+                    serde_json::json!({
+                        "entity_id": entity_id,
+                        "out": abs.display().to_string(),
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            PrefabAction::Instantiate { path, name, x, y, z } => {
+                let resolved = if path.starts_with("res://") {
+                    path.clone()
+                } else {
+                    resolve_cli_abs_path(Path::new(path))?
+                        .display()
+                        .to_string()
+                };
+                rpc.call(
+                    "engine.prefab_instantiate",
+                    serde_json::json!({
+                        "path": resolved,
+                        "name": name,
+                        "pos": [*x, *y, *z],
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            PrefabAction::Inspect { .. } => dispatch_offline(cli),
+        },
     }
 }
 
 fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
-    let mut bus = CommandBus::new();
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let mut bus = CommandBus::new()
+        .with_preset_loader(std::sync::Arc::new(engine_samples::builtin_world_by_name));
 
     match &cli.command {
         Commands::Instances {
@@ -3186,13 +3621,19 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         } => Ok(serde_json::to_value(discover_instances()).unwrap()),
 
         Commands::Schema { action } => match action {
-            SchemaAction::Dump { target } => Ok(dump_schema(target)),
-            SchemaAction::Discover => Ok(serde_json::json!({
-                "protocol": "codeclaw-jsonrpc-2.0",
-                "version": 1,
-                "note": "Pass --attach auto to query a live Studio/Player instance"
-            })),
+            SchemaAction::Dump { target } => {
+                if target.eq_ignore_ascii_case("openrpc") {
+                    Ok(engine_runtime::rpc::openrpc_document())
+                } else {
+                    try_dump_schema(target).map_err(CliErr::validation)
+                }
+            }
+            SchemaAction::Discover => Ok(engine_runtime::rpc::openrpc_document()),
         },
+
+        Commands::Rpc {
+            action: RpcAction::Discover,
+        } => Ok(engine_runtime::rpc::openrpc_document()),
 
         Commands::Asset { action } => match action {
             AssetAction::Stats {
@@ -3374,9 +3815,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                                 "vox".to_string(),
                             ],
                             transform: tr,
-                            destructible_voxel: Some(dv),
                             ..Default::default()
-                        },
+                        }
+                        .with_comp("destructible_voxel", &dv),
                         solids,
                     )
                 } else {
@@ -3405,14 +3846,21 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             active: true,
                             tags: vec!["imported".to_string(), "splat_asset".to_string()],
                             transform: tr,
-                            splat_asset: Some(SplatAssetRefComp {
+                            ..Default::default()
+                        }
+                        .with_comp(
+                            "splat_asset",
+                            &SplatAssetRefComp {
                                 asset: aid,
                                 source_uri: uri,
                                 import_res: imp_opts.res,
                                 max_splats: Some(imp_opts.max_splats),
                                 stylize_pixel: imp_opts.stylize_pixel,
-                            }),
-                            material: Some(PixelMaterialComp {
+                            },
+                        )
+                        .with_comp(
+                            "material",
+                            &PixelMaterialComp {
                                 color: [255, 255, 255],
                                 ramp_id: 0,
                                 footprint: if is_stylized_mesh {
@@ -3424,9 +3872,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                                 outline_group_id: 1,
                                 tint_override: false,
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                            },
+                        ),
                         cnt,
                     )
                 };
@@ -3624,6 +4071,40 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         "splats": splats,
                     }))
                 }
+                SceneAction::New { out, name } => {
+                    let target_path = out
+                        .as_deref()
+                        .or(cli.out.as_deref())
+                        .ok_or_else(|| {
+                            CliErr::validation(
+                                "Offline `claw scene new` requires `--out <scene.ron|scene.json>`",
+                            )
+                        })?;
+                    sdk_cmds::run_scene_new_offline(name, target_path).map_err(CliErr::internal)
+                }
+                SceneAction::Load { path } => {
+                    let doc = if path.starts_with("res://") {
+                        let ctx = engine_vfs::ProjectContext::discover(cli.project.as_deref())
+                            .map_err(CliErr::not_found)?;
+                        SceneDoc::load_from_vfs(ctx.vfs.as_ref(), path)
+                            .map_err(CliErr::validation)?
+                    } else {
+                        SceneDoc::load_from_path(Path::new(path)).map_err(CliErr::validation)?
+                    };
+                    let world = doc.to_world();
+                    let out_state = EngineState::from_world(world);
+                    let saved = save_if_requested(cli, &out_state)?;
+                    Ok(serde_json::json!({
+                        "scene": out_state.world.meta.name,
+                        "path": path,
+                        "entities": out_state.world.entity_count(),
+                        "schema_version": doc.schema_version,
+                        "saved": saved,
+                    }))
+                }
+                SceneAction::Presets => Ok(serde_json::json!({
+                    "presets": engine_samples::BUILTIN_PRESETS,
+                })),
                 SceneAction::Preset { name } => {
                     let (receipt, _) = bus
                         .execute(
@@ -3637,7 +4118,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
                 }
                 SceneAction::Save { path } => {
-                    let doc = SceneDoc::from_world(&state.world);
+                    let doc = SceneDoc::from_world_with_settings(
+        &state.world,
+        Some(state.settings.clone()),
+        Some(state.camera.clone()),
+    );
                     let ext = path
                         .extension()
                         .and_then(|s| s.to_str())
@@ -3808,10 +4293,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             CommandSource::Cli,
                             EngineCommand::PatchEntity {
                                 id: eid,
-                                patch: EntityPatch {
-                                    sdf: Some(Some(sdf)),
-                                    ..Default::default()
-                                },
+                                patch: EntityPatch::default().with_set("sdf", &sdf),
                             },
                             None,
                         )
@@ -3847,10 +4329,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             CommandSource::Cli,
                             EngineCommand::PatchEntity {
                                 id: eid,
-                                patch: EntityPatch {
-                                    sdf: Some(Some(sdf)),
-                                    ..Default::default()
-                                },
+                                patch: EntityPatch::default().with_set("sdf", &sdf),
                             },
                             None,
                         )
@@ -3889,6 +4368,22 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     bus.query_cpu(&state, EngineQuery::CameraGet)
                         .map_err(CliErr::internal)
                 }
+                CameraAction::Set { patch } => {
+                    let patch: CameraPatch = serde_json::from_str(patch)
+                        .map_err(|e| CliErr::validation(format!("Invalid CameraPatch JSON: {e}")))?;
+                    bus.execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SetCamera { patch },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    let cam = bus
+                        .query_cpu(&state, EngineQuery::CameraGet)
+                        .map_err(CliErr::internal)?;
+                    Ok(serde_json::json!({ "camera": cam, "saved": saved }))
+                }
             }
         }
 
@@ -3913,36 +4408,33 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .map_err(CliErr::internal)
                 }
                 StyleAction::Set {
+                    patch,
                     pixel_scale,
                     splat_scale,
                     dither,
                     dither_strength,
                     outline,
                 } => {
-                    let dither_mode = match dither.as_deref() {
-                        Some(d) => Some(parse_dither(d).ok_or_else(|| {
-                            CliErr::validation(format!("Unknown dither mode '{d}'"))
-                        })?),
-                        None => None,
-                    };
+                    let patch = build_style_patch(
+                        patch.as_deref(),
+                        *pixel_scale,
+                        *splat_scale,
+                        dither.as_deref(),
+                        *dither_strength,
+                        *outline,
+                    )?;
                     bus.execute(
                         &mut state,
                         CommandSource::Cli,
-                        EngineCommand::SetRenderSettings {
-                            patch: RenderSettingsPatch {
-                                pixel_scale: *pixel_scale,
-                                splat_scale: *splat_scale,
-                                dither_mode,
-                                dither_strength: *dither_strength,
-                                outline_enabled: *outline,
-                                ..Default::default()
-                            },
-                        },
+                        EngineCommand::SetRenderSettings { patch },
                         None,
                     )
                     .map_err(CliErr::validation)?;
-                    bus.query_cpu(&state, EngineQuery::StyleGet)
-                        .map_err(CliErr::internal)
+                    let saved = save_if_requested(cli, &state)?;
+                    let style = bus
+                        .query_cpu(&state, EngineQuery::StyleGet)
+                        .map_err(CliErr::internal)?;
+                    Ok(serde_json::json!({ "settings": style, "saved": saved }))
                 }
             }
         }
@@ -4332,6 +4824,57 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .map_err(CliErr::internal)?;
                     Ok(serde_json::json!({ "files": files }))
                 }
+                RenderAction::Stats => {
+                    let eff_settings =
+                        resolve_effective_render_settings(&state.world, &state.settings);
+                    let sc = eff_settings.pixel_scale.clamp(1, 8);
+                    let mut renderer = SplatRenderer::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                        640,
+                        400,
+                        sc,
+                        state.active_palette(),
+                        &eff_settings,
+                    );
+                    renderer.set_scene_lighting(collect_scene_lighting_input(
+                        &state.world,
+                        assembled.bounds_min,
+                        assembled.bounds_max,
+                        &eff_settings,
+                    ));
+                    let _ = renderer.render_frame_to_rgba8(
+                        &gpu.device,
+                        &gpu.queue,
+                        &pool,
+                        &assembled.local_splats,
+                        &state.camera,
+                        &eff_settings,
+                        0.0,
+                        sc,
+                    );
+                    let gs = renderer.last_graph_stats();
+                    let ps = renderer.last_pool_stats();
+                    Ok(serde_json::json!({
+                        "virtual_size": renderer.virtual_size(),
+                        "graph_passes_total": gs.total_passes,
+                        "graph_passes_live": gs.live_passes,
+                        "graph_passes_culled": gs.culled_passes,
+                        "live_pass_names": gs.live_pass_names,
+                        "culled_pass_names": gs.culled_pass_names,
+                        "live_transient_textures": gs.live_transient_textures,
+                        "live_transient_buffers": gs.live_transient_buffers,
+                        "pooled_textures": ps.pooled_textures,
+                        "pooled_buffers": ps.pooled_buffers,
+                        "textures_allocated": ps.textures_allocated_this_frame,
+                        "textures_reused": ps.textures_reused_this_frame,
+                        "textures_aliased": ps.textures_aliased_this_frame,
+                        "buffers_allocated": ps.buffers_allocated_this_frame,
+                        "buffers_reused": ps.buffers_reused_this_frame,
+                        "buffers_aliased": ps.buffers_aliased_this_frame,
+                    }))
+                }
                 RenderAction::Diff { .. } => unreachable!(),
             }
         }
@@ -4340,7 +4883,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
             let mut pool = GpuSplatPool::new(&gpu.device, state.baked_world.splats.len().max(64));
             let mut solver = MpmSolver::new(&gpu.device);
-            state.baked_world = solver.rebuild_from_world_with_assets(
+            let (wb, _meta) = rebuild_mpm_from_world_with_assets(
+                &mut solver,
                 &gpu.device,
                 &gpu.queue,
                 &state.world,
@@ -4348,6 +4892,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 Some(state.bake_resolution),
                 &mut pool,
             );
+            state.baked_world = wb;
             state.camera.frame_bounds(
                 state.baked_world.center(),
                 state.baked_world.radius(),
@@ -4751,24 +5296,37 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
 
         Commands::Script { action } => match action {
             ScriptAction::Check { path } => {
-                if !path.exists() {
-                    return Err(CliErr::not_found(format!(
-                        "Script file not found: {}",
-                        path.display()
-                    )));
+                if let Some(p) = path {
+                    if !p.exists() {
+                        return Err(CliErr::not_found(format!(
+                            "Script file not found: {}",
+                            p.display()
+                        )));
+                    }
+                    let src = std::fs::read_to_string(p)
+                        .map_err(|e| CliErr::internal(e.to_string()))?;
+                    let rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
+                    rt.check_syntax(&src, &p.display().to_string())
+                        .map_err(CliErr::validation)?;
+                    Ok(serde_json::json!({
+                        "ok": true,
+                        "valid": true,
+                        "path": p.display().to_string(),
+                        "bytes": src.len(),
+                    }))
+                } else {
+                    sdk_cmds::run_script_check_offline(None, cli.project.as_deref())
+                        .map_err(CliErr::validation)
                 }
-                let src = std::fs::read_to_string(path).map_err(|e| CliErr::internal(e.to_string()))?;
-                let rt = LuauRuntime::new("scripts").map_err(CliErr::internal)?;
-                rt.check_syntax(&src, &path.display().to_string())
-                    .map_err(CliErr::validation)?;
-                Ok(serde_json::json!({
-                    "valid": true,
-                    "path": path.display().to_string(),
-                    "bytes": src.len(),
-                }))
             }
-            ScriptAction::Reload { .. } | ScriptAction::Logs { .. } => Err(CliErr::validation(
-                "Script reload/logs require `--attach auto` on a running Studio or Player instance",
+            ScriptAction::Test => sdk_cmds::run_script_test_offline(cli.project.as_deref())
+                .map_err(CliErr::validation),
+            ScriptAction::Types => sdk_cmds::run_script_types(cli.project.as_deref())
+                .map_err(CliErr::internal),
+            ScriptAction::Run { .. }
+            | ScriptAction::Reload { .. }
+            | ScriptAction::Logs { .. } => Err(CliErr::validation(
+                "Script run/reload/logs require `--attach auto` on a running Studio or Player instance",
             )),
         },
 
@@ -6091,22 +6649,25 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         name: entity_name.clone(),
                         tags: vec!["sprite".into(), "destructible".into()],
                         transform: tr,
-                        destructible_voxel: Some(dv),
                         ..Default::default()
                     }
+                    .with_comp("destructible_voxel", &dv)
                 } else {
                     EntityBlueprint {
                         name: entity_name.clone(),
                         tags: vec!["sprite".into(), "extrude".into()],
                         transform: tr,
-                        sprite_extrude: Some(comp),
-                        material: Some(PixelMaterialComp {
+                        ..Default::default()
+                    }
+                    .with_comp("sprite_extrude", &comp)
+                    .with_comp(
+                        "material",
+                        &PixelMaterialComp {
                             color: [255, 255, 255],
                             outline_group_id: 1,
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    }
+                        },
+                    )
                 };
                 let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
                 let (receipt, _) = bus
@@ -6182,7 +6743,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         },
                     )
                     .map_err(CliErr::internal)?;
-                Ok(serde_json::json!({ "receipt": receipt, "nav": info }))
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "nav": info, "saved": saved }))
             }
             NavAction::Path {
                 entity,
@@ -6464,7 +7026,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     let mut bank = state
                         .world
                         .ecs
-                        .get::<&engine_ecs::components::AudioBankComp>(e)
+                        .get::<&AudioBankComp>(e)
                         .map(|b| (*b).clone())
                         .map_err(|_| CliErr::not_found("AudioBankComp missing"))?;
                     let bdef = bank.bus_layout.find_bus_mut(b_trim).ok_or_else(|| {
@@ -6490,10 +7052,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             CommandSource::Cli,
                             EngineCommand::PatchEntity {
                                 id: bid,
-                                patch: EntityPatch {
-                                    audio_bank: Some(Some(bank)),
-                                    ..Default::default()
-                                },
+                                patch: EntityPatch::default().with_set("audio_bank", &bank),
                             },
                             None,
                         )
@@ -6652,7 +7211,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     if let Ok(mut src) = state
                         .world
                         .ecs
-                        .get::<&mut engine_ecs::components::AudioSourceComp>(e)
+                        .get::<&mut AudioSourceComp>(e)
                     {
                         src.wwise_rtpcs.insert(name.trim().to_string(), *value);
                         src.sanitize();
@@ -6689,7 +7248,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 if let Ok(mut src) = state
                     .world
                     .ecs
-                    .get::<&mut engine_ecs::components::AudioSourceComp>(e)
+                    .get::<&mut AudioSourceComp>(e)
                 {
                     src.wwise_switches
                         .insert(group.trim().to_string(), sw_state.trim().to_string());
@@ -6739,7 +7298,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             if let Ok(mut bank) = state
                                 .world
                                 .ecs
-                                .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                                .get::<&mut AudioBankComp>(e)
                             {
                                 if !bank
                                     .preload_banks
@@ -6776,7 +7335,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             if let Ok(mut bank) = state
                                 .world
                                 .ecs
-                                .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                                .get::<&mut AudioBankComp>(e)
                             {
                                 bank.preload_banks
                                     .retain(|b| !b.eq_ignore_ascii_case(name.trim()));
@@ -6824,7 +7383,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         if let Ok(mut bank) = state
                             .world
                             .ecs
-                            .get::<&mut engine_ecs::components::AudioBankComp>(e)
+                            .get::<&mut AudioBankComp>(e)
                         {
                             bank.backend_preference = backend;
                         }
@@ -6930,6 +7489,137 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     args_json,
                 } => run_cli_waapi(endpoint, uri, args_json),
             },
+        },
+        Commands::Init {
+            name,
+            dir,
+            template,
+        } => project_cmds::run_init(name, dir.as_deref(), *template).map_err(CliErr::validation),
+        Commands::Doctor => {
+            project_cmds::run_doctor(cli.project.as_deref()).map_err(CliErr::internal)
+        }
+        Commands::Pack { out } => {
+            project_cmds::run_pack(cli.project.as_deref(), out).map_err(CliErr::internal)
+        }
+        Commands::Run {
+            pak,
+            scene_uri,
+            dev_ipc,
+        } => project_cmds::run_launch_player(
+            cli.project.as_deref(),
+            pak.as_deref(),
+            scene_uri.as_deref(),
+            *dev_ipc,
+        )
+        .map_err(CliErr::internal),
+        Commands::Studio { scene_uri } => project_cmds::run_launch_studio(
+            cli.project.as_deref(),
+            scene_uri.as_deref(),
+        )
+        .map_err(CliErr::internal),
+        Commands::Ui { action } => {
+            let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+            match action {
+                UiAction::Inspect { entity } => {
+                    Ok(sdk_cmds::run_ui_inspect_offline(&state.world, *entity))
+                }
+                UiAction::Click { node_id } => {
+                    sdk_cmds::run_ui_click_offline(&state.world, node_id)
+                        .map_err(CliErr::not_found)
+                }
+                UiAction::SetText { node_id, text } => {
+                    let res = sdk_cmds::run_ui_set_text_offline(&mut state.world, node_id, text)
+                        .map_err(CliErr::not_found)?;
+                    let saved = save_if_requested(cli, &state)?;
+                    Ok(serde_json::json!({ "updated": res, "saved": saved }))
+                }
+            }
+        }
+        Commands::Input { .. } => Err(CliErr::validation(
+            "`claw input` requires `--attach auto` on a running Studio or Player instance",
+        )),
+        Commands::Prefab { action } => match action {
+            PrefabAction::Inspect { path } => {
+                if !path.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Prefab file not found: {}",
+                        path.display()
+                    )));
+                }
+                sdk_cmds::run_prefab_inspect(path).map_err(CliErr::validation)
+            }
+            PrefabAction::Create { entity_id, out } => {
+                let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let mut bp = state
+                    .world
+                    .export_blueprint(EntityId(*entity_id))
+                    .ok_or_else(|| CliErr::not_found(format!("Entity {entity_id} not found")))?;
+                bp.id = None;
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let is_json = out
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+                let text = if is_json {
+                    serde_json::to_string_pretty(&bp)
+                        .map_err(|e| CliErr::internal(format!("JSON encode error: {e}")))?
+                } else {
+                    ron::ser::to_string_pretty(&bp, ron::ser::PrettyConfig::default())
+                        .map_err(|e| CliErr::internal(format!("RON encode error: {e}")))?
+                };
+                std::fs::write(out, text)
+                    .map_err(|e| CliErr::internal(format!("Write '{}': {e}", out.display())))?;
+                Ok(serde_json::json!({
+                    "prefab_path": out.display().to_string(),
+                    "entity_id": entity_id,
+                    "name": bp.name,
+                }))
+            }
+            PrefabAction::Instantiate { path, name, x, y, z } => {
+                let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                let text = if path.starts_with("res://") {
+                    let ctx = engine_vfs::ProjectContext::discover(cli.project.as_deref())
+                        .map_err(CliErr::not_found)?;
+                    ctx.vfs
+                        .read_res_string(path)
+                        .map_err(CliErr::not_found)?
+                } else {
+                    std::fs::read_to_string(path)
+                        .map_err(|e| CliErr::not_found(format!("Read prefab '{path}': {e}")))?
+                };
+                let mut bp: EntityBlueprint = ron::from_str(&text)
+                    .or_else(|_| serde_json::from_str(&text))
+                    .map_err(|e| CliErr::validation(format!("Invalid prefab '{path}': {e}")))?;
+                bp.id = None;
+                if let Some(n) = name {
+                    bp.name = n.clone();
+                }
+                bp.transform.pos = [*x, *y, *z];
+                let (receipt, _) = bus
+                    .execute(
+                        &mut state,
+                        CommandSource::Cli,
+                        EngineCommand::SpawnEntity { blueprint: bp },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                let saved = save_if_requested(cli, &state)?;
+                Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
+            }
+        },
+        Commands::Save { action } => match action {
+            SaveAction::Inspect => {
+                sdk_cmds::run_save_inspect(cli.project.as_deref()).map_err(CliErr::internal)
+            }
+            SaveAction::Clear { key, all } => {
+                sdk_cmds::run_save_clear(cli.project.as_deref(), key.as_deref(), *all)
+                    .map_err(CliErr::validation)
+            }
         },
     }
 }
@@ -9732,6 +10422,652 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn phase3_cli_project_sdk_openrpc_and_schema_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!(
+            "codeclaw_phase3_cli_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj_dir = tmp.join("NeonArena");
+        let pak_path = tmp.join("dist").join("neon.clawpak");
+
+        // 1. `claw init`
+        let cli_init = Cli::try_parse_from([
+            "claw",
+            "init",
+            "NeonArena",
+            "--dir",
+            proj_dir.to_str().unwrap(),
+            "--template",
+            "action-rpg",
+        ])
+        .unwrap();
+        let init_out = dispatch_offline(&cli_init).expect("claw init must succeed");
+        assert_eq!(init_out["project"], "NeonArena");
+        assert!(proj_dir.join("claw.project.ron").exists());
+        assert!(proj_dir.join(".codeclaw/types/codeclaw.d.luau").exists());
+
+        // 2. `claw doctor`
+        let cli_doc = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "doctor",
+        ])
+        .unwrap();
+        let doc_out = dispatch_offline(&cli_doc).expect("claw doctor must succeed");
+        assert_eq!(doc_out["healthy"], true, "doctor output: {doc_out}");
+
+        // 3. `claw script types`, `claw script check`, `claw script test`
+        let cli_types = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "script",
+            "types",
+        ])
+        .unwrap();
+        dispatch_offline(&cli_types).expect("claw script types");
+
+        let cli_check = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "script",
+            "check",
+        ])
+        .unwrap();
+        let chk_out = dispatch_offline(&cli_check).expect("claw script check");
+        assert!(chk_out["checked_count"].as_u64().unwrap_or(0) >= 2);
+
+        let cli_test = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "script",
+            "test",
+        ])
+        .unwrap();
+        let test_out = dispatch_offline(&cli_test).expect("claw script test");
+        assert_eq!(test_out["failed_count"], 0);
+
+        // 4. `claw ui inspect`, `click`, `set-text` on starter scene
+        let main_scene = proj_dir.join("scenes/main.ron");
+        let cli_ui_insp = Cli::try_parse_from([
+            "claw",
+            "--scene",
+            main_scene.to_str().unwrap(),
+            "ui",
+            "inspect",
+        ])
+        .unwrap();
+        let ui_out = dispatch_offline(&cli_ui_insp).expect("claw ui inspect");
+        assert!(ui_out["canvas_count"].as_u64().unwrap_or(0) >= 1);
+
+        let cli_ui_click = Cli::try_parse_from([
+            "claw",
+            "--scene",
+            main_scene.to_str().unwrap(),
+            "ui",
+            "click",
+            "boost_btn",
+        ])
+        .unwrap();
+        let click_out = dispatch_offline(&cli_ui_click).expect("claw ui click boost_btn");
+        assert_eq!(click_out["clicked"], "boost_btn");
+
+        let updated_scene = tmp.join("main_updated.ron");
+        let cli_ui_txt = Cli::try_parse_from([
+            "claw",
+            "--scene",
+            main_scene.to_str().unwrap(),
+            "--out",
+            updated_scene.to_str().unwrap(),
+            "ui",
+            "set-text",
+            "score_label",
+            "SCORE: 999",
+        ])
+        .unwrap();
+        let txt_out = dispatch_offline(&cli_ui_txt).expect("claw ui set-text");
+        assert_eq!(txt_out["updated"]["text"], "SCORE: 999");
+        assert!(updated_scene.exists());
+
+        // 5. `claw prefab inspect`
+        let coin_prefab = proj_dir.join("prefabs/coin.prefab.ron");
+        let cli_prefab = Cli::try_parse_from([
+            "claw",
+            "prefab",
+            "inspect",
+            coin_prefab.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pf_out = dispatch_offline(&cli_prefab).expect("claw prefab inspect");
+        assert_eq!(pf_out["name"], "GoldCoin");
+
+        // 6. `claw pack` -> open strictly via `ProjectContext::open_pak`
+        let cli_pack = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "pack",
+            "--out",
+            pak_path.to_str().unwrap(),
+        ])
+        .unwrap();
+        let pack_out = dispatch_offline(&cli_pack).expect("claw pack");
+        assert!(pack_out["file_count"].as_u64().unwrap_or(0) >= 4);
+        assert!(pak_path.exists());
+        let pak_ctx = engine_vfs::ProjectContext::open_pak(&pak_path).expect("open_pak must succeed");
+        assert_eq!(pak_ctx.manifest.name, "NeonArena");
+        assert!(pak_ctx.vfs.exists_res("res://scenes/main.ron"));
+
+        // 7. `claw rpc discover` (OpenRPC 1.3.2) & `claw schema dump` validation (Exit Code 2 on unknown)
+        let cli_rpc = Cli::try_parse_from(["claw", "rpc", "discover"]).unwrap();
+        let rpc_doc = dispatch_offline(&cli_rpc).expect("claw rpc discover");
+        assert_eq!(rpc_doc["openrpc"], "1.3.2");
+        assert!(rpc_doc["methods"].as_array().map(|a| a.len()).unwrap_or(0) >= 20);
+
+        let cli_schema_openrpc = Cli::try_parse_from(["claw", "schema", "dump", "--target", "openrpc"]).unwrap();
+        let schema_orpc = dispatch_offline(&cli_schema_openrpc).expect("schema dump openrpc");
+        assert_eq!(schema_orpc["openrpc"], "1.3.2");
+
+        let cli_schema_bad = Cli::try_parse_from(["claw", "schema", "dump", "--target", "not_a_real_schema"]).unwrap();
+        let bad_err = dispatch_offline(&cli_schema_bad).expect_err("unknown schema must fail");
+        assert_eq!(bad_err.code, exit_code::VALIDATION);
+
+        // 8. `claw camera set --patch` & `claw style set --patch`
+        let cli_cam = Cli::try_parse_from([
+            "claw",
+            "--json",
+            "--scene",
+            main_scene.to_str().unwrap(),
+            "camera",
+            "set",
+            "--patch",
+            r#"{"yaw":1.25,"distance":9.5,"pixel_snap":true}"#,
+        ])
+        .unwrap();
+        let cam_out = dispatch_offline(&cli_cam).expect("camera set --patch");
+        assert!((cam_out["camera"]["distance"].as_f64().unwrap() - 9.5).abs() < 1e-4);
+
+        let cli_style = Cli::try_parse_from([
+            "claw",
+            "--json",
+            "--scene",
+            main_scene.to_str().unwrap(),
+            "style",
+            "set",
+            "--patch",
+            r#"{"pixel_scale":4,"outline_enabled":false}"#,
+        ])
+        .unwrap();
+        let style_out = dispatch_offline(&cli_style).expect("style set --patch");
+        assert_eq!(style_out["settings"]["pixel_scale"], 4);
+        assert_eq!(style_out["settings"]["outline_enabled"], false);
+
+        // 9. `claw save clear` safety guard (missing --key/--all -> Exit Code 2)
+        let cli_save_bad = Cli::try_parse_from([
+            "claw",
+            "--project",
+            proj_dir.to_str().unwrap(),
+            "save",
+            "clear",
+        ])
+        .unwrap();
+        let save_err = dispatch_offline(&cli_save_bad).expect_err("save clear without flags must fail");
+        assert_eq!(save_err.code, exit_code::VALIDATION);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase4_external_closed_source_game_e2e_and_visual_renders() {
+        use engine_ecs::components::{CameraComp, DirectionalLightComp, ScriptComp};
+        use engine_runtime::host::EngineHost;
+        use engine_splat::sdf::SdfShape;
+        use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
+        use std::collections::BTreeMap;
+
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // 1. Create a brand-new external closed-source game project COMPLETELY OUTSIDE `d:\Dev\CodeClaw`
+        let tmp = std::env::temp_dir().join(format!(
+            "codeclaw_ext_closed_source_game_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let ext_dir = tmp.join("NeonDungeon");
+        let pak_path = tmp.join("dist").join("neon_dungeon.clawpak");
+
+        let init_out =
+            project_cmds::run_init("NeonDungeon", Some(&ext_dir), InitTemplate::ActionRpg)
+                .expect("run_init external game");
+        assert_eq!(init_out["project"], "NeonDungeon");
+
+        // 2. Customize external game strictly via data + Luau (ZERO Rust edits, ZERO engine-samples!)
+        // 2a. Write Level 2 scene (`scenes/level2.ron`) with distinct violet/emerald crystal sanctuary
+        let mut lvl2 = engine_ecs::world::GameWorld::new(engine_ecs::world::SceneMeta {
+            name: "NeonDungeon — Level 2 Sanctuary".into(),
+            default_res: 0.12,
+            background: [0.13, 0.08, 0.22],
+            ..Default::default()
+        });
+        lvl2.spawn_blueprint(
+            EntityBlueprint {
+                name: "SanctuarySun".into(),
+                transform: Transform {
+                    rot_deg: [-38.0, -28.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("directional_light", &DirectionalLightComp::default()),
+        );
+        lvl2.spawn_blueprint(
+            EntityBlueprint {
+                name: "SanctuaryCam".into(),
+                transform: Transform {
+                    pos: [0.0, 3.2, 7.4],
+                    rot_deg: [-20.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("camera", &CameraComp::default()),
+        );
+        lvl2.spawn_blueprint(
+            EntityBlueprint {
+                name: "SanctuaryFloor".into(),
+                transform: Transform {
+                    pos: [0.0, -0.25, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox {
+                        half_extents: [4.6, 0.25, 4.6],
+                        radius: 0.06,
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [108, 72, 146],
+                    ..Default::default()
+                },
+            ),
+        );
+        // Crystal monoliths flanking Level 2
+        for (idx, pos) in [([-2.0, 0.9, -1.2], [240, 198, 68]), ([2.0, 0.9, -1.2], [72, 232, 196])]
+            .iter()
+            .enumerate()
+        {
+            lvl2.spawn_blueprint(
+                EntityBlueprint {
+                    name: format!("CrystalPillar_{idx}"),
+                    transform: Transform {
+                        pos: pos.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Cylinder {
+                            radius: 0.48,
+                            half_height: 0.95,
+                        },
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: pos.1,
+                        ..Default::default()
+                    },
+                ),
+            );
+        }
+        let hero2 = lvl2.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                transform: Transform {
+                    pos: [0.0, 0.65, 0.2],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Capsule {
+                        radius: 0.34,
+                        half_height: 0.48,
+                    },
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [94, 240, 178],
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/player".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+        let mut hud2 = UiCanvasComp::default();
+        let mut p2 = UiNode::panel("hud_panel", UiAnchor::TopLeft, [10.0, 10.0], [212.0, 78.0]);
+        p2.bg_color = [28, 16, 48, 232];
+        p2.children.push(UiNode::label(
+            "level_label",
+            "LVL 2 SANCTUARY",
+            UiAnchor::TopLeft,
+            [8.0, 6.0],
+        ));
+        p2.children.push(UiNode::label(
+            "score_label",
+            "SCORE: 0",
+            UiAnchor::TopLeft,
+            [8.0, 28.0],
+        ));
+        p2.children.push(UiNode::progress_bar(
+            "hp_bar",
+            UiAnchor::TopLeft,
+            [8.0, 52.0],
+            [192.0, 16.0],
+            1.0,
+            [94, 240, 178, 255],
+        ));
+        hud2.root.children.push(p2);
+        let mut tag2 =
+            UiNode::world_anchor("hero_tag", Some(hero2.0), [0.0, 1.15, 0.0], [108.0, 22.0]);
+        tag2.text = "LVL2 HERO".into();
+        hud2.root.children.push(tag2);
+        lvl2.spawn_blueprint(
+            EntityBlueprint {
+                name: "MainHud".into(),
+                ..Default::default()
+            }
+            .with_comp("ui_canvas", &hud2),
+        );
+        SceneDoc::from_world(&lvl2)
+            .save_ron(&ext_dir.join("scenes/level2.ron"))
+            .expect("save level2.ron");
+
+        // 2b. Upgrade Autoload Singleton (`scripts/autoloads/game_manager.luau`)
+        std::fs::write(
+            ext_dir.join("scripts/autoloads/game_manager.luau"),
+            r#"local GameManager = {}
+
+function GameManager.on_ready(ctx, self)
+    ctx.game_state.score = ctx.game_state.score or 0
+    ctx.game_state.level = ctx.game_state.level or 1
+    ctx.bus.on("ui.spawn_coin", function(_payload, c)
+        c.game_state.score = (c.game_state.score or 0) + 50
+        c.world.spawn_prefab("res://prefabs/coin.prefab.ron", {
+            name = "LootCoinA",
+            pos = { 1.35, 0.45, 0.45 },
+        })
+        c.world.spawn_prefab("res://prefabs/coin.prefab.ron", {
+            name = "LootCoinB",
+            pos = { -1.35, 0.45, 0.55 },
+        })
+        c.ui.set_text("score_label", "SCORE: " .. tostring(c.game_state.score))
+        c.ui.set_progress("hp_bar", 0.85)
+        c.camera.look_at({ 0.0, 0.6, 0.0 })
+        c.storage.save_json("user://save.json", {
+            score = c.game_state.score,
+            level = c.game_state.level,
+        })
+    end)
+    ctx.bus.on("level.next", function(_payload, c)
+        c.game_state.level = 2
+        c.storage.save_json("user://save.json", {
+            score = c.game_state.score or 0,
+            level = 2,
+        })
+        c.scene.load("res://scenes/level2.ron")
+    end)
+end
+
+function GameManager.on_scene_loaded(ctx, self, uri)
+    local sc = ctx.game_state.score or 0
+    ctx.ui.set_text("score_label", "SCORE: " .. tostring(sc))
+    ctx.ui.set_text("level_label", "LVL 2 SAVED:" .. tostring(sc))
+end
+
+return GameManager
+"#,
+        )
+        .expect("write autoload");
+
+        // 2c. Add a Luau unit test script (`scripts/behaviors/rules_test.luau`)
+        std::fs::write(
+            ext_dir.join("scripts/behaviors/rules_test.luau"),
+            r#"local T = {}
+function T.on_ready(ctx, self)
+    local cfg = ctx.data.load_json("res://data/config.json")
+    assert(cfg ~= nil, "config.json must load via res://")
+    ctx.log("rules_test passed")
+end
+return T
+"#,
+        )
+        .expect("write rules_test.luau");
+
+        // 3. Validate external project with `claw doctor` & `claw script test`
+        let doc = project_cmds::run_doctor(Some(&ext_dir)).expect("doctor external game");
+        assert_eq!(doc["healthy"], true, "doctor: {doc}");
+        let test_res = sdk_cmds::run_script_test_offline(Some(&ext_dir)).expect("script test");
+        assert_eq!(test_res["failed_count"], 0);
+        assert!(test_res["passed_count"].as_u64().unwrap_or(0) >= 1);
+
+        let shot_dir = std::env::var("CODECLAW_PHASE4_SHOT_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let shot1_path = shot_dir
+            .as_ref()
+            .map(|d| d.join("sdk_external_game_hud.png"))
+            .unwrap_or_else(|| tmp.join("sdk_external_game_hud.png"));
+        let shot2_path = shot_dir
+            .as_ref()
+            .map(|d| d.join("sdk_prefab_runtime_spawn.png"))
+            .unwrap_or_else(|| tmp.join("sdk_prefab_runtime_spawn.png"));
+        let shot3_path = shot_dir
+            .as_ref()
+            .map(|d| d.join("sdk_scene_transition_autoload.png"))
+            .unwrap_or_else(|| tmp.join("sdk_scene_transition_autoload.png"));
+        let shot4_path = shot_dir
+            .as_ref()
+            .map(|d| d.join("sdk_clawpak_shipping_render.png"))
+            .unwrap_or_else(|| tmp.join("sdk_clawpak_shipping_render.png"));
+
+        // 4. Boot clean closed-source `EngineHost::new_with_project` on external DirVfs (NO engine-samples!)
+        let proj = engine_vfs::ProjectContext::discover(Some(&ext_dir)).expect("discover ext");
+        let mut host = EngineHost::new_with_project(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            800,
+            480,
+            proj,
+            None,
+        );
+        host.preview_game_camera = true;
+        host.adopt_primary_camera();
+        host.enter_play();
+        for _ in 0..4 {
+            host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 800, 480);
+        }
+
+        // Shot 1: External project Level 1 + Pixel HUD
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": shot1_path.display().to_string(), "scale": 2 }),
+        )
+        .expect("render shot 1");
+        assert!(shot1_path.exists());
+
+        // 5. Click `boost_btn` -> Luau spawns `res://prefabs/coin.prefab.ron`, updates HUD & saves user://save.json
+        let click_out = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.ui_click",
+                serde_json::json!({ "node_id": "boost_btn" }),
+            )
+            .expect("click boost_btn");
+        assert_eq!(click_out["clicked"], "boost_btn");
+        for _ in 0..4 {
+            host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 800, 480);
+        }
+        let ui_after_click = host
+            .handle_rpc(&gpu.device, &gpu.queue, "engine.ui_inspect", serde_json::json!({}))
+            .expect("ui_inspect");
+        assert!(
+            ui_after_click.to_string().contains("SCORE: 50"),
+            "HUD score must update to SCORE: 50: {ui_after_click}"
+        );
+
+        // Shot 2: Runtime prefab spawn + updated pixel HUD
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": shot2_path.display().to_string(), "scale": 2 }),
+        )
+        .expect("render shot 2");
+        assert!(shot2_path.exists());
+
+        // 6. Trigger `ctx.scene.load("res://scenes/level2.ron")` via Autoload bus event
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.script_run",
+            serde_json::json!({ "source": "ctx.bus.emit('level.next', {})" }),
+        )
+        .expect("emit level.next");
+        for _ in 0..4 {
+            host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 800, 480);
+        }
+        assert!(host.mode.is_playing(), "Scene transition must remain in Play mode");
+        assert!(
+            host.active_world().meta.name.contains("Level 2"),
+            "Expected Level 2 scene, got: {}",
+            host.active_world().meta.name
+        );
+        let ui_lvl2 = host
+            .handle_rpc(&gpu.device, &gpu.queue, "engine.ui_inspect", serde_json::json!({}))
+            .expect("ui_inspect lvl2");
+        assert!(
+            ui_lvl2.to_string().contains("LVL 2 SAVED:50"),
+            "Autoload must preserve score across ctx.scene.load: {ui_lvl2}"
+        );
+        // Verify `user://save.json` persisted on disk!
+        let saved_bytes = host
+            .project
+            .vfs
+            .read_user_bytes("user://save.json")
+            .expect("user://save.json must exist");
+        let saved_json: serde_json::Value =
+            serde_json::from_slice(&saved_bytes).expect("valid save.json");
+        assert_eq!(saved_json["score"], 50);
+        assert_eq!(saved_json["level"], 2);
+
+        // Shot 3: Level 2 Sanctuary with Autoload-persisted score
+        host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.render_shot",
+            serde_json::json!({ "out": shot3_path.display().to_string(), "scale": 2 }),
+        )
+        .expect("render shot 3");
+        assert!(shot3_path.exists());
+
+        // 7. Pack into `.clawpak`, DELETE loose directory, boot strictly from `ProjectContext::open_pak`!
+        let pack_out = project_cmds::run_pack(Some(&ext_dir), &pak_path).expect("run_pack");
+        assert!(pack_out["file_count"].as_u64().unwrap_or(0) >= 6);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        assert!(!ext_dir.exists(), "Loose external directory must be gone before shipping .clawpak test");
+
+        let pak_proj = engine_vfs::ProjectContext::open_pak(&pak_path).expect("open_pak");
+        let mut pak_host = EngineHost::new_with_project(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            800,
+            480,
+            pak_proj,
+            None,
+        );
+        pak_host.preview_game_camera = true;
+        pak_host.adopt_primary_camera();
+        pak_host.enter_play();
+        for _ in 0..4 {
+            pak_host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 800, 480);
+        }
+
+        // Shot 4: Shipping `.clawpak` render (must match Shot 1 pixel-identically!)
+        pak_host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.render_shot",
+                serde_json::json!({ "out": shot4_path.display().to_string(), "scale": 2 }),
+            )
+            .expect("render shot 4");
+        assert!(shot4_path.exists());
+
+        let diff = diff_png_files(&shot1_path, &shot4_path, None, 0.05, 5.0)
+            .expect("diff shot1 vs shot4");
+        assert!(
+            diff.rmse < 0.01,
+            "Loose DirVfs (shot1) and packed ClawPakVfs (shot4) must match! rmse={}",
+            diff.rmse
+        );
+        let diff_spawn = diff_png_files(&shot1_path, &shot2_path, None, 1.0, 100.0)
+            .expect("diff shot1 vs shot2");
+        assert!(
+            diff_spawn.rmse > 0.005,
+            "Spawning coins + updating HUD must visibly change frame! rmse={}",
+            diff_spawn.rmse
+        );
+        let diff_lvl2 = diff_png_files(&shot1_path, &shot3_path, None, 1.0, 100.0)
+            .expect("diff shot1 vs shot3");
+        assert!(
+            diff_lvl2.rmse > 0.05,
+            "Transitioning to Level 2 Sanctuary must visibly change scene! rmse={}",
+            diff_lvl2.rmse
+        );
+
+        let _ = pak_host.project.vfs.delete_user("user://save.json");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 fn find_scene_audio_bank_entity(world: &engine_ecs::world::GameWorld) -> Option<EntityId> {
@@ -9739,7 +11075,7 @@ fn find_scene_audio_bank_entity(world: &engine_ecs::world::GameWorld) -> Option<
         world.is_effective_active(id)
             && world
                 .hecs_entity(id)
-                .map(|e| world.ecs.get::<&engine_ecs::components::AudioBankComp>(e).is_ok())
+                .map(|e| world.ecs.get::<&AudioBankComp>(e).is_ok())
                 .unwrap_or(false)
     })
 }

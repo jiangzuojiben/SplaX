@@ -42,6 +42,7 @@ struct StudioState {
 impl StudioState {
     fn new(
         window: Arc<Window>,
+        project_dir: Option<PathBuf>,
         initial_scene: Option<PathBuf>,
         proxy: EventLoopProxy<AppEvent>,
     ) -> Self {
@@ -50,21 +51,57 @@ impl StudioState {
             GpuContext::new_windowed(window.clone(), size.width, size.height)
                 .expect("Failed to initialize windowed GPU context");
 
+        let project =
+            engine_vfs::ProjectContext::discover(project_dir.as_deref().or(initial_scene.as_deref()))
+                .unwrap_or_else(|_| {
+                    engine_vfs::ProjectContext::discover(None).expect("fallback project")
+                });
         // Studio renders 3D scene into EditorViewport::FORMAT (Rgba8UnormSrgb), composited by egui
-        let host = EngineHost::new(
+        let mut host = EngineHost::new_with_project(
             &gpu.device,
             &gpu.queue,
             EditorViewport::FORMAT,
             size.width,
             size.height,
+            project,
             initial_scene.as_deref(),
         );
+        host.install_sample_pack(
+            &engine_samples::sample_builtin_scripts(),
+            &["cues/combat_cues"],
+            engine_samples::sample_audio_cue_routes(),
+            Arc::new(engine_samples::builtin_world_by_name),
+        );
+        if initial_scene.is_none()
+            && !host
+                .project
+                .vfs
+                .exists_res(&host.project.manifest.startup_scene)
+        {
+            let _ = host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Ui,
+                EngineCommand::LoadPreset {
+                    name: "floating_island".into(),
+                },
+                None,
+            );
+        }
 
         let wake_fn = Arc::new(move || {
             let _ = proxy.send_event(AppEvent::RpcWakeup);
         });
         let ipc = match IpcServer::start("studio", &host.state.world.meta.name, wake_fn, true) {
-            Ok(s) => Some(s),
+            Ok(mut s) => {
+                s.set_project_root(
+                    host.project
+                        .vfs
+                        .project_root()
+                        .map(|p| p.display().to_string()),
+                );
+                Some(s)
+            }
             Err(e) => {
                 log::warn!("IPC server unavailable: {e}");
                 None
@@ -292,10 +329,22 @@ impl StudioState {
                 ipc.update_scene_name(&self.last_ipc_scene_name);
             }
         }
+        if let Some(ref mut ipc) = self.ipc {
+            let cur_root = self
+                .host
+                .project
+                .vfs
+                .project_root()
+                .map(|p| p.display().to_string());
+            if ipc.descriptor.project_root != cur_root {
+                ipc.set_project_root(cur_root);
+            }
+        }
     }
 }
 
 struct StudioApp {
+    project_dir: Option<PathBuf>,
     initial_scene: Option<PathBuf>,
     proxy: EventLoopProxy<AppEvent>,
     state: Option<StudioState>,
@@ -312,6 +361,7 @@ impl ApplicationHandler<AppEvent> for StudioApp {
         let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
         self.state = Some(StudioState::new(
             window,
+            self.project_dir.clone(),
             self.initial_scene.clone(),
             self.proxy.clone(),
         ));
@@ -350,13 +400,34 @@ impl ApplicationHandler<AppEvent> for StudioApp {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let initial_scene = std::env::args().nth(1).map(PathBuf::from);
+    let mut project_dir: Option<PathBuf> = None;
+    let mut initial_scene: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--project" | "-p" => {
+                if let Some(p) = args.next() {
+                    project_dir = Some(PathBuf::from(p));
+                }
+            }
+            "--scene" => {
+                if let Some(s) = args.next() {
+                    initial_scene = Some(PathBuf::from(s));
+                }
+            }
+            other if !other.starts_with('-') && initial_scene.is_none() => {
+                initial_scene = Some(PathBuf::from(other));
+            }
+            _ => {}
+        }
+    }
     let event_loop = EventLoop::<AppEvent>::with_user_event()
         .build()
         .expect("EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
     let mut app = StudioApp {
+        project_dir,
         initial_scene,
         proxy,
         state: None,

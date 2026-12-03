@@ -4,13 +4,8 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
-engine-core.workspace = true
 engine-splat.workspace = true
 engine-terrain.workspace = true
-engine-anim.workspace = true
-engine-ecs.workspace = true
-engine-assets.workspace = true
-engine-scene.workspace = true
 engine-gpu.workspace = true
 wgpu.workspace = true
 glam.workspace = true

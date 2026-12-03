@@ -4,7 +4,7 @@ use engine_core::render_settings::AssetId;
 use engine_splat::types::{SplatGpu, compute_bounds};
 use glam::Vec3;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Immutable local-space Gaussian Splat asset owned by `AssetServer`.
 /// Can originate either from an external file (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`,
@@ -42,6 +42,7 @@ pub struct AssetServer {
     uri_index: HashMap<String, AssetId>,
     uri_opts_index: HashMap<(String, u64), AssetId>,
     proc_hash_index: HashMap<u64, AssetId>,
+    base_dir: Option<PathBuf>,
     next_id: u64,
     bake_count: u64,
     file_load_count: u64,
@@ -54,10 +55,47 @@ impl AssetServer {
             uri_index: HashMap::new(),
             uri_opts_index: HashMap::new(),
             proc_hash_index: HashMap::new(),
+            base_dir: None,
             next_id: 1,
             bake_count: 0,
             file_load_count: 0,
         }
+    }
+
+    /// Set the active project root directory so asset URIs resolve `res://` and project-relative
+    /// paths cleanly without persisting machine-local absolute paths.
+    pub fn set_base_dir(&mut self, dir: Option<PathBuf>) {
+        self.base_dir = dir;
+    }
+
+    pub fn base_dir(&self) -> Option<&Path> {
+        self.base_dir.as_deref()
+    }
+
+    /// Resolve a `res://...` or relative URI against `base_dir` to a filesystem path.
+    pub fn resolve_uri_path(&self, uri: &str) -> PathBuf {
+        let trimmed = uri.trim();
+        let stripped = trimmed
+            .strip_prefix("res://")
+            .or_else(|| trimmed.strip_prefix("RES://"))
+            .map(|s| s.trim_start_matches('/'));
+        if let Some(rel) = stripped {
+            if let Some(ref root) = self.base_dir {
+                return root.join(rel);
+            }
+            return PathBuf::from(rel);
+        }
+        let p = Path::new(trimmed);
+        if p.is_absolute() {
+            return p.to_path_buf();
+        }
+        if let Some(ref root) = self.base_dir {
+            let candidate = root.join(p);
+            if candidate.exists() {
+                return candidate;
+            }
+        }
+        p.to_path_buf()
     }
 
     fn alloc_id(&mut self) -> AssetId {
@@ -139,13 +177,20 @@ impl AssetServer {
         path: &Path,
         opts: &AssetImportOptions,
     ) -> Result<AssetId, String> {
-        let uri = normalize_uri(path);
+        let resolved_path = if path.is_absolute() || path.exists() {
+            path.to_path_buf()
+        } else if let Some(ref root) = self.base_dir {
+            root.join(path)
+        } else {
+            path.to_path_buf()
+        };
+        let uri = normalize_uri_with_base(&resolved_path, self.base_dir.as_deref());
         let opts_hash = opts.cache_hash();
         let key = (uri.clone(), opts_hash);
         if let Some(&existing) = self.uri_opts_index.get(&key) {
             return Ok(existing);
         }
-        let (wb, _) = load_asset_from_path_with_options(path, opts)?;
+        let (wb, _) = load_asset_from_path_with_options(&resolved_path, opts)?;
         let id = self.alloc_id();
         let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
         self.uri_opts_index.insert(key, id);
@@ -185,11 +230,16 @@ impl AssetServer {
         if let Some(&existing) = self.uri_opts_index.get(&(uri.to_string(), opts_hash)) {
             return Ok(existing);
         }
-        let norm = normalize_uri(Path::new(uri));
+        let resolved = self.resolve_uri_path(uri);
+        let norm = normalize_uri_with_base(&resolved, self.base_dir.as_deref());
         if let Some(&existing) = self.uri_opts_index.get(&(norm, opts_hash)) {
             return Ok(existing);
         }
-        self.load_file_with_options(Path::new(uri), opts)
+        let abs_norm = normalize_uri(&resolved);
+        if let Some(&existing) = self.uri_opts_index.get(&(abs_norm, opts_hash)) {
+            return Ok(existing);
+        }
+        self.load_file_with_options(&resolved, opts)
     }
 
     /// Look up or lazily bake a procedural local-space `SplatAsset` keyed by `content_hash`.
@@ -248,6 +298,19 @@ fn normalize_uri(path: &Path) -> String {
         .unwrap_or_else(|_| path.to_path_buf())
         .to_string_lossy()
         .replace('\\', "/")
+}
+
+fn normalize_uri_with_base(path: &Path, base_dir: Option<&Path>) -> String {
+    if let Some(root) = base_dir {
+        let canon_root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let canon_path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+        if let Ok(rel) = canon_path.strip_prefix(&canon_root) {
+            let rel_str = rel.to_string_lossy().replace('\\', "/");
+            let rel_str = rel_str.trim_start_matches('/');
+            return format!("res://{rel_str}");
+        }
+    }
+    normalize_uri(path)
 }
 
 #[cfg(test)]

@@ -1,30 +1,40 @@
 use crate::command::*;
-use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
+use engine_anim::{AnimParamValue, AnimPlayerComp, BoneMask, LayerBlendMode, SkeletonComp};
 use engine_assets::asset_server::AssetServer;
+use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
+use engine_chemistry::{ElementKind, EnvironmentFieldComp, step_environment_field};
 use engine_core::camera::OrbitCamera;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::palette::{PalettePreset, builtin_palettes};
 use engine_core::render_settings::RenderSettings;
-use engine_chemistry::{ElementKind, step_environment_field};
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
-    EnvironmentFieldComp, GlobalTransform, NavAgentComp, NavGridComp, PcgWorldComp, SkeletonComp,
-    SplatPaintLayerComp, SpriteExtrudeComp, TerrainComp, Transform, TriggerVolumeComp,
+    CameraComp, ClothSheetComp, DirectionalLightComp, EntityId, GlobalTransform,
+    ParticleVolumeComp, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld};
-use engine_gameplay::NavGoal;
-use engine_gas::{GameplayEffectDef, GameplayEvent, GameplayTag};
-use engine_scene::gameplay_preset::build_gameplay_collision_world;
-use engine_scene::scene_doc::{
-    SceneDoc, bake_world_with_assets, builtin_world_by_name, spawn_compiled_world_plan,
+use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+use engine_gameplay::{
+    CharacterControllerComp, NavAgentComp, NavGridComp, NavGoal, TriggerVolumeComp,
 };
+use engine_gas::{AbilitySystemComp, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_pcg::PcgWorldComp;
+use engine_scene::collision::build_gameplay_collision_world;
+use engine_scene::scene_doc::{SceneDoc, bake_world_with_assets, spawn_compiled_world_plan};
 use engine_scene::spatial::{
     eval_world_sdf, query_splats_aabb, raycast_world_sdf, raycast_world_with_assets,
 };
+use engine_splat::paint::SplatPaintLayerComp;
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::WorldBuffer;
-use engine_terrain::TrailChannel;
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_terrain::{TerrainComp, TrailChannel};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+/// Pluggable preset loader injected by Studio/CLI/tests so the closed-source `engine-command`
+/// core NEVER links `engine-samples` directly!
+pub type PresetLoaderFn = Arc<dyn Fn(&str) -> Option<GameWorld> + Send + Sync>;
 
 /// Pending simulation/physics/GAS/script command forwarded to `engine-runtime`.
 #[derive(Clone, Debug)]
@@ -188,8 +198,44 @@ pub struct EngineState {
 }
 
 impl EngineState {
+    /// Creates a clean, game-agnostic default `EngineState` with a starter SunLight and MainCamera.
+    /// Does NOT link or load showcase presets from `engine-samples`.
     pub fn new_default() -> Self {
-        let world = builtin_world_by_name("floating_island").expect("default preset");
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "SunLight".into(),
+                tags: vec!["light".into(), "sun".into()],
+                transform: Transform {
+                    pos: [4.0, 8.0, 4.0],
+                    rot_deg: [-54.0, 38.0, 0.0],
+                    scale: [1.0; 3],
+                },
+                ..Default::default()
+            }
+            .with_comp("directional_light", &DirectionalLightComp::default()),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "MainCamera".into(),
+                tags: vec!["camera".into(), "main".into()],
+                transform: Transform {
+                    pos: [6.0, 6.0, 6.0],
+                    rot_deg: [-35.264, 45.0, 0.0],
+                    scale: [1.0; 3],
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "camera",
+                &CameraComp {
+                    is_primary: true,
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
         Self::from_world(world)
     }
 
@@ -352,7 +398,7 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
             continue;
         }
         let center = global.transform_point3(Vec3::ZERO);
-        let ext = if let Ok(sdf) = world.ecs.get::<&engine_ecs::components::ProceduralSdfComp>(e) {
+        let ext = if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
             if matches!(
                 sdf.op,
                 engine_splat::sdf::CsgOp::Subtract | engine_splat::sdf::CsgOp::SmoothSubtract { .. }
@@ -366,7 +412,7 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
             )
             .max(Vec3::splat(0.05));
             engine_splat::sdf::bounds_with_modifiers(&sdf.shape, &sdf.modifiers) * s
-        } else if let Ok(se) = world.ecs.get::<&engine_ecs::components::SpriteExtrudeComp>(e) {
+        } else if let Ok(se) = world.ecs.get::<&SpriteExtrudeComp>(e) {
             let ps = se.pixel_size.clamp(0.01, 1.0);
             let lmin = Vec3::new(-ps * 8.0, 0.0, -ps * 3.0);
             let lmax = Vec3::new(ps * 8.0, ps * 16.0, ps * 3.0);
@@ -380,13 +426,13 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
                 }
             }
             continue;
-        } else if let Ok(pv) = world.ecs.get::<&engine_ecs::components::ParticleVolumeComp>(e) {
+        } else if let Ok(pv) = world.ecs.get::<&ParticleVolumeComp>(e) {
             Vec3::from(pv.half_extents).abs().max(Vec3::splat(0.1))
-        } else if let Ok(cl) = world.ecs.get::<&engine_ecs::components::ClothSheetComp>(e) {
+        } else if let Ok(cl) = world.ecs.get::<&ClothSheetComp>(e) {
             let w = (cl.cols.max(2) as f32) * cl.spacing * 0.5;
             let h = (cl.rows.max(2) as f32) * cl.spacing * 0.5;
             Vec3::new(w, h, 0.2)
-        } else if let Ok(tc) = world.ecs.get::<&engine_ecs::components::TerrainComp>(e) {
+        } else if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
             let (lmin, lmax) = if let Some(ref g) = tc.cached_grid {
                 g.local_bounds()
             } else {
@@ -406,7 +452,7 @@ fn estimate_world_bounds_fast(world: &GameWorld, assets: &AssetServer) -> (Vec3,
                 }
             }
             continue;
-        } else if let Ok(dv) = world.ecs.get::<&engine_ecs::components::DestructibleVoxelComp>(e) {
+        } else if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
             let (lmin, lmax) = dv.volume_cow().local_bounds();
             for &x in &[lmin.x, lmax.x] {
                 for &y in &[lmin.y, lmax.y] {
@@ -458,6 +504,7 @@ pub struct CommandBus {
     log_entries: Vec<HistoryEntryInfo>,
     next_id: u64,
     max_history: usize,
+    preset_loader: Option<PresetLoaderFn>,
 }
 
 impl Default for CommandBus {
@@ -475,7 +522,17 @@ impl CommandBus {
             log_entries: Vec::new(),
             next_id: 1,
             max_history: 128,
+            preset_loader: None,
         }
+    }
+
+    pub fn with_preset_loader(mut self, loader: PresetLoaderFn) -> Self {
+        self.preset_loader = Some(loader);
+        self
+    }
+
+    pub fn set_preset_loader(&mut self, loader: Option<PresetLoaderFn>) {
+        self.preset_loader = loader;
     }
 
     pub fn can_undo(&self) -> bool {
@@ -593,7 +650,7 @@ impl CommandBus {
         let mut mutates_state = false;
 
         for cmd in cmds {
-            match apply_single_command(state, cmd) {
+            match apply_single_command(state, cmd, self.preset_loader.as_deref()) {
                 Ok((dirty, ent, undoable)) => {
                     batch_dirty.flags |= dirty;
                     if dirty.contains(DirtyFlags::REBAKE_SDF) {
@@ -911,7 +968,7 @@ impl CommandBus {
                     "recent": self.log_entries,
                 }))
             }
-            EngineQuery::SchemaDump { target } => Ok(crate::schema::dump_schema(&target)),
+            EngineQuery::SchemaDump { target } => crate::schema::try_dump_schema(&target),
             EngineQuery::PickPixel { .. } => {
                 Err("PickPixel requires GPU renderer context".to_string())
             }
@@ -1211,36 +1268,17 @@ impl CommandBus {
                 let mut bank_info = None;
                 for &id in state.world.entity_ids() {
                     if let Some(e) = state.world.hecs_entity(id) {
-                        if state
-                            .world
-                            .ecs
-                            .get::<&engine_ecs::components::AudioSourceComp>(e)
-                            .is_ok()
-                        {
+                        if state.world.ecs.get::<&AudioSourceComp>(e).is_ok() {
                             sources += 1;
                         }
-                        if state
-                            .world
-                            .ecs
-                            .get::<&engine_ecs::components::AudioRoomComp>(e)
-                            .is_ok()
-                        {
+                        if state.world.ecs.get::<&AudioRoomComp>(e).is_ok() {
                             rooms += 1;
                         }
-                        if state
-                            .world
-                            .ecs
-                            .get::<&engine_ecs::components::AudioListenerComp>(e)
-                            .is_ok()
-                        {
+                        if state.world.ecs.get::<&AudioListenerComp>(e).is_ok() {
                             listeners += 1;
                         }
                         if bank_info.is_none() {
-                            if let Ok(b) = state
-                                .world
-                                .ecs
-                                .get::<&engine_ecs::components::AudioBankComp>(e)
-                            {
+                            if let Ok(b) = state.world.ecs.get::<&AudioBankComp>(e) {
                                 bank_info = Some(serde_json::json!({
                                     "backend_preference": b.backend_preference,
                                     "soundbanks_root": b.soundbanks_root,
@@ -1272,11 +1310,16 @@ impl CommandBus {
 fn apply_single_command(
     state: &mut EngineState,
     cmd: EngineCommand,
+    preset_loader: Option<&(dyn Fn(&str) -> Option<GameWorld> + Send + Sync)>,
 ) -> Result<(DirtyFlags, Option<EntityId>, bool), String> {
     match cmd {
         EngineCommand::LoadPreset { name } => {
-            let world = builtin_world_by_name(&name)
-                .ok_or_else(|| format!("Unknown preset '{name}'"))?;
+            let loader = preset_loader.ok_or_else(|| {
+                format!(
+                    "Preset '{name}' cannot be loaded because no sample preset pack is registered in this runtime"
+                )
+            })?;
+            let world = loader(&name).ok_or_else(|| format!("Unknown preset '{name}'"))?;
             state.bake_resolution = world.meta.default_res;
             state.settings.background_srgb = world.meta.background;
             if let Some(ref p) = world.meta.default_palette {
@@ -1355,13 +1398,14 @@ fn apply_single_command(
                 state
                     .world
                     .ecs
-                    .get::<&engine_ecs::components::PixelMaterialComp>(e)
+                    .get::<&PixelMaterialComp>(e)
                     .ok()
                     .map(|m| (*m).clone())
             });
+            let patch_material = patch.get_patch::<PixelMaterialComp>("material");
             let external_painted_meta_changed = is_external
                 && has_active_paint
-                && match (&patch.material, &prev_mat) {
+                && match (&patch_material, &prev_mat) {
                     (Some(Some(new_m)), Some(old_m)) => {
                         new_m.color != old_m.color
                             || new_m.tint_override != old_m.tint_override
@@ -1376,7 +1420,7 @@ fn apply_single_command(
             let mat_only_gpu_update = if external_painted_meta_changed {
                 false
             } else {
-                match (&patch.material, &prev_mat) {
+                match (&patch_material, &prev_mat) {
                     (Some(Some(new_m)), Some(old_m)) => {
                         !new_m.requires_cpu_rebake(old_m, is_external)
                     }
@@ -1385,7 +1429,8 @@ fn apply_single_command(
                     (None, _) => false,
                 }
             };
-            let material_needs_rebake = patch.material.is_some() && !mat_only_gpu_update;
+            let material_needs_rebake =
+                patch.has_component_key("material") && !mat_only_gpu_update;
             let non_mat_transform_or_parent = patch.transform.is_some()
                 || patch.active.is_some()
                 || patch.parent.is_some();
@@ -1393,11 +1438,12 @@ fn apply_single_command(
                 state
                     .world
                     .ecs
-                    .get::<&engine_ecs::components::SkeletonComp>(e)
+                    .get::<&SkeletonComp>(e)
                     .ok()
                     .map(|s| (*s).clone())
             });
-            let skeleton_needs_rebake = match (&patch.skeleton, &prev_skel) {
+            let patch_skeleton = patch.get_patch::<SkeletonComp>("skeleton");
+            let skeleton_needs_rebake = match (&patch_skeleton, &prev_skel) {
                 (Some(Some(new_s)), Some(old_s)) => {
                     new_s.skinned != old_s.skinned
                         || (new_s.skinned
@@ -1415,29 +1461,34 @@ fn apply_single_command(
                 (Some(None), Some(old_s)) => old_s.skinned,
                 _ => false,
             };
-            let geometry_or_physics_changed = patch.splat_asset.is_some()
-                || patch.sdf.is_some()
-                || patch.csg_group.is_some()
-                || patch.particle_volume.is_some()
-                || patch.cloth.is_some()
-                || patch.terrain.is_some()
-                || patch.destructible_voxel.is_some()
-                || patch.splat_paint_layer.is_some()
-                || patch.sprite_extrude.is_some()
-                || patch.anim.is_some()
-                || patch.mpm_body.is_some()
-                || patch.force_field.is_some()
-                || material_needs_rebake
-                || skeleton_needs_rebake;
+            // Open-ECS dynamic classification via ComponentRegistry metadata!
+            let other_geom_or_phys_changed = patch.components.keys().any(|key| {
+                if key == "material" || key == "skeleton" {
+                    return false;
+                }
+                state
+                    .world
+                    .registry
+                    .get(key)
+                    .map(|c| c.meta().triggers_asset_rebuild)
+                    .unwrap_or(false)
+            });
+            let geometry_or_physics_changed =
+                other_geom_or_phys_changed || material_needs_rebake || skeleton_needs_rebake;
             let render_instance_changed =
                 non_mat_transform_or_parent || mat_only_gpu_update;
-            let any_light_or_cam_changed = patch.directional_light.is_some()
-                || patch.point_light.is_some()
-                || patch.spot_light.is_some()
-                || patch.rect_light.is_some()
-                || patch.sky_light.is_some()
-                || patch.camera.is_some();
-            let skeleton_only_non_spatial = match (&patch.skeleton, &prev_skel) {
+            let any_light_or_cam_changed = patch.components.keys().any(|k| {
+                matches!(
+                    k.as_str(),
+                    "directional_light"
+                        | "point_light"
+                        | "spot_light"
+                        | "rect_light"
+                        | "sky_light"
+                        | "camera"
+                )
+            });
+            let skeleton_only_non_spatial = match (&patch_skeleton, &prev_skel) {
                 (Some(Some(new_s)), Some(old_s)) => {
                     !skeleton_needs_rebake
                         && new_s.rig.bones == old_s.rig.bones
@@ -1447,24 +1498,34 @@ fn apply_single_command(
                 }
                 _ => false,
             };
-            let spatial_rig_or_socket_changed = patch.bone_socket.is_some()
-                || (patch.skeleton.is_some() && !skeleton_needs_rebake && !skeleton_only_non_spatial);
+            let spatial_rig_or_socket_changed = patch.has_component_key("bone_socket")
+                || (patch.has_component_key("skeleton")
+                    && !skeleton_needs_rebake
+                    && !skeleton_only_non_spatial);
+            let any_non_spatial_comp = patch.components.keys().any(|k| {
+                if k == "material" || k == "skeleton" || k == "bone_socket" {
+                    return false;
+                }
+                !matches!(
+                    k.as_str(),
+                    "directional_light"
+                        | "point_light"
+                        | "spot_light"
+                        | "rect_light"
+                        | "sky_light"
+                        | "camera"
+                ) && !state
+                    .world
+                    .registry
+                    .get(k)
+                    .map(|c| c.meta().triggers_asset_rebuild)
+                    .unwrap_or(false)
+            });
             let non_spatial_gameplay_only_patch = !geometry_or_physics_changed
                 && !render_instance_changed
                 && !any_light_or_cam_changed
                 && !spatial_rig_or_socket_changed
-                && (patch.ability_system.is_some()
-                    || patch.script.is_some()
-                    || patch.anim_player.is_some()
-                    || patch.character_controller.is_some()
-                    || patch.trigger_volume.is_some()
-                    || patch.nav_grid.is_some()
-                    || patch.nav_agent.is_some()
-                    || patch.audio_listener.is_some()
-                    || patch.audio_source.is_some()
-                    || patch.audio_room.is_some()
-                    || patch.audio_bank.is_some()
-                    || skeleton_only_non_spatial);
+                && (any_non_spatial_comp || skeleton_only_non_spatial);
             state.world.patch_entity(id, patch)?;
             let is_csg_child = state.world.has_csg_group_parent(id);
             let dirty = if non_spatial_gameplay_only_patch {
@@ -1852,47 +1913,59 @@ fn apply_single_command(
                     default_palette: Some("Endesga-32".into()),
                     background: [0.16, 0.25, 0.40],
                 });
-                let _ = new_world.spawn_blueprint(EntityBlueprint {
-                    name: "PcgController".into(),
-                    tags: vec!["pcg".into()],
-                    pcg_world: Some(PcgWorldComp {
-                        recipe: clean,
-                        auto_compile_on_load: false,
-                        last_compiled_hash: plan.recipe_hash,
-                    }),
-                    ..Default::default()
-                });
+                let _ = new_world.spawn_blueprint(
+                    EntityBlueprint {
+                        name: "PcgController".into(),
+                        tags: vec!["pcg".into()],
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "pcg_world",
+                        &PcgWorldComp {
+                            recipe: clean,
+                            auto_compile_on_load: false,
+                            last_compiled_hash: plan.recipe_hash,
+                        },
+                    ),
+                );
                 let rec = spawn_compiled_world_plan(&mut new_world, &plan, seed_chemistry);
-                new_world.spawn_blueprint(EntityBlueprint {
-                    name: "SunLight".into(),
-                    tags: vec!["light".into(), "sun".into()],
-                    transform: engine_ecs::components::Transform {
-                        pos: [6.0, 9.0, 4.5],
-                        rot_deg: [-44.0, 36.0, 0.0],
-                        scale: [1.0; 3],
-                    },
-                    directional_light: Some(engine_ecs::components::DirectionalLightComp::default()),
-                    ..Default::default()
-                });
-                new_world.spawn_blueprint(EntityBlueprint {
-                    name: "MainCamera".into(),
-                    tags: vec!["camera".into(), "main".into()],
-                    transform: engine_ecs::components::Transform {
-                        pos: [10.8, 9.8, 11.4],
-                        rot_deg: [-35.0, 43.0, 0.0],
-                        scale: [1.0; 3],
-                    },
-                    camera: Some(engine_ecs::components::CameraComp {
-                        projection: engine_core::camera::ProjectionMode::Orthographic,
-                        fov_y_deg: 40.0,
-                        ortho_half_height: 6.5,
-                        near: 0.1,
-                        far: 140.0,
-                        focus_distance: 16.0,
-                        is_primary: true,
-                    }),
-                    ..Default::default()
-                });
+                new_world.spawn_blueprint(
+                    EntityBlueprint {
+                        name: "SunLight".into(),
+                        tags: vec!["light".into(), "sun".into()],
+                        transform: Transform {
+                            pos: [6.0, 9.0, 4.5],
+                            rot_deg: [-44.0, 36.0, 0.0],
+                            scale: [1.0; 3],
+                        },
+                        ..Default::default()
+                    }
+                    .with_comp("directional_light", &DirectionalLightComp::default()),
+                );
+                new_world.spawn_blueprint(
+                    EntityBlueprint {
+                        name: "MainCamera".into(),
+                        tags: vec!["camera".into(), "main".into()],
+                        transform: Transform {
+                            pos: [10.8, 9.8, 11.4],
+                            rot_deg: [-35.0, 43.0, 0.0],
+                            scale: [1.0; 3],
+                        },
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "camera",
+                        &CameraComp {
+                            projection: engine_core::camera::ProjectionMode::Orthographic,
+                            fov_y_deg: 40.0,
+                            ortho_half_height: 6.5,
+                            near: 0.1,
+                            far: 140.0,
+                            focus_distance: 16.0,
+                            is_primary: true,
+                        },
+                    ),
+                );
                 new_world.rebuild_children_and_transforms();
                 state.world = new_world;
                 Ok((
@@ -2665,49 +2738,9 @@ fn is_pure_light_or_camera_leaf(world: &GameWorld, id: EntityId) -> bool {
         .hecs_entity(id)
         .map(|e| {
             let has_geom_or_phys = world
-                .ecs
-                .get::<&engine_ecs::components::ProceduralSdfComp>(e)
-                .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::SplatAssetRefComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::CsgGroupComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::ParticleVolumeComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::ClothSheetComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::TerrainComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::DestructibleVoxelComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::SpriteExtrudeComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::SplatPaintLayerComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::MpmBodyComp>(e)
-                    .is_ok()
-                || world
-                    .ecs
-                    .get::<&engine_ecs::components::ForceFieldComp>(e)
-                    .is_ok();
+                .registry
+                .iter()
+                .any(|c| c.meta().triggers_asset_rebuild && c.has(&world.ecs, e));
             !has_geom_or_phys && world.children_of(id).is_empty()
         })
         .unwrap_or(false)
@@ -2721,74 +2754,18 @@ fn command_label(cmd: &EngineCommand) -> String {
         EngineCommand::PatchEntity { id, patch } => {
             if let Some(act) = patch.active {
                 format!("Set Active({act}) on #{}", id.0)
-            } else if patch.sdf.is_some() {
-                format!("Edit ProceduralSdf on #{}", id.0)
-            } else if patch.csg_group.is_some() {
-                format!("Edit CsgGroup on #{}", id.0)
-            } else if patch.splat_asset.is_some() {
-                format!("Edit SplatAsset on #{}", id.0)
-            } else if patch.particle_volume.is_some() {
-                format!("Edit ParticleVolume on #{}", id.0)
-            } else if patch.material.is_some() {
-                format!("Edit PixelMaterial on #{}", id.0)
-            } else if patch.anim.is_some() {
-                format!("Edit ProceduralAnim on #{}", id.0)
-            } else if patch.mpm_body.is_some() {
-                format!("Edit MpmBody on #{}", id.0)
-            } else if patch.cloth.is_some() {
-                format!("Edit ClothSheet on #{}", id.0)
-            } else if patch.force_field.is_some() {
-                format!("Edit ForceField on #{}", id.0)
-            } else if patch.directional_light.is_some() {
-                format!("Edit DirectionalLight on #{}", id.0)
-            } else if patch.point_light.is_some() {
-                format!("Edit PointLight on #{}", id.0)
-            } else if patch.spot_light.is_some() {
-                format!("Edit SpotLight on #{}", id.0)
-            } else if patch.rect_light.is_some() {
-                format!("Edit RectLight on #{}", id.0)
-            } else if patch.sky_light.is_some() {
-                format!("Edit SkyLight on #{}", id.0)
-            } else if patch.camera.is_some() {
-                format!("Edit Camera on #{}", id.0)
-            } else if patch.ability_system.is_some() {
-                format!("Edit AbilitySystem on #{}", id.0)
-            } else if patch.script.is_some() {
-                format!("Edit Script on #{}", id.0)
-            } else if patch.skeleton.is_some() {
-                format!("Edit Skeleton on #{}", id.0)
-            } else if patch.anim_player.is_some() {
-                format!("Edit AnimPlayer on #{}", id.0)
-            } else if patch.bone_socket.is_some() {
-                format!("Edit BoneSocket on #{}", id.0)
-            } else if patch.terrain.is_some() {
-                format!("Edit Terrain on #{}", id.0)
-            } else if patch.pcg_world.is_some() {
-                format!("Edit PcgWorld on #{}", id.0)
-            } else if patch.environment_field.is_some() {
-                format!("Edit EnvironmentField on #{}", id.0)
-            } else if patch.destructible_voxel.is_some() {
-                format!("Edit DestructibleVoxel on #{}", id.0)
-            } else if patch.splat_paint_layer.is_some() {
-                format!("Edit SplatPaintLayer on #{}", id.0)
-            } else if patch.sprite_extrude.is_some() {
-                format!("Edit SpriteExtrude on #{}", id.0)
-            } else if patch.character_controller.is_some() {
-                format!("Edit CharacterController on #{}", id.0)
-            } else if patch.trigger_volume.is_some() {
-                format!("Edit TriggerVolume on #{}", id.0)
-            } else if patch.nav_grid.is_some() {
-                format!("Edit NavGrid on #{}", id.0)
-            } else if patch.nav_agent.is_some() {
-                format!("Edit NavAgent on #{}", id.0)
-            } else if patch.audio_listener.is_some() {
-                format!("Edit AudioListener on #{}", id.0)
-            } else if patch.audio_source.is_some() {
-                format!("Edit AudioSource on #{}", id.0)
-            } else if patch.audio_room.is_some() {
-                format!("Edit AudioRoom on #{}", id.0)
-            } else if patch.audio_bank.is_some() {
-                format!("Edit AudioBank on #{}", id.0)
+            } else if let Some(comp_key) = patch.components.keys().next() {
+                let pretty: String = comp_key
+                    .split('_')
+                    .map(|part| {
+                        let mut chars = part.chars();
+                        match chars.next() {
+                            Some(c) => format!("{}{}", c.to_ascii_uppercase(), chars.as_str()),
+                            None => String::new(),
+                        }
+                    })
+                    .collect();
+                format!("Edit {pretty} on #{}", id.0)
             } else if patch.transform.is_some() {
                 format!("Transform Entity #{}", id.0)
             } else {
@@ -2971,9 +2948,10 @@ fn find_terrain_entity_at(world: &GameWorld, world_x: f32, world_z: f32) -> Opti
 mod tests {
     use super::*;
     use engine_core::render_settings::FootprintShape;
-    use engine_ecs::components::{PixelMaterialComp, ProceduralSdfComp, Transform};
+    use engine_ecs::components::Transform;
     use engine_ecs::world::EntityBlueprint;
     use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 
     #[test]
     fn command_bus_undo_redo_checkpoint_and_batch_atomicity() {
@@ -3000,7 +2978,11 @@ mod tests {
                 pos: [0.0, 2.5, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.4 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -3008,8 +2990,11 @@ mod tests {
                 splat_scale: 0.85,
                 anisotropy: 0.25,
                 jitter: 0.2,
-            }),
-            material: Some(PixelMaterialComp {
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
                 color: [255, 80, 120],
                 ramp_id: 5,
                 footprint: FootprintShape::Diamond,
@@ -3017,9 +3002,8 @@ mod tests {
                 color_noise: 0.05,
                 outline_group_id: 42,
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
         let (receipt, dirty) = bus
             .execute(
                 &mut state,
@@ -3125,8 +3109,10 @@ mod tests {
         use engine_ecs::components::{ForceFieldComp, ForceFieldKind};
         use engine_ecs::world::EntityPatch;
 
-        let mut state = EngineState::new_default();
-        // Stage C: EngineState::new_default() does NOT eagerly bake splats!
+        let mut state = EngineState::from_world(
+            engine_samples::builtin_world_by_name("floating_island").unwrap(),
+        );
+        // Stage C: EngineState does NOT eagerly bake splats!
         assert_eq!(state.assets.bake_count(), 0);
         let splats_before = state.ensure_baked_world().splats.len();
         let bakes_before = state.assets.bake_count();
@@ -3173,21 +3159,28 @@ mod tests {
             CommandSource::Ui,
             EngineCommand::PatchEntity {
                 id: target_id,
-                patch: EntityPatch {
-                    force_field: Some(Some(ForceFieldComp {
+                patch: EntityPatch::default().with_set(
+                    "force_field",
+                    &ForceFieldComp {
                         kind: ForceFieldKind::Wind,
                         strength: 6.0,
                         radius: 4.0,
                         direction: [1.0, 0.0, 0.0],
                         enabled: true,
-                    })),
-                    ..Default::default()
-                },
+                    },
+                ),
             },
             None,
         )
         .unwrap();
-        assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_some());
+        assert!(
+            state
+                .world
+                .export_blueprint(target_id)
+                .unwrap()
+                .get_comp::<ForceFieldComp>("force_field")
+                .is_some()
+        );
         assert!(state.dirty.needs_asset_sync());
         assert_eq!(state.assets.bake_count(), bakes_before);
 
@@ -3195,19 +3188,28 @@ mod tests {
         bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 2 }, None)
             .unwrap();
         assert!(state.world.is_effective_active(target_id));
-        assert!(state.world.export_blueprint(target_id).unwrap().force_field.is_none());
+        assert!(
+            state
+                .world
+                .export_blueprint(target_id)
+                .unwrap()
+                .get_comp::<ForceFieldComp>("force_field")
+                .is_none()
+        );
         assert_eq!(state.ensure_baked_world().splats.len(), splats_before);
         assert_eq!(state.assets.bake_count(), bakes_before);
     }
 
     #[test]
     fn patching_ability_system_or_script_triggers_zero_rebake_and_zero_instance_sync() {
-        use engine_ecs::components::{
-            AbilitySystemComp, AnimPlayerComp, BoneSocketComp, ScriptComp, SkeletonComp,
-        };
+        use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
+        use engine_ecs::components::ScriptComp;
         use engine_ecs::world::EntityPatch;
+        use engine_gas::AbilitySystemComp;
 
-        let mut state = EngineState::new_default();
+        let mut state = EngineState::from_world(
+            engine_samples::builtin_world_by_name("floating_island").unwrap(),
+        );
         let mut bus = CommandBus::new();
         state.dirty.clear();
 
@@ -3220,14 +3222,13 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: csg_child_id,
-                    patch: EntityPatch {
-                        ability_system: Some(Some(AbilitySystemComp::combat_starter(
-                            100.0, 50.0, 15.0,
-                        ))),
-                        script: Some(Some(ScriptComp::default())),
-                        anim_player: Some(Some(AnimPlayerComp::default())),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default()
+                        .with_set(
+                            "ability_system",
+                            &AbilitySystemComp::combat_starter(100.0, 50.0, 15.0),
+                        )
+                        .with_set("script", &ScriptComp::default())
+                        .with_set("anim_player", &AnimPlayerComp::default()),
                 },
                 None,
             )
@@ -3245,10 +3246,7 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: root_id,
-                    patch: EntityPatch {
-                        bone_socket: Some(Some(BoneSocketComp::default())),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("bone_socket", &BoneSocketComp::default()),
                 },
                 None,
             )
@@ -3270,10 +3268,7 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: root_id,
-                    patch: EntityPatch {
-                        skeleton: Some(Some(skinned_skel.clone())),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("skeleton", &skinned_skel),
                 },
                 None,
             )
@@ -3297,10 +3292,7 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: root_id,
-                    patch: EntityPatch {
-                        skeleton: Some(Some(skinned_skel)),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("skeleton", &skinned_skel),
                 },
                 None,
             )
@@ -3311,8 +3303,9 @@ mod tests {
 
     #[test]
     fn terrain_entity_spawn_move_patch_and_delete_emit_exact_dirty_flags() {
-        use engine_ecs::components::{TerrainComp, Transform};
+        use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, EntityPatch};
+        use engine_terrain::TerrainComp;
 
         let mut state = EngineState::new_default();
         let mut bus = CommandBus::default();
@@ -3325,9 +3318,9 @@ mod tests {
                 EngineCommand::SpawnEntity {
                     blueprint: EntityBlueprint {
                         name: "TestValley".into(),
-                        terrain: Some(TerrainComp::default()),
                         ..Default::default()
-                    },
+                    }
+                    .with_comp("terrain", &TerrainComp::default()),
                 },
                 None,
             )
@@ -3365,10 +3358,7 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: tid,
-                    patch: EntityPatch {
-                        terrain: Some(Some(TerrainComp::default())),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("terrain", &TerrainComp::default()),
                 },
                 None,
             )
@@ -3396,6 +3386,7 @@ mod tests {
             TerrainSplineKind,
         };
 
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut state = EngineState::from_world(GameWorld::new(SceneMeta::default()));
         let mut bus = CommandBus::new();
         let (r_sp, _) = bus
@@ -3405,7 +3396,11 @@ mod tests {
                 EngineCommand::SpawnEntity {
                     blueprint: EntityBlueprint {
                         name: "BrushTestTerrain".into(),
-                        terrain: Some(TerrainComp::new(TerrainGenConfig {
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "terrain",
+                        &TerrainComp::new(TerrainGenConfig {
                             grid_x: 17,
                             grid_z: 17,
                             chunk_size: 16,
@@ -3414,9 +3409,8 @@ mod tests {
                             terrace_steps: None,
                             water_level: None,
                             ..Default::default()
-                        })),
-                        ..Default::default()
-                    },
+                        }),
+                    ),
                 },
                 None,
             )
@@ -3691,9 +3685,8 @@ mod tests {
 
     #[test]
     fn audio_commands_validation_labels_and_zero_rebake_patches() {
-        use engine_audio::AudioBackendKind;
-        use engine_ecs::components::{
-            AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
+        use engine_audio::{
+            AudioBackendKind, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
         };
         use engine_ecs::world::EntityPatch;
 
@@ -3704,31 +3697,19 @@ mod tests {
         // Patching all 4 audio components must be zero-rebake (DirtyFlags::NONE) with clear labels!
         for (patch, expected_prefix) in [
             (
-                EntityPatch {
-                    audio_listener: Some(Some(AudioListenerComp::default())),
-                    ..Default::default()
-                },
+                EntityPatch::default().with_set("audio_listener", &AudioListenerComp::default()),
                 "Edit AudioListener",
             ),
             (
-                EntityPatch {
-                    audio_source: Some(Some(AudioSourceComp::default())),
-                    ..Default::default()
-                },
+                EntityPatch::default().with_set("audio_source", &AudioSourceComp::default()),
                 "Edit AudioSource",
             ),
             (
-                EntityPatch {
-                    audio_room: Some(Some(AudioRoomComp::default())),
-                    ..Default::default()
-                },
+                EntityPatch::default().with_set("audio_room", &AudioRoomComp::default()),
                 "Edit AudioRoom",
             ),
             (
-                EntityPatch {
-                    audio_bank: Some(Some(AudioBankComp::default())),
-                    ..Default::default()
-                },
+                EntityPatch::default().with_set("audio_bank", &AudioBankComp::default()),
                 "Edit AudioBank",
             ),
         ] {

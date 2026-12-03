@@ -13,6 +13,8 @@ pub struct InstanceDescriptor {
     pub app_kind: String,
     pub started_at_unix: u64,
     pub workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_root: Option<String>,
     pub scene: String,
     pub endpoint: String,
     pub token: String,
@@ -69,6 +71,7 @@ impl IpcServer {
             app_kind: app_kind.into(),
             started_at_unix: now_unix,
             workspace,
+            project_root: None,
             scene: scene_name.into(),
             endpoint,
             token: token.clone(),
@@ -124,6 +127,15 @@ impl IpcServer {
 
     pub fn update_scene_name(&mut self, scene_name: impl Into<String>) {
         self.descriptor.scene = scene_name.into();
+        self.flush_descriptor();
+    }
+
+    pub fn set_project_root(&mut self, root: Option<String>) {
+        self.descriptor.project_root = root;
+        self.flush_descriptor();
+    }
+
+    fn flush_descriptor(&self) {
         if self.descriptor_path.exists() {
             if let Ok(json) = serde_json::to_string_pretty(&self.descriptor) {
                 let tmp = self.descriptor_path.with_extension("json.tmp");
@@ -250,7 +262,7 @@ fn handle_http_request(
 
     wake_fn();
 
-    let resp_json = match reply_rx.recv_timeout(Duration::from_secs(15)) {
+    let resp_json = match reply_rx.recv_timeout(Duration::from_secs(60)) {
         Ok(Ok(result)) => serde_json::json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -328,23 +340,23 @@ fn probe_instance_alive(rpc_endpoint: &str) -> bool {
 }
 
 fn generate_bearer_token(pid: u32, secs: u64, port: u16) -> String {
+    use std::collections::hash_map::RandomState;
+    use std::hash::{BuildHasher, Hasher};
+    // Gather OS-seeded SipHash entropy + high-res clock + stack/heap addresses -> SHA-256 256-bit Bearer token
+    let mut seed_bytes = Vec::with_capacity(96);
+    seed_bytes.extend_from_slice(&pid.to_le_bytes());
+    seed_bytes.extend_from_slice(&secs.to_le_bytes());
+    seed_bytes.extend_from_slice(&port.to_le_bytes());
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.subsec_nanos() as u64)
+        .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let mut s1 = (pid as u64)
-        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-        ^ secs.wrapping_mul(0xBF58_476D_1CE4_E5B9)
-        ^ ((port as u64) << 48);
-    let mut s2 = nanos
-        .wrapping_mul(0x94D0_49BB_1331_11EB)
-        ^ (&s1 as *const u64 as u64);
-    for _ in 0..8 {
-        s1 ^= s1 >> 30;
-        s1 = s1.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-        s2 ^= s2 >> 27;
-        s2 = s2.wrapping_mul(0x94D0_49BB_1331_11EB);
-        s1 ^= s2;
+    seed_bytes.extend_from_slice(&nanos.to_le_bytes());
+    for i in 0u64..4 {
+        let rs = RandomState::new();
+        let mut h = rs.build_hasher();
+        h.write_u64(i ^ (&seed_bytes as *const Vec<u8> as u64));
+        seed_bytes.extend_from_slice(&h.finish().to_le_bytes());
     }
-    format!("{s1:016x}{s2:016x}")
+    engine_vfs::sha256_hex(&seed_bytes)
 }

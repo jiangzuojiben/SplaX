@@ -2,8 +2,9 @@ use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_chemistry::ElementKind;
 use engine_ecs::components::{EntityId, Transform};
 use engine_ecs::world::EntityBlueprint;
-use engine_gas::{GameplayCueEvent, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gas::{AbilityDef, GameplayCueEvent, GameplayEffectDef, GameplayEvent, GameplayTag};
 use engine_terrain::TrailChannel;
+use engine_ui::UiNode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -22,6 +23,57 @@ pub struct ScriptLogEntry {
     pub message: String,
 }
 
+/// Camera action emitted by Luau `ctx.camera.*` and reconciled by `EngineHost`.
+#[derive(Clone, Debug)]
+pub enum ScriptCameraAction {
+    SetPose {
+        entity: Option<EntityId>,
+        pos: [f32; 3],
+        rot_deg: Option<[f32; 3]>,
+    },
+    LookAt {
+        entity: Option<EntityId>,
+        target: [f32; 3],
+    },
+    SetFov {
+        entity: Option<EntityId>,
+        fov_deg: f32,
+    },
+    SetActive {
+        entity: EntityId,
+    },
+    Shake {
+        amplitude: f32,
+        duration: f32,
+        frequency: f32,
+    },
+}
+
+/// Scene transition action emitted by Luau `ctx.scene.*` and executed by `EngineHost` while staying in Play!
+#[derive(Clone, Debug)]
+pub enum ScriptSceneAction {
+    Load { uri: String },
+    Reload,
+}
+
+/// Runtime decal stamp action emitted by Luau `ctx.paint.stamp_decal`.
+#[derive(Clone, Debug)]
+pub struct ScriptPaintAction {
+    pub entity: EntityId,
+    pub world_pos: [f32; 3],
+    pub radius: f32,
+    pub color: [u8; 3],
+    pub roughness: Option<f32>,
+    pub metallic: Option<f32>,
+}
+
+/// Topic event emitted on `ctx.bus.emit(topic, payload)` (also bridged to C-ABI Native Extensions!).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ScriptBusEvent {
+    pub topic: String,
+    pub payload: serde_json::Value,
+}
+
 /// Deferred mutations emitted by Luau scripts / GameplayAbilities during a tick and applied
 /// deterministically onto `play_world` and `MpmSolver` with zero borrow conflicts.
 #[derive(Clone, Debug)]
@@ -29,6 +81,14 @@ pub enum ScriptCommand {
     SetPosition {
         entity: EntityId,
         pos: [f32; 3],
+    },
+    SetRotation {
+        entity: EntityId,
+        rot_deg: [f32; 3],
+    },
+    SetScale {
+        entity: EntityId,
+        scale: [f32; 3],
     },
     Translate {
         entity: EntityId,
@@ -41,6 +101,23 @@ pub enum ScriptCommand {
     SetActive {
         entity: EntityId,
         active: bool,
+    },
+    AddTag {
+        entity: EntityId,
+        tag: String,
+    },
+    RemoveTag {
+        entity: EntityId,
+        tag: String,
+    },
+    SetParent {
+        entity: EntityId,
+        parent: Option<EntityId>,
+    },
+    SetCustomData {
+        entity: EntityId,
+        key: String,
+        value: Option<serde_json::Value>,
     },
     SetMaterialColor {
         entity: EntityId,
@@ -55,6 +132,14 @@ pub enum ScriptCommand {
     },
     SpawnBlueprint {
         blueprint: EntityBlueprint,
+        ttl: Option<f32>,
+    },
+    SpawnPrefab {
+        uri: String,
+        pos: Option<[f32; 3]>,
+        rot_deg: Option<[f32; 3]>,
+        scale: Option<[f32; 3]>,
+        name: Option<String>,
         ttl: Option<f32>,
     },
     DespawnEntity {
@@ -79,6 +164,19 @@ pub enum ScriptCommand {
         entity: EntityId,
         ability_id: String,
         target: Option<EntityId>,
+    },
+    GrantAbility {
+        entity: EntityId,
+        ability: AbilityDef,
+    },
+    RevokeAbility {
+        entity: EntityId,
+        ability_id: String,
+    },
+    SetBaseAttr {
+        entity: EntityId,
+        attr: String,
+        value: f32,
     },
     CancelAbilitiesWithTags {
         entity: EntityId,
@@ -138,6 +236,14 @@ pub enum ScriptCommand {
         scale_y: f32,
         duration: f32,
     },
+    AnimAttachSocket {
+        entity: EntityId,
+        target_skeleton: EntityId,
+        socket_name: String,
+    },
+    AnimDetachSocket {
+        entity: EntityId,
+    },
     TerrainStampCrater {
         x: f32,
         z: f32,
@@ -163,6 +269,14 @@ pub enum ScriptCommand {
         pos: [f32; 3],
         radius: f32,
         power: f32,
+    },
+    PaintStampDecal(ScriptPaintAction),
+    SpriteSetFrame {
+        entity: EntityId,
+        frame_index: u32,
+    },
+    PcgCompile {
+        entity: EntityId,
     },
     CharMove {
         entity: EntityId,
@@ -196,10 +310,22 @@ pub enum ScriptCommand {
         event: String,
         entity: Option<EntityId>,
         pos: Option<[f32; 3]>,
+        assigned_playing_id: u32,
+    },
+    AudioPlayFile {
+        path: String,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+        volume: f32,
+        looping: bool,
+        assigned_playing_id: u32,
     },
     AudioStopPlaying {
         playing_id: u32,
         transition_ms: i32,
+    },
+    AudioStopEntity {
+        entity: EntityId,
     },
     AudioStopAll,
     AudioSetRtpc {
@@ -230,6 +356,41 @@ pub enum ScriptCommand {
         solo: Option<bool>,
         bypass_fx: Option<bool>,
     },
+    CameraAction(ScriptCameraAction),
+    SceneAction(ScriptSceneAction),
+    SetCursorLocked(bool),
+    UiSetText {
+        canvas_entity: Option<EntityId>,
+        node_id: String,
+        text: String,
+    },
+    UiSetVisible {
+        canvas_entity: Option<EntityId>,
+        node_id: String,
+        visible: bool,
+    },
+    UiSetProgress {
+        canvas_entity: Option<EntityId>,
+        node_id: String,
+        value: f32,
+    },
+    UiSetColor {
+        canvas_entity: Option<EntityId>,
+        node_id: String,
+        bg_color: Option<[u8; 4]>,
+        text_color: Option<[u8; 4]>,
+        fill_color: Option<[u8; 4]>,
+    },
+    UiCreateNode {
+        canvas_entity: Option<EntityId>,
+        parent_id: Option<String>,
+        node: UiNode,
+    },
+    UiRemoveNode {
+        canvas_entity: Option<EntityId>,
+        node_id: String,
+    },
+    BusEmit(ScriptBusEvent),
 }
 
 /// Deferred audio action emitted by Luau `ctx.audio.*` and executed by `EngineHost::audio`.
@@ -239,10 +400,22 @@ pub enum ScriptAudioAction {
         event: String,
         entity: Option<EntityId>,
         pos: Option<[f32; 3]>,
+        assigned_playing_id: u32,
+    },
+    PlayFile {
+        path: String,
+        entity: Option<EntityId>,
+        pos: Option<[f32; 3]>,
+        volume: f32,
+        looping: bool,
+        assigned_playing_id: u32,
     },
     StopPlaying {
         playing_id: u32,
         transition_ms: i32,
+    },
+    StopEntity {
+        entity: EntityId,
     },
     StopAll,
     SetRtpc {
@@ -286,6 +459,35 @@ pub struct ScriptStepOutput {
     pub terrain_trails: Vec<([f32; 2], TrailChannel, f32, f32)>,
     pub chem_injects: Vec<([f32; 2], f32, ElementKind, f32)>,
     pub destruct_blasts: Vec<(Option<EntityId>, [f32; 3], f32, f32)>,
+    pub paint_actions: Vec<ScriptPaintAction>,
     pub audio_actions: Vec<ScriptAudioAction>,
+    pub camera_actions: Vec<ScriptCameraAction>,
+    pub scene_actions: Vec<ScriptSceneAction>,
+    pub bus_events: Vec<ScriptBusEvent>,
+    pub cursor_locked: Option<bool>,
+    pub ui_changed: bool,
     pub logs: Vec<ScriptLogEntry>,
+}
+
+impl ScriptStepOutput {
+    pub fn extend_from(&mut self, other: ScriptStepOutput) {
+        self.impulses.extend(other.impulses);
+        self.cues.extend(other.cues);
+        self.dirty_instances.extend(other.dirty_instances);
+        self.structure_changed |= other.structure_changed;
+        self.terrain_craters.extend(other.terrain_craters);
+        self.terrain_trails.extend(other.terrain_trails);
+        self.chem_injects.extend(other.chem_injects);
+        self.destruct_blasts.extend(other.destruct_blasts);
+        self.paint_actions.extend(other.paint_actions);
+        self.audio_actions.extend(other.audio_actions);
+        self.camera_actions.extend(other.camera_actions);
+        self.scene_actions.extend(other.scene_actions);
+        self.bus_events.extend(other.bus_events);
+        if other.cursor_locked.is_some() {
+            self.cursor_locked = other.cursor_locked;
+        }
+        self.ui_changed |= other.ui_changed;
+        self.logs.extend(other.logs);
+    }
 }

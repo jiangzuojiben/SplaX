@@ -1,197 +1,25 @@
+use crate::blueprint::{SampleBlueprint, spawn_sample};
 use engine_anim::{
-    AnimClip, AnimParamValue, AnimState, AnimStateMachine, AnimTransition, BoneDef, BoneTrack,
-    CompareOp, Easing, Keyframe, SkeletonRig, TransitionCondition,
+    AnimClip, AnimParamValue, AnimPlayerComp, AnimState, AnimStateMachine, AnimTransition, BoneDef,
+    BoneTrack, CompareOp, Easing, Keyframe, SkeletonComp, SkeletonRig, TransitionCondition,
 };
 use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::FootprintShape;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CameraComp, CharacterControllerComp, ClothSheetComp,
-    CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp, NavAgentComp,
-    NavGridComp, ParticleVolumeComp, PixelMaterialComp, PointLightComp, ProceduralSdfComp,
-    ScriptComp, SkeletonComp, SkyLightComp, Tags, TerrainComp, Transform, TriggerVolumeComp,
+    CameraComp, DirectionalLightComp, PointLightComp, ScriptComp, SkyLightComp, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+use engine_ecs::world::{GameWorld, SceneMeta};
 use engine_gameplay::{
-    CharacterControlMode, GameplayCollisionWorld, NavGoal, OffMeshLink, SdfColliderNode,
-    SdfGroupCollider, TerrainCollider, TriggerShape, VoxelCollider,
+    CharacterControlMode, CharacterControllerComp, NavAgentComp, NavGoal, NavGridComp, OffMeshLink,
+    TriggerShape, TriggerVolumeComp,
 };
-use engine_gas::GameplayTag;
+use engine_gas::{AbilitySystemComp, GameplayTag};
 use engine_splat::sdf::{CsgOp, SdfShape};
-use glam::{EulerRot, Mat4, Vec3};
-use std::collections::{BTreeMap, HashSet};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use std::collections::BTreeMap;
 
-fn mat4_to_sdf_node(
-    entity_id: u64,
-    global: Mat4,
-    sdf: &ProceduralSdfComp,
-) -> SdfColliderNode {
-    let (scale, rot, pos) = if global.is_finite() && global.determinant().abs() > 1e-8 {
-        global.to_scale_rotation_translation()
-    } else {
-        (Vec3::ONE, glam::Quat::IDENTITY, Vec3::ZERO)
-    };
-    let (ry, rx, rz) = rot.to_euler(EulerRot::YXZ);
-    SdfColliderNode {
-        entity_id,
-        shape: sdf.shape.clone(),
-        op: sdf.op,
-        modifiers: sdf.modifiers.clone(),
-        pos: pos.to_array(),
-        rot_deg: [rx.to_degrees(), ry.to_degrees(), rz.to_degrees()],
-        scale: scale.to_array(),
-    }
-}
-
-/// Build a unified 3-source `GameplayCollisionWorld` (Terrain + Static SDF/CSG + Destructible Voxels)
-/// plus active `EnvironmentFieldGrid`s from any ECS `GameWorld`.
-///
-/// Automatically excludes dynamic characters, nav agents, trigger volumes, MPM bodies, particle volumes,
-/// cloth sheets, `"trigger_marker"` / `"non_solid"` / `"cue_vfx"` entities, and all of their descendants
-/// so hero/NPC visuals and trigger rings never block character movement or NavGrid baking!
-pub fn build_gameplay_collision_world(world: &GameWorld) -> GameplayCollisionWorld {
-    let mut cw = GameplayCollisionWorld::new();
-
-    // 1. Collect excluded roots (characters, nav agents, trigger volumes, non-solid markers, MPM/VFX)
-    let mut excluded_roots: HashSet<EntityId> = HashSet::new();
-    for &id in world.entity_ids() {
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let is_dynamic_or_non_solid = world.ecs.get::<&CharacterControllerComp>(e).is_ok()
-            || world.ecs.get::<&NavAgentComp>(e).is_ok()
-            || world.ecs.get::<&TriggerVolumeComp>(e).is_ok()
-            || world.ecs.get::<&MpmBodyComp>(e).is_ok()
-            || world.ecs.get::<&ParticleVolumeComp>(e).is_ok()
-            || world.ecs.get::<&ClothSheetComp>(e).is_ok()
-            || world
-                .ecs
-                .get::<&Tags>(e)
-                .ok()
-                .map(|t| {
-                    t.0.iter().any(|tag| {
-                        tag.eq_ignore_ascii_case("trigger_marker")
-                            || tag.eq_ignore_ascii_case("non_solid")
-                            || tag.eq_ignore_ascii_case("cue_vfx")
-                    })
-                })
-                .unwrap_or(false);
-        if is_dynamic_or_non_solid {
-            excluded_roots.insert(id);
-        }
-    }
-
-    // Expand exclusions to all descendants of excluded roots (hop-bounded against malformed Parent cycles!)
-    let mut excluded: HashSet<EntityId> = excluded_roots.clone();
-    if !excluded_roots.is_empty() {
-        for &id in world.entity_ids() {
-            if excluded.contains(&id) {
-                continue;
-            }
-            let mut cur = world.parent_of(id);
-            for _ in 0..64 {
-                let Some(p) = cur else {
-                    break;
-                };
-                if excluded_roots.contains(&p) {
-                    excluded.insert(id);
-                    break;
-                }
-                cur = world.parent_of(p);
-            }
-        }
-    }
-
-    // 2. Collect CSG groups, standalone static SDFs, Terrains, Destructible Voxels, and Chemistry grids
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-
-        // Chemistry fields (never excluded)
-        if let Ok(ef) = world.ecs.get::<&EnvironmentFieldComp>(e) {
-            if ef.enabled {
-                if let Some(ref grid) = ef.runtime_grid {
-                    cw.chem_grids.push(grid.clone());
-                } else {
-                    let mut copy = (*ef).clone();
-                    cw.chem_grids.push(copy.ensure_grid().clone());
-                }
-            }
-        }
-
-        if excluded.contains(&id) {
-            continue;
-        }
-
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-
-        // Terrain heightfields (pre-materialized once per build)
-        if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
-            if let Some(tcol) = TerrainCollider::from_comp(id.0, global, &tc) {
-                cw.terrains.push(tcol);
-            }
-        }
-
-        // Destructible Voxels
-        if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
-            let vol = dv.volume_cow().into_owned();
-            if vol.solid_count() > 0 {
-                if let Some(vc) = VoxelCollider::new(id.0, global, vol) {
-                    cw.voxels.push(vc);
-                }
-            }
-        }
-
-        // CSG Groups
-        if world.ecs.get::<&CsgGroupComp>(e).is_ok() {
-            let mut nodes = Vec::new();
-            let mut child_ids = world.children_of(id).to_vec();
-            child_ids.sort_by_key(|c| c.0);
-            for cid in child_ids {
-                if !world.is_effective_active(cid) || excluded.contains(&cid) {
-                    continue;
-                }
-                let Some(ce) = world.hecs_entity(cid) else {
-                    continue;
-                };
-                if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(ce) {
-                    let cg = world
-                        .ecs
-                        .get::<&GlobalTransform>(ce)
-                        .map(|g| g.0)
-                        .unwrap_or(Mat4::IDENTITY);
-                    nodes.push(mat4_to_sdf_node(cid.0, cg, &sdf));
-                }
-            }
-            if let Some(grp) = SdfGroupCollider::from_nodes(id.0, nodes) {
-                cw.sdf_groups.push(grp);
-            }
-            continue;
-        }
-
-        // Standalone static SDF (not a child of a CSG group)
-        if !world.has_csg_group_parent(id) {
-            if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
-                if let Some(grp) =
-                    SdfGroupCollider::from_nodes(id.0, vec![mat4_to_sdf_node(id.0, global, &sdf)])
-                {
-                    cw.sdf_groups.push(grp);
-                }
-            }
-        }
-    }
-
-    cw
-}
 
 fn build_biped_anim_player(name_prefix: &str) -> (SkeletonComp, AnimPlayerComp) {
     let rig = SkeletonRig {
@@ -368,6 +196,7 @@ fn build_biped_anim_player(name_prefix: &str) -> (SkeletonComp, AnimPlayerComp) 
 /// - `ArenaNavGrid`: 2.5D layered `NavGridComp` with `OffMeshLink` jump pad and live chemistry hazard costs
 /// - 3 pure Luau-callback `TriggerVolumeComp` zones (`HealShrineTrigger`, `TrapZoneTrigger`, `GateSensorTrigger`)
 pub fn preset_gameplay_arena() -> GameWorld {
+    engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
         name: "Ink Gameplay Arena (KCC + Triggers + 2.5D NavGrid)".to_string(),
         default_res: 0.11,
@@ -376,7 +205,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 1. West Courtyard Floor (top at y = 0.0, X in [-5.5, -1.2], Z in [-4.2, 4.2])
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "WestCourtyardFloor".into(),
         tags: vec!["static".into(), "floor".into()],
         transform: Transform {
@@ -408,7 +237,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 2. East Keep Floor (top at y = 0.0, X in [1.2, 5.5], Z in [-4.2, 4.2])
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "EastKeepFloor".into(),
         tags: vec!["static".into(), "floor".into()],
         transform: Transform {
@@ -440,7 +269,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 3. South Stone Causeway (alternate intact crossing at Z = 3.1, top at y = 0.0)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "SouthCauseway".into(),
         tags: vec!["static".into(), "floor".into(), "bridge".into()],
         transform: Transform {
@@ -495,7 +324,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     .into_iter()
     .enumerate()
     {
-        world.spawn_blueprint(EntityBlueprint {
+        spawn_sample(&mut world, SampleBlueprint {
             name: name.into(),
             tags: vec!["static".into(), "steps".into()],
             transform: Transform {
@@ -537,7 +366,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         },
         0.16,
     );
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "WoodenBridge".into(),
         tags: vec!["destructible".into(), "bridge".into()],
         transform: Transform {
@@ -558,7 +387,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 6. Raised East Watchtower Deck (top at y = 1.40, reached via OffMeshLink jump pad!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "WatchtowerDeck".into(),
         tags: vec!["static".into(), "tower".into()],
         transform: Transform {
@@ -590,7 +419,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 7. Tactical Stone Cover Pillar on East Keep
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "StonePillar".into(),
         tags: vec!["static".into(), "cover".into()],
         transform: Transform {
@@ -622,7 +451,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 8. Crystal Gate Barrier (opened/deactivated by Luau `GateSensorTrigger`!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CrystalGate".into(),
         tags: vec!["gate".into(), "crystal".into()],
         transform: Transform {
@@ -681,7 +510,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }
         chem_comp.commit_overrides_from_grid();
     }
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ArenaChemistryField".into(),
         tags: vec!["chemistry".into(), "field".into()],
         environment_field: Some(chem_comp),
@@ -695,7 +524,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     player_asc.attributes.set_base("MoveSpeed", 1.0);
     player_asc.initial_tags.push(GameplayTag::new("Faction.Player"));
     let (player_skel, player_anim) = build_biped_anim_player("PlayerKnight");
-    let player_id = world.spawn_blueprint(EntityBlueprint {
+    let player_id = spawn_sample(&mut world, SampleBlueprint {
         name: "PlayerKnight".into(),
         tags: vec!["player".into(), "hero".into(), "character".into()],
         transform: Transform {
@@ -720,7 +549,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         ..Default::default()
     });
     // PlayerKnight child visuals (body + helmet + cobalt cape + golden shield, feet at local y = 0)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PlayerKnightBody".into(),
         tags: vec!["player_visual".into()],
         parent: Some(player_id),
@@ -751,7 +580,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PlayerKnightHelm".into(),
         tags: vec!["player_visual".into()],
         parent: Some(player_id),
@@ -779,7 +608,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PlayerKnightShield".into(),
         tags: vec!["player_visual".into()],
         parent: Some(player_id),
@@ -813,7 +642,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
 
     // 11. PatrolGuard (NavAgent Patrol across the WoodenBridge + KCC NavAgent + AnimPlayer)
     let (guard_skel, guard_anim) = build_biped_anim_player("PatrolGuard");
-    let guard_id = world.spawn_blueprint(EntityBlueprint {
+    let guard_id = spawn_sample(&mut world, SampleBlueprint {
         name: "PatrolGuard".into(),
         tags: vec!["npc".into(), "guard".into(), "character".into()],
         transform: Transform {
@@ -847,7 +676,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         anim_player: Some(guard_anim),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PatrolGuardBody".into(),
         tags: vec!["npc_visual".into()],
         parent: Some(guard_id),
@@ -878,7 +707,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PatrolGuardHelm".into(),
         tags: vec!["npc_visual".into()],
         parent: Some(guard_id),
@@ -908,7 +737,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 12. ChaserGolem (NavAgent FollowEntity -> PlayerKnight + RVO local crowd avoidance)
-    let golem_id = world.spawn_blueprint(EntityBlueprint {
+    let golem_id = spawn_sample(&mut world, SampleBlueprint {
         name: "ChaserGolem".into(),
         tags: vec!["npc".into(), "enemy".into(), "character".into()],
         transform: Transform {
@@ -939,7 +768,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ChaserGolemTorso".into(),
         tags: vec!["npc_visual".into()],
         parent: Some(golem_id),
@@ -972,7 +801,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 13. ArenaNavGrid (2.5D layered navigation + Watchtower OffMeshLink jump pad)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ArenaNavGrid".into(),
         tags: vec!["nav".into(), "navgrid".into()],
         nav_grid: Some(NavGridComp {
@@ -998,7 +827,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 14. Pure-Luau Trigger #1: HealShrineTrigger (Sphere on ElevatedShrinePlatform)
-    let heal_id = world.spawn_blueprint(EntityBlueprint {
+    let heal_id = spawn_sample(&mut world, SampleBlueprint {
         name: "HealShrineTrigger".into(),
         tags: vec!["trigger".into(), "shrine".into()],
         transform: Transform {
@@ -1018,7 +847,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "HealShrineCrystal".into(),
         tags: vec!["trigger_marker".into()],
         parent: Some(heal_id),
@@ -1051,7 +880,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 15. Pure-Luau Trigger #2: TrapZoneTrigger (Box near East Bridge Landing -> ignites Fire!)
-    let trap_id = world.spawn_blueprint(EntityBlueprint {
+    let trap_id = spawn_sample(&mut world, SampleBlueprint {
         name: "TrapZoneTrigger".into(),
         tags: vec!["trigger".into(), "trap".into()],
         transform: Transform {
@@ -1073,7 +902,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "TrapRunePlate".into(),
         tags: vec!["trigger_marker".into()],
         parent: Some(trap_id),
@@ -1106,7 +935,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 16. Pure-Luau Trigger #3: GateSensorTrigger (Cylinder -> opens CrystalGate!)
-    let gate_trig_id = world.spawn_blueprint(EntityBlueprint {
+    let gate_trig_id = spawn_sample(&mut world, SampleBlueprint {
         name: "GateSensorTrigger".into(),
         tags: vec!["trigger".into(), "sensor".into()],
         transform: Transform {
@@ -1128,7 +957,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "GateSensorPad".into(),
         tags: vec!["trigger_marker".into()],
         parent: Some(gate_trig_id),
@@ -1161,7 +990,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
     });
 
     // 17. Crisp Studio Lighting + Primary Isometric Camera
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "StudioSun".into(),
         tags: vec!["light".into(), "sun".into()],
         transform: Transform {
@@ -1176,7 +1005,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ShrineEmeraldLight".into(),
         tags: vec!["light".into()],
         transform: Transform {
@@ -1191,7 +1020,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CrystalGateLight".into(),
         tags: vec!["light".into()],
         transform: Transform {
@@ -1206,7 +1035,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ArenaSkyLight".into(),
         tags: vec!["light".into(), "sky".into()],
         sky_light: Some(SkyLightComp {
@@ -1218,7 +1047,7 @@ pub fn preset_gameplay_arena() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "MainCamera".into(),
         tags: vec!["camera".into(), "main".into()],
         transform: Transform {
@@ -1245,8 +1074,9 @@ pub fn preset_gameplay_arena() -> GameWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_doc::SceneDoc;
-    use engine_ecs::components::NavGridComp;
+    use engine_scene::collision::build_gameplay_collision_world;
+    use engine_scene::scene_doc::SceneDoc;
+    use glam::Vec3;
 
     #[test]
     fn gameplay_arena_ron_roundtrips_and_navgrid_bakes_cleanly() {

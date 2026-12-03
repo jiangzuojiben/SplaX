@@ -10,6 +10,10 @@ use crate::paint_tool::{
     SplatPaintInteractionOut, SplatPaintSubTool, SplatPaintToolState, draw_splat_paint_toolbar,
     interact_and_draw_splat_paint,
 };
+use crate::project_panel::{
+    ProjectUiState, apply_project_actions, draw_content_browser_panel,
+    draw_project_settings_modal, draw_project_toolbar_menu,
+};
 use crate::terrain_tools::{
     TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
     interact_and_draw_terrain_brush,
@@ -20,7 +24,8 @@ use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
 use engine_assets::codecs::{
     AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode,
 };
-use engine_chemistry::render_heatmap_rgba8;
+use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
+use engine_chemistry::{EnvironmentFieldComp, render_heatmap_rgba8};
 use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
 };
@@ -31,12 +36,12 @@ use engine_core::render_settings::{
 };
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId,
-    EnvironmentFieldComp, ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp,
-    MpmMaterialKind, PixelMaterialComp, PointLightComp, ProceduralSdfComp, RectLightComp,
-    SkyLightComp, SpotLightComp, TerrainComp, Transform,
+    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
+    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, PointLightComp, RectLightComp,
+    SkyLightComp, SpotLightComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
+use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
@@ -44,6 +49,8 @@ use engine_script::ScriptLogLevel;
 use engine_splat::paint::{PaintDab, PaintStrokeStyle};
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_terrain::TerrainComp;
 use glam::Mat4;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -58,6 +65,7 @@ pub enum EditorTab {
     ConsoleAndHistory,
     Timeline,
     AudioMixer,
+    ContentBrowser,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -113,6 +121,7 @@ pub struct EditorShell {
     pub inspector_ui: InspectorUiState,
     pub timeline_ui: TimelineUiState,
     pub audio_mixer_ui: AudioMixerUiState,
+    pub project_ui: ProjectUiState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
@@ -141,6 +150,7 @@ impl EditorShell {
                 EditorTab::ConsoleAndHistory,
                 EditorTab::Timeline,
                 EditorTab::AudioMixer,
+                EditorTab::ContentBrowser,
             ],
         );
 
@@ -157,6 +167,7 @@ impl EditorShell {
             inspector_ui: InspectorUiState::default(),
             timeline_ui: TimelineUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
+            project_ui: ProjectUiState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
@@ -183,6 +194,8 @@ impl EditorShell {
         egui::TopBottomPanel::top("editor_toolbar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("CodeClaw Engine");
+                ui.separator();
+                draw_project_toolbar_menu(ui, host, &mut self.project_ui);
                 ui.separator();
 
                 let mode = host.mode;
@@ -312,6 +325,7 @@ impl EditorShell {
             inspector_ui: &mut self.inspector_ui,
             timeline_ui: &mut self.timeline_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
+            project_ui: &mut self.project_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
             export_gltf_mode: &mut self.export_gltf_mode,
@@ -320,6 +334,7 @@ impl EditorShell {
         DockArea::new(&mut self.dock_state)
             .style(Style::from_egui(ctx.style().as_ref()))
             .show(ctx, &mut viewer);
+        draw_project_settings_modal(ctx, host, &mut self.project_ui);
 
         if let Some((path, entity_id, fmt_opt, mode_opt)) =
             self.inspector_ui.pending_export_asset.take()
@@ -618,6 +633,9 @@ impl EditorShell {
                 Err(e) => host.status_message = e,
             }
         }
+        if apply_project_actions(device, queue, host, &mut self.project_ui) {
+            self.reset_scene_state();
+        }
     }
 }
 
@@ -635,6 +653,7 @@ struct StudioTabViewer<'a> {
     inspector_ui: &'a mut InspectorUiState,
     timeline_ui: &'a mut TimelineUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
+    project_ui: &'a mut ProjectUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
     export_gltf_mode: &'a mut GltfExportMode,
@@ -654,6 +673,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::ConsoleAndHistory => "Console & History".into(),
             EditorTab::Timeline => "Timeline".into(),
             EditorTab::AudioMixer => "🔊 Audio".into(),
+            EditorTab::ContentBrowser => "📁 Content".into(),
         }
     }
 
@@ -673,6 +693,9 @@ impl TabViewer for StudioTabViewer<'_> {
                     self.audio_mixer_ui,
                     &mut self.out.commands,
                 );
+            }
+            EditorTab::ContentBrowser => {
+                draw_content_browser_panel(ui, self.host, self.project_ui);
             }
         }
     }
@@ -1149,17 +1172,16 @@ impl StudioTabViewer<'_> {
                             let vel = [rd.x * 3.5, -1.5, rd.z * 3.5];
                             self.out.commands.push((
                                 EngineCommand::SpawnEntity {
-                                    blueprint: EntityBlueprint {
-                                        name: format!(
+                                    blueprint: EntityBlueprint { name: format!(
                                             "{}_{id_hint}",
                                             if is_rigid { "ThrownCrate" } else { "ThrownJelly" }
                                         ),
-                                        tags: vec!["mpm".into(), "spawned".into()],
-                                        transform: Transform {
+tags: vec!["mpm".into(), "spawned".into()],
+transform: Transform {
                                             pos: spawn_p,
                                             ..Default::default()
                                         },
-                                        sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                                             shape: if is_rigid {
                                                 SdfShape::RoundBox {
                                                     half_extents: [0.32, 0.32, 0.32],
@@ -1174,8 +1196,7 @@ impl StudioTabViewer<'_> {
                                             splat_scale: 0.90,
                                             anisotropy: 0.25,
                                             jitter: 0.2,
-                                        }),
-                                        material: Some(PixelMaterialComp {
+                                        })).with_comp("material", &(PixelMaterialComp {
                                             color: if is_rigid {
                                                 [184, 111, 80]
                                             } else {
@@ -1191,8 +1212,7 @@ impl StudioTabViewer<'_> {
                                             color_noise: 0.08,
                                             outline_group_id: id_hint,
                                             ..Default::default()
-                                        }),
-                                        mpm_body: Some(MpmBodyComp {
+                                        })).with_comp("mpm_body", &(MpmBodyComp {
                                             material: if is_rigid {
                                                 MpmMaterialKind::DynamicRigid
                                             } else {
@@ -1200,9 +1220,7 @@ impl StudioTabViewer<'_> {
                                             },
                                             initial_velocity: vel,
                                             ..Default::default()
-                                        }),
-                                        ..Default::default()
-                                    },
+                                        })),
                                 },
                                 None,
                             ));
@@ -1240,12 +1258,9 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("Terrain_{id_hint}"),
-                            tags: vec!["terrain".into(), "ground".into()],
-                            terrain: Some(TerrainComp::default()),
-                            ..Default::default()
-                        },
+                        blueprint: EntityBlueprint { name: format!("Terrain_{id_hint}"),
+tags: vec!["terrain".into(), "ground".into()],
+..Default::default() }.with_comp("terrain", &(TerrainComp::default())),
                     },
                     None,
                 ));
@@ -1254,14 +1269,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 10;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("ElasticSphere_{id_hint}"),
-                            tags: vec!["sdf".into(), "mpm".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("ElasticSphere_{id_hint}"),
+tags: vec!["sdf".into(), "mpm".into()],
+transform: Transform {
                                 pos: [0.0, 2.6, 0.0],
                                 ..Default::default()
                             },
-                            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                                 shape: SdfShape::Sphere { radius: 0.42 },
                                 op: CsgOp::Union,
                                 modifiers: Vec::new(),
@@ -1269,8 +1283,7 @@ impl StudioTabViewer<'_> {
                                 splat_scale: 0.88,
                                 anisotropy: 0.25,
                                 jitter: 0.25,
-                            }),
-                            material: Some(PixelMaterialComp {
+                            })).with_comp("material", &(PixelMaterialComp {
                                 color: [255, 110, 150],
                                 ramp_id: 5,
                                 footprint: FootprintShape::HardDisc,
@@ -1278,13 +1291,10 @@ impl StudioTabViewer<'_> {
                                 color_noise: 0.08,
                                 outline_group_id: id_hint,
                                 ..Default::default()
-                            }),
-                            mpm_body: Some(MpmBodyComp {
+                            })).with_comp("mpm_body", &(MpmBodyComp {
                                 material: MpmMaterialKind::Elastic,
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                            })),
                     },
                     None,
                 ));
@@ -1293,14 +1303,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 10;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("RigidCrate_{id_hint}"),
-                            tags: vec!["sdf".into(), "rigid".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("RigidCrate_{id_hint}"),
+tags: vec!["sdf".into(), "rigid".into()],
+transform: Transform {
                                 pos: [0.4, 2.8, 0.2],
                                 ..Default::default()
                             },
-                            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                                 shape: SdfShape::RoundBox {
                                     half_extents: [0.35, 0.35, 0.35],
                                     radius: 0.04,
@@ -1311,8 +1320,7 @@ impl StudioTabViewer<'_> {
                                 splat_scale: 0.88,
                                 anisotropy: 0.22,
                                 jitter: 0.2,
-                            }),
-                            material: Some(PixelMaterialComp {
+                            })).with_comp("material", &(PixelMaterialComp {
                                 color: [184, 111, 80],
                                 ramp_id: 4,
                                 footprint: FootprintShape::Square,
@@ -1320,13 +1328,10 @@ impl StudioTabViewer<'_> {
                                 color_noise: 0.08,
                                 outline_group_id: id_hint,
                                 ..Default::default()
-                            }),
-                            mpm_body: Some(MpmBodyComp {
+                            })).with_comp("mpm_body", &(MpmBodyComp {
                                 material: MpmMaterialKind::DynamicRigid,
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                            })),
                     },
                     None,
                 ));
@@ -1334,14 +1339,13 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Cloth Flag").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "ClothBanner".into(),
-                            tags: vec!["cloth".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "ClothBanner".into(),
+tags: vec!["cloth".into()],
+transform: Transform {
                                 pos: [0.0, 2.4, 0.0],
                                 ..Default::default()
                             },
-                            cloth: Some(ClothSheetComp {
+..Default::default() }.with_comp("cloth", &(ClothSheetComp {
                                 cols: 14,
                                 rows: 10,
                                 spacing: 0.10,
@@ -1349,22 +1353,18 @@ impl StudioTabViewer<'_> {
                                 stretch_stiffness: 0.88,
                                 bend_stiffness: 0.25,
                                 tear_stretch_ratio: 2.4,
-                            }),
-                            material: Some(PixelMaterialComp {
+                            })).with_comp("material", &(PixelMaterialComp {
                                 color: [228, 59, 68],
                                 ramp_id: 7,
                                 footprint: FootprintShape::Square,
                                 opacity: 0.98,
                                 outline_group_id: 30,
                                 ..Default::default()
-                            }),
-                            mpm_body: Some(MpmBodyComp {
+                            })).with_comp("mpm_body", &(MpmBodyComp {
                                 material: MpmMaterialKind::Cloth,
                                 fill_interior: false,
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                            })),
                     },
                     None,
                 ));
@@ -1372,18 +1372,15 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Wind").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "WindField".into(),
-                            tags: vec!["field".into()],
-                            force_field: Some(ForceFieldComp {
+                        blueprint: EntityBlueprint { name: "WindField".into(),
+tags: vec!["field".into()],
+..Default::default() }.with_comp("force_field", &(ForceFieldComp {
                                 kind: ForceFieldKind::Wind,
                                 strength: 8.0,
                                 radius: 12.0,
                                 direction: [1.0, 0.1, 0.2],
                                 enabled: true,
-                            }),
-                            ..Default::default()
-                        },
+                            })),
                     },
                     None,
                 ));
@@ -1391,17 +1388,14 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Sun").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "DirectionalLight".into(),
-                            tags: vec!["light".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "DirectionalLight".into(),
+tags: vec!["light".into()],
+transform: Transform {
                                 pos: [2.5, 3.5, 2.0],
                                 rot_deg: [-42.0, 35.0, 0.0],
                                 scale: [1.0; 3],
                             },
-                            directional_light: Some(DirectionalLightComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("directional_light", &(DirectionalLightComp::default())),
                     },
                     None,
                 ));
@@ -1409,16 +1403,13 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Point").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "PointLight".into(),
-                            tags: vec!["light".into(), "point".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "PointLight".into(),
+tags: vec!["light".into(), "point".into()],
+transform: Transform {
                                 pos: [0.0, 2.2, 0.0],
                                 ..Default::default()
                             },
-                            point_light: Some(PointLightComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("point_light", &(PointLightComp::default())),
                     },
                     None,
                 ));
@@ -1426,17 +1417,14 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Spot").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "SpotLight".into(),
-                            tags: vec!["light".into(), "spot".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "SpotLight".into(),
+tags: vec!["light".into(), "spot".into()],
+transform: Transform {
                                 pos: [-1.8, 3.2, 1.8],
                                 rot_deg: [-55.0, -35.0, 0.0],
                                 scale: [1.0; 3],
                             },
-                            spot_light: Some(SpotLightComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("spot_light", &(SpotLightComp::default())),
                     },
                     None,
                 ));
@@ -1444,17 +1432,14 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Rect").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "RectLight".into(),
-                            tags: vec!["light".into(), "rect".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "RectLight".into(),
+tags: vec!["light".into(), "rect".into()],
+transform: Transform {
                                 pos: [0.0, 2.8, 2.0],
                                 rot_deg: [-35.0, 0.0, 0.0],
                                 scale: [1.0; 3],
                             },
-                            rect_light: Some(RectLightComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("rect_light", &(RectLightComp::default())),
                     },
                     None,
                 ));
@@ -1462,12 +1447,9 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Sky").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "SkyLight".into(),
-                            tags: vec!["light".into(), "sky".into()],
-                            sky_light: Some(SkyLightComp::default()),
-                            ..Default::default()
-                        },
+                        blueprint: EntityBlueprint { name: "SkyLight".into(),
+tags: vec!["light".into(), "sky".into()],
+..Default::default() }.with_comp("sky_light", &(SkyLightComp::default())),
                     },
                     None,
                 ));
@@ -1475,17 +1457,14 @@ impl StudioTabViewer<'_> {
             if ui.button("+ Camera").clicked() {
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "GameCamera".into(),
-                            tags: vec!["camera".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: "GameCamera".into(),
+tags: vec!["camera".into()],
+transform: Transform {
                                 pos: [5.5, 4.5, 5.5],
                                 rot_deg: [-32.0, 45.0, 0.0],
                                 scale: [1.0; 3],
                             },
-                            camera: Some(CameraComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("camera", &(CameraComp::default())),
                     },
                     None,
                 ));
@@ -1503,16 +1482,13 @@ impl StudioTabViewer<'_> {
                 vox.outline_group_id = id_hint;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("Watchtower_{id_hint}"),
-                            tags: vec!["destructible".into(), "watchtower".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("Watchtower_{id_hint}"),
+tags: vec!["destructible".into(), "watchtower".into()],
+transform: Transform {
                                 pos: [0.0, 0.0, 0.0],
                                 ..Default::default()
                             },
-                            destructible_voxel: Some(vox),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("destructible_voxel", &(vox)),
                     },
                     None,
                 ));
@@ -1531,16 +1507,13 @@ impl StudioTabViewer<'_> {
                 vox.outline_group_id = id_hint;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("WoodenBridge_{id_hint}"),
-                            tags: vec!["destructible".into(), "bridge".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("WoodenBridge_{id_hint}"),
+tags: vec!["destructible".into(), "bridge".into()],
+transform: Transform {
                                 pos: [0.0, 0.0, 2.2],
                                 ..Default::default()
                             },
-                            destructible_voxel: Some(vox),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("destructible_voxel", &(vox)),
                     },
                     None,
                 ));
@@ -1557,16 +1530,13 @@ impl StudioTabViewer<'_> {
                 vox.outline_group_id = id_hint;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("OilBarrel_{id_hint}"),
-                            tags: vec!["destructible".into(), "explosive".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("OilBarrel_{id_hint}"),
+tags: vec!["destructible".into(), "explosive".into()],
+transform: Transform {
                                 pos: [1.5, 0.0, 0.0],
                                 ..Default::default()
                             },
-                            destructible_voxel: Some(vox),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("destructible_voxel", &(vox)),
                     },
                     None,
                 ));
@@ -1575,12 +1545,9 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("ChemistryField_{id_hint}"),
-                            tags: vec!["chemistry".into(), "environment".into()],
-                            environment_field: Some(EnvironmentFieldComp::default()),
-                            ..Default::default()
-                        },
+                        blueprint: EntityBlueprint { name: format!("ChemistryField_{id_hint}"),
+tags: vec!["chemistry".into(), "environment".into()],
+..Default::default() }.with_comp("environment_field", &(EnvironmentFieldComp::default())),
                     },
                     None,
                 ));
@@ -1593,14 +1560,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 20;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("PixelSprite_{id_hint}"),
-                            tags: vec!["sprite".into(), "pixel_art".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("PixelSprite_{id_hint}"),
+tags: vec!["sprite".into(), "pixel_art".into()],
+transform: Transform {
                                 pos: [0.0, 0.04, 0.0],
                                 ..Default::default()
                             },
-                            sprite_extrude: Some(SpriteExtrudeComp {
+..Default::default() }.with_comp("sprite_extrude", &(SpriteExtrudeComp {
                                 source_uri: None,
                                 builtin_sprite: BuiltInSprite::Sword,
                                 profile: SpriteExtrudeProfile::Inflated {
@@ -1609,9 +1575,7 @@ impl StudioTabViewer<'_> {
                                 },
                                 outline_group_id: id_hint,
                                 ..Default::default()
-                            }),
-                            ..Default::default()
-                        },
+                            })),
                     },
                     None,
                 ));
@@ -1624,18 +1588,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("Character_{id_hint}"),
-                            tags: vec!["player".into(), "character".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("Character_{id_hint}"),
+tags: vec!["player".into(), "character".into()],
+transform: Transform {
                                 pos: [0.0, 0.2, 0.0],
                                 ..Default::default()
                             },
-                            character_controller: Some(
-                                engine_ecs::components::CharacterControllerComp::default(),
-                            ),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("character_controller", &(CharacterControllerComp::default(),)),
                     },
                     None,
                 ));
@@ -1648,18 +1607,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("TriggerZone_{id_hint}"),
-                            tags: vec!["trigger".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("TriggerZone_{id_hint}"),
+tags: vec!["trigger".into()],
+transform: Transform {
                                 pos: [0.0, 0.5, 0.0],
                                 ..Default::default()
                             },
-                            trigger_volume: Some(
-                                engine_ecs::components::TriggerVolumeComp::default(),
-                            ),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("trigger_volume", &(TriggerVolumeComp::default(),)),
                     },
                     None,
                 ));
@@ -1672,12 +1626,9 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("NavGrid_{id_hint}"),
-                            tags: vec!["nav".into(), "navgrid".into()],
-                            nav_grid: Some(engine_ecs::components::NavGridComp::default()),
-                            ..Default::default()
-                        },
+                        blueprint: EntityBlueprint { name: format!("NavGrid_{id_hint}"),
+tags: vec!["nav".into(), "navgrid".into()],
+..Default::default() }.with_comp("nav_grid", &(NavGridComp::default())),
                     },
                     None,
                 ));
@@ -1690,16 +1641,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("AudioSource_{id_hint}"),
-                            tags: vec!["audio".into(), "source".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("AudioSource_{id_hint}"),
+tags: vec!["audio".into(), "source".into()],
+transform: Transform {
                                 pos: [0.0, 1.0, 0.0],
                                 ..Default::default()
                             },
-                            audio_source: Some(engine_ecs::components::AudioSourceComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("audio_source", &(AudioSourceComp::default())),
                     },
                     None,
                 ));
@@ -1712,18 +1660,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("AudioListener_{id_hint}"),
-                            tags: vec!["audio".into(), "listener".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("AudioListener_{id_hint}"),
+tags: vec!["audio".into(), "listener".into()],
+transform: Transform {
                                 pos: [0.0, 1.6, 3.0],
                                 ..Default::default()
                             },
-                            audio_listener: Some(
-                                engine_ecs::components::AudioListenerComp::default(),
-                            ),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("audio_listener", &(AudioListenerComp::default(),)),
                     },
                     None,
                 ));
@@ -1736,16 +1679,13 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("AudioRoom_{id_hint}"),
-                            tags: vec!["audio".into(), "room".into()],
-                            transform: Transform {
+                        blueprint: EntityBlueprint { name: format!("AudioRoom_{id_hint}"),
+tags: vec!["audio".into(), "room".into()],
+transform: Transform {
                                 pos: [0.0, 1.5, 0.0],
                                 ..Default::default()
                             },
-                            audio_room: Some(engine_ecs::components::AudioRoomComp::default()),
-                            ..Default::default()
-                        },
+..Default::default() }.with_comp("audio_room", &(AudioRoomComp::default())),
                     },
                     None,
                 ));
@@ -1758,12 +1698,9 @@ impl StudioTabViewer<'_> {
                 let id_hint = self.host.state.world.entity_count() as u16 + 1;
                 self.out.commands.push((
                     EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("AudioBank_{id_hint}"),
-                            tags: vec!["audio".into(), "bank".into()],
-                            audio_bank: Some(engine_ecs::components::AudioBankComp::default()),
-                            ..Default::default()
-                        },
+                        blueprint: EntityBlueprint { name: format!("AudioBank_{id_hint}"),
+tags: vec!["audio".into(), "bank".into()],
+..Default::default() }.with_comp("audio_bank", &(AudioBankComp::default())),
                     },
                     None,
                 ));
@@ -2279,23 +2216,20 @@ impl StudioTabViewer<'_> {
                             if ui.button("+ Add SunLight").clicked() {
                                 self.out.commands.push((
                                     EngineCommand::SpawnEntity {
-                                        blueprint: EntityBlueprint {
-                                            name: "SunLight".into(),
-                                            tags: vec!["light".into(), "sun".into()],
-                                            transform: Transform {
+                                        blueprint: EntityBlueprint { name: "SunLight".into(),
+tags: vec!["light".into(), "sun".into()],
+transform: Transform {
                                                 pos: [2.5, 3.5, 2.0],
                                                 rot_deg: [-54.0, 38.0, 0.0],
                                                 scale: [1.0; 3],
                                             },
-                                            directional_light: Some(DirectionalLightComp {
+..Default::default() }.with_comp("directional_light", &(DirectionalLightComp {
                                                 color: [1.0, 1.0, 1.0],
                                                 intensity: 0.92,
                                                 ambient: 0.36,
                                                 enabled: true,
                                                 ..Default::default()
-                                            }),
-                                            ..Default::default()
-                                        },
+                                            })),
                                     },
                                     None,
                                 ));

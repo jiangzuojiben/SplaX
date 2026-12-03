@@ -1,0 +1,26 @@
+[package]
+name = "engine-samples"
+version.workspace = true
+edition.workspace = true
+description = "Optional showcase presets & demo Luau scripts separated from the closed-source CodeClaw engine core (never linked into shipping claw-player)"
+
+[dependencies]
+engine-core.workspace = true
+engine-vfs.workspace = true
+engine-splat.workspace = true
+engine-gas.workspace = true
+engine-anim.workspace = true
+engine-terrain.workspace = true
+engine-pcg.workspace = true
+engine-chemistry.workspace = true
+engine-destruct.workspace = true
+engine-gameplay.workspace = true
+engine-audio.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+glam.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+engine-assets.workspace = true
+ron.workspace = true

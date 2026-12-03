@@ -7,7 +7,6 @@ edition.workspace = true
 engine-core.workspace = true
 engine-splat.workspace = true
 engine-destruct.workspace = true
-engine-ecs.workspace = true
 glam.workspace = true
 bytemuck.workspace = true
 serde.workspace = true

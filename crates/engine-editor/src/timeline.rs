@@ -307,10 +307,7 @@ pub fn draw_timeline_panel(
                 commands_out.push((
                     EngineCommand::PatchEntity {
                         id: target_id,
-                        patch: EntityPatch {
-                            anim_player: Some(Some(patched)),
-                            ..Default::default()
-                        },
+                        patch: EntityPatch::default().with_set("anim_player", &patched),
                     },
                     None,
                 ));
@@ -451,10 +448,7 @@ pub fn draw_timeline_panel(
                     commands_out.push((
                         EngineCommand::PatchEntity {
                             id: target_id,
-                            patch: EntityPatch {
-                                anim_player: Some(Some(patched)),
-                                ..Default::default()
-                            },
+                            patch: EntityPatch::default().with_set("anim_player", &patched),
                         },
                         Some(format!("anim_init_param:{}", target_id.0)),
                     ));

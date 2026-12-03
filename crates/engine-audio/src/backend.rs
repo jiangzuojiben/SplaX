@@ -14,6 +14,55 @@ use crate::wwise::{
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
+/// Data-driven RTPC modulation binding rule (configured by `ProjectManifest` or game scripts,
+/// eliminating hardcoded game-specific RTPC names from the closed-source engine core).
+#[derive(Clone, Debug)]
+pub enum RtpcTargetKind {
+    BusVolumeDb {
+        bus_name: String,
+        in_min: f32,
+        in_max: f32,
+        out_min_db: f32,
+        out_max_db: f32,
+    },
+    EventPitch {
+        event_pattern: String,
+        base: f32,
+        slope: f32,
+        min_val: f32,
+        max_val: f32,
+    },
+    EventVolumeDb {
+        event_pattern: String,
+        center: f32,
+        scale_db: f32,
+        min_db: f32,
+        max_db: f32,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub struct RtpcBindingRule {
+    pub rtpc_name: String,
+    pub target: RtpcTargetKind,
+}
+
+fn pattern_matches_event(pattern: &str, event: &str) -> bool {
+    let p = pattern.trim();
+    if p == "*" || p.is_empty() {
+        return true;
+    }
+    if let Some(sub) = p.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+        return event.to_ascii_lowercase().contains(&sub.to_ascii_lowercase());
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        return event
+            .to_ascii_lowercase()
+            .starts_with(&prefix.to_ascii_lowercase());
+    }
+    event.eq_ignore_ascii_case(p)
+}
+
 /// Startup output driver mode for `AudioEngine`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum AudioDriverMode {
@@ -35,6 +84,7 @@ pub struct AudioEngine {
     pub wwise: Option<WwiseDynamicBridge>,
     pub manifest: WwiseManifest,
     pub event_map: HashMap<String, NativeEventMapping>,
+    pub rtpc_bindings: Vec<RtpcBindingRule>,
     pub loaded_banks: Vec<String>,
     pub global_states: BTreeMap<String, String>,
     pub global_rtpcs: BTreeMap<String, f32>,
@@ -91,8 +141,9 @@ impl AudioEngine {
             core,
             driver,
             wwise: None,
-            manifest: WwiseManifest::gameplay_sample(),
+            manifest: WwiseManifest::default(),
             event_map: HashMap::new(),
+            rtpc_bindings: Vec::new(),
             loaded_banks: Vec::new(),
             global_states: BTreeMap::new(),
             global_rtpcs: BTreeMap::new(),
@@ -105,9 +156,62 @@ impl AudioEngine {
             telemetry_log: VecDeque::with_capacity(MAX_TELEMETRY_EVENTS),
             next_log_seq: 1,
         };
-        engine.set_event_map(default_gameplay_event_map());
         engine.select_backend(preference, "", false, 24024);
         engine
+    }
+
+    /// Replace active data-driven RTPC modulation rules (typically populated from `ProjectManifest`).
+    pub fn set_rtpc_bindings(&mut self, bindings: Vec<RtpcBindingRule>) {
+        self.rtpc_bindings = bindings;
+    }
+
+    /// Seed the optional showcase/sample Wwise manifest, event map, and RTPC rules.
+    /// Never called automatically by `AudioEngine::new()` so closed-source games start completely clean.
+    pub fn seed_sample_defaults(&mut self) {
+        self.manifest = WwiseManifest::gameplay_sample();
+        self.set_event_map(default_gameplay_event_map());
+        self.rtpc_bindings = vec![
+            RtpcBindingRule {
+                rtpc_name: "MasterVolume".into(),
+                target: RtpcTargetKind::BusVolumeDb {
+                    bus_name: "Master".into(),
+                    in_min: 0.0,
+                    in_max: 100.0,
+                    out_min_db: -60.0,
+                    out_max_db: 0.0,
+                },
+            },
+            RtpcBindingRule {
+                rtpc_name: "SFXVolume".into(),
+                target: RtpcTargetKind::BusVolumeDb {
+                    bus_name: "SFX".into(),
+                    in_min: 0.0,
+                    in_max: 100.0,
+                    out_min_db: -60.0,
+                    out_max_db: 0.0,
+                },
+            },
+            RtpcBindingRule {
+                rtpc_name: "PlayerSpeed".into(),
+                target: RtpcTargetKind::EventPitch {
+                    event_pattern: "Play_Footstep".into(),
+                    base: 0.90,
+                    slope: 0.04,
+                    min_val: 0.75,
+                    max_val: 1.35,
+                },
+            },
+            RtpcBindingRule {
+                rtpc_name: "FireIntensity".into(),
+                target: RtpcTargetKind::EventVolumeDb {
+                    event_pattern: "*fire*".into(),
+                    center: 0.5,
+                    scale_db: 6.0,
+                    min_db: -6.0,
+                    max_db: 4.0,
+                },
+            },
+        ];
     }
 
     /// Re-evaluate active backend (`Auto` / `Native` / `Wwise` / `Null`).
@@ -517,17 +621,40 @@ impl AudioEngine {
             }
         }
 
-        // Apply simple RTPC modulation (`FireIntensity` / `PlayerSpeed` -> subtle pitch/volume response)
+        // Apply data-driven RTPC modulation rules (no hardcoded game-specific RTPC names!)
         let mut vol_db = rule.volume_db;
         let mut pitch = rule.pitch_scale;
-        if let Some(&speed) = self.global_rtpcs.get("PlayerSpeed") {
-            if ev_trim.eq_ignore_ascii_case("Play_Footstep") {
-                pitch *= (0.90 + speed * 0.04).clamp(0.75, 1.35);
-            }
-        }
-        if let Some(&fire) = self.global_rtpcs.get("FireIntensity") {
-            if ev_trim.to_ascii_lowercase().contains("fire") {
-                vol_db += ((fire.clamp(0.0, 1.0) - 0.5) * 6.0).clamp(-6.0, 4.0);
+        for binding in &self.rtpc_bindings {
+            let val = entity_id
+                .and_then(|eid| {
+                    self.object_rtpcs
+                        .get(&eid)
+                        .and_then(|m| m.get(&binding.rtpc_name).copied())
+                })
+                .or_else(|| self.global_rtpcs.get(&binding.rtpc_name).copied());
+            let Some(v) = val else {
+                continue;
+            };
+            match &binding.target {
+                RtpcTargetKind::EventPitch {
+                    event_pattern,
+                    base,
+                    slope,
+                    min_val,
+                    max_val,
+                } if pattern_matches_event(event_pattern, ev_trim) => {
+                    pitch *= (base + v * slope).clamp(*min_val, *max_val);
+                }
+                RtpcTargetKind::EventVolumeDb {
+                    event_pattern,
+                    center,
+                    scale_db,
+                    min_db,
+                    max_db,
+                } if pattern_matches_event(event_pattern, ev_trim) => {
+                    vol_db += ((v - center) * scale_db).clamp(*min_db, *max_db);
+                }
+                _ => {}
             }
         }
 
@@ -583,13 +710,29 @@ impl AudioEngine {
                 .insert(name.to_string(), val);
         } else {
             self.global_rtpcs.insert(name.to_string(), val);
-            // Built-in standard RTPCs map straight to Godot bus volumes in Native emulation!
-            if name.eq_ignore_ascii_case("MasterVolume") {
-                let db = (val.clamp(0.0, 100.0) / 100.0 * 60.0 - 60.0).clamp(-60.0, 0.0);
-                let _ = self.set_bus_params("Master", Some(db), None, None, None);
-            } else if name.eq_ignore_ascii_case("SFXVolume") {
-                let db = (val.clamp(0.0, 100.0) / 100.0 * 60.0 - 60.0).clamp(-60.0, 0.0);
-                let _ = self.set_bus_params("SFX", Some(db), None, None, None);
+            // Apply any data-driven BusVolumeDb RTPC bindings
+            let bus_updates: Vec<(String, f32)> = self
+                .rtpc_bindings
+                .iter()
+                .filter(|b| b.rtpc_name.eq_ignore_ascii_case(name))
+                .filter_map(|b| match &b.target {
+                    RtpcTargetKind::BusVolumeDb {
+                        bus_name,
+                        in_min,
+                        in_max,
+                        out_min_db,
+                        out_max_db,
+                    } => {
+                        let span = (in_max - in_min).abs().max(1e-5);
+                        let t = ((val - in_min) / span).clamp(0.0, 1.0);
+                        let db = out_min_db + t * (out_max_db - out_min_db);
+                        Some((bus_name.clone(), db.clamp(-80.0, 12.0)))
+                    }
+                    _ => None,
+                })
+                .collect();
+            for (bus_name, db) in bus_updates {
+                let _ = self.set_bus_params(&bus_name, Some(db), None, None, None);
             }
         }
         if let Some(w) = self.wwise.as_mut() {

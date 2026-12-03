@@ -1,10 +1,11 @@
 use crate::host::EngineHost;
+use engine_anim::AnimPlayerComp;
 use engine_command::command::{CommandSource, EngineCommand, EngineQuery, SimControl};
-use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, EntityId, NavAgentComp,
-    NavGridComp, TriggerVolumeComp,
+use engine_ecs::components::EntityId;
+use engine_gameplay::{
+    CharacterControllerComp, NavAgentComp, NavGoal, NavGridComp, TriggerVolumeComp,
 };
-use engine_gameplay::NavGoal;
+use engine_gas::AbilitySystemComp;
 use engine_gpu::context::GpuContext;
 
 fn find_entity_by_name(host: &EngineHost, name: &str) -> EntityId {
@@ -42,6 +43,7 @@ fn gameplay_arena_kcc_steps_anim_sync_luau_triggers_and_stop_rollback() {
         240,
         None,
     );
+    host.install_test_samples();
 
     // 1. Load gameplay_arena preset & enter Play mode
     host.execute_command(
@@ -261,6 +263,7 @@ fn gameplay_arena_bridge_blast_rebuilds_navgrid_reroutes_ai_and_exposes_openrpc(
         240,
         None,
     );
+    host.install_test_samples();
 
     // 1. Verify OpenRPC discovery lists all 6 new gameplay endpoints
     let disc = host
@@ -473,6 +476,7 @@ fn gameplay_capture_visual_showcase_pngs() {
             600,
             None,
         );
+        host.install_test_samples();
         host.execute_command(
             &gpu.device,
             &gpu.queue,

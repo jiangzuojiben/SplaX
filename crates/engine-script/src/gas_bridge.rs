@@ -1,23 +1,27 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel};
-use engine_anim::{AnimInspectSnapshot, AnimParamValue, BoneMask, LayerBlendMode};
-use engine_chemistry::{ChemSample, ElementKind};
+use engine_anim::{
+    AnimInspectSnapshot, AnimParamValue, AnimPlayerComp, BoneMask, LayerBlendMode, SkeletonComp,
+};
+use engine_chemistry::{ChemSample, ElementKind, EnvironmentFieldComp};
 use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, DestructibleVoxelComp, EntityId,
-    EnvironmentFieldComp, GlobalTransform, Name, NavAgentComp, NavGridComp, ParticleVolumeComp,
-    PcgWorldComp, PixelMaterialComp, ProceduralAnimComp, ScriptValue, SkeletonComp, Tags,
-    TerrainComp, Transform, TriggerVolumeComp,
+    CustomDataComp, EntityId, GlobalTransform, Name, ParticleVolumeComp, ProceduralAnimComp,
+    ScriptValue, Tags, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::{
-    CharacterInspectSnapshot, GameplayCollisionWorld, NavAgentInspectSnapshot, NavPathStatus,
-    TriggerInspectSnapshot,
+    CharacterControllerComp, CharacterInspectSnapshot, GameplayCollisionWorld, NavAgentComp,
+    NavAgentInspectSnapshot, NavGridComp, NavPathStatus, TriggerInspectSnapshot, TriggerVolumeComp,
 };
 use engine_gas::{
-    DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEffectModifier,
-    GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp, StackingPolicy,
+    AbilitySystemComp, DurationPolicy, GameplayCueEvent, GameplayCueOp, GameplayEffectDef,
+    GameplayEffectModifier, GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp,
+    StackingPolicy,
 };
-use engine_terrain::{TerrainSample, TrailChannel};
+use engine_pcg::PcgWorldComp;
+use engine_splat::PixelMaterialComp;
+use engine_terrain::{TerrainComp, TerrainSample, TrailChannel};
 use glam::{Mat4, Vec3};
 use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::cell::RefCell;
@@ -27,24 +31,54 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 /// Keeps `ctx` 100% safe across multi-frame `coroutine.yield()` boundaries with zero `unsafe` and zero dangling borrows.
 pub struct FrameBridge {
     pub positions: HashMap<EntityId, [f32; 3]>,
+    pub rotations: HashMap<EntityId, [f32; 3]>,
+    pub scales: HashMap<EntityId, [f32; 3]>,
+    pub parents: HashMap<EntityId, Option<EntityId>>,
+    pub children: HashMap<EntityId, Vec<EntityId>>,
+    pub custom_data: HashMap<EntityId, BTreeMap<String, serde_json::Value>>,
     pub names: HashMap<EntityId, String>,
     pub entity_tags: HashMap<EntityId, Vec<String>>,
     pub active: HashMap<EntityId, bool>,
     pub colors: HashMap<EntityId, ([u8; 3], u8)>,
     pub ascs: HashMap<EntityId, AbilitySystemComp>,
     pub anim_snapshots: HashMap<EntityId, AnimInspectSnapshot>,
+    pub skeletons: HashMap<EntityId, SkeletonComp>,
     pub terrains: Vec<(EntityId, Mat4, TerrainComp)>,
     pub chem_fields: Vec<(EntityId, EnvironmentFieldComp)>,
     pub destruct_snapshots: HashMap<EntityId, (f32, usize)>,
+    pub destruct_volumes: HashMap<EntityId, (Mat4, DestructibleVoxelComp)>,
     pub char_snapshots: HashMap<EntityId, CharacterInspectSnapshot>,
     pub nav_agent_snapshots: HashMap<EntityId, NavAgentInspectSnapshot>,
     pub nav_grids: Vec<(EntityId, NavGridComp)>,
     pub trigger_snapshots: HashMap<EntityId, TriggerInspectSnapshot>,
+    pub ui_canvases: HashMap<EntityId, engine_ui::UiCanvasComp>,
     pub audio_backend_label: String,
     pub audio_bus_peaks_db: HashMap<String, f32>,
     pub pcg_seed: Option<u32>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
+    pub keys_just_released: HashSet<String>,
+    pub mouse_pos: [f32; 2],
+    pub mouse_delta: [f32; 2],
+    pub mouse_wheel: f32,
+    pub mouse_pressed: [bool; 3],
+    pub mouse_just_pressed: [bool; 3],
+    pub input_actions: engine_vfs::InputActionMap,
+    pub camera_eye: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub camera_fov_deg: f32,
+    pub viewport_size: [u32; 2],
+    pub clicked_ui_nodes: Vec<String>,
+    pub current_scene_uri: String,
+    pub vfs: Option<std::sync::Arc<dyn engine_vfs::Vfs>>,
+    pub next_audio_playing_id: u32,
+    pub next_timer_id: u64,
+    pub next_bus_handle: u64,
+    pub is_autoload_context: bool,
+    pub new_timers: Vec<(u64, EntityId, f32, Option<f32>, mlua::RegistryKey)>,
+    pub cancelled_timers: Vec<u64>,
+    pub new_bus_listeners: Vec<(u64, String, mlua::RegistryKey, bool)>,
+    pub removed_bus_listeners: Vec<u64>,
     pub dt: f32,
     pub sim_time: f32,
     pub commands: Vec<ScriptCommand>,
@@ -60,19 +94,27 @@ impl FrameBridge {
         keys_just_pressed: &HashSet<String>,
     ) -> Self {
         let mut positions = HashMap::new();
+        let mut rotations = HashMap::new();
+        let mut scales = HashMap::new();
+        let mut parents = HashMap::new();
+        let mut children = HashMap::new();
+        let mut custom_data = HashMap::new();
         let mut names = HashMap::new();
         let mut entity_tags = HashMap::new();
         let mut active = HashMap::new();
         let mut colors = HashMap::new();
         let mut ascs = HashMap::new();
         let mut anim_snapshots = HashMap::new();
+        let mut skeletons = HashMap::new();
         let mut terrains = Vec::new();
         let mut chem_fields = Vec::new();
         let mut destruct_snapshots = HashMap::new();
+        let mut destruct_volumes = HashMap::new();
         let mut char_snapshots = HashMap::new();
         let mut nav_agent_snapshots = HashMap::new();
         let mut nav_grids = Vec::new();
         let mut trigger_snapshots = HashMap::new();
+        let mut ui_canvases = HashMap::new();
         let mut pcg_seed = None;
 
         for &id in world.entity_ids() {
@@ -86,6 +128,15 @@ impl FrameBridge {
                 .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.pos))
                 .unwrap_or([0.0; 3]);
             positions.insert(id, pos);
+            if let Ok(tr) = world.ecs.get::<&Transform>(e) {
+                rotations.insert(id, tr.rot_deg);
+                scales.insert(id, tr.scale);
+            }
+            parents.insert(id, world.parent_of(id));
+            children.insert(id, world.children_of(id).to_vec());
+            if let Ok(cd) = world.ecs.get::<&CustomDataComp>(e) {
+                custom_data.insert(id, cd.values.clone());
+            }
             if let Ok(n) = world.ecs.get::<&Name>(e) {
                 names.insert(id, n.0.clone());
             }
@@ -101,9 +152,12 @@ impl FrameBridge {
                 copy.ensure_runtime_init();
                 ascs.insert(id, copy);
             }
+            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
+                skeletons.insert(id, (*sk).clone());
+            }
             if let Ok(ap) = world.ecs.get::<&AnimPlayerComp>(e) {
-                let sk = world.ecs.get::<&SkeletonComp>(e).ok().map(|s| (*s).clone());
-                anim_snapshots.insert(id, ap.inspect_snapshot(sk.as_ref()));
+                let sk = skeletons.get(&id);
+                anim_snapshots.insert(id, ap.inspect_snapshot(sk));
             }
             if let Ok(cc) = world.ecs.get::<&CharacterControllerComp>(e) {
                 char_snapshots.insert(id, cc.inspect_snapshot());
@@ -113,6 +167,9 @@ impl FrameBridge {
             }
             if let Ok(tv) = world.ecs.get::<&TriggerVolumeComp>(e) {
                 trigger_snapshots.insert(id, tv.inspect_snapshot());
+            }
+            if let Ok(uc) = world.ecs.get::<&engine_ui::UiCanvasComp>(e) {
+                ui_canvases.insert(id, (*uc).clone());
             }
             if world.is_effective_active(id) {
                 if let Ok(ng) = world.ecs.get::<&NavGridComp>(e) {
@@ -134,6 +191,12 @@ impl FrameBridge {
                 if let Ok(dv) = world.ecs.get::<&DestructibleVoxelComp>(e) {
                     let vol = dv.volume_cow();
                     destruct_snapshots.insert(id, (dv.integrity(), vol.solid_count()));
+                    let global = world
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0)
+                        .unwrap_or(Mat4::IDENTITY);
+                    destruct_volumes.insert(id, (global, (*dv).clone()));
                 }
                 if pcg_seed.is_none() {
                     if let Ok(pcg) = world.ecs.get::<&PcgWorldComp>(e) {
@@ -145,24 +208,54 @@ impl FrameBridge {
 
         Self {
             positions,
+            rotations,
+            scales,
+            parents,
+            children,
+            custom_data,
             names,
             entity_tags,
             active,
             colors,
             ascs,
             anim_snapshots,
+            skeletons,
             terrains,
             chem_fields,
             destruct_snapshots,
+            destruct_volumes,
             char_snapshots,
             nav_agent_snapshots,
             nav_grids,
             trigger_snapshots,
+            ui_canvases,
             audio_backend_label: "Native + Wwise Emulation".to_string(),
             audio_bus_peaks_db: HashMap::new(),
             pcg_seed,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
+            keys_just_released: HashSet::new(),
+            mouse_pos: [0.0, 0.0],
+            mouse_delta: [0.0, 0.0],
+            mouse_wheel: 0.0,
+            mouse_pressed: [false; 3],
+            mouse_just_pressed: [false; 3],
+            input_actions: engine_vfs::InputActionMap::default(),
+            camera_eye: [0.0, 2.0, 6.0],
+            camera_target: [0.0, 0.0, 0.0],
+            camera_fov_deg: 45.0,
+            viewport_size: [640, 360],
+            clicked_ui_nodes: Vec::new(),
+            current_scene_uri: String::new(),
+            vfs: None,
+            next_audio_playing_id: 1,
+            next_timer_id: 1,
+            next_bus_handle: 1,
+            is_autoload_context: false,
+            new_timers: Vec::new(),
+            cancelled_timers: Vec::new(),
+            new_bus_listeners: Vec::new(),
+            removed_bus_listeners: Vec::new(),
             dt,
             sim_time,
             commands: Vec::new(),
@@ -241,7 +334,7 @@ impl FrameBridge {
     }
 }
 
-fn finite_f32(v: f32, default: f32) -> f32 {
+pub(crate) fn finite_f32(v: f32, default: f32) -> f32 {
     if v.is_finite() { v } else { default }
 }
 
@@ -798,27 +891,36 @@ pub fn build_script_context(
                         pos,
                         ..Default::default()
                     },
-                    particle_volume: Some(ParticleVolumeComp {
+                    ..Default::default()
+                }
+                .with_comp(
+                    "particle_volume",
+                    &ParticleVolumeComp {
                         half_extents: [r, r * 0.6, r],
                         count: c,
                         radius: 0.08,
                         seed,
-                    }),
-                    material: Some(PixelMaterialComp {
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
                         color,
                         ramp_id: 0,
                         footprint: FootprintShape::HardDisc,
                         opacity: 0.95,
                         outline_group_id: 40000,
                         ..Default::default()
-                    }),
-                    anim: Some(ProceduralAnimComp {
+                    },
+                )
+                .with_comp(
+                    "anim",
+                    &ProceduralAnimComp {
                         mode: AnimMode::OrbitSwirl,
                         speed: 3.5,
                         range: 0.35,
-                    }),
-                    ..Default::default()
-                };
+                    },
+                );
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                     b.borrow_mut().commands.push(ScriptCommand::SpawnBlueprint {
                         blueprint: bp,
@@ -1849,23 +1951,27 @@ pub fn build_script_context(
     audio_api.set(
         "post_event",
         lua.create_function(
-            |lua, (event, entity_opt, pos_opt): (String, Option<u64>, Option<Value>)| -> LuaResult<bool> {
+            |lua, (event, entity_opt, pos_opt): (String, Option<u64>, Option<Value>)| -> LuaResult<u32> {
                 if event.trim().is_empty() {
-                    return Ok(false);
+                    return Ok(0);
                 }
                 let pos = match pos_opt {
                     Some(Value::Nil) | None => None,
                     Some(v) => Some(parse_vec3(&v)?),
                 };
                 if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
-                    b.borrow_mut().commands.push(ScriptCommand::AudioPostEvent {
+                    let mut br = b.borrow_mut();
+                    let pid = br.next_audio_playing_id.max(1);
+                    br.next_audio_playing_id = pid.saturating_add(1);
+                    br.commands.push(ScriptCommand::AudioPostEvent {
                         event,
                         entity: entity_opt.map(EntityId),
                         pos,
+                        assigned_playing_id: pid,
                     });
-                    return Ok(true);
+                    return Ok(pid);
                 }
-                Ok(false)
+                Ok(0)
             },
         )?,
     )?;
@@ -2086,6 +2192,8 @@ pub fn build_script_context(
         let task_api: Table = tf.call(())?;
         ctx.set("task", task_api)?;
     }
+
+    crate::sdk_bridge::attach_sdk_apis(lua, &ctx, owner, None, None)?;
 
     Ok(ctx)
 }

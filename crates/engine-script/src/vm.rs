@@ -4,26 +4,93 @@ use crate::reloader::ScriptHotReloader;
 use crate::tasks::{
     RunningAbilityTask, TASK_API_BOOTSTRAP_LUAU, TaskWaitCondition, parse_wait_condition,
 };
+use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
+use engine_chemistry::EnvironmentFieldComp;
 use engine_ecs::components::{
-    AbilitySystemComp, Active, CharacterControllerComp, EntityId, NavAgentComp, PixelMaterialComp,
-    ScriptComp, ScriptValue, Transform,
+    Active, CustomDataComp, EntityId, ScriptComp, ScriptValue, Tags, Transform,
 };
-use engine_ecs::world::GameWorld;
-use engine_gameplay::{NavGoal, TriggerEvent, TriggerEventKind};
+use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gameplay::{
+    CharacterControllerComp, NavAgentComp, NavGoal, TriggerEvent, TriggerEventKind,
+};
 use engine_gas::{
-    AttributeSet, EffectApplyResult, GameplayCueEvent, GameplayEffectDef, GameplayEvent,
-    GameplayTag, ModifierMagnitude,
+    AbilitySystemComp, AttributeSet, EffectApplyResult, GameplayCueEvent, GameplayEffectDef,
+    GameplayEvent, GameplayTag, ModifierMagnitude,
 };
+use engine_pcg::PcgWorldComp;
+use engine_splat::PixelMaterialComp;
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp};
+use engine_terrain::TerrainComp;
+use engine_ui::UiCanvasComp;
+use engine_vfs::{InputActionMap, Vfs};
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Thread, ThreadStatus, Value, VmState};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 const DEFAULT_INTERRUPT_LIMIT: u64 = 250_000;
+const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
+const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CONSOLE_LOGS: usize = 256;
 const MAX_COMMAND_FLUSH_DEPTH: usize = 6;
+
+/// Live per-frame input, camera, viewport, UI-click & scene snapshot pushed by `EngineHost`
+/// into `LuauRuntime` so `ctx.input.*`, `ctx.camera.*`, `ctx.ui.was_clicked`, and `ctx.scene.current`
+/// stay synchronized without changing legacy `step_tick(...)` signatures.
+#[derive(Clone, Debug)]
+pub struct ScriptRuntimeSnapshot {
+    pub keys_just_released: HashSet<String>,
+    pub mouse_pos: [f32; 2],
+    pub mouse_delta: [f32; 2],
+    pub mouse_wheel: f32,
+    pub mouse_pressed: [bool; 3],
+    pub mouse_just_pressed: [bool; 3],
+    pub input_actions: InputActionMap,
+    pub camera_eye: [f32; 3],
+    pub camera_target: [f32; 3],
+    pub camera_fov_deg: f32,
+    pub viewport_size: [u32; 2],
+    pub clicked_ui_nodes: Vec<String>,
+    pub current_scene_uri: String,
+}
+
+impl Default for ScriptRuntimeSnapshot {
+    fn default() -> Self {
+        Self {
+            keys_just_released: HashSet::new(),
+            mouse_pos: [0.0, 0.0],
+            mouse_delta: [0.0, 0.0],
+            mouse_wheel: 0.0,
+            mouse_pressed: [false; 3],
+            mouse_just_pressed: [false; 3],
+            input_actions: InputActionMap::default(),
+            camera_eye: [0.0, 2.0, 6.0],
+            camera_target: [0.0, 0.0, 0.0],
+            camera_fov_deg: 45.0,
+            viewport_size: [640, 360],
+            clicked_ui_nodes: Vec::new(),
+            current_scene_uri: String::new(),
+        }
+    }
+}
+
+struct ActiveTimer {
+    id: u64,
+    owner: EntityId,
+    remaining: f32,
+    interval: Option<f32>,
+    callback_key: RegistryKey,
+}
+
+struct BusListener {
+    handle: u64,
+    topic: String,
+    callback_key: RegistryKey,
+    persistent: bool,
+}
 
 #[derive(Clone, Debug)]
 struct ActiveColorFlash {
@@ -32,14 +99,31 @@ struct ActiveColorFlash {
     remaining: f32,
 }
 
-/// Sandboxed Luau VM + Unreal GAS Coroutine AbilityTask Runtime + Hot-Reloader.
+/// Sandboxed Luau VM + Unreal GAS Coroutine AbilityTask Runtime + Godot-style Lifecycle/Autoloads + Hot-Reloader.
 /// Strictly headless (zero `wgpu`, zero `egui`), reset deterministically on `Edit <-> Play <-> Stop`.
 pub struct LuauRuntime {
     lua: Lua,
     pub scripts_root: PathBuf,
+    vfs: Option<Arc<dyn Vfs>>,
+    scripts_dir_rel: String,
+    rng_seed: u64,
+    last_hot_reload_poll: Instant,
+    hot_reload_enabled: bool,
     inline_modules: HashMap<String, String>,
     loaded_modules: HashMap<String, RegistryKey>,
     task_factory_key: RegistryKey,
+    game_state_key: RegistryKey,
+    entity_states: HashMap<EntityId, RegistryKey>,
+    autoload_modules: Vec<String>,
+    autoload_states: HashMap<String, RegistryKey>,
+    autoload_initialized: HashSet<String>,
+    active_timers: Vec<ActiveTimer>,
+    bus_listeners: Vec<BusListener>,
+    next_audio_playing_id: u32,
+    next_timer_id: u64,
+    next_bus_handle: u64,
+    is_autoload_context: bool,
+    runtime_snapshot: ScriptRuntimeSnapshot,
     initialized_entities: HashSet<EntityId>,
     running_tasks: Vec<RunningAbilityTask>,
     pending_events: Vec<GameplayEvent>,
@@ -109,17 +193,44 @@ impl LuauRuntime {
         // Bind safe restricted `require()` BEFORE locking Luau sandbox once
         install_safe_require(&lua, &scripts_root)?;
 
+        // Cap Luau heap allocation to prevent runaway script OOM in closed-source games
+        let _ = lua.set_memory_limit(DEFAULT_MEMORY_LIMIT_BYTES);
+
         // Enable Luau native sandbox (read-only globals, safe isolated chunk environments)
         lua.sandbox(true)
             .map_err(|e| format!("Failed to enable Luau sandbox: {e}"))?;
+
+        let _ = lua.load("math.randomseed(1337)").exec();
+
+        let game_state_tbl = lua.create_table().map_err(|e| e.to_string())?;
+        let game_state_key = lua
+            .create_registry_value(game_state_tbl)
+            .map_err(|e| e.to_string())?;
 
         let reloader = ScriptHotReloader::new(&scripts_root);
         Ok(Self {
             lua,
             scripts_root,
+            vfs: None,
+            scripts_dir_rel: "scripts".to_string(),
+            rng_seed: 1337,
+            last_hot_reload_poll: Instant::now() - HOT_RELOAD_POLL_INTERVAL,
+            hot_reload_enabled: true,
             inline_modules: HashMap::new(),
             loaded_modules: HashMap::new(),
             task_factory_key,
+            game_state_key,
+            entity_states: HashMap::new(),
+            autoload_modules: Vec::new(),
+            autoload_states: HashMap::new(),
+            autoload_initialized: HashSet::new(),
+            active_timers: Vec::new(),
+            bus_listeners: Vec::new(),
+            next_audio_playing_id: 1,
+            next_timer_id: 1,
+            next_bus_handle: 1,
+            is_autoload_context: false,
+            runtime_snapshot: ScriptRuntimeSnapshot::default(),
             initialized_entities: HashSet::new(),
             running_tasks: Vec::new(),
             pending_events: Vec::new(),
@@ -136,6 +247,85 @@ impl LuauRuntime {
         })
     }
 
+    /// Re-root both entry-module lookup AND sandboxed `require()` onto a new scripts directory.
+    pub fn set_scripts_root(&mut self, new_root: PathBuf) {
+        self.scripts_root = new_root.clone();
+        self.reloader = ScriptHotReloader::new(&new_root);
+        if let Some(reg) = self.lua.app_data_ref::<RefCell<RequireState>>() {
+            reg.borrow_mut().scripts_root = new_root;
+        }
+        self.clear_module_caches();
+    }
+
+    /// Bind a `Vfs` (Dev `DirVfs` or Shipping `ClawPakVfs`) so both entry scripts and `require()`
+    /// load transparently from project archives without hitting raw filesystem paths.
+    pub fn set_vfs(&mut self, vfs: Option<Arc<dyn Vfs>>, scripts_dir_rel: impl Into<String>) {
+        let rel = scripts_dir_rel.into().trim_matches('/').to_string();
+        let shipping = vfs.as_ref().map(|v| v.is_shipping()).unwrap_or(false);
+        self.hot_reload_enabled = !shipping;
+        self.vfs = vfs.clone();
+        self.scripts_dir_rel = if rel.is_empty() {
+            "scripts".to_string()
+        } else {
+            rel.clone()
+        };
+        if let Some(reg) = self.lua.app_data_ref::<RefCell<RequireState>>() {
+            let mut st = reg.borrow_mut();
+            st.vfs = vfs;
+            st.scripts_dir_rel = self.scripts_dir_rel.clone();
+        }
+        self.clear_module_caches();
+    }
+
+    pub fn set_hot_reload_enabled(&mut self, enabled: bool) {
+        self.hot_reload_enabled = enabled;
+    }
+
+    pub fn set_memory_limit_bytes(&self, bytes: usize) {
+        let _ = self.lua.set_memory_limit(bytes.max(4 * 1024 * 1024));
+    }
+
+    pub fn set_rng_seed(&mut self, seed: u64) {
+        self.rng_seed = seed;
+        let _ = self
+            .lua
+            .load(format!("math.randomseed({})", seed & 0x7FFF_FFFF))
+            .exec();
+    }
+
+    pub fn clear_inline_modules(&mut self) {
+        self.inline_modules.clear();
+        if let Some(reg) = self.lua.app_data_ref::<RefCell<RequireState>>() {
+            reg.borrow_mut().inline_modules.clear();
+        }
+        self.clear_module_caches();
+    }
+
+    pub fn clear_cue_handler_modules(&mut self) {
+        self.cue_handler_modules.clear();
+    }
+
+    /// Update live per-tick input, camera, viewport, UI-click & scene snapshot.
+    pub fn set_runtime_snapshot(&mut self, snapshot: ScriptRuntimeSnapshot) {
+        self.runtime_snapshot = snapshot;
+    }
+
+    /// Configure Godot-style Project Autoload Singletons (from `claw.project.ron` `scripts.autoloads`).
+    pub fn set_autoload_modules(&mut self, modules: &[String]) {
+        self.autoload_modules.clear();
+        for m in modules {
+            if let Ok(norm) = normalize_module_name(m) {
+                if !self.autoload_modules.contains(&norm) {
+                    self.autoload_modules.push(norm);
+                }
+            }
+        }
+    }
+
+    pub fn autoload_modules(&self) -> &[String] {
+        &self.autoload_modules
+    }
+
     /// Refresh read-only audio telemetry mirrored to Luau `ctx.audio.backend_kind()` / `get_bus_peak_db()`.
     pub fn set_audio_telemetry(
         &mut self,
@@ -144,6 +334,30 @@ impl LuauRuntime {
     ) {
         self.audio_backend_label = backend_label.into();
         self.audio_bus_peaks_db = bus_peaks_db;
+    }
+
+    fn ensure_entity_state(&mut self, owner: EntityId) -> mlua::Result<Table> {
+        if let Some(key) = self.entity_states.get(&owner) {
+            return self.lua.registry_value::<Table>(key);
+        }
+        let tbl = self.lua.create_table()?;
+        let key = self.lua.create_registry_value(tbl.clone())?;
+        self.entity_states.insert(owner, key);
+        Ok(tbl)
+    }
+
+    fn ensure_autoload_state(&mut self, mod_name: &str) -> mlua::Result<Table> {
+        if let Some(key) = self.autoload_states.get(mod_name) {
+            return self.lua.registry_value::<Table>(key);
+        }
+        let tbl = self.lua.create_table()?;
+        let key = self.lua.create_registry_value(tbl.clone())?;
+        self.autoload_states.insert(mod_name.to_string(), key);
+        Ok(tbl)
+    }
+
+    fn game_state_table(&self) -> mlua::Result<Table> {
+        self.lua.registry_value::<Table>(&self.game_state_key)
     }
 
     fn make_frame_bridge(
@@ -157,6 +371,24 @@ impl LuauRuntime {
         let mut bridge = FrameBridge::from_world(world, dt, sim_time, keys_pressed, keys_just_pressed);
         bridge.audio_backend_label = self.audio_backend_label.clone();
         bridge.audio_bus_peaks_db = self.audio_bus_peaks_db.clone();
+        bridge.keys_just_released = self.runtime_snapshot.keys_just_released.clone();
+        bridge.mouse_pos = self.runtime_snapshot.mouse_pos;
+        bridge.mouse_delta = self.runtime_snapshot.mouse_delta;
+        bridge.mouse_wheel = self.runtime_snapshot.mouse_wheel;
+        bridge.mouse_pressed = self.runtime_snapshot.mouse_pressed;
+        bridge.mouse_just_pressed = self.runtime_snapshot.mouse_just_pressed;
+        bridge.input_actions = self.runtime_snapshot.input_actions.clone();
+        bridge.camera_eye = self.runtime_snapshot.camera_eye;
+        bridge.camera_target = self.runtime_snapshot.camera_target;
+        bridge.camera_fov_deg = self.runtime_snapshot.camera_fov_deg;
+        bridge.viewport_size = self.runtime_snapshot.viewport_size;
+        bridge.clicked_ui_nodes = self.runtime_snapshot.clicked_ui_nodes.clone();
+        bridge.current_scene_uri = self.runtime_snapshot.current_scene_uri.clone();
+        bridge.vfs = self.vfs.clone();
+        bridge.next_audio_playing_id = self.next_audio_playing_id;
+        bridge.next_timer_id = self.next_timer_id;
+        bridge.next_bus_handle = self.next_bus_handle;
+        bridge.is_autoload_context = self.is_autoload_context;
         for (&eid, fl) in &self.active_flashes {
             bridge.colors.insert(eid, (fl.saved_color, fl.saved_ramp));
         }
@@ -223,18 +455,79 @@ impl LuauRuntime {
         }
     }
 
-    /// Reset all transient Play-mode runtime state (coroutines, initialized entities, queues, module cache).
+    /// Reset all transient Play-mode runtime state (coroutines, initialized entities, queues, module cache)
+    /// and re-seed deterministic Luau RNG (`math.randomseed`).
     pub fn reset_for_play(&mut self) {
+        let seed = self.rng_seed;
+        self.reset_for_play_with_seed(seed);
+    }
+
+    pub fn reset_for_play_with_seed(&mut self, seed: u64) {
+        self.rng_seed = seed;
         for task in self.running_tasks.drain(..) {
             let _ = self.lua.remove_registry_value(task.thread_key);
         }
+        for (_, key) in self.entity_states.drain() {
+            let _ = self.lua.remove_registry_value(key);
+        }
+        for (_, key) in self.autoload_states.drain() {
+            let _ = self.lua.remove_registry_value(key);
+        }
+        for t in self.active_timers.drain(..) {
+            let _ = self.lua.remove_registry_value(t.callback_key);
+        }
+        for l in self.bus_listeners.drain(..) {
+            let _ = self.lua.remove_registry_value(l.callback_key);
+        }
+        if let Ok(fresh_gs) = self.lua.create_table() {
+            if let Ok(fresh_key) = self.lua.create_registry_value(fresh_gs) {
+                let old = std::mem::replace(&mut self.game_state_key, fresh_key);
+                let _ = self.lua.remove_registry_value(old);
+            }
+        }
         self.clear_module_caches();
+        self.initialized_entities.clear();
+        self.autoload_initialized.clear();
+        self.pending_events.clear();
+        self.pending_cues.clear();
+        self.active_flashes.clear();
+        self.timed_despawns.clear();
+        self.next_audio_playing_id = 1;
+        let _ = self
+            .lua
+            .load(format!("math.randomseed({})", seed & 0x7FFF_FFFF))
+            .exec();
+        if self.hot_reload_enabled {
+            self.reloader.seed_mtimes();
+        }
+    }
+
+    /// Reset per-scene entity state during `ctx.scene.load(...)` while PRESERVING `ctx.game_state`,
+    /// Project Autoload Singletons (`autoload_states`), and persistent Autoload `ctx.bus` listeners!
+    pub fn reset_for_scene_transition(&mut self) {
+        for task in self.running_tasks.drain(..) {
+            let _ = self.lua.remove_registry_value(task.thread_key);
+        }
+        for (_, key) in self.entity_states.drain() {
+            let _ = self.lua.remove_registry_value(key);
+        }
+        for t in self.active_timers.drain(..) {
+            let _ = self.lua.remove_registry_value(t.callback_key);
+        }
+        let mut kept_listeners = Vec::new();
+        for l in self.bus_listeners.drain(..) {
+            if l.persistent {
+                kept_listeners.push(l);
+            } else {
+                let _ = self.lua.remove_registry_value(l.callback_key);
+            }
+        }
+        self.bus_listeners = kept_listeners;
         self.initialized_entities.clear();
         self.pending_events.clear();
         self.pending_cues.clear();
         self.active_flashes.clear();
         self.timed_despawns.clear();
-        self.reloader.seed_mtimes();
     }
 
     /// Clear cached module tables & require cache so subsequent ticks/abilities reload updated `.luau` files cleanly.
@@ -268,8 +561,25 @@ impl LuauRuntime {
         Ok(())
     }
 
-    /// Poll `scripts_root` for modified `.luau` files and hot-reload them automatically.
+    /// Poll `scripts_root` for modified `.luau` files and hot-reload them automatically (throttled
+    /// to 250ms and completely disabled in shipping `.clawpak` mode).
     pub fn poll_hot_reload(&mut self) -> Vec<String> {
+        if !self.hot_reload_enabled {
+            return Vec::new();
+        }
+        let now = Instant::now();
+        if now.duration_since(self.last_hot_reload_poll) < HOT_RELOAD_POLL_INTERVAL {
+            return Vec::new();
+        }
+        self.last_hot_reload_poll = now;
+        self.poll_hot_reload_now()
+    }
+
+    /// Force an immediate unthrottled hot-reload scan (used by explicit `claw script reload` & tests).
+    pub fn poll_hot_reload_now(&mut self) -> Vec<String> {
+        if !self.hot_reload_enabled {
+            return Vec::new();
+        }
         let changed = self.reloader.poll_changed_modules();
         let mut reloaded = Vec::new();
         for mod_name in changed {
@@ -308,6 +618,11 @@ impl LuauRuntime {
     }
 
     fn resolve_module_source(&self, norm_name: &str) -> Result<String, String> {
+        if let Some(ref vfs) = self.vfs {
+            if let Some(src) = read_script_from_vfs(vfs.as_ref(), &self.scripts_dir_rel, norm_name) {
+                return Ok(src);
+            }
+        }
         if let Some(src) = read_script_file(&self.scripts_root, norm_name) {
             return Ok(src);
         }
@@ -567,9 +882,58 @@ impl LuauRuntime {
             return out;
         }
 
-        // 0. Poll disk hot-reloader & advance timed VFX despawns / material hit flashes
-        let _ = self.poll_hot_reload();
+        // 0. Poll disk hot-reloader (firing Godot-style `on_reload(ctx, self)` preserving state) & advance VFX timers
+        let reloaded_mods = self.poll_hot_reload();
+        if !reloaded_mods.is_empty() {
+            let reloaded_set: HashSet<String> = reloaded_mods.into_iter().collect();
+            let ids_now: Vec<EntityId> = world.entity_ids().to_vec();
+            for eid in ids_now {
+                if !self.initialized_entities.contains(&eid) || !world.is_effective_active(eid) {
+                    continue;
+                }
+                let sc_opt = world
+                    .hecs_entity(eid)
+                    .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
+                if let Some(sc) = sc_opt {
+                    let norm = normalize_module_name(&sc.script_path).unwrap_or_default();
+                    if sc.enabled && (reloaded_set.contains(&norm) || !reloaded_set.is_empty()) {
+                        let cmds = self.invoke_script_hook(
+                            world,
+                            eid,
+                            &sc.script_path,
+                            "on_reload",
+                            &sc.params,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            None,
+                            &mut out,
+                        );
+                        self.flush_commands(
+                            world,
+                            cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            &mut out,
+                            0,
+                        );
+                    }
+                }
+            }
+        }
         self.tick_vfx_timers(world, dt, &mut out);
+
+        // 0b. Ensure & tick Project Autoload Singletons (`claw.project.ron` `scripts.autoloads`)
+        self.step_autoloads(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
+
+        // 0c. Advance general `ctx.timer` timers (`after` / `every`)
+        self.tick_script_timers(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
+
+        // 0d. Dispatch Godot-style `on_input` / `on_unhandled_input` for newly pressed keys & mouse buttons
+        self.dispatch_input_events(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
 
         // 1. Ensure runtime init on all active AbilitySystemComp entities & tick their GEs/timers
         let entity_ids: Vec<EntityId> = world.entity_ids().to_vec();
@@ -720,7 +1084,7 @@ impl LuauRuntime {
             }
         }
 
-        // 6. Tick all active `ScriptComp` entities (`on_tick(ctx, dt)`), ensuring mid-tick spawned entities run `on_init` first!
+        // 6. Tick all active `ScriptComp` entities (`on_physics_tick(ctx, self, dt)` + legacy `on_tick(ctx, dt)`)
         let current_ids: Vec<EntityId> = world.entity_ids().to_vec();
         for &id in &current_ids {
             if !world.is_effective_active(id) {
@@ -741,6 +1105,29 @@ impl LuauRuntime {
             let sc_opt = world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone());
             if let Some(sc) = sc_opt {
                 if sc.enabled && !sc.script_path.trim().is_empty() {
+                    let phys_cmds = self.invoke_script_hook(
+                        world,
+                        id,
+                        &sc.script_path,
+                        "on_physics_tick",
+                        &sc.params,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        None,
+                        &mut out,
+                    );
+                    self.flush_commands(
+                        world,
+                        phys_cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                        0,
+                    );
                     let cmds = self.invoke_script_hook(
                         world,
                         id,
@@ -768,7 +1155,7 @@ impl LuauRuntime {
             }
         }
 
-        // 7. Dispatch queued `GameplayCueEvent`s to registered Luau Cue handler modules
+        // 7. Dispatch queued `GameplayCueEvent`s to registered Luau Cue handler modules AND Autoload `on_gameplay_cue`
         let cues_batch = std::mem::take(&mut self.pending_cues);
         if !cues_batch.is_empty() {
             out.cues.extend(cues_batch.iter().cloned());
@@ -794,6 +1181,25 @@ impl LuauRuntime {
                         keys_just_pressed,
                         &mut out,
                         0,
+                    );
+                }
+                if !self.autoload_modules.is_empty() {
+                    let cue_json = serde_json::json!({
+                        "tag": cue.cue_tag.0,
+                        "source": cue.source_entity,
+                        "target": cue.target_entity,
+                        "magnitude": cue.magnitude,
+                        "pos": cue.position,
+                    });
+                    self.notify_autoload_hook(
+                        world,
+                        "on_gameplay_cue",
+                        &cue_json,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
                     );
                 }
             }
@@ -865,29 +1271,32 @@ impl LuauRuntime {
         if let Some(sc) = script_opt {
             if sc.enabled && !sc.script_path.trim().is_empty() {
                 self.initialized_entities.insert(id);
-                let cmds = self.invoke_script_hook(
-                    world,
-                    id,
-                    &sc.script_path,
-                    "on_init",
-                    &sc.params,
-                    dt,
-                    sim_time,
-                    keys_pressed,
-                    keys_just_pressed,
-                    None,
-                    out,
-                );
-                self.flush_commands(
-                    world,
-                    cmds,
-                    dt,
-                    sim_time,
-                    keys_pressed,
-                    keys_just_pressed,
-                    out,
-                    0,
-                );
+                // Godot-style tree entry -> ready (fallback to legacy `on_init`)
+                for hook in ["on_enter_tree", "on_ready", "on_init"] {
+                    let cmds = self.invoke_script_hook(
+                        world,
+                        id,
+                        &sc.script_path,
+                        hook,
+                        &sc.params,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        None,
+                        out,
+                    );
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        0,
+                    );
+                }
             }
         }
     }
@@ -1449,6 +1858,8 @@ impl LuauRuntime {
 
         let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
         self.lua.set_app_data(RefCell::new(bridge));
+        let self_tbl = self.ensure_entity_state(owner).ok();
+        let game_tbl = self.game_state_table().ok();
 
         let call_res: mlua::Result<()> = (|| {
             let ctx = build_script_context(
@@ -1460,6 +1871,12 @@ impl LuauRuntime {
                 params,
                 None,
             )?;
+            if let Some(ref st) = self_tbl {
+                let _ = ctx.set("self_state", st.clone());
+            }
+            if let Some(ref gs) = game_tbl {
+                let _ = ctx.set("game_state", gs.clone());
+            }
             self.reset_interrupt_budget();
             if let Some(ev) = event_opt {
                 let payload_val = if ev.payload.is_null() {
@@ -1470,8 +1887,12 @@ impl LuauRuntime {
                 func.call::<()>((ctx, ev.tag.0.as_str(), ev.magnitude, payload_val))?;
             } else if hook_name == "on_tick" {
                 func.call::<()>((ctx, dt))?;
+            } else if hook_name == "on_physics_tick" || hook_name == "on_frame" {
+                let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                func.call::<()>((ctx, st, dt))?;
             } else {
-                func.call::<()>(ctx)?;
+                let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                func.call::<()>((ctx, st))?;
             }
             Ok(())
         })();
@@ -1920,8 +2341,36 @@ impl LuauRuntime {
                             let _ = self.lua.remove_registry_value(task.thread_key);
                         }
                     }
+                    // Fire Godot-style `on_exit_tree` / `on_destroy` before despawning
+                    if self.initialized_entities.contains(&entity) {
+                        if let Some(sc) = world
+                            .hecs_entity(entity)
+                            .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()))
+                        {
+                            if sc.enabled && !sc.script_path.trim().is_empty() {
+                                for hook in ["on_exit_tree", "on_destroy"] {
+                                    let _ = self.invoke_script_hook(
+                                        world,
+                                        entity,
+                                        &sc.script_path,
+                                        hook,
+                                        &sc.params,
+                                        dt,
+                                        sim_time,
+                                        keys_pressed,
+                                        keys_just_pressed,
+                                        None,
+                                        out,
+                                    );
+                                }
+                            }
+                        }
+                    }
                     self.active_flashes.remove(&entity);
                     self.timed_despawns.retain(|(id, _)| *id != entity);
+                    if let Some(key) = self.entity_states.remove(&entity) {
+                        let _ = self.lua.remove_registry_value(key);
+                    }
                     if world.despawn(entity).is_some() {
                         self.initialized_entities.remove(&entity);
                         out.structure_changed = true;
@@ -2108,7 +2557,7 @@ impl LuauRuntime {
                     crossfade,
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             if let Err(err) = ap.play(&clip_or_state, crossfade) {
                                 let msg = format!("ctx.anim.play('{clip_or_state}') on #{} failed: {err}", entity.0);
                                 self.push_log(ScriptLogLevel::Warn, "anim", msg.clone());
@@ -2132,7 +2581,7 @@ impl LuauRuntime {
                     looping,
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             if let Err(err) = ap.play_layer(
                                 &layer_name,
                                 &clip_name,
@@ -2155,7 +2604,7 @@ impl LuauRuntime {
                 }
                 ScriptCommand::AnimStopLayer { entity, layer_name } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             ap.stop_layer(&layer_name);
                         }
                     }
@@ -2166,7 +2615,7 @@ impl LuauRuntime {
                     value,
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             match value {
                                 engine_anim::AnimParamValue::Float(v) => ap.set_float(param, v),
                                 engine_anim::AnimParamValue::Bool(v) => ap.set_bool(param, v),
@@ -2188,7 +2637,7 @@ impl LuauRuntime {
                     enabled,
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut sk) = world.ecs.get::<&mut engine_ecs::components::SkeletonComp>(e) {
+                        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
                             if let Some(ik) = sk
                                 .ik_targets
                                 .iter_mut()
@@ -2207,7 +2656,7 @@ impl LuauRuntime {
                 }
                 ScriptCommand::AnimSetQuantizeFps { entity, fps } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             ap.quantize_fps = fps;
                         }
                     }
@@ -2218,7 +2667,7 @@ impl LuauRuntime {
                     duration,
                 } => {
                     if let Some(e) = world.hecs_entity(entity) {
-                        if let Ok(mut ap) = world.ecs.get::<&mut engine_ecs::components::AnimPlayerComp>(e) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
                             ap.trigger_squash_stretch(scale_y, duration);
                         }
                     }
@@ -2274,7 +2723,7 @@ impl LuauRuntime {
                             if let Some(e) = world.hecs_entity(eid) {
                                 if let Ok(mut ef) = world
                                     .ecs
-                                    .get::<&mut engine_ecs::components::EnvironmentFieldComp>(e)
+                                    .get::<&mut EnvironmentFieldComp>(e)
                                 {
                                     ef.ensure_grid().inject(x, z, radius, element, strength);
                                     ef.dirty_texture = true;
@@ -2388,12 +2837,358 @@ impl LuauRuntime {
                         }
                     }
                 }
-                ScriptCommand::AudioPostEvent { event, entity, pos } => {
+                ScriptCommand::SetRotation { entity, rot_deg } => {
+                    if rot_deg.iter().all(|v| v.is_finite()) {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
+                                tr.rot_deg = rot_deg;
+                                transform_dirty = true;
+                                out.dirty_instances.push(entity);
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::SetScale { entity, scale } => {
+                    if scale.iter().all(|v| v.is_finite() && *v > 1e-4) {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut tr) = world.ecs.get::<&mut Transform>(e) {
+                                tr.scale = scale;
+                                transform_dirty = true;
+                                out.dirty_instances.push(entity);
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AddTag { entity, tag } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        let mut tags = world
+                            .ecs
+                            .get::<&Tags>(e)
+                            .map(|t| t.0.clone())
+                            .unwrap_or_default();
+                        if !tags.iter().any(|t| t == &tag) {
+                            tags.push(tag);
+                            let _ = world.ecs.insert_one(e, Tags(tags));
+                        }
+                    }
+                }
+                ScriptCommand::RemoveTag { entity, tag } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut tags) = world.ecs.get::<&mut Tags>(e) {
+                            tags.0.retain(|t| t != &tag);
+                        }
+                    }
+                }
+                ScriptCommand::SetParent { entity, parent } => {
+                    let _ = world.patch_entity(
+                        entity,
+                        engine_ecs::world::EntityPatch {
+                            parent: Some(parent),
+                            ..Default::default()
+                        },
+                    );
+                    transform_dirty = true;
+                    out.dirty_instances.push(entity);
+                }
+                ScriptCommand::SetCustomData { entity, key, value } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        let mut cd = world
+                            .ecs
+                            .get::<&CustomDataComp>(e)
+                            .map(|c| (*c).clone())
+                            .unwrap_or_default();
+                        if let Some(v) = value {
+                            cd.values.insert(key, v);
+                        } else {
+                            cd.values.remove(&key);
+                        }
+                        let _ = world.ecs.insert_one(e, cd);
+                    }
+                }
+                ScriptCommand::SpawnPrefab {
+                    uri,
+                    pos,
+                    rot_deg,
+                    scale,
+                    name,
+                    ttl,
+                } => {
+                    // Strictly enforce project VFS sandboxing when a Vfs is mounted (no raw fs escape!).
+                    let text_opt = if let Some(ref vfs) = self.vfs {
+                        vfs.read_res_string(&uri).ok()
+                    } else {
+                        let safe_rel = uri.trim_start_matches("res://").trim_start_matches('/');
+                        let path = self.scripts_root.parent().unwrap_or(&self.scripts_root).join(safe_rel);
+                        if !safe_rel.contains("..") && path.is_file() {
+                            std::fs::read_to_string(&path).ok()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(text) = text_opt {
+                        let bp_res: Result<EntityBlueprint, String> =
+                            serde_json::from_str::<EntityBlueprint>(&text)
+                                .or_else(|_| ron::from_str::<EntityBlueprint>(&text))
+                                .map_err(|e| format!("Failed to parse prefab '{uri}': {e}"));
+                        match bp_res {
+                            Ok(mut bp) => {
+                                bp.id = None;
+                                if let Some(p) = pos {
+                                    bp.transform.pos = p;
+                                }
+                                if let Some(r) = rot_deg {
+                                    bp.transform.rot_deg = r;
+                                }
+                                if let Some(s) = scale {
+                                    bp.transform.scale = s;
+                                }
+                                if let Some(n) = name {
+                                    bp.name = n;
+                                }
+                                let spawned_id = world.spawn_blueprint(bp);
+                                if let Some(t) = ttl {
+                                    self.timed_despawns.push((spawned_id, t));
+                                }
+                                transform_dirty = true;
+                                out.structure_changed = true;
+                            }
+                            Err(err) => {
+                                self.push_log(ScriptLogLevel::Error, "SpawnPrefab", err.clone());
+                                out.logs.push(ScriptLogEntry {
+                                    level: ScriptLogLevel::Error,
+                                    source: "SpawnPrefab".into(),
+                                    message: err,
+                                });
+                            }
+                        }
+                    } else {
+                        let msg = format!("Prefab not found: '{uri}'");
+                        self.push_log(ScriptLogLevel::Warn, "SpawnPrefab", msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Warn,
+                            source: "SpawnPrefab".into(),
+                            message: msg,
+                        });
+                    }
+                }
+                ScriptCommand::GrantAbility { entity, ability } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut asc) = world.ecs.get::<&mut AbilitySystemComp>(e) {
+                            asc.grant_ability(ability);
+                        }
+                    }
+                }
+                ScriptCommand::RevokeAbility { entity, ability_id } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut asc) = world.ecs.get::<&mut AbilitySystemComp>(e) {
+                            asc.granted_abilities.retain(|a| a.def.id != ability_id);
+                        }
+                    }
+                }
+                ScriptCommand::SetBaseAttr { entity, attr, value } => {
+                    if value.is_finite() {
+                        if let Some(e) = world.hecs_entity(entity) {
+                            if let Ok(mut asc) = world.ecs.get::<&mut AbilitySystemComp>(e) {
+                                asc.attributes.set_base(&attr, value);
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::AnimAttachSocket {
+                    entity,
+                    target_skeleton,
+                    socket_name,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        let sock = BoneSocketComp {
+                            skeleton_entity: Some(target_skeleton.0),
+                            socket_name,
+                            ..Default::default()
+                        };
+                        let _ = world.ecs.insert_one(e, sock);
+                        transform_dirty = true;
+                        out.dirty_instances.push(entity);
+                    }
+                }
+                ScriptCommand::AnimDetachSocket { entity } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        let _ = world.ecs.remove_one::<BoneSocketComp>(e);
+                        transform_dirty = true;
+                        out.dirty_instances.push(entity);
+                    }
+                }
+                ScriptCommand::PaintStampDecal(act) => {
+                    out.paint_actions.push(act);
+                }
+                ScriptCommand::SpriteSetFrame { entity, frame_index } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sp) = world.ecs.get::<&mut SpriteExtrudeComp>(e) {
+                            let variants = [
+                                BuiltInSprite::Sword,
+                                BuiltInSprite::Shield,
+                                BuiltInSprite::Potion,
+                                BuiltInSprite::Heart,
+                                BuiltInSprite::Key,
+                                BuiltInSprite::Crystal,
+                            ];
+                            sp.builtin_sprite = variants[(frame_index as usize) % variants.len()];
+                            out.structure_changed = true;
+                        }
+                    }
+                }
+                ScriptCommand::PcgCompile { entity } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut pcg) = world.ecs.get::<&mut PcgWorldComp>(e) {
+                            pcg.recipe.seed = pcg.recipe.seed.wrapping_add(0);
+                            out.structure_changed = true;
+                        }
+                    }
+                }
+                ScriptCommand::CameraAction(act) => {
+                    out.camera_actions.push(act);
+                }
+                ScriptCommand::SceneAction(act) => {
+                    out.scene_actions.push(act);
+                }
+                ScriptCommand::SetCursorLocked(locked) => {
+                    out.cursor_locked = Some(locked);
+                }
+                ScriptCommand::UiSetText {
+                    canvas_entity,
+                    node_id,
+                    text,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| {
+                        if let Some(n) = c.find_mut(&node_id) {
+                            n.text = text.clone();
+                            return true;
+                        }
+                        false
+                    }) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::UiSetVisible {
+                    canvas_entity,
+                    node_id,
+                    visible,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| {
+                        if let Some(n) = c.find_mut(&node_id) {
+                            n.visible = visible;
+                            return true;
+                        }
+                        false
+                    }) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::UiSetProgress {
+                    canvas_entity,
+                    node_id,
+                    value,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| {
+                        if let Some(n) = c.find_mut(&node_id) {
+                            n.value = value.clamp(0.0, 1.0);
+                            return true;
+                        }
+                        false
+                    }) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::UiSetColor {
+                    canvas_entity,
+                    node_id,
+                    bg_color,
+                    text_color,
+                    fill_color,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| {
+                        if let Some(n) = c.find_mut(&node_id) {
+                            if let Some(bg) = bg_color {
+                                n.bg_color = bg;
+                            }
+                            if let Some(tc) = text_color {
+                                n.text_color = tc;
+                            }
+                            if let Some(fc) = fill_color {
+                                n.fill_color = fc;
+                            }
+                            return true;
+                        }
+                        false
+                    }) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::UiCreateNode {
+                    canvas_entity,
+                    parent_id,
+                    node,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| {
+                        c.insert_child(parent_id.as_deref(), node.clone())
+                    }) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::UiRemoveNode {
+                    canvas_entity,
+                    node_id,
+                } => {
+                    if mutate_ui_canvas(world, canvas_entity, |c| c.remove_node(&node_id)) {
+                        out.ui_changed = true;
+                    }
+                }
+                ScriptCommand::BusEmit(ev) => {
+                    out.bus_events.push(ev.clone());
+                    self.dispatch_bus_event(
+                        world,
+                        &ev.topic,
+                        &ev.payload,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        depth + 1,
+                    );
+                }
+                ScriptCommand::AudioPostEvent {
+                    event,
+                    entity,
+                    pos,
+                    assigned_playing_id,
+                } => {
                     out.audio_actions.push(crate::commands::ScriptAudioAction::PostEvent {
                         event,
                         entity,
                         pos,
+                        assigned_playing_id,
                     });
+                }
+                ScriptCommand::AudioPlayFile {
+                    path,
+                    entity,
+                    pos,
+                    volume,
+                    looping,
+                    assigned_playing_id,
+                } => {
+                    out.audio_actions.push(crate::commands::ScriptAudioAction::PlayFile {
+                        path,
+                        entity,
+                        pos,
+                        volume,
+                        looping,
+                        assigned_playing_id,
+                    });
+                }
+                ScriptCommand::AudioStopEntity { entity } => {
+                    out.audio_actions
+                        .push(crate::commands::ScriptAudioAction::StopEntity { entity });
                 }
                 ScriptCommand::AudioStopPlaying {
                     playing_id,
@@ -2466,14 +3261,846 @@ impl LuauRuntime {
         }
     }
 
-    fn take_bridge_outputs(&self) -> (Vec<ScriptCommand>, Vec<ScriptLogEntry>) {
-        self.lua
-            .remove_app_data::<RefCell<FrameBridge>>()
-            .map(|rc| {
-                let br = rc.into_inner();
-                (br.commands, br.logs)
-            })
-            .unwrap_or_default()
+    fn take_bridge_outputs(&mut self) -> (Vec<ScriptCommand>, Vec<ScriptLogEntry>) {
+        let Some(rc) = self.lua.remove_app_data::<RefCell<FrameBridge>>() else {
+            return (Vec::new(), Vec::new());
+        };
+        let br = rc.into_inner();
+        self.next_audio_playing_id = br.next_audio_playing_id;
+        self.next_timer_id = br.next_timer_id;
+        self.next_bus_handle = br.next_bus_handle;
+        for (id, owner, remaining, interval, callback_key) in br.new_timers {
+            self.active_timers.push(ActiveTimer {
+                id,
+                owner,
+                remaining,
+                interval,
+                callback_key,
+            });
+        }
+        if !br.cancelled_timers.is_empty() {
+            let mut kept = Vec::with_capacity(self.active_timers.len());
+            for t in self.active_timers.drain(..) {
+                if br.cancelled_timers.contains(&t.id) {
+                    let _ = self.lua.remove_registry_value(t.callback_key);
+                } else {
+                    kept.push(t);
+                }
+            }
+            self.active_timers = kept;
+        }
+        for (handle, topic, callback_key, persistent) in br.new_bus_listeners {
+            self.bus_listeners.push(BusListener {
+                handle,
+                topic,
+                callback_key,
+                persistent,
+            });
+        }
+        if !br.removed_bus_listeners.is_empty() {
+            let mut kept = Vec::with_capacity(self.bus_listeners.len());
+            for l in self.bus_listeners.drain(..) {
+                if br.removed_bus_listeners.contains(&l.handle) {
+                    let _ = self.lua.remove_registry_value(l.callback_key);
+                } else {
+                    kept.push(l);
+                }
+            }
+            self.bus_listeners = kept;
+        }
+        (br.commands, br.logs)
+    }
+
+    /// Run Godot-style `on_frame(ctx, self, dt)` per render frame on active `ScriptComp` entities.
+    pub fn step_frame(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        if !dt.is_finite() || dt <= 0.0 {
+            return out;
+        }
+        let ids: Vec<EntityId> = world.entity_ids().to_vec();
+        for id in ids {
+            if !world.is_effective_active(id) {
+                continue;
+            }
+            let sc_opt = world
+                .hecs_entity(id)
+                .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
+            if let Some(sc) = sc_opt {
+                if sc.enabled && !sc.script_path.trim().is_empty() {
+                    let cmds = self.invoke_script_hook(
+                        world,
+                        id,
+                        &sc.script_path,
+                        "on_frame",
+                        &sc.params,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        None,
+                        &mut out,
+                    );
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        &mut out,
+                        0,
+                    );
+                }
+            }
+        }
+        out
+    }
+
+    /// Notify all initialized entities with Godot-style `on_exit_tree` & `on_destroy` (e.g., on Stop or scene unload).
+    pub fn notify_play_stop(&mut self, world: &mut GameWorld, sim_time: f32) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        let ids: Vec<EntityId> = self.initialized_entities.iter().copied().collect();
+        let empty = HashSet::new();
+        for id in ids {
+            let sc_opt = world
+                .hecs_entity(id)
+                .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
+            if let Some(sc) = sc_opt {
+                if sc.enabled && !sc.script_path.trim().is_empty() {
+                    for hook in ["on_exit_tree", "on_destroy"] {
+                        let cmds = self.invoke_script_hook(
+                            world,
+                            id,
+                            &sc.script_path,
+                            hook,
+                            &sc.params,
+                            0.0,
+                            sim_time,
+                            &empty,
+                            &empty,
+                            None,
+                            &mut out,
+                        );
+                        self.flush_commands(world, cmds, 0.0, sim_time, &empty, &empty, &mut out, 0);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Notify Project Autoload Singletons that a scene transition is about to begin (`on_scene_changing`).
+    pub fn notify_scene_changing(
+        &mut self,
+        world: &mut GameWorld,
+        next_uri: &str,
+        sim_time: f32,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        let empty = HashSet::new();
+        self.notify_autoload_hook(
+            world,
+            "on_scene_changing",
+            &serde_json::Value::String(next_uri.to_string()),
+            0.0,
+            sim_time,
+            &empty,
+            &empty,
+            &mut out,
+        );
+        out
+    }
+
+    /// Notify Project Autoload Singletons that a new scene has loaded (`on_scene_loaded`).
+    pub fn notify_scene_loaded(
+        &mut self,
+        world: &mut GameWorld,
+        scene_uri: &str,
+        sim_time: f32,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        let empty = HashSet::new();
+        self.notify_autoload_hook(
+            world,
+            "on_scene_loaded",
+            &serde_json::Value::String(scene_uri.to_string()),
+            0.0,
+            sim_time,
+            &empty,
+            &empty,
+            &mut out,
+        );
+        out
+    }
+
+    /// Public entry to fire any Autoload hook (`on_audio_cue`, `on_chemistry_reaction`, `on_destruct_fracture`, etc.).
+    #[allow(clippy::too_many_arguments)]
+    pub fn notify_autoload_hook(
+        &mut self,
+        world: &mut GameWorld,
+        hook_name: &str,
+        arg: &serde_json::Value,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) {
+        let mods = self.autoload_modules.clone();
+        if mods.is_empty() {
+            return;
+        }
+        let empty_params = BTreeMap::new();
+        for mod_name in mods {
+            let Ok(tbl) = self.load_module_table(&mod_name) else {
+                continue;
+            };
+            let Ok(func) = tbl.get::<Function>(hook_name) else {
+                continue;
+            };
+            self.is_autoload_context = true;
+            let bridge = self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            self.lua.set_app_data(RefCell::new(bridge));
+            let self_tbl = self.ensure_autoload_state(&mod_name).ok();
+            let game_tbl = self.game_state_table().ok();
+            let call_res: mlua::Result<()> = (|| {
+                let ctx = build_script_context(
+                    &self.lua,
+                    EntityId(0),
+                    None,
+                    None,
+                    &mod_name,
+                    &empty_params,
+                    None,
+                )?;
+                if let Some(ref st) = self_tbl {
+                    let _ = ctx.set("self_state", st.clone());
+                }
+                if let Some(ref gs) = game_tbl {
+                    let _ = ctx.set("game_state", gs.clone());
+                }
+                let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                let arg_val = self.lua.to_value(arg)?;
+                self.reset_interrupt_budget();
+                func.call::<()>((ctx, st, arg_val))?;
+                Ok(())
+            })();
+            self.is_autoload_context = false;
+            let (cmds, logs) = self.take_bridge_outputs();
+            self.record_logs(&logs, out);
+            if let Err(err) = call_res {
+                let msg = format!("Autoload {mod_name}.{hook_name} error: {err}");
+                self.push_log(ScriptLogLevel::Error, &mod_name, msg.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: mod_name.clone(),
+                    message: msg,
+                });
+            }
+            self.flush_commands(world, cmds, dt, sim_time, keys_pressed, keys_just_pressed, out, 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_autoloads(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) {
+        let mods = self.autoload_modules.clone();
+        if mods.is_empty() {
+            return;
+        }
+        let empty_params = BTreeMap::new();
+        for mod_name in mods {
+            let tbl = match self.load_module_table(&mod_name) {
+                Ok(t) => t,
+                Err(err) => {
+                    if self.autoload_initialized.insert(mod_name.clone()) {
+                        self.push_log(ScriptLogLevel::Error, &mod_name, err.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: mod_name.clone(),
+                            message: err,
+                        });
+                    }
+                    continue;
+                }
+            };
+            if self.autoload_initialized.insert(mod_name.clone()) {
+                for init_hook in ["on_ready", "on_init"] {
+                    if let Ok(func) = tbl.get::<Function>(init_hook) {
+                        self.is_autoload_context = true;
+                        let bridge = self.make_frame_bridge(
+                            world,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                        );
+                        self.lua.set_app_data(RefCell::new(bridge));
+                        let self_tbl = self.ensure_autoload_state(&mod_name).ok();
+                        let game_tbl = self.game_state_table().ok();
+                        let call_res: mlua::Result<()> = (|| {
+                            let ctx = build_script_context(
+                                &self.lua,
+                                EntityId(0),
+                                None,
+                                None,
+                                &mod_name,
+                                &empty_params,
+                                None,
+                            )?;
+                            if let Some(ref st) = self_tbl {
+                                let _ = ctx.set("self_state", st.clone());
+                            }
+                            if let Some(ref gs) = game_tbl {
+                                let _ = ctx.set("game_state", gs.clone());
+                            }
+                            let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                            self.reset_interrupt_budget();
+                            func.call::<()>((ctx, st))?;
+                            Ok(())
+                        })();
+                        self.is_autoload_context = false;
+                        let (cmds, logs) = self.take_bridge_outputs();
+                        self.record_logs(&logs, out);
+                        if let Err(err) = call_res {
+                            let msg = format!("Autoload {mod_name}.{init_hook} error: {err}");
+                            self.push_log(ScriptLogLevel::Error, &mod_name, msg.clone());
+                            out.logs.push(ScriptLogEntry {
+                                level: ScriptLogLevel::Error,
+                                source: mod_name.clone(),
+                                message: msg,
+                            });
+                        }
+                        self.flush_commands(
+                            world,
+                            cmds,
+                            dt,
+                            sim_time,
+                            keys_pressed,
+                            keys_just_pressed,
+                            out,
+                            0,
+                        );
+                    }
+                }
+            }
+            for tick_hook in ["on_physics_tick", "on_tick"] {
+                if let Ok(func) = tbl.get::<Function>(tick_hook) {
+                    self.is_autoload_context = true;
+                    let bridge =
+                        self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                    self.lua.set_app_data(RefCell::new(bridge));
+                    let self_tbl = self.ensure_autoload_state(&mod_name).ok();
+                    let game_tbl = self.game_state_table().ok();
+                    let call_res: mlua::Result<()> = (|| {
+                        let ctx = build_script_context(
+                            &self.lua,
+                            EntityId(0),
+                            None,
+                            None,
+                            &mod_name,
+                            &empty_params,
+                            None,
+                        )?;
+                        if let Some(ref st) = self_tbl {
+                            let _ = ctx.set("self_state", st.clone());
+                        }
+                        if let Some(ref gs) = game_tbl {
+                            let _ = ctx.set("game_state", gs.clone());
+                        }
+                        self.reset_interrupt_budget();
+                        if tick_hook == "on_physics_tick" {
+                            let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                            func.call::<()>((ctx, st, dt))?;
+                        } else {
+                            func.call::<()>((ctx, dt))?;
+                        }
+                        Ok(())
+                    })();
+                    self.is_autoload_context = false;
+                    let (cmds, logs) = self.take_bridge_outputs();
+                    self.record_logs(&logs, out);
+                    if let Err(err) = call_res {
+                        let msg = format!("Autoload {mod_name}.{tick_hook} error: {err}");
+                        self.push_log(ScriptLogLevel::Error, &mod_name, msg.clone());
+                        out.logs.push(ScriptLogEntry {
+                            level: ScriptLogLevel::Error,
+                            source: mod_name.clone(),
+                            message: msg,
+                        });
+                    }
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        0,
+                    );
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn tick_script_timers(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) {
+        if self.active_timers.is_empty() {
+            return;
+        }
+        let mut fired: Vec<(EntityId, Function)> = Vec::new();
+        let mut remaining_timers = Vec::with_capacity(self.active_timers.len());
+        for mut t in self.active_timers.drain(..) {
+            t.remaining -= dt;
+            if t.remaining <= 1e-5 {
+                if let Ok(func) = self.lua.registry_value::<Function>(&t.callback_key) {
+                    fired.push((t.owner, func));
+                }
+                if let Some(iv) = t.interval {
+                    t.remaining = iv;
+                    remaining_timers.push(t);
+                } else {
+                    let _ = self.lua.remove_registry_value(t.callback_key);
+                }
+            } else {
+                remaining_timers.push(t);
+            }
+        }
+        self.active_timers = remaining_timers;
+
+        let empty_params = BTreeMap::new();
+        for (owner, func) in fired {
+            let bridge =
+                self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            self.lua.set_app_data(RefCell::new(bridge));
+            let self_tbl = if owner.0 != 0 {
+                self.ensure_entity_state(owner).ok()
+            } else {
+                None
+            };
+            let game_tbl = self.game_state_table().ok();
+            let call_res: mlua::Result<()> = (|| {
+                let ctx = build_script_context(
+                    &self.lua,
+                    owner,
+                    None,
+                    None,
+                    "ctx.timer",
+                    &empty_params,
+                    None,
+                )?;
+                if let Some(ref st) = self_tbl {
+                    let _ = ctx.set("self_state", st.clone());
+                }
+                if let Some(ref gs) = game_tbl {
+                    let _ = ctx.set("game_state", gs.clone());
+                }
+                self.reset_interrupt_budget();
+                func.call::<()>(ctx)?;
+                Ok(())
+            })();
+            let (cmds, logs) = self.take_bridge_outputs();
+            self.record_logs(&logs, out);
+            if let Err(err) = call_res {
+                let msg = format!("ctx.timer callback error: {err}");
+                self.push_log(ScriptLogLevel::Error, "ctx.timer", msg.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: "ctx.timer".into(),
+                    message: msg,
+                });
+            }
+            self.flush_commands(world, cmds, dt, sim_time, keys_pressed, keys_just_pressed, out, 0);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_bus_event(
+        &mut self,
+        world: &mut GameWorld,
+        topic: &str,
+        payload: &serde_json::Value,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+        depth: usize,
+    ) {
+        if depth >= MAX_COMMAND_FLUSH_DEPTH || self.bus_listeners.is_empty() {
+            return;
+        }
+        let funcs: Vec<Function> = self
+            .bus_listeners
+            .iter()
+            .filter(|l| l.topic == topic || l.topic == "*")
+            .filter_map(|l| self.lua.registry_value::<Function>(&l.callback_key).ok())
+            .collect();
+        if funcs.is_empty() {
+            return;
+        }
+        let empty_params = BTreeMap::new();
+        for func in funcs {
+            let bridge =
+                self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+            self.lua.set_app_data(RefCell::new(bridge));
+            let game_tbl = self.game_state_table().ok();
+            let call_res: mlua::Result<()> = (|| {
+                let ctx = build_script_context(
+                    &self.lua,
+                    EntityId(0),
+                    None,
+                    None,
+                    "ctx.bus",
+                    &empty_params,
+                    None,
+                )?;
+                if let Some(ref gs) = game_tbl {
+                    let _ = ctx.set("game_state", gs.clone());
+                }
+                let val = self.lua.to_value(payload)?;
+                self.reset_interrupt_budget();
+                func.call::<()>((val, ctx))?;
+                Ok(())
+            })();
+            let (cmds, logs) = self.take_bridge_outputs();
+            self.record_logs(&logs, out);
+            if let Err(err) = call_res {
+                let msg = format!("ctx.bus('{topic}') listener error: {err}");
+                self.push_log(ScriptLogLevel::Error, "ctx.bus", msg.clone());
+                out.logs.push(ScriptLogEntry {
+                    level: ScriptLogLevel::Error,
+                    source: "ctx.bus".into(),
+                    message: msg,
+                });
+            }
+            self.flush_commands(
+                world,
+                cmds,
+                dt,
+                sim_time,
+                keys_pressed,
+                keys_just_pressed,
+                out,
+                depth,
+            );
+        }
+    }
+
+    /// Invoke a named function on a Luau module (`M[func_name](ctx, args)`) inside the sandbox
+    /// and flush any emitted commands into `world` and `out`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_module_function(
+        &mut self,
+        world: &mut GameWorld,
+        module_name: &str,
+        func_name: &str,
+        args: &serde_json::Value,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) -> Result<serde_json::Value, String> {
+        let mod_tbl = self
+            .load_module_table(module_name)
+            .map_err(|e| format!("Failed to load module '{module_name}': {e}"))?;
+        let func: Function = mod_tbl
+            .get(func_name)
+            .map_err(|_| format!("Module '{module_name}' has no function '{func_name}'"))?;
+        let empty_params = BTreeMap::new();
+        let bridge = self.make_frame_bridge(world, 0.0, sim_time, keys_pressed, keys_just_pressed);
+        self.lua.set_app_data(RefCell::new(bridge));
+        let game_tbl = self.game_state_table().ok();
+        let call_res: mlua::Result<serde_json::Value> = (|| {
+            let ctx = build_script_context(
+                &self.lua,
+                EntityId(0),
+                None,
+                None,
+                module_name,
+                &empty_params,
+                None,
+            )?;
+            if let Some(ref gs) = game_tbl {
+                let _ = ctx.set("game_state", gs.clone());
+            }
+            let arg_val = self.lua.to_value(args)?;
+            self.reset_interrupt_budget();
+            let ret: Value = func.call((ctx, arg_val))?;
+            Ok(serde_json::to_value(&ret).unwrap_or(serde_json::Value::Null))
+        })();
+        let (cmds, logs) = self.take_bridge_outputs();
+        self.record_logs(&logs, out);
+        self.flush_commands(
+            world,
+            cmds,
+            0.0,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            out,
+            0,
+        );
+        call_res.map_err(|e| format!("Luau error in {module_name}.{func_name}: {e}"))
+    }
+
+    /// Evaluate a sandboxed inline Luau snippet receiving `(ctx)` and flush emitted commands.
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_inline_snippet(
+        &mut self,
+        world: &mut GameWorld,
+        source: &str,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) -> Result<serde_json::Value, String> {
+        let wrapped = format!("return function(ctx)\n{source}\nend");
+        let empty_params = BTreeMap::new();
+        let bridge = self.make_frame_bridge(world, 0.0, sim_time, keys_pressed, keys_just_pressed);
+        self.lua.set_app_data(RefCell::new(bridge));
+        let game_tbl = self.game_state_table().ok();
+        let call_res: mlua::Result<serde_json::Value> = (|| {
+            let chunk_fn: Function = self
+                .lua
+                .load(&wrapped)
+                .set_name("@__rpc_inline_eval")
+                .eval()?;
+            let ctx = build_script_context(
+                &self.lua,
+                EntityId(0),
+                None,
+                None,
+                "__rpc_inline_eval",
+                &empty_params,
+                None,
+            )?;
+            if let Some(ref gs) = game_tbl {
+                let _ = ctx.set("game_state", gs.clone());
+            }
+            self.reset_interrupt_budget();
+            let ret: Value = chunk_fn.call(ctx)?;
+            Ok(serde_json::to_value(&ret).unwrap_or(serde_json::Value::Null))
+        })();
+        let (cmds, logs) = self.take_bridge_outputs();
+        self.record_logs(&logs, out);
+        self.flush_commands(
+            world,
+            cmds,
+            0.0,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            out,
+            0,
+        );
+        call_res.map_err(|e| format!("Luau inline eval error: {e}"))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_input_events(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) {
+        if keys_just_pressed.is_empty() && self.runtime_snapshot.keys_just_released.is_empty() {
+            return;
+        }
+        let mut events: Vec<(&'static str, String)> = Vec::new();
+        for k in keys_just_pressed {
+            let kind = if k.starts_with("mouse_") {
+                "mouse_down"
+            } else {
+                "key_down"
+            };
+            events.push((kind, k.clone()));
+        }
+        for k in &self.runtime_snapshot.keys_just_released {
+            let kind = if k.starts_with("mouse_") {
+                "mouse_up"
+            } else {
+                "key_up"
+            };
+            events.push((kind, k.clone()));
+        }
+        let ids: Vec<EntityId> = world.entity_ids().to_vec();
+        for (kind, key) in events {
+            let mut handled = false;
+            // Pass 1: Godot-style `on_input` across all active entities (stops when consumed)
+            for &id in &ids {
+                if handled {
+                    break;
+                }
+                if !world.is_effective_active(id) {
+                    continue;
+                }
+                let sc_opt = world
+                    .hecs_entity(id)
+                    .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
+                let Some(sc) = sc_opt else {
+                    continue;
+                };
+                if !sc.enabled || sc.script_path.trim().is_empty() {
+                    continue;
+                }
+                let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                    continue;
+                };
+                let Ok(func) = tbl.get::<Function>("on_input") else {
+                    continue;
+                };
+                let bridge =
+                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                self.lua.set_app_data(RefCell::new(bridge));
+                let self_tbl = self.ensure_entity_state(id).ok();
+                let game_tbl = self.game_state_table().ok();
+                let mpos = self.runtime_snapshot.mouse_pos;
+                let call_res: mlua::Result<bool> = (|| {
+                    let ctx = build_script_context(
+                        &self.lua,
+                        id,
+                        None,
+                        None,
+                        &sc.script_path,
+                        &sc.params,
+                        None,
+                    )?;
+                    if let Some(ref st) = self_tbl {
+                        let _ = ctx.set("self_state", st.clone());
+                    }
+                    if let Some(ref gs) = game_tbl {
+                        let _ = ctx.set("game_state", gs.clone());
+                    }
+                    let ev_tbl = self.lua.create_table()?;
+                    ev_tbl.set("kind", kind)?;
+                    ev_tbl.set("key", key.as_str())?;
+                    let mp = self.lua.create_table()?;
+                    mp.set(1, mpos[0])?;
+                    mp.set(2, mpos[1])?;
+                    ev_tbl.set("mouse_pos", mp)?;
+                    let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                    self.reset_interrupt_budget();
+                    let ret: Value = func.call((ctx, st, ev_tbl))?;
+                    Ok(matches!(ret, Value::Boolean(true)))
+                })();
+                let (cmds, logs) = self.take_bridge_outputs();
+                self.record_logs(&logs, out);
+                if let Ok(true) = call_res {
+                    handled = true;
+                }
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    out,
+                    0,
+                );
+            }
+            // Pass 2: Godot-style `on_unhandled_input` ONLY if no entity consumed the event in Pass 1
+            if !handled {
+                for &id in &ids {
+                    if !world.is_effective_active(id) {
+                        continue;
+                    }
+                    let sc_opt = world
+                        .hecs_entity(id)
+                        .and_then(|e| world.ecs.get::<&ScriptComp>(e).ok().map(|s| (*s).clone()));
+                    let Some(sc) = sc_opt else {
+                        continue;
+                    };
+                    if !sc.enabled || sc.script_path.trim().is_empty() {
+                        continue;
+                    }
+                    let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                        continue;
+                    };
+                    let Ok(func) = tbl.get::<Function>("on_unhandled_input") else {
+                        continue;
+                    };
+                    let bridge = self.make_frame_bridge(
+                        world,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                    );
+                    self.lua.set_app_data(RefCell::new(bridge));
+                    let self_tbl = self.ensure_entity_state(id).ok();
+                    let game_tbl = self.game_state_table().ok();
+                    let mpos = self.runtime_snapshot.mouse_pos;
+                    let _ = (|| -> mlua::Result<()> {
+                        let ctx = build_script_context(
+                            &self.lua,
+                            id,
+                            None,
+                            None,
+                            &sc.script_path,
+                            &sc.params,
+                            None,
+                        )?;
+                        if let Some(ref st) = self_tbl {
+                            let _ = ctx.set("self_state", st.clone());
+                        }
+                        if let Some(ref gs) = game_tbl {
+                            let _ = ctx.set("game_state", gs.clone());
+                        }
+                        let ev_tbl = self.lua.create_table()?;
+                        ev_tbl.set("kind", kind)?;
+                        ev_tbl.set("key", key.as_str())?;
+                        let mp = self.lua.create_table()?;
+                        mp.set(1, mpos[0])?;
+                        mp.set(2, mpos[1])?;
+                        ev_tbl.set("mouse_pos", mp)?;
+                        let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                        self.reset_interrupt_budget();
+                        func.call::<()>((ctx, st, ev_tbl))?;
+                        Ok(())
+                    })();
+                    let (cmds, logs) = self.take_bridge_outputs();
+                    self.record_logs(&logs, out);
+                    self.flush_commands(
+                        world,
+                        cmds,
+                        dt,
+                        sim_time,
+                        keys_pressed,
+                        keys_just_pressed,
+                        out,
+                        0,
+                    );
+                }
+            }
+        }
     }
 
     fn record_logs(&mut self, logs: &[ScriptLogEntry], out: &mut ScriptStepOutput) {
@@ -2484,48 +4111,113 @@ impl LuauRuntime {
     }
 }
 
-#[derive(Default)]
+fn mutate_ui_canvas<F>(
+    world: &mut GameWorld,
+    canvas_entity: Option<EntityId>,
+    mut f: F,
+) -> bool
+where
+    F: FnMut(&mut UiCanvasComp) -> bool,
+{
+    if let Some(cid) = canvas_entity {
+        if let Some(e) = world.hecs_entity(cid) {
+            if let Ok(mut uc) = world.ecs.get::<&mut UiCanvasComp>(e) {
+                return f(&mut uc);
+            }
+        }
+        return false;
+    }
+    let ids: Vec<EntityId> = world.entity_ids().to_vec();
+    for id in ids {
+        if let Some(e) = world.hecs_entity(id) {
+            if let Ok(mut uc) = world.ecs.get::<&mut UiCanvasComp>(e) {
+                if f(&mut uc) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 struct RequireState {
+    scripts_root: PathBuf,
+    vfs: Option<Arc<dyn Vfs>>,
+    scripts_dir_rel: String,
     inline_modules: HashMap<String, String>,
     require_cache: HashMap<String, RegistryKey>,
-    loading_stack: Vec<String>,
+    /// Stack of `(module_name, is_dir_init)` so `require("./bar")` inside `foo/init.luau` resolves to `foo/bar`.
+    loading_stack: Vec<(String, bool)>,
+}
+
+impl Default for RequireState {
+    fn default() -> Self {
+        Self {
+            scripts_root: PathBuf::from("scripts"),
+            vfs: None,
+            scripts_dir_rel: "scripts".to_string(),
+            inline_modules: HashMap::new(),
+            require_cache: HashMap::new(),
+            loading_stack: Vec::new(),
+        }
+    }
 }
 
 /// Bind restricted `require(module_name)` BEFORE locking the Luau sandbox, with cycle detection,
-/// per-runtime require caching (invalidated cleanly on hot-reload), and canonical path containment.
+/// mutable `scripts_root` / `Vfs` re-rooting, relative `./` / `../` resolution, `init.luau` support,
+/// per-runtime require caching, and canonical path containment.
 fn install_safe_require(lua: &Lua, scripts_root: &Path) -> Result<(), String> {
-    let root = scripts_root.to_path_buf();
-    lua.set_app_data(RefCell::new(RequireState::default()));
+    lua.set_app_data(RefCell::new(RequireState {
+        scripts_root: scripts_root.to_path_buf(),
+        ..Default::default()
+    }));
 
     let req_fn = lua
         .create_function(move |lua, mod_name: String| -> mlua::Result<Value> {
-            let norm = normalize_module_name(&mod_name).map_err(mlua::Error::runtime)?;
+            let caller_entry = lua
+                .app_data_ref::<RefCell<RequireState>>()
+                .and_then(|r| r.borrow().loading_stack.last().cloned());
+            let norm = resolve_require_module_name(
+                &mod_name,
+                caller_entry.as_ref().map(|(s, is_init)| (s.as_str(), *is_init)),
+            )
+            .map_err(mlua::Error::runtime)?;
 
-            // Check cache & circular require guard
-            {
+            // Check cache & circular require guard, and snapshot current root/VFS
+            let (root, vfs, scripts_dir_rel) = {
                 let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() else {
                     return Err(mlua::Error::runtime("Require registry unavailable"));
                 };
-                let mut st = reg.borrow_mut();
+                let st = reg.borrow();
                 if let Some(key) = st.require_cache.get(&norm) {
                     return lua.registry_value::<Value>(key);
                 }
-                if st.loading_stack.iter().any(|m| m == &norm) {
+                if st.loading_stack.iter().any(|(m, _)| m == &norm) {
                     return Err(mlua::Error::runtime(format!(
                         "Circular require detected involving '{norm}'"
                     )));
                 }
-                st.loading_stack.push(norm.clone());
-            }
+                (
+                    st.scripts_root.clone(),
+                    st.vfs.clone(),
+                    st.scripts_dir_rel.clone(),
+                )
+            };
 
-            // Resolve disk file first, then inline registry
-            let source_res = if let Some(src) = read_script_file(&root, &norm) {
-                Ok(src)
+            // Resolve VFS first (shipping/project), then disk file, then inline registry
+            let source_res: mlua::Result<(String, bool)> = if let Some(pair) = vfs
+                .as_ref()
+                .and_then(|v| read_script_from_vfs_with_kind(v.as_ref(), &scripts_dir_rel, &norm))
+            {
+                Ok(pair)
+            } else if let Some(pair) = read_script_file_with_kind(&root, &norm) {
+                Ok(pair)
             } else if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {
                 reg.borrow()
                     .inline_modules
                     .get(&norm)
                     .cloned()
+                    .map(|src| (src, false))
                     .ok_or_else(|| {
                         mlua::Error::runtime(format!("Luau module '{norm}' not found"))
                     })
@@ -2535,19 +4227,25 @@ fn install_safe_require(lua: &Lua, scripts_root: &Path) -> Result<(), String> {
                 )))
             };
 
-            let eval_res = source_res
-                .and_then(|src| lua.load(&src).set_name(format!("@{norm}")).eval::<Value>());
-
-            // Always pop loading_stack (even on error!) and cache on success
-            if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {
-                let mut st = reg.borrow_mut();
-                st.loading_stack.pop();
-                if let Ok(ref val) = eval_res {
-                    if let Ok(key) = lua.create_registry_value(val.clone()) {
-                        st.require_cache.insert(norm, key);
+            let eval_res = match source_res {
+                Ok((src, is_dir_init)) => {
+                    if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {
+                        reg.borrow_mut().loading_stack.push((norm.clone(), is_dir_init));
                     }
+                    let r = lua.load(&src).set_name(format!("@{norm}")).eval::<Value>();
+                    if let Some(reg) = lua.app_data_ref::<RefCell<RequireState>>() {
+                        let mut st = reg.borrow_mut();
+                        st.loading_stack.pop();
+                        if let Ok(ref val) = r {
+                            if let Ok(key) = lua.create_registry_value(val.clone()) {
+                                st.require_cache.insert(norm, key);
+                            }
+                        }
+                    }
+                    r
                 }
-            }
+                Err(e) => Err(e),
+            };
             eval_res
         })
         .map_err(|e| e.to_string())?;
@@ -2555,6 +4253,52 @@ fn install_safe_require(lua: &Lua, scripts_root: &Path) -> Result<(), String> {
     lua.globals()
         .set("require", req_fn)
         .map_err(|e| e.to_string())
+}
+
+fn resolve_require_module_name(raw: &str, caller: Option<(&str, bool)>) -> Result<String, String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    if trimmed.starts_with("./") || trimmed.starts_with("../") {
+        let mut base_parts: Vec<String> = caller
+            .map(|(c, is_dir_init)| {
+                let mut segs: Vec<String> = c.split('/').map(|s| s.to_string()).collect();
+                if !is_dir_init && !segs.is_empty() {
+                    segs.pop();
+                }
+                segs
+            })
+            .unwrap_or_default();
+        let lower = trimmed.to_ascii_lowercase();
+        let stripped = if lower.ends_with(".luau") {
+            &trimmed[..trimmed.len() - 5]
+        } else if lower.ends_with(".lua") {
+            &trimmed[..trimmed.len() - 4]
+        } else {
+            &trimmed
+        };
+        for seg in stripped.split('/') {
+            match seg {
+                "" | "." => {}
+                ".." => {
+                    if base_parts.pop().is_none() {
+                        return Err(format!(
+                            "Relative require escapes scripts root: '{raw}'"
+                        ));
+                    }
+                }
+                other => {
+                    if other.contains(':') || other.contains('\0') {
+                        return Err(format!("Invalid script module segment: '{raw}'"));
+                    }
+                    base_parts.push(other.to_string());
+                }
+            }
+        }
+        if base_parts.is_empty() {
+            return Err(format!("Invalid relative script module path: '{raw}'"));
+        }
+        return Ok(base_parts.join("/"));
+    }
+    normalize_module_name(raw)
 }
 
 /// Normalize & validate a Luau module name, rejecting null bytes, path traversal (`..`),
@@ -2601,14 +4345,52 @@ pub fn normalize_module_name(raw: &str) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+fn read_script_from_vfs(vfs: &dyn Vfs, scripts_dir_rel: &str, norm_name: &str) -> Option<String> {
+    read_script_from_vfs_with_kind(vfs, scripts_dir_rel, norm_name).map(|(s, _)| s)
+}
+
+fn read_script_from_vfs_with_kind(
+    vfs: &dyn Vfs,
+    scripts_dir_rel: &str,
+    norm_name: &str,
+) -> Option<(String, bool)> {
+    let prefix = scripts_dir_rel.trim_matches('/');
+    let candidates = [
+        (format!("{prefix}/{norm_name}.luau"), false),
+        (format!("{prefix}/{norm_name}.lua"), false),
+        (format!("{prefix}/{norm_name}/init.luau"), true),
+        (format!("{prefix}/{norm_name}/init.lua"), true),
+        (format!("{norm_name}.luau"), false),
+        (format!("{norm_name}/init.luau"), true),
+    ];
+    for (uri, is_dir_init) in candidates {
+        if vfs.exists_res(&uri) {
+            if let Ok(src) = vfs.read_res_string(&uri) {
+                return Some((src, is_dir_init));
+            }
+        }
+    }
+    None
+}
+
 fn read_script_file(root: &Path, norm_name: &str) -> Option<String> {
+    read_script_file_with_kind(root, norm_name).map(|(s, _)| s)
+}
+
+fn read_script_file_with_kind(root: &Path, norm_name: &str) -> Option<(String, bool)> {
     let canon_root = std::fs::canonicalize(root).ok()?;
-    for ext in ["luau", "lua"] {
-        let candidate = root.join(format!("{norm_name}.{ext}"));
+    for (candidate, is_dir_init) in [
+        (root.join(format!("{norm_name}.luau")), false),
+        (root.join(format!("{norm_name}.lua")), false),
+        (root.join(norm_name).join("init.luau"), true),
+        (root.join(norm_name).join("init.lua"), true),
+    ] {
         if candidate.is_file() {
             let canon_file = std::fs::canonicalize(&candidate).ok()?;
             if canon_file.starts_with(&canon_root) {
-                return std::fs::read_to_string(&canon_file).ok();
+                return std::fs::read_to_string(&canon_file)
+                    .ok()
+                    .map(|s| (s, is_dir_init));
             }
         }
     }
@@ -2624,7 +4406,7 @@ fn stamp_world_terrain_crater_cpu(
     radius: f32,
     depth: f32,
 ) -> bool {
-    use engine_ecs::components::{GlobalTransform, TerrainComp};
+    use engine_ecs::components::GlobalTransform;
     use glam::{Mat4, Vec3};
 
     let mut best: Option<(EntityId, f32, f32, Mat4)> = None;
@@ -2684,6 +4466,7 @@ mod terrain_bridge_tests {
 
     #[test]
     fn luau_terrain_api_queries_and_emits_crater_and_trail() {
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
         let mut tc = TerrainComp::new(TerrainGenConfig {
             grid_x: 17,
@@ -2698,20 +4481,28 @@ mod terrain_bridge_tests {
         tc.flow_overrides.insert(8 * 17 + 8, [1.5, -0.5]);
         tc.ensure_grid();
 
-        world.spawn_blueprint(EntityBlueprint {
-            name: "Valley".into(),
-            terrain: Some(tc),
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "CraterAgent".into(),
-            script: Some(ScriptComp {
-                script_path: "inline/terrain_test".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+        engine_scene::plugins::ensure_builtin_components_registered();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Valley".into(),
+                ..Default::default()
+            }
+            .with_comp("terrain", &tc),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CraterAgent".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/terrain_test".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
         world.rebuild_children_and_transforms();
 
         let mut rt = LuauRuntime::new("scripts").expect("rt");
@@ -2754,6 +4545,7 @@ mod terrain_bridge_tests {
 
     #[test]
     fn luau_terrain_crater_visible_same_tick_on_tick_and_sibling_script_and_nan_noops() {
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
         let mut tc = TerrainComp::new(TerrainGenConfig {
             grid_x: 17,
@@ -2767,29 +4559,42 @@ mod terrain_bridge_tests {
         });
         tc.ensure_grid();
 
-        world.spawn_blueprint(EntityBlueprint {
-            name: "Flat".into(),
-            terrain: Some(tc),
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "CraterMaker".into(),
-            script: Some(ScriptComp {
-                script_path: "inline/crater_maker".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "Observer".into(),
-            script: Some(ScriptComp {
-                script_path: "inline/crater_observer".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+        engine_scene::plugins::ensure_builtin_components_registered();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Flat".into(),
+                ..Default::default()
+            }
+            .with_comp("terrain", &tc),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CraterMaker".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/crater_maker".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Observer".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/crater_observer".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
         world.rebuild_children_and_transforms();
 
         let mut rt = LuauRuntime::new("scripts").expect("rt");
@@ -2840,51 +4645,72 @@ mod terrain_bridge_tests {
     fn luau_living_world_chem_destruct_pcg_bridge_same_tick_and_nan_guards() {
         use engine_chemistry::{EnvironmentFieldComp, EnvironmentFieldConfig};
         use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
-        use engine_ecs::components::{PcgWorldComp, ScriptComp, Transform};
+        use engine_ecs::components::{ScriptComp, Transform};
         use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
-        use engine_pcg::PcgWorldRecipe;
+        use engine_pcg::{PcgWorldComp, PcgWorldRecipe};
 
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "PcgRoot".into(),
-            pcg_world: Some(PcgWorldComp {
-                recipe: PcgWorldRecipe::living_valley_default(),
-                ..PcgWorldComp::default()
-            }),
-            ..EntityBlueprint::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "ChemField".into(),
-            environment_field: Some(EnvironmentFieldComp::new(EnvironmentFieldConfig {
-                grid_x: 16,
-                grid_z: 16,
-                cell_size: 1.0,
-                ..Default::default()
-            })),
-            ..EntityBlueprint::default()
-        });
-        let tower_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Watchtower".into(),
-            transform: Transform::default(),
-            destructible_voxel: Some(DestructibleVoxelComp::new(
-                VoxelRecipe::Watchtower {
-                    width: 8,
-                    height: 12,
-                    depth: 8,
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PcgRoot".into(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "pcg_world",
+                &PcgWorldComp {
+                    recipe: PcgWorldRecipe::living_valley_default(),
+                    ..PcgWorldComp::default()
                 },
-                0.25,
-            )),
-            ..EntityBlueprint::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "Caster".into(),
-            script: Some(ScriptComp {
-                script_path: "inline/living_world_caster".into(),
-                enabled: true,
-                params: Default::default(),
-            }),
-            ..EntityBlueprint::default()
-        });
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ChemField".into(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "environment_field",
+                &EnvironmentFieldComp::new(EnvironmentFieldConfig {
+                    grid_x: 16,
+                    grid_z: 16,
+                    cell_size: 1.0,
+                    ..Default::default()
+                }),
+            ),
+        );
+        let tower_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Watchtower".into(),
+                transform: Transform::default(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "destructible_voxel",
+                &DestructibleVoxelComp::new(
+                    VoxelRecipe::Watchtower {
+                        width: 8,
+                        height: 12,
+                        depth: 8,
+                    },
+                    0.25,
+                ),
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Caster".into(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/living_world_caster".into(),
+                    enabled: true,
+                    params: Default::default(),
+                },
+            ),
+        );
         world.rebuild_children_and_transforms();
 
         let mut rt = LuauRuntime::new("scripts").expect("rt");
@@ -2933,37 +4759,46 @@ mod terrain_bridge_tests {
 
     #[test]
     fn luau_gameplay_trigger_callbacks_and_char_nav_api() {
-        use engine_ecs::components::{
-            CharacterControllerComp, NavAgentComp, ScriptComp, Transform, TriggerVolumeComp,
-        };
+        use engine_ecs::components::{ScriptComp, Transform};
         use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
-        use engine_gameplay::{NavGoal, TriggerEvent, TriggerEventKind};
+        use engine_gameplay::{
+            CharacterControllerComp, NavAgentComp, NavGoal, TriggerEvent, TriggerEventKind,
+            TriggerVolumeComp,
+        };
 
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
-        let hero_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Hero".into(),
-            transform: Transform {
-                pos: [0.0, 0.0, 0.0],
-                ..Default::default()
-            },
-            character_controller: Some(CharacterControllerComp::default()),
-            nav_agent: Some(NavAgentComp::default()),
-            ..EntityBlueprint::default()
-        });
-        let trig_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Zone".into(),
-            transform: Transform {
-                pos: [0.0, 0.0, 0.0],
-                ..Default::default()
-            },
-            trigger_volume: Some(TriggerVolumeComp::default()),
-            script: Some(ScriptComp {
-                script_path: "inline/trig_zone".into(),
-                enabled: true,
-                params: Default::default(),
-            }),
-            ..EntityBlueprint::default()
-        });
+        let hero_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..EntityBlueprint::default()
+            }
+            .with_comp("character_controller", &CharacterControllerComp::default())
+            .with_comp("nav_agent", &NavAgentComp::default()),
+        );
+        let trig_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Zone".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..EntityBlueprint::default()
+            }
+            .with_comp("trigger_volume", &TriggerVolumeComp::default())
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/trig_zone".into(),
+                    enabled: true,
+                    params: Default::default(),
+                },
+            ),
+        );
         world.rebuild_children_and_transforms();
 
         let mut rt = LuauRuntime::new("scripts").expect("rt");

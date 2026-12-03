@@ -1,14 +1,14 @@
 use crate::scene_doc::{collect_world_solids, resolve_entity_local_asset};
 use engine_assets::asset_server::AssetServer;
-use engine_ecs::components::{
-    DestructibleVoxelComp, EntityId, GlobalTransform, Name, SplatAssetRefComp, SpriteExtrudeComp,
-    TerrainComp,
-};
+use engine_destruct::DestructibleVoxelComp;
+use engine_ecs::components::{EntityId, GlobalTransform, Name, SplatAssetRefComp};
 use engine_ecs::world::GameWorld;
 use engine_splat::sdf::{
     CsgOp, eval_shape_with_modifiers, smooth_intersect, smooth_min, smooth_sub, world_to_local,
 };
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint, unpack_normal_anim};
+use engine_terrain::TerrainComp;
 use glam::{Mat4, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -648,11 +648,14 @@ pub fn query_splats_aabb_instanced(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_doc::builtin_world_by_name;
+    use crate::ink_studio::import_scene_script;
+    use engine_splat::baker::preset_floating_island;
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 
     #[test]
     fn raycast_hits_floating_island_center() {
-        let world = builtin_world_by_name("floating_island").unwrap();
+        crate::plugins::ensure_builtin_components_registered();
+        let world = import_scene_script(&preset_floating_island());
         let hit = raycast_world_sdf(&world, Vec3::new(0.0, 6.0, 0.0), Vec3::NEG_Y, 20.0);
         assert!(hit.hit);
         assert!(hit.entity_id.is_some());
@@ -660,10 +663,11 @@ mod tests {
 
     #[test]
     fn parented_sdf_solid_raycasts_at_world_global_transform() {
-        use engine_ecs::components::{PixelMaterialComp, ProceduralSdfComp, Transform};
+        use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, SceneMeta};
         use engine_splat::sdf::SdfShape;
 
+        crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
         let parent = world.spawn_blueprint(EntityBlueprint {
             name: "Mount".into(),
@@ -673,30 +677,37 @@ mod tests {
             },
             ..Default::default()
         });
-        let child = world.spawn_blueprint(EntityBlueprint {
-            name: "MountedOrb".into(),
-            transform: Transform {
-                pos: [0.0, 2.0, 0.0],
+        let child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "MountedOrb".into(),
+                transform: Transform {
+                    pos: [0.0, 2.0, 0.0],
+                    ..Default::default()
+                },
+                parent: Some(parent),
                 ..Default::default()
-            },
-            parent: Some(parent),
-            sdf: Some(ProceduralSdfComp {
-                shape: SdfShape::Sphere { radius: 0.5 },
-                ..Default::default()
-            }),
-            material: Some(PixelMaterialComp {
-                color: [255, 255, 255],
-                outline_group_id: 7,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.5 },
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [255, 255, 255],
+                    outline_group_id: 7,
+                    ..Default::default()
+                },
+            ),
+        );
 
         let hit = raycast_world_sdf(&world, Vec3::new(5.0, 5.0, 0.0), Vec3::NEG_Y, 10.0);
         assert!(hit.hit, "Ray at parent+child world pos (5,2,0) must hit");
         assert_eq!(hit.entity_id, Some(child));
 
-        // Disabling parent cascades and removes child from both SDF raycast and baked world
         world
             .patch_entity(
                 parent,
@@ -714,42 +725,51 @@ mod tests {
 
     #[test]
     fn eval_world_sdf_respects_finite_terrain_xz_bounds() {
-        use engine_ecs::components::{ProceduralSdfComp, Transform};
+        use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, SceneMeta};
         use engine_splat::sdf::SdfShape;
         use engine_terrain::{TerrainComp, TerrainGenConfig};
 
+        crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
-        // Finite 4m x 4m terrain centered at origin (x,z in [-2, 2])
-        world.spawn_blueprint(EntityBlueprint {
-            name: "PatchTerrain".into(),
-            terrain: Some(TerrainComp::new(TerrainGenConfig {
-                grid_x: 17,
-                grid_z: 17,
-                chunk_size: 16,
-                cell_size: 0.25,
-                amplitude: 0.0,
-                terrace_steps: None,
-                water_level: None,
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "PatchTerrain".into(),
                 ..Default::default()
-            })),
-            ..Default::default()
-        });
-        let sphere_id = world.spawn_blueprint(EntityBlueprint {
-            name: "FarSphere".into(),
-            transform: Transform {
-                pos: [12.0, 0.0, 0.0],
+            }
+            .with_comp(
+                "terrain",
+                &TerrainComp::new(TerrainGenConfig {
+                    grid_x: 17,
+                    grid_z: 17,
+                    chunk_size: 16,
+                    cell_size: 0.25,
+                    amplitude: 0.0,
+                    terrace_steps: None,
+                    water_level: None,
+                    ..Default::default()
+                }),
+            ),
+        );
+        let sphere_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "FarSphere".into(),
+                transform: Transform {
+                    pos: [12.0, 0.0, 0.0],
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            sdf: Some(ProceduralSdfComp {
-                shape: SdfShape::Sphere { radius: 0.5 },
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.5 },
+                    ..Default::default()
+                },
+            ),
+        );
         world.rebuild_children_and_transforms();
 
-        // Far outside terrain at (10, 0, 0): terrain is ~8m away, FarSphere is 1.5m away!
         let ev = eval_world_sdf(&world, Vec3::new(10.0, 0.0, 0.0));
         assert_eq!(
             ev.nearest_entity_id,

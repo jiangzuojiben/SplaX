@@ -1,0 +1,454 @@
+use engine_core::render_settings::RenderSettings;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::Path;
+
+pub const PROJECT_MANIFEST_FILENAME: &str = "claw.project.ron";
+pub const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
+pub const ENGINE_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+
+fn default_schema_version() -> u32 {
+    PROJECT_MANIFEST_SCHEMA_VERSION
+}
+fn default_engine_version() -> String {
+    format!("^{ENGINE_VERSION_STR}")
+}
+fn default_project_name() -> String {
+    "UntitledCodeClawGame".to_string()
+}
+fn default_startup_scene() -> String {
+    "res://scenes/main.ron".to_string()
+}
+fn default_window_w() -> u32 {
+    1280
+}
+fn default_window_h() -> u32 {
+    720
+}
+fn default_true() -> bool {
+    true
+}
+fn default_memory_limit_mb() -> u32 {
+    64
+}
+fn default_audio_backend() -> String {
+    "auto".to_string()
+}
+
+/// Standalone `claw-player` window configuration loaded from `claw.project.ron`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct WindowConfig {
+    #[serde(default = "default_project_name")]
+    pub title: String,
+    #[serde(default = "default_window_w")]
+    pub width: u32,
+    #[serde(default = "default_window_h")]
+    pub height: u32,
+    #[serde(default = "default_true")]
+    pub resizable: bool,
+    #[serde(default)]
+    pub fullscreen: bool,
+    #[serde(default)]
+    pub icon: Option<String>,
+}
+
+impl Default for WindowConfig {
+    fn default() -> Self {
+        Self {
+            title: default_project_name(),
+            width: default_window_w(),
+            height: default_window_h(),
+            resizable: true,
+            fullscreen: false,
+            icon: None,
+        }
+    }
+}
+
+/// Standard project subdirectory layout relative to the project root (`res://`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectPaths {
+    #[serde(default = "default_scenes_dir")]
+    pub scenes: String,
+    #[serde(default = "default_scripts_dir")]
+    pub scripts: String,
+    #[serde(default = "default_assets_dir")]
+    pub assets: String,
+    #[serde(default = "default_prefabs_dir")]
+    pub prefabs: String,
+    #[serde(default = "default_palettes_dir")]
+    pub palettes: String,
+    #[serde(default = "default_audio_dir")]
+    pub audio: String,
+    #[serde(default = "default_plugins_dir")]
+    pub plugins: String,
+}
+
+fn default_scenes_dir() -> String {
+    "scenes".to_string()
+}
+fn default_scripts_dir() -> String {
+    "scripts".to_string()
+}
+fn default_assets_dir() -> String {
+    "assets".to_string()
+}
+fn default_prefabs_dir() -> String {
+    "prefabs".to_string()
+}
+fn default_palettes_dir() -> String {
+    "palettes".to_string()
+}
+fn default_audio_dir() -> String {
+    "audio".to_string()
+}
+fn default_plugins_dir() -> String {
+    "plugins".to_string()
+}
+
+impl Default for ProjectPaths {
+    fn default() -> Self {
+        Self {
+            scenes: default_scenes_dir(),
+            scripts: default_scripts_dir(),
+            assets: default_assets_dir(),
+            prefabs: default_prefabs_dir(),
+            palettes: default_palettes_dir(),
+            audio: default_audio_dir(),
+            plugins: default_plugins_dir(),
+        }
+    }
+}
+
+/// Data-driven Input Action Map (replaces hardcoded WASD/Space/Shift in Rust).
+/// Maps logical action names (e.g. `"move_forward"`, `"jump"`, `"interact"`, `"attack"`) to key/mouse tokens.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct InputActionMap {
+    #[serde(default)]
+    pub actions: BTreeMap<String, Vec<String>>,
+}
+
+impl Default for InputActionMap {
+    fn default() -> Self {
+        let mut actions = BTreeMap::new();
+        actions.insert(
+            "move_forward".into(),
+            vec!["w".into(), "up".into(), "arrowup".into()],
+        );
+        actions.insert(
+            "move_back".into(),
+            vec!["s".into(), "down".into(), "arrowdown".into()],
+        );
+        actions.insert(
+            "move_left".into(),
+            vec!["a".into(), "left".into(), "arrowleft".into()],
+        );
+        actions.insert(
+            "move_right".into(),
+            vec!["d".into(), "right".into(), "arrowright".into()],
+        );
+        actions.insert("jump".into(), vec!["space".into()]);
+        actions.insert(
+            "sprint".into(),
+            vec!["shift".into(), "shiftleft".into(), "shiftright".into()],
+        );
+        actions.insert("interact".into(), vec!["e".into()]);
+        actions.insert("primary_fire".into(), vec!["mouse_left".into()]);
+        actions.insert("secondary_fire".into(), vec!["mouse_right".into()]);
+        actions.insert("pause".into(), vec!["escape".into()]);
+        Self { actions }
+    }
+}
+
+impl InputActionMap {
+    pub fn keys_for(&self, action: &str) -> &[String] {
+        self.actions.get(action).map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    pub fn is_any_active(&self, action: &str, active_keys: &std::collections::HashSet<String>) -> bool {
+        self.keys_for(action)
+            .iter()
+            .any(|k| active_keys.contains(k.as_str()) || active_keys.contains(&k.to_ascii_lowercase()))
+    }
+}
+
+/// Data-driven GameplayCue -> Audio/Wwise event route (replaces hardcoded `dispatch_gameplay_cue_audio` rules).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct AudioCueRoute {
+    /// Exact tag or case-insensitive prefix/substring match (e.g. `"Cue.Footstep"`, `"Cue.Combat.Fireball"`).
+    pub cue_pattern: String,
+    /// Target Wwise / Native Audio event to post (e.g. `"Play_Footstep"`, `"Play_Fireball"`).
+    pub event_name: String,
+    /// Optional Wwise Switch group to populate from surface material probe (e.g. `"Surface"`).
+    #[serde(default)]
+    pub surface_switch_group: Option<String>,
+}
+
+/// Data-driven RTPC modulation binding for Native Wwise emulation (replaces hardcoded `PlayerSpeed`/`FireIntensity`/`MasterVolume`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RtpcBindingDef {
+    pub rtpc_name: String,
+    /// Target bus name (when `property == "bus_volume_db"`) or event substring filter.
+    pub target: String,
+    /// Property to modulate: `"bus_volume_db"` | `"event_pitch"` | `"event_volume_db"`.
+    pub property: String,
+    #[serde(default)]
+    pub in_min: f32,
+    #[serde(default = "default_one")]
+    pub in_max: f32,
+    #[serde(default)]
+    pub out_min: f32,
+    #[serde(default = "default_one")]
+    pub out_max: f32,
+}
+
+fn default_one() -> f32 {
+    1.0
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectAudioConfig {
+    #[serde(default = "default_audio_backend")]
+    pub backend: String,
+    #[serde(default)]
+    pub soundbanks_root: String,
+    #[serde(default)]
+    pub manifest_path: Option<String>,
+    #[serde(default)]
+    pub cue_routing: Vec<AudioCueRoute>,
+    #[serde(default)]
+    pub rtpc_bindings: Vec<RtpcBindingDef>,
+}
+
+impl Default for ProjectAudioConfig {
+    fn default() -> Self {
+        Self {
+            backend: default_audio_backend(),
+            soundbanks_root: "res://audio/GeneratedSoundBanks".to_string(),
+            manifest_path: None,
+            cue_routing: Vec::new(),
+            rtpc_bindings: Vec::new(),
+        }
+    }
+}
+
+/// Luau scripting, Godot-style Autoload singletons & sandbox security configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectScriptConfig {
+    /// Global Autoload singleton script module paths (persist across `ctx.scene.load()`).
+    #[serde(default)]
+    pub autoloads: Vec<String>,
+    /// Global GameplayCue handler module paths (replaces hardcoded `"cues/combat_cues"`).
+    #[serde(default)]
+    pub cue_handlers: Vec<String>,
+    /// Strict Luau VM memory cap in MiB (prevents OOM crashes in closed-source host).
+    #[serde(default = "default_memory_limit_mb")]
+    pub memory_limit_mb: u32,
+    /// Deterministic PRNG seed for `math.randomseed()` on every Play reset (`None` = default 0xC0DEC1A0).
+    #[serde(default)]
+    pub deterministic_seed: Option<u64>,
+    /// Optional `.luaurc`-style require aliases (e.g. `"@game" -> "scripts"`).
+    #[serde(default)]
+    pub require_aliases: BTreeMap<String, String>,
+}
+
+impl Default for ProjectScriptConfig {
+    fn default() -> Self {
+        Self {
+            autoloads: Vec::new(),
+            cue_handlers: Vec::new(),
+            memory_limit_mb: default_memory_limit_mb(),
+            deterministic_seed: Some(0xC0DE_C1A0),
+            require_aliases: BTreeMap::new(),
+        }
+    }
+}
+
+/// Configurable engine-to-GAS/Chemistry/Anim conventions (zero hardcoded RPG strings in Rust!).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct GameplayConventions {
+    #[serde(default = "default_move_speed_attr")]
+    pub kcc_speed_attribute: String,
+    #[serde(default = "default_immobile_tags")]
+    pub kcc_immobile_tags: Vec<String>,
+    #[serde(default = "default_anim_speed")]
+    pub anim_param_speed: String,
+    #[serde(default = "default_anim_grounded")]
+    pub anim_param_grounded: String,
+    #[serde(default = "default_anim_vertical_vel")]
+    pub anim_param_vertical_vel: String,
+    #[serde(default = "default_anim_moving")]
+    pub anim_param_moving: String,
+    #[serde(default = "default_true")]
+    pub chemistry_auto_gas_tags: bool,
+    #[serde(default = "default_true")]
+    pub anim_notify_auto_terrain_trails: bool,
+}
+
+fn default_move_speed_attr() -> String {
+    "MoveSpeed".to_string()
+}
+fn default_immobile_tags() -> Vec<String> {
+    vec![
+        "State.Debuff.Stun".to_string(),
+        "State.Movement.Rooted".to_string(),
+        "State.Debuff.Frozen".to_string(),
+        "State.Frozen".to_string(),
+    ]
+}
+fn default_anim_speed() -> String {
+    "Speed".to_string()
+}
+fn default_anim_grounded() -> String {
+    "Grounded".to_string()
+}
+fn default_anim_vertical_vel() -> String {
+    "VerticalVel".to_string()
+}
+fn default_anim_moving() -> String {
+    "Moving".to_string()
+}
+
+impl Default for GameplayConventions {
+    fn default() -> Self {
+        Self {
+            kcc_speed_attribute: default_move_speed_attr(),
+            kcc_immobile_tags: default_immobile_tags(),
+            anim_param_speed: default_anim_speed(),
+            anim_param_grounded: default_anim_grounded(),
+            anim_param_vertical_vel: default_anim_vertical_vel(),
+            anim_param_moving: default_anim_moving(),
+            chemistry_auto_gas_tags: true,
+            anim_notify_auto_terrain_trails: true,
+        }
+    }
+}
+
+/// Shipping runtime policy for `claw-player`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ShippingConfig {
+    /// Disable localhost IPC in shipping builds unless explicitly enabled (`--dev-ipc` overrides).
+    #[serde(default)]
+    pub ipc_enabled: bool,
+    /// Disable filesystem hot-reload polling in shipping builds.
+    #[serde(default)]
+    pub hot_reload: bool,
+    /// Disable editor free-orbit mouse camera hijack in `claw-player` (default `false` -> use game `CameraComp`!).
+    #[serde(default)]
+    pub free_orbit_camera: bool,
+}
+
+impl Default for ShippingConfig {
+    fn default() -> Self {
+        Self {
+            ipc_enabled: false,
+            hot_reload: false,
+            free_orbit_camera: false,
+        }
+    }
+}
+
+/// Canonical external game project manifest (`claw.project.ron`).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectManifest {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_engine_version")]
+    pub engine_version: String,
+    #[serde(default = "default_project_name")]
+    pub name: String,
+    #[serde(default = "default_startup_scene")]
+    pub startup_scene: String,
+    #[serde(default)]
+    pub window: WindowConfig,
+    #[serde(default)]
+    pub paths: ProjectPaths,
+    #[serde(default)]
+    pub input_actions: InputActionMap,
+    #[serde(default)]
+    pub audio: ProjectAudioConfig,
+    #[serde(default)]
+    pub scripts: ProjectScriptConfig,
+    #[serde(default)]
+    pub conventions: GameplayConventions,
+    #[serde(default)]
+    pub render_defaults: Option<RenderSettings>,
+    #[serde(default)]
+    pub shipping: ShippingConfig,
+}
+
+impl Default for ProjectManifest {
+    fn default() -> Self {
+        Self {
+            schema_version: PROJECT_MANIFEST_SCHEMA_VERSION,
+            engine_version: default_engine_version(),
+            name: default_project_name(),
+            startup_scene: default_startup_scene(),
+            window: WindowConfig::default(),
+            paths: ProjectPaths::default(),
+            input_actions: InputActionMap::default(),
+            audio: ProjectAudioConfig::default(),
+            scripts: ProjectScriptConfig::default(),
+            conventions: GameplayConventions::default(),
+            render_defaults: None,
+            shipping: ShippingConfig::default(),
+        }
+    }
+}
+
+impl ProjectManifest {
+    pub fn load_from_path(path: &Path) -> Result<Self, String> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|e| format!("Failed to read project manifest '{}': {e}", path.display()))?;
+        Self::from_str_auto(&text, path)
+    }
+
+    pub fn from_str_auto(text: &str, path_hint: &Path) -> Result<Self, String> {
+        let is_json = path_hint
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("json"))
+            .unwrap_or(false)
+            || text.trim_start().starts_with('{');
+        let mut manifest: Self = if is_json {
+            serde_json::from_str(text).map_err(|e| format!("Invalid JSON project manifest: {e}"))?
+        } else {
+            ron::from_str(text).map_err(|e| format!("Invalid RON project manifest: {e}"))?
+        };
+        manifest.sanitize();
+        Ok(manifest)
+    }
+
+    pub fn save_ron(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|e| format!("Failed to create dir '{}': {e}", parent.display()))?;
+            }
+        }
+        let pretty = ron::ser::PrettyConfig::new()
+            .depth_limit(6)
+            .separate_tuple_members(true)
+            .enumerate_arrays(false);
+        let text = ron::ser::to_string_pretty(self, pretty)
+            .map_err(|e| format!("Failed to serialize claw.project.ron: {e}"))?;
+        std::fs::write(path, text)
+            .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
+    }
+
+    pub fn sanitize(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = PROJECT_MANIFEST_SCHEMA_VERSION;
+        }
+        if self.name.trim().is_empty() {
+            self.name = default_project_name();
+        }
+        if self.window.title.trim().is_empty() {
+            self.window.title = self.name.clone();
+        }
+        self.window.width = self.window.width.clamp(320, 7680);
+        self.window.height = self.window.height.clamp(200, 4320);
+        self.scripts.memory_limit_mb = self.scripts.memory_limit_mb.clamp(8, 2048);
+    }
+}

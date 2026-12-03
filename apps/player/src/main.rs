@@ -1,23 +1,76 @@
 use engine_gpu::context::GpuContext;
 use engine_runtime::host::EngineHost;
 use engine_runtime::ipc::IpcServer;
+use engine_vfs::ProjectContext;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
-use winit::event::{ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
+use winit::event::{DeviceEvent, DeviceId, ElementState, KeyEvent, MouseButton, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{KeyCode, PhysicalKey};
-use winit::window::{Window, WindowId};
+use winit::window::{CursorGrabMode, Fullscreen, Window, WindowId};
 
 #[derive(Debug)]
 enum PlayerEvent {
     RpcWakeup,
 }
 
-/// Standalone zero-editor game runtime binary (`claw-player`).
-/// Starts immediately in Play mode, renders straight to the swapchain, and exposes live JSON-RPC IPC.
+#[derive(Clone, Debug, Default)]
+struct PlayerLaunchArgs {
+    explicit_project_or_pak: Option<PathBuf>,
+    explicit_scene: Option<PathBuf>,
+    dev_ipc: bool,
+    free_orbit_override: bool,
+}
+
+impl PlayerLaunchArgs {
+    fn parse() -> Self {
+        let mut out = Self::default();
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        let mut i = 0;
+        while i < args.len() {
+            match args[i].as_str() {
+                "--project" | "--pak" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.explicit_project_or_pak = Some(PathBuf::from(v));
+                        i += 1;
+                    }
+                }
+                "--scene" => {
+                    if let Some(v) = args.get(i + 1) {
+                        out.explicit_scene = Some(PathBuf::from(v));
+                        i += 1;
+                    }
+                }
+                "--dev-ipc" => out.dev_ipc = true,
+                "--free-orbit" => out.free_orbit_override = true,
+                other if !other.starts_with('-') => {
+                    let p = PathBuf::from(other);
+                    let is_pak = p
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("clawpak"))
+                        .unwrap_or(false);
+                    if is_pak || p.is_dir() {
+                        out.explicit_project_or_pak = Some(p);
+                    } else {
+                        out.explicit_scene = Some(p);
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        out
+    }
+}
+
+/// Standalone closed-source shipping runtime binary (`claw-player`).
+/// Zero `egui`, zero `engine-samples`, zero WAAPI HTTP client (`ureq`).
+/// Discovers `game.clawpak` / `claw.project.ron`, respects `WindowConfig` and `ShippingConfig`,
+/// defaults to game `CameraComp`, and enters Play mode immediately.
 struct PlayerState {
     window: Arc<Window>,
     gpu: GpuContext,
@@ -26,6 +79,8 @@ struct PlayerState {
     host: EngineHost,
     ipc: Option<IpcServer>,
     last_ipc_scene_name: String,
+    free_orbit_camera: bool,
+    cursor_locked: bool,
 
     lmb: bool,
     rmb: bool,
@@ -36,7 +91,8 @@ struct PlayerState {
 impl PlayerState {
     fn new(
         window: Arc<Window>,
-        initial_scene: Option<PathBuf>,
+        project: ProjectContext,
+        args: &PlayerLaunchArgs,
         proxy: EventLoopProxy<PlayerEvent>,
     ) -> Self {
         let size = window.inner_size();
@@ -44,21 +100,41 @@ impl PlayerState {
             GpuContext::new_windowed(window.clone(), size.width, size.height)
                 .expect("windowed GPU init");
 
-        let mut host = EngineHost::new(
+        let free_orbit_camera =
+            args.free_orbit_override || project.manifest.shipping.free_orbit_camera;
+        let ipc_enabled = args.dev_ipc || project.manifest.shipping.ipc_enabled;
+
+        let mut host = EngineHost::new_with_project(
             &gpu.device,
             &gpu.queue,
             surface_config.format,
             surface_config.width,
             surface_config.height,
-            initial_scene.as_deref(),
+            project,
+            args.explicit_scene.as_deref(),
         );
+        host.preview_game_camera = !free_orbit_camera;
         host.adopt_primary_camera();
         host.enter_play();
 
-        let wake = Arc::new(move || {
-            let _ = proxy.send_event(PlayerEvent::RpcWakeup);
-        });
-        let ipc = IpcServer::start("player", &host.state.world.meta.name, wake, true).ok();
+        let ipc = if ipc_enabled {
+            let wake = Arc::new(move || {
+                let _ = proxy.send_event(PlayerEvent::RpcWakeup);
+            });
+            IpcServer::start("player", &host.state.world.meta.name, wake, true)
+                .ok()
+                .map(|mut s| {
+                    s.set_project_root(
+                        host.project
+                            .vfs
+                            .project_root()
+                            .map(|p| p.display().to_string()),
+                    );
+                    s
+                })
+        } else {
+            None
+        };
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
@@ -69,6 +145,8 @@ impl PlayerState {
             host,
             ipc,
             last_ipc_scene_name,
+            free_orbit_camera,
+            cursor_locked: false,
             lmb: false,
             rmb: false,
             last_cursor: None,
@@ -100,6 +178,21 @@ impl PlayerState {
             self.surface_config.height,
         );
 
+        // Honor Luau `ctx.input.set_cursor_locked(bool)` on the native winit window
+        let want_locked = self.host.input.cursor_locked;
+        if want_locked != self.cursor_locked {
+            self.cursor_locked = want_locked;
+            self.window.set_cursor_visible(!want_locked);
+            if want_locked {
+                let _ = self
+                    .window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| self.window.set_cursor_grab(CursorGrabMode::Confined));
+            } else {
+                let _ = self.window.set_cursor_grab(CursorGrabMode::None);
+            }
+        }
+
         let output = match self.surface.get_current_texture() {
             Ok(f) => f,
             Err(wgpu::SurfaceError::Lost | wgpu::SurfaceError::Outdated) => {
@@ -120,7 +213,8 @@ impl PlayerState {
 }
 
 struct PlayerApp {
-    initial_scene: Option<PathBuf>,
+    args: PlayerLaunchArgs,
+    project: Option<ProjectContext>,
     proxy: EventLoopProxy<PlayerEvent>,
     state: Option<PlayerState>,
 }
@@ -130,13 +224,38 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
         if self.state.is_some() {
             return;
         }
-        let attrs = Window::default_attributes()
-            .with_title("CodeClaw Player — Standalone Runtime")
-            .with_inner_size(PhysicalSize::new(1280, 720));
+        let project = self.project.take().unwrap_or_else(|| {
+            ProjectContext::discover(
+                self.args
+                    .explicit_project_or_pak
+                    .as_deref()
+                    .or(self.args.explicit_scene.as_deref()),
+            )
+            .unwrap_or_else(|e| {
+                log::warn!("Project discovery fallback: {e}");
+                ProjectContext::open_dir(std::path::Path::new(".")).expect("cwd project")
+            })
+        });
+        let win_cfg = &project.manifest.window;
+        let mut attrs = Window::default_attributes()
+            .with_title(if win_cfg.title.trim().is_empty() {
+                "CodeClaw Player".to_string()
+            } else {
+                win_cfg.title.clone()
+            })
+            .with_inner_size(PhysicalSize::new(
+                win_cfg.width.max(320),
+                win_cfg.height.max(240),
+            ))
+            .with_resizable(win_cfg.resizable);
+        if win_cfg.fullscreen {
+            attrs = attrs.with_fullscreen(Some(Fullscreen::Borderless(None)));
+        }
         let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
         self.state = Some(PlayerState::new(
             window,
-            self.initial_scene.clone(),
+            project,
+            &self.args,
             self.proxy.clone(),
         ));
     }
@@ -166,22 +285,49 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
             WindowEvent::MouseInput { state, button, .. } => {
                 let p = state == ElementState::Pressed;
                 match button {
-                    MouseButton::Left => st.lmb = p,
-                    MouseButton::Right => st.rmb = p,
+                    MouseButton::Left => {
+                        st.lmb = p;
+                        if p {
+                            st.host.input.press_key("mouse_left");
+                        } else {
+                            st.host.input.release_key("mouse_left");
+                        }
+                    }
+                    MouseButton::Right => {
+                        st.rmb = p;
+                        if p {
+                            st.host.input.press_key("mouse_right");
+                        } else {
+                            st.host.input.release_key("mouse_right");
+                        }
+                    }
+                    MouseButton::Middle => {
+                        if p {
+                            st.host.input.press_key("mouse_middle");
+                        } else {
+                            st.host.input.release_key("mouse_middle");
+                        }
+                    }
                     _ => {}
                 }
             }
             WindowEvent::CursorMoved { position, .. } => {
-                if let Some((lx, ly)) = st.last_cursor {
-                    let dx = (position.x - lx) as f32;
-                    let dy = (position.y - ly) as f32;
-                    if st.lmb {
-                        st.host.state.camera.orbit(dx, dy);
-                    } else if st.rmb {
-                        st.host
-                            .state
-                            .camera
-                            .pan(dx, dy, st.surface_config.height.max(1) as f32);
+                st.host
+                    .input
+                    .set_mouse_pos(position.x as f32, position.y as f32);
+                if st.free_orbit_camera {
+                    if let Some((lx, ly)) = st.last_cursor {
+                        let dx = (position.x - lx) as f32;
+                        let dy = (position.y - ly) as f32;
+                        if st.lmb {
+                            st.host.state.camera.orbit(dx, dy);
+                        } else if st.rmb {
+                            st.host.state.camera.pan(
+                                dx,
+                                dy,
+                                st.surface_config.height.max(1) as f32,
+                            );
+                        }
                     }
                 }
                 st.last_cursor = Some((position.x, position.y));
@@ -191,7 +337,10 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                     MouseScrollDelta::LineDelta(_, y) => y,
                     MouseScrollDelta::PixelDelta(p) => p.y as f32 * 0.02,
                 };
-                st.host.state.camera.zoom(s);
+                st.host.input.add_mouse_wheel(s);
+                if st.free_orbit_camera {
+                    st.host.state.camera.zoom(s);
+                }
             }
             WindowEvent::Focused(false) => {
                 st.lmb = false;
@@ -199,12 +348,13 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                 st.host.input.clear_all();
             }
             WindowEvent::KeyboardInput {
-                event: KeyEvent {
-                    physical_key,
-                    state,
-                    repeat,
-                    ..
-                },
+                event:
+                    KeyEvent {
+                        physical_key,
+                        state,
+                        repeat,
+                        ..
+                    },
                 ..
             } => {
                 if let Some(k) = physical_key_name(physical_key) {
@@ -220,6 +370,21 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
         }
     }
 
+    fn device_event(
+        &mut self,
+        _event_loop: &ActiveEventLoop,
+        _device_id: DeviceId,
+        event: DeviceEvent,
+    ) {
+        if let DeviceEvent::MouseMotion { delta: (dx, dy) } = event {
+            if let Some(st) = self.state.as_mut() {
+                if st.cursor_locked {
+                    st.host.input.add_mouse_delta(dx as f32, dy as f32);
+                }
+            }
+        }
+    }
+
     fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
         if let Some(ref st) = self.state {
             st.window.request_redraw();
@@ -229,14 +394,21 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
 
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-    let initial_scene = std::env::args().nth(1).map(PathBuf::from);
+    let args = PlayerLaunchArgs::parse();
+    let project = ProjectContext::discover(
+        args.explicit_project_or_pak
+            .as_deref()
+            .or(args.explicit_scene.as_deref()),
+    )
+    .ok();
     let event_loop = EventLoop::<PlayerEvent>::with_user_event()
         .build()
         .expect("EventLoop");
     event_loop.set_control_flow(ControlFlow::Poll);
     let proxy = event_loop.create_proxy();
     let mut app = PlayerApp {
-        initial_scene,
+        args,
+        project,
         proxy,
         state: None,
     };

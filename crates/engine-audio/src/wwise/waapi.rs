@@ -1,7 +1,5 @@
-use std::time::Duration;
-
 /// Lightweight HTTP JSON-RPC client for Audiokinetic Wwise Authoring API (WAAPI, default `http://127.0.0.1:8080/waapi`).
-/// Uses workspace's existing `ureq` with strict short timeouts so it never stalls Studio or CLI.
+/// Uses workspace's optional `ureq` behind the `waapi` Cargo feature so shipping `claw-player` binaries stay lean (zero HTTP client).
 pub struct WaapiClient {
     pub endpoint: String,
     pub timeout_ms: u64,
@@ -25,12 +23,14 @@ impl WaapiClient {
     }
 
     /// Call any WAAPI URI (e.g. `"ak.wwise.core.getInfo"`, `"ak.wwise.core.object.get"`).
+    #[cfg(feature = "waapi")]
     pub fn call(
         &self,
         uri: &str,
         args: serde_json::Value,
         options: serde_json::Value,
     ) -> Result<serde_json::Value, String> {
+        use std::time::Duration;
         let payload = serde_json::json!({
             "uri": uri,
             "args": args,
@@ -46,6 +46,18 @@ impl WaapiClient {
             .map_err(|e| format!("WAAPI request to '{}' ({uri}) failed: {e}", self.endpoint))?;
         resp.into_json::<serde_json::Value>()
             .map_err(|e| format!("Failed to parse WAAPI JSON response: {e}"))
+    }
+
+    #[cfg(not(feature = "waapi"))]
+    pub fn call(
+        &self,
+        uri: &str,
+        _args: serde_json::Value,
+        _options: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        Err(format!(
+            "WAAPI HTTP client ('{uri}') is disabled in this build (compile with `engine-audio/waapi` feature)"
+        ))
     }
 
     /// Query basic Wwise Authoring version & session info (`ak.wwise.core.getInfo`).

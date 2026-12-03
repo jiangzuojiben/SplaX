@@ -1,40 +1,139 @@
 use crate::command::{EngineCommand, EngineQuery};
+use engine_anim::{AnimPlayerComp, SkeletonComp};
+use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
 use engine_core::render_settings::RenderSettings;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::MpmBodyComp;
+use engine_ecs::registry::global_component_registry;
+use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
+use engine_gas::AbilitySystemComp;
 use engine_pcg::PcgWorldRecipe;
 use engine_scene::scene_doc::SceneDoc;
+use engine_splat::paint::SplatPaintLayerComp;
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_ui::UiCanvasComp;
+use engine_vfs::ProjectManifest;
 use schemars::schema_for;
 
-/// Dump machine-readable JSON Schema for agent self-discovery (`claw schema dump`).
-pub fn dump_schema(target: &str) -> serde_json::Value {
-    match target.to_ascii_lowercase().as_str() {
+/// Canonical list of supported `claw schema dump <target>` names.
+pub const SCHEMA_TARGETS: &[&str] = &[
+    "all",
+    "commands",
+    "queries",
+    "scene",
+    "blueprint",
+    "patch",
+    "components",
+    "settings",
+    "camera",
+    "project",
+    "ui",
+    "audio",
+    "gameplay",
+    "gas",
+    "anim",
+    "mpm",
+    "terrain",
+    "pcg",
+    "chemistry",
+    "destruct",
+    "paint",
+    "sprite",
+];
+
+/// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
+pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let v = match target.to_ascii_lowercase().as_str() {
         "commands" | "command" => serde_json::to_value(schema_for!(EngineCommand)).unwrap(),
         "queries" | "query" => serde_json::to_value(schema_for!(EngineQuery)).unwrap(),
         "scene" => serde_json::to_value(schema_for!(SceneDoc)).unwrap(),
-        "settings" | "style" => serde_json::to_value(schema_for!(RenderSettings)).unwrap(),
+        "blueprint" | "entity" => serde_json::to_value(schema_for!(EntityBlueprint)).unwrap(),
+        "patch" => serde_json::to_value(schema_for!(EntityPatch)).unwrap(),
+        "components" => {
+            let reg = global_component_registry();
+            let items: Vec<serde_json::Value> = reg
+                .iter()
+                .map(|c| {
+                    serde_json::json!({
+                        "type_id": c.meta().type_id,
+                        "display_name": c.meta().display_name,
+                        "category": c.meta().category,
+                        "schema": c.json_schema(),
+                    })
+                })
+                .collect();
+            serde_json::json!({ "component_count": items.len(), "components": items })
+        }
+        "settings" | "style" | "render_settings" => {
+            serde_json::to_value(schema_for!(RenderSettings)).unwrap()
+        }
         "camera" => serde_json::to_value(schema_for!(OrbitCamera)).unwrap(),
+        "project" | "manifest" => serde_json::to_value(schema_for!(ProjectManifest)).unwrap(),
+        "ui" | "hud" => serde_json::to_value(schema_for!(UiCanvasComp)).unwrap(),
+        "audio" => serde_json::json!({
+            "audio_listener": schema_for!(AudioListenerComp),
+            "audio_source": schema_for!(AudioSourceComp),
+            "audio_room": schema_for!(AudioRoomComp),
+            "audio_bank": schema_for!(AudioBankComp),
+        }),
+        "gameplay" | "kcc" | "nav" | "trigger" => serde_json::json!({
+            "character_controller": schema_for!(CharacterControllerComp),
+            "trigger_volume": schema_for!(TriggerVolumeComp),
+            "nav_grid": schema_for!(NavGridComp),
+            "nav_agent": schema_for!(NavAgentComp),
+        }),
+        "gas" | "abilities" => serde_json::to_value(schema_for!(AbilitySystemComp)).unwrap(),
+        "anim" | "skeleton" => serde_json::json!({
+            "skeleton": schema_for!(SkeletonComp),
+            "anim_player": schema_for!(AnimPlayerComp),
+        }),
         "mpm" | "physics" => serde_json::to_value(schema_for!(MpmBodyComp)).unwrap(),
         "terrain" => serde_json::to_value(schema_for!(TerrainComp)).unwrap(),
         "pcg" => serde_json::to_value(schema_for!(PcgWorldRecipe)).unwrap(),
         "chemistry" | "chem" => serde_json::to_value(schema_for!(EnvironmentFieldComp)).unwrap(),
         "destruct" | "voxel" => serde_json::to_value(schema_for!(DestructibleVoxelComp)).unwrap(),
-        _ => serde_json::json!({
+        "paint" => serde_json::to_value(schema_for!(SplatPaintLayerComp)).unwrap(),
+        "sprite" => serde_json::to_value(schema_for!(SpriteExtrudeComp)).unwrap(),
+        "all" => serde_json::json!({
             "commands": schema_for!(EngineCommand),
             "queries": schema_for!(EngineQuery),
             "scene": schema_for!(SceneDoc),
+            "blueprint": schema_for!(EntityBlueprint),
+            "patch": schema_for!(EntityPatch),
             "settings": schema_for!(RenderSettings),
             "camera": schema_for!(OrbitCamera),
+            "project": schema_for!(ProjectManifest),
+            "ui_canvas": schema_for!(UiCanvasComp),
+            "audio_source": schema_for!(AudioSourceComp),
+            "character_controller": schema_for!(CharacterControllerComp),
+            "ability_system": schema_for!(AbilitySystemComp),
+            "anim_player": schema_for!(AnimPlayerComp),
             "mpm_body": schema_for!(MpmBodyComp),
             "terrain": schema_for!(TerrainComp),
             "pcg": schema_for!(PcgWorldRecipe),
             "chemistry": schema_for!(EnvironmentFieldComp),
             "destruct": schema_for!(DestructibleVoxelComp),
+            "splat_paint_layer": schema_for!(SplatPaintLayerComp),
+            "sprite_extrude": schema_for!(SpriteExtrudeComp),
         }),
-    }
+        other => {
+            return Err(format!(
+                "Unknown schema target '{other}'. Valid targets: {}",
+                SCHEMA_TARGETS.join(", ")
+            ));
+        }
+    };
+    Ok(v)
+}
+
+/// Dump machine-readable JSON Schema for agent self-discovery (`claw schema dump`).
+pub fn dump_schema(target: &str) -> serde_json::Value {
+    try_dump_schema(target).unwrap_or_else(|_| try_dump_schema("all").unwrap())
 }
 
 #[cfg(test)]
@@ -42,13 +141,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn schema_dump_produces_valid_json_objects() {
-        for target in [
-            "commands", "queries", "scene", "settings", "camera", "mpm", "terrain", "pcg",
-            "chemistry", "destruct", "all",
-        ] {
-            let v = dump_schema(target);
+    fn schema_dump_produces_valid_json_objects_and_rejects_unknown() {
+        for target in SCHEMA_TARGETS {
+            let v = try_dump_schema(target).expect(target);
             assert!(v.is_object(), "schema for {target} should be object");
         }
+        assert!(try_dump_schema("nonexistent_xyz").is_err());
     }
 }

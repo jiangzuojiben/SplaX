@@ -1,9 +1,9 @@
 use engine_audio::{
-    ActiveBackendKind, AudioBackendKind, AudioBusTelemetry, AudioTelemetrySnapshot,
+    ActiveBackendKind, AudioBackendKind, AudioBankComp, AudioBusTelemetry, AudioTelemetrySnapshot,
     CODECLAW_WWISE_ABI_VERSION, SILENCE_DB, WwiseDynamicBridge, WwiseManifest,
 };
 use engine_command::command::EngineCommand;
-use engine_ecs::components::{AudioBankComp, EntityId};
+use engine_ecs::components::EntityId;
 use engine_ecs::world::EntityPatch;
 use engine_runtime::host::EngineHost;
 
@@ -210,10 +210,8 @@ pub fn draw_audio_mixer_panel(
                                                 commands_out.push((
                                                     EngineCommand::PatchEntity {
                                                         id: bid,
-                                                        patch: EntityPatch {
-                                                            audio_bank: Some(Some(bank)),
-                                                            ..Default::default()
-                                                        },
+                                                        patch: EntityPatch::default()
+                                                            .with_set("audio_bank", &bank),
                                                     },
                                                     None,
                                                 ));

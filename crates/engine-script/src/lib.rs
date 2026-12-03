@@ -1,26 +1,35 @@
 pub mod commands;
 pub mod gas_bridge;
 pub mod reloader;
+pub mod sdk_bridge;
+pub mod stubs;
 pub mod tasks;
 pub mod vm;
 
 pub use commands::{
-    ScriptAudioAction, ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput,
+    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptLogEntry,
+    ScriptLogLevel, ScriptPaintAction, ScriptSceneAction, ScriptStepOutput,
 };
 pub use reloader::ScriptHotReloader;
+pub use stubs::{generate_luau_type_stubs, generate_luaurc_json};
 pub use tasks::{RunningAbilityTask, TaskWaitCondition};
-pub use vm::{LuauRuntime, normalize_module_name};
+pub use vm::{LuauRuntime, ScriptRuntimeSnapshot, normalize_module_name};
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use engine_ecs::components::{AbilitySystemComp, ScriptComp, ScriptValue, Transform};
+    use engine_ecs::components::{ScriptComp, ScriptValue, Transform};
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_gas::{
-        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayEvent,
-        GameplayTag, ModifierMagnitude, ModifierOp,
+        AbilityDef, AbilitySystemComp, DurationPolicy, GameplayEffectDef, GameplayEffectModifier,
+        GameplayEvent, GameplayTag, ModifierMagnitude, ModifierOp,
     };
     use std::collections::{BTreeMap, HashSet};
+
+    fn test_world() -> GameWorld {
+        engine_scene::plugins::ensure_builtin_components_registered();
+        GameWorld::new(SceneMeta::default())
+    }
 
     #[test]
     fn luau_sandbox_blocks_unsafe_globals_and_interrupt_catches_infinite_loop() {
@@ -53,25 +62,35 @@ mod tests {
         assert!(normalize_module_name("../secret").is_err());
         assert!(normalize_module_name("C:/Windows/win.ini").is_err());
 
-        let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "SafeActor".into(),
-            script: Some(ScriptComp {
-                script_path: "test/sandbox_probe".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "RunawayActor".into(),
-            script: Some(ScriptComp {
-                script_path: "test/infinite_loop".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+        let mut world = test_world();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "SafeActor".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "test/sandbox_probe".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "RunawayActor".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "test/infinite_loop".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
 
         let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.0, &HashSet::new(), &HashSet::new());
         assert!(out.logs.iter().any(|l| l.message == "sandbox_ok"));
@@ -150,24 +169,32 @@ mod tests {
             }),
             ..Default::default()
         });
-        let hero = world.spawn_blueprint(EntityBlueprint {
-            name: "Hero".into(),
-            transform: Transform {
-                pos: [0.0, 0.5, 0.0],
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let hero = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                transform: Transform {
+                    pos: [0.0, 0.5, 0.0],
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ability_system: Some(hero_asc),
-            ..Default::default()
-        });
-        let dummy = world.spawn_blueprint(EntityBlueprint {
-            name: "Dummy".into(),
-            transform: Transform {
-                pos: [1.5, 0.5, 0.0],
+            }
+            .with_comp("ability_system", &hero_asc),
+        );
+        let dummy = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Dummy".into(),
+                transform: Transform {
+                    pos: [1.5, 0.5, 0.0],
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "ability_system",
+                &AbilitySystemComp::combat_starter(100.0, 0.0, 0.0),
+            ),
+        );
 
         // Activate -> yields on wait_delay(0.25), Mana NOT yet spent, Channeling tag IS active!
         let (_, _) = rt
@@ -234,7 +261,7 @@ mod tests {
             "#,
         );
 
-        let mut world = GameWorld::new(SceneMeta::default());
+        let mut world = test_world();
         let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
         asc.grant_ability(AbilityDef {
             id: "Ability.Channel".into(),
@@ -243,11 +270,13 @@ mod tests {
             activation_blocked_tags: vec![GameplayTag::new("State.Debuff.Stun")],
             ..Default::default()
         });
-        let hero = world.spawn_blueprint(EntityBlueprint {
-            name: "Caster".into(),
-            ability_system: Some(asc),
-            ..Default::default()
-        });
+        let hero = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Caster".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &asc),
+        );
 
         rt.try_activate_ability(&mut world, hero, "Ability.Channel", None, 0.0)
             .expect("activate");
@@ -305,30 +334,37 @@ mod tests {
             "#,
         );
 
-        let mut world = GameWorld::new(SceneMeta::default());
+        let mut world = test_world();
         let mut hero_asc = AbilitySystemComp::combat_starter(100.0, 50.0, 40.0);
         hero_asc.grant_ability(AbilityDef {
             id: "Ability.Combo".into(),
             script_module: Some("abilities/combo_wait".into()),
             ..Default::default()
         });
-        let hero = world.spawn_blueprint(EntityBlueprint {
-            name: "Hero".into(),
-            ability_system: Some(hero_asc),
-            script: Some(ScriptComp {
-                script_path: "behaviors/mover".into(),
-                enabled: true,
-                params: BTreeMap::from([("speed".into(), ScriptValue::Number(2.0))]),
-            }),
-            ..Default::default()
-        });
+        let hero = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &hero_asc)
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/mover".into(),
+                    enabled: true,
+                    params: BTreeMap::from([("speed".into(), ScriptValue::Number(2.0))]),
+                },
+            ),
+        );
         let mut boss_asc = AbilitySystemComp::combat_starter(200.0, 0.0, 0.0);
         boss_asc.attributes.set_base("Armor", 100.0); // 50% mitigation!
-        let boss = world.spawn_blueprint(EntityBlueprint {
-            name: "Boss".into(),
-            ability_system: Some(boss_asc),
-            ..Default::default()
-        });
+        let boss = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Boss".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &boss_asc),
+        );
 
         // 1. Custom ExecutionCalculation: AttackPower=40 * Scale=2.0 = 80, Armor=100 -> -40 HP (200 -> 160)
         let ge = GameplayEffectDef {
@@ -403,16 +439,21 @@ mod tests {
         assert!(rt.check_syntax("local x: number = 1 return x", "ok").is_ok());
         assert!(rt.check_syntax("function broken(", "bad").is_err());
 
-        let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "Ticker".into(),
-            script: Some(ScriptComp {
-                script_path: "behaviors/ticker".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+        let mut world = test_world();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Ticker".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/ticker".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
 
         let out1 = rt.step_tick(&mut world, 0.016, 0.0, &HashSet::new(), &HashSet::new());
         assert!(out1.logs.iter().any(|l| l.message == "v1:6"));
@@ -488,7 +529,7 @@ mod tests {
             "#,
         );
 
-        let mut world = GameWorld::new(SceneMeta::default());
+        let mut world = test_world();
         let make_asc = || {
             let mut asc = AbilitySystemComp::combat_starter(100.0, 50.0, 10.0);
             asc.grant_ability(AbilityDef {
@@ -500,16 +541,20 @@ mod tests {
             });
             asc
         };
-        let ent_a = world.spawn_blueprint(EntityBlueprint {
-            name: "ActorA".into(),
-            ability_system: Some(make_asc()),
-            ..Default::default()
-        });
-        let ent_b = world.spawn_blueprint(EntityBlueprint {
-            name: "ActorB".into(),
-            ability_system: Some(make_asc()),
-            ..Default::default()
-        });
+        let ent_a = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ActorA".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &make_asc()),
+        );
+        let ent_b = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ActorB".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &make_asc()),
+        );
 
         // Both actors get handle=1 on their own ASC!
         let (h_a, _) = rt
@@ -576,16 +621,21 @@ mod tests {
             return M
             "#,
         );
-        let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "AudioHero".into(),
-            script: Some(ScriptComp {
-                script_path: "behaviors/audio_tester".into(),
-                enabled: true,
-                params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+        let mut world = test_world();
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "AudioHero".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/audio_tester".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
         let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.0, &HashSet::new(), &HashSet::new());
         assert!(
             out.logs
@@ -617,11 +667,13 @@ mod tests {
             script_module: Some("abilities/audio_coro".into()),
             ..Default::default()
         });
-        let caster = world.spawn_blueprint(EntityBlueprint {
-            name: "AudioCaster".into(),
-            ability_system: Some(asc),
-            ..Default::default()
-        });
+        let caster = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "AudioCaster".into(),
+                ..Default::default()
+            }
+            .with_comp("ability_system", &asc),
+        );
         rt.try_activate_ability(&mut world, caster, "Ability.AudioCoro", None, 0.0)
             .unwrap();
         let out2 = rt.step_tick(&mut world, 0.10, 0.10, &HashSet::new(), &HashSet::new());
@@ -639,5 +691,157 @@ mod tests {
             "Coroutine on_end lost audio telemetry: {:?}",
             out2.logs
         );
+    }
+
+    #[test]
+    fn phase2_godot_lifecycle_autoloads_timers_bus_ui_storage_and_numeric_audio_id() {
+        use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
+        use engine_vfs::DirVfs;
+        use std::sync::Arc;
+
+        let tmp = std::env::temp_dir().join("codeclaw_phase2_sdk_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("data")).unwrap();
+        std::fs::write(tmp.join("data/items.json"), r#"{"potion":{"heal":35}}"#).unwrap();
+
+        let vfs: Arc<dyn engine_vfs::Vfs> = Arc::new(DirVfs::new(tmp.clone(), tmp.join("user")));
+        let mut rt = LuauRuntime::new(tmp.join("scripts")).expect("LuauRuntime");
+        rt.set_vfs(Some(vfs), "scripts");
+        rt.set_autoload_modules(&["autoloads/game_mgr".to_string()]);
+
+        rt.register_inline_module(
+            "autoloads/game_mgr",
+            r#"
+            local M = {}
+            function M.on_ready(ctx, self)
+                self.transitions = 0
+                ctx.game_state.score = 100
+                ctx.bus.on("score.add", function(payload, c)
+                    c.game_state.score = (c.game_state.score or 0) + (payload.amount or 0)
+                end)
+                ctx.log("autoload_ready")
+            end
+            function M.on_scene_changing(ctx, self, next_uri)
+                self.transitions = (self.transitions or 0) + 1
+                ctx.log("scene_changing:" .. tostring(next_uri))
+            end
+            function M.on_scene_loaded(ctx, self, uri)
+                ctx.log("scene_loaded:" .. tostring(uri) .. "|score=" .. tostring(ctx.game_state.score) .. "|t=" .. tostring(self.transitions))
+            end
+            return M
+            "#,
+        );
+        rt.register_inline_module(
+            "behaviors/hero_stub",
+            r#"
+            local M = {}
+            function M.on_enter_tree(ctx, self)
+                self.stage = "entered"
+            end
+            function M.on_ready(ctx, self)
+                self.stage = self.stage .. "+ready"
+                local items = ctx.data.load_json("res://data/items.json")
+                local heal = items and items.potion and items.potion.heal or 0
+                ctx.storage.save_json("slot1.json", { hp = 80 + heal })
+                local loaded = ctx.storage.load_json("slot1.json")
+                ctx.ui.set_text("score_lbl", "HP:" .. tostring(loaded.hp))
+                ctx.ui.set_progress("hp_bar", 0.65)
+                local pid = ctx.audio.post_event("Play_HeroReady", ctx.owner)
+                assert(type(pid) == "number" and pid >= 1, "post_event must return numeric PlayingId")
+                ctx.bus.emit("score.add", { amount = 50 })
+                ctx.timer.after(0.05, function(c)
+                    c.log("timer_fired:" .. tostring(c.game_state.score))
+                end)
+                ctx.log("hero_ready:" .. self.stage .. "|pid=" .. tostring(pid))
+            end
+            function M.on_physics_tick(ctx, self, dt)
+                self.ticks = (self.ticks or 0) + 1
+            end
+            function M.on_input(ctx, self, ev)
+                ctx.log("input:" .. ev.kind .. ":" .. ev.key)
+                return true
+            end
+            function M.on_exit_tree(ctx, self)
+                ctx.log("hero_exit:" .. tostring(self.ticks))
+            end
+            return M
+            "#,
+        );
+
+        let mut world = test_world();
+        let mut canvas = UiCanvasComp::default();
+        canvas
+            .root
+            .children
+            .push(UiNode::label("score_lbl", "INIT", UiAnchor::TopLeft, [8.0, 8.0]));
+        canvas.root.children.push(UiNode::progress_bar(
+            "hp_bar",
+            UiAnchor::TopLeft,
+            [8.0, 32.0],
+            [120.0, 14.0],
+            1.0,
+            [60, 220, 120, 255],
+        ));
+        let canvas_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hud".into(),
+                ..Default::default()
+            }
+            .with_comp("ui_canvas", &canvas),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Hero".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "behaviors/hero_stub".into(),
+                    enabled: true,
+                    params: BTreeMap::new(),
+                },
+            ),
+        );
+
+        let mut just_p = HashSet::new();
+        just_p.insert("e".to_string());
+        let out1 = rt.step_tick(&mut world, 0.03, 0.03, &just_p, &just_p);
+        assert!(out1.logs.iter().any(|l| l.message == "autoload_ready"));
+        assert!(out1.logs.iter().any(|l| l.message == "hero_ready:entered+ready|pid=1"));
+        assert!(out1.logs.iter().any(|l| l.message == "input:key_down:e"));
+        assert!(out1.ui_changed);
+        let ce = world.hecs_entity(canvas_id).unwrap();
+        let uc = world.ecs.get::<&UiCanvasComp>(ce).unwrap();
+        assert_eq!(uc.find("score_lbl").unwrap().text, "HP:115");
+        assert!((uc.find("hp_bar").unwrap().value - 0.65).abs() < 1e-4);
+        drop(uc);
+
+        let out2 = rt.step_tick(&mut world, 0.06, 0.09, &HashSet::new(), &HashSet::new());
+        assert!(out2.logs.iter().any(|l| l.message == "timer_fired:150"));
+
+        let out_ch = rt.notify_scene_changing(&mut world, "res://scenes/level2.ron", 0.07);
+        assert!(out_ch.logs.iter().any(|l| l.message == "scene_changing:res://scenes/level2.ron"));
+        let out_exit = rt.notify_play_stop(&mut world, 0.07);
+        assert!(out_exit.logs.iter().any(|l| l.message.starts_with("hero_exit:")));
+        rt.reset_for_scene_transition();
+        let out_ld = rt.notify_scene_loaded(&mut world, "res://scenes/level2.ron", 0.07);
+        assert!(
+            out_ld
+                .logs
+                .iter()
+                .any(|l| l.message == "scene_loaded:res://scenes/level2.ron|score=150|t=1"),
+            "Autoload & game_state must survive scene transition! logs={:?}",
+            out_ld.logs
+        );
+
+        let d_luau = generate_luau_type_stubs();
+        assert!(d_luau.contains("export type EntityBehavior"));
+        assert!(d_luau.contains("export type AutoloadSingleton"));
+        assert!(d_luau.contains("world_to_screen"));
+        let luaurc = generate_luaurc_json("scripts", &BTreeMap::new());
+        assert!(luaurc.contains("codeclaw"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

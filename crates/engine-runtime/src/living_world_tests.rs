@@ -1,8 +1,10 @@
 use crate::host::EngineHost;
 use engine_command::command::{CommandSource, EngineCommand, EngineQuery};
-use engine_ecs::components::{AbilitySystemComp, GlobalTransform};
+use engine_ecs::components::GlobalTransform;
+use engine_gas::AbilitySystemComp;
 use engine_gpu::context::GpuContext;
-use engine_scene::scene_doc::{SceneDoc, builtin_world_by_name};
+use engine_samples::builtin_world_by_name;
+use engine_scene::scene_doc::SceneDoc;
 use engine_script::{LuauRuntime, ScriptLogLevel};
 use std::path::PathBuf;
 
@@ -58,6 +60,7 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
         200,
         None,
     );
+    host.install_test_samples();
     host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("LuauRuntime scripts dir");
     let scripts_root = workspace_scripts_root();
     host.scripts = LuauRuntime::new(&scripts_root).expect("workspace scripts root");
@@ -382,19 +385,17 @@ fn living_world_chain_lightning_dry_vs_wet_damage_parity() {
         200,
         None,
     );
+    host.install_test_samples();
     host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("LuauRuntime scripts dir");
 
     let mut world = GameWorld::new(SceneMeta::default());
-    world.spawn_blueprint(EntityBlueprint {
-        name: "DryChemField".into(),
-        environment_field: Some(EnvironmentFieldComp::new(EnvironmentFieldConfig {
+    world.spawn_blueprint(EntityBlueprint { name: "DryChemField".into(),
+..EntityBlueprint::default() }.with_comp("environment_field", &(EnvironmentFieldComp::new(EnvironmentFieldConfig {
             grid_x: 16,
             grid_z: 16,
             cell_size: 1.0,
             ..Default::default()
-        })),
-        ..EntityBlueprint::default()
-    });
+        }))));
     let mut caster_asc = AbilitySystemComp::default();
     caster_asc.attributes.define("Health", 200.0, None);
     caster_asc.grant_ability(AbilityDef {
@@ -404,26 +405,20 @@ fn living_world_chain_lightning_dry_vs_wet_damage_parity() {
         ability_tags: vec![GameplayTag::new("Ability.Elemental.ChainLightning")],
         ..Default::default()
     });
-    let caster_id = world.spawn_blueprint(EntityBlueprint {
-        name: "DryCaster".into(),
-        transform: Transform {
+    let caster_id = world.spawn_blueprint(EntityBlueprint { name: "DryCaster".into(),
+transform: Transform {
             pos: [0.0, 0.0, 0.0],
             ..Transform::default()
         },
-        ability_system: Some(caster_asc),
-        ..EntityBlueprint::default()
-    });
+..EntityBlueprint::default() }.with_comp("ability_system", &(caster_asc)));
     let mut dry_target_asc = AbilitySystemComp::default();
     dry_target_asc.attributes.define("Health", 100.0, None);
-    let target_id = world.spawn_blueprint(EntityBlueprint {
-        name: "DryDummy".into(),
-        transform: Transform {
+    let target_id = world.spawn_blueprint(EntityBlueprint { name: "DryDummy".into(),
+transform: Transform {
             pos: [2.0, 0.0, 0.0],
             ..Transform::default()
         },
-        ability_system: Some(dry_target_asc),
-        ..EntityBlueprint::default()
-    });
+..EntityBlueprint::default() }.with_comp("ability_system", &(dry_target_asc)));
     world.rebuild_children_and_transforms();
 
     host.state.world = world;
@@ -496,6 +491,7 @@ fn living_world_capture_visual_showcase_pngs() {
             600,
             None,
         );
+        host.install_test_samples();
         host.scripts = LuauRuntime::new(workspace_scripts_root()).expect("scripts");
         host.execute_command(
             &gpu.device,

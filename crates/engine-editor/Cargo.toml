@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-vfs.workspace = true
+engine-ui.workspace = true
 engine-splat.workspace = true
 engine-gas.workspace = true
 engine-anim.workspace = true
@@ -13,9 +15,10 @@ engine-pcg.workspace = true
 engine-chemistry.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
-engine-audio.workspace = true
+engine-audio = { workspace = true, features = ["waapi"] }
 engine-ecs.workspace = true
 engine-scene.workspace = true
+engine-samples.workspace = true
 engine-assets.workspace = true
 engine-command.workspace = true
 engine-script.workspace = true
@@ -29,4 +32,6 @@ egui.workspace = true
 egui-wgpu.workspace = true
 egui_dock.workspace = true
 rfd.workspace = true
+ron.workspace = true
+serde_json.workspace = true
 log.workspace = true

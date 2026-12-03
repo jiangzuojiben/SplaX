@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/engine-core",
+    "crates/engine-vfs",
     "crates/engine-splat",
     "crates/engine-terrain",
     "crates/engine-pcg",
@@ -11,8 +12,10 @@ members = [
     "crates/engine-destruct",
     "crates/engine-gameplay",
     "crates/engine-audio",
+    "crates/engine-ui",
     "crates/engine-ecs",
     "crates/engine-scene",
+    "crates/engine-samples",
     "crates/engine-assets",
     "crates/engine-command",
     "crates/engine-script",
@@ -76,6 +79,7 @@ mlua = { version = "0.10", features = ["luau", "serialize"] }
 
 # Internal workspace crates
 engine-core = { path = "crates/engine-core" }
+engine-vfs = { path = "crates/engine-vfs" }
 engine-splat = { path = "crates/engine-splat" }
 engine-terrain = { path = "crates/engine-terrain" }
 engine-pcg = { path = "crates/engine-pcg" }
@@ -85,8 +89,10 @@ engine-gas = { path = "crates/engine-gas" }
 engine-destruct = { path = "crates/engine-destruct" }
 engine-gameplay = { path = "crates/engine-gameplay" }
 engine-audio = { path = "crates/engine-audio" }
+engine-ui = { path = "crates/engine-ui" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
+engine-samples = { path = "crates/engine-samples" }
 engine-assets = { path = "crates/engine-assets" }
 engine-command = { path = "crates/engine-command" }
 engine-script = { path = "crates/engine-script" }

@@ -5,6 +5,8 @@ edition.workspace = true
 
 [dependencies]
 engine-core.workspace = true
+engine-vfs.workspace = true
+engine-splat.workspace = true
 engine-gas.workspace = true
 engine-anim.workspace = true
 engine-terrain.workspace = true
@@ -13,8 +15,13 @@ engine-chemistry.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
 engine-audio.workspace = true
+engine-ui.workspace = true
 engine-ecs.workspace = true
 glam.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+ron.workspace = true
 mlua.workspace = true
+
+[dev-dependencies]
+engine-scene.workspace = true

@@ -1,23 +1,25 @@
+use crate::blueprint::{SampleBlueprint, spawn_sample};
 use engine_anim::{
-    AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimState, AnimStateMachine,
-    AnimTransition, BoneDef, BoneTrack, CompareOp, Easing, Keyframe, SkeletonRig,
-    TransitionCondition,
+    AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimPlayerComp, AnimState,
+    AnimStateMachine, AnimTransition, BoneDef, BoneTrack, CompareOp, Easing, Keyframe,
+    SkeletonComp, SkeletonRig, TransitionCondition,
 };
 use engine_audio::{
-    AttenuationModel, AudioBackendKind, AudioReverbPreset, AudioRoomShape, AudioStreamSource,
-    SynthPreset,
+    AttenuationModel, AudioBackendKind, AudioBankComp, AudioListenerComp, AudioReverbPreset,
+    AudioRoomComp, AudioRoomShape, AudioSourceComp, AudioStreamSource, SynthPreset,
 };
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::FootprintShape;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    AnimPlayerComp, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp, CameraComp,
-    CharacterControllerComp, DirectionalLightComp, PixelMaterialComp, PointLightComp,
-    ProceduralSdfComp, ScriptComp, SkeletonComp, SkyLightComp, Transform, TriggerVolumeComp,
+    CameraComp, DirectionalLightComp, PointLightComp, ScriptComp, SkyLightComp, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
-use engine_gameplay::{CharacterControlMode, TriggerShape};
+use engine_ecs::world::{GameWorld, SceneMeta};
+use engine_gameplay::{
+    CharacterControlMode, CharacterControllerComp, TriggerShape, TriggerVolumeComp,
+};
 use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use std::collections::BTreeMap;
 
 fn build_listener_hero_anim() -> (SkeletonComp, AnimPlayerComp) {
@@ -163,6 +165,7 @@ fn build_listener_hero_anim() -> (SkeletonComp, AnimPlayerComp) {
 /// - `GateSensorTrigger` (pure Luau) that opens `CrystalGate` & its acoustic Portal on step-in
 /// - `SceneAudioBank` (`AudioBankComp` with 6-bus Godot DAG layout + Wwise EventMap + `Main.bnk`)
 pub fn preset_audio_showcase() -> GameWorld {
+    engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
         name: "CodeClaw Audio & Wwise Spatial Acoustic Showcase".to_string(),
         default_res: 0.11,
@@ -171,7 +174,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 1. Unified Courtyard & Cathedral Stone Floor (top at y = 0.0, X in [-5.2, 5.2], Z in [-4.0, 4.0])
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CourtyardFloor".into(),
         tags: vec!["static".into(), "floor".into()],
         transform: Transform {
@@ -201,7 +204,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CathedralFloor".into(),
         tags: vec!["static".into(), "floor".into()],
         transform: Transform {
@@ -268,7 +271,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     .into_iter()
     .enumerate()
     {
-        world.spawn_blueprint(EntityBlueprint {
+        spawn_sample(&mut world, SampleBlueprint {
             name: name.into(),
             tags: vec!["static".into(), "wall".into(), "acoustic_occluder".into()],
             transform: Transform {
@@ -301,7 +304,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     }
 
     // 3. Acoustic Portal Door: CrystalGate (blocks raycast + keeps CathedralAudioRoom portal closed until opened!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CrystalGate".into(),
         tags: vec!["static".into(), "gate".into(), "acoustic_portal_door".into()],
         transform: Transform {
@@ -333,7 +336,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 4. Destructible Brick Acoustic Wall (`BrickSoundWall` separating ListenerHero from `CourtyardCampfire`!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "BrickSoundWall".into(),
         tags: vec!["destructible".into(), "acoustic_occluder".into()],
         transform: Transform {
@@ -363,7 +366,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 5. Cathedral Acoustic Room & Spatial Portal (`AudioRoomComp`)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CathedralAudioRoom".into(),
         tags: vec!["audio".into(), "room".into()],
         transform: Transform {
@@ -393,7 +396,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 6. 3D Audio Source #1: SacredFountain inside Cathedral Hall (`Play_Fountain_Loop` -> bright spectrum!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "SacredFountain".into(),
         tags: vec!["audio".into(), "trigger_marker".into()],
         transform: Transform {
@@ -445,7 +448,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 7. 3D Audio Source #2: CathedralBell (golden harmonic bell inside Cathedral Hall)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CathedralBell".into(),
         tags: vec!["audio".into(), "trigger_marker".into()],
         transform: Transform {
@@ -490,7 +493,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 8. 3D Audio Source #3: CourtyardCampfire (behind BrickSoundWall -> cleared when wall is blasted!)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CourtyardCampfire".into(),
         tags: vec!["audio".into(), "trigger_marker".into()],
         transform: Transform {
@@ -535,7 +538,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 9. GateSensorTrigger (pure Luau: opens CrystalGate + acoustic Portal + posts Play_GateOpen!)
-    let sensor_id = world.spawn_blueprint(EntityBlueprint {
+    let sensor_id = spawn_sample(&mut world, SampleBlueprint {
         name: "GateSensorTrigger".into(),
         tags: vec!["trigger".into(), "sensor".into()],
         transform: Transform {
@@ -557,7 +560,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "GateSensorPad".into(),
         tags: vec!["trigger_marker".into()],
         parent: Some(sensor_id),
@@ -591,7 +594,7 @@ pub fn preset_audio_showcase() -> GameWorld {
 
     // 10. Playable ListenerHero (KCC + AudioListenerComp + AnimPlayerComp with Footstep Notifies!)
     let (hero_skel, hero_anim) = build_listener_hero_anim();
-    let hero_id = world.spawn_blueprint(EntityBlueprint {
+    let hero_id = spawn_sample(&mut world, SampleBlueprint {
         name: "ListenerHero".into(),
         tags: vec!["player".into(), "character".into()],
         transform: Transform {
@@ -611,7 +614,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         anim_player: Some(hero_anim),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ListenerHeroBody".into(),
         tags: vec!["character_mesh".into()],
         parent: Some(hero_id),
@@ -642,7 +645,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "ListenerHeroHead".into(),
         tags: vec!["character_mesh".into()],
         parent: Some(hero_id),
@@ -672,7 +675,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 11. SceneAudioBank (Godot 6-bus DAG layout + Wwise SoundBank / EventMap Manager)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "SceneAudioBank".into(),
         tags: vec!["audio".into(), "bank".into()],
         audio_bank: Some(AudioBankComp {
@@ -683,7 +686,7 @@ pub fn preset_audio_showcase() -> GameWorld {
     });
 
     // 12. Lighting & Crisp Isometric Camera
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "StudioSun".into(),
         tags: vec!["light".into(), "sun".into()],
         transform: Transform {
@@ -698,7 +701,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "FountainCyanLight".into(),
         tags: vec!["light".into()],
         transform: Transform {
@@ -713,7 +716,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "CampfireWarmLight".into(),
         tags: vec!["light".into()],
         transform: Transform {
@@ -728,7 +731,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "AudioSkyLight".into(),
         tags: vec!["light".into(), "sky".into()],
         sky_light: Some(SkyLightComp {
@@ -740,7 +743,7 @@ pub fn preset_audio_showcase() -> GameWorld {
         }),
         ..Default::default()
     });
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "MainCamera".into(),
         tags: vec!["camera".into(), "main".into()],
         transform: Transform {
@@ -767,8 +770,8 @@ pub fn preset_audio_showcase() -> GameWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gameplay_preset::build_gameplay_collision_world;
-    use crate::scene_doc::SceneDoc;
+    use engine_scene::collision::build_gameplay_collision_world;
+    use engine_scene::scene_doc::SceneDoc;
 
     #[test]
     fn audio_showcase_ron_roundtrips_and_contains_acoustic_rooms_sources_and_occluders() {
@@ -785,3 +788,4 @@ mod tests {
         assert_eq!(cw.voxels.len(), 1, "BrickSoundWall destructible voxel collider");
     }
 }
+

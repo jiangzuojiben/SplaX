@@ -1,5 +1,5 @@
-pub mod audio_preset;
-pub mod gameplay_preset;
-pub mod living_world_preset;
+pub mod collision;
+pub mod ink_studio;
+pub mod plugins;
 pub mod scene_doc;
 pub mod spatial;

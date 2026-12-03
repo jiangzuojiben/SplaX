@@ -1,0 +1,1676 @@
+//! Phase 2 Complete Closed-Source Game SDK & Godot-Style Stub Luau Bindings.
+//! Augments `ctx` with:
+//! - `ctx.world` expansions (`spawn_prefab`, `spawn_entity`, `get/set_rot`, `get/set_scale`, `set_transform`,
+//!   `get_name`, `is_active`, `get/add/remove_tag`, `get_parent`, `get_children`, `set_parent`,
+//!   `get/set_custom`, `raycast`, `overlap_sphere`)
+//! - `ctx.input` expansions (`just_released`, `mouse_pos`, `mouse_delta`, `mouse_pressed`,
+//!   `mouse_just_pressed`, `mouse_wheel`, `set_cursor_locked`, `is_action_pressed`,
+//!   `action_just_pressed`, `action_axis`, `screen_to_world_ray`)
+//! - `ctx.camera` (`get_pos`, `set_pose`, `look_at`, `set_fov`, `set_active`, `shake`, `world_to_screen`)
+//! - `ctx.ui` (`set_text`, `set_visible`, `set_progress`, `set_color`, `create_node`, `remove_node`,
+//!   `was_clicked`, `inspect`)
+//! - `ctx.scene` (`load`, `reload`, `current`)
+//! - `ctx.storage` (`save_json`, `load_json`, `exists`, `delete`, `list` — sandboxed `user://` via VFS)
+//! - `ctx.data` (`load_json`, `load_ron` — sandboxed `res://` via VFS)
+//! - `ctx.game_state` (persistent table surviving `ctx.scene.load`) & `ctx.self_state` (per-entity state)
+//! - `ctx.bus` (`emit`, `on`, `off`) & `ctx.timer` (`after`, `every`, `cancel`)
+//! - `ctx.gas`, `ctx.anim`, `ctx.audio`, `ctx.paint`, `ctx.sprite`, `ctx.pcg`, `ctx.destruct` expansions.
+
+use crate::commands::{
+    ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptPaintAction, ScriptSceneAction,
+};
+use crate::gas_bridge::{FrameBridge, finite_f32, parse_rgb, parse_vec3};
+use engine_ecs::components::{EntityId, Transform};
+use engine_ecs::world::EntityBlueprint;
+use engine_gas::AbilityDef;
+use engine_ui::{UiAnchor, UiNode, UiNodeKind};
+use glam::{Mat4, Vec3, Vec4};
+use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
+use std::cell::RefCell;
+
+fn parse_rgba(val: &Value) -> Option<[u8; 4]> {
+    let Value::Table(t) = val else {
+        return None;
+    };
+    let r: f32 = t.get(1).ok()?;
+    let g: f32 = t.get(2).ok()?;
+    let b: f32 = t.get(3).ok()?;
+    let a: f32 = t.get(4).unwrap_or(255.0);
+    Some([
+        r.clamp(0.0, 255.0) as u8,
+        g.clamp(0.0, 255.0) as u8,
+        b.clamp(0.0, 255.0) as u8,
+        a.clamp(0.0, 255.0) as u8,
+    ])
+}
+
+fn vec3_to_table(lua: &Lua, v: [f32; 3]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.set(1, v[0])?;
+    t.set(2, v[1])?;
+    t.set(3, v[2])?;
+    t.set("x", v[0])?;
+    t.set("y", v[1])?;
+    t.set("z", v[2])?;
+    Ok(t)
+}
+
+fn vec2_to_table(lua: &Lua, v: [f32; 2]) -> LuaResult<Table> {
+    let t = lua.create_table()?;
+    t.set(1, v[0])?;
+    t.set(2, v[1])?;
+    t.set("x", v[0])?;
+    t.set("y", v[1])?;
+    Ok(t)
+}
+
+fn compute_view_proj(eye: [f32; 3], target: [f32; 3], fov_deg: f32, vw: u32, vh: u32) -> Mat4 {
+    let aspect = (vw.max(1) as f32) / (vh.max(1) as f32);
+    let e = Vec3::from(eye);
+    let t = Vec3::from(target);
+    let view = if (t - e).length_squared() < 1e-6 {
+        Mat4::look_at_rh(e, e + Vec3::new(0.0, 0.0, -1.0), Vec3::Y)
+    } else {
+        let dir = (t - e).normalize();
+        let up = if dir.y.abs() > 0.98 { Vec3::Z } else { Vec3::Y };
+        Mat4::look_at_rh(e, t, up)
+    };
+    let proj = Mat4::perspective_rh(fov_deg.clamp(15.0, 120.0).to_radians(), aspect, 0.1, 250.0);
+    proj * view
+}
+
+fn parse_mouse_button(v: Value) -> Option<usize> {
+    match v {
+        Value::Integer(i) => match i {
+            0 | 1 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            _ => None,
+        },
+        Value::Number(n) => match n as i32 {
+            0 | 1 => Some(0),
+            2 => Some(1),
+            3 => Some(2),
+            _ => None,
+        },
+        Value::String(s) => match s.to_str().ok()?.to_ascii_lowercase().as_str() {
+            "left" | "mouse_left" | "lmb" => Some(0),
+            "right" | "mouse_right" | "rmb" => Some(1),
+            "middle" | "mouse_middle" | "mmb" => Some(2),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn parse_ui_node_from_lua(lua: &Lua, spec: &Table) -> LuaResult<UiNode> {
+    let json_val: serde_json::Value = lua.from_value(Value::Table(spec.clone()))?;
+    if let Ok(node) = serde_json::from_value::<UiNode>(json_val) {
+        return Ok(node);
+    }
+    // Forgiving builder for ergonomic Luau tables `{ id="...", kind="label", text="...", pos={x,y}, size={w,h} }`
+    let mut node = UiNode::default();
+    if let Ok(id) = spec.get::<String>("id") {
+        node.id = id;
+    }
+    if let Ok(kind_s) = spec.get::<String>("kind") {
+        node.kind = match kind_s.to_ascii_lowercase().as_str() {
+            "label" => UiNodeKind::Label,
+            "button" => UiNodeKind::Button,
+            "progress_bar" | "progressbar" | "bar" => UiNodeKind::ProgressBar,
+            "image" => UiNodeKind::Image,
+            "world_anchor" | "worldanchor" => UiNodeKind::WorldAnchor,
+            _ => UiNodeKind::Panel,
+        };
+    }
+    if let Ok(anchor_s) = spec.get::<String>("anchor") {
+        node.anchor = match anchor_s.to_ascii_lowercase().as_str() {
+            "top_center" => UiAnchor::TopCenter,
+            "top_right" => UiAnchor::TopRight,
+            "center_left" => UiAnchor::CenterLeft,
+            "center" => UiAnchor::Center,
+            "center_right" => UiAnchor::CenterRight,
+            "bottom_left" => UiAnchor::BottomLeft,
+            "bottom_center" => UiAnchor::BottomCenter,
+            "bottom_right" => UiAnchor::BottomRight,
+            "stretch" => UiAnchor::Stretch,
+            _ => UiAnchor::TopLeft,
+        };
+    }
+    if let Ok(vis) = spec.get::<bool>("visible") {
+        node.visible = vis;
+    }
+    if let Ok(txt) = spec.get::<String>("text") {
+        node.text = txt;
+    }
+    if let Ok(v) = spec.get::<f32>("value") {
+        node.value = v.clamp(0.0, 1.0);
+    }
+    if let Ok(fs) = spec.get::<f32>("font_scale") {
+        node.font_scale = fs.clamp(1.0, 8.0);
+    }
+    if let Ok(bw) = spec.get::<f32>("border_width") {
+        node.border_width = bw.clamp(0.0, 16.0);
+    }
+    if let Ok(pos_t) = spec.get::<Table>("pos") {
+        let x: f32 = pos_t.get(1).or_else(|_| pos_t.get("x")).unwrap_or(0.0);
+        let y: f32 = pos_t.get(2).or_else(|_| pos_t.get("y")).unwrap_or(0.0);
+        node.pos = [x, y];
+    }
+    if let Ok(sz_t) = spec.get::<Table>("size") {
+        let w: f32 = sz_t.get(1).or_else(|_| sz_t.get("w")).unwrap_or(160.0);
+        let h: f32 = sz_t.get(2).or_else(|_| sz_t.get("h")).unwrap_or(32.0);
+        node.size = [w, h];
+    }
+    if let Ok(v) = spec.get::<Value>("bg_color") {
+        if let Some(c) = parse_rgba(&v) {
+            node.bg_color = c;
+        }
+    }
+    if let Ok(v) = spec.get::<Value>("border_color") {
+        if let Some(c) = parse_rgba(&v) {
+            node.border_color = c;
+        }
+    }
+    if let Ok(v) = spec.get::<Value>("text_color") {
+        if let Some(c) = parse_rgba(&v) {
+            node.text_color = c;
+        }
+    }
+    if let Ok(v) = spec.get::<Value>("fill_color") {
+        if let Some(c) = parse_rgba(&v) {
+            node.fill_color = c;
+        }
+    }
+    if let Ok(ev) = spec.get::<String>("on_click_event") {
+        node.on_click_event = Some(ev);
+    }
+    if let Ok(we) = spec.get::<u64>("world_entity") {
+        node.world_entity = Some(we);
+    }
+    if let Ok(wo) = spec.get::<Value>("world_offset") {
+        if let Ok(v) = parse_vec3(&wo) {
+            node.world_offset = v;
+        }
+    }
+    Ok(node)
+}
+
+/// Attach all Phase 2 SDK APIs and Godot-style state tables onto `ctx`.
+pub(crate) fn attach_sdk_apis(
+    lua: &Lua,
+    ctx: &Table,
+    owner: EntityId,
+    self_state: Option<Table>,
+    game_state: Option<Table>,
+) -> LuaResult<()> {
+    if let Some(st) = self_state {
+        ctx.set("self_state", st)?;
+    }
+    if let Some(gs) = game_state {
+        ctx.set("game_state", gs)?;
+    }
+    ctx.set(
+        "error",
+        lua.create_function(|lua, msg: String| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().logs.push(crate::commands::ScriptLogEntry {
+                    level: crate::commands::ScriptLogLevel::Error,
+                    source: "Luau".to_string(),
+                    message: msg,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+
+    // ── 1. Expand ctx.world ──
+    if let Ok(world_api) = ctx.get::<Table>("world") {
+        world_api.set(
+            "get_rot",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+                let r = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().rotations.get(&EntityId(eid)).copied());
+                match r {
+                    Some(v) => Ok(Value::Table(vec3_to_table(lua, v)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        world_api.set(
+            "set_rot",
+            lua.create_function(|lua, (eid, v): (u64, Value)| -> LuaResult<()> {
+                let rot_deg = parse_vec3(&v)?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.rotations.insert(EntityId(eid), rot_deg);
+                    br.commands.push(ScriptCommand::SetRotation {
+                        entity: EntityId(eid),
+                        rot_deg,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "get_scale",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Value> {
+                let s = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().scales.get(&EntityId(eid)).copied());
+                match s {
+                    Some(v) => Ok(Value::Table(vec3_to_table(lua, v)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        world_api.set(
+            "set_scale",
+            lua.create_function(|lua, (eid, v): (u64, Value)| -> LuaResult<()> {
+                let scale = parse_vec3(&v)?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.scales.insert(EntityId(eid), scale);
+                    br.commands.push(ScriptCommand::SetScale {
+                        entity: EntityId(eid),
+                        scale,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "set_transform",
+            lua.create_function(|lua, (eid, tr_tbl): (u64, Table)| -> LuaResult<()> {
+                let id = EntityId(eid);
+                let mut tr = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        Transform {
+                            pos: br.positions.get(&id).copied().unwrap_or([0.0; 3]),
+                            rot_deg: br.rotations.get(&id).copied().unwrap_or([0.0; 3]),
+                            scale: br.scales.get(&id).copied().unwrap_or([1.0; 3]),
+                        }
+                    })
+                    .unwrap_or_default();
+                if let Ok(v) = tr_tbl.get::<Value>("pos") {
+                    if !matches!(v, Value::Nil) {
+                        tr.pos = parse_vec3(&v)?;
+                    }
+                }
+                if let Ok(v) = tr_tbl.get::<Value>("rot_deg") {
+                    if !matches!(v, Value::Nil) {
+                        tr.rot_deg = parse_vec3(&v)?;
+                    }
+                }
+                if let Ok(v) = tr_tbl.get::<Value>("scale") {
+                    if !matches!(v, Value::Nil) {
+                        tr.scale = parse_vec3(&v)?;
+                    }
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.positions.insert(id, tr.pos);
+                    br.rotations.insert(id, tr.rot_deg);
+                    br.scales.insert(id, tr.scale);
+                    br.commands.push(ScriptCommand::SetTransform {
+                        entity: id,
+                        transform: tr,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "get_name",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Option<String>> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().names.get(&EntityId(eid)).cloned()))
+            })?,
+        )?;
+        world_api.set(
+            "is_active",
+            lua.create_function(|lua, eid: u64| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().active.get(&EntityId(eid)).copied())
+                    .unwrap_or(false))
+            })?,
+        )?;
+        world_api.set(
+            "get_tags",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
+                let tbl = lua.create_table()?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    if let Some(tags) = b.borrow().entity_tags.get(&EntityId(eid)) {
+                        for (i, t) in tags.iter().enumerate() {
+                            tbl.set(i + 1, t.as_str())?;
+                        }
+                    }
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        world_api.set(
+            "add_tag",
+            lua.create_function(|lua, (eid, tag): (u64, String)| -> LuaResult<()> {
+                if !tag.trim().is_empty() {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let mut br = b.borrow_mut();
+                        let entry = br.entity_tags.entry(EntityId(eid)).or_default();
+                        if !entry.iter().any(|t| t == &tag) {
+                            entry.push(tag.clone());
+                        }
+                        br.commands.push(ScriptCommand::AddTag {
+                            entity: EntityId(eid),
+                            tag,
+                        });
+                    }
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "remove_tag",
+            lua.create_function(|lua, (eid, tag): (u64, String)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    if let Some(tags) = br.entity_tags.get_mut(&EntityId(eid)) {
+                        tags.retain(|t| t != &tag);
+                    }
+                    br.commands.push(ScriptCommand::RemoveTag {
+                        entity: EntityId(eid),
+                        tag,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "get_parent",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Option<u64>> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| b.borrow().parents.get(&EntityId(eid)).copied().flatten())
+                    .map(|p| p.0))
+            })?,
+        )?;
+        world_api.set(
+            "get_children",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
+                let tbl = lua.create_table()?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    if let Some(ch) = b.borrow().children.get(&EntityId(eid)) {
+                        for (i, &c) in ch.iter().enumerate() {
+                            tbl.set(i + 1, c.0)?;
+                        }
+                    }
+                }
+                Ok(tbl)
+            })?,
+        )?;
+        world_api.set(
+            "set_parent",
+            lua.create_function(|lua, (eid, parent_opt): (u64, Option<u64>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.parents.insert(EntityId(eid), parent_opt.map(EntityId));
+                    br.commands.push(ScriptCommand::SetParent {
+                        entity: EntityId(eid),
+                        parent: parent_opt.map(EntityId),
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "get_custom",
+            lua.create_function(|lua, (eid, key): (u64, String)| -> LuaResult<Value> {
+                let val_opt = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| {
+                        b.borrow()
+                            .custom_data
+                            .get(&EntityId(eid))
+                            .and_then(|m| m.get(&key).cloned())
+                    });
+                match val_opt {
+                    Some(v) => lua.to_value(&v),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        world_api.set(
+            "set_custom",
+            lua.create_function(|lua, (eid, key, val): (u64, String, Value)| -> LuaResult<()> {
+                let json_opt = if matches!(val, Value::Nil) {
+                    None
+                } else {
+                    Some(lua.from_value::<serde_json::Value>(val)?)
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    let map = br.custom_data.entry(EntityId(eid)).or_default();
+                    if let Some(ref v) = json_opt {
+                        map.insert(key.clone(), v.clone());
+                    } else {
+                        map.remove(&key);
+                    }
+                    br.commands.push(ScriptCommand::SetCustomData {
+                        entity: EntityId(eid),
+                        key,
+                        value: json_opt,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
+            "spawn_prefab",
+            lua.create_function(
+                |lua, (uri, overrides_opt): (String, Option<Table>)| -> LuaResult<()> {
+                    let mut pos = None;
+                    let mut rot_deg = None;
+                    let mut scale = None;
+                    let mut name = None;
+                    let mut ttl = None;
+                    if let Some(ov) = overrides_opt {
+                        if let Ok(v) = ov.get::<Value>("pos") {
+                            if !matches!(v, Value::Nil) {
+                                pos = Some(parse_vec3(&v)?);
+                            }
+                        }
+                        if let Ok(v) = ov.get::<Value>("rot_deg") {
+                            if !matches!(v, Value::Nil) {
+                                rot_deg = Some(parse_vec3(&v)?);
+                            }
+                        }
+                        if let Ok(v) = ov.get::<Value>("scale") {
+                            if !matches!(v, Value::Nil) {
+                                scale = Some(parse_vec3(&v)?);
+                            }
+                        }
+                        if let Ok(n) = ov.get::<String>("name") {
+                            name = Some(n);
+                        }
+                        if let Ok(t) = ov.get::<f32>("ttl") {
+                            if t.is_finite() && t > 0.0 {
+                                ttl = Some(t);
+                            }
+                        }
+                    }
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut().commands.push(ScriptCommand::SpawnPrefab {
+                            uri,
+                            pos,
+                            rot_deg,
+                            scale,
+                            name,
+                            ttl,
+                        });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        world_api.set(
+            "spawn_entity",
+            lua.create_function(
+                |lua, (bp_tbl, ttl_opt): (Table, Option<f32>)| -> LuaResult<()> {
+                    let json_val: serde_json::Value = lua.from_value(Value::Table(bp_tbl))?;
+                    let bp: EntityBlueprint = serde_json::from_value(json_val).map_err(|e| {
+                        mlua::Error::runtime(format!("Invalid spawn_entity blueprint: {e}"))
+                    })?;
+                    let ttl = ttl_opt.filter(|t| t.is_finite() && *t > 0.0);
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut()
+                            .commands
+                            .push(ScriptCommand::SpawnBlueprint { blueprint: bp, ttl });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        world_api.set(
+            "overlap_sphere",
+            lua.create_function(
+                |lua, (center_v, radius, exclude_opt): (Value, f32, Option<u64>)| -> LuaResult<Table> {
+                    let c = Vec3::from(parse_vec3(&center_v)?);
+                    let r2 = finite_f32(radius, 0.0).max(0.0).powi(2);
+                    let out = lua.create_table()?;
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let br = b.borrow();
+                        let mut hits: Vec<u64> = br
+                            .positions
+                            .iter()
+                            .filter(|&(&id, &p)| {
+                                Some(id.0) != exclude_opt
+                                    && br.active.get(&id).copied().unwrap_or(false)
+                                    && Vec3::from(p).distance_squared(c) <= r2
+                            })
+                            .map(|(&id, _)| id.0)
+                            .collect();
+                        hits.sort_unstable();
+                        for (i, id) in hits.into_iter().enumerate() {
+                            out.set(i + 1, id)?;
+                        }
+                    }
+                    Ok(out)
+                },
+            )?,
+        )?;
+        world_api.set(
+            "raycast",
+            lua.create_function(
+                |lua, (origin_v, dir_v, max_dist): (Value, Value, f32)| -> LuaResult<Value> {
+                    let orig = Vec3::from(parse_vec3(&origin_v)?);
+                    let dir_raw = Vec3::from(parse_vec3(&dir_v)?);
+                    if dir_raw.length_squared() < 1e-8 {
+                        return Ok(Value::Nil);
+                    }
+                    let dir = dir_raw.normalize();
+                    let max_d = finite_f32(max_dist, 100.0).clamp(0.01, 500.0);
+                    let hit = lua
+                        .app_data_ref::<RefCell<FrameBridge>>()
+                        .and_then(|b| {
+                            let br = b.borrow();
+                            let mut best_t = max_d;
+                            let mut best: Option<(Option<u64>, Vec3, Vec3, f32)> = None;
+                            // 1. Check active entity bounding spheres (radius ~0.65 * max_scale)
+                            for (&id, &pos) in &br.positions {
+                                if !br.active.get(&id).copied().unwrap_or(false) {
+                                    continue;
+                                }
+                                let sc = br.scales.get(&id).copied().unwrap_or([1.0; 3]);
+                                let rad = 0.65 * sc[0].abs().max(sc[1].abs()).max(sc[2].abs()).max(0.15);
+                                let oc = orig - Vec3::from(pos);
+                                let b_dot = oc.dot(dir);
+                                let c_val = oc.dot(oc) - rad * rad;
+                                let disc = b_dot * b_dot - c_val;
+                                if disc >= 0.0 {
+                                    let t = -b_dot - disc.sqrt();
+                                    if t > 0.01 && t < best_t {
+                                        let hp = orig + dir * t;
+                                        let hn = (hp - Vec3::from(pos)).normalize_or_zero();
+                                        best_t = t;
+                                        best = Some((Some(id.0), hp, hn, t));
+                                    }
+                                }
+                            }
+                            // 2. Raymarch active terrains (coarse-to-fine)
+                            for (tid, mat, tc) in &br.terrains {
+                                let steps = 64;
+                                let step_len = best_t / steps as f32;
+                                let mut prev_diff = f32::INFINITY;
+                                for s in 1..=steps {
+                                    let t = s as f32 * step_len;
+                                    let wp = orig + dir * t;
+                                    let sample = tc.sample_world(*mat, wp.x, wp.z);
+                                    let diff = wp.y - sample.pos[1];
+                                    if diff <= 0.0 && prev_diff > 0.0 {
+                                        best_t = t;
+                                        best = Some((
+                                            Some(tid.0),
+                                            wp,
+                                            Vec3::from(sample.normal).normalize_or_zero(),
+                                            t,
+                                        ));
+                                        break;
+                                    }
+                                    prev_diff = diff;
+                                }
+                            }
+                            best
+                        });
+                    let Some((eid, hp, hn, dist)) = hit else {
+                        return Ok(Value::Nil);
+                    };
+                    let tbl = lua.create_table()?;
+                    if let Some(id) = eid {
+                        tbl.set("entity", id)?;
+                    }
+                    tbl.set("pos", vec3_to_table(lua, hp.to_array())?)?;
+                    tbl.set("normal", vec3_to_table(lua, hn.to_array())?)?;
+                    tbl.set("distance", dist)?;
+                    Ok(Value::Table(tbl))
+                },
+            )?,
+        )?;
+    }
+
+    // ── 2. Expand ctx.input ──
+    if let Ok(input_api) = ctx.get::<Table>("input") {
+        input_api.set(
+            "just_released",
+            lua.create_function(|lua, key: String| -> LuaResult<bool> {
+                let norm = key.to_ascii_lowercase();
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().keys_just_released.contains(&norm))
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "is_action_pressed",
+            lua.create_function(|lua, action: String| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        br.input_actions.is_any_active(&action, &br.keys_pressed)
+                    })
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "action_just_pressed",
+            lua.create_function(|lua, action: String| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        br.input_actions
+                            .is_any_active(&action, &br.keys_just_pressed)
+                    })
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "action_axis",
+            lua.create_function(|lua, (neg, pos): (String, String)| -> LuaResult<f32> {
+                let val = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        let n = if br.input_actions.is_any_active(&neg, &br.keys_pressed) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        let p = if br.input_actions.is_any_active(&pos, &br.keys_pressed) {
+                            1.0
+                        } else {
+                            0.0
+                        };
+                        p - n
+                    })
+                    .unwrap_or(0.0);
+                Ok(val)
+            })?,
+        )?;
+        input_api.set(
+            "mouse_pos",
+            lua.create_function(|lua, ()| -> LuaResult<Table> {
+                let p = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().mouse_pos)
+                    .unwrap_or([0.0, 0.0]);
+                vec2_to_table(lua, p)
+            })?,
+        )?;
+        input_api.set(
+            "mouse_delta",
+            lua.create_function(|lua, ()| -> LuaResult<Table> {
+                let d = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().mouse_delta)
+                    .unwrap_or([0.0, 0.0]);
+                vec2_to_table(lua, d)
+            })?,
+        )?;
+        input_api.set(
+            "mouse_wheel",
+            lua.create_function(|lua, ()| -> LuaResult<f32> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().mouse_wheel)
+                    .unwrap_or(0.0))
+            })?,
+        )?;
+        input_api.set(
+            "mouse_pressed",
+            lua.create_function(|lua, btn: Value| -> LuaResult<bool> {
+                let Some(idx) = parse_mouse_button(btn) else {
+                    return Ok(false);
+                };
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().mouse_pressed[idx])
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "mouse_just_pressed",
+            lua.create_function(|lua, btn: Value| -> LuaResult<bool> {
+                let Some(idx) = parse_mouse_button(btn) else {
+                    return Ok(false);
+                };
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| b.borrow().mouse_just_pressed[idx])
+                    .unwrap_or(false))
+            })?,
+        )?;
+        input_api.set(
+            "set_cursor_locked",
+            lua.create_function(|lua, locked: bool| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::SetCursorLocked(locked));
+                }
+                Ok(())
+            })?,
+        )?;
+        input_api.set(
+            "screen_to_world_ray",
+            lua.create_function(|lua, (sx, sy): (f32, f32)| -> LuaResult<Table> {
+                let (eye, target, fov, vp) = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .map(|b| {
+                        let br = b.borrow();
+                        (
+                            br.camera_eye,
+                            br.camera_target,
+                            br.camera_fov_deg,
+                            br.viewport_size,
+                        )
+                    })
+                    .unwrap_or(([0.0, 2.0, 6.0], [0.0; 3], 45.0, [640, 360]));
+                let vp_mat = compute_view_proj(eye, target, fov, vp[0], vp[1]);
+                let inv = vp_mat.inverse();
+                let ndc_x = (sx / vp[0].max(1) as f32) * 2.0 - 1.0;
+                let ndc_y = 1.0 - (sy / vp[1].max(1) as f32) * 2.0;
+                let near_h = inv * Vec4::new(ndc_x, ndc_y, 0.0, 1.0);
+                let far_h = inv * Vec4::new(ndc_x, ndc_y, 1.0, 1.0);
+                let near_p = if near_h.w.abs() > 1e-6 {
+                    near_h.truncate() / near_h.w
+                } else {
+                    Vec3::from(eye)
+                };
+                let far_p = if far_h.w.abs() > 1e-6 {
+                    far_h.truncate() / far_h.w
+                } else {
+                    Vec3::from(target)
+                };
+                let dir = (far_p - near_p).normalize_or_zero();
+                let res = lua.create_table()?;
+                res.set("origin", vec3_to_table(lua, near_p.to_array())?)?;
+                res.set("dir", vec3_to_table(lua, dir.to_array())?)?;
+                Ok(res)
+            })?,
+        )?;
+    }
+
+    // ── 3. ctx.camera ──
+    let camera_api = lua.create_table()?;
+    camera_api.set(
+        "get_pos",
+        lua.create_function(|lua, ()| -> LuaResult<Table> {
+            let eye = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().camera_eye)
+                .unwrap_or([0.0, 2.0, 6.0]);
+            vec3_to_table(lua, eye)
+        })?,
+    )?;
+    camera_api.set(
+        "set_pose",
+        lua.create_function(
+            |lua, (pos_v, rot_opt, ent_opt): (Value, Option<Value>, Option<u64>)| -> LuaResult<()> {
+                let pos = parse_vec3(&pos_v)?;
+                let rot_deg = match rot_opt {
+                    Some(Value::Nil) | None => None,
+                    Some(v) => Some(parse_vec3(&v)?),
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    br.camera_eye = pos;
+                    br.commands
+                        .push(ScriptCommand::CameraAction(ScriptCameraAction::SetPose {
+                            entity: ent_opt.map(EntityId),
+                            pos,
+                            rot_deg,
+                        }));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    camera_api.set(
+        "look_at",
+        lua.create_function(|lua, (target_v, ent_opt): (Value, Option<u64>)| -> LuaResult<()> {
+            let target = parse_vec3(&target_v)?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.camera_target = target;
+                br.commands
+                    .push(ScriptCommand::CameraAction(ScriptCameraAction::LookAt {
+                        entity: ent_opt.map(EntityId),
+                        target,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "set_fov",
+        lua.create_function(|lua, (fov_deg, ent_opt): (f32, Option<u64>)| -> LuaResult<()> {
+            let fov = finite_f32(fov_deg, 45.0).clamp(15.0, 120.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                br.camera_fov_deg = fov;
+                br.commands
+                    .push(ScriptCommand::CameraAction(ScriptCameraAction::SetFov {
+                        entity: ent_opt.map(EntityId),
+                        fov_deg: fov,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "set_active",
+        lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::CameraAction(ScriptCameraAction::SetActive {
+                        entity: EntityId(eid),
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "shake",
+        lua.create_function(
+            |lua, (amplitude, duration, freq_opt): (f32, f32, Option<f32>)| -> LuaResult<()> {
+                let amp = finite_f32(amplitude, 0.15).clamp(0.0, 5.0);
+                let dur = finite_f32(duration, 0.25).clamp(0.0, 10.0);
+                let freq = finite_f32(freq_opt.unwrap_or(24.0), 24.0).clamp(1.0, 120.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::CameraAction(ScriptCameraAction::Shake {
+                            amplitude: amp,
+                            duration: dur,
+                            frequency: freq,
+                        }));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    camera_api.set(
+        "world_to_screen",
+        lua.create_function(|lua, pos_v: Value| -> LuaResult<Value> {
+            let wp = Vec3::from(parse_vec3(&pos_v)?);
+            let (eye, target, fov, vp) = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| {
+                    let br = b.borrow();
+                    (
+                        br.camera_eye,
+                        br.camera_target,
+                        br.camera_fov_deg,
+                        br.viewport_size,
+                    )
+                })
+                .unwrap_or(([0.0, 2.0, 6.0], [0.0; 3], 45.0, [640, 360]));
+            let clip = compute_view_proj(eye, target, fov, vp[0], vp[1]) * Vec4::new(wp.x, wp.y, wp.z, 1.0);
+            if clip.w <= 1e-4 {
+                return Ok(Value::Nil);
+            }
+            let ndc = clip.truncate() / clip.w;
+            let sx = (ndc.x * 0.5 + 0.5) * vp[0].max(1) as f32;
+            let sy = (0.5 - ndc.y * 0.5) * vp[1].max(1) as f32;
+            Ok(Value::Table(vec2_to_table(lua, [sx, sy])?))
+        })?,
+    )?;
+    ctx.set("camera", camera_api)?;
+
+    // ── 4. ctx.ui (Headless Pixel-Art Retained UI SDK) ──
+    let ui_api = lua.create_table()?;
+    ui_api.set(
+        "set_text",
+        lua.create_function(
+            |lua, (node_id, text, canvas_opt): (String, String, Option<u64>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::UiSetText {
+                        canvas_entity: canvas_opt.map(EntityId),
+                        node_id,
+                        text,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ui_api.set(
+        "set_visible",
+        lua.create_function(
+            |lua, (node_id, visible, canvas_opt): (String, bool, Option<u64>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::UiSetVisible {
+                        canvas_entity: canvas_opt.map(EntityId),
+                        node_id,
+                        visible,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ui_api.set(
+        "set_progress",
+        lua.create_function(
+            |lua, (node_id, value, canvas_opt): (String, f32, Option<u64>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::UiSetProgress {
+                        canvas_entity: canvas_opt.map(EntityId),
+                        node_id,
+                        value: finite_f32(value, 0.0).clamp(0.0, 1.0),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ui_api.set(
+        "set_color",
+        lua.create_function(
+            |lua, (node_id, cols, canvas_opt): (String, Table, Option<u64>)| -> LuaResult<()> {
+                let bg_color = cols.get::<Value>("bg").ok().and_then(|v| parse_rgba(&v));
+                let text_color = cols.get::<Value>("text").ok().and_then(|v| parse_rgba(&v));
+                let fill_color = cols.get::<Value>("fill").ok().and_then(|v| parse_rgba(&v));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::UiSetColor {
+                        canvas_entity: canvas_opt.map(EntityId),
+                        node_id,
+                        bg_color,
+                        text_color,
+                        fill_color,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ui_api.set(
+        "create_node",
+        lua.create_function(
+            |lua, (parent_opt, spec, canvas_opt): (Option<String>, Table, Option<u64>)| -> LuaResult<()> {
+                let node = parse_ui_node_from_lua(lua, &spec)?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::UiCreateNode {
+                        canvas_entity: canvas_opt.map(EntityId),
+                        parent_id: parent_opt,
+                        node,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ui_api.set(
+        "remove_node",
+        lua.create_function(|lua, (node_id, canvas_opt): (String, Option<u64>)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::UiRemoveNode {
+                    canvas_entity: canvas_opt.map(EntityId),
+                    node_id,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    ui_api.set(
+        "was_clicked",
+        lua.create_function(|lua, node_id: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().clicked_ui_nodes.iter().any(|n| n == &node_id))
+                .unwrap_or(false))
+        })?,
+    )?;
+    ui_api.set(
+        "inspect",
+        lua.create_function(|lua, canvas_opt: Option<u64>| -> LuaResult<Value> {
+            let summary = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                let br = b.borrow();
+                let canvas = match canvas_opt {
+                    Some(id) => br.ui_canvases.get(&EntityId(id)),
+                    None => br.ui_canvases.values().next(),
+                }?;
+                Some(canvas.inspect_summary())
+            });
+            match summary {
+                Some(v) => lua.to_value(&v),
+                None => Ok(Value::Nil),
+            }
+        })?,
+    )?;
+    ctx.set("ui", ui_api)?;
+
+    // ── 5. ctx.scene (Runtime Scene Transitions preserving Autoloads & game_state) ──
+    let scene_api = lua.create_table()?;
+    scene_api.set(
+        "load",
+        lua.create_function(|lua, uri: String| -> LuaResult<()> {
+            if !uri.trim().is_empty() {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::SceneAction(ScriptSceneAction::Load { uri }));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    scene_api.set(
+        "reload",
+        lua.create_function(|lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::SceneAction(ScriptSceneAction::Reload));
+            }
+            Ok(())
+        })?,
+    )?;
+    scene_api.set(
+        "current",
+        lua.create_function(|lua, ()| -> LuaResult<String> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().current_scene_uri.clone())
+                .unwrap_or_default())
+        })?,
+    )?;
+    ctx.set("scene", scene_api)?;
+
+    // ── 6. ctx.storage (Sandboxed user:// Save Persistence via VFS) ──
+    let storage_api = lua.create_table()?;
+    storage_api.set(
+        "save_json",
+        lua.create_function(|lua, (key, val): (String, Value)| -> LuaResult<bool> {
+            let json_val: serde_json::Value = lua.from_value(val)?;
+            let text = serde_json::to_string_pretty(&json_val)
+                .map_err(|e| mlua::Error::runtime(format!("storage.save_json serialize: {e}")))?;
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(false);
+            };
+            let uri = if key.starts_with("user://") {
+                key
+            } else {
+                format!("user://{key}")
+            };
+            Ok(vfs.write_user_bytes(&uri, text.as_bytes()).is_ok())
+        })?,
+    )?;
+    storage_api.set(
+        "load_json",
+        lua.create_function(|lua, key: String| -> LuaResult<Value> {
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(Value::Nil);
+            };
+            let uri = if key.starts_with("user://") {
+                key
+            } else {
+                format!("user://{key}")
+            };
+            let Ok(bytes) = vfs.read_user_bytes(&uri) else {
+                return Ok(Value::Nil);
+            };
+            let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+                return Ok(Value::Nil);
+            };
+            lua.to_value(&val)
+        })?,
+    )?;
+    storage_api.set(
+        "exists",
+        lua.create_function(|lua, key: String| -> LuaResult<bool> {
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(false);
+            };
+            let uri = if key.starts_with("user://") {
+                key
+            } else {
+                format!("user://{key}")
+            };
+            Ok(vfs.exists_user(&uri))
+        })?,
+    )?;
+    storage_api.set(
+        "delete",
+        lua.create_function(|lua, key: String| -> LuaResult<bool> {
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(false);
+            };
+            let uri = if key.starts_with("user://") {
+                key
+            } else {
+                format!("user://{key}")
+            };
+            Ok(vfs.delete_user(&uri).is_ok())
+        })?,
+    )?;
+    storage_api.set(
+        "list",
+        lua.create_function(|lua, prefix_opt: Option<String>| -> LuaResult<Table> {
+            let tbl = lua.create_table()?;
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            if let Some(vfs) = vfs {
+                let pref = prefix_opt.unwrap_or_default();
+                let uri = if pref.starts_with("user://") {
+                    pref
+                } else {
+                    format!("user://{pref}")
+                };
+                for (i, item) in vfs.list_user(&uri).into_iter().enumerate() {
+                    tbl.set(i + 1, item)?;
+                }
+            }
+            Ok(tbl)
+        })?,
+    )?;
+    ctx.set("storage", storage_api)?;
+
+    // ── 7. ctx.data (Read-only res:// JSON/RON Data Tables via VFS) ──
+    let data_api = lua.create_table()?;
+    data_api.set(
+        "load_json",
+        lua.create_function(|lua, uri: String| -> LuaResult<Value> {
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(Value::Nil);
+            };
+            let Ok(text) = vfs.read_res_string(&uri) else {
+                return Ok(Value::Nil);
+            };
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&text) else {
+                return Ok(Value::Nil);
+            };
+            lua.to_value(&val)
+        })?,
+    )?;
+    data_api.set(
+        "load_ron",
+        lua.create_function(|lua, uri: String| -> LuaResult<Value> {
+            let vfs = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().vfs.clone());
+            let Some(vfs) = vfs else {
+                return Ok(Value::Nil);
+            };
+            let Ok(text) = vfs.read_res_string(&uri) else {
+                return Ok(Value::Nil);
+            };
+            let Ok(val) = ron::from_str::<serde_json::Value>(&text) else {
+                return Ok(Value::Nil);
+            };
+            lua.to_value(&val)
+        })?,
+    )?;
+    ctx.set("data", data_api)?;
+
+    // ── 8. ctx.bus (Global Topic Pub/Sub) ──
+    let bus_api = lua.create_table()?;
+    bus_api.set(
+        "emit",
+        lua.create_function(|lua, (topic, payload_opt): (String, Option<Value>)| -> LuaResult<()> {
+            if topic.trim().is_empty() {
+                return Ok(());
+            }
+            let payload = match payload_opt {
+                Some(v) if !matches!(v, Value::Nil) => {
+                    lua.from_value::<serde_json::Value>(v).unwrap_or(serde_json::Value::Null)
+                }
+                _ => serde_json::Value::Null,
+            };
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::BusEmit(ScriptBusEvent { topic, payload }));
+            }
+            Ok(())
+        })?,
+    )?;
+    bus_api.set(
+        "on",
+        lua.create_function(|lua, (topic, func): (String, Function)| -> LuaResult<u64> {
+            let key = lua.create_registry_value(func)?;
+            let handle = if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                let id = br.next_bus_handle;
+                br.next_bus_handle = br.next_bus_handle.saturating_add(1);
+                let persist = br.is_autoload_context;
+                br.new_bus_listeners.push((id, topic, key, persist));
+                id
+            } else {
+                0
+            };
+            Ok(handle)
+        })?,
+    )?;
+    bus_api.set(
+        "off",
+        lua.create_function(|lua, handle: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().removed_bus_listeners.push(handle);
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("bus", bus_api)?;
+
+    // ── 9. ctx.timer (General Behavior Timers) ──
+    let timer_api = lua.create_table()?;
+    timer_api.set(
+        "after",
+        lua.create_function(move |lua, (delay, func): (f32, Function)| -> LuaResult<u64> {
+            let key = lua.create_registry_value(func)?;
+            let d = finite_f32(delay, 0.0).max(0.0);
+            let id = if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                let tid = br.next_timer_id;
+                br.next_timer_id = br.next_timer_id.saturating_add(1);
+                br.new_timers.push((tid, owner, d, None, key));
+                tid
+            } else {
+                0
+            };
+            Ok(id)
+        })?,
+    )?;
+    timer_api.set(
+        "every",
+        lua.create_function(move |lua, (interval, func): (f32, Function)| -> LuaResult<u64> {
+            let key = lua.create_registry_value(func)?;
+            let iv = finite_f32(interval, 0.1).max(0.016);
+            let id = if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                let tid = br.next_timer_id;
+                br.next_timer_id = br.next_timer_id.saturating_add(1);
+                br.new_timers.push((tid, owner, iv, Some(iv), key));
+                tid
+            } else {
+                0
+            };
+            Ok(id)
+        })?,
+    )?;
+    timer_api.set(
+        "cancel",
+        lua.create_function(|lua, id: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().cancelled_timers.push(id);
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("timer", timer_api)?;
+
+    // ── 10. Expand ctx.gas ──
+    if let Ok(gas_api) = ctx.get::<Table>("gas") {
+        gas_api.set(
+            "grant_ability",
+            lua.create_function(|lua, (eid, ability_tbl): (u64, Table)| -> LuaResult<()> {
+                let json_val: serde_json::Value = lua.from_value(Value::Table(ability_tbl))?;
+                let ability: AbilityDef = serde_json::from_value(json_val).map_err(|e| {
+                    mlua::Error::runtime(format!("Invalid AbilityDef in grant_ability: {e}"))
+                })?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    if let Some(asc) = br.ascs.get_mut(&EntityId(eid)) {
+                        asc.grant_ability(ability.clone());
+                    }
+                    br.commands.push(ScriptCommand::GrantAbility {
+                        entity: EntityId(eid),
+                        ability,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        gas_api.set(
+            "revoke_ability",
+            lua.create_function(|lua, (eid, ability_id): (u64, String)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    if let Some(asc) = br.ascs.get_mut(&EntityId(eid)) {
+                        asc.granted_abilities.retain(|a| a.def.id != ability_id);
+                    }
+                    br.commands.push(ScriptCommand::RevokeAbility {
+                        entity: EntityId(eid),
+                        ability_id,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        gas_api.set(
+            "set_base_attr",
+            lua.create_function(|lua, (eid, attr, val): (u64, String, f32)| -> LuaResult<()> {
+                let v = finite_f32(val, 0.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    if let Some(asc) = br.ascs.get_mut(&EntityId(eid)) {
+                        asc.attributes.set_base(&attr, v);
+                    }
+                    br.commands.push(ScriptCommand::SetBaseAttr {
+                        entity: EntityId(eid),
+                        attr,
+                        value: v,
+                    });
+                }
+                Ok(())
+            })?,
+        )?;
+        gas_api.set(
+            "get_cooldown",
+            lua.create_function(|lua, (eid, ability_id): (u64, String)| -> LuaResult<f32> {
+                let cd = lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| {
+                        let br = b.borrow();
+                        let asc = br.ascs.get(&EntityId(eid))?;
+                        Some(asc.can_activate_ability(&ability_id).cooldown_remaining.max(0.0))
+                    })
+                    .unwrap_or(0.0);
+                Ok(cd)
+            })?,
+        )?;
+        gas_api.set(
+            "can_activate",
+            lua.create_function(|lua, (eid, ability_id): (u64, String)| -> LuaResult<bool> {
+                Ok(lua
+                    .app_data_ref::<RefCell<FrameBridge>>()
+                    .and_then(|b| {
+                        let br = b.borrow();
+                        let asc = br.ascs.get(&EntityId(eid))?;
+                        Some(asc.can_activate_ability(&ability_id).can_activate)
+                    })
+                    .unwrap_or(false))
+            })?,
+        )?;
+        gas_api.set(
+            "get_active_tags",
+            lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
+                let tbl = lua.create_table()?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    if let Some(asc) = b.borrow().ascs.get(&EntityId(eid)) {
+                        for (i, (tag, _)) in asc.inspect_snapshot().active_tags.into_iter().enumerate() {
+                            tbl.set(i + 1, tag)?;
+                        }
+                    }
+                }
+                Ok(tbl)
+            })?,
+        )?;
+    }
+
+    // ── 11. Expand ctx.anim ──
+    if let Ok(anim_api) = ctx.get::<Table>("anim") {
+        anim_api.set(
+            "get_bone_pos",
+            lua.create_function(|lua, (eid, bone_name): (u64, String)| -> LuaResult<Value> {
+                let pos_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                    let br = b.borrow();
+                    let sk = br.skeletons.get(&EntityId(eid))?;
+                    let idx = sk.rig.bones.iter().position(|bn| bn.name == bone_name)?;
+                    sk.world_bones
+                        .get(idx)
+                        .map(|m| m.transform_point3(Vec3::ZERO).to_array())
+                });
+                match pos_opt {
+                    Some(p) => Ok(Value::Table(vec3_to_table(lua, p)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        anim_api.set(
+            "get_socket_pos",
+            lua.create_function(|lua, (eid, socket_name): (u64, String)| -> LuaResult<Value> {
+                let pos_opt = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                    let br = b.borrow();
+                    let sk = br.skeletons.get(&EntityId(eid))?;
+                    if let Some(sock) = sk.rig.sockets.iter().find(|s| s.name == socket_name) {
+                        let bidx = sk
+                            .rig
+                            .bones
+                            .iter()
+                            .position(|bn| bn.name == sock.bone_name)
+                            .unwrap_or(0);
+                        let bone_m = sk
+                            .world_bones
+                            .get(bidx)
+                            .copied()
+                            .unwrap_or(Mat4::IDENTITY);
+                        let local = Mat4::from_translation(Vec3::from(sock.local_pos));
+                        return Some((bone_m * local).transform_point3(Vec3::ZERO).to_array());
+                    }
+                    let idx = sk.rig.bones.iter().position(|bn| bn.name == socket_name)?;
+                    sk.world_bones
+                        .get(idx)
+                        .map(|m| m.transform_point3(Vec3::ZERO).to_array())
+                });
+                match pos_opt {
+                    Some(p) => Ok(Value::Table(vec3_to_table(lua, p)?)),
+                    None => Ok(Value::Nil),
+                }
+            })?,
+        )?;
+        anim_api.set(
+            "attach_to_socket",
+            lua.create_function(
+                |lua, (eid, target_skel, socket_name): (u64, u64, String)| -> LuaResult<()> {
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        b.borrow_mut().commands.push(ScriptCommand::AnimAttachSocket {
+                            entity: EntityId(eid),
+                            target_skeleton: EntityId(target_skel),
+                            socket_name,
+                        });
+                    }
+                    Ok(())
+                },
+            )?,
+        )?;
+        anim_api.set(
+            "detach_socket",
+            lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::AnimDetachSocket {
+                            entity: EntityId(eid),
+                        });
+                }
+                Ok(())
+            })?,
+        )?;
+    }
+
+    // ── 12. Expand ctx.audio (`play_file`, `stop_entity`, `stop_playing` alias) ──
+    if let Ok(audio_api) = ctx.get::<Table>("audio") {
+        audio_api.set(
+            "play_file",
+            lua.create_function(
+                |lua, (path, opts_opt): (String, Option<Table>)| -> LuaResult<u32> {
+                    if path.trim().is_empty() {
+                        return Ok(0);
+                    }
+                    let mut entity = None;
+                    let mut pos = None;
+                    let mut volume = 1.0f32;
+                    let mut looping = false;
+                    if let Some(opts) = opts_opt {
+                        entity = opts.get::<u64>("entity").ok().map(EntityId);
+                        if let Ok(v) = opts.get::<Value>("pos") {
+                            if !matches!(v, Value::Nil) {
+                                pos = Some(parse_vec3(&v)?);
+                            }
+                        }
+                        if let Ok(v) = opts.get::<f32>("volume") {
+                            volume = finite_f32(v, 1.0).clamp(0.0, 4.0);
+                        }
+                        if let Ok(l) = opts.get::<bool>("looping") {
+                            looping = l;
+                        }
+                    }
+                    if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                        let mut br = b.borrow_mut();
+                        let pid = br.next_audio_playing_id.max(1);
+                        br.next_audio_playing_id = pid.saturating_add(1);
+                        br.commands.push(ScriptCommand::AudioPlayFile {
+                            path,
+                            entity,
+                            pos,
+                            volume,
+                            looping,
+                            assigned_playing_id: pid,
+                        });
+                        return Ok(pid);
+                    }
+                    Ok(0)
+                },
+            )?,
+        )?;
+        audio_api.set(
+            "stop_entity",
+            lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::AudioStopEntity {
+                            entity: EntityId(eid),
+                        });
+                }
+                Ok(())
+            })?,
+        )?;
+        if let Ok(stop_fn) = audio_api.get::<Function>("stop") {
+            audio_api.set("stop_playing", stop_fn)?;
+        }
+    }
+
+    // ── 13. ctx.paint, ctx.sprite, ctx.pcg & ctx.destruct.probe_material ──
+    let paint_api = lua.create_table()?;
+    paint_api.set(
+        "stamp_decal",
+        lua.create_function(
+            |lua,
+             (eid, pos_v, radius, col_v, rough_opt, metal_opt): (
+                u64,
+                Value,
+                f32,
+                Value,
+                Option<f32>,
+                Option<f32>,
+            )|
+             -> LuaResult<()> {
+                let world_pos = parse_vec3(&pos_v)?;
+                let color = parse_rgb(&col_v)?;
+                let rad = finite_f32(radius, 0.35).clamp(0.02, 20.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::PaintStampDecal(ScriptPaintAction {
+                            entity: EntityId(eid),
+                            world_pos,
+                            radius: rad,
+                            color,
+                            roughness: rough_opt.map(|r| finite_f32(r, 0.5).clamp(0.0, 1.0)),
+                            metallic: metal_opt.map(|m| finite_f32(m, 0.0).clamp(0.0, 1.0)),
+                        }));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("paint", paint_api)?;
+
+    let sprite_api = lua.create_table()?;
+    sprite_api.set(
+        "set_frame",
+        lua.create_function(|lua, (eid, frame_index): (u64, u32)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SpriteSetFrame {
+                    entity: EntityId(eid),
+                    frame_index,
+                });
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("sprite", sprite_api)?;
+
+    let pcg_api = ctx
+        .get::<Table>("pcg")
+        .unwrap_or_else(|_| lua.create_table().unwrap());
+    pcg_api.set(
+        "compile",
+        lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::PcgCompile {
+                        entity: EntityId(eid),
+                    });
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("pcg", pcg_api)?;
+
+    if let Ok(destruct_api) = ctx.get::<Table>("destruct") {
+        destruct_api.set(
+            "probe_material",
+            lua.create_function(|lua, (eid, pos_v): (u64, Value)| -> LuaResult<Option<String>> {
+                let wp = Vec3::from(parse_vec3(&pos_v)?);
+                let mat = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                    let br = b.borrow();
+                    let (global, dv) = br.destruct_volumes.get(&EntityId(eid))?;
+                    let lp = global.inverse().transform_point3(wp);
+                    let vol = dv.volume_cow();
+                    let (lmin, _) = vol.local_bounds();
+                    let ix = ((lp.x - lmin.x) / vol.voxel_size).floor() as i32;
+                    let iy = ((lp.y - lmin.y) / vol.voxel_size).floor() as i32;
+                    let iz = ((lp.z - lmin.z) / vol.voxel_size).floor() as i32;
+                    if ix < 0 || iy < 0 || iz < 0 {
+                        return None;
+                    }
+                    let mat = vol.get(ix as u32, iy as u32, iz as u32);
+                    if mat == engine_destruct::VoxelMaterialKind::Empty {
+                        return None;
+                    }
+                    Some(format!("{mat:?}"))
+                });
+                Ok(mat)
+            })?,
+        )?;
+    }
+
+    Ok(())
+}

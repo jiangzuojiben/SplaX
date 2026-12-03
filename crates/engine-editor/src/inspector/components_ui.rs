@@ -2,8 +2,9 @@ use crate::inspector::{ComponentEditOut, ComponentInspector, InspectorUiState};
 use crate::living_world_tools::{CHEM_BRUSH_ELEMENTS, element_label, element_ring_color};
 use engine_anim::{AnimParamValue, AnimPlayerComp, BoneDef, BoneSocketComp, SkeletonComp, SkeletonRig};
 use engine_audio::{
-    AttenuationModel, AudioBackendKind, AudioEffectDef, AudioReverbPreset, AudioRoomShape,
-    AudioStreamSource, FilterMode, SynthPreset,
+    AttenuationModel, AudioBackendKind, AudioBankComp, AudioEffectDef, AudioListenerComp,
+    AudioReverbPreset, AudioRoomComp, AudioRoomShape, AudioSourceComp, AudioStreamSource,
+    FilterMode, SynthPreset,
 };
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
@@ -11,17 +12,19 @@ use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{AnimMode, FootprintShape};
 use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
-    AbilitySystemComp, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
-    CameraComp, CharacterControllerComp, ClothPinMode, ClothSheetComp, CsgGroupComp,
-    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MaterialPaletteMode,
-    MpmBodyComp, MpmMaterialKind, NavAgentComp, NavGridComp, ParticleVolumeComp,
-    PixelMaterialComp, PointLightComp, ProceduralAnimComp, ProceduralSdfComp, RectLightComp,
-    ScriptComp, ScriptValue, ShadingModel, SkyLightComp, SkyLightMode, SplatAssetRefComp,
-    SpotLightComp, Transform, TriggerVolumeComp,
+    CameraComp, ClothPinMode, ClothSheetComp, ColliderLayerComp, CsgGroupComp, CustomDataComp,
+    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind,
+    ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
+    ScriptComp, ScriptValue, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp,
+    Transform,
 };
+use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
-use engine_gameplay::{CharacterControlMode, NavGoal, NavPathStatus, OffMeshLink, TriggerShape};
-use engine_gas::{AbilityDef, AbilitySpec, GameplayTag};
+use engine_gameplay::{
+    CharacterControlMode, CharacterControllerComp, NavAgentComp, NavGoal, NavGridComp,
+    NavPathStatus, OffMeshLink, TriggerShape, TriggerVolumeComp,
+};
+use engine_gas::{AbilityDef, AbilitySpec, AbilitySystemComp, GameplayTag};
 use engine_pcg::{PcgNode, PcgWorldComp, default_whittaker_palette};
 use engine_scene::scene_doc::{
     camera_transform_and_comp_from_orbit, sun_angles_from_transform, transform_with_sun_angles,
@@ -31,6 +34,7 @@ use engine_splat::paint::{
 };
 use engine_splat::sdf::{CsgOp, MAX_SDF_MODIFIERS, SdfAxis, SdfModifier, SdfShape};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
+use engine_splat::{MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp, ShadingModel};
 use engine_terrain::{TerrainComp, TerrainSpline, TerrainSplineKind};
 use glam::Vec3;
 
@@ -71,6 +75,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(AudioSourceInspector),
         Box::new(AudioRoomInspector),
         Box::new(AudioBankInspector),
+        Box::new(CustomDataInspector),
+        Box::new(PrefabRefInspector),
+        Box::new(ColliderLayerInspector),
+        Box::new(UiCanvasInspector),
     ]
 }
 
@@ -164,19 +172,13 @@ impl ComponentInspector for SplatAssetRefInspector {
         "📦"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.splat_asset.is_some()
+        bp.has_comp("splat_asset")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            splat_asset: Some(Some(SplatAssetRefComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("splat_asset", &(SplatAssetRefComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            splat_asset: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("splat_asset")
     }
     fn draw_body(
         &self,
@@ -186,7 +188,7 @@ impl ComponentInspector for SplatAssetRefInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sa) = bp.splat_asset.clone() else {
+        let Some(mut sa) = bp.get_comp::<SplatAssetRefComp>("splat_asset") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -314,18 +316,15 @@ impl ComponentInspector for SplatAssetRefInspector {
         }
 
         if changed {
-            let synced_mat = mat_footprint_override.and_then(|fp| {
-                bp.material.clone().map(|mut m| {
+            let mut patch = EntityPatch::default().with_set("splat_asset", &sa);
+            if let Some(fp) = mat_footprint_override {
+                if let Some(mut m) = bp.get_comp::<PixelMaterialComp>("material") {
                     m.footprint = fp;
-                    Some(m)
-                })
-            });
+                    patch.set_comp("material", &m);
+                }
+            }
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    splat_asset: Some(Some(sa)),
-                    material: synced_mat,
-                    ..Default::default()
-                }),
+                patch: Some(patch),
                 coalesce_key: if discrete {
                     None
                 } else {
@@ -353,19 +352,13 @@ impl ComponentInspector for CsgGroupInspector {
         "🧩"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.csg_group.is_some()
+        bp.has_comp("csg_group")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            csg_group: Some(Some(CsgGroupComp { resolution: None })),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("csg_group", &(CsgGroupComp { resolution: None }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            csg_group: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("csg_group")
     }
     fn draw_body(
         &self,
@@ -375,7 +368,7 @@ impl ComponentInspector for CsgGroupInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut cg) = bp.csg_group.clone() else {
+        let Some(mut cg) = bp.get_comp::<CsgGroupComp>("csg_group") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -392,10 +385,7 @@ impl ComponentInspector for CsgGroupInspector {
         }
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    csg_group: Some(Some(cg)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("csg_group", &(cg))),
                 coalesce_key: Some(format!("csg_group:{}", id.0)),
             }
         } else {
@@ -419,26 +409,23 @@ impl ComponentInspector for ProceduralSdfInspector {
         "◆"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.sdf.is_some()
+        bp.has_comp("sdf")
     }
     fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        let mut patch = EntityPatch {
-            sdf: Some(Some(ProceduralSdfComp::default())),
-            ..Default::default()
-        };
-        if bp.material.is_none() {
-            patch.material = Some(Some(PixelMaterialComp {
-                outline_group_id: next_kind_id,
-                ..Default::default()
-            }));
+        let mut patch = EntityPatch::default().with_set("sdf", &(ProceduralSdfComp::default()));
+        if !bp.has_comp("material") {
+            patch.set_comp(
+                "material",
+                &PixelMaterialComp {
+                    outline_group_id: next_kind_id,
+                    ..Default::default()
+                },
+            );
         }
         patch
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            sdf: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("sdf")
     }
     fn draw_body(
         &self,
@@ -448,7 +435,7 @@ impl ComponentInspector for ProceduralSdfInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut s) = bp.sdf.clone() else {
+        let Some(mut s) = bp.get_comp::<ProceduralSdfComp>("sdf") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1167,10 +1154,7 @@ impl ComponentInspector for ProceduralSdfInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    sdf: Some(Some(s)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("sdf", &(s))),
                 coalesce_key: if discrete {
                     None
                 } else {
@@ -1198,29 +1182,26 @@ impl ComponentInspector for ParticleVolumeInspector {
         "✦"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.particle_volume.is_some()
+        bp.has_comp("particle_volume")
     }
     fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        let mut patch = EntityPatch {
-            particle_volume: Some(Some(ParticleVolumeComp::default())),
-            ..Default::default()
-        };
-        if bp.material.is_none() {
-            patch.material = Some(Some(PixelMaterialComp {
-                color: [44, 232, 245],
-                color_alt: Some([0, 153, 219]),
-                ramp_id: 3,
-                outline_group_id: next_kind_id,
-                ..Default::default()
-            }));
+        let mut patch = EntityPatch::default().with_set("particle_volume", &(ParticleVolumeComp::default()));
+        if !bp.has_comp("material") {
+            patch.set_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [44, 232, 245],
+                    color_alt: Some([0, 153, 219]),
+                    ramp_id: 3,
+                    outline_group_id: next_kind_id,
+                    ..Default::default()
+                },
+            );
         }
         patch
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            particle_volume: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("particle_volume")
     }
     fn draw_body(
         &self,
@@ -1230,7 +1211,7 @@ impl ComponentInspector for ParticleVolumeInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut pv) = bp.particle_volume.clone() else {
+        let Some(mut pv) = bp.get_comp::<ParticleVolumeComp>("particle_volume") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1265,10 +1246,7 @@ impl ComponentInspector for ParticleVolumeInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    particle_volume: Some(Some(pv)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("particle_volume", &(pv))),
                 coalesce_key: Some(format!("pv:{}", id.0)),
             }
         } else {
@@ -1292,29 +1270,26 @@ impl ComponentInspector for ClothSheetInspector {
         "⚑"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.cloth.is_some()
+        bp.has_comp("cloth")
     }
     fn add_default(&self, bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        let mut patch = EntityPatch {
-            cloth: Some(Some(ClothSheetComp::default())),
-            ..Default::default()
-        };
-        if bp.material.is_none() {
-            patch.material = Some(Some(PixelMaterialComp {
-                color: [228, 59, 68],
-                ramp_id: 7,
-                footprint: FootprintShape::Square,
-                outline_group_id: next_kind_id,
-                ..Default::default()
-            }));
+        let mut patch = EntityPatch::default().with_set("cloth", &(ClothSheetComp::default()));
+        if !bp.has_comp("material") {
+            patch.set_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [228, 59, 68],
+                    ramp_id: 7,
+                    footprint: FootprintShape::Square,
+                    outline_group_id: next_kind_id,
+                    ..Default::default()
+                },
+            );
         }
         patch
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            cloth: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("cloth")
     }
     fn draw_body(
         &self,
@@ -1324,7 +1299,7 @@ impl ComponentInspector for ClothSheetInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut c) = bp.cloth.clone() else {
+        let Some(mut c) = bp.get_comp::<ClothSheetComp>("cloth") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1386,10 +1361,7 @@ impl ComponentInspector for ClothSheetInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    cloth: Some(Some(c)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("cloth", &(c))),
                 coalesce_key: Some(format!("cloth:{}", id.0)),
             }
         } else {
@@ -1413,22 +1385,16 @@ impl ComponentInspector for PixelMaterialInspector {
         "🎨"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.material.is_some()
+        bp.has_comp("material")
     }
     fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            material: Some(Some(PixelMaterialComp {
+        EntityPatch::default().with_set("material", &(PixelMaterialComp {
                 outline_group_id: next_kind_id,
                 ..Default::default()
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            material: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("material")
     }
     fn draw_body(
         &self,
@@ -1438,7 +1404,7 @@ impl ComponentInspector for PixelMaterialInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut m) = bp.material.clone() else {
+        let Some(mut m) = bp.get_comp::<PixelMaterialComp>("material") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1583,7 +1549,7 @@ impl ComponentInspector for PixelMaterialInspector {
             .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text("Color Noise"))
             .changed();
 
-        if bp.splat_asset.is_some() {
+        if bp.has_comp("splat_asset") {
             changed |= ui
                 .checkbox(&mut m.tint_override, "Override Imported RGB")
                 .changed();
@@ -1591,10 +1557,7 @@ impl ComponentInspector for PixelMaterialInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    material: Some(Some(m)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("material", &(m))),
                 coalesce_key: Some(format!("mat:{}", id.0)),
             }
         } else {
@@ -1618,23 +1581,17 @@ impl ComponentInspector for ProceduralAnimInspector {
         "✨"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.anim.is_some()
+        bp.has_comp("anim")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            anim: Some(Some(ProceduralAnimComp {
+        EntityPatch::default().with_set("anim", &(ProceduralAnimComp {
                 mode: AnimMode::BobFloat,
                 speed: 1.8,
                 range: 0.14,
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            anim: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("anim")
     }
     fn draw_body(
         &self,
@@ -1644,7 +1601,7 @@ impl ComponentInspector for ProceduralAnimInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut a) = bp.anim else {
+        let Some(mut a) = bp.get_comp::<ProceduralAnimComp>("anim") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1674,10 +1631,7 @@ impl ComponentInspector for ProceduralAnimInspector {
         }
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    anim: Some(Some(a)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("anim", &(a))),
                 coalesce_key: Some(format!("anim:{}", id.0)),
             }
         } else {
@@ -1701,24 +1655,18 @@ impl ComponentInspector for MpmBodyInspector {
         "⚛"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.mpm_body.is_some()
+        bp.has_comp("mpm_body")
     }
     fn add_default(&self, bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
         let mut m = MpmBodyComp::default();
-        if bp.cloth.is_some() {
+        if bp.has_comp("cloth") {
             m.material = MpmMaterialKind::Cloth;
             m.fill_interior = false;
         }
-        EntityPatch {
-            mpm_body: Some(Some(m)),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("mpm_body", &(m))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            mpm_body: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("mpm_body")
     }
     fn draw_body(
         &self,
@@ -1728,7 +1676,7 @@ impl ComponentInspector for MpmBodyInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut mpm) = bp.mpm_body.clone() else {
+        let Some(mut mpm) = bp.get_comp::<MpmBodyComp>("mpm_body") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1814,10 +1762,7 @@ impl ComponentInspector for MpmBodyInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    mpm_body: Some(Some(mpm)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("mpm_body", &(mpm))),
                 coalesce_key: Some(format!("mpm:{}", id.0)),
             }
         } else {
@@ -1841,25 +1786,19 @@ impl ComponentInspector for ForceFieldInspector {
         "〰"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.force_field.is_some()
+        bp.has_comp("force_field")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            force_field: Some(Some(ForceFieldComp {
+        EntityPatch::default().with_set("force_field", &(ForceFieldComp {
                 kind: ForceFieldKind::Wind,
                 strength: 9.0,
                 radius: 4.0,
                 direction: [1.0, 0.1, 0.2],
                 enabled: true,
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            force_field: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("force_field")
     }
     fn draw_body(
         &self,
@@ -1869,7 +1808,7 @@ impl ComponentInspector for ForceFieldInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut ff) = bp.force_field.clone() else {
+        let Some(mut ff) = bp.get_comp::<ForceFieldComp>("force_field") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -1904,10 +1843,7 @@ impl ComponentInspector for ForceFieldInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    force_field: Some(Some(ff)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("force_field", &(ff))),
                 coalesce_key: Some(format!("ff:{}", id.0)),
             }
         } else {
@@ -1931,19 +1867,13 @@ impl ComponentInspector for DirectionalLightInspector {
         "☀"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.directional_light.is_some()
+        bp.has_comp("directional_light")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            directional_light: Some(Some(DirectionalLightComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("directional_light", &(DirectionalLightComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            directional_light: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("directional_light")
     }
     fn draw_body(
         &self,
@@ -1953,7 +1883,7 @@ impl ComponentInspector for DirectionalLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut dl) = bp.directional_light.clone() else {
+        let Some(mut dl) = bp.get_comp::<DirectionalLightComp>("directional_light") else {
             return ComponentEditOut::default();
         };
         let mut light_changed = false;
@@ -2026,12 +1956,15 @@ impl ComponentInspector for DirectionalLightInspector {
         ));
 
         if light_changed || angle_changed {
+            let mut patch = EntityPatch {
+                transform: if angle_changed { Some(preview_tr) } else { None },
+                ..Default::default()
+            };
+            if light_changed {
+                patch.set_comp("directional_light", &dl);
+            }
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    transform: if angle_changed { Some(preview_tr) } else { None },
-                    directional_light: if light_changed { Some(Some(dl)) } else { None },
-                    ..Default::default()
-                }),
+                patch: Some(patch),
                 coalesce_key: Some(if angle_changed && !light_changed {
                     format!("dir_light_angle:{}", id.0)
                 } else {
@@ -2059,19 +1992,13 @@ impl ComponentInspector for PointLightInspector {
         "💡"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.point_light.is_some()
+        bp.has_comp("point_light")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            point_light: Some(Some(PointLightComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("point_light", &(PointLightComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            point_light: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("point_light")
     }
     fn draw_body(
         &self,
@@ -2081,7 +2008,7 @@ impl ComponentInspector for PointLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut pl) = bp.point_light.clone() else {
+        let Some(mut pl) = bp.get_comp::<PointLightComp>("point_light") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -2110,10 +2037,7 @@ impl ComponentInspector for PointLightInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    point_light: Some(Some(pl)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("point_light", &(pl))),
                 coalesce_key: Some(format!("point_light:{}", id.0)),
             }
         } else {
@@ -2137,19 +2061,13 @@ impl ComponentInspector for SpotLightInspector {
         "🔦"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.spot_light.is_some()
+        bp.has_comp("spot_light")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            spot_light: Some(Some(SpotLightComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("spot_light", &(SpotLightComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            spot_light: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("spot_light")
     }
     fn draw_body(
         &self,
@@ -2159,7 +2077,7 @@ impl ComponentInspector for SpotLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sl) = bp.spot_light.clone() else {
+        let Some(mut sl) = bp.get_comp::<SpotLightComp>("spot_light") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -2189,10 +2107,7 @@ impl ComponentInspector for SpotLightInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    spot_light: Some(Some(sl)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("spot_light", &(sl))),
                 coalesce_key: Some(format!("spot_light:{}", id.0)),
             }
         } else {
@@ -2216,19 +2131,13 @@ impl ComponentInspector for RectLightInspector {
         "▭"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.rect_light.is_some()
+        bp.has_comp("rect_light")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            rect_light: Some(Some(RectLightComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("rect_light", &(RectLightComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            rect_light: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("rect_light")
     }
     fn draw_body(
         &self,
@@ -2238,7 +2147,7 @@ impl ComponentInspector for RectLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut rl) = bp.rect_light.clone() else {
+        let Some(mut rl) = bp.get_comp::<RectLightComp>("rect_light") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -2259,10 +2168,7 @@ impl ComponentInspector for RectLightInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    rect_light: Some(Some(rl)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("rect_light", &(rl))),
                 coalesce_key: Some(format!("rect_light:{}", id.0)),
             }
         } else {
@@ -2286,19 +2192,13 @@ impl ComponentInspector for SkyLightInspector {
         "☁"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.sky_light.is_some()
+        bp.has_comp("sky_light")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            sky_light: Some(Some(SkyLightComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("sky_light", &(SkyLightComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            sky_light: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("sky_light")
     }
     fn draw_body(
         &self,
@@ -2308,7 +2208,7 @@ impl ComponentInspector for SkyLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sky) = bp.sky_light.clone() else {
+        let Some(mut sky) = bp.get_comp::<SkyLightComp>("sky_light") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -2331,10 +2231,7 @@ impl ComponentInspector for SkyLightInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    sky_light: Some(Some(sky)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("sky_light", &(sky))),
                 coalesce_key: Some(format!("sky_light:{}", id.0)),
             }
         } else {
@@ -2361,19 +2258,13 @@ impl ComponentInspector for CameraInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.camera.is_some()
+        bp.has_comp("camera")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            camera: Some(Some(CameraComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("camera", &(CameraComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            camera: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("camera")
     }
     fn draw_body(
         &self,
@@ -2383,7 +2274,7 @@ impl ComponentInspector for CameraInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut cam) = bp.camera.clone() else {
+        let Some(mut cam) = bp.get_comp::<CameraComp>("camera") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -2482,11 +2373,8 @@ impl ComponentInspector for CameraInspector {
 
         if !is_playing && changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    transform: aligned_transform,
-                    camera: Some(Some(cam)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch { transform: aligned_transform,
+..Default::default() }.with_set("camera", &(cam))),
                 coalesce_key: if aligned_transform.is_some() {
                     None
                 } else {
@@ -2517,19 +2405,13 @@ impl ComponentInspector for AbilitySystemInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.ability_system.is_some()
+        bp.has_comp("ability_system")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            ability_system: Some(Some(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0))),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("ability_system", &(AbilitySystemComp::combat_starter(100.0, 100.0, 20.0)))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            ability_system: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("ability_system")
     }
     fn draw_body(
         &self,
@@ -2539,7 +2421,7 @@ impl ComponentInspector for AbilitySystemInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut asc) = bp.ability_system.clone() else {
+        let Some(mut asc) = bp.get_comp::<AbilitySystemComp>("ability_system") else {
             return ComponentEditOut::default();
         };
 
@@ -2887,10 +2769,7 @@ impl ComponentInspector for AbilitySystemInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    ability_system: Some(Some(asc)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("ability_system", &(asc))),
                 coalesce_key: Some(format!("asc:{}", id.0)),
             }
         } else {
@@ -2917,23 +2796,17 @@ impl ComponentInspector for ScriptInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.script.is_some()
+        bp.has_comp("script")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            script: Some(Some(ScriptComp {
+        EntityPatch::default().with_set("script", &(ScriptComp {
                 script_path: "behaviors/training_dummy".into(),
                 enabled: true,
                 params: std::collections::BTreeMap::new(),
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            script: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("script")
     }
     fn draw_body(
         &self,
@@ -2943,7 +2816,7 @@ impl ComponentInspector for ScriptInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sc) = bp.script.clone() else {
+        let Some(mut sc) = bp.get_comp::<ScriptComp>("script") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -3071,10 +2944,7 @@ impl ComponentInspector for ScriptInspector {
 
         if !is_playing && changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    script: Some(Some(sc)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("script", &(sc))),
                 coalesce_key: Some(format!("script:{}", id.0)),
             }
         } else {
@@ -3098,11 +2968,10 @@ impl ComponentInspector for SkeletonInspector {
         "🦴"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.skeleton.is_some()
+        bp.has_comp("skeleton")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            skeleton: Some(Some(SkeletonComp {
+        EntityPatch::default().with_set("skeleton", &(SkeletonComp {
                 rig: SkeletonRig {
                     name: "NewRig".into(),
                     bones: vec![BoneDef {
@@ -3114,15 +2983,10 @@ impl ComponentInspector for SkeletonInspector {
                     ..Default::default()
                 },
                 ..Default::default()
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            skeleton: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("skeleton")
     }
     fn draw_body(
         &self,
@@ -3132,7 +2996,7 @@ impl ComponentInspector for SkeletonInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sk) = bp.skeleton.clone() else {
+        let Some(mut sk) = bp.get_comp::<SkeletonComp>("skeleton") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -3225,10 +3089,7 @@ impl ComponentInspector for SkeletonInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    skeleton: Some(Some(sk)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("skeleton", &(sk))),
                 coalesce_key: Some(format!("skeleton:{}", id.0)),
             }
         } else {
@@ -3255,19 +3116,13 @@ impl ComponentInspector for AnimPlayerInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.anim_player.is_some()
+        bp.has_comp("anim_player")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            anim_player: Some(Some(AnimPlayerComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("anim_player", &(AnimPlayerComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            anim_player: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("anim_player")
     }
     fn draw_body(
         &self,
@@ -3277,7 +3132,7 @@ impl ComponentInspector for AnimPlayerInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut ap) = bp.anim_player.clone() else {
+        let Some(mut ap) = bp.get_comp::<AnimPlayerComp>("anim_player") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -3496,10 +3351,7 @@ impl ComponentInspector for AnimPlayerInspector {
 
         if !is_playing && changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    anim_player: Some(Some(ap)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("anim_player", &(ap))),
                 coalesce_key: Some(format!("anim_player:{}", id.0)),
             }
         } else {
@@ -3523,19 +3375,13 @@ impl ComponentInspector for BoneSocketInspector {
         "📌"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.bone_socket.is_some()
+        bp.has_comp("bone_socket")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            bone_socket: Some(Some(BoneSocketComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("bone_socket", &(BoneSocketComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            bone_socket: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("bone_socket")
     }
     fn draw_body(
         &self,
@@ -3545,7 +3391,7 @@ impl ComponentInspector for BoneSocketInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut bs) = bp.bone_socket.clone() else {
+        let Some(mut bs) = bp.get_comp::<BoneSocketComp>("bone_socket") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
@@ -3637,10 +3483,7 @@ impl ComponentInspector for BoneSocketInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    bone_socket: Some(Some(bs)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("bone_socket", &(bs))),
                 coalesce_key: Some(format!("bone_socket:{}", id.0)),
             }
         } else {
@@ -3664,19 +3507,13 @@ impl ComponentInspector for TerrainInspector {
         "🏔"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.terrain.is_some()
+        bp.has_comp("terrain")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            terrain: Some(Some(TerrainComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("terrain", &(TerrainComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            terrain: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("terrain")
     }
     fn draw_body(
         &self,
@@ -3686,7 +3523,7 @@ impl ComponentInspector for TerrainInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut tc) = bp.terrain.clone() else {
+        let Some(mut tc) = bp.get_comp::<TerrainComp>("terrain") else {
             return ComponentEditOut::default();
         };
         let snap = tc.inspect_snapshot();
@@ -4016,10 +3853,7 @@ impl ComponentInspector for TerrainInspector {
         if changed {
             tc.reset_runtime_state();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    terrain: Some(Some(tc)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("terrain", &(tc))),
                 coalesce_key: if discrete_edit {
                     None
                 } else {
@@ -4047,19 +3881,13 @@ impl ComponentInspector for PcgWorldInspector {
         "🌍"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.pcg_world.is_some()
+        bp.has_comp("pcg_world")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            pcg_world: Some(Some(PcgWorldComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("pcg_world", &(PcgWorldComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            pcg_world: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("pcg_world")
     }
     fn draw_body(
         &self,
@@ -4069,7 +3897,7 @@ impl ComponentInspector for PcgWorldInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut pcg) = bp.pcg_world.clone() else {
+        let Some(mut pcg) = bp.get_comp::<PcgWorldComp>("pcg_world") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -4213,10 +4041,7 @@ impl ComponentInspector for PcgWorldInspector {
             pcg.recipe = pcg.recipe.sanitized();
             pcg.reset_runtime_state();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    pcg_world: Some(Some(pcg)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("pcg_world", &(pcg))),
                 coalesce_key: if discrete_edit {
                     None
                 } else {
@@ -4247,19 +4072,13 @@ impl ComponentInspector for EnvironmentFieldInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.environment_field.is_some()
+        bp.has_comp("environment_field")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            environment_field: Some(Some(EnvironmentFieldComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("environment_field", &(EnvironmentFieldComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            environment_field: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("environment_field")
     }
     fn draw_body(
         &self,
@@ -4269,7 +4088,7 @@ impl ComponentInspector for EnvironmentFieldInspector {
         world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut ef) = bp.environment_field.clone() else {
+        let Some(mut ef) = bp.get_comp::<EnvironmentFieldComp>("environment_field") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -4475,10 +4294,7 @@ impl ComponentInspector for EnvironmentFieldInspector {
             ef.config = ef.config.sanitized();
             ef.reset_runtime_state();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    environment_field: Some(Some(ef)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("environment_field", &(ef))),
                 coalesce_key: if discrete_edit {
                     None
                 } else {
@@ -4526,21 +4342,15 @@ impl ComponentInspector for DestructibleVoxelInspector {
         "🧱"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.destructible_voxel.is_some()
+        bp.has_comp("destructible_voxel")
     }
     fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
         let mut comp = DestructibleVoxelComp::default();
         comp.outline_group_id = next_kind_id;
-        EntityPatch {
-            destructible_voxel: Some(Some(comp)),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("destructible_voxel", &(comp))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            destructible_voxel: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("destructible_voxel")
     }
     fn draw_body(
         &self,
@@ -4550,7 +4360,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut dv) = bp.destructible_voxel.clone() else {
+        let Some(mut dv) = bp.get_comp::<DestructibleVoxelComp>("destructible_voxel") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -4778,10 +4588,7 @@ impl ComponentInspector for DestructibleVoxelInspector {
             dv.voxel_size = sanitize_voxel_size(dv.voxel_size);
             dv.reset_runtime_state();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    destructible_voxel: Some(Some(dv)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("destructible_voxel", &(dv))),
                 coalesce_key: if discrete_edit {
                     None
                 } else {
@@ -4809,19 +4616,13 @@ impl ComponentInspector for SplatPaintLayerInspector {
         "🎨"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.splat_paint_layer.is_some()
+        bp.has_comp("splat_paint_layer")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            splat_paint_layer: Some(Some(SplatPaintLayerComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("splat_paint_layer", &(SplatPaintLayerComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            splat_paint_layer: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("splat_paint_layer")
     }
     fn draw_body(
         &self,
@@ -4831,7 +4632,7 @@ impl ComponentInspector for SplatPaintLayerInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut layer) = bp.splat_paint_layer.clone() else {
+        let Some(mut layer) = bp.get_comp::<SplatPaintLayerComp>("splat_paint_layer") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -5068,10 +4869,7 @@ impl ComponentInspector for SplatPaintLayerInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    splat_paint_layer: Some(Some(layer)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("splat_paint_layer", &(layer))),
                 coalesce_key: if discrete {
                     None
                 } else {
@@ -5099,22 +4897,16 @@ impl ComponentInspector for SpriteExtrudeInspector {
         "🖼"
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.sprite_extrude.is_some()
+        bp.has_comp("sprite_extrude")
     }
     fn add_default(&self, _bp: &EntityBlueprint, next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            sprite_extrude: Some(Some(SpriteExtrudeComp {
+        EntityPatch::default().with_set("sprite_extrude", &(SpriteExtrudeComp {
                 outline_group_id: next_kind_id,
                 ..Default::default()
-            })),
-            ..Default::default()
-        }
+            }))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            sprite_extrude: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("sprite_extrude")
     }
     fn draw_body(
         &self,
@@ -5124,7 +4916,7 @@ impl ComponentInspector for SpriteExtrudeInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut sp) = bp.sprite_extrude.clone() else {
+        let Some(mut sp) = bp.get_comp::<SpriteExtrudeComp>("sprite_extrude") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -5327,10 +5119,7 @@ impl ComponentInspector for SpriteExtrudeInspector {
 
         if changed {
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    sprite_extrude: Some(Some(sp)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("sprite_extrude", &(sp))),
                 coalesce_key: if discrete {
                     None
                 } else {
@@ -5495,19 +5284,13 @@ impl ComponentInspector for CharacterControllerInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.character_controller.is_some()
+        bp.has_comp("character_controller")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            character_controller: Some(Some(CharacterControllerComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("character_controller", &(CharacterControllerComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            character_controller: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("character_controller")
     }
     fn draw_body(
         &self,
@@ -5517,7 +5300,7 @@ impl ComponentInspector for CharacterControllerInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut cc) = bp.character_controller.clone() else {
+        let Some(mut cc) = bp.get_comp::<CharacterControllerComp>("character_controller") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -5621,10 +5404,7 @@ impl ComponentInspector for CharacterControllerInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             cc.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    character_controller: Some(Some(cc)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("character_controller", &(cc))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -5655,19 +5435,13 @@ impl ComponentInspector for TriggerVolumeInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.trigger_volume.is_some()
+        bp.has_comp("trigger_volume")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            trigger_volume: Some(Some(TriggerVolumeComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("trigger_volume", &(TriggerVolumeComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            trigger_volume: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("trigger_volume")
     }
     fn draw_body(
         &self,
@@ -5677,7 +5451,7 @@ impl ComponentInspector for TriggerVolumeInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut tv) = bp.trigger_volume.clone() else {
+        let Some(mut tv) = bp.get_comp::<TriggerVolumeComp>("trigger_volume") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -5805,10 +5579,7 @@ impl ComponentInspector for TriggerVolumeInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             tv.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    trigger_volume: Some(Some(tv)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("trigger_volume", &(tv))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -5839,19 +5610,13 @@ impl ComponentInspector for NavGridInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.nav_grid.is_some()
+        bp.has_comp("nav_grid")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            nav_grid: Some(Some(NavGridComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("nav_grid", &(NavGridComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            nav_grid: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("nav_grid")
     }
     fn draw_body(
         &self,
@@ -5861,7 +5626,7 @@ impl ComponentInspector for NavGridInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut ng) = bp.nav_grid.clone() else {
+        let Some(mut ng) = bp.get_comp::<NavGridComp>("nav_grid") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -5960,10 +5725,7 @@ impl ComponentInspector for NavGridInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             ng.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    nav_grid: Some(Some(ng)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("nav_grid", &(ng))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -5994,19 +5756,13 @@ impl ComponentInspector for NavAgentInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.nav_agent.is_some()
+        bp.has_comp("nav_agent")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            nav_agent: Some(Some(NavAgentComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("nav_agent", &(NavAgentComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            nav_agent: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("nav_agent")
     }
     fn draw_body(
         &self,
@@ -6016,7 +5772,7 @@ impl ComponentInspector for NavAgentInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut na) = bp.nav_agent.clone() else {
+        let Some(mut na) = bp.get_comp::<NavAgentComp>("nav_agent") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -6178,10 +5934,7 @@ impl ComponentInspector for NavAgentInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             na.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    nav_agent: Some(Some(na)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("nav_agent", &(na))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -6212,19 +5965,13 @@ impl ComponentInspector for AudioListenerInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.audio_listener.is_some()
+        bp.has_comp("audio_listener")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            audio_listener: Some(Some(AudioListenerComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("audio_listener", &(AudioListenerComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            audio_listener: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("audio_listener")
     }
     fn draw_body(
         &self,
@@ -6234,7 +5981,7 @@ impl ComponentInspector for AudioListenerInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut al) = bp.audio_listener.clone() else {
+        let Some(mut al) = bp.get_comp::<AudioListenerComp>("audio_listener") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -6272,10 +6019,7 @@ impl ComponentInspector for AudioListenerInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             al.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    audio_listener: Some(Some(al)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("audio_listener", &(al))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -6306,19 +6050,13 @@ impl ComponentInspector for AudioSourceInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.audio_source.is_some()
+        bp.has_comp("audio_source")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            audio_source: Some(Some(AudioSourceComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("audio_source", &(AudioSourceComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            audio_source: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("audio_source")
     }
     fn draw_body(
         &self,
@@ -6328,7 +6066,7 @@ impl ComponentInspector for AudioSourceInspector {
         world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut src) = bp.audio_source.clone() else {
+        let Some(mut src) = bp.get_comp::<AudioSourceComp>("audio_source") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -6764,10 +6502,7 @@ impl ComponentInspector for AudioSourceInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             src.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    audio_source: Some(Some(src)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("audio_source", &(src))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -6824,19 +6559,13 @@ impl ComponentInspector for AudioRoomInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.audio_room.is_some()
+        bp.has_comp("audio_room")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            audio_room: Some(Some(AudioRoomComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("audio_room", &(AudioRoomComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            audio_room: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("audio_room")
     }
     fn draw_body(
         &self,
@@ -6846,7 +6575,7 @@ impl ComponentInspector for AudioRoomInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut room) = bp.audio_room.clone() else {
+        let Some(mut room) = bp.get_comp::<AudioRoomComp>("audio_room") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -7006,10 +6735,7 @@ impl ComponentInspector for AudioRoomInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             room.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    audio_room: Some(Some(room)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("audio_room", &(room))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
@@ -7040,19 +6766,13 @@ impl ComponentInspector for AudioBankInspector {
         true
     }
     fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.audio_bank.is_some()
+        bp.has_comp("audio_bank")
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch {
-            audio_bank: Some(Some(AudioBankComp::default())),
-            ..Default::default()
-        }
+        EntityPatch::default().with_set("audio_bank", &(AudioBankComp::default()))
     }
     fn remove(&self) -> EntityPatch {
-        EntityPatch {
-            audio_bank: Some(None),
-            ..Default::default()
-        }
+        EntityPatch::default().with_remove("audio_bank")
     }
     fn draw_body(
         &self,
@@ -7062,7 +6782,7 @@ impl ComponentInspector for AudioBankInspector {
         _world_pos: Option<Vec3>,
         ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
-        let Some(mut bank) = bp.audio_bank.clone() else {
+        let Some(mut bank) = bp.get_comp::<AudioBankComp>("audio_bank") else {
             return ComponentEditOut::default();
         };
         let is_playing = ui_state.viewport_ctx.is_playing;
@@ -7244,15 +6964,365 @@ impl ComponentInspector for AudioBankInspector {
         if !is_playing && (continuous_changed || discrete_changed) {
             bank.sanitize();
             ComponentEditOut {
-                patch: Some(EntityPatch {
-                    audio_bank: Some(Some(bank)),
-                    ..Default::default()
-                }),
+                patch: Some(EntityPatch::default().with_set("audio_bank", &(bank))),
                 coalesce_key: if discrete_changed {
                     None
                 } else {
                     Some(format!("audio_bank:{}", id.0))
                 },
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 36. CustomDataComp ───────────────────────────
+
+struct CustomDataInspector;
+
+impl ComponentInspector for CustomDataInspector {
+    fn type_id(&self) -> &'static str {
+        "custom_data"
+    }
+    fn title(&self) -> &'static str {
+        "Custom Data"
+    }
+    fn icon(&self) -> &'static str {
+        "🗂"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("custom_data")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("custom_data", &CustomDataComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("custom_data")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut data) = bp.get_comp::<CustomDataComp>("custom_data") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut remove_key: Option<String> = None;
+
+        for (k, v) in data.values.iter_mut() {
+            ui.horizontal(|ui| {
+                ui.monospace(k.as_str());
+                let draft_id = ui.make_persistent_id(("custom_data_val", id.0, k.as_str()));
+                let mut raw = ui
+                    .ctx()
+                    .data(|d| d.get_temp::<String>(draft_id))
+                    .unwrap_or_else(|| serde_json::to_string(v).unwrap_or_default());
+                let resp = ui.add(egui::TextEdit::singleline(&mut raw).desired_width(130.0));
+                if resp.has_focus() || resp.changed() {
+                    ui.ctx().data_mut(|d| d.insert_temp(draft_id, raw.clone()));
+                }
+                let enter_pressed = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                if resp.lost_focus() || enter_pressed {
+                    ui.ctx().data_mut(|d| d.remove_temp::<String>(draft_id));
+                    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw) {
+                        if *v != parsed {
+                            *v = parsed;
+                            changed = true;
+                        }
+                    } else if *v != serde_json::Value::String(raw.clone()) {
+                        *v = serde_json::Value::String(raw);
+                        changed = true;
+                    }
+                }
+                if ui.small_button("✕").clicked() {
+                    ui.ctx().data_mut(|d| d.remove_temp::<String>(draft_id));
+                    remove_key = Some(k.clone());
+                }
+            });
+        }
+        if let Some(k) = remove_key {
+            data.values.remove(&k);
+            changed = true;
+        }
+        let new_key_id = ui.make_persistent_id(("custom_data_new_key", id.0));
+        let mut new_key = ui
+            .ctx()
+            .data(|d| d.get_temp::<String>(new_key_id))
+            .unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut new_key)
+                    .desired_width(110.0)
+                    .hint_text("new_key"),
+            );
+            if ui.small_button("+ Add Entry").clicked() {
+                let key = if new_key.trim().is_empty() {
+                    format!("key_{}", data.values.len() + 1)
+                } else {
+                    new_key.trim().to_string()
+                };
+                data.values.insert(key, serde_json::json!(0));
+                new_key.clear();
+                changed = true;
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(new_key_id, new_key));
+
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("custom_data", &data)),
+                coalesce_key: Some(format!("custom_data:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 37. PrefabRefComp ───────────────────────────
+
+struct PrefabRefInspector;
+
+impl ComponentInspector for PrefabRefInspector {
+    fn type_id(&self) -> &'static str {
+        "prefab_ref"
+    }
+    fn title(&self) -> &'static str {
+        "Prefab Ref"
+    }
+    fn icon(&self) -> &'static str {
+        "📦"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("prefab_ref")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set(
+            "prefab_ref",
+            &PrefabRefComp {
+                source_uri: "res://prefabs/item.prefab.ron".into(),
+                ..Default::default()
+            },
+        )
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("prefab_ref")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut pref) = bp.get_comp::<PrefabRefComp>("prefab_ref") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Source URI");
+            if ui.text_edit_singleline(&mut pref.source_uri).changed() {
+                changed = true;
+            }
+        });
+        ui.small(format!("Overrides: {} field(s)", pref.overrides.len()));
+        if !pref.overrides.is_empty() && ui.small_button("Clear Overrides").clicked() {
+            pref.overrides.clear();
+            changed = true;
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("prefab_ref", &pref)),
+                coalesce_key: Some(format!("prefab_ref:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 38. ColliderLayerComp ───────────────────────────
+
+struct ColliderLayerInspector;
+
+impl ComponentInspector for ColliderLayerInspector {
+    fn type_id(&self) -> &'static str {
+        "collider_layer"
+    }
+    fn title(&self) -> &'static str {
+        "Collider Layer"
+    }
+    fn icon(&self) -> &'static str {
+        "🛡"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("collider_layer")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("collider_layer", &ColliderLayerComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("collider_layer")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut col) = bp.get_comp::<ColliderLayerComp>("collider_layer") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Layer Bits");
+            changed |= ui.add(egui::DragValue::new(&mut col.layer_bits)).changed();
+            ui.label("Mask Bits");
+            changed |= ui.add(egui::DragValue::new(&mut col.mask_bits)).changed();
+        });
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut col.solid, "Solid").changed();
+            changed |= ui.checkbox(&mut col.trigger_only, "Trigger Only").changed();
+            changed |= ui.checkbox(&mut col.affects_nav, "Affects Nav").changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("collider_layer", &col)),
+                coalesce_key: Some(format!("collider_layer:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 39. UiCanvasComp ───────────────────────────
+
+struct UiCanvasInspector;
+
+impl ComponentInspector for UiCanvasInspector {
+    fn type_id(&self) -> &'static str {
+        "ui_canvas"
+    }
+    fn title(&self) -> &'static str {
+        "UI Canvas"
+    }
+    fn icon(&self) -> &'static str {
+        "🖼"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("ui_canvas")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        let mut canvas = UiCanvasComp::default();
+        canvas.root.children.push(UiNode::label(
+            "title_label",
+            "CODECLAW HUD",
+            UiAnchor::TopLeft,
+            [12.0, 12.0],
+        ));
+        EntityPatch::default().with_set("ui_canvas", &canvas)
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("ui_canvas")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut canvas) = bp.get_comp::<UiCanvasComp>("ui_canvas") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut canvas.enabled, "Enabled").changed();
+            ui.label("Layer Order");
+            changed |= ui.add(egui::DragValue::new(&mut canvas.layer_order)).changed();
+        });
+        ui.separator();
+        fn draw_ui_node_tree(ui: &mut egui::Ui, nodes: &mut Vec<UiNode>, depth: usize) -> bool {
+            let mut dirty = false;
+            let mut remove_idx: Option<usize> = None;
+            for (idx, node) in nodes.iter_mut().enumerate() {
+                ui.horizontal(|ui| {
+                    if depth > 0 {
+                        ui.add_space((depth as f32) * 12.0);
+                    }
+                    dirty |= ui.checkbox(&mut node.visible, "").changed();
+                    ui.monospace(&node.id);
+                    dirty |= ui
+                        .add(egui::TextEdit::singleline(&mut node.text).desired_width(120.0))
+                        .changed();
+                    if ui.small_button("✕").clicked() {
+                        remove_idx = Some(idx);
+                    }
+                });
+                if !node.children.is_empty() {
+                    dirty |= draw_ui_node_tree(ui, &mut node.children, depth + 1);
+                }
+            }
+            if let Some(i) = remove_idx {
+                nodes.remove(i);
+                dirty = true;
+            }
+            dirty
+        }
+        changed |= draw_ui_node_tree(ui, &mut canvas.root.children, 0);
+        ui.horizontal(|ui| {
+            if ui.small_button("+ Label").clicked() {
+                let nid = format!("label_{}", canvas.root.children.len() + 1);
+                canvas.root.children.push(UiNode::label(
+                    nid,
+                    "NEW LABEL",
+                    UiAnchor::TopLeft,
+                    [12.0, 12.0 + 22.0 * canvas.root.children.len() as f32],
+                ));
+                changed = true;
+            }
+            if ui.small_button("+ Button").clicked() {
+                let nid = format!("btn_{}", canvas.root.children.len() + 1);
+                canvas.root.children.push(UiNode::button(
+                    nid,
+                    "CLICK",
+                    UiAnchor::BottomLeft,
+                    [12.0, -40.0],
+                    [110.0, 28.0],
+                ));
+                changed = true;
+            }
+            if ui.small_button("+ Bar").clicked() {
+                let nid = format!("bar_{}", canvas.root.children.len() + 1);
+                canvas.root.children.push(UiNode::progress_bar(
+                    nid,
+                    UiAnchor::TopLeft,
+                    [12.0, 40.0],
+                    [140.0, 14.0],
+                    0.75,
+                    [64, 220, 96, 255],
+                ));
+                changed = true;
+            }
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("ui_canvas", &canvas)),
+                coalesce_key: Some(format!("ui_canvas:{}", id.0)),
+                ..Default::default()
             }
         } else {
             ComponentEditOut::default()
@@ -7268,9 +7338,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 35);
+        assert_eq!(list.len(), 39);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 35, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 39, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
@@ -7281,52 +7351,46 @@ mod tests {
         assert!(ids.contains("audio_source"));
         assert!(ids.contains("audio_room"));
         assert!(ids.contains("audio_bank"));
+        assert!(ids.contains("custom_data"));
+        assert!(ids.contains("prefab_ref"));
+        assert!(ids.contains("collider_layer"));
+        assert!(ids.contains("ui_canvas"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
         assert!(!paint_insp.is_present(&bp));
         let add_p = paint_insp.add_default(&bp, 7);
-        assert!(matches!(add_p.splat_paint_layer, Some(Some(_))));
+        assert!(matches!(add_p.components.get("splat_paint_layer"), Some(Some(_))));
         let rem_p = paint_insp.remove();
-        assert!(matches!(rem_p.splat_paint_layer, Some(None)));
+        assert!(matches!(rem_p.components.get("splat_paint_layer"), Some(None)));
 
         let sprite_insp = list.iter().find(|i| i.type_id() == "sprite_extrude").unwrap();
         assert!(!sprite_insp.is_present(&bp));
         let add_s = sprite_insp.add_default(&bp, 11);
-        assert!(matches!(add_s.sprite_extrude, Some(Some(ref s)) if s.outline_group_id == 11));
+        assert!(matches!(
+            add_s.get_patch::<SpriteExtrudeComp>("sprite_extrude"),
+            Some(Some(ref s)) if s.outline_group_id == 11
+        ));
         let rem_s = sprite_insp.remove();
-        assert!(matches!(rem_s.sprite_extrude, Some(None)));
+        assert!(matches!(rem_s.components.get("sprite_extrude"), Some(None)));
 
-        let kcc_insp = list.iter().find(|i| i.type_id() == "character_controller").unwrap();
-        assert!(matches!(kcc_insp.add_default(&bp, 1).character_controller, Some(Some(_))));
-        assert!(matches!(kcc_insp.remove().character_controller, Some(None)));
-
-        let trig_insp = list.iter().find(|i| i.type_id() == "trigger_volume").unwrap();
-        assert!(matches!(trig_insp.add_default(&bp, 1).trigger_volume, Some(Some(_))));
-        assert!(matches!(trig_insp.remove().trigger_volume, Some(None)));
-
-        let ng_insp = list.iter().find(|i| i.type_id() == "nav_grid").unwrap();
-        assert!(matches!(ng_insp.add_default(&bp, 1).nav_grid, Some(Some(_))));
-        assert!(matches!(ng_insp.remove().nav_grid, Some(None)));
-
-        let na_insp = list.iter().find(|i| i.type_id() == "nav_agent").unwrap();
-        assert!(matches!(na_insp.add_default(&bp, 1).nav_agent, Some(Some(_))));
-        assert!(matches!(na_insp.remove().nav_agent, Some(None)));
-
-        let al_insp = list.iter().find(|i| i.type_id() == "audio_listener").unwrap();
-        assert!(matches!(al_insp.add_default(&bp, 1).audio_listener, Some(Some(_))));
-        assert!(matches!(al_insp.remove().audio_listener, Some(None)));
-
-        let as_insp = list.iter().find(|i| i.type_id() == "audio_source").unwrap();
-        assert!(matches!(as_insp.add_default(&bp, 1).audio_source, Some(Some(_))));
-        assert!(matches!(as_insp.remove().audio_source, Some(None)));
-
-        let ar_insp = list.iter().find(|i| i.type_id() == "audio_room").unwrap();
-        assert!(matches!(ar_insp.add_default(&bp, 1).audio_room, Some(Some(_))));
-        assert!(matches!(ar_insp.remove().audio_room, Some(None)));
-
-        let ab_insp = list.iter().find(|i| i.type_id() == "audio_bank").unwrap();
-        assert!(matches!(ab_insp.add_default(&bp, 1).audio_bank, Some(Some(_))));
-        assert!(matches!(ab_insp.remove().audio_bank, Some(None)));
+        for tid in [
+            "character_controller",
+            "trigger_volume",
+            "nav_grid",
+            "nav_agent",
+            "audio_listener",
+            "audio_source",
+            "audio_room",
+            "audio_bank",
+            "custom_data",
+            "prefab_ref",
+            "collider_layer",
+            "ui_canvas",
+        ] {
+            let insp = list.iter().find(|i| i.type_id() == tid).unwrap();
+            assert!(matches!(insp.add_default(&bp, 1).components.get(tid), Some(Some(_))));
+            assert!(matches!(insp.remove().components.get(tid), Some(None)));
+        }
     }
 }

@@ -1,19 +1,67 @@
 use engine_audio::{
-    AudioEngine, AudioTransform3D, PlayVoiceRequest, VoiceSpatialParams, WwiseManifest,
+    AudioBankComp, AudioEngine, AudioListenerComp, AudioRoomComp, AudioSourceComp,
+    AudioTransform3D, PlayVoiceRequest, RtpcBindingRule, RtpcTargetKind, VoiceSpatialParams,
+    WwiseManifest,
 };
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{
-    AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp, CameraComp, EntityId,
-    GlobalTransform, Name, Transform,
-};
+use engine_ecs::components::{CameraComp, EntityId, GlobalTransform, Name, Transform};
 use engine_ecs::world::GameWorld;
 use engine_gameplay::GameplayCollisionWorld;
 use engine_gas::GameplayCueEvent;
-use engine_scene::gameplay_preset::build_gameplay_collision_world;
+use engine_scene::collision::build_gameplay_collision_world;
 use engine_script::{LuauRuntime, ScriptAudioAction};
+use engine_terrain::TerrainComp;
+use engine_vfs::{AudioCueRoute, ProjectAudioConfig};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
+
+/// Apply data-driven `ProjectAudioConfig` RTPC bindings to `AudioEngine` (zero hardcoded RTPC names).
+pub fn apply_manifest_audio_config(audio: &mut AudioEngine, cfg: &ProjectAudioConfig) {
+    let mut rules = Vec::new();
+    for b in &cfg.rtpc_bindings {
+        let prop = b.property.to_ascii_lowercase();
+        let target = match prop.as_str() {
+            "bus_volume_db" => RtpcTargetKind::BusVolumeDb {
+                bus_name: b.target.clone(),
+                in_min: b.in_min,
+                in_max: b.in_max,
+                out_min_db: b.out_min,
+                out_max_db: b.out_max,
+            },
+            "event_pitch" => {
+                let span = (b.in_max - b.in_min).abs().max(1e-5);
+                let slope = (b.out_max - b.out_min) / span;
+                let base = b.out_min - b.in_min * slope;
+                RtpcTargetKind::EventPitch {
+                    event_pattern: b.target.clone(),
+                    base,
+                    slope,
+                    min_val: b.out_min.min(b.out_max),
+                    max_val: b.out_min.max(b.out_max),
+                }
+            }
+            "event_volume_db" => {
+                let center = 0.5 * (b.in_min + b.in_max);
+                let span = (b.in_max - b.in_min).abs().max(1e-5);
+                let scale_db = (b.out_max - b.out_min) / span;
+                RtpcTargetKind::EventVolumeDb {
+                    event_pattern: b.target.clone(),
+                    center,
+                    scale_db,
+                    min_db: b.out_min.min(b.out_max),
+                    max_db: b.out_min.max(b.out_max),
+                }
+            }
+            _ => continue,
+        };
+        rules.push(RtpcBindingRule {
+            rtpc_name: b.rtpc_name.clone(),
+            target,
+        });
+    }
+    audio.set_rtpc_bindings(rules);
+}
 
 /// Extract a sanitized 3D audio pose (pos, forward = -Z, up = +Y) from a `GlobalTransform` matrix.
 pub(crate) fn mat4_to_audio_transform(m: Mat4, velocity: [f32; 3]) -> AudioTransform3D {
@@ -759,10 +807,16 @@ pub(crate) fn apply_script_audio_actions(
     world: &GameWorld,
     audio: &mut AudioEngine,
     actions: &[ScriptAudioAction],
+    playing_id_map: &mut std::collections::HashMap<u32, engine_audio::PlayingId>,
 ) {
     for act in actions {
         match act {
-            ScriptAudioAction::PostEvent { event, entity, pos } => {
+            ScriptAudioAction::PostEvent {
+                event,
+                entity,
+                pos,
+                assigned_playing_id,
+            } => {
                 let resolved_pos = pos.or_else(|| {
                     entity.and_then(|eid| {
                         world.hecs_entity(eid).and_then(|e| {
@@ -783,13 +837,82 @@ pub(crate) fn apply_script_audio_actions(
                     },
                     ..Default::default()
                 });
-                let _ = audio.post_event(event, entity.map(|e| e.0), spatial);
+                if let Ok(real_pid) = audio.post_event(event, entity.map(|e| e.0), spatial) {
+                    if *assigned_playing_id > 0 {
+                        playing_id_map.insert(*assigned_playing_id, real_pid);
+                    }
+                }
+            }
+            ScriptAudioAction::PlayFile {
+                path,
+                entity,
+                pos,
+                volume,
+                looping,
+                assigned_playing_id,
+            } => {
+                let resolved_pos = pos.or_else(|| {
+                    entity.and_then(|eid| {
+                        world.hecs_entity(eid).and_then(|e| {
+                            world
+                                .ecs
+                                .get::<&GlobalTransform>(e)
+                                .ok()
+                                .map(|g| g.0.w_axis.truncate().to_array())
+                                .or_else(|| world.ecs.get::<&Transform>(e).ok().map(|t| t.pos))
+                        })
+                    })
+                });
+                let spatial = resolved_pos
+                    .map(|p| VoiceSpatialParams {
+                        is_3d: true,
+                        transform: AudioTransform3D {
+                            pos: p,
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    })
+                    .unwrap_or_default();
+                let req = engine_audio::PlayVoiceRequest {
+                    entity_id: entity.map(|e| e.0),
+                    label: path.clone(),
+                    source: engine_audio::AudioStreamSource::File { uri: path.clone() },
+                    bus: "SFX".to_string(),
+                    volume_db: if *volume <= 1e-4 {
+                        engine_audio::SILENCE_DB
+                    } else {
+                        20.0 * volume.log10()
+                    },
+                    pitch_scale: 1.0,
+                    looping: *looping,
+                    spatial,
+                };
+                if let Ok(real_pid) = audio.play_native(req) {
+                    if *assigned_playing_id > 0 {
+                        playing_id_map.insert(*assigned_playing_id, real_pid);
+                    }
+                }
             }
             ScriptAudioAction::StopPlaying {
                 playing_id,
                 transition_ms,
             } => {
-                audio.stop_playing_id(engine_audio::PlayingId(*playing_id), *transition_ms);
+                let real_pid = playing_id_map
+                    .remove(playing_id)
+                    .unwrap_or(engine_audio::PlayingId(*playing_id));
+                audio.stop_playing_id(real_pid, *transition_ms);
+            }
+            ScriptAudioAction::StopEntity { entity } => {
+                let to_stop: Vec<engine_audio::PlayingId> = audio
+                    .inspect_snapshot()
+                    .voices
+                    .into_iter()
+                    .filter(|v| v.entity_id == Some(entity.0))
+                    .map(|v| engine_audio::PlayingId(v.playing_id))
+                    .collect();
+                for pid in to_stop {
+                    audio.stop_playing_id(pid, 20);
+                }
             }
             ScriptAudioAction::StopAll => {
                 audio.stop_all();
@@ -830,13 +953,35 @@ pub(crate) fn apply_script_audio_actions(
     }
 }
 
-/// Automatically bridge GAS `GameplayCueEvent` / `AnimNotifyKind::GameplayCue` tags to 3D Audio / Wwise Events.
+/// Route a `GameplayCueEvent` strictly via data-driven `ProjectManifest.audio.cue_routing` rules
+/// (zero hardcoded RPG/demo event names in closed-source engine core!).
 pub(crate) fn dispatch_gameplay_cue_audio(
     world: &GameWorld,
     audio: &mut AudioEngine,
     cue: &GameplayCueEvent,
+    cue_routes: &[AudioCueRoute],
 ) {
+    if cue_routes.is_empty() {
+        return;
+    }
     let tag_lower = cue.cue_tag.0.to_ascii_lowercase();
+    let Some(route) = cue_routes.iter().find(|r| {
+        let pat = r.cue_pattern.trim().to_ascii_lowercase();
+        if pat.is_empty() {
+            false
+        } else if pat == "*" {
+            true
+        } else if let Some(sub) = pat.strip_prefix('*').and_then(|s| s.strip_suffix('*')) {
+            tag_lower.contains(sub)
+        } else if let Some(prefix) = pat.strip_suffix('*') {
+            tag_lower.starts_with(prefix)
+        } else {
+            tag_lower == pat || tag_lower.contains(&pat)
+        }
+    }) else {
+        return;
+    };
+
     let entity_id = if cue.target_entity != 0 {
         Some(cue.target_entity)
     } else if cue.source_entity != 0 {
@@ -865,111 +1010,82 @@ pub(crate) fn dispatch_gameplay_cue_audio(
         ..Default::default()
     });
 
-    if tag_lower.contains("footstep") {
-        // Surface-aware Wwise Switch! Sample Chemistry, exact Voxel material under foot, & Terrain water
-        let surface = if let Some(p) = pos {
-            let cw = build_gameplay_collision_world(world);
-            let chem = cw.sample_chem_hazard(p[0], p[2]);
-            if chem.frost > 0.35 {
-                "Ice"
-            } else if chem.moisture > 0.45 {
-                "Water"
-            } else {
-                // Probe exact DestructibleVoxel material directly below foot `(p.y - 0.15)`
-                let foot = Vec3::new(p[0], p[1] - 0.12, p[2]);
-                let mut vox_surface: Option<&'static str> = None;
-                for v in &cw.voxels {
-                    if foot.x < v.world_aabb_min.x - 0.25
-                        || foot.x > v.world_aabb_max.x + 0.25
-                        || foot.y < v.world_aabb_min.y - 0.25
-                        || foot.y > v.world_aabb_max.y + 0.25
-                        || foot.z < v.world_aabb_min.z - 0.25
-                        || foot.z > v.world_aabb_max.z + 0.25
-                    {
-                        continue;
-                    }
-                    let loc = v.inv_global.transform_point3(foot);
-                    let vs = v.volume.voxel_size.max(0.02);
-                    let dims = v.volume.dims;
-                    let ox = -0.5 * (dims[0] as f32) * vs;
-                    let oz = -0.5 * (dims[2] as f32) * vs;
-                    let cx = ((loc.x - ox) / vs).floor() as i32;
-                    let cy = (loc.y / vs).floor() as i32;
-                    let cz = ((loc.z - oz) / vs).floor() as i32;
-                    'mat_probe: for dy in [-1, 0, 1] {
-                        let vy = cy + dy;
-                        if cx >= 0
-                            && vy >= 0
-                            && cz >= 0
-                            && (cx as u32) < dims[0]
-                            && (vy as u32) < dims[1]
-                            && (cz as u32) < dims[2]
-                        {
-                            let mat = v.volume.get(cx as u32, vy as u32, cz as u32);
-                            if mat != engine_destruct::VoxelMaterialKind::Empty {
-                                vox_surface = Some(match mat {
-                                    engine_destruct::VoxelMaterialKind::Wood => "Wood",
-                                    engine_destruct::VoxelMaterialKind::Ice => "Ice",
-                                    _ => "Stone",
-                                });
-                                break 'mat_probe;
-                            }
-                        }
-                    }
-                    if vox_surface.is_some() {
-                        break;
-                    }
-                }
-                if let Some(vsf) = vox_surface {
-                    vsf
-                } else {
-                    // Check if standing underwater on a TerrainComp with water_level
-                    let mut in_water = false;
-                    for &tid in world.entity_ids() {
-                        if !world.is_effective_active(tid) {
-                            continue;
-                        }
-                        if let Some(te) = world.hecs_entity(tid) {
-                            if let Ok(tc) = world.ecs.get::<&engine_ecs::components::TerrainComp>(te)
-                            {
-                                let g = world
-                                    .ecs
-                                    .get::<&GlobalTransform>(te)
-                                    .map(|gt| gt.0)
-                                    .unwrap_or(Mat4::IDENTITY);
-                                let s = tc.sample_world(g, p[0], p[2]);
-                                if s.is_underwater {
-                                    in_water = true;
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                    if in_water { "Water" } else { "Stone" }
+    if let Some(ref switch_group) = route.surface_switch_group {
+        let surface = probe_world_surface_material(world, pos);
+        if let Some(eid) = entity_id {
+            let _ = audio.set_switch(switch_group, surface, eid);
+        }
+    }
+    let _ = audio.post_event(&route.event_name, entity_id, spatial);
+}
+
+fn probe_world_surface_material(world: &GameWorld, pos: Option<[f32; 3]>) -> &'static str {
+    let Some(p) = pos else {
+        return "Stone";
+    };
+    let cw = build_gameplay_collision_world(world);
+    let chem = cw.sample_chem_hazard(p[0], p[2]);
+    if chem.frost > 0.35 {
+        return "Ice";
+    }
+    if chem.moisture > 0.45 {
+        return "Water";
+    }
+    let foot = Vec3::new(p[0], p[1] - 0.12, p[2]);
+    for v in &cw.voxels {
+        if foot.x < v.world_aabb_min.x - 0.25
+            || foot.x > v.world_aabb_max.x + 0.25
+            || foot.y < v.world_aabb_min.y - 0.25
+            || foot.y > v.world_aabb_max.y + 0.25
+            || foot.z < v.world_aabb_min.z - 0.25
+            || foot.z > v.world_aabb_max.z + 0.25
+        {
+            continue;
+        }
+        let loc = v.inv_global.transform_point3(foot);
+        let vs = v.volume.voxel_size.max(0.02);
+        let dims = v.volume.dims;
+        let ox = -0.5 * (dims[0] as f32) * vs;
+        let oz = -0.5 * (dims[2] as f32) * vs;
+        let cx = ((loc.x - ox) / vs).floor() as i32;
+        let cy = (loc.y / vs).floor() as i32;
+        let cz = ((loc.z - oz) / vs).floor() as i32;
+        for dy in [-1, 0, 1] {
+            let vy = cy + dy;
+            if cx >= 0
+                && vy >= 0
+                && cz >= 0
+                && (cx as u32) < dims[0]
+                && (vy as u32) < dims[1]
+                && (cz as u32) < dims[2]
+            {
+                let mat = v.volume.get(cx as u32, vy as u32, cz as u32);
+                if mat != engine_destruct::VoxelMaterialKind::Empty {
+                    return match mat {
+                        engine_destruct::VoxelMaterialKind::Wood => "Wood",
+                        engine_destruct::VoxelMaterialKind::Ice => "Ice",
+                        _ => "Stone",
+                    };
                 }
             }
-        } else {
-            "Stone"
-        };
-        if let Some(eid) = entity_id {
-            let _ = audio.set_switch("Surface", surface, eid);
         }
-        let _ = audio.post_event("Play_Footstep", entity_id, spatial);
-    } else if tag_lower.contains("heal") {
-        let _ = audio.post_event("Play_HealShrine", entity_id, spatial);
-    } else if tag_lower.contains("fire") || tag_lower.contains("burn") || tag_lower.contains("blast")
-    {
-        let _ = audio.post_event("Play_Fireball", entity_id, spatial);
-    } else if tag_lower.contains("frost") || tag_lower.contains("freeze") {
-        let _ = audio.post_event("Play_FrostNova", entity_id, spatial);
-    } else if tag_lower.contains("lightning") || tag_lower.contains("shock") {
-        let _ = audio.post_event("Play_Lightning", entity_id, spatial);
-    } else if tag_lower.contains("gate") {
-        let _ = audio.post_event("Play_GateOpen", entity_id, spatial);
-    } else if tag_lower.contains("sword") || tag_lower.contains("slash") || tag_lower.contains("hit")
-    {
-        let _ = audio.post_event("Play_SwordSlash", entity_id, spatial);
-    } else if tag_lower.contains("bell") {
-        let _ = audio.post_event("Play_Bell_Toll", entity_id, spatial);
     }
+    for &tid in world.entity_ids() {
+        if !world.is_effective_active(tid) {
+            continue;
+        }
+        if let Some(te) = world.hecs_entity(tid) {
+            if let Ok(tc) = world.ecs.get::<&TerrainComp>(te) {
+                let g = world
+                    .ecs
+                    .get::<&GlobalTransform>(te)
+                    .map(|gt| gt.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                if tc.sample_world(g, p[0], p[2]).is_underwater {
+                    return "Water";
+                }
+            }
+        }
+    }
+    "Stone"
 }

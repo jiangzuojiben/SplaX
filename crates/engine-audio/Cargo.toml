@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 description = "Headless Godot 4.x-inspired Audio Framework (AudioServer, AudioBus DSP, 3D Spatialization, cpal + symphonia) with native Audiokinetic Wwise middleware dynamic C-ABI bridge"
 
+[features]
+default = []
+waapi = ["dep:ureq"]
+
 [dependencies]
 glam = { workspace = true }
 serde = { workspace = true }
@@ -13,7 +17,7 @@ log = { workspace = true }
 libloading = { workspace = true }
 cpal = { workspace = true }
 symphonia = { workspace = true }
-ureq = { workspace = true }
+ureq = { workspace = true, optional = true }
 
 [dev-dependencies]
 ron = { workspace = true }

@@ -2,21 +2,18 @@ use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::render_settings::AnimMode;
 use engine_ecs::components::{
     CameraComp, CsgGroupComp, DirectionalLightComp, EntityId, ParticleVolumeComp,
-    PixelMaterialComp, ProceduralAnimComp, ProceduralSdfComp, Transform,
+    ProceduralAnimComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::scene_script::{ParticleVolume, SceneScript, SolidNode};
 use engine_splat::sdf::CsgOp;
 use glam::Vec3;
 
 /// External compatibility importer converting a legacy Ink-Studio-style declarative `SceneScript`
-/// into CodeClaw's decoupled orthogonal ECS `GameWorld`:
-/// - Splits monolithic `SolidNode` -> `Transform` + `ProceduralSdfComp` + `PixelMaterialComp` + optional `ProceduralAnimComp`
-/// - Splits `ParticleVolume` -> `Transform` + `ParticleVolumeComp` + `PixelMaterialComp` + optional `ProceduralAnimComp`
-/// - When the script contains cross-solid CSG boolean operations (`Subtract`, `Intersect`, `SmoothUnion`, `SmoothSubtract`),
-///   automatically wraps those solids under an explicit `CsgGroupComp` parent container so CSG sculpting works identically
-///   while independent entities outside CSG groups remain standalone and zero-rebake instanced.
+/// into CodeClaw's decoupled orthogonal L1 ECS `GameWorld`.
 pub fn import_scene_script(script: &SceneScript) -> GameWorld {
+    crate::plugins::ensure_builtin_components_registered();
     let meta = SceneMeta {
         name: script.name.clone(),
         default_res: script.default_res,
@@ -35,17 +32,22 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
     let csg_parent_id = if has_csg_interaction && !script.solids.is_empty() {
         let pid = EntityId(next_id);
         next_id += 1;
-        world.spawn_blueprint(EntityBlueprint {
-            id: Some(pid),
-            name: "CsgSculptGroup".to_string(),
-            active: true,
-            tags: vec!["csg_group".to_string()],
-            transform: Transform::default(),
-            csg_group: Some(CsgGroupComp {
-                resolution: Some(script.default_res),
-            }),
-            ..Default::default()
-        });
+        world.spawn_blueprint(
+            EntityBlueprint {
+                id: Some(pid),
+                name: "CsgSculptGroup".to_string(),
+                active: true,
+                tags: vec!["csg_group".to_string()],
+                transform: Transform::default(),
+                ..Default::default()
+            }
+            .with_comp(
+                "csg_group",
+                &CsgGroupComp {
+                    resolution: Some(script.default_res),
+                },
+            ),
+        );
         Some(pid)
     } else {
         None
@@ -59,16 +61,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
         } else {
             solid.name.clone()
         };
-        let anim = if solid.anim_mode != AnimMode::Static {
-            Some(ProceduralAnimComp {
-                mode: solid.anim_mode,
-                speed: solid.anim_speed,
-                range: solid.anim_range,
-            })
-        } else {
-            None
-        };
-        world.spawn_blueprint(EntityBlueprint {
+        let mut bp = EntityBlueprint {
             id: Some(id),
             name,
             active: true,
@@ -79,7 +72,11 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 scale: solid.scale,
             },
             parent: csg_parent_id,
-            sdf: Some(ProceduralSdfComp {
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
                 shape: solid.shape.clone(),
                 op: solid.op,
                 res_override: None,
@@ -87,8 +84,11 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 anisotropy: solid.anisotropy,
                 jitter: solid.jitter,
                 modifiers: solid.modifiers.clone(),
-            }),
-            material: Some(PixelMaterialComp {
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
                 color: solid.color,
                 color_alt: None,
                 ramp_id: solid.ramp_id,
@@ -98,10 +98,19 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 outline_group_id: solid.kind_id,
                 tint_override: false,
                 ..Default::default()
-            }),
-            anim,
-            ..Default::default()
-        });
+            },
+        );
+        if solid.anim_mode != AnimMode::Static {
+            bp.set_comp(
+                "anim",
+                &ProceduralAnimComp {
+                    mode: solid.anim_mode,
+                    speed: solid.anim_speed,
+                    range: solid.anim_range,
+                },
+            );
+        }
+        world.spawn_blueprint(bp);
     }
 
     for em in &script.emitters {
@@ -112,16 +121,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
         } else {
             em.name.clone()
         };
-        let anim = if em.anim_mode != AnimMode::Static {
-            Some(ProceduralAnimComp {
-                mode: em.anim_mode,
-                speed: em.anim_speed,
-                range: em.anim_range,
-            })
-        } else {
-            None
-        };
-        world.spawn_blueprint(EntityBlueprint {
+        let mut bp = EntityBlueprint {
             id: Some(id),
             name,
             active: true,
@@ -130,13 +130,20 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 pos: em.center,
                 ..Default::default()
             },
-            particle_volume: Some(ParticleVolumeComp {
+            ..Default::default()
+        }
+        .with_comp(
+            "particle_volume",
+            &ParticleVolumeComp {
                 half_extents: em.half_extents,
                 count: em.count,
                 radius: em.radius,
                 seed: em.seed,
-            }),
-            material: Some(PixelMaterialComp {
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
                 color: em.color,
                 color_alt: em.color_alt,
                 ramp_id: em.ramp_id,
@@ -146,13 +153,21 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 outline_group_id: em.kind_id,
                 tint_override: false,
                 ..Default::default()
-            }),
-            anim,
-            ..Default::default()
-        });
+            },
+        );
+        if em.anim_mode != AnimMode::Static {
+            bp.set_comp(
+                "anim",
+                &ProceduralAnimComp {
+                    mode: em.anim_mode,
+                    speed: em.anim_speed,
+                    range: em.anim_range,
+                },
+            );
+        }
+        world.spawn_blueprint(bp);
     }
 
-    // Compute approximate scene bounds across imported solids & emitters for default MainCamera framing.
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     for s in &script.solids {
@@ -179,60 +194,67 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
         (Vec3::new(0.0, 0.35, 0.0), 2.7)
     };
 
-    // Append default first-class SunLight AFTER imported solids/emitters so existing EntityIds never shift.
-    // rot_deg = [-54, 38, 0] + white tint + intensity 0.92 + ambient 0.36 matches RenderSettings::default() bit-for-bit!
     let sun_id = EntityId(next_id);
     next_id += 1;
-    world.spawn_blueprint(EntityBlueprint {
-        id: Some(sun_id),
-        name: "SunLight".to_string(),
-        active: true,
-        tags: vec!["light".to_string(), "sun".to_string()],
-        transform: Transform {
-            pos: [
-                center.x + radius * 0.85,
-                center.y + radius * 1.15,
-                center.z + radius * 0.70,
-            ],
-            rot_deg: [-54.0, 38.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 1.0, 1.0],
-            intensity: 0.92,
-            ambient: 0.36,
-            enabled: true,
+    world.spawn_blueprint(
+        EntityBlueprint {
+            id: Some(sun_id),
+            name: "SunLight".to_string(),
+            active: true,
+            tags: vec!["light".to_string(), "sun".to_string()],
+            transform: Transform {
+                pos: [
+                    center.x + radius * 0.85,
+                    center.y + radius * 1.15,
+                    center.z + radius * 0.70,
+                ],
+                rot_deg: [-54.0, 38.0, 0.0],
+                scale: [1.0; 3],
+            },
             ..Default::default()
-        }),
-        ..Default::default()
-    });
+        }
+        .with_comp(
+            "directional_light",
+            &DirectionalLightComp {
+                color: [1.0, 1.0, 1.0],
+                intensity: 0.92,
+                ambient: 0.36,
+                enabled: true,
+                ..Default::default()
+            },
+        ),
+    );
 
-    // Append default first-class MainCamera framed cleanly around the imported scene.
     let mut cam = OrbitCamera::new_isometric();
     cam.frame_bounds(center, radius);
     let cam_eye = cam.eye_position();
     let cam_id = EntityId(next_id);
-    world.spawn_blueprint(EntityBlueprint {
-        id: Some(cam_id),
-        name: "MainCamera".to_string(),
-        active: true,
-        tags: vec!["camera".to_string(), "main".to_string()],
-        transform: Transform {
-            pos: cam_eye.to_array(),
-            rot_deg: [-cam.pitch.to_degrees(), cam.yaw.to_degrees(), 0.0],
-            scale: [1.0; 3],
-        },
-        camera: Some(CameraComp {
-            projection: ProjectionMode::Orthographic,
-            fov_y_deg: cam.fov_y_deg,
-            ortho_half_height: cam.ortho_half_height,
-            near: cam.near,
-            far: cam.far,
-            focus_distance: cam.distance,
-            is_primary: true,
-        }),
-        ..Default::default()
-    });
+    world.spawn_blueprint(
+        EntityBlueprint {
+            id: Some(cam_id),
+            name: "MainCamera".to_string(),
+            active: true,
+            tags: vec!["camera".to_string(), "main".to_string()],
+            transform: Transform {
+                pos: cam_eye.to_array(),
+                rot_deg: [-cam.pitch.to_degrees(), cam.yaw.to_degrees(), 0.0],
+                scale: [1.0; 3],
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "camera",
+            &CameraComp {
+                projection: ProjectionMode::Orthographic,
+                fov_y_deg: cam.fov_y_deg,
+                ortho_half_height: cam.ortho_half_height,
+                near: cam.near,
+                far: cam.far,
+                focus_distance: cam.distance,
+                is_primary: true,
+            },
+        ),
+    );
 
     world
 }

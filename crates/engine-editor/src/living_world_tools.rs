@@ -1,11 +1,11 @@
-use engine_chemistry::ElementKind;
+use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{
-    DestructibleVoxelComp, EntityId, EnvironmentFieldComp, GlobalTransform, TerrainComp,
-};
+use engine_destruct::DestructibleVoxelComp;
+use engine_ecs::components::{EntityId, GlobalTransform};
 use engine_ecs::world::GameWorld;
 use engine_scene::spatial::raycast_world_sdf;
+use engine_terrain::TerrainComp;
 use glam::{Mat4, Vec3, Vec4};
 use std::path::PathBuf;
 
@@ -898,16 +898,19 @@ mod tests {
         use engine_destruct::VoxelRecipe;
         use engine_ecs::world::EntityBlueprint;
 
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::default();
         assert!(find_active_chemistry_entity(&world).is_none());
         assert!(!has_active_destructible_entity(&world));
 
-        let chem_id = world.spawn_blueprint(EntityBlueprint {
-            name: "ChemField".into(),
-            active: false,
-            environment_field: Some(EnvironmentFieldComp::default()),
-            ..Default::default()
-        });
+        let chem_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ChemField".into(),
+                active: false,
+                ..Default::default()
+            }
+            .with_comp("environment_field", &EnvironmentFieldComp::default()),
+        );
         assert!(find_active_chemistry_entity(&world).is_none());
 
         let _ = world.patch_entity(
@@ -919,18 +922,23 @@ mod tests {
         );
         assert_eq!(find_active_chemistry_entity(&world), Some(chem_id));
 
-        let vox_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Tower".into(),
-            active: true,
-            destructible_voxel: Some(DestructibleVoxelComp::new(
-                VoxelRecipe::OilBarrel {
-                    radius_vox: 2,
-                    height: 6,
-                },
-                0.18,
-            )),
-            ..Default::default()
-        });
+        let vox_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Tower".into(),
+                active: true,
+                ..Default::default()
+            }
+            .with_comp(
+                "destructible_voxel",
+                &DestructibleVoxelComp::new(
+                    VoxelRecipe::OilBarrel {
+                        radius_vox: 2,
+                        height: 6,
+                    },
+                    0.18,
+                ),
+            ),
+        );
         assert!(has_active_destructible_entity(&world));
 
         let _ = world.patch_entity(
@@ -961,21 +969,10 @@ mod tests {
 
             let add_patch = insp.add_default(&bp, 42);
             let rm_patch = insp.remove();
-            match type_id {
-                "pcg_world" => {
-                    assert!(matches!(add_patch.pcg_world, Some(Some(_))));
-                    assert!(matches!(rm_patch.pcg_world, Some(None)));
-                }
-                "environment_field" => {
-                    assert!(matches!(add_patch.environment_field, Some(Some(_))));
-                    assert!(matches!(rm_patch.environment_field, Some(None)));
-                    assert!(insp.interactive_in_play());
-                }
-                "destructible_voxel" => {
-                    assert!(matches!(add_patch.destructible_voxel, Some(Some(_))));
-                    assert!(matches!(rm_patch.destructible_voxel, Some(None)));
-                }
-                _ => unreachable!(),
+            assert!(matches!(add_patch.components.get(type_id), Some(Some(_))));
+            assert!(matches!(rm_patch.components.get(type_id), Some(None)));
+            if type_id == "environment_field" {
+                assert!(insp.interactive_in_play());
             }
         }
     }

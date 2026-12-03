@@ -3,23 +3,20 @@ pub mod components_ui;
 use engine_anim::{AnimInspectSnapshot, AnimPlayerComp, SkeletonComp};
 use engine_assets::codecs::{AssetFormat, GltfExportMode};
 use engine_audio::{
-    AudioBankRuntime, AudioListenerRuntime, AudioRoomRuntime, AudioSourceRuntime,
+    AudioBankComp, AudioBankRuntime, AudioListenerComp, AudioListenerRuntime, AudioRoomComp,
+    AudioRoomRuntime, AudioSourceComp, AudioSourceRuntime,
 };
-use engine_chemistry::ChemistryInspectSnapshot;
+use engine_chemistry::{ChemistryInspectSnapshot, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_destruct::DestructInspectSnapshot;
-use engine_ecs::components::{
-    AbilitySystemComp, AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp,
-    CharacterControllerComp, DestructibleVoxelComp, EntityId, EnvironmentFieldComp,
-    GlobalTransform, NavAgentComp, NavGridComp, TriggerVolumeComp,
-};
+use engine_destruct::{DestructInspectSnapshot, DestructibleVoxelComp};
+use engine_ecs::components::{ClothSheetComp, EntityId, GlobalTransform, ParticleVolumeComp};
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_gameplay::{
-    CharacterInspectSnapshot, NavAgentInspectSnapshot, NavGridInspectSnapshot,
-    TriggerInspectSnapshot,
+    CharacterControllerComp, CharacterInspectSnapshot, NavAgentComp, NavAgentInspectSnapshot,
+    NavGridComp, NavGridInspectSnapshot, TriggerInspectSnapshot, TriggerVolumeComp,
 };
-use engine_gas::GasInspectSnapshot;
+use engine_gas::{AbilitySystemComp, GasInspectSnapshot};
 use glam::{Mat4, Vec3};
 use std::path::PathBuf;
 
@@ -126,9 +123,8 @@ impl InspectorUiState {
             self.editing_entity = Some(id);
             self.name_draft = bp.name.clone();
             self.pcg_recipe_name_draft = bp
-                .pcg_world
-                .as_ref()
-                .map(|p| p.recipe.name.clone())
+                .get_comp::<engine_pcg::PcgWorldComp>("pcg_world")
+                .map(|p| p.recipe.name)
                 .unwrap_or_default();
             self.new_tag_draft.clear();
             self.new_gas_tag_draft.clear();
@@ -141,9 +137,11 @@ impl InspectorUiState {
             self.audio_new_rtpc_name.clear();
             self.audio_new_rtpc_val = 0.0;
             self.audio_new_bank_name.clear();
-            self.emitter_count_draft = bp.particle_volume.as_ref().map(|e| e.count);
-            self.cloth_cols_draft = bp.cloth.as_ref().map(|c| c.cols);
-            self.cloth_rows_draft = bp.cloth.as_ref().map(|c| c.rows);
+            self.emitter_count_draft = bp
+                .get_comp::<ParticleVolumeComp>("particle_volume")
+                .map(|e| e.count);
+            self.cloth_cols_draft = bp.get_comp::<ClothSheetComp>("cloth").map(|c| c.cols);
+            self.cloth_rows_draft = bp.get_comp::<ClothSheetComp>("cloth").map(|c| c.rows);
         }
     }
 }
@@ -463,9 +461,12 @@ pub fn draw_entity_inspector(
                                     dup.id = None;
                                     dup.name = format!("{}_Copy", bp.name);
                                     dup.transform.pos[0] += 0.35;
-                                    if let Some(ref mut m) = dup.material {
+                                    if let Some(mut m) =
+                                        dup.get_comp::<engine_splat::PixelMaterialComp>("material")
+                                    {
                                         m.outline_group_id =
                                             (world.entity_count() as u16 + 15).min(60000);
+                                        dup.set_comp("material", &m);
                                     }
                                     commands_out.push((
                                         EngineCommand::SpawnEntity { blueprint: dup },

@@ -9,7 +9,7 @@ pub mod synth;
 pub mod types;
 pub mod wwise;
 
-pub use backend::{AudioDriverMode, AudioEngine};
+pub use backend::{AudioDriverMode, AudioEngine, RtpcBindingRule, RtpcTargetKind};
 pub use bus::{AudioBusDef, AudioBusLayout, BusMixer, MASTER_BUS_NAME};
 pub use codec::{
     AudioEnergyMetrics, decode_audio_bytes, decode_audio_file, encode_wav_pcm16, measure_energy,
@@ -485,6 +485,8 @@ mod tests {
 
         // Wwise Semantic Emulation: Switch Surface=Ice + PostEvent("Play_Footstep") -> real PCM!
         let mut eng = AudioEngine::new(AudioBackendKind::Auto, AudioDriverMode::CaptureOffline);
+        assert!(eng.event_map.is_empty(), "Fresh AudioEngine must start with empty event map");
+        eng.seed_sample_defaults();
         eng.set_switch("Surface", "Ice", 42).unwrap();
         let pid = eng.post_event("Play_Footstep", Some(42), None).unwrap();
         assert!(pid.0 > 0);

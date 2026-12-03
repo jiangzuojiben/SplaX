@@ -1,12 +1,15 @@
-use crate::scene_doc::spawn_compiled_world_plan;
+use engine_scene::scene_doc::spawn_compiled_world_plan;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::FootprintShape;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    AbilitySystemComp, CameraComp, DirectionalLightComp, MpmBodyComp, MpmMaterialKind,
-    ParticleVolumeComp, PcgWorldComp, PixelMaterialComp, ProceduralSdfComp, Transform,
+    CameraComp, DirectionalLightComp, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, Transform,
 };
-use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+use engine_gas::AbilitySystemComp;
+use engine_pcg::PcgWorldComp;
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use crate::blueprint::{SampleBlueprint, spawn_sample};
+use engine_ecs::world::{GameWorld, SceneMeta};
 use engine_gas::{
     AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
     ModifierMagnitude, ModifierOp,
@@ -34,6 +37,7 @@ pub fn living_world_preset_world() -> GameWorld {
     let recipe = PcgWorldRecipe::living_valley_default().sanitized();
     let plan = compile_world_recipe(&recipe);
 
+    engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
         name: "CodeClaw — Living World Showcase".to_string(),
         default_res: 0.12,
@@ -42,7 +46,7 @@ pub fn living_world_preset_world() -> GameWorld {
     });
 
     // 1. PcgWorldComp controller (enables `claw pcg inspect` and Luau `ctx.pcg.get_seed()`)
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "PcgController".into(),
         tags: vec!["pcg".into(), "living_world".into()],
         pcg_world: Some(PcgWorldComp {
@@ -177,7 +181,7 @@ pub fn living_world_preset_world() -> GameWorld {
         0.18,
     );
     crate_dv.outline_group_id = 340;
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "RiverbankCrateStack".into(),
         tags: vec![
             "destructible".into(),
@@ -331,7 +335,7 @@ pub fn living_world_preset_world() -> GameWorld {
         ..Default::default()
     });
 
-    let hero_id = world.spawn_blueprint(EntityBlueprint {
+    let hero_id = spawn_sample(&mut world, SampleBlueprint {
         name: "Elementalist".into(),
         tags: vec![
             "player".into(),
@@ -360,7 +364,7 @@ pub fn living_world_preset_world() -> GameWorld {
                                outline_id: u16,
                                emissive_intensity: f32,
                                emissive_color: [f32; 3]| {
-        world.spawn_blueprint(EntityBlueprint {
+        spawn_sample(&mut world, SampleBlueprint {
             name: name.into(),
             parent: Some(hero_id),
             tags: vec!["hero_part".into()],
@@ -607,7 +611,7 @@ pub fn living_world_preset_world() -> GameWorld {
         .initial_tags
         .push(GameplayTag::new("Faction.Target"));
     slime_asc.initial_tags.push(GameplayTag::new("Creature.Slime"));
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "RiverTargetSlime".into(),
         tags: vec![
             "mpm".into(),
@@ -693,7 +697,7 @@ pub fn living_world_preset_world() -> GameWorld {
         })
     };
     let fluid_y = sample_at(fluid_xz.x, fluid_xz.y).height.max(water_level) + 0.56;
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "UpstreamWaterDrop".into(),
         tags: vec!["mpm".into(), "fluid".into(), "water".into()],
         transform: Transform {
@@ -729,7 +733,7 @@ pub fn living_world_preset_world() -> GameWorld {
     });
 
     // 7. Crisp Golden Afternoon `MainSun`
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "MainSun".into(),
         tags: vec!["light".into(), "sun".into()],
         transform: Transform {
@@ -771,7 +775,7 @@ pub fn living_world_preset_world() -> GameWorld {
     .normalize();
     let cam_eye = focus + cam_back * cam_dist;
 
-    world.spawn_blueprint(EntityBlueprint {
+    spawn_sample(&mut world, SampleBlueprint {
         name: "MainCamera".into(),
         tags: vec!["camera".into(), "main".into()],
         transform: Transform {
@@ -798,13 +802,16 @@ pub fn living_world_preset_world() -> GameWorld {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scene_doc::{
-        SceneDoc, assemble_scene_instances, builtin_world_by_name, resolve_active_directional_light,
+    use crate::builtin_world_by_name;
+    use engine_assets::asset_server::AssetServer;
+    use engine_chemistry::EnvironmentFieldComp;
+    use engine_core::camera::OrbitCamera;
+    use engine_ecs::components::GlobalTransform;
+    use engine_scene::scene_doc::{
+        SceneDoc, assemble_scene_instances, resolve_active_directional_light,
         resolve_primary_camera,
     };
-    use engine_assets::asset_server::AssetServer;
-    use engine_core::camera::OrbitCamera;
-    use engine_ecs::components::{EnvironmentFieldComp, GlobalTransform, TerrainComp};
+    use engine_terrain::TerrainComp;
 
     #[test]
     fn living_world_preset_builds_complete_ecosystem_and_ron_roundtrips() {
@@ -952,3 +959,4 @@ mod tests {
         );
     }
 }
+

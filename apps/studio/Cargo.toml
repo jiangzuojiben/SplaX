@@ -8,15 +8,11 @@ name = "claw-studio"
 path = "src/main.rs"
 
 [dependencies]
-engine-core.workspace = true
-engine-splat.workspace = true
-engine-ecs.workspace = true
-engine-scene.workspace = true
-engine-assets.workspace = true
+engine-vfs.workspace = true
 engine-command.workspace = true
 engine-gpu.workspace = true
-engine-render.workspace = true
 engine-runtime.workspace = true
+engine-samples.workspace = true
 engine-editor.workspace = true
 wgpu.workspace = true
 winit.workspace = true

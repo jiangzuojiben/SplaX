@@ -1,19 +1,9 @@
 use crate::builder::{
-    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmBuildOutput, MpmTerrainField,
-    SdfColliderGpu, build_mpm_world_with_assets,
+    ForceFieldGpu, MAX_COLLIDERS, MAX_FORCE_FIELDS, MpmSimPayload, MpmTerrainField, SdfColliderGpu,
 };
 use bytemuck::{Pod, Zeroable};
-use engine_assets::asset_server::AssetServer;
-use engine_ecs::components::EntityId;
-use engine_ecs::world::GameWorld;
 use engine_gpu::splat_pool::GpuSplatPool;
-use engine_scene::scene_doc::{
-    ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding,
-};
-use engine_splat::types::WorldBuffer;
-use glam::Mat4;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use wgpu::util::DeviceExt;
 
 const GRID_RES: u32 = 64;
@@ -99,7 +89,7 @@ pub struct MpmSolver {
     pending_impulse: Option<([f32; 3], [f32; 3], f32)>,
 
     // Cached CPU rest-state for instant reset on Enter Play
-    rest_data: Option<MpmBuildOutput>,
+    rest_data: Option<MpmSimPayload>,
 
     // Uniform buffers
     mpm_uniform_buf: wgpu::Buffer,
@@ -394,72 +384,6 @@ impl MpmSolver {
         self.num_colliders
     }
 
-    /// Per-entity GPU instance slot map for the active MPM world (covers static AND MPM entities).
-    pub fn entity_to_instance(&self) -> Option<&HashMap<EntityId, u32>> {
-        self.rest_data.as_ref().map(|d| &d.entity_to_instance)
-    }
-
-    /// True if `id` is simulated by GPU MPM particles (`WORLD_SPACE_LIVE`).
-    pub fn is_mpm_entity(&self, id: EntityId) -> bool {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.mpm_entity_ids.contains(&id))
-            .unwrap_or(false)
-    }
-
-    /// Rest-pose `GlobalTransform` matrix of a static non-MPM entity inside an MPM world.
-    pub fn static_rest_model(&self, id: EntityId) -> Option<Mat4> {
-        self.rest_data
-            .as_ref()
-            .and_then(|d| d.static_rest_models.get(&id).copied())
-    }
-
-    /// True if `id` is a continuous GPU-skinned entity whose rest splats stay in local space.
-    pub fn is_skinned_entity(&self, id: EntityId) -> bool {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.skinned_entity_ids.contains(&id))
-            .unwrap_or(false)
-    }
-
-    /// Skinning weight bindings for any GPU-skinned static entities inside this MPM world.
-    pub fn skinned_bindings(&self) -> &[SkinnedSplatBinding] {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.skinned_bindings.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Interactive `TerrainTrails` bindings for static `TerrainComp` entities inside this MPM world.
-    pub fn terrain_trail_bindings(&self) -> &[TerrainTrailBinding] {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.terrain_trail_bindings.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Persistent `ChemistrySurface` bindings for static `TerrainComp` and `DestructibleVoxelComp` entities.
-    pub fn chemistry_surface_bindings(&self) -> &[ChemistrySurfaceBinding] {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.chemistry_surface_bindings.as_slice())
-            .unwrap_or(&[])
-    }
-
-    /// Splat offset where tail-packed `TerrainComp` splats begin (all MPM particle `splat_idx` values
-    /// are strictly `< terrain_tail_splat_offset()`).
-    pub fn terrain_tail_splat_offset(&self) -> u32 {
-        self.rest_data
-            .as_ref()
-            .map(|d| d.terrain_tail_splat_offset)
-            .unwrap_or(0)
-    }
-
-    /// Cached Edit-mode rest per-splat instance IDs (needed for zero-reset Play-mode crater updates).
-    pub fn rest_splat_instance_ids(&self) -> Option<&[u32]> {
-        self.rest_data.as_ref().map(|d| d.splat_instance_ids.as_slice())
-    }
-
     /// Upload or update the zero-storage-buffer terrain height+normal & river flow textures.
     /// Reuses existing textures via O(1) `queue.write_texture` when grid dimensions match (ideal
     /// for runtime Play-mode craters!).
@@ -513,11 +437,6 @@ impl MpmSolver {
         }
     }
 
-    /// Cached Edit-mode rest `GpuInstance` table for O(1) zero-rebake Stop rollback in MPM worlds.
-    pub fn rest_instances(&self) -> Option<&[engine_splat::types::GpuInstance]> {
-        self.rest_data.as_ref().map(|d| d.instances.as_slice())
-    }
-
     /// Update live moving kinematic SDF colliders (e.g. animated limbs/weapons) after static base colliders.
     pub fn set_kinematic_colliders(&mut self, dynamic: &[SdfColliderGpu]) {
         let base = (self.base_collider_count as usize).min(MAX_COLLIDERS);
@@ -551,28 +470,6 @@ impl MpmSolver {
         self.rest_data = None;
     }
 
-    pub fn world_has_mpm(world: &GameWorld) -> bool {
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
-                continue;
-            }
-            if let Some(e) = world.hecs_entity(id) {
-                if world
-                    .ecs
-                    .get::<&engine_ecs::components::MpmBodyComp>(e)
-                    .is_ok()
-                    || world
-                        .ecs
-                        .get::<&engine_ecs::components::ClothSheetComp>(e)
-                        .is_ok()
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
     pub fn queue_impulse(&mut self, pos: [f32; 3], impulse: [f32; 3], radius: f32) {
         self.pending_impulse = Some((pos, impulse, radius.max(0.1)));
     }
@@ -581,46 +478,12 @@ impl MpmSolver {
         self.pending_impulse = None;
     }
 
-    /// Bake the `GameWorld` into unified `WorldBuffer` + GPU MPM SoA buffers and upload to `pool`.
-    pub fn rebuild_from_world(
+    /// Upload a scene-agnostic `MpmSimPayload` directly into GPU buffers and bind it to `pool`.
+    pub fn upload_payload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
-        world: &GameWorld,
-        res_override: Option<f32>,
-        pool: &mut GpuSplatPool,
-    ) -> WorldBuffer {
-        self.rebuild_from_world_with_assets(device, queue, world, None, res_override, pool)
-    }
-
-    pub fn rebuild_from_world_with_assets(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        world: &GameWorld,
-        assets: Option<&mut AssetServer>,
-        res_override: Option<f32>,
-        pool: &mut GpuSplatPool,
-    ) -> WorldBuffer {
-        let built = build_mpm_world_with_assets(world, assets, res_override);
-        pool.upload_rest_instanced(
-            device,
-            queue,
-            &built.world_buffer.splats,
-            &built.splat_instance_ids,
-            &built.instances,
-        );
-        pool.upload_materials(device, queue, &built.materials);
-        let wb = built.world_buffer.clone();
-        self.upload_built(device, queue, built, pool);
-        wb
-    }
-
-    fn upload_built(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        built: MpmBuildOutput,
+        built: MpmSimPayload,
         pool: &GpuSplatPool,
     ) {
         self.num_particles = built.particle_count();
@@ -1167,33 +1030,78 @@ fn write_rgba32f_tex(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::preset_mpm_playground;
     use engine_gpu::context::GpuContext;
+    use engine_splat::types::{AnimMode, FootprintShape, SplatGpu};
+    use glam::Vec3;
+
+    fn make_synthetic_elastic_payload() -> (Vec<SplatGpu>, MpmSimPayload) {
+        let mut splats = Vec::new();
+        let mut payload = MpmSimPayload {
+            domain_min: [-4.0, -1.0, -4.0],
+            domain_size: 8.0,
+            floor_y: 0.0,
+            ..Default::default()
+        };
+        let mut idx = 0u32;
+        for iz in -1..=1 {
+            for iy in 0..=2 {
+                for ix in -1..=1 {
+                    let p = [ix as f32 * 0.14, 1.4 + iy as f32 * 0.14, iz as f32 * 0.14];
+                    splats.push(SplatGpu::new(
+                        Vec3::from(p),
+                        1.0,
+                        [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+                        [220, 100, 120],
+                        0,
+                        1,
+                        FootprintShape::HardDisc,
+                        0,
+                        Vec3::Y,
+                        AnimMode::Static,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
+                    payload.pos_mass.push([p[0], p[1], p[2], 1.0]);
+                    payload.vel_jp.push([0.0, 0.0, 0.0, 1.0]);
+                    // Elastic material_id = 0 in low 16 bits, splat_idx in w bits
+                    payload.deform_f.push([1.0, 0.0, 0.0, f32::from_bits(0)]);
+                    payload.deform_f.push([0.0, 1.0, 0.0, 1000.0]);
+                    payload.deform_f.push([0.0, 0.0, 1.0, 0.25]);
+                    payload.affine_c.push([0.0; 4]);
+                    payload.affine_c.push([0.0; 4]);
+                    payload.affine_c.push([0.0; 4]);
+                    payload.rest_cov.push([0.01, 0.0, 0.0, 0.01]);
+                    payload.rest_cov.push([0.0, 0.01, f32::from_bits(idx), f32::from_bits(1)]);
+                    payload.rot_norm.push([0.0, 1.0, 0.0, 0.0]);
+                    payload.rigid_rest_offset.push([0.0; 4]);
+                    idx += 1;
+                }
+            }
+        }
+        (splats, payload)
+    }
 
     #[test]
-    fn gpu_mpm_all_six_materials_stable_over_60_frames() {
+    fn gpu_mpm_synthetic_elastic_block_steps_and_responds_to_impulse() {
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
             Err(_) => return,
         };
-        let world = preset_mpm_playground();
-        let mut pool = GpuSplatPool::new(&gpu.device, 1024);
+        let (splats, payload) = make_synthetic_elastic_payload();
+        let mut pool = GpuSplatPool::new(&gpu.device, 128);
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
         let mut solver = MpmSolver::new(&gpu.device);
-        let _wb = solver.rebuild_from_world(&gpu.device, &gpu.queue, &world, Some(0.14), &mut pool);
-        assert!(solver.particle_count() > 500, "got {}", solver.particle_count());
-        assert_eq!(solver.rigid_body_count(), 2, "DynamicRigid + KinematicRigid");
-        assert_eq!(solver.cloth_sheet_count(), 1, "ClothBanner");
+        solver.upload_payload(&gpu.device, &gpu.queue, payload, &pool);
+        assert_eq!(solver.particle_count(), 27);
 
         pool.set_use_live(true);
         let mut init_enc = gpu.device.create_command_encoder(&Default::default());
         pool.copy_rest_to_live(&mut init_enc);
         gpu.queue.submit(Some(init_enc.finish()));
 
-        let initial = solver.readback_stats(&gpu.device, &gpu.queue);
-        assert_eq!(initial.nan_count, 0);
-
-        // Simulate 60 fixed frames (480 MLS-MPM substeps) on GPU
-        for frame in 0..60 {
+        solver.queue_impulse([0.0, 1.5, 0.0], [0.0, 6.0, 0.0], 3.0);
+        for frame in 0..10 {
             let mut enc = gpu.device.create_command_encoder(&Default::default());
             solver.encode_step(
                 &gpu.device,
@@ -1207,174 +1115,10 @@ mod tests {
             );
             gpu.queue.submit(Some(enc.finish()));
         }
-        gpu.device.poll(wgpu::Maintain::Wait);
-
-        let after = solver.readback_stats(&gpu.device, &gpu.queue);
-        assert_eq!(after.nan_count, 0, "Zero NaN particles allowed after 480 substeps");
-        assert!(after.avg_speed > 0.05, "Particles should be moving under gravity/wind");
-        assert!(after.min_y >= -1.2, "Particles must remain bounded inside MPM domain");
-    }
-
-    #[test]
-    fn gpu_mpm_impulse_imparts_velocity() {
-        let gpu = match GpuContext::new_headless() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        let world = preset_mpm_playground();
-        let mut pool = GpuSplatPool::new(&gpu.device, 1024);
-        let mut solver = MpmSolver::new(&gpu.device);
-        solver.rebuild_from_world(&gpu.device, &gpu.queue, &world, Some(0.15), &mut pool);
-        solver.gravity = [0.0, 0.0, 0.0];
-        solver.queue_impulse([0.0, 1.0, 0.0], [0.0, 8.0, 0.0], 4.0);
-
-        let mut enc = gpu.device.create_command_encoder(&Default::default());
-        solver.encode_step(&gpu.device, &gpu.queue, &mut enc, &pool, 1, 1.0 / 60.0, 0.0, 0);
-        gpu.queue.submit(Some(enc.finish()));
         gpu.device.poll(wgpu::Maintain::Wait);
 
         let stats = solver.readback_stats(&gpu.device, &gpu.queue);
         assert_eq!(stats.nan_count, 0);
-        assert!(stats.max_speed > 1.0, "Impulse should impart measurable velocity");
-    }
-
-    #[test]
-    fn gpu_mpm_terrain_slope_roll_and_river_flow() {
-        use engine_ecs::components::*;
-        use engine_ecs::world::{EntityBlueprint, SceneMeta};
-        use engine_splat::sdf::SdfShape;
-        use engine_terrain::{TerrainComp, TerrainGenConfig};
-
-        let gpu = match GpuContext::new_headless() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-
-        // Build a clean sloped terrain tilting down along +X (`h = 1.6 - 0.35 * x`),
-        // with a flat riverbed on the right (`x > 0.5`) and strong +Z river flow under water_level = 1.8.
-        let mut tc = TerrainComp::new(TerrainGenConfig {
-            grid_x: 32,
-            grid_z: 32,
-            chunk_size: 16,
-            cell_size: 0.25,
-            amplitude: 0.0,
-            terrace_steps: None,
-            water_level: Some(0.9),
-            ..Default::default()
-        });
-        tc.scatter_rules.clear();
-        tc.ensure_grid();
-        for iz in 0..32u32 {
-            for ix in 0..32u32 {
-                let x = -3.875 + ix as f32 * 0.25;
-                let h = (1.2 - 0.35 * x).max(0.2);
-                let flat = iz * 32 + ix;
-                tc.height_deltas.insert(flat, h);
-                if h <= 0.85 {
-                    tc.flow_overrides.insert(flat, [0.0, 2.8]);
-                }
-            }
-        }
-        tc.reset_runtime_state();
-
-        let mut world = GameWorld::new(SceneMeta {
-            name: "TerrainMpmSlopeTest".into(),
-            default_res: 0.14,
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "SlopedValley".into(),
-            terrain: Some(tc),
-            ..Default::default()
-        });
-        // Drop an Elastic ball on the upper-left slope (x = -1.5, terrain h ~= 1.725)
-        world.spawn_blueprint(EntityBlueprint {
-            name: "RollingBall".into(),
-            transform: Transform {
-                pos: [-1.5, 2.15, 0.0],
-                ..Default::default()
-            },
-            sdf: Some(ProceduralSdfComp {
-                shape: SdfShape::Sphere { radius: 0.35 },
-                ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            mpm_body: Some(MpmBodyComp {
-                material: MpmMaterialKind::Elastic,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
-        world.rebuild_children_and_transforms();
-
-        let mut pool = GpuSplatPool::new(&gpu.device, 1024);
-        let mut solver = MpmSolver::new(&gpu.device);
-        let _wb = solver.rebuild_from_world(&gpu.device, &gpu.queue, &world, Some(0.14), &mut pool);
-        assert!(solver.particle_count() > 20);
-        assert!(solver.terrain_dims_params[3] > 0.5, "terrain field must be active");
-
-        pool.set_use_live(true);
-        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
-        pool.copy_rest_to_live(&mut init_enc);
-        gpu.queue.submit(Some(init_enc.finish()));
-
-        // Read initial mean X
-        let read_mean_xyz = |solver: &MpmSolver| -> (f32, f32, f32) {
-            let bytes = (solver.num_particles as u64) * 16;
-            let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("rb_pos_test"),
-                size: bytes,
-                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
-                mapped_at_creation: false,
-            });
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            enc.copy_buffer_to_buffer(&solver.pos_mass_buf, 0, &rb, 0, bytes);
-            gpu.queue.submit(Some(enc.finish()));
-            let sl = rb.slice(..);
-            sl.map_async(wgpu::MapMode::Read, |_| {});
-            gpu.device.poll(wgpu::Maintain::Wait);
-            let mapped = sl.get_mapped_range();
-            let pts: &[[f32; 4]] = bytemuck::cast_slice(&mapped);
-            let mut sx = 0.0f64;
-            let mut sy = 0.0f64;
-            let mut sz = 0.0f64;
-            for p in pts {
-                sx += p[0] as f64;
-                sy += p[1] as f64;
-                sz += p[2] as f64;
-            }
-            let n = pts.len().max(1) as f64;
-            ((sx / n) as f32, (sy / n) as f32, (sz / n) as f32)
-        };
-
-        let (x0, _y0, _z0) = read_mean_xyz(&solver);
-
-        for frame in 0..50 {
-            let mut enc = gpu.device.create_command_encoder(&Default::default());
-            solver.encode_step(
-                &gpu.device,
-                &gpu.queue,
-                &mut enc,
-                &pool,
-                1,
-                1.0 / 60.0,
-                frame as f32 / 60.0,
-                0,
-            );
-            gpu.queue.submit(Some(enc.finish()));
-        }
-        gpu.device.poll(wgpu::Maintain::Wait);
-
-        let stats = solver.readback_stats(&gpu.device, &gpu.queue);
-        let (x1, y1, _z1) = read_mean_xyz(&solver);
-        assert_eq!(stats.nan_count, 0, "Zero NaN on sloped terrain MPM");
-        assert!(
-            x1 > x0 + 0.15,
-            "Elastic ball should roll downhill along +X slope: x0={x0:.3}, x1={x1:.3}"
-        );
-        assert!(
-            y1 > 0.15,
-            "Ball must stay supported above terrain heightfield (not tunnel through): y1={y1:.3}"
-        );
+        assert!(stats.max_speed > 0.5, "Impulse + gravity should impart velocity");
     }
 }

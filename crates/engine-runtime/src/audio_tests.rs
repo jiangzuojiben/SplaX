@@ -1,7 +1,10 @@
 use crate::host::EngineHost;
-use engine_audio::{measure_energy, render_waveform_spectrum_rgba8};
+use engine_audio::{
+    AudioListenerComp, AudioRoomComp, AudioSourceComp, measure_energy,
+    render_waveform_spectrum_rgba8,
+};
 use engine_command::command::{CommandSource, EngineCommand, SimControl};
-use engine_ecs::components::{AudioRoomComp, AudioSourceComp, EntityId};
+use engine_ecs::components::EntityId;
 use engine_gpu::context::GpuContext;
 use std::path::PathBuf;
 
@@ -40,6 +43,7 @@ fn audio_showcase_3source_occlusion_portal_opening_voxel_blast_and_stop_rollback
         240,
         None,
     );
+    host.install_test_samples();
 
     // 1. Verify OpenRPC discovery lists all 8 new audio endpoints
     let disc = host
@@ -196,7 +200,7 @@ fn audio_showcase_3source_occlusion_portal_opening_voxel_blast_and_stop_rollback
         let pw = host.play_world.as_ref().unwrap();
         let lc = pw
             .ecs
-            .get::<&engine_ecs::components::AudioListenerComp>(pw.hecs_entity(hero_id).unwrap())
+            .get::<&AudioListenerComp>(pw.hecs_entity(hero_id).unwrap())
             .unwrap();
         let speed = glam::Vec3::from(lc.runtime.velocity).length();
         assert!(
@@ -479,6 +483,7 @@ fn audio_capture_visual_and_spectrum_showcase_pngs() {
             600,
             None,
         );
+        host.install_test_samples();
         host.execute_command(
             &gpu.device,
             &gpu.queue,

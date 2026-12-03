@@ -1,32 +1,30 @@
+use crate::ink_studio::{import_scene_script, to_baker_solid, to_baker_volume};
+use engine_anim::SkeletonComp;
 use engine_assets::asset_server::AssetServer;
-use engine_assets::importers::ink_studio::{
-    import_scene_script, to_baker_solid, to_baker_volume,
-};
+use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
 use engine_core::render_settings::{AnimMode, AssetId, FootprintShape, RenderSettings};
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, CsgGroupComp, DestructibleVoxelComp,
-    DirectionalLightComp, EntityId, EnvironmentFieldComp, ForceFieldComp, ForceFieldKind,
-    GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, ParticleVolumeComp, PixelMaterialComp,
-    PointLightComp, ProceduralAnimComp, ProceduralSdfComp, RectLightComp, SkyLightComp,
-    SkyLightMode, SplatAssetRefComp, SplatPaintLayerComp, SpotLightComp, SpriteExtrudeComp,
-    TerrainComp, Transform,
+    CameraComp, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform,
+    Name, ParticleVolumeComp, PointLightComp, ProceduralAnimComp, RectLightComp, SkyLightComp,
+    SkyLightMode, SplatAssetRefComp, SpotLightComp, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
-use engine_splat::baker::{
-    bake_scene_script, preset_floating_island, preset_footprint_showcase, preset_retro_monolith,
-};
+use engine_splat::baker::bake_scene_script;
 use engine_splat::paint::{
-    BuiltInStamp, PaintBlendMode, PaintDab, PaintFalloff, PaintOp, PaintStrokeStyle,
-    apply_paint_layer_to_splats_with_offset,
+    PaintOp, SplatPaintLayerComp, apply_paint_layer_to_splats_with_offset,
 };
 use engine_splat::scene_script::{SceneScript, SolidNode};
-use engine_splat::sdf::{CsgOp, SdfAxis, SdfModifier, SdfShape};
-use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
+use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sprite_extrude::{SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::types::{
     GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis,
     pack_kind_footprint, pack_rgb_ramp, tangent_basis, unpack_kind_footprint, unpack_rgb_ramp,
 };
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_terrain::TerrainComp;
+use engine_vfs::Vfs;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -35,23 +33,236 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
-/// Rich engine scene document (`.ron` / `.json`) representing a decoupled orthogonal ECS `GameWorld`,
-/// while remaining 100% backward-compatible with legacy Ink-Studio-style `SceneScript` files.
+pub const SCENE_SCHEMA_VERSION: u32 = 1;
+
+fn default_scene_schema_version() -> u32 {
+    SCENE_SCHEMA_VERSION
+}
+
+fn default_engine_version() -> String {
+    env!("CARGO_PKG_VERSION").to_string()
+}
+
+/// Rich engine scene document (`.ron` / `.json`, Schema v1) representing a decoupled orthogonal
+/// ECS `GameWorld`, while remaining 100% backward-compatible with legacy unversioned `SceneDoc`
+/// and Ink-Studio-style `SceneScript` files.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SceneDoc {
+    #[serde(default = "default_scene_schema_version")]
+    pub schema_version: u32,
+    #[serde(default = "default_engine_version")]
+    pub engine_version: String,
     pub meta: SceneMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_settings: Option<RenderSettings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_camera: Option<OrbitCamera>,
     pub entities: Vec<EntityBlueprint>,
+}
+
+/// Backward-compatible RON deserializer for legacy v0 `.ron` scenes whose entities used
+/// flat typed optional fields (`sdf: Some(...)`, `material: Some(...)`, etc.) prior to L1 ECS inversion.
+#[derive(Deserialize)]
+struct LegacyV0SceneDoc {
+    #[serde(default)]
+    schema_version: u32,
+    #[serde(default = "default_engine_version")]
+    engine_version: String,
+    meta: SceneMeta,
+    #[serde(default)]
+    render_settings: Option<RenderSettings>,
+    #[serde(default)]
+    editor_camera: Option<OrbitCamera>,
+    entities: Vec<LegacyV0EntityBlueprint>,
+}
+
+#[derive(Deserialize)]
+struct LegacyV0EntityBlueprint {
+    #[serde(default)]
+    id: Option<EntityId>,
+    #[serde(default)]
+    name: String,
+    #[serde(default = "default_true_v0")]
+    active: bool,
+    #[serde(default)]
+    tags: Vec<String>,
+    #[serde(default)]
+    transform: Transform,
+    #[serde(default)]
+    parent: Option<EntityId>,
+    #[serde(default)]
+    splat_asset: Option<SplatAssetRefComp>,
+    #[serde(default)]
+    csg_group: Option<CsgGroupComp>,
+    #[serde(default)]
+    sdf: Option<ProceduralSdfComp>,
+    #[serde(default)]
+    particle_volume: Option<ParticleVolumeComp>,
+    #[serde(default)]
+    cloth: Option<ClothSheetComp>,
+    #[serde(default)]
+    material: Option<PixelMaterialComp>,
+    #[serde(default)]
+    anim: Option<ProceduralAnimComp>,
+    #[serde(default)]
+    mpm_body: Option<engine_ecs::components::MpmBodyComp>,
+    #[serde(default)]
+    force_field: Option<engine_ecs::components::ForceFieldComp>,
+    #[serde(default)]
+    directional_light: Option<DirectionalLightComp>,
+    #[serde(default)]
+    point_light: Option<PointLightComp>,
+    #[serde(default)]
+    spot_light: Option<SpotLightComp>,
+    #[serde(default)]
+    rect_light: Option<RectLightComp>,
+    #[serde(default)]
+    sky_light: Option<SkyLightComp>,
+    #[serde(default)]
+    camera: Option<CameraComp>,
+    #[serde(default)]
+    ability_system: Option<engine_gas::AbilitySystemComp>,
+    #[serde(default)]
+    script: Option<engine_ecs::components::ScriptComp>,
+    #[serde(default)]
+    skeleton: Option<SkeletonComp>,
+    #[serde(default)]
+    anim_player: Option<engine_anim::AnimPlayerComp>,
+    #[serde(default)]
+    bone_socket: Option<engine_anim::BoneSocketComp>,
+    #[serde(default)]
+    terrain: Option<TerrainComp>,
+    #[serde(default)]
+    pcg_world: Option<engine_pcg::PcgWorldComp>,
+    #[serde(default)]
+    environment_field: Option<EnvironmentFieldComp>,
+    #[serde(default)]
+    destructible_voxel: Option<DestructibleVoxelComp>,
+    #[serde(default)]
+    splat_paint_layer: Option<SplatPaintLayerComp>,
+    #[serde(default)]
+    sprite_extrude: Option<SpriteExtrudeComp>,
+    #[serde(default)]
+    character_controller: Option<engine_gameplay::CharacterControllerComp>,
+    #[serde(default)]
+    trigger_volume: Option<engine_gameplay::TriggerVolumeComp>,
+    #[serde(default)]
+    nav_grid: Option<engine_gameplay::NavGridComp>,
+    #[serde(default)]
+    nav_agent: Option<engine_gameplay::NavAgentComp>,
+    #[serde(default)]
+    audio_listener: Option<engine_audio::AudioListenerComp>,
+    #[serde(default)]
+    audio_source: Option<engine_audio::AudioSourceComp>,
+    #[serde(default)]
+    audio_room: Option<engine_audio::AudioRoomComp>,
+    #[serde(default)]
+    audio_bank: Option<engine_audio::AudioBankComp>,
+}
+
+fn default_true_v0() -> bool {
+    true
+}
+
+impl LegacyV0SceneDoc {
+    fn into_scene_doc(self) -> SceneDoc {
+        let entities = self
+            .entities
+            .into_iter()
+            .map(|e| {
+                let mut bp = EntityBlueprint {
+                    id: e.id,
+                    name: e.name,
+                    active: e.active,
+                    tags: e.tags,
+                    transform: e.transform,
+                    parent: e.parent,
+                    components: std::collections::BTreeMap::new(),
+                };
+                macro_rules! put {
+                    ($k:literal, $v:expr) => {
+                        if let Some(ref c) = $v {
+                            bp.set_comp($k, c);
+                        }
+                    };
+                }
+                put!("splat_asset", e.splat_asset);
+                put!("csg_group", e.csg_group);
+                put!("sdf", e.sdf);
+                put!("particle_volume", e.particle_volume);
+                put!("cloth", e.cloth);
+                put!("material", e.material);
+                put!("anim", e.anim);
+                put!("mpm_body", e.mpm_body);
+                put!("force_field", e.force_field);
+                put!("directional_light", e.directional_light);
+                put!("point_light", e.point_light);
+                put!("spot_light", e.spot_light);
+                put!("rect_light", e.rect_light);
+                put!("sky_light", e.sky_light);
+                put!("camera", e.camera);
+                put!("ability_system", e.ability_system);
+                put!("script", e.script);
+                put!("skeleton", e.skeleton);
+                put!("anim_player", e.anim_player);
+                put!("bone_socket", e.bone_socket);
+                put!("terrain", e.terrain);
+                put!("pcg_world", e.pcg_world);
+                put!("environment_field", e.environment_field);
+                put!("destructible_voxel", e.destructible_voxel);
+                put!("splat_paint_layer", e.splat_paint_layer);
+                put!("sprite_extrude", e.sprite_extrude);
+                put!("character_controller", e.character_controller);
+                put!("trigger_volume", e.trigger_volume);
+                put!("nav_grid", e.nav_grid);
+                put!("nav_agent", e.nav_agent);
+                put!("audio_listener", e.audio_listener);
+                put!("audio_source", e.audio_source);
+                put!("audio_room", e.audio_room);
+                put!("audio_bank", e.audio_bank);
+                bp
+            })
+            .collect();
+        SceneDoc {
+            schema_version: self.schema_version,
+            engine_version: self.engine_version,
+            meta: self.meta,
+            render_settings: self.render_settings,
+            editor_camera: self.editor_camera,
+            entities,
+        }
+    }
 }
 
 impl SceneDoc {
     pub fn from_world(world: &GameWorld) -> Self {
         Self {
+            schema_version: SCENE_SCHEMA_VERSION,
+            engine_version: default_engine_version(),
             meta: world.meta.clone(),
+            render_settings: None,
+            editor_camera: None,
+            entities: world.export_all_blueprints(),
+        }
+    }
+
+    pub fn from_world_with_settings(
+        world: &GameWorld,
+        render_settings: Option<RenderSettings>,
+        editor_camera: Option<OrbitCamera>,
+    ) -> Self {
+        Self {
+            schema_version: SCENE_SCHEMA_VERSION,
+            engine_version: default_engine_version(),
+            meta: world.meta.clone(),
+            render_settings,
+            editor_camera,
             entities: world.export_all_blueprints(),
         }
     }
 
     pub fn to_world(&self) -> GameWorld {
+        crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(self.meta.clone());
         world.spawn_batch(self.entities.iter().cloned());
         world
@@ -59,6 +270,16 @@ impl SceneDoc {
 
     pub fn from_scene_script(script: &SceneScript) -> Self {
         Self::from_world(&import_scene_script(script))
+    }
+
+    /// Upgrade any legacy v0 / pre-envelope document to the current `SCENE_SCHEMA_VERSION`.
+    pub fn migrate_in_place(&mut self) {
+        if self.schema_version == 0 {
+            self.schema_version = SCENE_SCHEMA_VERSION;
+        }
+        if self.engine_version.is_empty() {
+            self.engine_version = default_engine_version();
+        }
     }
 
     /// Export active/all SDF solids and particle volumes to a legacy Ink Studio `SceneScript` view.
@@ -101,6 +322,64 @@ impl SceneDoc {
         }
     }
 
+    /// Parse a `SceneDoc` or legacy `SceneScript` from text with optional format hint (`"ron"` / `"json"`).
+    pub fn load_from_str(text: &str, ext_hint: &str, label: &str) -> Result<Self, String> {
+        let ext = ext_hint.to_ascii_lowercase();
+        if ext == "ron" {
+            if let Ok(mut doc) = ron::from_str::<SceneDoc>(text) {
+                doc.migrate_in_place();
+                return Ok(doc);
+            }
+            if let Ok(legacy) = ron::from_str::<LegacyV0SceneDoc>(text) {
+                let mut doc = legacy.into_scene_doc();
+                doc.migrate_in_place();
+                return Ok(doc);
+            }
+            let script = ron::from_str::<SceneScript>(text)
+                .map_err(|e| format!("RON parse error in {label}: {e}"))?;
+            return Ok(Self::from_scene_script(&script));
+        }
+        if ext == "json" {
+            if let Ok(mut doc) = serde_json::from_str::<SceneDoc>(text) {
+                doc.migrate_in_place();
+                return Ok(doc);
+            }
+            let script = serde_json::from_str::<SceneScript>(text)
+                .map_err(|e| format!("JSON parse error in {label}: {e}"))?;
+            return Ok(Self::from_scene_script(&script));
+        }
+        if let Ok(mut doc) = serde_json::from_str::<SceneDoc>(text) {
+            doc.migrate_in_place();
+            return Ok(doc);
+        }
+        if let Ok(mut doc) = ron::from_str::<SceneDoc>(text) {
+            doc.migrate_in_place();
+            return Ok(doc);
+        }
+        if let Ok(legacy) = ron::from_str::<LegacyV0SceneDoc>(text) {
+            let mut doc = legacy.into_scene_doc();
+            doc.migrate_in_place();
+            return Ok(doc);
+        }
+        if let Ok(script) = ron::from_str::<SceneScript>(text) {
+            return Ok(Self::from_scene_script(&script));
+        }
+        if let Ok(script) = serde_json::from_str::<SceneScript>(text) {
+            return Ok(Self::from_scene_script(&script));
+        }
+        Err(format!("Unable to parse {label} as SceneDoc or SceneScript"))
+    }
+
+    /// Load a `SceneDoc` (or legacy `SceneScript`) via an abstract `Vfs` (supports `DirVfs` & `ClawPakVfs`).
+    pub fn load_from_vfs(vfs: &dyn Vfs, uri: &str) -> Result<Self, String> {
+        let text = vfs.read_res_string(uri)?;
+        let ext = Path::new(uri)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        Self::load_from_str(&text, ext, uri)
+    }
+
     /// Load either a modern `SceneDoc` OR a legacy Ink Studio `SceneScript` seamlessly from `.ron` or `.json`.
     pub fn load_from_path(path: &Path) -> Result<Self, String> {
         let text = std::fs::read_to_string(path)
@@ -108,39 +387,18 @@ impl SceneDoc {
         let ext = path
             .extension()
             .and_then(|s| s.to_str())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-
-        if ext == "ron" {
-            if let Ok(doc) = ron::from_str::<SceneDoc>(&text) {
-                return Ok(doc);
-            }
-            let script = ron::from_str::<SceneScript>(&text)
-                .map_err(|e| format!("RON parse error in {}: {e}", path.display()))?;
-            return Ok(Self::from_scene_script(&script));
-        }
-        if ext == "json" {
-            if let Ok(doc) = serde_json::from_str::<SceneDoc>(&text) {
-                return Ok(doc);
-            }
-            let script = serde_json::from_str::<SceneScript>(&text)
-                .map_err(|e| format!("JSON parse error in {}: {e}", path.display()))?;
-            return Ok(Self::from_scene_script(&script));
-        }
-
-        if let Ok(doc) = serde_json::from_str::<SceneDoc>(&text) {
-            return Ok(doc);
-        }
-        if let Ok(doc) = ron::from_str::<SceneDoc>(&text) {
-            return Ok(doc);
-        }
-        let script = SceneScript::load_from_path(path)?;
-        Ok(Self::from_scene_script(&script))
+            .unwrap_or("");
+        Self::load_from_str(&text, ext, &path.display().to_string())
     }
 
     pub fn save_ron(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         let pretty = ron::ser::PrettyConfig::new()
-            .depth_limit(5)
+            .depth_limit(6)
             .struct_names(false);
         let text = ron::ser::to_string_pretty(self, pretty)
             .map_err(|e| format!("RON serialize error: {e}"))?;
@@ -148,6 +406,11 @@ impl SceneDoc {
     }
 
     pub fn save_json(&self, path: &Path) -> Result<(), String> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
         let text = serde_json::to_string_pretty(self)
             .map_err(|e| format!("JSON serialize error: {e}"))?;
         std::fs::write(path, text).map_err(|e| format!("Write error: {e}"))
@@ -208,39 +471,48 @@ pub fn world_from_external_splat_file_with_options(
         )
     ) && opts.stylize_pixel;
 
+    crate::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
         name: name.clone(),
         default_res: opts.res.unwrap_or(0.11),
         default_palette: Some("Endesga-32".to_string()),
         background: [0.09, 0.12, 0.21],
     });
-    world.spawn_blueprint(EntityBlueprint {
-        name,
-        active: true,
-        tags: vec!["imported".to_string(), "splat_asset".to_string()],
-        transform: Transform::default(),
-        splat_asset: Some(SplatAssetRefComp {
-            asset: asset_id,
-            source_uri: uri,
-            import_res: opts.res,
-            max_splats: Some(opts.max_splats),
-            stylize_pixel: opts.stylize_pixel,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [255, 255, 255],
-            ramp_id: 0,
-            footprint: if is_stylized_mesh {
-                FootprintShape::HardDisc
-            } else {
-                FootprintShape::SoftGaussian
-            },
-            opacity: 1.0,
-            outline_group_id: 1,
-            tint_override: false,
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name,
+            active: true,
+            tags: vec!["imported".to_string(), "splat_asset".to_string()],
+            transform: Transform::default(),
             ..Default::default()
-        }),
-        ..Default::default()
-    });
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                asset: asset_id,
+                source_uri: uri,
+                import_res: opts.res,
+                max_splats: Some(opts.max_splats),
+                stylize_pixel: opts.stylize_pixel,
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [255, 255, 255],
+                ramp_id: 0,
+                footprint: if is_stylized_mesh {
+                    FootprintShape::HardDisc
+                } else {
+                    FootprintShape::SoftGaussian
+                },
+                opacity: 1.0,
+                outline_group_id: 1,
+                tint_override: false,
+                ..Default::default()
+            },
+        ),
+    );
     Ok(world)
 }
 
@@ -311,7 +583,7 @@ fn hash_file_meta(h: &mut DefaultHasher, uri: &str) {
 
 fn hash_sprite_extrude(h: &mut DefaultHasher, se: &SpriteExtrudeComp) {
     hash_str(h, "sprite_extrude_v1");
-    if let Some(ref uri) = se.source_uri {
+    if let Some(uri) = se.source_uri.as_deref() {
         hash_file_meta(h, uri);
     }
     if let SpriteExtrudeProfile::Heightmap {
@@ -319,7 +591,7 @@ fn hash_sprite_extrude(h: &mut DefaultHasher, se: &SpriteExtrudeComp) {
         ..
     } = se.profile
     {
-        hash_file_meta(h, huri);
+        hash_file_meta(h, huri.as_str());
     }
     match serde_json::to_string(&se.builtin_sprite) {
         Ok(j) => j.hash(h),
@@ -352,7 +624,7 @@ fn hash_paint_layer(h: &mut DefaultHasher, layer: &SplatPaintLayerComp) {
             ..
         } = op
         {
-            hash_file_meta(h, uri);
+            hash_file_meta(h, uri.as_str());
         }
     }
 }
@@ -365,6 +637,16 @@ pub fn apply_entity_paint_layer_in_place(
     splats: &mut [SplatGpu],
     slot_offset: u16,
 ) {
+    apply_entity_paint_layer_in_place_with_base(world, id, splats, slot_offset, None);
+}
+
+pub fn apply_entity_paint_layer_in_place_with_base(
+    world: &GameWorld,
+    id: EntityId,
+    splats: &mut [SplatGpu],
+    slot_offset: u16,
+    base_dir: Option<&Path>,
+) {
     let Some(e) = world.hecs_entity(id) else {
         return;
     };
@@ -376,9 +658,10 @@ pub fn apply_entity_paint_layer_in_place(
     }
     let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
     apply_paint_layer_to_splats_with_offset(splats, &layer, slot_offset, |uri| {
+        let stripped = uri.strip_prefix("res://").unwrap_or(uri);
         decal_cache
             .entry(uri.to_string())
-            .or_insert_with(|| engine_assets::sprite_extrude::load_paint_decal_texture(uri, None))
+            .or_insert_with(|| engine_assets::sprite_extrude::load_paint_decal_texture(stripped, base_dir))
             .clone()
     });
 }
@@ -452,11 +735,18 @@ pub fn resolve_entity_local_asset_opts(
             }
         }
     }
+    let base_dir_owned = assets.base_dir().map(|p| p.to_path_buf());
     let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
     apply_paint_layer_to_splats_with_offset(&mut painted_splats, &layer, slot_offset, |uri| {
+        let stripped = uri.strip_prefix("res://").unwrap_or(uri);
         decal_cache
             .entry(uri.to_string())
-            .or_insert_with(|| engine_assets::sprite_extrude::load_paint_decal_texture(uri, None))
+            .or_insert_with(|| {
+                engine_assets::sprite_extrude::load_paint_decal_texture(
+                    stripped,
+                    base_dir_owned.as_deref(),
+                )
+            })
             .clone()
     });
     let name = world
@@ -670,8 +960,15 @@ fn resolve_entity_base_local_asset_opts(
         hash_sprite_extrude(&mut hasher, &se);
         let hash = hasher.finish();
         let se_cloned = (*se).clone();
+        let base_dir = assets.base_dir().map(|p| p.to_path_buf());
         let aid = assets.get_or_bake_procedural(hash, format!("Sprite_{name}"), move || {
-            engine_assets::sprite_extrude::bake_sprite_extrude_comp(&se_cloned, None)
+            let mut se_eff = se_cloned;
+            if let Some(ref uri) = se_eff.source_uri {
+                if let Some(stripped) = uri.strip_prefix("res://") {
+                    se_eff.source_uri = Some(stripped.to_string());
+                }
+            }
+            engine_assets::sprite_extrude::bake_sprite_extrude_comp(&se_eff, base_dir.as_deref())
                 .unwrap_or_default()
         });
         return Some((aid, global, None, false, 1));
@@ -973,12 +1270,14 @@ pub fn spawn_compiled_world_plan(
     plan: &engine_pcg::CompiledWorldPlan,
     seed_chemistry: bool,
 ) -> CompiledSpawnReceipt {
-    let terrain_id = world.spawn_blueprint(EntityBlueprint {
-        name: "PcgTerrain".into(),
-        tags: vec!["terrain".into(), "ground".into(), "pcg".into()],
-        terrain: Some(plan.terrain.clone()),
-        ..Default::default()
-    });
+    let terrain_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PcgTerrain".into(),
+            tags: vec!["terrain".into(), "ground".into(), "pcg".into()],
+            ..Default::default()
+        }
+        .with_comp("terrain", &plan.terrain),
+    );
 
     let chemistry_id = if seed_chemistry {
         let mut cfg = engine_chemistry::EnvironmentFieldConfig {
@@ -1004,12 +1303,16 @@ pub fn spawn_compiled_world_plan(
                 ef.sparse_overrides.insert(idx as u32, cell);
             }
         }
-        Some(world.spawn_blueprint(EntityBlueprint {
-            name: "EnvironmentChemistry".into(),
-            tags: vec!["chemistry".into(), "environment".into(), "pcg".into()],
-            environment_field: Some(ef),
-            ..Default::default()
-        }))
+        Some(
+            world.spawn_blueprint(
+                EntityBlueprint {
+                    name: "EnvironmentChemistry".into(),
+                    tags: vec!["chemistry".into(), "environment".into(), "pcg".into()],
+                    ..Default::default()
+                }
+                .with_comp("environment_field", &ef),
+            ),
+        )
     } else {
         None
     };
@@ -1036,9 +1339,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
             engine_pcg::PcgLandmarkKind::DestructibleWoodenBridge => {
                 let pillar_height = 5u32;
@@ -1053,7 +1356,6 @@ pub fn spawn_compiled_world_plan(
                     voxel_size,
                 );
                 dv.outline_group_id = outline_id;
-                // Offset Y by `-pillar_height * voxel_size` so the wood deck sits flush with riverbanks!
                 let mut pos = prop.pos;
                 pos[1] -= (pillar_height as f32) * voxel_size * prop.scale;
                 EntityBlueprint {
@@ -1064,9 +1366,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
             engine_pcg::PcgLandmarkKind::DestructibleStoneWall => {
                 let mut dv = DestructibleVoxelComp::new(
@@ -1087,9 +1389,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
             engine_pcg::PcgLandmarkKind::DestructibleArchGate => {
                 let mut dv = DestructibleVoxelComp::new(
@@ -1110,9 +1412,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
             engine_pcg::PcgLandmarkKind::ExplosiveOilBarrel => {
                 let mut dv = DestructibleVoxelComp::new(
@@ -1131,9 +1433,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
             engine_pcg::PcgLandmarkKind::CampfireBrazier => EntityBlueprint {
                 name: prop.name.clone(),
@@ -1143,7 +1445,11 @@ pub fn spawn_compiled_world_plan(
                     rot_deg: [0.0, prop.yaw_deg, 0.0],
                     scale: [prop.scale; 3],
                 },
-                sdf: Some(ProceduralSdfComp {
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
                     shape: SdfShape::Cylinder {
                         radius: 0.34,
                         half_height: 0.26,
@@ -1154,8 +1460,11 @@ pub fn spawn_compiled_world_plan(
                     splat_scale: 0.92,
                     anisotropy: 0.22,
                     jitter: 0.14,
-                }),
-                material: Some(PixelMaterialComp {
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
                     color: [248, 128, 36],
                     color_alt: Some([255, 224, 96]),
                     color_noise: 0.18,
@@ -1166,9 +1475,8 @@ pub fn spawn_compiled_world_plan(
                     emissive_intensity: 2.2,
                     emissive_color: [1.0, 0.52, 0.12],
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
+                },
+            ),
             engine_pcg::PcgLandmarkKind::BoulderCluster => EntityBlueprint {
                 name: prop.name.clone(),
                 tags: vec!["boulder".into(), "pcg".into()],
@@ -1177,7 +1485,11 @@ pub fn spawn_compiled_world_plan(
                     rot_deg: [0.0, prop.yaw_deg, 0.0],
                     scale: [prop.scale; 3],
                 },
-                sdf: Some(ProceduralSdfComp {
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
                     shape: SdfShape::Ellipsoid {
                         radii: [0.46, 0.34, 0.40],
                     },
@@ -1187,8 +1499,11 @@ pub fn spawn_compiled_world_plan(
                     splat_scale: 0.94,
                     anisotropy: 0.25,
                     jitter: 0.18,
-                }),
-                material: Some(PixelMaterialComp {
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
                     color: [132, 138, 148],
                     color_alt: Some([98, 104, 114]),
                     color_noise: 0.16,
@@ -1197,9 +1512,8 @@ pub fn spawn_compiled_world_plan(
                     opacity: 0.99,
                     outline_group_id: outline_id,
                     ..Default::default()
-                }),
-                ..Default::default()
-            },
+                },
+            ),
             engine_pcg::PcgLandmarkKind::AncientPillar => {
                 let mut dv = DestructibleVoxelComp::new(
                     engine_destruct::VoxelRecipe::CrateStack {
@@ -1218,9 +1532,9 @@ pub fn spawn_compiled_world_plan(
                         rot_deg: [0.0, prop.yaw_deg, 0.0],
                         scale: [prop.scale; 3],
                     },
-                    destructible_voxel: Some(dv),
                     ..Default::default()
                 }
+                .with_comp("destructible_voxel", &dv)
             }
         };
         prop_ids.push(world.spawn_blueprint(bp));
@@ -1650,7 +1964,7 @@ pub fn assemble_scene_instances(
 
         // Bake 4-bone Linear Blend Skinning weights for continuous GPU-skinned sculptures
         if let Some(e) = world.hecs_entity(id) {
-            if let Ok(sk) = world.ecs.get::<&engine_ecs::components::SkeletonComp>(e) {
+            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
                 if sk.skinned && !sk.rig.bones.is_empty() {
                     let local_pts: Vec<Vec3> =
                         asset.splats.iter().map(|s| s.position()).collect();
@@ -2294,3071 +2608,6 @@ pub fn bake_world(world: &GameWorld, res_override: Option<f32>) -> WorldBuffer {
     bake_world_with_assets(world, &mut tmp_assets, res_override)
 }
 
-/// Canonical list of built-in scene preset names accepted by `builtin_world_by_name`.
-pub const BUILTIN_PRESETS: &[&str] = &[
-    "audio_showcase",
-    "gameplay_arena",
-    "authoring_showcase",
-    "living_world",
-    "terrain_valley",
-    "anim_showcase",
-    "gas_arena",
-    "mpm_playground",
-    "floating_island",
-    "retro_monolith",
-    "footprint_showcase",
-];
-
-pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
-    let lower = name.to_ascii_lowercase();
-    match lower.as_str() {
-        "audio_showcase" | "audio-showcase" | "audio" | "wwise_showcase" => {
-            return Some(crate::audio_preset::preset_audio_showcase())
-        }
-        "gameplay_arena" | "gameplay-arena" | "gameplay" | "kcc_arena" => {
-            return Some(crate::gameplay_preset::preset_gameplay_arena())
-        }
-        "authoring_showcase" | "authoring-showcase" | "authoring" | "ink_showcase" => {
-            return Some(preset_authoring_showcase())
-        }
-        "living_world" | "living-world" | "living" => {
-            return Some(crate::living_world_preset::living_world_preset_world())
-        }
-        "mpm_playground" | "mpm-playground" | "mpm" => return Some(preset_mpm_playground()),
-        "gas_arena" | "gas-arena" | "gas" => return Some(preset_gas_arena()),
-        "anim_showcase" | "anim-showcase" | "anim" | "animation" => {
-            return Some(preset_anim_showcase())
-        }
-        "terrain_valley" | "terrain-valley" | "valley" | "terrain" => {
-            return Some(preset_terrain_valley())
-        }
-        _ => {}
-    }
-    let script = match lower.as_str() {
-        "floating_island" | "floating-island" | "island" => preset_floating_island(),
-        "retro_monolith" | "retro-monolith" | "monolith" => preset_retro_monolith(),
-        "footprint_showcase" | "footprint-showcase" | "footprints" => preset_footprint_showcase(),
-        _ => return None,
-    };
-    Some(import_scene_script(&script))
-}
-
-/// Ink Studio-inspired Authoring Showcase:
-/// - Advanced SDF primitives (`HexPrism`, `LatheProfile`, `SplineTube`, `RoundedCone`, `ExtrudePolygon`)
-///   + composable domain modifiers (`Twist`, `Taper`, `RadialArray`, `Mirror`, `DisplaceNoise`, `Round`)
-/// - Non-destructive per-splat PBR painting (`SplatPaintLayerComp`: Brushed Gold strokes,
-///   Emissive Cyan Rune & Star projection decals, Velvet Moss top surface coat)
-/// - 2D Pixel Art Sprite Extrusion (`BuiltInSprite::{Sword, Shield, Potion}` across `Inflated`,
-///   `Beveled`, and `Flat` profiles)
-pub fn preset_authoring_showcase() -> GameWorld {
-    let mut world = GameWorld::new(SceneMeta {
-        name: "Ink Authoring Showcase (SDF + Splat Paint + 2D Sprite Extrude)".to_string(),
-        default_res: 0.085,
-        default_palette: Some("Endesga-32".to_string()),
-        background: [0.07, 0.09, 0.16],
-    });
-
-    // 1. Hexagonal Studio Pedestal Base
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StudioPedestal".into(),
-        tags: vec!["static".into(), "pedestal".into()],
-        transform: Transform {
-            pos: [0.0, -0.18, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::HexPrism {
-                radius: 3.1,
-                half_height: 0.16,
-            },
-            op: CsgOp::Union,
-            modifiers: vec![SdfModifier::Round { radius: 0.04 }],
-            res_override: Some(0.11),
-            splat_scale: 0.92,
-            anisotropy: 0.22,
-            jitter: 0.10,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [54, 62, 86],
-            color_alt: Some([42, 49, 70]),
-            color_noise: 0.06,
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 1,
-            roughness: 0.72,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 2. Center Hero: Hand-Painted & Decal-Projected Monolith (Brushed Gold + Emissive Rune + Velvet Moss!)
-    let mut hero_paint = SplatPaintLayerComp::default();
-    hero_paint.push_op(PaintOp::Stroke {
-        dabs: vec![
-            PaintDab { pos: [-0.36, 0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
-            PaintDab { pos: [-0.14, 0.45, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
-            PaintDab { pos: [0.14, 0.45, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
-            PaintDab { pos: [0.36, 0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.22 },
-            PaintDab { pos: [-0.36, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
-            PaintDab { pos: [0.0, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
-            PaintDab { pos: [0.36, -0.35, 0.42], normal: [0.0, 0.0, 1.0], radius: 0.20 },
-        ],
-        style: PaintStrokeStyle {
-            color: [248, 200, 72],
-            opacity: 1.0,
-            hardness: 0.75,
-            blend: PaintBlendMode::Replace,
-            falloff: PaintFalloff::Soft,
-            ramp_id: Some(6),
-            footprint: Some(FootprintShape::HardDisc),
-            material_slot: Some(2), // Brushed Gold (palette[1]: metallic 0.96, rough 0.22)
-            normal_cone_cos: 0.2,
-        },
-    });
-    hero_paint.push_op(PaintOp::ProjectionDecal {
-        origin: [0.0, 0.04, 0.42],
-        right: [1.0, 0.0, 0.0],
-        up: [0.0, 1.0, 0.0],
-        forward: [0.0, 0.0, -1.0],
-        half_extents: [0.36, 0.36, 0.35],
-        normal_fade_cos: 0.3,
-        source_uri: None,
-        builtin_stamp: Some(BuiltInStamp::Rune),
-        tint: [68, 238, 255],
-        opacity: 1.0,
-        blend: PaintBlendMode::Replace,
-        pixel_nearest: true,
-        ramp_id: Some(3),
-        footprint: Some(FootprintShape::Star),
-        material_slot: Some(3), // Emissive Rune (palette[2]: emissive 2.8)
-    });
-    hero_paint.push_op(PaintOp::SurfaceCoat {
-        axis: [0.0, 1.0, 0.0],
-        min_dot: 0.55,
-        max_dot: 1.0,
-        min_y: Some(0.42),
-        max_y: None,
-        color: [98, 198, 92],
-        opacity: 0.95,
-        noise_strength: 0.35,
-        seed: 7,
-        ramp_id: Some(1),
-        footprint: Some(FootprintShape::Chip),
-        material_slot: Some(5), // Velvet Moss (TwoSidedFoliage)
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "PaintedRuneMonolith".into(),
-        tags: vec!["hero".into(), "painted".into(), "sdf".into()],
-        transform: Transform {
-            pos: [0.0, 0.85, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.56, 0.82, 0.42],
-                radius: 0.08,
-            },
-            op: CsgOp::Union,
-            modifiers: vec![SdfModifier::DisplaceNoise {
-                amplitude: 0.03,
-                frequency: 4.5,
-                octaves: 2,
-                seed: 19,
-            }],
-            res_override: Some(0.068),
-            splat_scale: 0.95,
-            anisotropy: 0.22,
-            jitter: 0.08,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [108, 118, 146],
-            color_alt: Some([88, 96, 122]),
-            color_noise: 0.06,
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 2,
-            roughness: 0.78,
-            ..Default::default()
-        }),
-        splat_paint_layer: Some(hero_paint),
-        ..Default::default()
-    });
-
-    // 3. Left-Front: Twisted + Tapered Hexagonal Crystal Spire with Star Decal
-    let mut spire_paint = SplatPaintLayerComp::default();
-    spire_paint.push_op(PaintOp::ProjectionDecal {
-        origin: [0.0, 0.15, 0.32],
-        right: [1.0, 0.0, 0.0],
-        up: [0.0, 1.0, 0.0],
-        forward: [0.0, 0.0, -1.0],
-        half_extents: [0.28, 0.28, 0.35],
-        normal_fade_cos: 0.2,
-        source_uri: None,
-        builtin_stamp: Some(BuiltInStamp::Star),
-        tint: [255, 224, 96],
-        opacity: 1.0,
-        blend: PaintBlendMode::Replace,
-        pixel_nearest: true,
-        ramp_id: Some(6),
-        footprint: None,
-        material_slot: Some(2), // Brushed Gold (palette[1])
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "TwistedHexSpire".into(),
-        tags: vec!["sdf".into(), "advanced_sdf".into(), "painted".into()],
-        transform: Transform {
-            pos: [-1.55, 0.85, 0.55],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::HexPrism {
-                radius: 0.42,
-                half_height: 0.82,
-            },
-            op: CsgOp::Union,
-            modifiers: vec![
-                SdfModifier::Twist {
-                    axis: SdfAxis::Y,
-                    strength: 1.45,
-                },
-                SdfModifier::Taper {
-                    axis: SdfAxis::Y,
-                    factor: 0.28,
-                },
-            ],
-            res_override: Some(0.072),
-            splat_scale: 0.92,
-            anisotropy: 0.24,
-            jitter: 0.08,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [122, 168, 250],
-            color_alt: Some([84, 128, 228]),
-            color_noise: 0.07,
-            ramp_id: 3,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.99,
-            outline_group_id: 3,
-            roughness: 0.22,
-            clear_coat: 0.8,
-            ..Default::default()
-        }),
-        splat_paint_layer: Some(spire_paint),
-        ..Default::default()
-    });
-
-    // 4. Left-Back: LatheProfile Royal Goblet
-    world.spawn_blueprint(EntityBlueprint {
-        name: "LatheRoyalGoblet".into(),
-        tags: vec!["sdf".into(), "advanced_sdf".into(), "lathe".into()],
-        transform: Transform {
-            pos: [-1.55, 0.62, -0.85],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::LatheProfile {
-                points: vec![
-                    [0.36, -0.58],
-                    [0.36, -0.46],
-                    [0.10, -0.34],
-                    [0.10, 0.05],
-                    [0.44, 0.28],
-                    [0.48, 0.58],
-                    [0.34, 0.58],
-                    [0.30, 0.30],
-                    [0.02, 0.14],
-                ],
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.068),
-            splat_scale: 0.92,
-            anisotropy: 0.22,
-            jitter: 0.06,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [242, 186, 62],
-            color_alt: Some([216, 152, 42]),
-            color_noise: 0.05,
-            ramp_id: 6,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.99,
-            outline_group_id: 4,
-            metallic: 0.88,
-            roughness: 0.24,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 5. Back-Center: RadialArray Crown Halo + SplineTube Organic Vine
-    world.spawn_blueprint(EntityBlueprint {
-        name: "RadialCrystalCrown".into(),
-        tags: vec!["sdf".into(), "advanced_sdf".into(), "radial".into()],
-        transform: Transform {
-            pos: [0.0, 2.02, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundedCone {
-                r1: 0.11,
-                r2: 0.03,
-                height: 0.36,
-            },
-            op: CsgOp::Union,
-            modifiers: vec![SdfModifier::RadialArray {
-                axis: SdfAxis::Y,
-                count: 6,
-                radius_offset: 0.58,
-            }],
-            res_override: Some(0.068),
-            splat_scale: 0.92,
-            anisotropy: 0.22,
-            jitter: 0.06,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [255, 118, 178],
-            ramp_id: 5,
-            footprint: FootprintShape::Star,
-            opacity: 0.99,
-            outline_group_id: 5,
-            emissive_intensity: 1.4,
-            emissive_color: [1.0, 0.35, 0.72],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SplineVineArch".into(),
-        tags: vec!["sdf".into(), "advanced_sdf".into(), "spline".into()],
-        transform: Transform {
-            pos: [0.0, 0.05, -0.95],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::SplineTube {
-                points: vec![
-                    [-0.85, 0.0, 0.0],
-                    [-0.65, 1.05, 0.15],
-                    [0.0, 1.55, -0.10],
-                    [0.65, 1.05, 0.15],
-                    [0.85, 0.0, 0.0],
-                ],
-                radii: vec![0.14, 0.12, 0.10, 0.12, 0.14],
-                closed: false,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.072),
-            splat_scale: 0.92,
-            anisotropy: 0.24,
-            jitter: 0.08,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [86, 188, 116],
-            color_alt: Some([62, 148, 86]),
-            color_noise: 0.10,
-            ramp_id: 1,
-            footprint: FootprintShape::Chip,
-            opacity: 0.99,
-            outline_group_id: 6,
-            roughness: 0.65,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 6. Right Gallery — 2D Pixel Art Extruded Sprites (Inflated Sword, Beveled Shield, Flat Potion!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SpriteSwordInflated".into(),
-        tags: vec!["sprite".into(), "extrude".into(), "weapon".into()],
-        transform: Transform {
-            pos: [1.45, 0.04, 0.58],
-            rot_deg: [0.0, -22.0, -10.0],
-            scale: [1.0; 3],
-        },
-        sprite_extrude: Some(SpriteExtrudeComp {
-            source_uri: None,
-            builtin_sprite: BuiltInSprite::Sword,
-            profile: SpriteExtrudeProfile::Inflated {
-                max_depth_layers: 6,
-                roundness: 0.92,
-            },
-            pixel_size: 0.085,
-            outline_group_id: 10,
-            ..Default::default()
-        }),
-        material: Some(PixelMaterialComp {
-            color: [255, 255, 255],
-            metallic: 0.55,
-            roughness: 0.32,
-            outline_group_id: 10,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SpriteShieldBeveled".into(),
-        tags: vec!["sprite".into(), "extrude".into(), "armor".into()],
-        transform: Transform {
-            pos: [1.82, 0.04, -0.35],
-            rot_deg: [0.0, -32.0, 0.0],
-            scale: [1.0; 3],
-        },
-        sprite_extrude: Some(SpriteExtrudeComp {
-            source_uri: None,
-            builtin_sprite: BuiltInSprite::Shield,
-            profile: SpriteExtrudeProfile::Beveled {
-                depth_layers: 5,
-                bevel_layers: 1,
-            },
-            pixel_size: 0.085,
-            outline_group_id: 11,
-            ..Default::default()
-        }),
-        material: Some(PixelMaterialComp {
-            color: [255, 255, 255],
-            metallic: 0.35,
-            roughness: 0.45,
-            outline_group_id: 11,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SpritePotionFlat".into(),
-        tags: vec!["sprite".into(), "extrude".into(), "potion".into()],
-        transform: Transform {
-            pos: [1.15, 0.04, -0.95],
-            rot_deg: [0.0, -18.0, 0.0],
-            scale: [0.88; 3],
-        },
-        sprite_extrude: Some(SpriteExtrudeComp {
-            source_uri: None,
-            builtin_sprite: BuiltInSprite::Potion,
-            profile: SpriteExtrudeProfile::Flat { depth_layers: 3 },
-            pixel_size: 0.08,
-            outline_group_id: 12,
-            ..Default::default()
-        }),
-        material: Some(PixelMaterialComp {
-            color: [255, 255, 255],
-            roughness: 0.20,
-            clear_coat: 0.75,
-            outline_group_id: 12,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 7. Studio Lighting & Framed Camera
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StudioSun".into(),
-        tags: vec!["light".into(), "sun".into()],
-        transform: Transform {
-            pos: [0.0, 6.0, 0.0],
-            rot_deg: [-48.0, 34.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 0.96, 0.90],
-            intensity: 1.05,
-            ambient: 0.28,
-            cast_shadows: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "WarmRimLight".into(),
-        tags: vec!["light".into(), "point".into()],
-        transform: Transform {
-            pos: [-2.2, 2.2, 2.2],
-            ..Default::default()
-        },
-        point_light: Some(PointLightComp {
-            color: [1.0, 0.78, 0.45],
-            intensity: 3.5,
-            radius: 7.5,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StudioSky".into(),
-        tags: vec!["light".into(), "sky".into()],
-        sky_light: Some(SkyLightComp {
-            zenith_color: [0.14, 0.20, 0.36],
-            horizon_color: [0.28, 0.34, 0.48],
-            ground_color: [0.08, 0.09, 0.14],
-            intensity: 0.85,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    world.rebuild_children_and_transforms();
-    world
-}
-
-/// Built-in 6-Material Unified PhysGaussian MLS-MPM Playground using pure orthogonal ECS components:
-/// Elastic Jelly + Dynamic Rigid Crate + Kinematic Sweeper + Drucker-Prager Sand +
-/// Stomakhin Snow + Weakly-Compressible Fluid Splash + Pinned Pixel Cloth Banner + Wind Field.
-pub fn preset_mpm_playground() -> GameWorld {
-    let mut world = GameWorld::new(SceneMeta {
-        name: "Unified 6-Material MPM Playground".to_string(),
-        default_res: 0.12,
-        default_palette: Some("Endesga-32".to_string()),
-        background: [0.09, 0.12, 0.21],
-    });
-
-    // 1. Static Stone Arena Floor Slab
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StoneArenaFloor".into(),
-        tags: vec!["static".into(), "floor".into()],
-        transform: Transform {
-            pos: [0.0, -0.22, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [3.2, 0.20, 2.4],
-                radius: 0.05,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.9,
-            anisotropy: 0.22,
-            jitter: 0.2,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [90, 105, 136],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.08,
-            outline_group_id: 1,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 2. Elastic Jelly Cube (Fixed Corotated)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ElasticJellyCube".into(),
-        tags: vec!["mpm".into(), "elastic".into()],
-        transform: Transform {
-            pos: [-1.7, 1.35, 0.4],
-            rot_deg: [0.0, 15.0, 0.0],
-            scale: [1.0; 3],
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.42, 0.42, 0.42],
-                radius: 0.06,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.92,
-            anisotropy: 0.28,
-            jitter: 0.2,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [246, 117, 155],
-            ramp_id: 5,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 2,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Elastic,
-            youngs_modulus: 900.0,
-            poissons_ratio: 0.30,
-            density: 1.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 3. Dynamic Rigid Wooden Crate (Shape-Matching Rigid Body!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "DynamicRigidCrate".into(),
-        tags: vec!["mpm".into(), "rigid".into(), "dynamic".into()],
-        transform: Transform {
-            pos: [-0.45, 1.55, 0.55],
-            rot_deg: [12.0, 22.0, 8.0],
-            scale: [1.0; 3],
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.38, 0.38, 0.38],
-                radius: 0.04,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.92,
-            anisotropy: 0.24,
-            jitter: 0.15,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [184, 111, 80],
-            ramp_id: 4,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.08,
-            outline_group_id: 3,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::DynamicRigid,
-            youngs_modulus: 1600.0,
-            poissons_ratio: 0.25,
-            density: 1.4,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 4. Kinematic Moving Sweeper Bar (Oscillating Kinematic Rigid Body!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "KinematicSweeper".into(),
-        tags: vec!["mpm".into(), "rigid".into(), "kinematic".into()],
-        transform: Transform {
-            pos: [0.0, 0.38, -0.85],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.22, 0.28, 0.55],
-                radius: 0.04,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.92,
-            anisotropy: 0.24,
-            jitter: 0.1,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [192, 203, 220],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.04,
-            outline_group_id: 4,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::KinematicRigid,
-            density: 3.0,
-            fill_interior: true,
-            kinematic_osc_amp: [1.1, 0.0, 0.0],
-            kinematic_osc_freq: 2.0,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 5. Drucker-Prager Golden Sand Mound
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SandMound".into(),
-        tags: vec!["mpm".into(), "sand".into()],
-        transform: Transform {
-            pos: [0.85, 1.15, 0.55],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.48 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.88,
-            anisotropy: 0.5,
-            jitter: 0.3,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [254, 174, 52],
-            ramp_id: 6,
-            footprint: FootprintShape::Chip,
-            opacity: 0.98,
-            color_noise: 0.12,
-            outline_group_id: 5,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Sand,
-            youngs_modulus: 1400.0,
-            poissons_ratio: 0.25,
-            density: 1.5,
-            friction_angle_deg: 36.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 6. Stomakhin Brittle Snowball
-    world.spawn_blueprint(EntityBlueprint {
-        name: "Snowball".into(),
-        tags: vec!["mpm".into(), "snow".into(), "destructible".into()],
-        transform: Transform {
-            pos: [1.95, 1.45, -0.15],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.44 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.4,
-            jitter: 0.25,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [232, 240, 250],
-            ramp_id: 0,
-            footprint: FootprintShape::Chip,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 6,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Snow,
-            youngs_modulus: 1200.0,
-            poissons_ratio: 0.22,
-            density: 0.9,
-            yield_compress: 0.025,
-            yield_stretch: 0.0075,
-            fill_interior: true,
-            initial_velocity: [-1.2, -0.5, 0.0],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 7. Weakly-Compressible Cyan Water Volume
-    world.spawn_blueprint(EntityBlueprint {
-        name: "WaterSplash".into(),
-        tags: vec!["mpm".into(), "fluid".into()],
-        transform: Transform {
-            pos: [-0.45, 0.55, 0.55],
-            ..Default::default()
-        },
-        particle_volume: Some(ParticleVolumeComp {
-            half_extents: [0.75, 0.35, 0.55],
-            count: 900,
-            radius: 0.09,
-            seed: 42,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [44, 232, 245],
-            color_alt: Some([0, 153, 219]),
-            ramp_id: 3,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.95,
-            outline_group_id: 7,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Fluid,
-            youngs_modulus: 650.0,
-            poissons_ratio: 0.32,
-            density: 1.0,
-            fill_interior: false,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 8. Pinned Pixel Cloth Banner (waving in Wind ForceField!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ClothBanner".into(),
-        tags: vec!["mpm".into(), "cloth".into()],
-        transform: Transform {
-            pos: [-1.6, 2.15, -1.1],
-            ..Default::default()
-        },
-        cloth: Some(ClothSheetComp {
-            cols: 14,
-            rows: 10,
-            spacing: 0.11,
-            pin_mode: ClothPinMode::LeftEdge,
-            stretch_stiffness: 0.88,
-            bend_stiffness: 0.25,
-            tear_stretch_ratio: 2.5,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [228, 59, 68],
-            ramp_id: 7,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            outline_group_id: 8,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Cloth,
-            density: 0.65,
-            fill_interior: false,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 9. Wind ForceField blowing across the cloth banner
-    world.spawn_blueprint(EntityBlueprint {
-        name: "BreezeWind".into(),
-        tags: vec!["field".into(), "wind".into()],
-        transform: Transform {
-            pos: [-1.2, 2.0, -1.0],
-            ..Default::default()
-        },
-        force_field: Some(ForceFieldComp {
-            kind: ForceFieldKind::Wind,
-            strength: 9.5,
-            radius: 3.5,
-            direction: [0.95, 0.12, 0.28],
-            enabled: true,
-        }),
-        ..Default::default()
-    });
-
-    // 10. First-Class Directional Sun Light entity (rotate Transform to steer live shadows & color ramps!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SunLight".into(),
-        tags: vec!["light".into(), "sun".into()],
-        transform: Transform {
-            pos: [2.8, 3.6, 2.2],
-            rot_deg: [-42.0, 35.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 0.96, 0.88],
-            intensity: 0.92,
-            ambient: 0.34,
-            enabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 11. First-Class Main Game Camera entity (adopted by claw-player & previewable in claw-studio!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "MainCamera".into(),
-        tags: vec!["camera".into(), "main".into()],
-        transform: Transform {
-            pos: [6.4, 5.8, 6.4],
-            rot_deg: [-33.0, 45.0, 0.0],
-            scale: [1.0; 3],
-        },
-        camera: Some(CameraComp {
-            projection: engine_core::camera::ProjectionMode::Orthographic,
-            fov_y_deg: 38.0,
-            ortho_half_height: 3.3,
-            near: 0.1,
-            far: 150.0,
-            focus_distance: 10.5,
-            is_primary: true,
-        }),
-        ..Default::default()
-    });
-
-    world
-}
-
-/// Built-in Luau + Unreal GAS Gameplay Arena showcasing:
-/// - `#2 HeroKnight` (`AbilitySystemComp` with `Ability.GravitySlam [1]`, `Ability.FireDot [2]`, `Ability.ArcaneShield [3]`)
-/// - `#3 TrainingDummy` (`AbilitySystemComp` + `ScriptComp` `behaviors/training_dummy` auto-regen & hit events)
-/// - `#4..#6` Live WGSL MLS-MPM props (Jelly, Dynamic Crate, Sand) launched by Gravity Slam's shockwave!
-pub fn preset_gas_arena() -> GameWorld {
-    use engine_ecs::components::{AbilitySystemComp, ScriptComp, ScriptValue};
-    use engine_gas::{
-        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
-        ModifierMagnitude, ModifierOp,
-    };
-    use std::collections::BTreeMap;
-
-    let mut world = GameWorld::new(SceneMeta {
-        name: "Luau + GAS Gameplay Arena".to_string(),
-        default_res: 0.12,
-        default_palette: Some("Endesga-32".to_string()),
-        background: [0.08, 0.10, 0.19],
-    });
-
-    // 1. Static Stone Arena Floor
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StoneArenaFloor".into(),
-        tags: vec!["static".into(), "floor".into()],
-        transform: Transform {
-            pos: [0.0, -0.22, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [3.2, 0.20, 2.5],
-                radius: 0.05,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.9,
-            anisotropy: 0.22,
-            jitter: 0.2,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [86, 98, 128],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.08,
-            outline_group_id: 1,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 2. Hero Knight with 3 Luau GAS Abilities (Key 1 / 2 / 3)
-    let mut hero_asc = AbilitySystemComp::combat_starter(120.0, 100.0, 22.0);
-    hero_asc.attributes.set_base("Armor", 10.0);
-    hero_asc.initial_tags.push(GameplayTag::new("Faction.Player"));
-    hero_asc.grant_ability(AbilityDef {
-        id: "Ability.GravitySlam".into(),
-        script_module: Some("abilities/gravity_slam".into()),
-        input_key: Some("1".into()),
-        ability_tags: vec![GameplayTag::new("Ability.Combat.Slam")],
-        block_abilities_with_tags: vec![GameplayTag::new("Ability.Combat.Slam")],
-        activation_owned_tags: vec![GameplayTag::new("State.Action.Channeling")],
-        activation_blocked_tags: vec![
-            GameplayTag::new("State.Debuff.Stun"),
-            GameplayTag::new("Cooldown.GravitySlam"),
-        ],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.SlamCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -25.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.SlamCooldown".into(),
-            duration_policy: DurationPolicy::Duration(3.0),
-            granted_tags: vec![GameplayTag::new("Cooldown.GravitySlam")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    hero_asc.grant_ability(AbilityDef {
-        id: "Ability.FireDot".into(),
-        script_module: Some("abilities/fire_dot".into()),
-        input_key: Some("2".into()),
-        ability_tags: vec![GameplayTag::new("Ability.Combat.Fire")],
-        activation_blocked_tags: vec![
-            GameplayTag::new("State.Debuff.Stun"),
-            GameplayTag::new("Cooldown.FireDot"),
-        ],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.FireCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -15.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.FireCooldown".into(),
-            duration_policy: DurationPolicy::Duration(2.5),
-            granted_tags: vec![GameplayTag::new("Cooldown.FireDot")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    hero_asc.grant_ability(AbilityDef {
-        id: "Ability.ArcaneShield".into(),
-        script_module: Some("abilities/arcane_shield".into()),
-        input_key: Some("3".into()),
-        ability_tags: vec![GameplayTag::new("Ability.Defense.Shield")],
-        activation_blocked_tags: vec![
-            GameplayTag::new("State.Debuff.Stun"),
-            GameplayTag::new("Cooldown.ArcaneShield"),
-        ],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.ShieldCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -20.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.ShieldCooldown".into(),
-            duration_policy: DurationPolicy::Duration(4.0),
-            granted_tags: vec![GameplayTag::new("Cooldown.ArcaneShield")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "HeroKnight".into(),
-        tags: vec!["hero".into(), "gas".into()],
-        transform: Transform {
-            pos: [-0.95, 0.56, 0.15],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Capsule {
-                radius: 0.34,
-                half_height: 0.36,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.25,
-            jitter: 0.18,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [68, 198, 255],
-            ramp_id: 3,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 2,
-            ..Default::default()
-        }),
-        ability_system: Some(hero_asc),
-        ..Default::default()
-    });
-
-    // 3. Training Dummy (GAS Target + Luau auto-regen behavior script)
-    let mut dummy_asc = AbilitySystemComp::combat_starter(150.0, 0.0, 0.0);
-    dummy_asc.attributes.set_base("Armor", 15.0);
-    dummy_asc.initial_tags.push(GameplayTag::new("Faction.Target"));
-    world.spawn_blueprint(EntityBlueprint {
-        name: "TrainingDummy".into(),
-        tags: vec!["enemy".into(), "gas".into()],
-        transform: Transform {
-            pos: [1.15, 0.58, 0.15],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Cylinder {
-                radius: 0.36,
-                half_height: 0.52,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.25,
-            jitter: 0.20,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [240, 118, 66],
-            ramp_id: 7,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.08,
-            outline_group_id: 3,
-            ..Default::default()
-        }),
-        ability_system: Some(dummy_asc),
-        script: Some(ScriptComp {
-            script_path: "behaviors/training_dummy".into(),
-            enabled: true,
-            params: BTreeMap::from([("regen_threshold".into(), ScriptValue::Number(45.0))]),
-        }),
-        ..Default::default()
-    });
-
-    // 4. Interactive MPM Elastic Jelly Cube (launched by Gravity Slam shockwave!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ArenaJelly".into(),
-        tags: vec!["mpm".into(), "elastic".into()],
-        transform: Transform {
-            pos: [0.10, 0.72, -0.95],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.36, 0.36, 0.36],
-                radius: 0.05,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.25,
-            jitter: 0.18,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [246, 117, 155],
-            ramp_id: 5,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 4,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Elastic,
-            youngs_modulus: 900.0,
-            poissons_ratio: 0.30,
-            density: 1.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 5. Interactive MPM Dynamic Rigid Crate
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ArenaCrate".into(),
-        tags: vec!["mpm".into(), "rigid".into()],
-        transform: Transform {
-            pos: [0.15, 0.68, 1.10],
-            rot_deg: [0.0, 18.0, 0.0],
-            scale: [1.0; 3],
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.34, 0.34, 0.34],
-                radius: 0.04,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.24,
-            jitter: 0.15,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [184, 111, 80],
-            ramp_id: 4,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.08,
-            outline_group_id: 5,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::DynamicRigid,
-            youngs_modulus: 1600.0,
-            poissons_ratio: 0.25,
-            density: 1.35,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 6. Golden Sand Mound
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ArenaSand".into(),
-        tags: vec!["mpm".into(), "sand".into()],
-        transform: Transform {
-            pos: [-0.25, 0.72, 0.90],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.36 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.88,
-            anisotropy: 0.45,
-            jitter: 0.25,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [254, 174, 52],
-            ramp_id: 6,
-            footprint: FootprintShape::Chip,
-            opacity: 0.98,
-            color_noise: 0.10,
-            outline_group_id: 6,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Sand,
-            youngs_modulus: 1300.0,
-            poissons_ratio: 0.25,
-            density: 1.4,
-            friction_angle_deg: 36.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 7. SunLight
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SunLight".into(),
-        tags: vec!["light".into(), "sun".into()],
-        transform: Transform {
-            pos: [2.8, 3.8, 2.2],
-            rot_deg: [-44.0, 36.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 0.96, 0.88],
-            intensity: 0.92,
-            ambient: 0.35,
-            enabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 8. MainCamera
-    world.spawn_blueprint(EntityBlueprint {
-        name: "MainCamera".into(),
-        tags: vec!["camera".into(), "main".into()],
-        transform: Transform {
-            pos: [6.2, 5.4, 6.2],
-            rot_deg: [-33.0, 45.0, 0.0],
-            scale: [1.0; 3],
-        },
-        camera: Some(CameraComp {
-            projection: engine_core::camera::ProjectionMode::Orthographic,
-            fov_y_deg: 38.0,
-            ortho_half_height: 3.1,
-            near: 0.1,
-            far: 150.0,
-            focus_distance: 10.0,
-            is_primary: true,
-        }),
-        ..Default::default()
-    });
-
-    world
-}
-
-/// Built-in Ink Studio-inspired Dual-Mode Animation Showcase:
-/// 1) Articulated Multi-Part `KnightPuppet` (10 bones, SpringBone Cape, `WeaponSocket` Warhammer +
-///    `ShieldSocket` Kite Shield, 12fps Stepped Pixel FPS, 4 clips + State Machine + Luau `GA.AnimSlam`);
-/// 2) Continuous GPU-Skinned `SkinnedSlime` (single organic SDF capsule deformed via WGSL LBS `skin_splats.wgsl`);
-/// 3) Interactive MPM Elastic `SlimeTargetJelly` + GAS Health target positioned in the warhammer slam zone!
-pub fn preset_anim_showcase() -> GameWorld {
-    use engine_anim::{
-        AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimPlayerComp, AnimState,
-        AnimStateMachine, AnimTransition, BoneDef, BoneSocketComp, BoneTrack, CompareOp, Easing,
-        Keyframe, SkeletonComp, SkeletonRig, SocketDef, SpringBoneParams, TransitionCondition,
-        TwoBoneIkTarget, WeightZone,
-    };
-    use engine_ecs::components::AbilitySystemComp;
-    use engine_gas::{
-        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
-        ModifierMagnitude, ModifierOp,
-    };
-    use std::collections::BTreeMap;
-
-    let mut world = GameWorld::new(SceneMeta {
-        name: "Ink Studio Animation Showcase".to_string(),
-        default_res: 0.10,
-        default_palette: Some("Endesga-32".to_string()),
-        background: [0.08, 0.10, 0.18],
-    });
-
-    // 1. Stone Arena Floor (top at y = -0.02)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "StoneArenaFloor".into(),
-        tags: vec!["static".into(), "floor".into()],
-        transform: Transform {
-            pos: [0.0, -0.22, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [3.2, 0.20, 2.5],
-                radius: 0.05,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.22,
-            jitter: 0.18,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [82, 96, 126],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.07,
-            outline_group_id: 1,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 2. Articulated Knight Puppet Root (faces +X toward SlimeTargetJelly; right warhammer faces camera!)
-    let knight_rig = SkeletonRig {
-        name: "KnightPuppetRig".into(),
-        bones: vec![
-            BoneDef {
-                name: "Pelvis".into(),
-                parent: None,
-                rest_pos: [0.0, 0.56, 0.0],
-                bound_entity_name: Some("KnightPelvis".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "LeftLeg".into(),
-                parent: Some(0),
-                rest_pos: [0.13, -0.28, 0.0],
-                bound_entity_name: Some("KnightLeftLeg".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "RightLeg".into(),
-                parent: Some(0),
-                rest_pos: [-0.13, -0.28, 0.0],
-                bound_entity_name: Some("KnightRightLeg".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "Torso".into(),
-                parent: Some(0),
-                rest_pos: [0.0, 0.34, 0.0],
-                bound_entity_name: Some("KnightTorso".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "Head".into(),
-                parent: Some(3),
-                rest_pos: [0.0, 0.42, 0.0],
-                bound_entity_name: Some("KnightHead".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "LeftArm".into(),
-                parent: Some(3),
-                rest_pos: [0.34, 0.10, 0.0],
-                bound_entity_name: Some("KnightLeftArm".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "RightArm".into(),
-                parent: Some(3),
-                rest_pos: [-0.34, 0.12, 0.0],
-                bound_entity_name: Some("KnightRightArm".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "RightForearm".into(),
-                parent: Some(6),
-                rest_pos: [0.0, -0.26, 0.08],
-                bound_entity_name: Some("KnightRightForearm".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "RightHand".into(),
-                parent: Some(7),
-                rest_pos: [0.0, -0.20, 0.10],
-                bound_entity_name: None,
-                ..Default::default()
-            },
-            BoneDef {
-                name: "Cape".into(),
-                parent: Some(3),
-                rest_pos: [0.0, 0.06, -0.24],
-                bound_entity_name: Some("KnightCape".into()),
-                spring: Some(SpringBoneParams {
-                    stiffness: 85.0,
-                    damping: 9.0,
-                    gravity_weight: 0.45,
-                    max_angle_deg: 42.0,
-                    tip_length: 0.55,
-                }),
-                ..Default::default()
-            },
-        ],
-        sockets: vec![
-            SocketDef {
-                name: "WeaponSocket".into(),
-                bone_name: "RightHand".into(),
-                local_pos: [0.0, 0.0, 0.22],
-                local_rot_deg: [0.0, 0.0, 0.0],
-                local_scale: [1.0; 3],
-            },
-            SocketDef {
-                name: "ShieldSocket".into(),
-                bone_name: "LeftArm".into(),
-                local_pos: [0.14, -0.06, 0.14],
-                local_rot_deg: [0.0, 15.0, 0.0],
-                local_scale: [1.0; 3],
-            },
-        ],
-        weight_zones: vec![],
-    };
-
-    let idle_clip = AnimClip {
-        name: "Idle".into(),
-        duration: 0.80,
-        looping: true,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Pelvis".into(),
-                keyframes: vec![
-                    Keyframe::pos(0.0, [0.0, 0.56, 0.0], Easing::EaseInOut),
-                    Keyframe::pos(0.40, [0.0, 0.60, 0.0], Easing::EaseInOut),
-                    Keyframe::pos(0.80, [0.0, 0.56, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "Torso".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, -4.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.40, [4.0, 4.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.80, [0.0, -4.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "RightArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-18.0, 0.0, -6.0], Easing::EaseInOut),
-                    Keyframe::rot(0.40, [-26.0, 4.0, -10.0], Easing::EaseInOut),
-                    Keyframe::rot(0.80, [-18.0, 0.0, -6.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "Head".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, -6.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.40, [-4.0, 6.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.80, [0.0, -6.0, 0.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![],
-    };
-
-    let walk_clip = AnimClip {
-        name: "Walk".into(),
-        duration: 0.60,
-        looping: true,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Pelvis".into(),
-                keyframes: vec![
-                    Keyframe::pos(0.0, [0.0, 0.56, 0.0], Easing::EaseOut),
-                    Keyframe::pos(0.15, [0.0, 0.63, 0.0], Easing::EaseIn),
-                    Keyframe::pos(0.30, [0.0, 0.56, 0.0], Easing::EaseOut),
-                    Keyframe::pos(0.45, [0.0, 0.63, 0.0], Easing::EaseIn),
-                    Keyframe::pos(0.60, [0.0, 0.56, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "LeftLeg".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [32.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.30, [-32.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.60, [32.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "RightLeg".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-32.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.30, [32.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.60, [-32.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "LeftArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-26.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.30, [26.0, 0.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.60, [-26.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "RightArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [20.0, 0.0, -5.0], Easing::EaseInOut),
-                    Keyframe::rot(0.30, [-36.0, 0.0, -5.0], Easing::EaseInOut),
-                    Keyframe::rot(0.60, [20.0, 0.0, -5.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![
-            AnimNotifyEvent {
-                time: 0.0,
-                tag: "Cue.Footstep.L".into(),
-                kind: AnimNotifyKind::GameplayCue,
-                magnitude: 1.0,
-                payload: serde_json::Value::Null,
-            },
-            AnimNotifyEvent {
-                time: 0.30,
-                tag: "Cue.Footstep.R".into(),
-                kind: AnimNotifyKind::GameplayCue,
-                magnitude: 1.0,
-                payload: serde_json::Value::Null,
-            },
-        ],
-    };
-
-    let slam_clip = AnimClip {
-        name: "Attack_Slam".into(),
-        duration: 0.64,
-        looping: false,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Pelvis".into(),
-                keyframes: vec![
-                    Keyframe::pos(0.0, [0.0, 0.56, 0.0], Easing::EaseOut),
-                    Keyframe::pos(0.14, [0.0, 0.64, -0.08], Easing::EaseIn),
-                    Keyframe::pos(0.26, [0.0, 0.44, 0.22], Easing::EaseOut),
-                    Keyframe::pos(0.42, [0.0, 0.48, 0.14], Easing::EaseInOut),
-                    Keyframe::pos(0.64, [0.0, 0.56, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "Torso".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.14, [-18.0, -28.0, 0.0], Easing::EaseIn),
-                    Keyframe::rot(0.26, [30.0, 32.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.42, [22.0, 24.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.64, [0.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "RightArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-18.0, 0.0, -6.0], Easing::EaseOut),
-                    Keyframe::rot(0.14, [-138.0, 12.0, -16.0], Easing::EaseIn),
-                    Keyframe::rot(0.26, [58.0, -18.0, 12.0], Easing::EaseOut),
-                    Keyframe::rot(0.42, [42.0, -12.0, 8.0], Easing::EaseInOut),
-                    Keyframe::rot(0.64, [-18.0, 0.0, -6.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "RightForearm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-12.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.14, [-42.0, 0.0, 0.0], Easing::EaseIn),
-                    Keyframe::rot(0.26, [18.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.64, [-12.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "LeftArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.14, [28.0, 0.0, 22.0], Easing::EaseIn),
-                    Keyframe::rot(0.26, [-42.0, 0.0, -16.0], Easing::EaseOut),
-                    Keyframe::rot(0.64, [0.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "Head".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.14, [-10.0, 18.0, 0.0], Easing::EaseIn),
-                    Keyframe::rot(0.26, [14.0, -16.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.64, [0.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![
-            AnimNotifyEvent {
-                time: 0.24,
-                tag: "Notify.Slam.Impact".into(),
-                kind: AnimNotifyKind::GameplayEvent,
-                magnitude: 45.0,
-                payload: serde_json::json!({ "ability": "GA.AnimSlam", "radius": 2.4 }),
-            },
-            AnimNotifyEvent {
-                time: 0.26,
-                tag: "Cue.Hit.Impact".into(),
-                kind: AnimNotifyKind::GameplayCue,
-                magnitude: 1.0,
-                payload: serde_json::json!({ "source": "warhammer" }),
-            },
-        ],
-    };
-
-    let shield_clip = AnimClip {
-        name: "Cast_Shield".into(),
-        duration: 0.56,
-        looping: false,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Torso".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.20, [-8.0, -24.0, 0.0], Easing::EaseInOut),
-                    Keyframe::rot(0.56, [0.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-            BoneTrack {
-                bone_name: "LeftArm".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, 0.0], Easing::EaseOut),
-                    Keyframe::rot(0.20, [-88.0, -22.0, 18.0], Easing::EaseInOut),
-                    Keyframe::rot(0.38, [-82.0, -18.0, 14.0], Easing::EaseInOut),
-                    Keyframe::rot(0.56, [0.0, 0.0, 0.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![AnimNotifyEvent {
-            time: 0.18,
-            tag: "Cue.Buff.Shield".into(),
-            kind: AnimNotifyKind::GameplayCue,
-            magnitude: 1.0,
-            payload: serde_json::Value::Null,
-        }],
-    };
-
-    let knight_sm = AnimStateMachine {
-        entry_state: "Idle".into(),
-        states: vec![
-            AnimState {
-                name: "Idle".into(),
-                clip_name: "Idle".into(),
-                speed: 1.0,
-                looping: Some(true),
-            },
-            AnimState {
-                name: "Walk".into(),
-                clip_name: "Walk".into(),
-                speed: 1.0,
-                looping: Some(true),
-            },
-            AnimState {
-                name: "Attack_Slam".into(),
-                clip_name: "Attack_Slam".into(),
-                speed: 1.0,
-                looping: Some(false),
-            },
-            AnimState {
-                name: "Cast_Shield".into(),
-                clip_name: "Cast_Shield".into(),
-                speed: 1.0,
-                looping: Some(false),
-            },
-        ],
-        transitions: vec![
-            AnimTransition {
-                from_state: "Idle".into(),
-                to_state: "Walk".into(),
-                crossfade_duration: 0.10,
-                priority: 1,
-                conditions: vec![TransitionCondition::Float {
-                    param: "Speed".into(),
-                    op: CompareOp::Greater,
-                    value: 0.1,
-                }],
-            },
-            AnimTransition {
-                from_state: "Walk".into(),
-                to_state: "Idle".into(),
-                crossfade_duration: 0.10,
-                priority: 1,
-                conditions: vec![TransitionCondition::Float {
-                    param: "Speed".into(),
-                    op: CompareOp::LessEq,
-                    value: 0.1,
-                }],
-            },
-            AnimTransition {
-                from_state: "*".into(),
-                to_state: "Attack_Slam".into(),
-                crossfade_duration: 0.06,
-                priority: 10,
-                conditions: vec![TransitionCondition::Trigger {
-                    param: "Attack".into(),
-                }],
-            },
-            AnimTransition {
-                from_state: "Attack_Slam".into(),
-                to_state: "Idle".into(),
-                crossfade_duration: 0.12,
-                priority: 5,
-                conditions: vec![TransitionCondition::ExitTime { normalized: 0.95 }],
-            },
-            AnimTransition {
-                from_state: "*".into(),
-                to_state: "Cast_Shield".into(),
-                crossfade_duration: 0.08,
-                priority: 9,
-                conditions: vec![TransitionCondition::Trigger {
-                    param: "Cast".into(),
-                }],
-            },
-            AnimTransition {
-                from_state: "Cast_Shield".into(),
-                to_state: "Idle".into(),
-                crossfade_duration: 0.12,
-                priority: 5,
-                conditions: vec![TransitionCondition::ExitTime { normalized: 0.95 }],
-            },
-        ],
-        initial_params: BTreeMap::from([
-            ("Speed".into(), AnimParamValue::Float(0.0)),
-            ("Attack".into(), AnimParamValue::Trigger(false)),
-            ("Cast".into(), AnimParamValue::Trigger(false)),
-        ]),
-    };
-
-    let mut knight_asc = AbilitySystemComp::combat_starter(120.0, 100.0, 24.0);
-    knight_asc.initial_tags.push(GameplayTag::new("Faction.Player"));
-    knight_asc.grant_ability(AbilityDef {
-        id: "GA.AnimSlam".into(),
-        script_module: Some("abilities/anim_slam".into()),
-        input_key: Some("1".into()),
-        ability_tags: vec![GameplayTag::new("Ability.Combat.AnimSlam")],
-        activation_blocked_tags: vec![GameplayTag::new("Cooldown.AnimSlam")],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.AnimSlamCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -15.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.AnimSlamCooldown".into(),
-            duration_policy: DurationPolicy::Duration(1.2),
-            granted_tags: vec![GameplayTag::new("Cooldown.AnimSlam")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    knight_asc.grant_ability(AbilityDef {
-        id: "GA.ArcaneShield".into(),
-        script_module: Some("abilities/arcane_shield".into()),
-        input_key: Some("2".into()),
-        ability_tags: vec![GameplayTag::new("Ability.Defense.Shield")],
-        activation_blocked_tags: vec![GameplayTag::new("Cooldown.ArcaneShield")],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.ShieldCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -15.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.ShieldCooldown".into(),
-            duration_policy: DurationPolicy::Duration(2.5),
-            granted_tags: vec![GameplayTag::new("Cooldown.ArcaneShield")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let knight_id = world.spawn_blueprint(EntityBlueprint {
-        name: "KnightPuppet".into(),
-        tags: vec!["hero".into(), "puppet".into(), "anim".into()],
-        transform: Transform {
-            pos: [-0.85, 0.0, 0.05],
-            rot_deg: [0.0, 90.0, 0.0],
-            scale: [1.0; 3],
-        },
-        skeleton: Some(SkeletonComp {
-            rig: knight_rig,
-            skinned: false,
-            show_gizmos: true,
-            ik_targets: vec![TwoBoneIkTarget {
-                name: "RightHandIK".into(),
-                root_bone: "RightArm".into(),
-                mid_bone: "RightForearm".into(),
-                end_bone: "RightHand".into(),
-                target_world: [-0.15, 0.85, 0.35],
-                pole_world: Some([-0.95, 1.15, 0.65]),
-                weight: 1.0,
-                enabled: false,
-            }],
-            ..Default::default()
-        }),
-        anim_player: Some(AnimPlayerComp {
-            enabled: true,
-            playing: true,
-            speed: 1.0,
-            quantize_fps: Some(12.0),
-            smooth_root_motion: true,
-            default_clip: Some("Idle".into()),
-            clips: vec![idle_clip, walk_clip, slam_clip, shield_clip],
-            state_machine: Some(knight_sm),
-            ..Default::default()
-        }),
-        ability_system: Some(knight_asc),
-        ..Default::default()
-    });
-
-    // Helper to spawn articulated puppet limb entities under KnightPuppet
-    let mut spawn_limb = |name: &str,
-                          pos: [f32; 3],
-                          shape: SdfShape,
-                          color: [u8; 3],
-                          ramp_id: u8,
-                          outline_id: u16|
-     -> EntityId {
-        world.spawn_blueprint(EntityBlueprint {
-            name: name.into(),
-            parent: Some(knight_id),
-            tags: vec!["puppet_part".into()],
-            transform: Transform {
-                pos,
-                ..Default::default()
-            },
-            sdf: Some(ProceduralSdfComp {
-                shape,
-                op: CsgOp::Union,
-                modifiers: Vec::new(),
-                res_override: None,
-                splat_scale: 0.90,
-                anisotropy: 0.24,
-                jitter: 0.14,
-            }),
-            material: Some(PixelMaterialComp {
-                color,
-                ramp_id,
-                footprint: FootprintShape::Square,
-                opacity: 0.98,
-                color_noise: 0.05,
-                outline_group_id: outline_id,
-                ..Default::default()
-            }),
-            ..Default::default()
-        })
-    };
-
-    spawn_limb(
-        "KnightPelvis",
-        [0.0, 0.56, 0.0],
-        SdfShape::RoundBox {
-            half_extents: [0.22, 0.14, 0.16],
-            radius: 0.04,
-        },
-        [58, 108, 196],
-        3,
-        10,
-    );
-    spawn_limb(
-        "KnightLeftLeg",
-        [0.13, 0.28, 0.0],
-        SdfShape::Capsule {
-            radius: 0.09,
-            half_height: 0.19,
-        },
-        [64, 74, 96],
-        2,
-        11,
-    );
-    spawn_limb(
-        "KnightRightLeg",
-        [-0.13, 0.28, 0.0],
-        SdfShape::Capsule {
-            radius: 0.09,
-            half_height: 0.19,
-        },
-        [64, 74, 96],
-        2,
-        12,
-    );
-    spawn_limb(
-        "KnightTorso",
-        [0.0, 0.90, 0.0],
-        SdfShape::RoundBox {
-            half_extents: [0.26, 0.24, 0.18],
-            radius: 0.05,
-        },
-        [172, 206, 232],
-        1,
-        13,
-    );
-    let head_id = spawn_limb(
-        "KnightHead",
-        [0.0, 1.32, 0.0],
-        SdfShape::RoundBox {
-            half_extents: [0.20, 0.20, 0.20],
-            radius: 0.06,
-        },
-        [224, 236, 248],
-        1,
-        14,
-    );
-    spawn_limb(
-        "KnightLeftArm",
-        [0.34, 1.00, 0.0],
-        SdfShape::Capsule {
-            radius: 0.08,
-            half_height: 0.18,
-        },
-        [76, 134, 218],
-        3,
-        15,
-    );
-    spawn_limb(
-        "KnightRightArm",
-        [-0.34, 1.02, 0.0],
-        SdfShape::Capsule {
-            radius: 0.085,
-            half_height: 0.16,
-        },
-        [244, 188, 66],
-        6,
-        16,
-    );
-    spawn_limb(
-        "KnightRightForearm",
-        [-0.34, 0.76, 0.08],
-        SdfShape::Capsule {
-            radius: 0.075,
-            half_height: 0.14,
-        },
-        [184, 204, 224],
-        1,
-        17,
-    );
-    spawn_limb(
-        "KnightCape",
-        [0.0, 0.96, -0.24],
-        SdfShape::RoundBox {
-            half_extents: [0.22, 0.34, 0.04],
-            radius: 0.02,
-        },
-        [228, 59, 68],
-        7,
-        18,
-    );
-
-    // Crimson helmet crest plume (rigidly parented to KnightHead)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "KnightPlume".into(),
-        parent: Some(head_id),
-        tags: vec!["puppet_part".into()],
-        transform: Transform {
-            pos: [0.0, 0.24, -0.04],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.05, 0.12, 0.18],
-                radius: 0.03,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.88,
-            anisotropy: 0.22,
-            jitter: 0.12,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [232, 68, 86],
-            ramp_id: 7,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.04,
-            outline_group_id: 14,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // Socket-attached Warhammer (follows WeaponSocket on RightHand!)
-    let hammer_id = world.spawn_blueprint(EntityBlueprint {
-        name: "KnightWarhammer".into(),
-        parent: Some(knight_id),
-        tags: vec!["weapon".into(), "socket".into()],
-        transform: Transform {
-            pos: [-0.34, 0.56, 0.40],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.16, 0.16, 0.28],
-                radius: 0.04,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.22,
-            jitter: 0.12,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [254, 174, 52],
-            ramp_id: 6,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 19,
-            ..Default::default()
-        }),
-        bone_socket: Some(BoneSocketComp {
-            skeleton_entity: None,
-            socket_name: "WeaponSocket".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "WarhammerShaft".into(),
-        parent: Some(hammer_id),
-        tags: vec!["weapon".into()],
-        transform: Transform {
-            pos: [0.0, 0.0, -0.28],
-            rot_deg: [90.0, 0.0, 0.0],
-            scale: [1.0; 3],
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Cylinder {
-                radius: 0.045,
-                half_height: 0.30,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.88,
-            anisotropy: 0.22,
-            jitter: 0.10,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [148, 88, 56],
-            ramp_id: 4,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 19,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // Socket-attached Kite Shield (follows ShieldSocket on LeftArm!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "KnightShield".into(),
-        parent: Some(knight_id),
-        tags: vec!["shield".into(), "socket".into()],
-        transform: Transform {
-            pos: [0.48, 0.94, 0.14],
-            rot_deg: [0.0, 15.0, 0.0],
-            scale: [1.0; 3],
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.05, 0.28, 0.22],
-                radius: 0.03,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.90,
-            anisotropy: 0.22,
-            jitter: 0.12,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [68, 198, 255],
-            ramp_id: 3,
-            footprint: FootprintShape::Square,
-            opacity: 0.98,
-            color_noise: 0.05,
-            outline_group_id: 20,
-            ..Default::default()
-        }),
-        bone_socket: Some(BoneSocketComp {
-            skeleton_entity: None,
-            socket_name: "ShieldSocket".into(),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 3. Continuous GPU-Skinned Slime Sculpture (single organic SDF capsule deformed via skin_splats.wgsl!)
-    let slime_rig = SkeletonRig {
-        name: "SkinnedSlimeRig".into(),
-        bones: vec![
-            BoneDef {
-                name: "SlimeBase".into(),
-                parent: None,
-                rest_pos: [0.0, -0.75, 0.0],
-                ..Default::default()
-            },
-            BoneDef {
-                name: "SlimeMid".into(),
-                parent: Some(0),
-                rest_pos: [0.0, 0.75, 0.0],
-                ..Default::default()
-            },
-            BoneDef {
-                name: "SlimeTip".into(),
-                parent: Some(1),
-                rest_pos: [0.0, 0.75, 0.0],
-                ..Default::default()
-            },
-        ],
-        sockets: vec![],
-        weight_zones: vec![
-            WeightZone {
-                bone_name: "SlimeBase".into(),
-                p0: [0.0, -0.98, 0.0],
-                p1: [0.0, -0.30, 0.0],
-                radius: 0.48,
-                falloff: 0.45,
-                weight: 1.0,
-            },
-            WeightZone {
-                bone_name: "SlimeMid".into(),
-                p0: [0.0, -0.35, 0.0],
-                p1: [0.0, 0.35, 0.0],
-                radius: 0.48,
-                falloff: 0.45,
-                weight: 1.0,
-            },
-            WeightZone {
-                bone_name: "SlimeTip".into(),
-                p0: [0.0, 0.30, 0.0],
-                p1: [0.0, 0.98, 0.0],
-                radius: 0.48,
-                falloff: 0.45,
-                weight: 1.0,
-            },
-        ],
-    };
-    let wobble_clip = AnimClip {
-        name: "Wobble".into(),
-        duration: 1.00,
-        looping: true,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "SlimeMid".into(),
-                keyframes: vec![
-                    Keyframe {
-                        time: 0.0,
-                        pos: None,
-                        rot_deg: Some([0.0, 0.0, -28.0]),
-                        scale: Some([1.14, 0.88, 1.14]),
-                        easing: Easing::EaseInOut,
-                    },
-                    Keyframe {
-                        time: 0.50,
-                        pos: None,
-                        rot_deg: Some([0.0, 0.0, 28.0]),
-                        scale: Some([0.90, 1.12, 0.90]),
-                        easing: Easing::EaseInOut,
-                    },
-                    Keyframe {
-                        time: 1.00,
-                        pos: None,
-                        rot_deg: Some([0.0, 0.0, -28.0]),
-                        scale: Some([1.14, 0.88, 1.14]),
-                        easing: Easing::Linear,
-                    },
-                ],
-            },
-            BoneTrack {
-                bone_name: "SlimeTip".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [14.0, 0.0, -34.0], Easing::EaseInOut),
-                    Keyframe::rot(0.50, [-14.0, 0.0, 34.0], Easing::EaseInOut),
-                    Keyframe::rot(1.00, [14.0, 0.0, -34.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![],
-    };
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SkinnedSlime".into(),
-        tags: vec!["skinned".into(), "slime".into(), "anim".into()],
-        transform: Transform {
-            pos: [-0.15, 0.98, -1.15],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Capsule {
-                radius: 0.36,
-                half_height: 0.62,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.92,
-            anisotropy: 0.28,
-            jitter: 0.16,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [68, 232, 146],
-            ramp_id: 5,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 30,
-            ..Default::default()
-        }),
-        skeleton: Some(SkeletonComp {
-            rig: slime_rig,
-            skinned: true,
-            show_gizmos: true,
-            ..Default::default()
-        }),
-        anim_player: Some(AnimPlayerComp {
-            enabled: true,
-            playing: true,
-            speed: 1.0,
-            quantize_fps: Some(12.0),
-            smooth_root_motion: true,
-            default_clip: Some("Wobble".into()),
-            clips: vec![wobble_clip],
-            state_machine: None,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 4. Interactive MPM Elastic Jelly Target (in Knight's warhammer slam zone + GAS Health target!)
-    let mut jelly_asc = AbilitySystemComp::combat_starter(150.0, 0.0, 0.0);
-    jelly_asc.initial_tags.push(GameplayTag::new("Faction.Target"));
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SlimeTargetJelly".into(),
-        tags: vec!["mpm".into(), "elastic".into(), "target".into()],
-        transform: Transform {
-            pos: [0.65, 0.45, 0.15],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.36, 0.36, 0.36],
-                radius: 0.06,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: None,
-            splat_scale: 0.92,
-            anisotropy: 0.26,
-            jitter: 0.16,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [246, 117, 155],
-            ramp_id: 5,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.98,
-            color_noise: 0.06,
-            outline_group_id: 40,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Elastic,
-            youngs_modulus: 900.0,
-            poissons_ratio: 0.30,
-            density: 1.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ability_system: Some(jelly_asc),
-        ..Default::default()
-    });
-
-    // 5. SunLight
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SunLight".into(),
-        tags: vec!["light".into(), "sun".into()],
-        transform: Transform {
-            pos: [2.8, 3.8, 2.2],
-            rot_deg: [-42.0, 38.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 0.96, 0.90],
-            intensity: 0.95,
-            ambient: 0.36,
-            enabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 6. MainCamera (crisp isometric framing of Puppet + SkinnedSlime + MPM Jelly Target)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "MainCamera".into(),
-        tags: vec!["camera".into(), "main".into()],
-        transform: Transform {
-            pos: [5.4, 4.4, 5.4],
-            rot_deg: [-30.0, 45.0, 0.0],
-            scale: [1.0; 3],
-        },
-        camera: Some(CameraComp {
-            projection: engine_core::camera::ProjectionMode::Orthographic,
-            fov_y_deg: 38.0,
-            ortho_half_height: 2.35,
-            near: 0.1,
-            far: 150.0,
-            focus_distance: 9.0,
-            is_primary: true,
-        }),
-        ..Default::default()
-    });
-
-    world
-}
-
-/// Built-in flagship Terrain showcase (`terrain_valley`):
-/// - `64×64` terraced highland valley (`16×16` chunks = 16 chunks) with Ink Studio contour ribbons,
-///   automatic cliff-face splat fill, winding `ValleyRiver` spline (Flow Map + turquoise water + foam),
-///   `VillageRoad` dirt path spline, and biome-filtered grass/reed/pebble/pine scatter;
-/// - Hybrid 3D SDF `StoneArchway` landmark straddling the riverbank;
-/// - Playable `KnightPuppet` with `GA.CraterSlam` (`scripts/abilities/crater_slam.luau`, key `1`)
-///   + Footstep/Slam AnimNotifies driving GPU `TerrainTrails`;
-/// - Upstream MPM Fluid stream + slope-rolling Elastic Jelly & Snow balls + DynamicRigid boulder.
-pub fn preset_terrain_valley() -> GameWorld {
-    use engine_anim::{
-        AnimClip, AnimNotifyEvent, AnimNotifyKind, AnimParamValue, AnimPlayerComp, AnimState,
-        AnimStateMachine, AnimTransition, BoneDef, BoneSocketComp, BoneTrack, Easing, Keyframe,
-        SkeletonComp, SkeletonRig, SocketDef, TransitionCondition,
-    };
-    use engine_ecs::components::AbilitySystemComp;
-    use engine_gas::{
-        AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
-        ModifierMagnitude, ModifierOp,
-    };
-    use engine_terrain::{
-        TerrainComp, TerrainGenConfig, TerrainSpline, TerrainSplineKind, TerrainTrailConfig,
-    };
-
-    let mut world = GameWorld::new(SceneMeta {
-        name: "CodeClaw — Terrain Valley Showcase".to_string(),
-        default_res: 0.12,
-        default_palette: Some("Endesga-32".to_string()),
-        background: [0.16, 0.24, 0.38],
-    });
-
-    let mut valley_tc = TerrainComp::new(TerrainGenConfig {
-        seed: 2026,
-        grid_x: 64,
-        grid_z: 64,
-        cell_size: 0.22,
-        chunk_size: 16,
-        amplitude: 2.65,
-        frequency: 0.16,
-        octaves: 4,
-        ridge_weight: 0.36,
-        terrace_steps: Some(6),
-        island_falloff: 0.0,
-        erosion_iterations: 8,
-        water_level: Some(-0.62),
-        contour_enabled: true,
-        contour_step: 0.42,
-        cliff_fill_enabled: true,
-        scatter_enabled: true,
-        scatter_density: 0.95,
-        splat_scale: 1.08,
-        outline_group_id: 200,
-    });
-    valley_tc.splines = vec![
-        TerrainSpline {
-            name: "ValleyRiver".into(),
-            kind: TerrainSplineKind::River,
-            points_xz: vec![
-                [-6.4, -5.2],
-                [-3.2, -2.4],
-                [-0.4, -0.3],
-                [2.6, 1.9],
-                [6.2, 5.0],
-            ],
-            width: 1.15,
-            falloff: 0.95,
-            depth: 1.05,
-            biome_id: 5,
-            flow_speed: 2.4,
-        },
-        TerrainSpline {
-            name: "VillageRoad".into(),
-            kind: TerrainSplineKind::Road,
-            points_xz: vec![
-                [-5.6, 4.2],
-                [-2.4, 2.3],
-                [0.4, 1.8],
-                [3.4, -0.6],
-                [5.8, -3.4],
-            ],
-            width: 0.85,
-            falloff: 0.65,
-            depth: 0.14,
-            biome_id: 1,
-            flow_speed: 0.0,
-        },
-    ];
-    valley_tc.trails_config = TerrainTrailConfig {
-        enabled: true,
-        max_contacts: 64,
-        decay_seconds: 6.5,
-        ripple_speed: 1.8,
-        print_depth: 0.055,
-        press_displacement: 0.20,
-    };
-    valley_tc.ensure_grid();
-
-    let h_at = |x: f32, z: f32| -> f32 { valley_tc.sample_world(Mat4::IDENTITY, x, z).height };
-
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyTerrain".into(),
-        tags: vec!["terrain".into(), "ground".into(), "valley".into()],
-        terrain: Some(valley_tc.clone()),
-        ..Default::default()
-    });
-
-    // 2. Hybrid 3D SDF Landmark: mossy stone archway framing the village road crossing!
-    let arch_x = 2.45;
-    let arch_z = -0.35;
-    let arch_y = h_at(arch_x, arch_z);
-    let arch_id = world.spawn_blueprint(EntityBlueprint {
-        name: "StoneArchway".into(),
-        tags: vec!["landmark".into(), "csg".into(), "sdf".into()],
-        transform: Transform {
-            pos: [arch_x, arch_y + 0.95, arch_z],
-            rot_deg: [0.0, -36.0, 0.0],
-            scale: [1.0; 3],
-        },
-        csg_group: Some(CsgGroupComp::default()),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ArchFrame".into(),
-        parent: Some(arch_id),
-        transform: Transform::default(),
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.95, 1.05, 0.28],
-                radius: 0.08,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.11),
-            splat_scale: 0.95,
-            anisotropy: 0.25,
-            jitter: 0.14,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [148, 152, 162],
-            color_alt: Some([112, 118, 128]),
-            color_noise: 0.14,
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 55,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ArchCutout".into(),
-        parent: Some(arch_id),
-        transform: Transform {
-            pos: [0.0, -0.22, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Capsule {
-                radius: 0.56,
-                half_height: 0.52,
-            },
-            op: CsgOp::Subtract,
-            modifiers: Vec::new(),
-            res_override: Some(0.11),
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 3. Playable Articulated KnightPuppet with `GA.CraterSlam` (key `1`) + Footstep/Slam notifies
-    let knight_x = -1.75;
-    let knight_z = 1.95;
-    let knight_y = h_at(knight_x, knight_z);
-    let knight_rig = SkeletonRig {
-        name: "ValleyKnightRig".into(),
-        bones: vec![
-            BoneDef {
-                name: "Root".into(),
-                parent: None,
-                rest_pos: [0.0, 0.0, 0.0],
-                bound_entity_name: None,
-                ..Default::default()
-            },
-            BoneDef {
-                name: "Torso".into(),
-                parent: Some(0),
-                rest_pos: [0.0, 0.52, 0.0],
-                bound_entity_name: Some("ValleyKnightTorso".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "Head".into(),
-                parent: Some(1),
-                rest_pos: [0.0, 0.52, 0.0],
-                bound_entity_name: Some("ValleyKnightHead".into()),
-                ..Default::default()
-            },
-            BoneDef {
-                name: "ArmR".into(),
-                parent: Some(1),
-                rest_pos: [0.38, 0.16, 0.0],
-                rest_rot_deg: [0.0, 0.0, -14.0],
-                bound_entity_name: Some("ValleyKnightArmR".into()),
-                ..Default::default()
-            },
-        ],
-        sockets: vec![SocketDef {
-            name: "WeaponR".into(),
-            bone_name: "ArmR".into(),
-            local_pos: [0.18, -0.32, 0.12],
-            local_rot_deg: [12.0, 0.0, 0.0],
-            local_scale: [1.0; 3],
-        }],
-        weight_zones: vec![],
-    };
-    let idle_clip = AnimClip {
-        name: "Idle".into(),
-        duration: 1.2,
-        looping: true,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Torso".into(),
-                keyframes: vec![
-                    Keyframe {
-                        time: 0.0,
-                        pos: Some([0.0, 0.52, 0.0]),
-                        rot_deg: Some([0.0, 0.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseInOut,
-                    },
-                    Keyframe {
-                        time: 0.6,
-                        pos: Some([0.0, 0.56, 0.0]),
-                        rot_deg: Some([3.0, 4.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseInOut,
-                    },
-                    Keyframe {
-                        time: 1.2,
-                        pos: Some([0.0, 0.52, 0.0]),
-                        rot_deg: Some([0.0, 0.0, 0.0]),
-                        scale: None,
-                        easing: Easing::Linear,
-                    },
-                ],
-            },
-            BoneTrack {
-                bone_name: "ArmR".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [0.0, 0.0, -14.0], Easing::EaseInOut),
-                    Keyframe::rot(0.6, [-10.0, 0.0, -22.0], Easing::EaseInOut),
-                    Keyframe::rot(1.2, [0.0, 0.0, -14.0], Easing::Linear),
-                ],
-            },
-        ],
-        notifies: vec![AnimNotifyEvent {
-            time: 0.6,
-            kind: AnimNotifyKind::GameplayCue,
-            tag: "Cue.Footstep.Ground".into(),
-            magnitude: 0.8,
-            payload: serde_json::Value::Null,
-        }],
-    };
-    let slam_clip = AnimClip {
-        name: "Attack_Slam".into(),
-        duration: 0.62,
-        looping: false,
-        quantize_fps: None,
-        tracks: vec![
-            BoneTrack {
-                bone_name: "Torso".into(),
-                keyframes: vec![
-                    Keyframe {
-                        time: 0.0,
-                        pos: Some([0.0, 0.52, 0.0]),
-                        rot_deg: Some([-14.0, -12.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseOut,
-                    },
-                    Keyframe {
-                        time: 0.18,
-                        pos: Some([0.0, 0.64, 0.0]),
-                        rot_deg: Some([-22.0, -18.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseIn,
-                    },
-                    Keyframe {
-                        time: 0.28,
-                        pos: Some([0.0, 0.44, 0.12]),
-                        rot_deg: Some([28.0, 14.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseOut,
-                    },
-                    Keyframe {
-                        time: 0.62,
-                        pos: Some([0.0, 0.52, 0.0]),
-                        rot_deg: Some([0.0, 0.0, 0.0]),
-                        scale: None,
-                        easing: Easing::EaseInOut,
-                    },
-                ],
-            },
-            BoneTrack {
-                bone_name: "ArmR".into(),
-                keyframes: vec![
-                    Keyframe::rot(0.0, [-30.0, 0.0, -20.0], Easing::EaseOut),
-                    Keyframe::rot(0.18, [-135.0, 0.0, -18.0], Easing::EaseIn),
-                    Keyframe::rot(0.28, [68.0, 0.0, -8.0], Easing::EaseOut),
-                    Keyframe::rot(0.62, [0.0, 0.0, -14.0], Easing::EaseInOut),
-                ],
-            },
-        ],
-        notifies: vec![AnimNotifyEvent {
-            time: 0.26,
-            kind: AnimNotifyKind::GameplayEvent,
-            tag: "Notify.Slam.Impact".into(),
-            magnitude: 1.5,
-            payload: serde_json::json!({ "ability": "GA.CraterSlam" }),
-        }],
-    };
-    let knight_sm = AnimStateMachine {
-        entry_state: "Idle".into(),
-        states: vec![
-            AnimState {
-                name: "Idle".into(),
-                clip_name: "Idle".into(),
-                speed: 1.0,
-                looping: Some(true),
-            },
-            AnimState {
-                name: "Attack_Slam".into(),
-                clip_name: "Attack_Slam".into(),
-                speed: 1.0,
-                looping: Some(false),
-            },
-        ],
-        transitions: vec![
-            AnimTransition {
-                from_state: "*".into(),
-                to_state: "Attack_Slam".into(),
-                crossfade_duration: 0.08,
-                priority: 10,
-                conditions: vec![TransitionCondition::Trigger {
-                    param: "Attack".into(),
-                }],
-            },
-            AnimTransition {
-                from_state: "Attack_Slam".into(),
-                to_state: "Idle".into(),
-                crossfade_duration: 0.14,
-                priority: 5,
-                conditions: vec![TransitionCondition::ExitTime { normalized: 0.95 }],
-            },
-        ],
-        initial_params: std::collections::BTreeMap::from([(
-            "Attack".into(),
-            AnimParamValue::Trigger(false),
-        )]),
-    };
-
-    let mut knight_asc = AbilitySystemComp::combat_starter(220.0, 120.0, 28.0);
-    knight_asc.initial_tags.push(GameplayTag::new("Faction.Player"));
-    knight_asc.grant_ability(AbilityDef {
-        id: "GA.CraterSlam".into(),
-        script_module: Some("abilities/crater_slam".into()),
-        input_key: Some("1".into()),
-        ability_tags: vec![GameplayTag::new("Ability.CraterSlam")],
-        activation_blocked_tags: vec![
-            GameplayTag::new("State.Debuff.Stun"),
-            GameplayTag::new("Cooldown.CraterSlam"),
-        ],
-        cost_effect: Some(GameplayEffectDef {
-            id: "GE.CraterSlamCost".into(),
-            duration_policy: DurationPolicy::Instant,
-            modifiers: vec![GameplayEffectModifier {
-                attribute: "Mana".into(),
-                op: ModifierOp::Add,
-                magnitude: ModifierMagnitude::ScalableFloat { value: -15.0 },
-            }],
-            ..Default::default()
-        }),
-        cooldown_effect: Some(GameplayEffectDef {
-            id: "GE.CraterSlamCooldown".into(),
-            duration_policy: DurationPolicy::Duration(1.2),
-            granted_tags: vec![GameplayTag::new("Cooldown.CraterSlam")],
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let knight_id = world.spawn_blueprint(EntityBlueprint {
-        name: "KnightPuppet".into(),
-        tags: vec!["player".into(), "hero".into(), "anim".into(), "gas".into()],
-        transform: Transform {
-            pos: [knight_x, knight_y, knight_z],
-            rot_deg: [0.0, 99.0, 0.0],
-            scale: [1.0; 3],
-        },
-        skeleton: Some(SkeletonComp {
-            rig: knight_rig,
-            skinned: false,
-            show_gizmos: true,
-            ..Default::default()
-        }),
-        anim_player: Some(AnimPlayerComp {
-            enabled: true,
-            playing: true,
-            speed: 1.0,
-            quantize_fps: Some(12.0),
-            smooth_root_motion: true,
-            default_clip: Some("Idle".into()),
-            clips: vec![idle_clip, slam_clip],
-            state_machine: Some(knight_sm),
-            ..Default::default()
-        }),
-        ability_system: Some(knight_asc),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyKnightTorso".into(),
-        parent: Some(knight_id),
-        transform: Transform {
-            pos: [0.0, 0.52, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.24, 0.30, 0.18],
-                radius: 0.06,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.09),
-            splat_scale: 0.92,
-            anisotropy: 0.25,
-            jitter: 0.14,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [66, 134, 244],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 11,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyKnightHead".into(),
-        parent: Some(knight_id),
-        transform: Transform {
-            pos: [0.0, 1.04, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.22 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.09),
-            splat_scale: 0.92,
-            anisotropy: 0.25,
-            jitter: 0.14,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [248, 212, 136],
-            ramp_id: 1,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.99,
-            outline_group_id: 12,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyKnightArmR".into(),
-        parent: Some(knight_id),
-        transform: Transform {
-            pos: [0.38, 0.68, 0.0],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Capsule {
-                radius: 0.11,
-                half_height: 0.24,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.09),
-            splat_scale: 0.92,
-            anisotropy: 0.25,
-            jitter: 0.14,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [196, 206, 224],
-            ramp_id: 2,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 13,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyWarhammer".into(),
-        parent: Some(knight_id),
-        bone_socket: Some(BoneSocketComp {
-            skeleton_entity: None,
-            socket_name: "WeaponR".into(),
-            ..Default::default()
-        }),
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.16, 0.28, 0.16],
-                radius: 0.04,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.09),
-            splat_scale: 0.92,
-            anisotropy: 0.25,
-            jitter: 0.12,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [236, 174, 58],
-            ramp_id: 3,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 14,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 4. Unified 6-Material MPM Valley Actors (flow down river + roll down terraced slopes!)
-    let fluid_x = -3.6;
-    let fluid_z = -2.8;
-    let fluid_y = h_at(fluid_x, fluid_z).max(-0.1) + 0.65;
-    world.spawn_blueprint(EntityBlueprint {
-        name: "RiverFluidStream".into(),
-        tags: vec!["mpm".into(), "fluid".into(), "water".into()],
-        transform: Transform {
-            pos: [fluid_x, fluid_y, fluid_z],
-            ..Default::default()
-        },
-        particle_volume: Some(ParticleVolumeComp {
-            half_extents: [0.68, 0.32, 0.68],
-            count: 220,
-            radius: 0.095,
-            seed: 901,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [66, 224, 248],
-            color_alt: Some([175, 246, 255]),
-            color_noise: 0.12,
-            ramp_id: 3,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.95,
-            outline_group_id: 31,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Fluid,
-            youngs_modulus: 320.0,
-            poissons_ratio: 0.35,
-            density: 1.0,
-            initial_velocity: [0.9, -0.3, 0.7],
-            fill_interior: false,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let jelly_x = -0.75;
-    let jelly_z = 1.65;
-    let jelly_y = h_at(jelly_x, jelly_z) + 0.48;
-    let mut jelly_asc = AbilitySystemComp::combat_starter(150.0, 0.0, 0.0);
-    jelly_asc.initial_tags.push(GameplayTag::new("Faction.Target"));
-    world.spawn_blueprint(EntityBlueprint {
-        name: "ValleyJellyBall".into(),
-        tags: vec!["mpm".into(), "elastic".into(), "target".into()],
-        transform: Transform {
-            pos: [jelly_x, jelly_y, jelly_z],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.42 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.11),
-            splat_scale: 0.94,
-            anisotropy: 0.25,
-            jitter: 0.14,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [248, 108, 148],
-            ramp_id: 5,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.99,
-            outline_group_id: 32,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Elastic,
-            youngs_modulus: 950.0,
-            poissons_ratio: 0.30,
-            density: 1.0,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ability_system: Some(jelly_asc),
-        ..Default::default()
-    });
-
-    let snow_x = 2.6;
-    let snow_z = -3.4;
-    let snow_y = h_at(snow_x, snow_z) + 0.50;
-    world.spawn_blueprint(EntityBlueprint {
-        name: "HighlandSnowball".into(),
-        tags: vec!["mpm".into(), "snow".into()],
-        transform: Transform {
-            pos: [snow_x, snow_y, snow_z],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::Sphere { radius: 0.40 },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.11),
-            splat_scale: 0.94,
-            anisotropy: 0.25,
-            jitter: 0.15,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [240, 246, 255],
-            ramp_id: 0,
-            footprint: FootprintShape::HardDisc,
-            opacity: 0.99,
-            outline_group_id: 33,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::Snow,
-            youngs_modulus: 1200.0,
-            poissons_ratio: 0.25,
-            density: 0.85,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    let rock_x = -2.6;
-    let rock_z = -0.35;
-    let rock_y = h_at(rock_x, rock_z) + 0.45;
-    world.spawn_blueprint(EntityBlueprint {
-        name: "RiverbankBoulder".into(),
-        tags: vec!["mpm".into(), "rigid".into()],
-        transform: Transform {
-            pos: [rock_x, rock_y, rock_z],
-            ..Default::default()
-        },
-        sdf: Some(ProceduralSdfComp {
-            shape: SdfShape::RoundBox {
-                half_extents: [0.32, 0.30, 0.32],
-                radius: 0.08,
-            },
-            op: CsgOp::Union,
-            modifiers: Vec::new(),
-            res_override: Some(0.11),
-            splat_scale: 0.94,
-            anisotropy: 0.25,
-            jitter: 0.16,
-        }),
-        material: Some(PixelMaterialComp {
-            color: [192, 134, 86],
-            ramp_id: 4,
-            footprint: FootprintShape::Square,
-            opacity: 0.99,
-            outline_group_id: 34,
-            ..Default::default()
-        }),
-        mpm_body: Some(MpmBodyComp {
-            material: MpmMaterialKind::DynamicRigid,
-            youngs_modulus: 2200.0,
-            density: 1.5,
-            fill_interior: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 5. Golden Afternoon SunLight
-    world.spawn_blueprint(EntityBlueprint {
-        name: "SunLight".into(),
-        tags: vec!["light".into(), "sun".into()],
-        transform: Transform {
-            pos: [6.0, 9.0, 4.5],
-            rot_deg: [-44.0, 36.0, 0.0],
-            scale: [1.0; 3],
-        },
-        directional_light: Some(DirectionalLightComp {
-            color: [1.0, 0.95, 0.86],
-            intensity: 1.0,
-            ambient: 0.38,
-            enabled: true,
-            ..Default::default()
-        }),
-        ..Default::default()
-    });
-
-    // 6. MainCamera (crisp elevated 3/4 isometric panorama framing the entire terraced valley!)
-    world.spawn_blueprint(EntityBlueprint {
-        name: "MainCamera".into(),
-        tags: vec!["camera".into(), "main".into()],
-        transform: Transform {
-            pos: [10.6, 9.6, 11.4],
-            rot_deg: [-35.0, 43.0, 0.0],
-            scale: [1.0; 3],
-        },
-        camera: Some(CameraComp {
-            projection: engine_core::camera::ProjectionMode::Orthographic,
-            fov_y_deg: 40.0,
-            ortho_half_height: 6.45,
-            near: 0.1,
-            far: 120.0,
-            focus_distance: 15.8,
-            is_primary: true,
-        }),
-        ..Default::default()
-    });
-
-    world.rebuild_children_and_transforms();
-    world
-}
 
 /// Helper to read all active `ProceduralSdfComp` entities from a `GameWorld` with resolved world `GlobalTransform`.
 pub fn collect_world_solids(world: &GameWorld) -> Vec<(EntityId, String, SolidNode)> {
@@ -5418,23 +2667,30 @@ pub fn collect_world_solids(world: &GameWorld) -> Vec<(EntityId, String, SolidNo
 mod tests {
     use super::*;
     use engine_ecs::world::EntityPatch;
+    use engine_splat::baker::preset_floating_island;
 
     #[test]
     fn moving_standalone_sdf_or_toggling_active_hits_asset_cache_with_zero_rebake() {
+        crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
-        let id = world.spawn_blueprint(EntityBlueprint {
-            name: "StandaloneOrb".into(),
-            transform: Transform {
-                pos: [0.0, 1.0, 0.0],
+        let id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StandaloneOrb".into(),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
                 ..Default::default()
-            },
-            sdf: Some(ProceduralSdfComp {
-                shape: SdfShape::Sphere { radius: 0.5 },
-                ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.5 },
+                    ..Default::default()
+                },
+            )
+            .with_comp("material", &PixelMaterialComp::default()),
+        );
 
         let mut assets = AssetServer::new();
         let wb1 = bake_world_with_assets(&world, &mut assets, Some(0.15));
@@ -5480,8 +2736,8 @@ mod tests {
 
     #[test]
     fn stale_asset_id_resolves_via_source_uri_without_collision() {
+        crate::plugins::ensure_builtin_components_registered();
         let mut assets = AssetServer::new();
-        // Occupy AssetId(1) with a totally different dummy asset (simulating prior scene in session)
         let dummy_id = assets.insert_raw(
             "WrongAsset",
             None,
@@ -5503,7 +2759,6 @@ mod tests {
         );
         assert_eq!(dummy_id, AssetId(1));
 
-        // Insert target asset under URI "virtual://hero.splat" (gets AssetId(2))
         let hero_id = assets.insert_raw(
             "HeroAsset",
             Some("virtual://hero.splat".to_string()),
@@ -5525,23 +2780,30 @@ mod tests {
         );
         assert_eq!(hero_id, AssetId(2));
 
-        // Entity reloaded from disk carries STALE AssetId(1) + valid source_uri
         let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "ReloadedHero".into(),
-            splat_asset: Some(SplatAssetRefComp {
-                asset: AssetId(1),
-                source_uri: Some("virtual://hero.splat".to_string()),
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ReloadedHero".into(),
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp {
-                color: [255, 0, 128],
-                tint_override: true,
-                outline_group_id: 9,
-                ..Default::default()
-            }),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    asset: AssetId(1),
+                    source_uri: Some("virtual://hero.splat".to_string()),
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
+                    color: [255, 0, 128],
+                    tint_override: true,
+                    outline_group_id: 9,
+                    ..Default::default()
+                },
+            ),
+        );
 
         let wb = bake_world_with_assets(&world, &mut assets, None);
         assert_eq!(wb.splats.len(), 1);
@@ -5555,12 +2817,11 @@ mod tests {
 
     #[test]
     fn import_scene_script_appends_default_sun_and_camera_without_shifting_ids() {
+        crate::plugins::ensure_builtin_components_registered();
         let script = preset_floating_island();
-        let expected_content_count = script.solids.len() + script.emitters.len() + 1; // +1 for CsgSculptGroup
+        let expected_content_count = script.solids.len() + script.emitters.len() + 1;
         let world = import_scene_script(&script);
 
-        // Existing entity IDs (e.g. CsgSculptGroup=#1, PondWater=#6) remain unchanged;
-        // SunLight & MainCamera are appended at the end.
         assert_eq!(world.entity_count(), expected_content_count + 2);
         let (sun_id, sun_dir, light) =
             resolve_active_directional_light_with_id(&world).expect("default SunLight");
@@ -5603,6 +2864,7 @@ mod tests {
 
     #[test]
     fn camera_align_from_orbit_camera_roundtrip() {
+        crate::plugins::ensure_builtin_components_registered();
         let mut orbit = OrbitCamera::new_isometric();
         orbit.target = Vec3::new(0.6, 0.8, -0.4);
         orbit.yaw = 1.15;
@@ -5616,12 +2878,14 @@ mod tests {
         let (tr, cc) = camera_transform_and_comp_from_orbit(&orbit, &existing, None, [1.0; 3]);
 
         let mut world = GameWorld::new(SceneMeta::default());
-        world.spawn_blueprint(EntityBlueprint {
-            name: "AlignedCam".into(),
-            transform: tr,
-            camera: Some(cc),
-            ..Default::default()
-        });
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "AlignedCam".into(),
+                transform: tr,
+                ..Default::default()
+            }
+            .with_comp("camera", &cc),
+        );
 
         let (resolved, _) =
             resolve_primary_camera(&world, &OrbitCamera::new_isometric()).expect("camera");
@@ -5639,84 +2903,29 @@ mod tests {
     }
 
     #[test]
-    fn anim_showcase_preset_builds_dual_mode_rig_and_ron_roundtrips() {
-        let world = builtin_world_by_name("anim_showcase").expect("anim_showcase preset");
-        let doc = SceneDoc::from_world(&world);
-        let ron_text = ron::ser::to_string_pretty(&doc, ron::ser::PrettyConfig::default())
-            .expect("serialize anim_showcase RON");
-        let restored_doc: SceneDoc = ron::from_str(&ron_text).unwrap_or_else(|err| {
-            let line = err.position.line.saturating_sub(1);
-            let snippet: Vec<String> = ron_text
-                .lines()
-                .enumerate()
-                .skip(line.saturating_sub(4))
-                .take(10)
-                .map(|(i, l)| format!("{}: {l}", i + 1))
-                .collect();
-            panic!(
-                "deserialize anim_showcase RON: {err:?}\n---\n{}",
-                snippet.join("\n")
-            );
-        });
-        let restored_world = restored_doc.to_world();
-
-        let mut assets = AssetServer::new();
-        let assembled = assemble_scene_instances(&restored_world, &mut assets, Some(0.14));
-        assert!(
-            !assembled.local_splats.is_empty(),
-            "anim_showcase must bake splats"
-        );
-        assert_eq!(
-            assembled.skinned_bindings.len(),
-            1,
-            "anim_showcase must bake exactly 1 GPU-skinned entity (SkinnedSlime)"
-        );
-        assert!(
-            !assembled.skinned_bindings[0].weights.is_empty(),
-            "SkinnedSlime must produce non-empty per-splat LBS weights"
-        );
-        // Verify KnightPuppet has SkeletonComp + AnimPlayerComp + AbilitySystemComp + StateMachine
-        let knight_id = restored_world
-            .entity_ids()
-            .iter()
-            .copied()
-            .find(|&id| {
-                restored_world
-                    .entity_summary(id)
-                    .map(|s| s.name == "KnightPuppet")
-                    .unwrap_or(false)
-            })
-            .expect("KnightPuppet entity");
-        let bp = restored_world.export_blueprint(knight_id).unwrap();
-        let sk = bp.skeleton.expect("KnightPuppet SkeletonComp");
-        let ap = bp.anim_player.expect("KnightPuppet AnimPlayerComp");
-        assert!(!sk.skinned, "KnightPuppet must be articulated (non-skinned)");
-        assert_eq!(sk.rig.bones.len(), 10);
-        assert_eq!(sk.rig.sockets.len(), 2);
-        assert_eq!(ap.clips.len(), 4);
-        assert_eq!(ap.quantize_fps, Some(12.0));
-        assert!(ap.state_machine.is_some());
-        assert!(bp.ability_system.is_some());
-    }
-
-    #[test]
     fn terrain_chunk_incremental_cache_rebakes_only_dirty_chunks_and_raycast_hits() {
         use crate::spatial::raycast_world_sdf;
         use engine_terrain::TerrainGenConfig;
 
+        crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(SceneMeta::default());
-        let tid = world.spawn_blueprint(EntityBlueprint {
-            name: "ChunkedHill".into(),
-            terrain: Some(TerrainComp::new(TerrainGenConfig {
-                grid_x: 33,
-                grid_z: 33,
-                cell_size: 0.20,
-                chunk_size: 16, // 2x2 = 4 chunks
-                amplitude: 1.0,
+        let tid = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ChunkedHill".into(),
                 ..Default::default()
-            })),
-            ..Default::default()
-        });
+            }
+            .with_comp(
+                "terrain",
+                &TerrainComp::new(TerrainGenConfig {
+                    grid_x: 33,
+                    grid_z: 33,
+                    cell_size: 0.20,
+                    chunk_size: 16, // 2x2 = 4 chunks
+                    amplitude: 1.0,
+                    ..Default::default()
+                }),
+            ),
+        );
 
         let mut assets = AssetServer::new();
         let assembled1 = assemble_scene_instances(&world, &mut assets, None);
@@ -5728,7 +2937,6 @@ mod tests {
             "Initial 2x2 terrain must bake exactly 4 chunks"
         );
 
-        // Stamp a small crater strictly inside chunk (0, 0) away from chunk seams!
         {
             let e = world.hecs_entity(tid).unwrap();
             let mut tc = world.ecs.get::<&mut TerrainComp>(e).unwrap();
@@ -5748,60 +2956,8 @@ mod tests {
             "Incremental chunk cache must re-bake ONLY the 1 dirty chunk (4 -> 5, NOT 8)!"
         );
 
-        // Analytic spatial raycast must hit the terrain cleanly
         let hit = raycast_world_sdf(&world, Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0);
         assert!(hit.hit);
         assert_eq!(hit.entity_id, Some(tid));
-    }
-
-    #[test]
-    fn terrain_valley_preset_bakes_chunks_and_ron_roundtrips() {
-        let world = builtin_world_by_name("terrain_valley").expect("terrain_valley preset");
-        let t_id = world
-            .list_entities(None)
-            .into_iter()
-            .find(|e| e.name == "ValleyTerrain")
-            .expect("ValleyTerrain")
-            .id;
-        let h_before = world
-            .ecs
-            .get::<&engine_terrain::TerrainComp>(world.hecs_entity(t_id).unwrap())
-            .unwrap()
-            .sample_world(Mat4::IDENTITY, -0.8, 1.8)
-            .height;
-
-        let doc = SceneDoc::from_world(&world);
-        let ron_str = ron::ser::to_string(&doc).expect("RON serialize terrain_valley");
-        let parsed: SceneDoc = ron::from_str(&ron_str).expect("RON parse terrain_valley");
-        assert_eq!(parsed.entities.len(), doc.entities.len());
-
-        let rt_world = parsed.to_world();
-        let rt_t_id = rt_world
-            .list_entities(None)
-            .into_iter()
-            .find(|e| e.name == "ValleyTerrain")
-            .expect("ValleyTerrain")
-            .id;
-        let rt_tc = rt_world
-            .ecs
-            .get::<&engine_terrain::TerrainComp>(rt_world.hecs_entity(rt_t_id).unwrap())
-            .unwrap();
-        let snap = rt_tc.inspect_snapshot();
-        assert_eq!(snap.chunk_counts, [4, 4], "64x64 / 16x16 must yield 4x4=16 chunks");
-        let h_after = rt_tc.sample_world(Mat4::IDENTITY, -0.8, 1.8).height;
-        assert!(
-            (h_before - h_after).abs() < 1e-4,
-            "RON roundtrip must preserve exact terrain height: before={h_before}, after={h_after}"
-        );
-        drop(rt_tc);
-
-        let mut assets = AssetServer::new();
-        let assembled = assemble_scene_instances(&rt_world, &mut assets, None);
-        assert!(
-            assembled.local_splats.len() > 2000,
-            "terrain_valley should produce rich splats, got {}",
-            assembled.local_splats.len()
-        );
-        assert_eq!(assembled.terrain_trail_bindings.len(), 1);
     }
 }

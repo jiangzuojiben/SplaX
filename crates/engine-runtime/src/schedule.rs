@@ -1,8 +1,9 @@
 use crate::host::EngineHost;
+use crate::mpm_builder::world_has_mpm;
+use engine_audio::AudioBankComp;
 use engine_command::bus::RuntimeHook;
 use engine_command::command::SimControl;
 use engine_core::dirty::{DirtyFlags, DirtySet};
-use engine_physics_mpm::solver::MpmSolver;
 use serde::{Deserialize, Serialize};
 
 /// The 8 explicit, strictly ordered stages of CodeClaw Engine's frame & sync pipeline:
@@ -310,7 +311,7 @@ impl EngineSchedule {
                             let b = host
                                 .active_world()
                                 .ecs
-                                .get::<&engine_ecs::components::AudioBankComp>(e)
+                                .get::<&AudioBankComp>(e)
                                 .ok()?;
                             Some((
                                 b.soundbanks_root.clone(),
@@ -367,7 +368,7 @@ impl EngineSchedule {
         }
 
         // Stage 5: AssetSyncStage — runs ONLY on structural/geometry/asset changes (or MPM topology edits)
-        let has_mpm = MpmSolver::world_has_mpm(&host.state.world);
+        let has_mpm = world_has_mpm(&host.state.world);
         let run_asset_sync = dirty.needs_asset_sync()
             || (has_mpm && (dirty.physics_dirty || dirty.needs_instance_sync()))
             || (dirty.needs_instance_sync() && host.entity_to_instance.is_empty());

@@ -402,6 +402,10 @@ pub struct SplatRenderer {
     cpu_sort_staging_cap: u32,
     cpu_sort_staging_gen: u64,
     cpu_sorted_indices: Vec<u32>,
+    ui_overlay_live: crate::ui_overlay::UiOverlayRenderer,
+    ui_overlay_export: crate::ui_overlay::UiOverlayRenderer,
+    pending_ui_verts: Vec<engine_ui::UiQuadVertex>,
+    pending_ui_indices: Vec<u32>,
     pub last_visible_estimate: u32,
 }
 
@@ -1746,8 +1750,25 @@ impl SplatRenderer {
             cpu_sort_staging_cap: RADIX_BLOCK_SIZE,
             cpu_sort_staging_gen: 1,
             cpu_sorted_indices: Vec::new(),
+            ui_overlay_live: crate::ui_overlay::UiOverlayRenderer::new(device, output_format),
+            ui_overlay_export: crate::ui_overlay::UiOverlayRenderer::new(
+                device,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+            ),
+            pending_ui_verts: Vec::new(),
+            pending_ui_indices: Vec::new(),
             last_visible_estimate: 0,
         }
+    }
+
+    /// Set the 2D pixel-art retained UI quad batch composited on top of both live frames and PNG shots.
+    pub fn set_ui_overlay_batch(
+        &mut self,
+        vertices: Vec<engine_ui::UiQuadVertex>,
+        indices: Vec<u32>,
+    ) {
+        self.pending_ui_verts = vertices;
+        self.pending_ui_indices = indices;
     }
 
     /// Update live scene lights (Point, Spot, Rect, SkyLight, Directional shadow params, scene AABB)
@@ -4042,6 +4063,17 @@ impl SplatRenderer {
         );
         self.last_graph_stats = exec.graph_stats;
         self.last_pool_stats = exec.pool_stats;
+
+        if !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty() {
+            self.ui_overlay_live.render(
+                device,
+                queue,
+                encoder,
+                output_view,
+                &self.pending_ui_verts,
+                &self.pending_ui_indices,
+            );
+        }
     }
 
     /// Execute a complete single-submission RenderGraph frame directly into an RGBA8 byte buffer.
@@ -4085,6 +4117,18 @@ impl SplatRenderer {
         });
         let rb_id = PhysicalId::next();
 
+        let ui_idx_count = if !self.pending_ui_verts.is_empty() && !self.pending_ui_indices.is_empty()
+        {
+            self.ui_overlay_export.upload(
+                device,
+                queue,
+                &self.pending_ui_verts,
+                &self.pending_ui_indices,
+            )
+        } else {
+            0
+        };
+        let ui_overlay_export = &self.ui_overlay_export;
         let res = &self.res;
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
@@ -4154,6 +4198,20 @@ impl SplatRenderer {
             true,
             true,
         );
+
+        if ui_idx_count > 0 && settings.debug_view == DebugView::Final {
+            graph.add_pass(
+                "ui_overlay_export",
+                RgPassFlags::NEVER_CULL,
+                |pb| {
+                    pb.color_target_blend(export_tex);
+                },
+                move |ctx| {
+                    let view = ctx.resources.texture_view(export_tex);
+                    ui_overlay_export.encode_pass(ctx.encoder, view, ui_idx_count);
+                },
+            );
+        }
 
         let rb_handle = graph.import_buffer("rg_frame_readback", &readback, rb_id, 0);
         graph.add_pass(

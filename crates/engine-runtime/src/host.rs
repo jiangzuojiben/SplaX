@@ -1,17 +1,14 @@
 use crate::audio::{
-    apply_script_audio_actions, dispatch_gameplay_cue_audio, step_play_audio_tick,
-    sync_audio_bank_for_play, sync_luau_audio_telemetry,
+    apply_manifest_audio_config, apply_script_audio_actions, dispatch_gameplay_cue_audio,
+    step_play_audio_tick, sync_audio_bank_for_play, sync_luau_audio_telemetry,
 };
 use crate::gameplay::{
     CharMoveHold, bake_auto_nav_grids, rebuild_play_nav_for_dirty_static_entities,
-    rebuild_play_nav_region, refresh_play_nav_chemistry_costs, register_builtin_gameplay_scripts,
-    step_play_gameplay_tick,
-};
-use engine_audio::{
-    AudioBackendKind, AudioDriverMode, AudioEngine, AudioTransform3D, VoiceSpatialParams,
-    measure_energy, render_waveform_spectrum_rgba8, write_wav_file,
+    rebuild_play_nav_region, refresh_play_nav_chemistry_costs, step_play_gameplay_tick,
 };
 use crate::ipc::PendingRpc;
+use crate::mpm_builder::{MpmSceneMeta, rebuild_mpm_from_world_with_assets, world_has_mpm};
+use crate::native_plugins::NativePluginHost;
 use crate::schedule::EngineSchedule;
 use engine_anim::{
     AnimNotifyKind, AnimPlayerComp, BoneSocketComp, SkeletonComp,
@@ -23,27 +20,35 @@ use engine_assets::codecs::{
     export_splats_to_path, vox_codec,
 };
 use engine_assets::hot_reload::SceneHotReloader;
-use engine_command::bus::{CommandBus, EngineState};
+use engine_audio::{
+    AudioBackendKind, AudioDriverMode, AudioEngine, AudioTransform3D, VoiceSpatialParams,
+    measure_energy, render_waveform_spectrum_rgba8, write_wav_file,
+};
+use engine_chemistry::{
+    ChemistryEventKind, ElementKind, EnvironmentFieldComp, pack_chemistry_rgba32f,
+    render_heatmap_rgba8, step_environment_field,
+};
+use engine_command::bus::{CommandBus, EngineState, PresetLoaderFn};
 use engine_command::command::{CommandReceipt, CommandSource, EngineCommand, EngineQuery};
 use engine_core::camera::OrbitCamera;
 use engine_core::clock::FixedTimestep;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_core::input::InputState;
-use engine_chemistry::{
-    ChemistryEventKind, ElementKind, EnvironmentFieldComp, pack_chemistry_rgba32f,
-    render_heatmap_rgba8, step_environment_field,
-};
 use engine_core::render_settings::RenderSettings;
 use engine_destruct::{BlastResult, DestructibleVoxelComp};
 use engine_ecs::components::{
-    AbilitySystemComp, CharacterControllerComp, CsgGroupComp, DirectionalLightComp, EntityId,
-    GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, NavAgentComp, NavGridComp, Parent,
-    PcgWorldComp, PixelMaterialComp, ProceduralSdfComp, SplatAssetRefComp, SplatPaintLayerComp,
-    SpriteExtrudeComp, Transform, TriggerVolumeComp,
+    CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind,
+    Name, Parent, SplatAssetRefComp, Transform,
 };
+use engine_ecs::plugin::{EngineHookRegistry, PluginRegistry, Resources};
 use engine_ecs::world::{EntityBlueprint, GameWorld};
-use engine_gameplay::NavGoal;
-use engine_gas::{GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent, GameplayTag};
+use engine_gameplay::{
+    CharacterControllerComp, NavAgentComp, NavGridComp, NavGoal, TriggerVolumeComp,
+};
+use engine_gas::{
+    AbilitySystemComp, GameplayCueEvent, GameplayCueOp, GameplayEffectDef, GameplayEvent,
+    GameplayTag,
+};
 use engine_gpu::chemistry_surface::{
     ChemSplatMetaGpu, GpuChemistrySurface, MAX_GPU_CHEM_MODELS,
 };
@@ -53,12 +58,13 @@ use engine_gpu::terrain_trails::{
     GpuTerrainTrails, MAX_GPU_TRAIL_TERRAINS, TrailContactGpu, TrailSplatMetaGpu,
     TrailTerrainTransformGpu,
 };
+use engine_pcg::PcgWorldComp;
 use engine_physics_mpm::builder::{SdfColliderGpu, extract_mpm_terrain_field};
 use engine_physics_mpm::solver::MpmSolver;
 use engine_render::observability::{render_diagnostic_passes, render_turnaround_contact_sheet};
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::DebugView;
-use engine_scene::gameplay_preset::build_gameplay_collision_world;
+use engine_scene::collision::build_gameplay_collision_world;
 use engine_scene::scene_doc::{
     ChemistrySurfaceBinding, SceneDoc, SkinnedSplatBinding, TerrainTrailBinding,
     apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat,
@@ -75,20 +81,23 @@ use engine_scene::spatial::{
 use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
 use engine_splat::paint::{
     BuiltInStamp, MAX_PAINT_PALETTE, PaintBlendMode, PaintDab, PaintOp, PaintStrokeStyle,
-    apply_single_dab_incremental_with_offset,
+    SplatPaintLayerComp, apply_single_dab_incremental_with_offset,
 };
 use engine_splat::sdf::{CsgOp, SdfShape, bounds_with_modifiers};
-use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeProfile};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 #[cfg(test)]
 use engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
 use engine_splat::types::{
-    FootprintShape, INSTANCE_FLAG_TINT_OVERRIDE, SplatGpu,
-    unpack_kind_footprint_mat, unpack_rgb_ramp,
+    FootprintShape, INSTANCE_FLAG_TINT_OVERRIDE, SplatGpu, unpack_kind_footprint_mat,
+    unpack_rgb_ramp,
 };
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::{TerrainComp, TerrainTrailContact, TrailChannel};
+use engine_vfs::{AudioCueRoute, ProjectContext};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EngineMode {
@@ -113,6 +122,11 @@ impl EngineMode {
 /// Core runtime host shared identically by `claw-studio` (Editor), `claw-player` (Standalone),
 /// and headless integration tests. Zero dependency on `winit` or `egui`.
 pub struct EngineHost {
+    pub project: ProjectContext,
+    pub plugins: PluginRegistry,
+    pub resources: Resources,
+    pub hooks: EngineHookRegistry,
+    pub native_plugins: NativePluginHost,
     pub state: EngineState,
     /// Cloned simulation world active only during Play mode; dropped on Stop for instant rollback.
     pub play_world: Option<GameWorld>,
@@ -130,6 +144,7 @@ pub struct EngineHost {
     /// sampling `Rgba32Float` chemistry field texture (3/8 storage buffers, 0 impact on project_splats/mpm!).
     pub chemistry_surface: GpuChemistrySurface,
     pub mpm: MpmSolver,
+    pub mpm_meta: Option<MpmSceneMeta>,
     pub renderer: SplatRenderer,
     pub reloader: SceneHotReloader,
     /// Sandboxed Luau VM + Unreal GAS Coroutine AbilityTask runtime (Play mode only, clean rollback on Stop).
@@ -183,6 +198,17 @@ pub struct EngineHost {
     paint_preview_dirty: bool,
     /// Active timed `CharMove` holds queued via CLI / RPC (`duration > 0`), cleared on Stop.
     char_move_holds: HashMap<EntityId, CharMoveHold>,
+    /// Current logical scene URI (e.g. `"res://scenes/main.ron"`), exposed to Luau `ctx.scene.current()`.
+    pub current_scene_uri: String,
+    /// UI button node IDs clicked since the previous script tick (mouse or `claw ui click`).
+    pub pending_clicked_ui_nodes: Vec<String>,
+    /// Active camera shake `(amplitude, remaining_sec, total_duration_sec, frequency_hz)`.
+    camera_shake: Option<(f32, f32, f32, f32)>,
+    /// Maps Luau pre-allocated numeric `PlayingId` -> actual `AudioEngine` `PlayingId` so `ctx.audio.stop(id)` stops the exact voice.
+    script_playing_id_map: HashMap<u32, engine_audio::PlayingId>,
+    /// Saved Edit-mode render settings & camera restored on `stop_play()` so Play-mode `ctx.scene.load()` never corrupts Edit state.
+    saved_edit_settings: Option<RenderSettings>,
+    saved_edit_camera: Option<OrbitCamera>,
     last_viewport_size: (u32, u32),
 }
 
@@ -195,24 +221,126 @@ impl EngineHost {
         height: u32,
         initial_scene: Option<&Path>,
     ) -> Self {
+        let project = ProjectContext::discover(initial_scene)
+            .unwrap_or_else(|_| ProjectContext::open_dir(Path::new(".")).expect("cwd project"));
+        Self::new_with_project(
+            device,
+            queue,
+            output_format,
+            width,
+            height,
+            project,
+            initial_scene,
+        )
+    }
+
+    /// Construct an `EngineHost` bound to an explicit `ProjectContext` (Dev `DirVfs` or Shipping `ClawPakVfs`).
+    pub fn new_with_project(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        project: ProjectContext,
+        initial_scene: Option<&Path>,
+    ) -> Self {
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let plugins = engine_scene::plugins::standard_plugin_registry();
+        let mut resources = Resources::new();
+        let mut hooks = EngineHookRegistry::new();
+        {
+            let mut local_reg = engine_ecs::registry::ComponentRegistry::with_core_components();
+            plugins.apply_all(&mut local_reg, &mut resources, &mut hooks);
+        }
+
         let mut reloader = SceneHotReloader::new();
         let mut status_message = "Ready — Edit Mode".to_string();
 
-        let state = if let Some(path) = initial_scene {
-            match load_scene_into_state(path, &mut reloader) {
-                Ok(st) => {
+        let mut state = if let Some(path) = initial_scene {
+            let path_str = path.to_string_lossy();
+            let use_vfs = path_str.starts_with("res://")
+                || project.vfs.is_shipping()
+                || (!path.exists() && project.vfs.exists_res(&path_str));
+            let doc_res = if use_vfs {
+                SceneDoc::load_from_vfs(project.vfs.as_ref(), &path_str)
+            } else {
+                SceneDoc::load_from_path(path)
+            };
+            match doc_res {
+                Ok(doc) => {
+                    let mut st = EngineState::from_world(doc.to_world());
+                    if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
+                        st.settings = rs;
+                    }
+                    if let Some(cam) = doc.editor_camera {
+                        st.camera = cam;
+                    }
+                    if !project.vfs.is_shipping() {
+                        if use_vfs {
+                            if let Some(native) = project.vfs.resolve_native_path(&path_str) {
+                                reloader.watch(native);
+                            }
+                        } else if path.exists() {
+                            reloader.watch(path.to_path_buf());
+                        }
+                    }
                     status_message = format!("Loaded {}", path.display());
                     st
                 }
                 Err(err) => {
                     log::error!("{err}");
                     status_message = err;
-                    EngineState::new_default()
+                    let mut st = EngineState::new_default();
+                    if let Some(rs) = project.manifest.render_defaults.clone() {
+                        st.settings = rs;
+                    }
+                    st
+                }
+            }
+        } else if !project.manifest.startup_scene.trim().is_empty()
+            && project.vfs.exists_res(&project.manifest.startup_scene)
+        {
+            match SceneDoc::load_from_vfs(project.vfs.as_ref(), &project.manifest.startup_scene) {
+                Ok(doc) => {
+                    let mut st = EngineState::from_world(doc.to_world());
+                    if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
+                        st.settings = rs;
+                    }
+                    if let Some(cam) = doc.editor_camera {
+                        st.camera = cam;
+                    }
+                    if !project.vfs.is_shipping() {
+                        if let Some(native) = project.vfs.resolve_native_path(&project.manifest.startup_scene) {
+                            reloader.watch(native);
+                        }
+                    }
+                    status_message = format!("Loaded {}", project.manifest.startup_scene);
+                    st
+                }
+                Err(err) => {
+                    log::error!(
+                        "Failed to load startup_scene '{}': {err}",
+                        project.manifest.startup_scene
+                    );
+                    status_message = err;
+                    let mut st = EngineState::new_default();
+                    if let Some(rs) = project.manifest.render_defaults.clone() {
+                        st.settings = rs;
+                    }
+                    st
                 }
             }
         } else {
-            EngineState::new_default()
+            let mut st = EngineState::new_default();
+            if let Some(rs) = project.manifest.render_defaults.clone() {
+                st.settings = rs;
+            }
+            st
         };
+
+        state
+            .assets
+            .set_base_dir(project.vfs.project_root().map(|p| p.to_path_buf()));
 
         let pool = GpuSplatPool::new(device, 256);
         let skinner = GpuSplatSkinner::new(device);
@@ -232,10 +360,31 @@ impl EngineHost {
             &state.settings,
         );
 
+        let scripts_root = project
+            .vfs
+            .project_root()
+            .map(|r| r.join(&project.manifest.paths.scripts))
+            .unwrap_or_else(|| PathBuf::from(&project.manifest.paths.scripts));
         let mut scripts =
-            LuauRuntime::new(PathBuf::from("scripts")).expect("LuauRuntime initialization");
-        scripts.register_cue_handler_module("cues/combat_cues");
-        register_builtin_gameplay_scripts(&mut scripts);
+            LuauRuntime::new(scripts_root).expect("LuauRuntime initialization");
+        scripts.set_vfs(
+            Some(Arc::clone(&project.vfs)),
+            project.manifest.paths.scripts.clone(),
+        );
+        scripts.set_memory_limit_bytes(
+            (project.manifest.scripts.memory_limit_mb.max(4) as usize) * 1024 * 1024,
+        );
+        if let Some(seed) = project.manifest.scripts.deterministic_seed {
+            scripts.set_rng_seed(seed);
+        }
+        scripts.set_hot_reload_enabled(!project.vfs.is_shipping() || project.manifest.shipping.hot_reload);
+        scripts.set_autoload_modules(&project.manifest.scripts.autoloads);
+        for cue_mod in &project.manifest.scripts.cue_handlers {
+            scripts.register_cue_handler_module(cue_mod);
+        }
+        let current_scene_uri = initial_scene
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|| project.manifest.startup_scene.clone());
 
         let driver_mode = match std::env::var("CODECLAW_AUDIO_DRIVER")
             .unwrap_or_default()
@@ -248,9 +397,20 @@ impl EngineHost {
             _ if cfg!(test) => AudioDriverMode::CaptureOffline,
             _ => AudioDriverMode::HardwareOrNull,
         };
-        let audio = AudioEngine::new(AudioBackendKind::Auto, driver_mode);
+        let mut audio = AudioEngine::new(AudioBackendKind::Auto, driver_mode);
+        apply_manifest_audio_config(&mut audio, &project.manifest.audio);
+
+        let mut native_plugins = NativePluginHost::new();
+        if let Some(root) = project.vfs.project_root() {
+            native_plugins.scan_and_load(root, &project.manifest.paths.plugins);
+        }
 
         let mut host = Self {
+            project,
+            plugins,
+            resources,
+            hooks,
+            native_plugins,
             state,
             play_world: None,
             mode: EngineMode::Edit,
@@ -261,6 +421,7 @@ impl EngineHost {
             terrain_trails,
             chemistry_surface,
             mpm,
+            mpm_meta: None,
             renderer,
             reloader,
             scripts,
@@ -295,11 +456,91 @@ impl EngineHost {
             paint_preview_palette_ready: HashSet::new(),
             paint_preview_dirty: false,
             char_move_holds: HashMap::new(),
+            current_scene_uri,
+            pending_clicked_ui_nodes: Vec::new(),
+            camera_shake: None,
+            script_playing_id_map: HashMap::new(),
+            saved_edit_settings: None,
+            saved_edit_camera: None,
             last_viewport_size: (vw, vh),
         };
         // Execute initial sync stages ONCE — zero double-baking!
         let _ = host.run_sync_schedule(device, queue, None);
         host
+    }
+
+    /// Install an optional sample preset pack (called ONLY by Studio / CLI / tests — NEVER by
+    /// shipping `claw-player`!). Registers preset loader, inline demo scripts, cue handlers,
+    /// sample audio events, and data-driven sample cue routing.
+    pub fn install_sample_pack(
+        &mut self,
+        scripts: &[(&str, &str)],
+        cue_handlers: &[&str],
+        cue_routes: Vec<AudioCueRoute>,
+        preset_loader: PresetLoaderFn,
+    ) {
+        self.bus.set_preset_loader(Some(preset_loader));
+        for &(mod_name, src) in scripts {
+            self.scripts.register_inline_module(mod_name, src);
+        }
+        for &handler in cue_handlers {
+            self.scripts.register_cue_handler_module(handler);
+        }
+        if self.project.manifest.audio.cue_routing.is_empty() {
+            self.project.manifest.audio.cue_routing = cue_routes;
+        }
+        if self.audio.event_map.is_empty() {
+            self.audio.seed_sample_defaults();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn install_test_samples(&mut self) {
+        self.install_sample_pack(
+            &engine_samples::sample_builtin_scripts(),
+            &["cues/combat_cues"],
+            engine_samples::sample_audio_cue_routes(),
+            std::sync::Arc::new(engine_samples::builtin_world_by_name),
+        );
+    }
+
+    /// Switch the host onto a different `ProjectContext` at runtime (used by Studio Project Switcher).
+    pub fn apply_project_context(&mut self, project: ProjectContext) {
+        self.state
+            .assets
+            .set_base_dir(project.vfs.project_root().map(|p| p.to_path_buf()));
+        let scripts_root = project
+            .vfs
+            .project_root()
+            .map(|r| r.join(&project.manifest.paths.scripts))
+            .unwrap_or_else(|| PathBuf::from(&project.manifest.paths.scripts));
+        self.scripts.set_scripts_root(scripts_root);
+        self.scripts.set_vfs(
+            Some(Arc::clone(&project.vfs)),
+            project.manifest.paths.scripts.clone(),
+        );
+        self.scripts.set_memory_limit_bytes(
+            (project.manifest.scripts.memory_limit_mb.max(4) as usize) * 1024 * 1024,
+        );
+        if let Some(seed) = project.manifest.scripts.deterministic_seed {
+            self.scripts.set_rng_seed(seed);
+        }
+        self.scripts
+            .set_hot_reload_enabled(!project.vfs.is_shipping() || project.manifest.shipping.hot_reload);
+        self.scripts.clear_cue_handler_modules();
+        self.scripts
+            .set_autoload_modules(&project.manifest.scripts.autoloads);
+        for cue_mod in &project.manifest.scripts.cue_handlers {
+            self.scripts.register_cue_handler_module(cue_mod);
+        }
+        self.current_scene_uri = project.manifest.startup_scene.clone();
+        apply_manifest_audio_config(&mut self.audio, &project.manifest.audio);
+        self.native_plugins.unload_all();
+        if let Some(root) = project.vfs.project_root() {
+            self.native_plugins
+                .scan_and_load(root, &project.manifest.paths.plugins);
+        }
+        self.project = project;
     }
 
     pub(crate) fn last_viewport_size(&self) -> (u32, u32) {
@@ -725,10 +966,11 @@ impl EngineHost {
         {
             dv.ensure_volume();
         }
-        if MpmSolver::world_has_mpm(&self.state.world) {
+        if world_has_mpm(&self.state.world) {
             self.entity_to_material.clear();
             self.instance_local_bounds.clear();
-            let wb = self.mpm.rebuild_from_world_with_assets(
+            let (wb, meta) = rebuild_mpm_from_world_with_assets(
+                &mut self.mpm,
                 device,
                 queue,
                 &self.state.world,
@@ -736,22 +978,20 @@ impl EngineHost {
                 Some(self.state.bake_resolution),
                 &mut self.pool,
             );
-            self.entity_to_instance = self
-                .mpm
-                .entity_to_instance()
-                .cloned()
-                .unwrap_or_default();
-            let bindings = self.mpm.skinned_bindings().to_vec();
+            self.entity_to_instance = meta.entity_to_instance.clone();
+            let bindings = meta.skinned_bindings.clone();
             self.upload_skin_bindings(device, queue, &bindings);
-            let trail_bindings = self.mpm.terrain_trail_bindings().to_vec();
+            let trail_bindings = meta.terrain_trail_bindings.clone();
             self.upload_terrain_trail_bindings(device, &trail_bindings);
-            let chem_bindings = self.mpm.chemistry_surface_bindings().to_vec();
+            let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
+            self.mpm_meta = Some(meta);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
             self.pool_splats_cpu = wb.splats;
         } else {
             self.mpm.clear();
+            self.mpm_meta = None;
             let assembled = assemble_scene_instances(
                 &self.state.world,
                 &mut self.state.assets,
@@ -979,8 +1219,8 @@ impl EngineHost {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
     ) {
-        if let Some(rest_insts) = self.mpm.rest_instances() {
-            self.pool.upload_instances(device, queue, rest_insts);
+        if let Some(rest_insts) = self.mpm_meta.as_ref().map(|m| m.instances.clone()) {
+            self.pool.upload_instances(device, queue, &rest_insts);
         } else {
             self.sync_world_to_gpu(device, queue);
         }
@@ -1000,7 +1240,7 @@ impl EngineHost {
         self.edit_anim_preview_bones.clear();
         self.skinner.reset_bones_to_identity();
         self.pool.set_use_live(false);
-        if MpmSolver::world_has_mpm(&self.state.world) {
+        if world_has_mpm(&self.state.world) {
             self.restore_mpm_rest_instances_o1(device, queue);
         } else {
             self.sync_instances_fast(device, queue);
@@ -1017,7 +1257,7 @@ impl EngineHost {
             self.skinner.reset_bones_to_identity();
             self.pool.set_use_live(false);
         }
-        if MpmSolver::world_has_mpm(&self.state.world) || self.entity_to_instance.is_empty() {
+        if world_has_mpm(&self.state.world) || self.entity_to_instance.is_empty() {
             self.sync_world_to_gpu(device, queue);
             return;
         }
@@ -1253,12 +1493,23 @@ impl EngineHost {
     /// Effective frame camera: returns the primary `CameraComp` when `preview_game_camera` is enabled,
     /// otherwise returns the free editor/runtime `state.camera`.
     pub fn effective_camera(&self) -> OrbitCamera {
-        if self.preview_game_camera {
-            if let Some((cam, _)) = self.active_primary_camera() {
-                return cam;
+        let mut cam = if self.preview_game_camera {
+            if let Some((c, _)) = self.active_primary_camera() {
+                c
+            } else {
+                self.state.camera.clone()
             }
+        } else {
+            self.state.camera.clone()
+        };
+        if let Some((amp, rem, dur, freq)) = self.camera_shake {
+            let decay = (rem / dur.max(1e-4)).clamp(0.0, 1.0);
+            let phase = (dur - rem) * freq * std::f32::consts::TAU;
+            let mag = amp * decay;
+            cam.target.x += phase.sin() * mag;
+            cam.target.y += (phase * 1.37).cos() * mag * 0.7;
         }
-        self.state.camera.clone()
+        cam
     }
 
     pub fn enter_play(&mut self) {
@@ -1268,6 +1519,9 @@ impl EngineHost {
         }
         let had_edit_preview = self.edit_anim_preview_active;
         let mut pw = clone_play_world_initialized(&self.state.world);
+        self.saved_edit_settings = Some(self.state.settings.clone());
+        self.saved_edit_camera = Some(self.state.camera.clone());
+        self.script_playing_id_map.clear();
         self.audio.reset_play_session();
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
         self.play_world = Some(pw);
@@ -1316,14 +1570,25 @@ impl EngineHost {
     }
 
     pub fn stop_play(&mut self) {
-        self.play_world = None;
+        if let Some(mut pw) = self.play_world.take() {
+            let _ = self.scripts.notify_play_stop(&mut pw, self.clock.sim_time);
+        }
         self.audio.reset_play_session();
+        self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
         self.input.clear_all();
+        self.pending_clicked_ui_nodes.clear();
+        self.camera_shake = None;
+        if let Some(rs) = self.saved_edit_settings.take() {
+            self.state.settings = rs;
+        }
+        if let Some(cam) = self.saved_edit_camera.take() {
+            self.state.camera = cam;
+        }
         if self.play_world_structure_dirty {
             self.state.dirty.full_asset_rebuild = true;
         } else if self.play_world_visuals_dirty {
-            if MpmSolver::world_has_mpm(&self.state.world) {
+            if world_has_mpm(&self.state.world) {
                 // O(1) GPU instance restore from MpmSolver::rest_instances() (ZERO MPM rebuild, ZERO splat re-upload!)
                 self.pending_mpm_rest_instance_restore = true;
             } else {
@@ -1551,9 +1816,9 @@ impl EngineHost {
                     "vox".to_string(),
                 ],
                 transform,
-                destructible_voxel: Some(dv),
                 ..Default::default()
-            };
+            }
+            .with_comp("destructible_voxel", &dv);
             let receipt = self.execute_command(
                 device,
                 queue,
@@ -1584,14 +1849,21 @@ impl EngineHost {
             active: true,
             tags: vec!["imported".to_string(), "splat_asset".to_string()],
             transform,
-            splat_asset: Some(SplatAssetRefComp {
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
                 asset: aid,
                 source_uri: uri,
                 import_res: import_opts.res,
                 max_splats: Some(import_opts.max_splats),
                 stylize_pixel: import_opts.stylize_pixel,
-            }),
-            material: Some(PixelMaterialComp {
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
                 color: [255, 255, 255],
                 ramp_id: 0,
                 footprint: if is_stylized_mesh {
@@ -1603,9 +1875,8 @@ impl EngineHost {
                 outline_group_id: 1,
                 tint_override: false,
                 ..Default::default()
-            }),
-            ..Default::default()
-        };
+            },
+        );
         let receipt = self.execute_command(
             device,
             queue,
@@ -1726,8 +1997,8 @@ impl EngineHost {
             self.state.camera.yaw += dt * self.state.camera.turntable_speed;
         }
 
-        // Poll RON/JSON hot-reloader (supports both modern orthogonal SceneDoc and legacy SceneScript!)
-        if !self.mode.is_playing() {
+        // Poll RON/JSON hot-reloader (disabled in packed shipping mode)
+        if !self.mode.is_playing() && !self.project.vfs.is_shipping() {
             if let Some(changed_path) = self.reloader.poll_changed_path() {
                 match SceneDoc::load_from_path(&changed_path) {
                     Ok(doc) => {
@@ -1779,6 +2050,23 @@ impl EngineHost {
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(fixed_ticks);
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
+
+        // Godot-style per-render-frame `on_frame(ctx, self, dt)` hook when actively playing
+        if matches!(self.mode, EngineMode::Play { paused: false }) {
+            let eff_cam = self.effective_camera();
+            if let Some(mut pw) = self.play_world.take() {
+                self.push_script_runtime_snapshot(&eff_cam);
+                let frame_out = self.scripts.step_frame(
+                    &mut pw,
+                    dt,
+                    self.clock.sim_time,
+                    &self.input.pressed,
+                    &self.input.just_pressed,
+                );
+                self.play_world = Some(pw);
+                self.apply_play_world_script_output(device, queue, &frame_out);
+            }
+        }
         fixed_ticks
     }
 
@@ -1821,7 +2109,17 @@ impl EngineHost {
         if let Some(mut pw) = self.play_world.take() {
             for t in 0..ticks {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
+                if let Some((amp, mut rem, dur, freq)) = self.camera_shake {
+                    rem -= tick_dt;
+                    self.camera_shake = if rem > 1e-4 {
+                        Some((amp, rem, dur, freq))
+                    } else {
+                        None
+                    };
+                }
                 sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
+                self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
+                self.push_script_runtime_snapshot(&eff_cam);
                 let out = self.scripts.step_tick(
                     &mut pw,
                     tick_dt,
@@ -1829,37 +2127,52 @@ impl EngineHost {
                     &self.input.pressed,
                     &self.input.just_pressed,
                 );
-                merged_out.impulses.extend(out.impulses);
-                merged_out.cues.extend(out.cues);
-                merged_out.dirty_instances.extend(out.dirty_instances);
-                merged_out.structure_changed |= out.structure_changed;
-                merged_out.terrain_craters.extend(out.terrain_craters);
-                merged_out.terrain_trails.extend(out.terrain_trails);
-                merged_out.chem_injects.extend(out.chem_injects);
-                merged_out.destruct_blasts.extend(out.destruct_blasts);
-                merged_out.audio_actions.extend(out.audio_actions);
-                merged_out.logs.extend(out.logs);
+                merged_out.extend_from(out);
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
                 step_play_gameplay_tick(
                     &mut pw,
                     &mut self.scripts,
                     &self.input,
+                    &self.project.manifest.input_actions,
+                    &self.project.manifest.conventions,
                     &eff_cam,
                     &mut self.char_move_holds,
                     tick_dt,
                     step_time,
                     &mut merged_out,
                 );
+                engine_ecs::plugin::NativeExtensionHost::tick_all(
+                    &mut self.native_plugins,
+                    tick_dt,
+                    true,
+                );
+                for (topic, payload) in
+                    engine_ecs::plugin::NativeExtensionHost::drain_emitted_bus_events(
+                        &mut self.native_plugins,
+                    )
+                {
+                    log::debug!("[native-plugin bus] {topic}: {payload}");
+                }
 
                 // Dispatch same-tick Luau audio actions & cues, then step AudioServer / Wwise Spatial Audio!
                 if !merged_out.audio_actions.is_empty() {
                     let actions = std::mem::take(&mut merged_out.audio_actions);
-                    apply_script_audio_actions(&pw, &mut self.audio, &actions);
+                    apply_script_audio_actions(
+                        &pw,
+                        &mut self.audio,
+                        &actions,
+                        &mut self.script_playing_id_map,
+                    );
                 }
                 if !merged_out.cues.is_empty() {
                     for cue in &merged_out.cues {
-                        dispatch_gameplay_cue_audio(&pw, &mut self.audio, cue);
+                        dispatch_gameplay_cue_audio(
+                            &pw,
+                            &mut self.audio,
+                            cue,
+                            &self.project.manifest.audio.cue_routing,
+                        );
                     }
                     merged_out.cues.clear();
                 }
@@ -1874,7 +2187,7 @@ impl EngineHost {
         true
     }
 
-    fn apply_play_world_script_output(
+    pub(crate) fn apply_play_world_script_output(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1913,14 +2226,353 @@ impl EngineHost {
         }
         if !out.audio_actions.is_empty() {
             let w = self.play_world.as_ref().unwrap_or(&self.state.world);
-            apply_script_audio_actions(w, &mut self.audio, &out.audio_actions);
+            apply_script_audio_actions(
+                w,
+                &mut self.audio,
+                &out.audio_actions,
+                &mut self.script_playing_id_map,
+            );
         }
         if !out.cues.is_empty() {
             let w = self.play_world.as_ref().unwrap_or(&self.state.world);
             for cue in &out.cues {
-                dispatch_gameplay_cue_audio(w, &mut self.audio, cue);
+                dispatch_gameplay_cue_audio(
+                    w,
+                    &mut self.audio,
+                    cue,
+                    &self.project.manifest.audio.cue_routing,
+                );
             }
         }
+        if let Some(locked) = out.cursor_locked {
+            self.input.cursor_locked = locked;
+        }
+        if !out.bus_events.is_empty() {
+            for ev in &out.bus_events {
+                let payload_str = ev.payload.to_string();
+                engine_ecs::plugin::NativeExtensionHost::dispatch_event(
+                    &self.native_plugins,
+                    &ev.topic,
+                    &payload_str,
+                );
+            }
+        }
+        if !out.camera_actions.is_empty() {
+            self.apply_script_camera_actions(&out.camera_actions);
+        }
+        if !out.paint_actions.is_empty() {
+            for act in &out.paint_actions {
+                if let Some(mut pw) = self.play_world.take() {
+                    if let Some(e) = pw.hecs_entity(act.entity) {
+                        let global = pw
+                            .ecs
+                            .get::<&GlobalTransform>(e)
+                            .map(|g| g.0)
+                            .unwrap_or(Mat4::IDENTITY);
+                        let lp = global.inverse().transform_point3(Vec3::from(act.world_pos));
+                        let mut layer = pw
+                            .ecs
+                            .get::<&SplatPaintLayerComp>(e)
+                            .map(|l| (*l).clone())
+                            .unwrap_or_default();
+                        let mut style = engine_splat::paint::PaintStrokeStyle {
+                            color: act.color,
+                            opacity: 1.0,
+                            hardness: 0.85,
+                            ..Default::default()
+                        };
+                        if act.roughness.is_some() || act.metallic.is_some() {
+                            if let Some(mut preset) = engine_splat::paint::PaintMaterialPreset::default_palette()
+                                .into_iter()
+                                .next()
+                            {
+                                let idx = layer.palette.len().min(62) as u8 + 1;
+                                preset.name = format!("ScriptDecal_{idx}");
+                                preset.metallic = act.metallic.unwrap_or(0.05);
+                                preset.roughness = act.roughness.unwrap_or(0.55);
+                                layer.palette.push(preset);
+                                style.material_slot = Some(idx);
+                            }
+                        }
+                        layer.ops.push(engine_splat::paint::PaintOp::Stroke {
+                            dabs: vec![engine_splat::paint::PaintDab {
+                                pos: lp.to_array(),
+                                normal: [0.0, 1.0, 0.0],
+                                radius: act.radius,
+                            }],
+                            style,
+                        });
+                        let _ = pw.ecs.insert_one(e, layer);
+                    }
+                    self.rebuild_play_gpu_world(device, queue, &mut pw);
+                    self.play_world = Some(pw);
+                }
+            }
+        }
+        if let Some(scene_act) = out.scene_actions.last().cloned() {
+            let target_uri = match scene_act {
+                engine_script::ScriptSceneAction::Load { uri } => uri,
+                engine_script::ScriptSceneAction::Reload => self.current_scene_uri.clone(),
+            };
+            if !target_uri.trim().is_empty() {
+                if let Err(err) = self.transition_play_scene(device, queue, &target_uri) {
+                    log::error!("ctx.scene transition failed for '{target_uri}': {err}");
+                    self.status_message = err;
+                }
+            }
+        }
+    }
+
+    /// Push live keyboard/mouse, camera, viewport, UI clicks & scene URI into `LuauRuntime`.
+    fn push_script_runtime_snapshot(&mut self, eff_cam: &OrbitCamera) {
+        let clicked = std::mem::take(&mut self.pending_clicked_ui_nodes);
+        let (vw, vh) = self.last_viewport_size;
+        self.scripts
+            .set_runtime_snapshot(engine_script::ScriptRuntimeSnapshot {
+                keys_just_released: self.input.just_released.clone(),
+                mouse_pos: self.input.mouse_pos,
+                mouse_delta: self.input.mouse_delta,
+                mouse_wheel: self.input.mouse_wheel,
+                mouse_pressed: self.input.mouse_pressed,
+                mouse_just_pressed: self.input.mouse_just_pressed,
+                input_actions: self.project.manifest.input_actions.clone(),
+                camera_eye: eff_cam.eye_position().to_array(),
+                camera_target: eff_cam.target.to_array(),
+                camera_fov_deg: eff_cam.fov_y_deg,
+                viewport_size: [vw.max(64), vh.max(64)],
+                clicked_ui_nodes: clicked,
+                current_scene_uri: self.current_scene_uri.clone(),
+            });
+    }
+
+    fn apply_script_camera_actions(&mut self, actions: &[engine_script::ScriptCameraAction]) {
+        use engine_script::ScriptCameraAction;
+        for act in actions {
+            match act {
+                ScriptCameraAction::SetPose {
+                    entity,
+                    pos,
+                    rot_deg,
+                } => {
+                    let updated_comp = entity.and_then(|eid| {
+                        let pw = self.play_world.as_mut()?;
+                        let e = pw.hecs_entity(eid)?;
+                        let mut tr = pw.ecs.get::<&mut Transform>(e).ok()?;
+                        tr.pos = *pos;
+                        if let Some(r) = rot_deg {
+                            tr.rot_deg = *r;
+                        }
+                        Some(())
+                    });
+                    if updated_comp.is_some() {
+                        if let Some(pw) = self.play_world.as_mut() {
+                            pw.rebuild_children_and_transforms();
+                        }
+                    } else {
+                        let eye = Vec3::from(*pos);
+                        if let Some(r) = rot_deg {
+                            let pitch = r[0].to_radians();
+                            let yaw = r[1].to_radians();
+                            let fwd = Vec3::new(
+                                yaw.sin() * pitch.cos(),
+                                -pitch.sin(),
+                                -yaw.cos() * pitch.cos(),
+                            )
+                            .normalize_or_zero();
+                            let dist = self.state.camera.distance.max(1.0);
+                            self.state.camera.target = eye + fwd * dist;
+                            self.state.camera.yaw = yaw;
+                            self.state.camera.pitch = pitch;
+                        } else {
+                            let delta = eye - self.state.camera.target;
+                            let dist = delta.length().max(0.25);
+                            self.state.camera.distance = dist;
+                            self.state.camera.yaw = delta.x.atan2(delta.z);
+                            self.state.camera.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
+                        }
+                    }
+                }
+                ScriptCameraAction::LookAt { entity, target } => {
+                    let tgt = Vec3::from(*target);
+                    let mut applied_ent = false;
+                    if let Some(eid) = *entity {
+                        if let Some(pw) = self.play_world.as_mut() {
+                            if let Some(e) = pw.hecs_entity(eid) {
+                                let eye = pw
+                                    .ecs
+                                    .get::<&Transform>(e)
+                                    .map(|t| Vec3::from(t.pos))
+                                    .unwrap_or(Vec3::ZERO);
+                                let d = (tgt - eye).normalize_or_zero();
+                                if d.length_squared() > 1e-6 {
+                                    let yaw = d.x.atan2(-d.z).to_degrees();
+                                    let pitch = (-d.y).clamp(-0.99, 0.99).asin().to_degrees();
+                                    if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
+                                        tr.rot_deg = [pitch, yaw, 0.0];
+                                    }
+                                    applied_ent = true;
+                                }
+                            }
+                            if applied_ent {
+                                pw.rebuild_children_and_transforms();
+                            }
+                        }
+                    }
+                    if !applied_ent {
+                        let eye = self.state.camera.eye_position();
+                        self.state.camera.target = tgt;
+                        let delta = eye - tgt;
+                        let dist = delta.length().max(0.25);
+                        self.state.camera.distance = dist;
+                        self.state.camera.yaw = delta.x.atan2(delta.z);
+                        self.state.camera.pitch = (delta.y / dist).clamp(-0.98, 0.98).asin();
+                    }
+                }
+                ScriptCameraAction::SetFov { entity, fov_deg } => {
+                    let fov = fov_deg.clamp(15.0, 120.0);
+                    if let Some(eid) = *entity {
+                        if let Some(pw) = self.play_world.as_mut() {
+                            if let Some(e) = pw.hecs_entity(eid) {
+                                if let Ok(mut cam) = pw.ecs.get::<&mut engine_ecs::components::CameraComp>(e) {
+                                    cam.fov_y_deg = fov;
+                                }
+                            }
+                        }
+                    } else {
+                        self.state.camera.fov_y_deg = fov;
+                    }
+                }
+                ScriptCameraAction::SetActive { entity } => {
+                    if let Some(pw) = self.play_world.as_mut() {
+                        let ids = pw.entity_ids().to_vec();
+                        for id in ids {
+                            if let Some(e) = pw.hecs_entity(id) {
+                                if let Ok(mut cam) = pw.ecs.get::<&mut engine_ecs::components::CameraComp>(e) {
+                                    cam.is_primary = id == *entity;
+                                }
+                            }
+                        }
+                    }
+                    self.preview_game_camera = true;
+                }
+                ScriptCameraAction::Shake {
+                    amplitude,
+                    duration,
+                    frequency,
+                } => {
+                    if *duration > 1e-4 && *amplitude > 1e-4 {
+                        self.camera_shake = Some((*amplitude, *duration, *duration, *frequency));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Seamless runtime Play-mode scene transition (`ctx.scene.load(uri)`) that stays in Play mode
+    /// while preserving `ctx.game_state` & Project Autoload Singletons!
+    /// Strictly sandboxed through `self.project.vfs` (`res://` containment).
+    pub fn transition_play_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uri: &str,
+    ) -> Result<(), String> {
+        let doc = SceneDoc::load_from_vfs(self.project.vfs.as_ref(), uri)?;
+        if let Some(mut old_pw) = self.play_world.take() {
+            let _ = self
+                .scripts
+                .notify_scene_changing(&mut old_pw, uri, self.clock.sim_time);
+            let _ = self.scripts.notify_play_stop(&mut old_pw, self.clock.sim_time);
+        }
+        self.scripts.reset_for_scene_transition();
+        self.env_status_tags.clear();
+        self.char_move_holds.clear();
+        self.pending_clicked_ui_nodes.clear();
+
+        let new_edit_world = doc.to_world();
+        if let Some(rs) = doc.render_settings {
+            self.state.settings = rs;
+        }
+        if let Some(cam) = doc.editor_camera {
+            self.state.camera = cam;
+        }
+        let mut new_pw = clone_play_world_initialized(&new_edit_world);
+        self.current_scene_uri = uri.to_string();
+        sync_audio_bank_for_play(&mut new_pw, &mut self.audio);
+        self.rebuild_play_gpu_world(device, queue, &mut new_pw);
+        self.play_world_structure_dirty = true;
+        self.pending_anim_init_pose = true;
+
+        let loaded_out = self
+            .scripts
+            .notify_scene_loaded(&mut new_pw, uri, self.clock.sim_time);
+        self.play_world = Some(new_pw);
+        self.apply_play_world_script_output(device, queue, &loaded_out);
+        self.status_message = format!("Transitioned Play scene -> {uri}");
+        Ok(())
+    }
+
+    /// Hit-test live mouse clicks against active `UiCanvasComp` widgets BEFORE `clear_edge_triggers()`
+    /// so `ctx.ui.was_clicked(...)` and `on_click_event` `ctx.bus` handlers execute deterministically
+    /// with all side-effects merged into `out`!
+    fn poll_ui_mouse_clicks_in_world(
+        &mut self,
+        pw: &mut GameWorld,
+        eff_cam: &OrbitCamera,
+        sim_time: f32,
+        out: &mut ScriptStepOutput,
+    ) {
+        if !self.input.mouse_just_pressed[0] {
+            return;
+        }
+        let (vw, vh) = self.last_viewport_size;
+        let batch = crate::ui_bridge::build_world_ui_overlay_batch(
+            pw,
+            eff_cam,
+            vw.max(64),
+            vh.max(64),
+            self.input.mouse_pos,
+            self.input.mouse_pressed[0],
+            true,
+        );
+        for ev in &batch.clicked_events {
+            if !self.pending_clicked_ui_nodes.contains(&ev.node_id) {
+                self.pending_clicked_ui_nodes.push(ev.node_id.clone());
+            }
+            if let Some(ref topic) = ev.event_name {
+                let payload = serde_json::json!({
+                    "canvas_entity": ev.canvas_entity,
+                    "node_id": ev.node_id,
+                });
+                self.scripts.dispatch_bus_event(
+                    pw,
+                    topic,
+                    &payload,
+                    0.0,
+                    sim_time,
+                    &self.input.pressed,
+                    &self.input.just_pressed,
+                    out,
+                    0,
+                );
+            }
+        }
+    }
+
+    /// Build 2D pixel-art retained UI overlay quads for the active world and upload to `SplatRenderer`.
+    /// Pure visual layout & hover/press highlight (click events are consumed before `clear_edge_triggers`).
+    pub fn sync_ui_overlay_to_renderer(&mut self, eff_cam: &OrbitCamera, out_w: u32, out_h: u32) {
+        let batch = crate::ui_bridge::build_world_ui_overlay_batch(
+            self.active_world(),
+            eff_cam,
+            out_w,
+            out_h,
+            self.input.mouse_pos,
+            self.input.mouse_pressed[0],
+            false,
+        );
+        self.renderer
+            .set_ui_overlay_batch(batch.vertices, batch.indices);
     }
 
     pub(crate) fn handle_audio_post_event(
@@ -2074,15 +2726,29 @@ impl EngineHost {
             //    and delta-transform / local-space moves on static & animated entities with ZERO MPM reset!
             for (&eid, &inst_idx) in &self.entity_to_instance {
                 let active = pw.is_effective_active(eid);
-                let mut new_inst = if !self.mpm.is_mpm_entity(eid) {
+                let is_mpm_ent = self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(eid))
+                    .unwrap_or(false);
+                let mut new_inst = if !is_mpm_ent {
                     let cur_model = pw
                         .hecs_entity(eid)
                         .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
                         .unwrap_or(Mat4::IDENTITY);
-                    if self.mpm.is_skinned_entity(eid) {
+                    let is_skinned = self
+                        .mpm_meta
+                        .as_ref()
+                        .map(|m| m.is_skinned_entity(eid))
+                        .unwrap_or(false);
+                    if is_skinned {
                         GpuInstance::from_transform(eid.0, cur_model, active)
                     } else {
-                        let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
+                        let rest_model = self
+                            .mpm_meta
+                            .as_ref()
+                            .and_then(|m| m.static_rest_model(eid))
+                            .unwrap_or(cur_model);
                         if !cur_model.abs_diff_eq(rest_model, 1e-4)
                             && rest_model.determinant().abs() > 1e-8
                         {
@@ -3251,17 +3917,20 @@ impl EngineHost {
                 [world_center.x - pad, world_center.z - pad],
                 [world_center.x + pad, world_center.z + pad],
             );
-            let _ = self.audio.post_event(
-                "Play_Fireball",
-                target_entity.map(|e| e.0),
-                Some(VoiceSpatialParams {
-                    is_3d: true,
-                    transform: AudioTransform3D {
-                        pos: world_center.to_array(),
-                        ..Default::default()
-                    },
-                    ..Default::default()
-                }),
+            let blast_cue = engine_gas::GameplayCueEvent {
+                cue_tag: GameplayTag::new("Cue.Destruct.Blast"),
+                op: engine_gas::GameplayCueOp::Executed,
+                source_entity: 0,
+                target_entity: target_entity.map(|e| e.0).unwrap_or(0),
+                magnitude: power,
+                position: Some(world_center.to_array()),
+                payload: serde_json::Value::Null,
+            };
+            dispatch_gameplay_cue_audio(
+                pw,
+                &mut self.audio,
+                &blast_cue,
+                &self.project.manifest.audio.cue_routing,
             );
         }
 
@@ -3531,7 +4200,11 @@ impl EngineHost {
                     .get::<&Name>(e)
                     .map(|n| n.0.clone())
                     .unwrap_or_else(|_| format!("Voxel_{}", eid.0));
-                let is_mpm_ent = self.mpm.is_mpm_entity(eid)
+                let is_mpm_ent = self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(eid))
+                    .unwrap_or(false)
                     || pw.ecs.get::<&MpmBodyComp>(e).is_ok();
 
                 let (res, splat_scale, outline_group, generation): (BlastResult, f32, u16, u32) = {
@@ -3597,11 +4270,15 @@ impl EngineHost {
         queue: &wgpu::Queue,
         pw: &GameWorld,
     ) -> bool {
-        let tail_offset = self.mpm.terrain_tail_splat_offset() as usize;
+        let tail_offset = self
+            .mpm_meta
+            .as_ref()
+            .map(|m| m.terrain_tail_splat_offset as usize)
+            .unwrap_or(0);
         let base_inst_ids: Vec<u32> = self
-            .mpm
-            .rest_splat_instance_ids()
-            .map(|ids| ids[..ids.len().min(tail_offset)].to_vec())
+            .mpm_meta
+            .as_ref()
+            .map(|m| m.splat_instance_ids[..m.splat_instance_ids.len().min(tail_offset)].to_vec())
             .unwrap_or_default();
         if tail_offset > self.pool_splats_cpu.len() || base_inst_ids.len() != tail_offset {
             return false;
@@ -3678,7 +4355,13 @@ impl EngineHost {
 
         // 2. Re-append all active static (non-MPM) DestructibleVoxelComp splats!
         for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) || self.mpm.is_mpm_entity(id) {
+            if !pw.is_effective_active(id)
+                || self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(id))
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let is_mpm_body = pw
@@ -3790,16 +4473,19 @@ impl EngineHost {
             let bp = EntityBlueprint {
                 name: format!("{parent_name}_Debris_{}", idx + 1),
                 transform: tr,
-                material: Some(PixelMaterialComp {
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "material",
+                &PixelMaterialComp {
                     color: [220, 214, 204],
                     ramp_id: 2,
                     outline_group_id: outline_group,
                     ..PixelMaterialComp::default()
-                }),
-                mpm_body: Some(mpm_body),
-                destructible_voxel: Some(dv),
-                ..EntityBlueprint::default()
-            };
+                },
+            )
+            .with_comp("mpm_body", &mpm_body)
+            .with_comp("destructible_voxel", &dv);
             pw.spawn_blueprint(bp);
             spawned += 1;
         }
@@ -3833,10 +4519,11 @@ impl EngineHost {
             })
             .collect();
 
-        if MpmSolver::world_has_mpm(pw) {
+        if world_has_mpm(pw) {
             self.entity_to_material.clear();
             self.instance_local_bounds.clear();
-            let wb = self.mpm.rebuild_from_world_with_assets(
+            let (wb, meta) = rebuild_mpm_from_world_with_assets(
+                &mut self.mpm,
                 device,
                 queue,
                 pw,
@@ -3844,24 +4531,22 @@ impl EngineHost {
                 Some(self.state.bake_resolution),
                 &mut self.pool,
             );
-            self.entity_to_instance = self
-                .mpm
-                .entity_to_instance()
-                .cloned()
-                .unwrap_or_default();
-            let bindings = self.mpm.skinned_bindings().to_vec();
+            self.entity_to_instance = meta.entity_to_instance.clone();
+            let bindings = meta.skinned_bindings.clone();
             self.upload_skin_bindings(device, queue, &bindings);
             for (eid, mats) in live_skin_palettes {
                 self.skinner.update_entity_bones(eid.0, &mats);
             }
-            let trail_bindings = self.mpm.terrain_trail_bindings().to_vec();
+            let trail_bindings = meta.terrain_trail_bindings.clone();
             self.upload_terrain_trail_bindings(device, &trail_bindings);
-            let chem_bindings = self.mpm.chemistry_surface_bindings().to_vec();
+            let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
+            self.mpm_meta = Some(meta);
             self.pool_splats_cpu = wb.splats;
             self.sync_play_mpm_live_overlay(device, queue, pw);
         } else {
             self.mpm.clear();
+            self.mpm_meta = None;
             let assembled = assemble_scene_instances(
                 pw,
                 &mut self.state.assets,
@@ -4001,7 +4686,7 @@ impl EngineHost {
             })
             .collect();
 
-        if !asc_positions.is_empty() {
+        if self.project.manifest.conventions.chemistry_auto_gas_tags && !asc_positions.is_empty() {
             let hints: Vec<(EntityId, engine_chemistry::ChemStatusHint)> = {
                 if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
                     if let Some(ref grid) = ef.runtime_grid {
@@ -4168,7 +4853,11 @@ impl EngineHost {
                 let Some(ve) = pw.hecs_entity(vid) else {
                     continue;
                 };
-                let is_mpm_ent = self.mpm.is_mpm_entity(vid)
+                let is_mpm_ent = self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(vid))
+                    .unwrap_or(false)
                     || pw.ecs.get::<&MpmBodyComp>(ve).is_ok();
                 let global = pw
                     .ecs
@@ -4443,7 +5132,9 @@ impl EngineHost {
         let mut cue_merged_out = ScriptStepOutput::default();
         for (eid, notify) in collected_notifies {
             let tag_lower = notify.tag.to_ascii_lowercase();
-            if tag_lower.contains("footstep") || tag_lower.contains("slam") {
+            if self.project.manifest.conventions.anim_notify_auto_terrain_trails
+                && (tag_lower.contains("footstep") || tag_lower.contains("slam"))
+            {
                 if let Some(pos) = pw
                     .hecs_entity(eid)
                     .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
@@ -4561,7 +5252,12 @@ impl EngineHost {
         let is_mpm = self.mpm.particle_count() > 0;
         for (&eid, &inst_idx) in &self.entity_to_instance {
             if is_mpm {
-                if self.mpm.is_mpm_entity(eid) {
+                if self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(eid))
+                    .unwrap_or(false)
+                {
                     continue;
                 }
                 let active = pw.is_effective_active(eid);
@@ -4569,10 +5265,19 @@ impl EngineHost {
                     .hecs_entity(eid)
                     .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
                     .unwrap_or(Mat4::IDENTITY);
-                let mut new_inst = if self.mpm.is_skinned_entity(eid) {
+                let mut new_inst = if self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_skinned_entity(eid))
+                    .unwrap_or(false)
+                {
                     GpuInstance::from_transform(eid.0, cur_model, active)
                 } else {
-                    let rest_model = self.mpm.static_rest_model(eid).unwrap_or(cur_model);
+                    let rest_model = self
+                        .mpm_meta
+                        .as_ref()
+                        .and_then(|m| m.static_rest_model(eid))
+                        .unwrap_or(cur_model);
                     if !cur_model.abs_diff_eq(rest_model, 1e-4)
                         && rest_model.determinant().abs() > 1e-8
                     {
@@ -4656,7 +5361,13 @@ impl EngineHost {
     ) {
         let mut dyn_cols = Vec::new();
         for &eid in driven_ids {
-            if !pw.is_effective_active(eid) || self.mpm.is_mpm_entity(eid) {
+            if !pw.is_effective_active(eid)
+                || self
+                    .mpm_meta
+                    .as_ref()
+                    .map(|m| m.is_mpm_entity(eid))
+                    .unwrap_or(false)
+            {
                 continue;
             }
             let Some(e) = pw.hecs_entity(eid) else {
@@ -4909,30 +5620,58 @@ impl EngineHost {
                     let eff_cam = self.effective_camera();
                     if let Some(mut pw) = self.play_world.take() {
                         sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
-                        let mut out = self.scripts.step_tick(
+                        let mut out = ScriptStepOutput::default();
+                        self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut out);
+                        self.push_script_runtime_snapshot(&eff_cam);
+                        let tick_out = self.scripts.step_tick(
                             &mut pw,
                             tick_dt,
                             step_time,
                             &self.input.pressed,
                             &self.input.just_pressed,
                         );
+                        out.extend_from(tick_out);
                         step_play_gameplay_tick(
                             &mut pw,
                             &mut self.scripts,
                             &self.input,
+                            &self.project.manifest.input_actions,
+                            &self.project.manifest.conventions,
                             &eff_cam,
                             &mut self.char_move_holds,
                             tick_dt,
                             step_time,
                             &mut out,
                         );
+                        engine_ecs::plugin::NativeExtensionHost::tick_all(
+                            &mut self.native_plugins,
+                            tick_dt,
+                            true,
+                        );
+                        for (topic, payload) in
+                            engine_ecs::plugin::NativeExtensionHost::drain_emitted_bus_events(
+                                &mut self.native_plugins,
+                            )
+                        {
+                            log::debug!("[native-plugin bus] {topic}: {payload}");
+                        }
                         if !out.audio_actions.is_empty() {
                             let actions = std::mem::take(&mut out.audio_actions);
-                            apply_script_audio_actions(&pw, &mut self.audio, &actions);
+                            apply_script_audio_actions(
+                                &pw,
+                                &mut self.audio,
+                                &actions,
+                                &mut self.script_playing_id_map,
+                            );
                         }
                         if !out.cues.is_empty() {
                             for cue in &out.cues {
-                                dispatch_gameplay_cue_audio(&pw, &mut self.audio, cue);
+                                dispatch_gameplay_cue_audio(
+                                    &pw,
+                                    &mut self.audio,
+                                    cue,
+                                    &self.project.manifest.audio.cue_routing,
+                                );
                             }
                             out.cues.clear();
                         }
@@ -5215,6 +5954,8 @@ impl EngineHost {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
         self.sync_scene_lighting(&eff_settings);
+        let (vw, vh) = self.last_viewport_size;
+        self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
         self.renderer.encode_frame(
             device,
             queue,
@@ -5269,10 +6010,8 @@ impl EngineHost {
         params: serde_json::Value,
     ) -> Result<serde_json::Value, (i32, String)> {
         match method {
-            "rpc.discover" => Ok(serde_json::json!({
-                "protocol": "codeclaw-jsonrpc-2.0",
-                "version": 1,
-                "methods": [
+            "rpc.discover" => {
+                let mut methods = vec![
                     "rpc.discover",
                     "engine.exec",
                     "engine.batch",
@@ -5302,9 +6041,19 @@ impl EngineHost {
                     "engine.audio_set_switch",
                     "engine.audio_set_state",
                     "engine.audio_bus_set",
-                    "engine.audio_bounce_wav"
-                ]
-            })),
+                    "engine.audio_bounce_wav",
+                ];
+                methods.extend_from_slice(crate::rpc::PHASE3_RPC_METHODS);
+                let orpc = crate::rpc::openrpc_document();
+                Ok(serde_json::json!({
+                    "protocol": "codeclaw-jsonrpc-2.0",
+                    "version": 1,
+                    "openrpc": orpc["openrpc"],
+                    "info": orpc["info"],
+                    "methods": methods,
+                    "openrpc_methods": orpc["methods"],
+                }))
+            }
             "engine.physics_stats" => {
                 self.flush_pending_gpu_state(device, queue);
                 let stats = self.mpm.readback_stats(device, queue);
@@ -5760,6 +6509,8 @@ impl EngineHost {
                 let eff_cam = self.effective_camera();
                 let eff_settings = self.effective_render_settings();
                 self.sync_scene_lighting(&eff_settings);
+                let (v_w, v_h) = self.renderer.virtual_size();
+                self.sync_ui_overlay_to_renderer(&eff_cam, v_w * sc, v_h * sc);
                 let export_res = self.renderer.export_frame_png(
                     device,
                     queue,
@@ -6328,22 +7079,25 @@ impl EngineHost {
                         name: entity_name.clone(),
                         tags: vec!["sprite".into(), "destructible".into()],
                         transform: tr,
-                        destructible_voxel: Some(dv),
                         ..Default::default()
                     }
+                    .with_comp("destructible_voxel", &dv)
                 } else {
                     EntityBlueprint {
                         name: entity_name.clone(),
                         tags: vec!["sprite".into(), "extrude".into()],
                         transform: tr,
-                        sprite_extrude: Some(comp),
-                        material: Some(PixelMaterialComp {
+                        ..Default::default()
+                    }
+                    .with_comp("sprite_extrude", &comp)
+                    .with_comp(
+                        "material",
+                        &PixelMaterialComp {
                             color: [255, 255, 255],
                             outline_group_id: req.outline_group_id.unwrap_or(1),
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    }
+                        },
+                    )
                 };
                 let receipt = self
                     .execute_command(
@@ -6696,7 +7450,9 @@ impl EngineHost {
                 )
                 .map_err(|e| (-32000, e))
             }
-            _ => Err((-32601, format!("Method '{method}' not found"))),
+            _ => self
+                .handle_rpc_extension(device, queue, method, params)
+                .unwrap_or_else(|| Err((-32601, format!("Method '{method}' not found")))),
         }
     }
 }
@@ -6953,6 +7709,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -6961,6 +7718,7 @@ mod tests {
             300,
             None,
         );
+        host.install_test_samples();
 
         let disc = host
             .handle_rpc(&gpu.device, &gpu.queue, "rpc.discover", serde_json::Value::Null)
@@ -7017,6 +7775,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -7025,6 +7784,7 @@ mod tests {
             300,
             None,
         );
+        host.install_test_samples();
 
         let server = match IpcServer::start("test-studio", "Floating Island", Arc::new(|| {}), false) {
             Ok(s) => s,
@@ -7109,6 +7869,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -7117,6 +7878,7 @@ mod tests {
             200,
             None,
         );
+        host.install_test_samples();
 
         host.handle_rpc(
             &gpu.device,
@@ -7211,14 +7973,16 @@ mod tests {
 
     #[test]
     fn gpu_instancing_exact_entity_pick_and_zero_rebake_transform_active() {
-        use engine_ecs::components::{PixelMaterialComp, ProceduralSdfComp, Transform};
+        use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
         use engine_splat::sdf::{CsgOp, SdfShape};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -7228,6 +7992,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
 
         // Build a scene with 2 standalone spheres sharing the EXACT SAME procedural SDF & outline_group_id=1
         // so only exact 64-bit GPU EntityId picking can distinguish them!
@@ -7250,26 +8015,18 @@ mod tests {
             outline_group_id: 1, // Deliberately identical kind_id!
             ..Default::default()
         };
-        let id_left = world.spawn_blueprint(EntityBlueprint {
-            name: "LeftSphere".into(),
-            transform: Transform {
+        let id_left = world.spawn_blueprint(EntityBlueprint { name: "LeftSphere".into(),
+transform: Transform {
                 pos: [-1.4, 0.0, 0.0],
                 ..Default::default()
             },
-            sdf: Some(sdf.clone()),
-            material: Some(mat.clone()),
-            ..Default::default()
-        });
-        let id_right = world.spawn_blueprint(EntityBlueprint {
-            name: "RightSphere".into(),
-            transform: Transform {
+..Default::default() }.with_comp("sdf", &(sdf.clone())).with_comp("material", &(mat.clone())));
+        let id_right = world.spawn_blueprint(EntityBlueprint { name: "RightSphere".into(),
+transform: Transform {
                 pos: [1.4, 0.0, 0.0],
                 ..Default::default()
             },
-            sdf: Some(sdf),
-            material: Some(mat),
-            ..Default::default()
-        });
+..Default::default() }.with_comp("sdf", &(sdf)).with_comp("material", &(mat)));
         let doc = SceneDoc::from_world(&world);
         host.execute_command(
             &gpu.device,
@@ -7446,16 +8203,16 @@ mod tests {
     #[test]
     fn gpu_instancing_edge_cases_inactive_csg_small_scale_normals_and_batch_rollback() {
         use engine_core::render_settings::{AnimMode, FootprintShape};
-        use engine_ecs::components::{
-            CsgGroupComp, PixelMaterialComp, ProceduralSdfComp, SplatAssetRefComp, Transform,
-        };
+        use engine_ecs::components::{CsgGroupComp, SplatAssetRefComp, Transform};
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
         use engine_splat::sdf::{CsgOp, SdfShape};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -7465,6 +8222,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         host.state.camera.target = Vec3::ZERO;
         host.state.camera.yaw = 0.0;
         host.state.camera.pitch = 0.0;
@@ -7500,16 +8258,12 @@ mod tests {
             default_res: 0.14,
             ..Default::default()
         });
-        let group_id = world.spawn_blueprint(EntityBlueprint {
-            name: "HiddenGroup".into(),
-            active: false,
-            csg_group: Some(CsgGroupComp { resolution: None }),
-            ..Default::default()
-        });
-        let _child_id = world.spawn_blueprint(EntityBlueprint {
-            name: "GroupBall".into(),
-            parent: Some(group_id),
-            sdf: Some(ProceduralSdfComp {
+        let group_id = world.spawn_blueprint(EntityBlueprint { name: "HiddenGroup".into(),
+active: false,
+..Default::default() }.with_comp("csg_group", &(CsgGroupComp { resolution: None })));
+        let _child_id = world.spawn_blueprint(EntityBlueprint { name: "GroupBall".into(),
+parent: Some(group_id),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.7 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -7517,14 +8271,11 @@ mod tests {
                 splat_scale: 1.0,
                 anisotropy: 0.25,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp {
+            })).with_comp("material", &(PixelMaterialComp {
                 color: [90, 210, 140],
                 outline_group_id: 3,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -7660,20 +8411,17 @@ mod tests {
             vec![big_local],
         );
         let mut w2 = GameWorld::new(SceneMeta::default());
-        let ext_id = w2.spawn_blueprint(EntityBlueprint {
-            name: "TinyScaledExt".into(),
-            transform: Transform {
+        let ext_id = w2.spawn_blueprint(EntityBlueprint { name: "TinyScaledExt".into(),
+transform: Transform {
                 pos: [0.0, 0.0, 0.0],
                 rot_deg: [0.0; 3],
                 scale: [-0.02, 0.02, 0.02], // Tiny uniform scale + X reflection
             },
-            splat_asset: Some(SplatAssetRefComp {
+..Default::default() }.with_comp("splat_asset", &(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://tiny_scale.splat".into()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -7710,15 +8458,12 @@ mod tests {
             CommandSource::Cli,
             EngineCommand::PatchEntity {
                 id: ext_id,
-                patch: EntityPatch {
-                    material: Some(Some(PixelMaterialComp {
+                patch: EntityPatch::default().with_set("material", &(PixelMaterialComp {
                         color: [10, 240, 20],
                         outline_group_id: 9,
                         tint_override: true,
                         ..Default::default()
                     })),
-                    ..Default::default()
-                },
             },
             None,
         )
@@ -7754,6 +8499,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -7763,9 +8509,21 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         // Initial construction runs AssetSyncStage ONCE (zero double-bake!)
         assert_eq!(host.schedule.metrics.asset_sync_runs, 1);
         assert_eq!(host.schedule.metrics.instance_sync_runs, 0);
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "floating_island".into(),
+            },
+            None,
+        )
+        .unwrap();
 
         // Standalone entity Transform + Active edits run InstanceSyncStage ONLY (0 AssetSyncStage runs, 0 CPU bakes!)
         let root_id = host.state.world.entity_ids()[0];
@@ -7866,15 +8624,15 @@ mod tests {
     #[test]
     fn stage_c_external_ply_splat_asset_with_mpm_elastic_falls_30_frames() {
         use engine_core::render_settings::{AnimMode, FootprintShape};
-        use engine_ecs::components::{
-            MpmBodyComp, MpmMaterialKind, PixelMaterialComp, SplatAssetRefComp, Transform,
-        };
+        use engine_ecs::components::{MpmBodyComp, MpmMaterialKind, SplatAssetRefComp, Transform};
         use engine_ecs::world::{EntityBlueprint, SceneMeta};
+        use engine_splat::PixelMaterialComp;
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -7884,6 +8642,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
 
         // Construct a synthetic external .ply-style 3x3x3 Gaussian cluster (27 splats)
         let mut cluster = Vec::new();
@@ -7919,29 +8678,24 @@ mod tests {
             default_res: 0.12,
             ..Default::default()
         });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "ImportedPlyElastic".into(),
-            transform: Transform {
+        world.spawn_blueprint(EntityBlueprint { name: "ImportedPlyElastic".into(),
+transform: Transform {
                 pos: [0.0, 2.2, 0.0],
                 ..Default::default()
             },
-            splat_asset: Some(SplatAssetRefComp {
+..Default::default() }.with_comp("splat_asset", &(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://imported_jelly.ply".into()),
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp {
+            })).with_comp("material", &(PixelMaterialComp {
                 color: [240, 90, 130],
                 outline_group_id: 4,
                 ..Default::default()
-            }),
-            mpm_body: Some(MpmBodyComp {
+            })).with_comp("mpm_body", &(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
                 youngs_modulus: 600.0,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         host.execute_command(
             &gpu.device,
@@ -7991,6 +8745,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -8000,6 +8755,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
 
         // Large off-origin external splat asset spanning local [-5, 5]^3, placed at [4, 3, 0]
         let make_pt = |p: Vec3| {
@@ -8029,19 +8785,16 @@ mod tests {
             name: "ExactBoundsTest".into(),
             ..Default::default()
         });
-        let ext_id = world.spawn_blueprint(EntityBlueprint {
-            name: "LargeProp".into(),
-            transform: Transform {
+        let ext_id = world.spawn_blueprint(EntityBlueprint { name: "LargeProp".into(),
+transform: Transform {
                 pos: [4.0, 3.0, 0.0],
                 ..Default::default()
             },
-            splat_asset: Some(SplatAssetRefComp {
+..Default::default() }.with_comp("splat_asset", &(SplatAssetRefComp {
                 asset: aid,
                 source_uri: Some("virtual://large_ext_prop.ply".into()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         host.execute_command(
             &gpu.device,
@@ -8115,6 +8868,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -8124,6 +8878,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -8226,21 +8981,18 @@ mod tests {
             CommandSource::Ui,
             EngineCommand::PatchEntity {
                 id: light_id,
-                patch: EntityPatch {
-                    transform: Some(Transform {
+                patch: EntityPatch { transform: Some(Transform {
                         pos: [2.8, 3.6, 2.2],
                         rot_deg: [-60.0, -30.0, 0.0],
                         scale: [1.0; 3],
                     }),
-                    directional_light: Some(Some(DirectionalLightComp {
+..Default::default() }.with_set("directional_light", &(DirectionalLightComp {
                         color: [1.0, 0.72, 0.45],
                         intensity: 1.15,
                         ambient: 0.25,
                         enabled: true,
                         ..Default::default()
                     })),
-                    ..Default::default()
-                },
             },
             None,
         )
@@ -8284,21 +9036,18 @@ mod tests {
             },
             ..Default::default()
         });
-        let _top_cam = w_cam.spawn_blueprint(EntityBlueprint {
-            name: "TopDownCam".into(),
-            parent: Some(rig),
-            transform: Transform {
+        let _top_cam = w_cam.spawn_blueprint(EntityBlueprint { name: "TopDownCam".into(),
+parent: Some(rig),
+transform: Transform {
                 pos: [0.5, 1.0, 0.0],
                 rot_deg: [-90.0, 45.0, 0.0],
                 scale: [1.0; 3],
             },
-            camera: Some(CameraComp {
+..Default::default() }.with_comp("camera", &(CameraComp {
                 focus_distance: 10.0,
                 is_primary: true,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         let expected_eye = Vec3::new(2.0, 7.0, -2.0);
         let (resolved_cam, _) = resolve_primary_camera(&w_cam, &host.state.camera).unwrap();
         assert!(
@@ -8324,21 +9073,18 @@ mod tests {
             },
             ..Default::default()
         });
-        let _nu_cam = w_nu.spawn_blueprint(EntityBlueprint {
-            name: "ChildCam".into(),
-            parent: Some(nu_rig),
-            transform: Transform {
+        let _nu_cam = w_nu.spawn_blueprint(EntityBlueprint { name: "ChildCam".into(),
+parent: Some(nu_rig),
+transform: Transform {
                 pos: [0.5, 2.0, 0.0],
                 rot_deg: [-90.0, 45.0, 0.0],
                 scale: [1.0; 3],
             },
-            camera: Some(CameraComp {
+..Default::default() }.with_comp("camera", &(CameraComp {
                 focus_distance: 8.0,
                 is_primary: true,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         let expected_nu_eye = Vec3::new(2.0, 6.0, -2.0);
         let (resolved_nu, _) = resolve_primary_camera(&w_nu, &host.state.camera).unwrap();
         assert!(resolved_nu.yaw.is_finite() && resolved_nu.pitch.is_finite());
@@ -8347,15 +9093,13 @@ mod tests {
 
     #[test]
     fn phase3_luau_gas_ability_mpm_impulse_schedule_and_stop_rollback() {
-        use engine_ecs::components::{
-            AbilitySystemComp, MpmBodyComp, MpmMaterialKind, PixelMaterialComp, ProceduralSdfComp,
-            Transform,
-        };
+        use engine_ecs::components::{MpmBodyComp, MpmMaterialKind, Transform};
         use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
         use engine_gas::{
-            AbilityDef, DurationPolicy, GameplayEffectDef, GameplayEffectModifier, GameplayTag,
-            ModifierMagnitude, ModifierOp,
+            AbilityDef, AbilitySystemComp, DurationPolicy, GameplayEffectDef,
+            GameplayEffectModifier, GameplayTag, ModifierMagnitude, ModifierOp,
         };
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
         use engine_splat::sdf::SdfShape;
 
         let Ok(gpu) = engine_gpu::context::GpuContext::new_headless() else {
@@ -8369,6 +9113,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
 
         // Register a Luau coroutine GAS ability that waits 0.1s, commits cost+CD, fires an MPM shockwave, and damages nearby targets
         host.scripts.register_inline_module(
@@ -8427,39 +9172,28 @@ mod tests {
             }),
             ..Default::default()
         });
-        let hero = w.spawn_blueprint(EntityBlueprint {
-            name: "Hero".into(),
-            transform: Transform {
+        let hero = w.spawn_blueprint(EntityBlueprint { name: "Hero".into(),
+transform: Transform {
                 pos: [0.0, 0.8, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.35 },
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ability_system: Some(hero_asc),
-            ..Default::default()
-        });
-        let jelly = w.spawn_blueprint(EntityBlueprint {
-            name: "JellyTarget".into(),
-            transform: Transform {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("ability_system", &(hero_asc)));
+        let jelly = w.spawn_blueprint(EntityBlueprint { name: "JellyTarget".into(),
+transform: Transform {
                 pos: [1.0, 0.8, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.38 },
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            mpm_body: Some(MpmBodyComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("mpm_body", &(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
                 fill_interior: true,
                 ..Default::default()
-            }),
-            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
-            ..Default::default()
-        });
+            })).with_comp("ability_system", &(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0))));
 
         host.execute_command(
             &gpu.device,
@@ -8559,11 +9293,10 @@ mod tests {
 
     #[test]
     fn phase3_rpc_error_propagation_parent_child_script_sync_and_input_key_activation() {
-        use engine_ecs::components::{
-            AbilitySystemComp, PixelMaterialComp, ProceduralSdfComp, ScriptComp, Transform,
-        };
+        use engine_ecs::components::{ScriptComp, Transform};
         use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
-        use engine_gas::AbilityDef;
+        use engine_gas::{AbilityDef, AbilitySystemComp};
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
         use engine_splat::sdf::SdfShape;
         use std::collections::BTreeMap;
 
@@ -8578,6 +9311,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
 
         host.scripts.register_inline_module(
             "behaviors/move_parent",
@@ -8612,34 +9346,26 @@ mod tests {
             input_key: Some("1".into()),
             ..Default::default()
         });
-        let parent = w.spawn_blueprint(EntityBlueprint {
-            name: "RigRoot".into(),
-            transform: Transform {
+        let parent = w.spawn_blueprint(EntityBlueprint { name: "RigRoot".into(),
+transform: Transform {
                 pos: [0.0, 0.0, 0.0],
                 ..Default::default()
             },
-            ability_system: Some(asc),
-            script: Some(ScriptComp {
+..Default::default() }.with_comp("ability_system", &(asc)).with_comp("script", &(ScriptComp {
                 script_path: "behaviors/move_parent".into(),
                 enabled: true,
                 params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
-        let child = w.spawn_blueprint(EntityBlueprint {
-            name: "ChildOrb".into(),
-            parent: Some(parent),
-            transform: Transform {
+            })));
+        let child = w.spawn_blueprint(EntityBlueprint { name: "ChildOrb".into(),
+parent: Some(parent),
+transform: Transform {
                 pos: [0.5, 0.0, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.3 },
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
+            })).with_comp("material", &(PixelMaterialComp::default())));
 
         host.execute_command(
             &gpu.device,
@@ -8744,6 +9470,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         // Point scripts_root to workspace `scripts/` directory so real on-disk `.luau` files execute!
         let ws_scripts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -8891,13 +9618,10 @@ mod tests {
             CommandSource::Cli,
             EngineCommand::PatchEntity {
                 id: sun_id,
-                patch: engine_ecs::world::EntityPatch {
-                    directional_light: Some(Some(DirectionalLightComp {
+                patch: engine_ecs::world::EntityPatch::default().with_set("directional_light", &(DirectionalLightComp {
                         intensity: 1.35,
                         ..Default::default()
                     })),
-                    ..Default::default()
-                },
             },
             None,
         )
@@ -9042,6 +9766,7 @@ mod tests {
             600,
             None,
         );
+        host.install_test_samples();
         let ws_scripts = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -9214,17 +9939,17 @@ mod tests {
     #[test]
     fn phase2_pbr_material_zero_rebake_and_all_shading_models_render() {
         use engine_core::render_settings::FootprintShape;
-        use engine_ecs::components::{
-            MaterialComp, MaterialPaletteMode, ProceduralSdfComp, ShadingModel, Transform,
-        };
+        use engine_ecs::components::Transform;
         use engine_ecs::world::{EntityBlueprint, EntityPatch, SceneMeta};
         use engine_gpu::context::GpuContext;
+        use engine_splat::{MaterialComp, MaterialPaletteMode, ProceduralSdfComp, ShadingModel};
         use engine_splat::sdf::{CsgOp, SdfShape};
 
         let gpu = match GpuContext::new_headless() {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -9234,29 +9959,26 @@ mod tests {
             200,
             None,
         );
+        host.install_test_samples();
 
         let mut doc_world = GameWorld::new(SceneMeta {
             name: "PbrZeroRebakeTest".into(),
             default_res: 0.14,
             ..Default::default()
         });
-        let sphere_id = doc_world.spawn_blueprint(EntityBlueprint {
-            name: "PbrSphere".into(),
-            transform: Transform::default(),
-            sdf: Some(ProceduralSdfComp {
+        let sphere_id = doc_world.spawn_blueprint(EntityBlueprint { name: "PbrSphere".into(),
+transform: Transform::default(),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.9 },
                 op: CsgOp::Union,
                 ..Default::default()
-            }),
-            material: Some(MaterialComp {
+            })).with_comp("material", &(MaterialComp {
                 color: [220, 140, 80],
                 metallic: 0.1,
                 roughness: 0.6,
                 outline_group_id: 7,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         let doc = SceneDoc::from_world(&doc_world);
         host.execute_command(
             &gpu.device,
@@ -9300,10 +10022,7 @@ mod tests {
                 CommandSource::Ui,
                 EngineCommand::PatchEntity {
                     id: sphere_id,
-                    patch: EntityPatch {
-                        material: Some(Some(new_mat)),
-                        ..Default::default()
-                    },
+                    patch: EntityPatch::default().with_set("material", &(new_mat)),
                 },
                 Some("pbr_test"),
             )
@@ -9354,6 +10073,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let scene_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -9374,6 +10094,7 @@ mod tests {
             300,
             Some(&scene_path),
         );
+        host.install_test_samples();
         assert_eq!(host.state.world.entity_count(), 15);
         assert_eq!(host.mpm.cloth_sheet_count(), 1);
         assert!(host.mpm.particle_count() > 300);
@@ -9481,6 +10202,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         // ── Part 1: Articulated Multi-Part Puppet + Continuous GPU-Skinned Sculpture (Non-MPM, ZERO rebake!) ──
         let mut world = GameWorld::new(SceneMeta {
@@ -9537,25 +10259,20 @@ mod tests {
             }],
         };
 
-        let rig_id = world.spawn_blueprint(EntityBlueprint {
-            name: "KnightRig".into(),
-            skeleton: Some(SkeletonComp {
+        let rig_id = world.spawn_blueprint(EntityBlueprint { name: "KnightRig".into(),
+..Default::default() }.with_comp("skeleton", &(SkeletonComp {
                 rig: knight_rig,
                 skinned: false,
                 ..Default::default()
-            }),
-            anim_player: Some(AnimPlayerComp {
+            })).with_comp("anim_player", &(AnimPlayerComp {
                 quantize_fps: None,
                 clips: vec![swing_clip],
                 default_clip: Some("Swing".into()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let arm_id = world.spawn_blueprint(EntityBlueprint {
-            name: "ArmMesh".into(),
-            parent: Some(rig_id),
-            sdf: Some(ProceduralSdfComp {
+            })));
+        let arm_id = world.spawn_blueprint(EntityBlueprint { name: "ArmMesh".into(),
+parent: Some(rig_id),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Box {
                     half_extents: [0.12, 0.25, 0.12],
                 },
@@ -9565,14 +10282,10 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.1,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
-        let hammer_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Hammer".into(),
-            parent: Some(rig_id),
-            sdf: Some(ProceduralSdfComp {
+            })).with_comp("material", &(PixelMaterialComp::default())));
+        let hammer_id = world.spawn_blueprint(EntityBlueprint { name: "Hammer".into(),
+parent: Some(rig_id),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.18 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -9580,15 +10293,11 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.1,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            bone_socket: Some(BoneSocketComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("bone_socket", &(BoneSocketComp {
                 skeleton_entity: Some(rig_id.0),
                 socket_name: "WeaponSocket".into(),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         // Continuous GPU-Skinned Tentacle/Slime sculpture
         let slime_rig = SkeletonRig {
@@ -9642,13 +10351,12 @@ mod tests {
             }],
             notifies: vec![],
         };
-        let _slime_id = world.spawn_blueprint(EntityBlueprint {
-            name: "SkinnedSlime".into(),
-            transform: Transform {
+        let _slime_id = world.spawn_blueprint(EntityBlueprint { name: "SkinnedSlime".into(),
+transform: Transform {
                 pos: [-1.2, 0.5, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Capsule {
                     half_height: 0.35,
                     radius: 0.22,
@@ -9659,21 +10367,16 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.1,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            skeleton: Some(SkeletonComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("skeleton", &(SkeletonComp {
                 rig: slime_rig,
                 skinned: true,
                 ..Default::default()
-            }),
-            anim_player: Some(AnimPlayerComp {
+            })).with_comp("anim_player", &(AnimPlayerComp {
                 quantize_fps: None,
                 clips: vec![bend_clip],
                 default_clip: Some("Bend".into()),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -9683,6 +10386,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -9780,13 +10484,12 @@ mod tests {
         );
 
         // ── Part 2: Animated Hammer kinematic collider colliding with MPM Elastic Jelly ──
-        world.spawn_blueprint(EntityBlueprint {
-            name: "TargetJelly".into(),
-            transform: Transform {
+        world.spawn_blueprint(EntityBlueprint { name: "TargetJelly".into(),
+transform: Transform {
                 pos: [0.35, 0.75, 0.35],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Box {
                     half_extents: [0.3, 0.3, 0.3],
                 },
@@ -9796,14 +10499,10 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.1,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            mpm_body: Some(MpmBodyComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("mpm_body", &(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -9858,6 +10557,7 @@ mod tests {
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut world = GameWorld::new(SceneMeta {
             name: "AnimPhase2Regressions".into(),
@@ -9923,34 +10623,28 @@ mod tests {
         };
 
         // Puppet A at x = -2.0 with nested non-driven holder -> deep ancestor BoneSocketComp (skeleton_entity = None)
-        let rig_a = world.spawn_blueprint(EntityBlueprint {
-            name: "KnightA".into(),
-            transform: Transform {
+        let rig_a = world.spawn_blueprint(EntityBlueprint { name: "KnightA".into(),
+transform: Transform {
                 pos: [-2.0, 0.0, 0.0],
                 ..Default::default()
             },
-            skeleton: Some(SkeletonComp {
+..Default::default() }.with_comp("skeleton", &(SkeletonComp {
                 rig: make_rig("RigA"),
                 skinned: false,
                 ..Default::default()
-            }),
-            anim_player: Some(AnimPlayerComp {
+            })).with_comp("anim_player", &(AnimPlayerComp {
                 quantize_fps: None,
                 clips: vec![notify_clip.clone()],
                 default_clip: Some("Swing".into()),
                 ..Default::default()
-            }),
-            script: Some(ScriptComp {
+            })).with_comp("script", &(ScriptComp {
                 script_path: "test/anim_notify_listener".into(),
                 enabled: true,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let arm_a = world.spawn_blueprint(EntityBlueprint {
-            name: "RightArm".into(),
-            parent: Some(rig_a),
-            sdf: Some(ProceduralSdfComp {
+            })));
+        let arm_a = world.spawn_blueprint(EntityBlueprint { name: "RightArm".into(),
+parent: Some(rig_a),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.15 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -9958,10 +10652,7 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.0,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
+            })).with_comp("material", &(PixelMaterialComp::default())));
         let holder_a = world.spawn_blueprint(EntityBlueprint {
             name: "NonDrivenHolder".into(),
             parent: Some(arm_a),
@@ -9971,10 +10662,9 @@ mod tests {
             },
             ..Default::default()
         });
-        let weapon_a = world.spawn_blueprint(EntityBlueprint {
-            name: "DeepWeapon".into(),
-            parent: Some(holder_a), // 2 hops below rig_a, under a non-driven holder!
-            sdf: Some(ProceduralSdfComp {
+        let weapon_a = world.spawn_blueprint(EntityBlueprint { name: "DeepWeapon".into(),
+parent: Some(holder_a),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.12 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -9982,34 +10672,26 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.0,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            bone_socket: Some(BoneSocketComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("bone_socket", &(BoneSocketComp {
                 skeleton_entity: None, // Must walk ancestor chain to rig_a!
                 socket_name: "HandSocket".into(),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         // Puppet B at x = +3.0 sharing the exact same child name "RightArm"!
-        let rig_b = world.spawn_blueprint(EntityBlueprint {
-            name: "KnightB".into(),
-            transform: Transform {
+        let rig_b = world.spawn_blueprint(EntityBlueprint { name: "KnightB".into(),
+transform: Transform {
                 pos: [3.0, 0.0, 0.0],
                 ..Default::default()
             },
-            skeleton: Some(SkeletonComp {
+..Default::default() }.with_comp("skeleton", &(SkeletonComp {
                 rig: make_rig("RigB"),
                 skinned: false,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
-        let arm_b = world.spawn_blueprint(EntityBlueprint {
-            name: "RightArm".into(),
-            parent: Some(rig_b),
-            sdf: Some(ProceduralSdfComp {
+            })));
+        let arm_b = world.spawn_blueprint(EntityBlueprint { name: "RightArm".into(),
+parent: Some(rig_b),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.15 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -10017,10 +10699,7 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.0,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
+            })).with_comp("material", &(PixelMaterialComp::default())));
 
         // Continuous GPU-skinned blob for spawn-rebind test
         let blob_rig = SkeletonRig {
@@ -10035,9 +10714,8 @@ mod tests {
                 WeightZone { bone_name: "B1".into(), p0: [0.0, 0.1, 0.0], p1: [0.0, 0.3, 0.0], radius: 0.3, falloff: 0.25, weight: 1.0 },
             ],
         };
-        let blob_id = world.spawn_blueprint(EntityBlueprint {
-            name: "SkinnedBlob".into(),
-            sdf: Some(ProceduralSdfComp {
+        let blob_id = world.spawn_blueprint(EntityBlueprint { name: "SkinnedBlob".into(),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.22 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -10045,15 +10723,11 @@ mod tests {
                 splat_scale: 0.9,
                 anisotropy: 0.0,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            skeleton: Some(SkeletonComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("skeleton", &(SkeletonComp {
                 rig: blob_rig,
                 skinned: true,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -10063,6 +10737,7 @@ mod tests {
             240,
             None,
         );
+        host.install_test_samples();
         host.scripts.register_inline_module(
             "test/anim_notify_listener",
             r#"
@@ -10163,7 +10838,14 @@ return M
             "Edit-mode scrub must NEVER mutate authoritative state.world Transforms!"
         );
         assert!(
-            !host.state.world.export_blueprint(rig_a).unwrap().anim_player.unwrap().runtime_initialized,
+            !host
+                .state
+                .world
+                .export_blueprint(rig_a)
+                .unwrap()
+                .get_comp::<AnimPlayerComp>("anim_player")
+                .unwrap()
+                .runtime_initialized,
             "Edit-mode scrub must NEVER mutate authoritative state.world AnimPlayerComp!"
         );
         assert_ne!(
@@ -10246,6 +10928,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut world = GameWorld::new(SceneMeta {
             name: "AnimPhase3GasTest".into(),
@@ -10302,9 +10985,8 @@ return M
             ..Default::default()
         });
 
-        let knight_id = world.spawn_blueprint(EntityBlueprint {
-            name: "SlamKnight".into(),
-            sdf: Some(ProceduralSdfComp {
+        let knight_id = world.spawn_blueprint(EntityBlueprint { name: "SlamKnight".into(),
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.3 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
@@ -10312,10 +10994,7 @@ return M
                 splat_scale: 0.9,
                 anisotropy: 0.0,
                 jitter: 0.0,
-            }),
-            material: Some(PixelMaterialComp::default()),
-            ability_system: Some(asc),
-            skeleton: Some(SkeletonComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("ability_system", &(asc)).with_comp("skeleton", &(SkeletonComp {
                 rig,
                 ik_targets: vec![TwoBoneIkTarget {
                     name: "RightHandIK".into(),
@@ -10328,8 +11007,7 @@ return M
                     enabled: false,
                 }],
                 ..Default::default()
-            }),
-            anim_player: Some(AnimPlayerComp {
+            })).with_comp("anim_player", &(AnimPlayerComp {
                 quantize_fps: Some(12.0),
                 clips: vec![idle, slam],
                 state_machine: Some(AnimStateMachine {
@@ -10355,16 +11033,11 @@ return M
                     )]),
                 }),
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
 
-        let dummy_id = world.spawn_blueprint(EntityBlueprint {
-            name: "Dummy".into(),
-            transform: Transform { pos: [1.0, 0.0, 0.0], ..Default::default() },
-            ability_system: Some(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0)),
-            ..Default::default()
-        });
+        let dummy_id = world.spawn_blueprint(EntityBlueprint { name: "Dummy".into(),
+transform: Transform { pos: [1.0, 0.0, 0.0], ..Default::default() },
+..Default::default() }.with_comp("ability_system", &(AbilitySystemComp::combat_starter(100.0, 0.0, 0.0))));
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -10374,6 +11047,7 @@ return M
             240,
             None,
         );
+        host.install_test_samples();
         host.scripts.register_inline_module(
             "abilities/test_anim_slam",
             r#"
@@ -10613,6 +11287,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -10621,6 +11296,7 @@ return M
             192,
             None,
         );
+        host.install_test_samples();
         // Point script loader at workspace `scripts/` so `abilities/anim_slam.luau` loads cleanly
         let scripts_root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -10812,6 +11488,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut tc = TerrainComp::new(TerrainGenConfig {
             grid_x: 32,
@@ -10830,11 +11507,8 @@ return M
             default_res: 0.14,
             ..Default::default()
         });
-        let tid = world.spawn_blueprint(EntityBlueprint {
-            name: "MainTerrain".into(),
-            terrain: Some(tc),
-            ..Default::default()
-        });
+        let tid = world.spawn_blueprint(EntityBlueprint { name: "MainTerrain".into(),
+..Default::default() }.with_comp("terrain", &(tc)));
         world.rebuild_children_and_transforms();
 
         let mut host = EngineHost::new(
@@ -10845,6 +11519,7 @@ return M
             120,
             None,
         );
+        host.install_test_samples();
         host.state.world = world;
         host.state.dirty.full_asset_rebuild = true;
         host.run_sync_schedule(&gpu.device, &gpu.queue, None)
@@ -10916,12 +11591,12 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         // 1. Non-MPM `sync_instances_fast` must preserve TerrainComp `MAT_EXT_OVERRIDE_META == 0`
         let mut world_static = GameWorld::new(SceneMeta::default());
-        let st_tid = world_static.spawn_blueprint(EntityBlueprint {
-            name: "FastSyncTerrain".into(),
-            terrain: Some(TerrainComp::new(TerrainGenConfig {
+        let st_tid = world_static.spawn_blueprint(EntityBlueprint { name: "FastSyncTerrain".into(),
+..Default::default() }.with_comp("terrain", &(TerrainComp::new(TerrainGenConfig {
                 grid_x: 17,
                 grid_z: 17,
                 chunk_size: 16,
@@ -10929,10 +11604,7 @@ return M
                 amplitude: 0.2,
                 terrace_steps: None,
                 ..Default::default()
-            })),
-            material: Some(PixelMaterialComp::default()),
-            ..Default::default()
-        });
+            }))).with_comp("material", &(PixelMaterialComp::default())));
         world_static.rebuild_children_and_transforms();
 
         let mut host = EngineHost::new(
@@ -10943,6 +11615,7 @@ return M
             96,
             None,
         );
+        host.install_test_samples();
         host.state.world = world_static;
         host.state.dirty.full_asset_rebuild = true;
         host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
@@ -10981,28 +11654,20 @@ return M
             ..Default::default()
         });
         tc.scatter_rules.clear();
-        world_mpm.spawn_blueprint(EntityBlueprint {
-            name: "FlatValley".into(),
-            terrain: Some(tc),
-            ..Default::default()
-        });
-        world_mpm.spawn_blueprint(EntityBlueprint {
-            name: "DropBall".into(),
-            transform: Transform {
+        world_mpm.spawn_blueprint(EntityBlueprint { name: "FlatValley".into(),
+..Default::default() }.with_comp("terrain", &(tc)));
+        world_mpm.spawn_blueprint(EntityBlueprint { name: "DropBall".into(),
+transform: Transform {
                 pos: [0.0, 1.5, 0.0],
                 ..Default::default()
             },
-            sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.3 },
                 ..Default::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            mpm_body: Some(MpmBodyComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("mpm_body", &(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
                 ..Default::default()
-            }),
-            ..Default::default()
-        });
+            })));
         world_mpm.rebuild_children_and_transforms();
 
         host.state.world = world_mpm;
@@ -11030,19 +11695,15 @@ return M
 
         // Spawn a transient Play overlay entity, sync overlay, then stamp a 2nd crater while PAUSED (0 ticks!)
         if let Some(ref mut pw) = host.play_world {
-            pw.spawn_blueprint(EntityBlueprint {
-                name: "VfxSpark".into(),
-                transform: Transform {
+            pw.spawn_blueprint(EntityBlueprint { name: "VfxSpark".into(),
+transform: Transform {
                     pos: [1.0, 1.0, 0.0],
                     ..Default::default()
                 },
-                sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                     shape: SdfShape::Sphere { radius: 0.15 },
                     ..Default::default()
-                }),
-                material: Some(PixelMaterialComp::default()),
-                ..Default::default()
-            });
+                })).with_comp("material", &(PixelMaterialComp::default())));
             pw.rebuild_children_and_transforms();
         }
         let pw_clone = host.play_world.take().unwrap();
@@ -11100,11 +11761,11 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut world = GameWorld::new(SceneMeta::default());
-        let tid = world.spawn_blueprint(EntityBlueprint {
-            name: "PlayTerrain".into(),
-            terrain: Some(TerrainComp::new(TerrainGenConfig {
+        let tid = world.spawn_blueprint(EntityBlueprint { name: "PlayTerrain".into(),
+..Default::default() }.with_comp("terrain", &(TerrainComp::new(TerrainGenConfig {
                 grid_x: 17,
                 grid_z: 17,
                 chunk_size: 16,
@@ -11113,18 +11774,13 @@ return M
                 terrace_steps: None,
                 water_level: None,
                 ..Default::default()
-            })),
-            ..Default::default()
-        });
-        world.spawn_blueprint(EntityBlueprint {
-            name: "SlamActor".into(),
-            script: Some(ScriptComp {
+            }))));
+        world.spawn_blueprint(EntityBlueprint { name: "SlamActor".into(),
+..Default::default() }.with_comp("script", &(ScriptComp {
                 script_path: "inline/phase3_crater".into(),
                 enabled: true,
                 params: BTreeMap::new(),
-            }),
-            ..Default::default()
-        });
+            })));
         world.rebuild_children_and_transforms();
 
         let mut host = EngineHost::new(
@@ -11135,6 +11791,7 @@ return M
             96,
             None,
         );
+        host.install_test_samples();
         host.state.world = world;
         host.state.dirty.full_asset_rebuild = true;
         host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
@@ -11257,6 +11914,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
 
         let mut host = EngineHost::new(
             &gpu.device,
@@ -11266,6 +11924,7 @@ return M
             120,
             None,
         );
+        host.install_test_samples();
         // Resolve scripts root robustly whether test cwd is workspace root or crate dir
         let workspace_scripts = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
@@ -11478,6 +12137,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
 
         // 1. Compile deterministic PCG Living Valley recipe into Edit world
         let recipe = engine_pcg::PcgWorldRecipe::living_valley_default();
@@ -11724,6 +12384,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
 
         let recipe = engine_pcg::PcgWorldRecipe::living_valley_default();
         host.execute_command(
@@ -11740,27 +12401,22 @@ return M
         .expect("pcg compile world");
 
         // Add an MPM dynamic elastic sphere high above the valley so MPM solver is active
-        let ball_bp = EntityBlueprint {
-            name: "TestMpmSphere".into(),
-            transform: Transform {
+        let ball_bp = EntityBlueprint { name: "TestMpmSphere".into(),
+transform: Transform {
                 pos: [0.0, 4.5, 0.0],
                 rot_deg: [0.0; 3],
                 scale: [1.0; 3],
             },
-            sdf: Some(ProceduralSdfComp {
+..EntityBlueprint::default() }.with_comp("sdf", &(ProceduralSdfComp {
                 shape: SdfShape::Sphere { radius: 0.45 },
                 op: CsgOp::Union,
                 modifiers: Vec::new(),
                 res_override: Some(0.14),
                 ..ProceduralSdfComp::default()
-            }),
-            material: Some(PixelMaterialComp::default()),
-            mpm_body: Some(MpmBodyComp {
+            })).with_comp("material", &(PixelMaterialComp::default())).with_comp("mpm_body", &(MpmBodyComp {
                 material: MpmMaterialKind::Elastic,
                 ..MpmBodyComp::default()
-            }),
-            ..EntityBlueprint::default()
-        };
+            }));
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -11869,6 +12525,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -11877,6 +12534,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
         // Load floating_island preset
         host.execute_command(
             &gpu.device,
@@ -12016,6 +12674,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -12024,6 +12683,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
 
         // Spawn a small destructible crate stack
         let dv = DestructibleVoxelComp::new(
@@ -12040,11 +12700,8 @@ return M
                 &gpu.queue,
                 CommandSource::Rpc,
                 EngineCommand::SpawnEntity {
-                    blueprint: EntityBlueprint {
-                        name: "SourceCrate".to_string(),
-                        destructible_voxel: Some(dv),
-                        ..Default::default()
-                    },
+                    blueprint: EntityBlueprint { name: "SourceCrate".to_string(),
+..Default::default() }.with_comp("destructible_voxel", &(dv)),
                 },
                 None,
             )
@@ -12181,6 +12838,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -12189,6 +12847,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -12300,6 +12959,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -12308,6 +12968,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
         // Spawn a clean standalone SDF sphere
         let receipt = host
             .execute_command(
@@ -12315,23 +12976,19 @@ return M
                 &gpu.queue,
                 CommandSource::Rpc,
                 EngineCommand::SpawnEntity {
-                    blueprint: EntityBlueprint {
-                        name: "PaintSphere".to_string(),
-                        transform: Transform {
+                    blueprint: EntityBlueprint { name: "PaintSphere".to_string(),
+transform: Transform {
                             pos: [0.0, 1.0, 0.0],
                             ..Default::default()
                         },
-                        sdf: Some(ProceduralSdfComp {
+..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
                             shape: SdfShape::Sphere { radius: 0.6 },
                             res_override: Some(0.10),
                             ..Default::default()
-                        }),
-                        material: Some(PixelMaterialComp {
+                        })).with_comp("material", &(PixelMaterialComp {
                             color: [100, 100, 120],
                             ..Default::default()
-                        }),
-                        ..Default::default()
-                    },
+                        })),
                 },
                 None,
             )
@@ -12420,14 +13077,11 @@ return M
             CommandSource::Rpc,
             EngineCommand::PatchEntity {
                 id: sphere_id,
-                patch: engine_ecs::world::EntityPatch {
-                    sdf: Some(Some(ProceduralSdfComp {
+                patch: engine_ecs::world::EntityPatch::default().with_set("sdf", &(ProceduralSdfComp {
                         shape: SdfShape::Sphere { radius: 0.6 },
                         res_override: Some(0.08),
                         ..Default::default()
                     })),
-                    ..Default::default()
-                },
             },
             None,
         )
@@ -12487,6 +13141,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -12495,6 +13150,7 @@ return M
             200,
             None,
         );
+        host.install_test_samples();
         let spawned = host
             .handle_rpc(
                 &gpu.device,
@@ -12611,6 +13267,7 @@ return M
             Ok(g) => g,
             Err(_) => return,
         };
+        engine_scene::plugins::ensure_builtin_components_registered();
         let mut host = EngineHost::new(
             &gpu.device,
             &gpu.queue,
@@ -12619,7 +13276,18 @@ return M
             200,
             None,
         );
-        // Default floating_island has a CsgGroupComp (#1) with children!
+        host.install_test_samples();
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Rpc,
+            EngineCommand::LoadPreset {
+                name: "floating_island".to_string(),
+            },
+            None,
+        )
+        .unwrap();
+        // floating_island has a CsgGroupComp (#1) with children!
         let csg_child_id = host
             .state
             .world
@@ -12791,19 +13459,15 @@ return M
                 &gpu.queue,
                 CommandSource::Rpc,
                 EngineCommand::SpawnEntity {
-                    blueprint: EntityBlueprint {
-                        name: "PaintedMpmCrate".to_string(),
-                        destructible_voxel: Some(DestructibleVoxelComp::new(
+                    blueprint: EntityBlueprint { name: "PaintedMpmCrate".to_string(),
+..Default::default() }.with_comp("destructible_voxel", &(DestructibleVoxelComp::new(
                             engine_destruct::VoxelRecipe::CrateStack {
                                 width: 4,
                                 height: 4,
                                 depth: 4,
                             },
                             0.2,
-                        )),
-                        splat_paint_layer: Some(paint_vox),
-                        ..Default::default()
-                    },
+                        ))).with_comp("splat_paint_layer", &(paint_vox)),
                 },
                 None,
             )
@@ -12821,6 +13485,460 @@ return M
             painted_vox_count > 0,
             "Painted DestructibleVoxelComp inside MPM world must retain painted slots!"
         );
+    }
+
+    #[test]
+    fn phase1_engine_host_new_is_clean_without_samples() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        // Clean engine core: zero hardcoded showcase presets, zero hardcoded sample audio events/cue routes,
+        // zero hardcoded demo Luau modules!
+        assert!(
+            host.audio.event_map.is_empty(),
+            "Clean EngineHost::new must start with empty AudioEngine event_map"
+        );
+        assert!(
+            host.project.manifest.audio.cue_routing.is_empty(),
+            "Clean EngineHost::new must start with empty data-driven cue_routing"
+        );
+        assert!(
+            host.project.manifest.scripts.cue_handlers.is_empty(),
+            "Clean EngineHost::new must not hardcode cues/combat_cues"
+        );
+        // Without installing sample pack, LoadPreset must cleanly reject unknown preset names
+        let preset_res = host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::LoadPreset {
+                name: "floating_island".into(),
+            },
+            None,
+        );
+        assert!(
+            preset_res.is_err(),
+            "LoadPreset without engine-samples must return Err"
+        );
+    }
+
+    #[test]
+    fn phase1_arrow_keys_move_kcc_via_input_action_map() {
+        use engine_ecs::components::Transform;
+        use engine_ecs::world::EntityBlueprint;
+        use engine_gameplay::CharacterControllerComp;
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+        use engine_splat::sdf::SdfShape;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            None,
+        );
+        // Spawn a floor + KCC character in a completely clean host (zero engine-samples!)
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::SpawnEntity {
+                blueprint: EntityBlueprint {
+                    name: "Floor".into(),
+                    transform: Transform {
+                        pos: [0.0, -0.25, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Box {
+                            half_extents: [8.0, 0.25, 8.0],
+                        },
+                        ..Default::default()
+                    },
+                )
+                .with_comp("material", &PixelMaterialComp::default()),
+            },
+            None,
+        )
+        .unwrap();
+        let rec = host
+            .execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Cli,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "Hero".into(),
+                        transform: Transform {
+                            pos: [0.0, 0.9, 0.0],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                    .with_comp("character_controller", &CharacterControllerComp::default())
+                    .with_comp(
+                        "sdf",
+                        &ProceduralSdfComp {
+                            shape: SdfShape::Capsule {
+                                radius: 0.3,
+                                half_height: 0.5,
+                            },
+                            ..Default::default()
+                        },
+                    )
+                    .with_comp("material", &PixelMaterialComp::default()),
+                },
+                None,
+            )
+            .unwrap();
+        let hero_id = rec.affected_entity.unwrap();
+
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::SetSimControl {
+                control: engine_command::command::SimControl::Play,
+            },
+            None,
+        )
+        .unwrap();
+        // Hold "up" + "right" (matching winit Key::Named(ArrowUp/ArrowRight) lowercase key names!)
+        host.input.press_key("up");
+        host.input.press_key("right");
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::StepSim {
+                frames: 20,
+                dt: Some(1.0 / 60.0),
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+        host.input.release_key("up");
+        host.input.release_key("right");
+
+        let pw = host.play_world.as_ref().unwrap();
+        let he = pw.hecs_entity(hero_id).unwrap();
+        let pos = pw.ecs.get::<&Transform>(he).unwrap().pos;
+        let horiz = (pos[0] * pos[0] + pos[2] * pos[2]).sqrt();
+        assert!(
+            horiz > 0.35,
+            "Arrow keys ('up'/'right') must drive CharacterControllerComp via InputActionMap (pos={pos:?})"
+        );
+    }
+
+    #[test]
+    fn phase1_clawpak_vfs_roundtrips_scene_doc_v1_and_luau_script() {
+        use engine_vfs::{ClawPakVfs, Vfs, pack_directory_to_clawpak};
+
+        let dir = std::env::temp_dir().join("codeclaw_phase1_pak_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let src_dir = dir.join("proj");
+        std::fs::create_dir_all(src_dir.join("scenes")).unwrap();
+        std::fs::create_dir_all(src_dir.join("scripts")).unwrap();
+        let pak_path = dir.join("game.clawpak");
+
+        let mut world = engine_ecs::world::GameWorld::default();
+        world.spawn_blueprint(engine_ecs::world::EntityBlueprint {
+            name: "PakBeacon".into(),
+            ..Default::default()
+        });
+        let doc = engine_scene::scene_doc::SceneDoc::from_world(&world);
+        doc.save_ron(&src_dir.join("scenes/main.ron")).unwrap();
+        std::fs::write(
+            src_dir.join("scripts/hello.luau"),
+            "return { answer = 42 }",
+        )
+        .unwrap();
+        pack_directory_to_clawpak(&src_dir, &pak_path).unwrap();
+
+        let pak = ClawPakVfs::open(&pak_path, dir.join("saves")).unwrap();
+        let loaded =
+            engine_scene::scene_doc::SceneDoc::load_from_vfs(&pak, "res://scenes/main.ron")
+                .expect("SceneDoc::load_from_vfs from ClawPakVfs");
+        assert_eq!(
+            loaded.schema_version,
+            engine_scene::scene_doc::SCENE_SCHEMA_VERSION
+        );
+        assert!(loaded.entities.iter().any(|e| e.name == "PakBeacon"));
+        assert!(
+            pak.read_res_string("res://scripts/hello.luau")
+                .unwrap()
+                .contains("42")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase1_legacy_v0_ron_scenes_load_cleanly() {
+        let scenes_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scenes");
+        let mut checked = 0usize;
+        if let Ok(rd) = std::fs::read_dir(&scenes_dir) {
+            for ent in rd.flatten() {
+                let p = ent.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("ron") {
+                    let doc = engine_scene::scene_doc::SceneDoc::load_from_path(&p)
+                        .unwrap_or_else(|e| panic!("Legacy scene {} failed: {e}", p.display()));
+                    assert_eq!(
+                        doc.schema_version,
+                        engine_scene::scene_doc::SCENE_SCHEMA_VERSION
+                    );
+                    assert!(
+                        !doc.entities.is_empty(),
+                        "Scene {} must have entities",
+                        p.display()
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert!(checked >= 5, "Expected at least 5 legacy RON scenes verified");
+    }
+
+    #[test]
+    fn phase2_ui_overlay_renders_pixels_and_scene_transition_preserves_autoload() {
+        use engine_ecs::components::{ScriptComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+        use engine_splat::sdf::SdfShape;
+        use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
+        use engine_vfs::{ProjectContext, ProjectManifest};
+        use std::collections::BTreeMap;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+
+        let tmp = std::env::temp_dir().join("codeclaw_phase2_runtime_e2e");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("scenes")).unwrap();
+        std::fs::create_dir_all(tmp.join("scripts/autoloads")).unwrap();
+        std::fs::create_dir_all(tmp.join("scripts/behaviors")).unwrap();
+
+        let mut manifest = ProjectManifest::default();
+        manifest.name = "Phase2UiTest".into();
+        manifest.startup_scene = "res://scenes/level1.ron".into();
+        manifest.scripts.autoloads = vec!["autoloads/state_keeper".into()];
+        manifest.save_ron(&tmp.join("claw.project.ron")).unwrap();
+
+        std::fs::write(
+            tmp.join("scripts/autoloads/state_keeper.luau"),
+            r#"
+            local M = {}
+            function M.on_ready(ctx, self)
+                ctx.game_state.coins = 42
+                self.loaded_count = 0
+            end
+            function M.on_scene_loaded(ctx, self, uri)
+                self.loaded_count = (self.loaded_count or 0) + 1
+                ctx.ui.set_text("hud_title", "LVL2 COINS:" .. tostring(ctx.game_state.coins))
+            end
+            return M
+            "#,
+        )
+        .unwrap();
+        std::fs::write(
+            tmp.join("scripts/behaviors/level1_ctrl.luau"),
+            r#"
+            local M = {}
+            function M.on_physics_tick(ctx, self, dt)
+                if ctx.ui.was_clicked("next_btn") then
+                    ctx.game_state.coins = (ctx.game_state.coins or 0) + 8
+                    ctx.scene.load("res://scenes/level2.ron")
+                end
+            end
+            return M
+            "#,
+        )
+        .unwrap();
+
+        let build_scene = |title: &str, color: [u8; 3], with_ctrl: bool| {
+            let mut w = GameWorld::new(SceneMeta {
+                name: title.into(),
+                ..Default::default()
+            });
+            let hero = w.spawn_blueprint(
+                EntityBlueprint {
+                    name: "Beacon".into(),
+                    transform: Transform {
+                        pos: [0.0, 0.5, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Sphere { radius: 0.55 },
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color,
+                        ..Default::default()
+                    },
+                ),
+            );
+            let mut canvas = UiCanvasComp::default();
+            let mut panel = UiNode::panel("hud_box", UiAnchor::TopLeft, [8.0, 8.0], [220.0, 72.0]);
+            panel.bg_color = [20, 28, 52, 240];
+            panel.children.push(UiNode::label(
+                "hud_title",
+                title,
+                UiAnchor::TopLeft,
+                [8.0, 8.0],
+            ));
+            panel.children.push(UiNode::progress_bar(
+                "hp_bar",
+                UiAnchor::TopLeft,
+                [8.0, 34.0],
+                [180.0, 18.0],
+                0.8,
+                [48, 240, 110, 255],
+            ));
+            canvas.root.children.push(panel);
+            canvas.root.children.push(UiNode::button(
+                "next_btn",
+                "NEXT",
+                UiAnchor::BottomRight,
+                [-12.0, -12.0],
+                [84.0, 28.0],
+            ));
+            let mut tag = UiNode::world_anchor("beacon_tag", Some(hero.0), [0.0, 1.0, 0.0], [96.0, 22.0]);
+            tag.text = "BEACON".into();
+            canvas.root.children.push(tag);
+            w.spawn_blueprint(
+                EntityBlueprint {
+                    name: "HudCanvas".into(),
+                    ..Default::default()
+                }
+                .with_comp("ui_canvas", &canvas),
+            );
+            if with_ctrl {
+                w.spawn_blueprint(
+                    EntityBlueprint {
+                        name: "Controller".into(),
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "script",
+                        &ScriptComp {
+                            script_path: "behaviors/level1_ctrl".into(),
+                            enabled: true,
+                            params: BTreeMap::new(),
+                        },
+                    ),
+                );
+            }
+            SceneDoc::from_world(&w)
+        };
+        build_scene("LEVEL 1", [90, 180, 255], true)
+            .save_ron(&tmp.join("scenes/level1.ron"))
+            .unwrap();
+        build_scene("LEVEL 2", [255, 160, 64], false)
+            .save_ron(&tmp.join("scenes/level2.ron"))
+            .unwrap();
+
+        let project = ProjectContext::open_dir(&tmp).unwrap();
+        let mut host = EngineHost::new_with_project(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            480,
+            300,
+            project,
+            None,
+        );
+        host.enter_play();
+
+        // Render Level 1 with UI overlay and confirm bright green progress bar pixels appear in top-left!
+        let eff_cam = host.effective_camera();
+        let eff_settings = host.effective_render_settings();
+        host.sync_scene_lighting(&eff_settings);
+        let (vw, vh) = host.renderer.virtual_size();
+        let sc = eff_settings.pixel_scale.max(1);
+        host.sync_ui_overlay_to_renderer(&eff_cam, vw * sc, vh * sc);
+        let (out_w, out_h, pixels) = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            0.0,
+            sc,
+        );
+        let mut green_bar_px = 0usize;
+        for y in 36..68.min(out_h) {
+            for x in 14..190.min(out_w) {
+                let idx = ((y * out_w + x) * 4) as usize;
+                let (r, g, b) = (pixels[idx], pixels[idx + 1], pixels[idx + 2]);
+                if g > 180 && r < 110 && b < 160 {
+                    green_bar_px += 1;
+                }
+            }
+        }
+        assert!(
+            green_bar_px > 200,
+            "UiOverlayRenderer must composite crisp green ProgressBar pixels into headless PNG (got {green_bar_px})"
+        );
+
+        // Simulate clicking `next_btn` -> Luau bumps coins 42+8=50 and calls `ctx.scene.load("res://scenes/level2.ron")`!
+        host.pending_clicked_ui_nodes.push("next_btn".to_string());
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Cli,
+            EngineCommand::StepSim {
+                frames: 2,
+                dt: Some(1.0 / 60.0),
+            },
+            None,
+        )
+        .unwrap();
+        host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+        assert!(host.mode.is_playing(), "ctx.scene.load must stay in Play mode");
+        assert_eq!(host.current_scene_uri, "res://scenes/level2.ron");
+        let ui_json = crate::ui_bridge::inspect_world_ui(host.active_world(), None);
+        let ui_str = ui_json.to_string();
+        assert!(
+            ui_str.contains("LVL2 COINS:50"),
+            "Autoload on_scene_loaded must preserve game_state.coins=50 and update Level 2 HUD! ui={ui_str}"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
 

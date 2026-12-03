@@ -1,8 +1,8 @@
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{EntityId, GlobalTransform, TerrainComp};
+use engine_ecs::components::{EntityId, GlobalTransform};
 use engine_ecs::world::GameWorld;
-use engine_terrain::{BiomeLayer, TerrainBrushKind, TerrainBrushOp};
+use engine_terrain::{BiomeLayer, TerrainBrushKind, TerrainBrushOp, TerrainComp};
 use glam::{Mat4, Vec3, Vec4};
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]

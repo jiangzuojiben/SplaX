@@ -1,19 +1,22 @@
+use engine_anim::AnimPlayerComp;
 use engine_core::camera::OrbitCamera;
 use engine_core::input::InputState;
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    AbilitySystemComp, AnimPlayerComp, CharacterControllerComp, CsgGroupComp,
-    DestructibleVoxelComp, EntityId, GlobalTransform, MpmBodyComp, NavAgentComp, NavGridComp,
-    ProceduralSdfComp, Tags, TerrainComp, Transform, TriggerVolumeComp,
+    CsgGroupComp, EntityId, GlobalTransform, MpmBodyComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
 use engine_gameplay::{
-    CharacterControlMode, CharacterStepInput, NavGoal, NavPeer, TriggerCandidate,
-    step_character_controller, step_nav_agent, step_trigger_volume,
+    CharacterControlMode, CharacterControllerComp, CharacterStepInput, NavAgentComp, NavGoal,
+    NavGridComp, NavPeer, TriggerCandidate, TriggerVolumeComp, step_character_controller,
+    step_nav_agent, step_trigger_volume,
 };
-use engine_gas::GameplayTag;
-use engine_scene::gameplay_preset::build_gameplay_collision_world;
+use engine_gas::{AbilitySystemComp, GameplayTag};
+use engine_scene::collision::build_gameplay_collision_world;
 use engine_script::{LuauRuntime, ScriptStepOutput};
-use engine_terrain::TrailChannel;
+use engine_splat::ProceduralSdfComp;
+use engine_terrain::{TerrainComp, TrailChannel};
+use engine_vfs::{GameplayConventions, InputActionMap};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 
@@ -24,105 +27,6 @@ pub(crate) struct CharMoveHold {
     pub jump: bool,
     pub sprint: bool,
     pub remaining: f32,
-}
-
-const HEAL_SHRINE_LUAU: &str = r#"
-local M = {}
-
-function M.on_trigger_enter(ctx, other_id, trigger_id)
-    ctx.log("HealShrine activated by #" .. tostring(other_id))
-    ctx.audio.post_event("Play_HealShrine", trigger_id)
-    ctx.gas.apply_effect(other_id, {
-        id = "GE.ShrineHeal",
-        policy = "instant",
-        modifiers = {
-            { attr = "Health", op = "Add", value = 25.0 },
-        },
-    })
-    ctx.world.flash_color(other_id, {90, 255, 165}, 0.45)
-    local body = ctx.world.find_by_name("PlayerKnightBody")
-    if body then
-        ctx.world.flash_color(body, {90, 255, 165}, 0.45)
-    end
-    local crystal = ctx.world.find_by_name("HealShrineCrystal")
-    if crystal then
-        ctx.world.flash_color(crystal, {180, 255, 220}, 0.45)
-    end
-end
-
-function M.on_trigger_stay(ctx, other_id, trigger_id, dt)
-    ctx.gas.apply_effect(other_id, {
-        id = "GE.ShrineRegen",
-        policy = "instant",
-        modifiers = {
-            { attr = "Health", op = "Add", value = 8.0 * dt },
-        },
-    })
-end
-
-function M.on_trigger_exit(ctx, other_id, trigger_id)
-    ctx.log("HealShrine exited by #" .. tostring(other_id))
-end
-
-return M
-"#;
-
-const FIRE_TRAP_LUAU: &str = r#"
-local M = {}
-
-function M.on_trigger_enter(ctx, other_id, trigger_id)
-    local pos = ctx.world.get_pos(trigger_id)
-    if pos then
-        ctx.chem.inject_fire(pos[1], pos[3], 1.55, 2.0)
-    end
-    ctx.audio.post_event("Play_Fireball", trigger_id)
-    ctx.log("FireTrap ignited by #" .. tostring(other_id))
-    ctx.gas.apply_effect(other_id, {
-        id = "GE.FireTrapBurn",
-        policy = "instant",
-        modifiers = {
-            { attr = "Health", op = "Add", value = -15.0 },
-        },
-    })
-    ctx.world.flash_color(other_id, {255, 92, 48}, 0.35)
-    local body = ctx.world.find_by_name("PlayerKnightBody")
-    if body then
-        ctx.world.flash_color(body, {255, 92, 48}, 0.35)
-    end
-end
-
-return M
-"#;
-
-const GATE_SENSOR_LUAU: &str = r#"
-local M = {}
-
-function M.on_trigger_enter(ctx, other_id, trigger_id)
-    local gate = ctx.world.find_by_name("CrystalGate")
-    if gate then
-        ctx.world.set_active(gate, false)
-        ctx.audio.post_event("Play_GateOpen", gate)
-        ctx.log("GateSensor opened CrystalGate (#" .. tostring(gate) .. ") for #" .. tostring(other_id))
-    end
-    local pad = ctx.world.find_by_name("GateSensorPad")
-    if pad then
-        ctx.world.set_color(pad, {96, 255, 175})
-    end
-end
-
-function M.on_trigger_exit(ctx, other_id, trigger_id)
-    ctx.log("GateSensor exited by #" .. tostring(other_id))
-end
-
-return M
-"#;
-
-/// Register built-in Luau behavior modules for `gameplay_arena` triggers (disk files under `scripts/`
-/// still override inline modules for live hot-reload!).
-pub(crate) fn register_builtin_gameplay_scripts(scripts: &mut LuauRuntime) {
-    scripts.register_inline_module("behaviors/heal_shrine", HEAL_SHRINE_LUAU);
-    scripts.register_inline_module("behaviors/fire_trap", FIRE_TRAP_LUAU);
-    scripts.register_inline_module("behaviors/gate_sensor", GATE_SENSOR_LUAU);
 }
 
 /// Auto-bake all active `NavGridComp`s with `auto_bake_on_play == true` when entering Play mode.
@@ -339,6 +243,8 @@ pub(crate) fn step_play_gameplay_tick(
     pw: &mut GameWorld,
     scripts: &mut LuauRuntime,
     input: &InputState,
+    input_actions: &InputActionMap,
+    conventions: &GameplayConventions,
     effective_cam: &OrbitCamera,
     char_move_holds: &mut HashMap<EntityId, CharMoveHold>,
     dt: f32,
@@ -550,29 +456,39 @@ pub(crate) fn step_play_gameplay_tick(
             .map(|t| (t.pos, t.rot_deg[1]))
             .unwrap_or(([0.0; 3], 0.0));
 
-        // Read GAS movement modifiers & status gates (normalized `current / base` so standard
-        // `combat_starter` MoveSpeed=4.0 yields 1.0x baseline and haste/snare/0-speed GEs scale cleanly!)
+        // Read GAS movement modifiers & status gates using configurable `GameplayConventions`
         let (gas_speed_mult, gas_blocked, gas_frozen) = pw
             .ecs
             .get::<&AbilitySystemComp>(e)
             .ok()
             .map(|asc| {
-                let speed = match (
-                    asc.attributes.get_base("MoveSpeed"),
-                    asc.attributes.get_current("MoveSpeed"),
-                ) {
-                    (Some(base), Some(cur))
-                        if base.is_finite() && base > 1e-4 && cur.is_finite() =>
-                    {
-                        (cur / base).clamp(0.0, 4.0)
+                let speed_attr = conventions.kcc_speed_attribute.as_str();
+                let speed = if speed_attr.is_empty() {
+                    1.0
+                } else {
+                    match (
+                        asc.attributes.get_base(speed_attr),
+                        asc.attributes.get_current(speed_attr),
+                    ) {
+                        (Some(base), Some(cur))
+                            if base.is_finite() && base > 1e-4 && cur.is_finite() =>
+                        {
+                            (cur / base).clamp(0.0, 4.0)
+                        }
+                        (_, Some(cur)) if cur.is_finite() => cur.clamp(0.0, 4.0),
+                        _ => 1.0,
                     }
-                    (_, Some(cur)) if cur.is_finite() => cur.clamp(0.0, 4.0),
-                    _ => 1.0,
                 };
-                let blocked = asc.has_tag(&GameplayTag::new("State.Debuff.Stun"))
-                    || asc.has_tag(&GameplayTag::new("State.Movement.Rooted"));
-                let frozen = asc.has_tag(&GameplayTag::new("State.Debuff.Frozen"))
-                    || asc.has_tag(&GameplayTag::new(engine_chemistry::TAG_STATE_FROZEN));
+                let blocked = conventions
+                    .kcc_immobile_tags
+                    .iter()
+                    .filter(|t| !t.to_ascii_lowercase().contains("frozen"))
+                    .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
+                let frozen = conventions
+                    .kcc_immobile_tags
+                    .iter()
+                    .filter(|t| t.to_ascii_lowercase().contains("frozen"))
+                    .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
                 (speed, blocked, frozen)
             })
             .unwrap_or((1.0, false, false));
@@ -609,25 +525,26 @@ pub(crate) fn step_play_gameplay_tick(
                 CharacterControlMode::PlayerInput => {
                     let mut fwd_in = 0.0f32;
                     let mut right_in = 0.0f32;
-                    if input.pressed.contains("w") || input.pressed.contains("arrowup") {
+                    if input_actions.is_any_active("move_forward", &input.pressed) {
                         fwd_in += 1.0;
                     }
-                    if input.pressed.contains("s") || input.pressed.contains("arrowdown") {
+                    if input_actions.is_any_active("move_back", &input.pressed) {
                         fwd_in -= 1.0;
                     }
-                    if input.pressed.contains("d") || input.pressed.contains("arrowright") {
+                    if input_actions.is_any_active("move_right", &input.pressed) {
                         right_in += 1.0;
                     }
-                    if input.pressed.contains("a") || input.pressed.contains("arrowleft") {
+                    if input_actions.is_any_active("move_left", &input.pressed) {
                         right_in -= 1.0;
                     }
                     let mut wx = cam_fwd[0] * fwd_in + cam_right[0] * right_in;
                     let mut wz = cam_fwd[1] * fwd_in + cam_right[1] * right_in;
-                    let mut jp = input.just_pressed.contains("space") || scripted_jump;
-                    let mut jh = input.pressed.contains("space") || scripted_jump;
-                    let mut sp = input.pressed.contains("shift")
-                        || input.pressed.contains("shiftleft")
-                        || scripted_sprint;
+                    let mut jp =
+                        input_actions.is_any_active("jump", &input.just_pressed) || scripted_jump;
+                    let mut jh =
+                        input_actions.is_any_active("jump", &input.pressed) || scripted_jump;
+                    let mut sp =
+                        input_actions.is_any_active("sprint", &input.pressed) || scripted_sprint;
 
                     if scripted_jump {
                         cc.runtime.scripted_jump_rising = true;
@@ -733,13 +650,21 @@ pub(crate) fn step_play_gameplay_tick(
             }
         }
 
-        // Automatically drive AnimPlayerComp locomotion parameters (`Speed`, `Grounded`, `VerticalVel`, `Moving`)
+        // Automatically drive AnimPlayerComp locomotion parameters using configurable `GameplayConventions`
         if auto_drive_anim {
             if let Ok(mut ap) = pw.ecs.get::<&mut AnimPlayerComp>(e) {
-                ap.set_float("Speed", step_out.horizontal_speed);
-                ap.set_bool("Grounded", step_out.grounded);
-                ap.set_float("VerticalVel", step_out.vertical_speed);
-                ap.set_bool("Moving", step_out.horizontal_speed > 0.15);
+                if !conventions.anim_param_speed.is_empty() {
+                    ap.set_float(conventions.anim_param_speed.clone(), step_out.horizontal_speed);
+                }
+                if !conventions.anim_param_grounded.is_empty() {
+                    ap.set_bool(conventions.anim_param_grounded.clone(), step_out.grounded);
+                }
+                if !conventions.anim_param_vertical_vel.is_empty() {
+                    ap.set_float(conventions.anim_param_vertical_vel.clone(), step_out.vertical_speed);
+                }
+                if !conventions.anim_param_moving.is_empty() {
+                    ap.set_bool(conventions.anim_param_moving.clone(), step_out.horizontal_speed > 0.15);
+                }
             }
         }
     }
