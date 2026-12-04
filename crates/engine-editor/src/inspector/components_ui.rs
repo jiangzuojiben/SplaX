@@ -88,6 +88,9 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(VfxEmitterInspector),
         Box::new(RibbonTrailInspector),
         Box::new(SurfaceMaterialInspector),
+        Box::new(VirtualCameraInspector),
+        Box::new(CameraBrainInspector),
+        Box::new(SequencerInspector),
     ]
 }
 
@@ -8322,6 +8325,233 @@ impl ComponentInspector for SurfaceMaterialInspector {
     }
 }
 
+// ─────────────────────────── 48. VirtualCameraComp ───────────────────────────
+
+struct VirtualCameraInspector;
+
+impl ComponentInspector for VirtualCameraInspector {
+    fn type_id(&self) -> &'static str {
+        "virtual_camera"
+    }
+    fn title(&self) -> &'static str {
+        "Virtual Camera (Cinemachine)"
+    }
+    fn icon(&self) -> &'static str {
+        "🎥"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("virtual_camera")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("virtual_camera", &engine_cinematics::VirtualCameraComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("virtual_camera")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut vc) = bp.get_comp::<engine_cinematics::VirtualCameraComp>("virtual_camera")
+        else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
+            ui.label("Priority:");
+            changed |= ui.add(egui::DragValue::new(&mut vc.priority)).changed();
+            ui.label("P#:");
+            changed |= ui.add(egui::DragValue::new(&mut vc.player_index).range(0..=3)).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("FOV:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut vc.lens.fov_y_deg).speed(0.5).range(10.0..=140.0))
+                .changed();
+            ui.label("Roll°:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut vc.lens.roll_deg).speed(0.5).range(-180.0..=180.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Blend(s):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut vc.blend_in.duration).speed(0.05).range(0.0..=10.0))
+                .changed();
+            let mut has_sa = vc.spring_arm.is_some();
+            if ui.checkbox(&mut has_sa, "SpringArm").changed() {
+                vc.spring_arm = if has_sa {
+                    Some(engine_cinematics::SpringArmConfig::default())
+                } else {
+                    None
+                };
+                changed = true;
+            }
+        });
+        if let Some(ref mut sa) = vc.spring_arm {
+            ui.horizontal(|ui| {
+                ui.label("Probe R:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut sa.probe_radius).speed(0.02).range(0.05..=2.0))
+                    .changed();
+                ui.label("Min:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut sa.min_dist).speed(0.05).range(0.15..=20.0))
+                    .changed();
+            });
+        }
+        if changed {
+            vc.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("virtual_camera", &vc)),
+                coalesce_key: Some(format!("vcam:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 46. CameraBrainComp ───────────────────────────
+
+struct CameraBrainInspector;
+
+impl ComponentInspector for CameraBrainInspector {
+    fn type_id(&self) -> &'static str {
+        "camera_brain"
+    }
+    fn title(&self) -> &'static str {
+        "Camera Brain"
+    }
+    fn icon(&self) -> &'static str {
+        "🧠"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("camera_brain")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("camera_brain", &engine_cinematics::CameraBrainComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("camera_brain")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut cb) = bp.get_comp::<engine_cinematics::CameraBrainComp>("camera_brain") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut cb.enabled, "Enabled").changed();
+        ui.horizontal(|ui| {
+            ui.label("Default Blend(s):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cb.default_blend.duration).speed(0.05).range(0.0..=10.0))
+                .changed();
+            ui.label("Trauma Decay:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut cb.trauma_decay).speed(0.05).range(0.1..=10.0))
+                .changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("camera_brain", &cb)),
+                coalesce_key: Some(format!("cbrain:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 47. SequencerComp ───────────────────────────
+
+struct SequencerInspector;
+
+impl ComponentInspector for SequencerInspector {
+    fn type_id(&self) -> &'static str {
+        "sequencer"
+    }
+    fn title(&self) -> &'static str {
+        "Level Sequencer"
+    }
+    fn icon(&self) -> &'static str {
+        "🎬"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("sequencer")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("sequencer", &engine_cinematics::SequencerComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("sequencer")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut seq) = bp.get_comp::<engine_cinematics::SequencerComp>("sequencer") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("URI:");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut seq.sequence_uri).desired_width(160.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut seq.auto_play, "Auto Play").changed();
+            ui.label("Rate:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut seq.play_rate).speed(0.05).range(-4.0..=4.0))
+                .changed();
+        });
+        if let Some(ref asset) = seq.inline_asset {
+            ui.small(format!(
+                "Inline: '{}' ({:.2}s, {:.0}fps, {} tracks)",
+                asset.name,
+                asset.duration,
+                asset.fps,
+                asset.tracks.len()
+            ));
+        }
+        if ui.small_button("Load BossIntro Preset").clicked() {
+            seq.inline_asset = Some(engine_cinematics::SequenceAsset::preset_boss_intro());
+            changed = true;
+        }
+        if changed {
+            seq.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("sequencer", &seq)),
+                coalesce_key: Some(format!("seq:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8330,9 +8560,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 47);
+        assert_eq!(list.len(), 50);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 47, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 50, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
@@ -8352,6 +8582,9 @@ mod tests {
         assert!(ids.contains("vfx_emitter"));
         assert!(ids.contains("ribbon_trail"));
         assert!(ids.contains("surface_material"));
+        assert!(ids.contains("virtual_camera"));
+        assert!(ids.contains("camera_brain"));
+        assert!(ids.contains("sequencer"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();

@@ -2,6 +2,7 @@ mod debug_cmds;
 mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
+mod cinematics_cmds;
 mod spline_cmds;
 mod vfx_cmds;
 
@@ -417,6 +418,16 @@ enum Commands {
     Contact {
         #[command(subcommand)]
         action: vfx_cmds::ContactAction,
+    },
+    /// Cinemachine-style Virtual Camera Stack: list, cut, and smooth eased blend
+    Cam {
+        #[command(subcommand)]
+        action: cinematics_cmds::CamAction,
+    },
+    /// Multi-track nested Level Sequencer: inspect, validate, scrub, play & headless trailer render
+    Seq {
+        #[command(subcommand)]
+        action: cinematics_cmds::SeqAction,
     },
 }
 
@@ -2228,6 +2239,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Spline { action } => spline_cmds::run_spline_live(&rpc, action),
         Commands::Vfx { action } => vfx_cmds::run_vfx_live(&rpc, action),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
+        Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
+        Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
             SceneAction::Validate => query(EngineQuery::SceneInspect),
@@ -3984,6 +3997,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         }
         Commands::Vfx { action } => vfx_cmds::run_vfx_offline(action),
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
+        Commands::Cam { action } => {
+            cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
+        Commands::Seq { action } => {
+            cinematics_cmds::run_seq_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
 
         Commands::Volume { action } => match action {
             VolumeAction::Bake {

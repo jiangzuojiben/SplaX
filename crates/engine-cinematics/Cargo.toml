@@ -1,0 +1,15 @@
+[package]
+name = "engine-cinematics"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+description = "Headless Cinemachine-style Virtual Camera Stack & Multi-Track Nested Level Sequencer for CodeClaw"
+
+[dependencies]
+engine-core.workspace = true
+engine-curve.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true
+schemars.workspace = true

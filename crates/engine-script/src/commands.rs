@@ -47,6 +47,31 @@ pub enum ScriptCameraAction {
         duration: f32,
         frequency: f32,
     },
+    SetVirtualPriority {
+        entity: EntityId,
+        priority: i32,
+    },
+    BlendTo {
+        entity: EntityId,
+        duration: f32,
+        easing: String,
+    },
+    AddTrauma {
+        amount: f32,
+    },
+    SetDolly {
+        entity: EntityId,
+        path_t: f32,
+    },
+}
+
+/// Level Sequencer playback action emitted by Luau `ctx.sequence.*` and executed by `EngineHost`.
+#[derive(Clone, Debug)]
+pub enum ScriptSequenceAction {
+    Play { entity: EntityId },
+    Pause { entity: EntityId },
+    Stop { entity: EntityId },
+    Seek { entity: EntityId, time: f32 },
 }
 
 /// Scene transition action emitted by Luau `ctx.scene.*` and executed by `EngineHost` while staying in Play!
@@ -437,6 +462,8 @@ pub enum ScriptCommand {
     },
     /// Deferred VFX / Contact Matrix action emitted by Luau `ctx.vfx.*` or `ctx.contact.*`.
     VfxAction(ScriptVfxAction),
+    /// Deferred Level Sequencer action emitted by Luau `ctx.sequence.*`.
+    SequenceAction(ScriptSequenceAction),
 }
 
 /// Deferred VFX / Ribbon / Contact action executed by `EngineHost::vfx`.
@@ -599,6 +626,7 @@ pub struct ScriptStepOutput {
     pub debug_actions: Vec<ScriptDebugAction>,
     pub vfx_actions: Vec<ScriptVfxAction>,
     pub camera_actions: Vec<ScriptCameraAction>,
+    pub sequence_actions: Vec<ScriptSequenceAction>,
     pub scene_actions: Vec<ScriptSceneAction>,
     pub bus_events: Vec<ScriptBusEvent>,
     pub cursor_locked: Option<bool>,
@@ -624,6 +652,7 @@ impl ScriptStepOutput {
         self.debug_actions.extend(other.debug_actions);
         self.vfx_actions.extend(other.vfx_actions);
         self.camera_actions.extend(other.camera_actions);
+        self.sequence_actions.extend(other.sequence_actions);
         self.scene_actions.extend(other.scene_actions);
         self.bus_events.extend(other.bus_events);
         if other.cursor_locked.is_some() {

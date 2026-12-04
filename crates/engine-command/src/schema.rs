@@ -66,6 +66,7 @@ pub const SCHEMA_TARGETS: &[&str] = &[
     "curve",
     "vfx",
     "contacts",
+    "cinematics",
 ];
 
 /// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
@@ -198,6 +199,14 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "contact_mark": schema_for!(ContactMarkDef),
             "contact_event": schema_for!(ContactEvent),
             "surface_material": schema_for!(SurfaceMaterialComp),
+        }),
+        "cinematics" | "sequencer" | "vcam" => serde_json::json!({
+            "virtual_camera_comp": schema_for!(engine_cinematics::VirtualCameraComp),
+            "camera_brain_comp": schema_for!(engine_cinematics::CameraBrainComp),
+            "sequencer_comp": schema_for!(engine_cinematics::SequencerComp),
+            "sequence_asset": schema_for!(engine_cinematics::SequenceAsset),
+            "sequence_track": schema_for!(engine_cinematics::SequenceTrack),
+            "resolved_camera_pose": schema_for!(engine_cinematics::ResolvedCameraPose),
         }),
         other => {
             return Err(format!(

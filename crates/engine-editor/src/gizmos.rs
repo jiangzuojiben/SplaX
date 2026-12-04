@@ -271,6 +271,13 @@ impl GizmoSystem {
                 }
             }
 
+            // VirtualCameraComp: cyan frustum + SpringArm line + LookAt sightline
+            if let Ok(vc) = world.ecs.get::<&engine_cinematics::VirtualCameraComp>(e) {
+                if (is_sel || self.visibility == GizmoVisibility::All) && skip_camera_entity != Some(id) {
+                    draw_virtual_camera_gizmo(&painter, &proj, world, global, &vc, is_sel, active);
+                }
+            }
+
             // NavAgentComp: live A* path polyline + Patrol waypoint circuit / Point goal marker
             if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
@@ -1850,6 +1857,70 @@ fn draw_spline_gizmo(
                         painter.circle_filled(hp2, 2.8, handle_col);
                     }
                 }
+            }
+        }
+    }
+}
+
+fn draw_virtual_camera_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    world: &GameWorld,
+    global: Mat4,
+    vc: &engine_cinematics::VirtualCameraComp,
+    selected: bool,
+    active: bool,
+) {
+    let origin = global.transform_point3(Vec3::ZERO);
+    let fwd = (-global.z_axis.truncate()).normalize_or_zero();
+    let fwd = if fwd.length_squared() > 0.25 { fwd } else { Vec3::NEG_Z };
+    let right = global.x_axis.truncate().normalize_or_zero();
+    let up = global.y_axis.truncate().normalize_or_zero();
+
+    let alpha = if !active || !vc.enabled {
+        70
+    } else if selected {
+        245
+    } else {
+        165
+    };
+    let frustum_col = egui::Color32::from_rgba_unmultiplied(92, 224, 255, alpha);
+    let stroke = egui::Stroke::new(if selected { 1.9 } else { 1.2 }, frustum_col);
+
+    let depth = 1.25f32;
+    let half_h = match vc.lens.projection {
+        ProjectionMode::Perspective => (vc.lens.fov_y_deg.to_radians() * 0.5).tan() * depth,
+        ProjectionMode::Orthographic => (vc.lens.ortho_half_height * 0.25).clamp(0.25, 1.5),
+    };
+    let half_w = half_h * 1.6;
+    let fc = origin + fwd * depth;
+    let c0 = fc - right * half_w + up * half_h;
+    let c1 = fc + right * half_w + up * half_h;
+    let c2 = fc + right * half_w - up * half_h;
+    let c3 = fc - right * half_w - up * half_h;
+    for corner in [c0, c1, c2, c3] {
+        proj.line(painter, origin, corner, stroke);
+    }
+    proj.line(painter, c0, c1, stroke);
+    proj.line(painter, c1, c2, stroke);
+    proj.line(painter, c2, c3, stroke);
+    proj.line(painter, c3, c0, stroke);
+
+    if let engine_cinematics::CameraAimMode::LookAtTarget {
+        target_entity,
+        offset,
+        ..
+    } = &vc.aim
+    {
+        if let Some(te) = world.hecs_entity(EntityId(*target_entity)) {
+            if let Ok(tg) = world.ecs.get::<&GlobalTransform>(te) {
+                let target_pt = tg.0.transform_point3(Vec3::ZERO) + Vec3::from(*offset);
+                let arm_col = if vc.spring_arm.as_ref().map(|s| s.enabled).unwrap_or(false) {
+                    egui::Color32::from_rgba_unmultiplied(255, 195, 85, alpha)
+                } else {
+                    egui::Color32::from_rgba_unmultiplied(120, 240, 175, alpha)
+                };
+                proj.line(painter, origin, target_pt, egui::Stroke::new(1.3, arm_col));
             }
         }
     }

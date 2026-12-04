@@ -75,6 +75,15 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.vfx_reload", "Reload project .contacts.ron matrix and preloaded .vfx.ron recipes from VFS", "object"),
         ("engine.contact_emit", "Emit a physical material ContactEvent through the Contact Response Matrix (VFX + Mark + Audio + Rumble)", "object"),
         ("engine.contact_inspect", "Inspect the active ContactMatrixAsset rules and multi-modal dispatch statistics", "object"),
+        ("engine.cam_list", "List all VirtualCameraComp and fallback CameraComp entities sorted by priority", "object"),
+        ("engine.cam_set_active", "Cut immediately to a virtual camera entity", "object"),
+        ("engine.cam_blend", "Smoothly blend the CameraBrain to a target virtual camera with easing", "object"),
+        ("engine.seq_inspect", "Inspect a SequencerComp entity, its tracks, playback time, and recorded events", "object"),
+        ("engine.seq_play", "Start or resume a SequencerComp entity", "object"),
+        ("engine.seq_pause", "Pause a SequencerComp entity", "object"),
+        ("engine.seq_stop", "Stop and reset a SequencerComp entity (and clear Edit scrub preview)", "object"),
+        ("engine.seq_scrub", "Scrub a SequencerComp to time t (non-destructive preview in Edit mode, seek in Play)", "object"),
+        ("engine.seq_validate", "Validate a SequencerComp or .seq.ron asset for cycles, nesting depth, and warnings", "object"),
         ("engine.ui_inspect", "Inspect retained pixel UI canvases and widget trees", "object"),
         ("engine.ui_click", "Programmatically click a named UI Button node", "object"),
         ("engine.ui_set_text", "Update text of a named UI node", "object"),
@@ -152,6 +161,15 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.vfx_reload",
     "engine.contact_emit",
     "engine.contact_inspect",
+    "engine.cam_list",
+    "engine.cam_set_active",
+    "engine.cam_blend",
+    "engine.seq_inspect",
+    "engine.seq_play",
+    "engine.seq_pause",
+    "engine.seq_stop",
+    "engine.seq_scrub",
+    "engine.seq_validate",
     "engine.ui_inspect",
     "engine.ui_click",
     "engine.ui_set_text",
@@ -1585,6 +1603,261 @@ impl EngineHost {
                         Err(e) => Err((-32000, e)),
                     },
                     Err(e) => Err((-32602, format!("Invalid render settings fields: {e}"))),
+                }
+            }
+
+            "engine.cam_list" => {
+                let cams = self.list_virtual_cameras();
+                Ok(serde_json::json!({
+                    "active_vcam": self.camera_brain.active_vcam,
+                    "is_blending": self.camera_brain.is_blending(),
+                    "blend_progress": self.camera_brain.blend_progress(),
+                    "trauma": self.camera_brain.trauma,
+                    "cameras": cams,
+                }))
+            }
+
+            "engine.cam_set_active" => {
+                let eid = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| (-32602, "Missing required 'entity' u64".to_string()));
+                match eid {
+                    Ok(id) => {
+                        self.camera_brain
+                            .request_blend(id, 0.0, engine_curve::Easing::Step);
+                        let w = self.active_world().clone_snapshot();
+                        let pose = self.step_camera_brain_for_world(&w, 0.0);
+                        Ok(serde_json::json!({
+                            "active_vcam": id,
+                            "pose": pose,
+                        }))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
+            "engine.cam_blend" => {
+                let eid = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| (-32602, "Missing required 'entity' u64".to_string()));
+                let dur = params
+                    .get("duration")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.65) as f32;
+                let ease_s = params
+                    .get("easing")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("ease_in_out");
+                let easing = match ease_s.to_ascii_lowercase().as_str() {
+                    "linear" => engine_curve::Easing::Linear,
+                    "ease_in" => engine_curve::Easing::EaseIn,
+                    "ease_out" => engine_curve::Easing::EaseOut,
+                    "step" => engine_curve::Easing::Step,
+                    _ => engine_curve::Easing::EaseInOut,
+                };
+                match eid {
+                    Ok(id) => {
+                        self.camera_brain.request_blend(id, dur, easing);
+                        Ok(serde_json::json!({
+                            "target_vcam": id,
+                            "duration": dur,
+                            "easing": ease_s,
+                            "is_blending": self.camera_brain.is_blending(),
+                        }))
+                    }
+                    Err(e) => Err(e),
+                }
+            }
+
+            "engine.seq_inspect" => {
+                let target_id = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64());
+                let world = self.active_world();
+                let mut found = Vec::new();
+                for &id in world.entity_ids() {
+                    if let Some(tid) = target_id {
+                        if id.0 != tid {
+                            continue;
+                        }
+                    }
+                    let Some(e) = world.hecs_entity(id) else {
+                        continue;
+                    };
+                    if let Ok(sc) = world.ecs.get::<&engine_cinematics::SequencerComp>(e) {
+                        let asset = self.resolve_sequencer_asset(&sc);
+                        let tracks: Vec<serde_json::Value> = asset
+                            .as_ref()
+                            .map(|a| {
+                                a.tracks
+                                    .iter()
+                                    .map(|t| {
+                                        serde_json::json!({
+                                            "name": t.name(),
+                                            "kind": t.kind_label(),
+                                        })
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        found.push(serde_json::json!({
+                            "entity": id.0,
+                            "sequence_uri": sc.sequence_uri,
+                            "name": asset.as_ref().map(|a| a.name.clone()),
+                            "duration": asset.as_ref().map(|a| a.duration).unwrap_or(0.0),
+                            "fps": asset.as_ref().map(|a| a.fps).unwrap_or(30.0),
+                            "playing": sc.runtime.playing,
+                            "time": sc.runtime.time,
+                            "completed": sc.runtime.completed,
+                            "track_count": tracks.len(),
+                            "tracks": tracks,
+                        }));
+                    }
+                }
+                Ok(serde_json::json!({
+                    "sequencers": found,
+                    "event_count": self.cinematics_events.len(),
+                    "events": self.cinematics_events,
+                }))
+            }
+
+            "engine.seq_play" | "engine.seq_pause" | "engine.seq_stop" => {
+                let target_id = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64());
+                if method == "engine.seq_stop" && !self.mode.is_playing() {
+                    self.clear_edit_seq_preview(queue);
+                }
+                let mut updated = 0u32;
+                let w = if let Some(ref mut pw) = self.play_world {
+                    pw
+                } else {
+                    &mut self.state.world
+                };
+                for &id in w.entity_ids() {
+                    if let Some(tid) = target_id {
+                        if id.0 != tid {
+                            continue;
+                        }
+                    }
+                    if let Some(e) = w.hecs_entity(id) {
+                        if let Ok(mut sc) = w.ecs.get::<&mut engine_cinematics::SequencerComp>(e) {
+                            match method {
+                                "engine.seq_play" => {
+                                    sc.runtime.playing = true;
+                                    sc.runtime.completed = false;
+                                    if sc.runtime.direction == 0.0 {
+                                        sc.runtime.direction = 1.0;
+                                    }
+                                }
+                                "engine.seq_pause" => {
+                                    sc.runtime.playing = false;
+                                }
+                                _ => {
+                                    sc.reset_runtime();
+                                }
+                            }
+                            updated += 1;
+                        }
+                    }
+                }
+                if method == "engine.seq_stop" {
+                    self.camera_brain.clear_forced_vcam();
+                }
+                Ok(serde_json::json!({ "ok": true, "updated": updated }))
+            }
+
+            "engine.seq_scrub" => {
+                let time = params
+                    .get("time")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.0) as f32;
+                let target_id = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64())
+                    .map(EntityId)
+                    .or_else(|| {
+                        let w = self.active_world();
+                        w.entity_ids().iter().copied().find(|&id| {
+                            w.hecs_entity(id)
+                                .map(|e| w.ecs.get::<&engine_cinematics::SequencerComp>(e).is_ok())
+                                .unwrap_or(false)
+                        })
+                    });
+                match target_id {
+                    None => Err((-32602, "No SequencerComp entity found to scrub".into())),
+                    Some(sid) => {
+                        if !self.mode.is_playing() {
+                            match self.preview_sequence_scrub_edit(device, queue, sid, time) {
+                                Ok(out) => Ok(serde_json::json!({
+                                    "mode": "edit_preview",
+                                    "entity": sid.0,
+                                    "time": out.evaluated_time,
+                                    "transforms": out.transforms.len(),
+                                    "impulses_fired": out.impulses.len(),
+                                })),
+                                Err(e) => Err((-32000, e)),
+                            }
+                        } else {
+                            if let Some(ref mut pw) = self.play_world {
+                                if let Some(e) = pw.hecs_entity(sid) {
+                                    if let Ok(mut sc) =
+                                        pw.ecs.get::<&mut engine_cinematics::SequencerComp>(e)
+                                    {
+                                        sc.runtime.time = time.max(0.0);
+                                        sc.runtime.prev_time = sc.runtime.time;
+                                    }
+                                }
+                            }
+                            self.step_sequencers_and_camera_brain(device, queue, 0.0);
+                            Ok(serde_json::json!({
+                                "mode": "play_seek",
+                                "entity": sid.0,
+                                "time": time.max(0.0),
+                            }))
+                        }
+                    }
+                }
+            }
+
+            "engine.seq_validate" => {
+                let uri_opt = params.get("uri").and_then(|v| v.as_str()).map(str::to_string);
+                let entity_opt = params
+                    .get("entity")
+                    .or_else(|| params.get("entity_id"))
+                    .and_then(|v| v.as_u64())
+                    .map(EntityId);
+                let asset_and_uri = if let Some(uri) = uri_opt {
+                    self.load_sequence_from_vfs(&uri).map(|a| (uri, a))
+                } else {
+                    let w = self.active_world();
+                    let sid = entity_opt.or_else(|| {
+                        w.entity_ids().iter().copied().find(|&id| {
+                            w.hecs_entity(id)
+                                .map(|e| w.ecs.get::<&engine_cinematics::SequencerComp>(e).is_ok())
+                                .unwrap_or(false)
+                        })
+                    });
+                    sid.and_then(|id| {
+                        let e = w.hecs_entity(id)?;
+                        let sc = w.ecs.get::<&engine_cinematics::SequencerComp>(e).ok()?;
+                        let a = self.resolve_sequencer_asset(&sc)?;
+                        Some((sc.sequence_uri.clone(), a))
+                    })
+                };
+                match asset_and_uri {
+                    Some((root_uri, asset)) => {
+                        let rep = asset.validate(&root_uri, &|u| self.load_sequence_from_vfs(u));
+                        Ok(serde_json::to_value(rep).unwrap_or_default())
+                    }
+                    None => Err((-32602, "No sequence URI or SequencerComp found to validate".into())),
                 }
             }
 

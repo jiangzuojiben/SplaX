@@ -348,12 +348,47 @@ impl EnginePlugin for VfxPlugin {
     }
 }
 
+pub struct CinematicsPlugin;
+impl EnginePlugin for CinematicsPlugin {
+    fn name(&self) -> &'static str {
+        "cinematics"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<engine_cinematics::VirtualCameraComp>::new(
+                "virtual_camera",
+                "VirtualCamera",
+                "Cinematics",
+                "🎥",
+            )
+            .with_sanitize(|c| c.sanitize()),
+        );
+        reg.register(TypedComponent::<engine_cinematics::CameraBrainComp>::new(
+            "camera_brain",
+            "CameraBrain",
+            "Cinematics",
+            "🧠",
+        ));
+        reg.register(
+            TypedComponent::<engine_cinematics::SequencerComp>::new(
+                "sequencer",
+                "Sequencer",
+                "Cinematics",
+                "🎬",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_reset_runtime(engine_cinematics::SequencerComp::reset_runtime),
+        );
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard CodeClaw engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
     reg.add_plugin(SplatPlugin);
     reg.add_plugin(CurvePlugin);
     reg.add_plugin(VfxPlugin);
+    reg.add_plugin(CinematicsPlugin);
     reg.add_plugin(GasPlugin);
     reg.add_plugin(AnimPlugin);
     reg.add_plugin(TerrainPlugin);

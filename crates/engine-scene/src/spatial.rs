@@ -189,6 +189,72 @@ pub fn eval_world_sdf(world: &GameWorld, pos: Vec3) -> SdfEvalResult {
     }
 }
 
+/// Per-frame cached world SDF solids so SpringArm / multiple probes avoid redundant `collect_world_solids`.
+pub struct WorldSpatialCache {
+    pub solids: Vec<(EntityId, String, engine_splat::scene_script::SolidNode)>,
+}
+
+impl WorldSpatialCache {
+    pub fn build(world: &GameWorld) -> Self {
+        Self {
+            solids: collect_world_solids(world),
+        }
+    }
+
+    /// Sphere-trace / swept-radius raycast against cached SDF solids (zero per-ray ECS traversal).
+    /// Excludes `ignore_entity` (e.g. the SpringArm's follow/look-at character) so the arm never self-clips!
+    pub fn raycast_solids_with_radius(
+        &self,
+        origin: Vec3,
+        dir: Vec3,
+        max_dist: f32,
+        probe_radius: f32,
+        ignore_entity: Option<EntityId>,
+    ) -> Option<f32> {
+        if self.solids.is_empty()
+            || !origin.is_finite()
+            || !dir.is_finite()
+            || !max_dist.is_finite()
+            || max_dist <= 0.0
+        {
+            return None;
+        }
+        let dir = dir.normalize_or_zero();
+        if dir.length_squared() < 0.5 {
+            return None;
+        }
+        let r = probe_radius.clamp(0.0, 2.0);
+        let mut t = 0.08f32;
+        for _ in 0..128 {
+            if t > max_dist {
+                break;
+            }
+            let p = origin + dir * t;
+            let mut best_d = f32::INFINITY;
+            for (eid, _, node) in &self.solids {
+                if ignore_entity == Some(*eid) {
+                    continue;
+                }
+                if matches!(node.op, CsgOp::Subtract | CsgOp::SmoothSubtract { .. }) {
+                    continue;
+                }
+                let (local, min_s) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
+                let d = eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_s;
+                best_d = best_d.min(d);
+            }
+            if !best_d.is_finite() {
+                return None;
+            }
+            let cleared = best_d - r;
+            if cleared < 0.004 {
+                return Some(t);
+            }
+            t += cleared.max(0.02);
+        }
+        None
+    }
+}
+
 /// Analytic raycast against BOTH the scene's SDF solids and `TerrainComp` heightfields (zero GPU required).
 pub fn raycast_world_sdf(
     world: &GameWorld,

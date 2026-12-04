@@ -3442,6 +3442,9 @@ impl LuauRuntime {
                 ScriptCommand::VfxAction(act) => {
                     out.vfx_actions.push(act);
                 }
+                ScriptCommand::SequenceAction(act) => {
+                    out.sequence_actions.push(act);
+                }
             }
         }
         if transform_dirty {
