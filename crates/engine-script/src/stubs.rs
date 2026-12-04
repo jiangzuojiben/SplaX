@@ -332,6 +332,16 @@ export type CurveApi = {
     eval: (easing_or_keys: string | { x1: number, y1: number, x2: number, y2: number } | { { time: number, value: number } }, t: number) -> number,
 }
 
+export type VfxApi = {
+    spawn: (recipe: string, pos: Vec3, opts: { normal: Vec3?, scale: number? }?) -> (),
+    stop: (handle: number) -> (),
+    set_ribbon_emitting: (entity: EntityId, emitting: boolean) -> (),
+}
+
+export type ContactApi = {
+    emit: (opts: { pos: Vec3, normal: Vec3?, surface_a: string?, surface_b: string?, entity_a: EntityId?, entity_b: EntityId?, kind: string?, impulse: number?, player_index: number? }) -> (),
+}
+
 export type DebugApi = {
     draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
     draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?) -> (),
@@ -391,6 +401,8 @@ export type ScriptContext = {
     volume: VolumeApi,
     spline: SplineApi,
     curve: CurveApi,
+    vfx: VfxApi,
+    contact: ContactApi,
     debug: DebugApi,
 }
 

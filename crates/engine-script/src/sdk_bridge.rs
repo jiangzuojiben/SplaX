@@ -1683,7 +1683,118 @@ pub(crate) fn attach_sdk_apis(
 
     attach_debug_sdk(lua, ctx, owner, "Luau")?;
     attach_spline_and_curve_sdk(lua, ctx)?;
+    attach_vfx_and_contact_sdk(lua, ctx, owner)?;
 
+    Ok(())
+}
+
+fn attach_vfx_and_contact_sdk(lua: &Lua, ctx: &Table, owner: EntityId) -> LuaResult<()> {
+    use crate::commands::ScriptVfxAction;
+
+    let vfx_api = lua.create_table()?;
+    vfx_api.set(
+        "spawn",
+        lua.create_function(
+            |lua, (recipe, pos_v, opts): (String, Value, Option<Table>)| -> LuaResult<()> {
+                let Some(pos) = parse_vec3_value(pos_v) else {
+                    return Ok(());
+                };
+                let normal = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<Value>("normal").ok())
+                    .and_then(parse_vec3_value)
+                    .unwrap_or([0.0, 1.0, 0.0]);
+                let scale = opts
+                    .as_ref()
+                    .and_then(|t| t.get::<f32>("scale").ok())
+                    .unwrap_or(1.0);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::VfxAction(
+                        ScriptVfxAction::Spawn {
+                            recipe,
+                            pos,
+                            normal,
+                            scale,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    vfx_api.set(
+        "stop",
+        lua.create_function(|lua, handle: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::VfxAction(ScriptVfxAction::Stop { handle }));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    vfx_api.set(
+        "set_ribbon_emitting",
+        lua.create_function(|lua, (eid, emitting): (u64, bool)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::VfxAction(
+                    ScriptVfxAction::SetRibbonEmitting {
+                        entity: EntityId(eid),
+                        emitting,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("vfx", vfx_api)?;
+
+    let contact_api = lua.create_table()?;
+    contact_api.set(
+        "emit",
+        lua.create_function(move |lua, opts: Table| -> LuaResult<()> {
+            let pos = opts
+                .get::<Value>("pos")
+                .ok()
+                .and_then(parse_vec3_value)
+                .unwrap_or([0.0; 3]);
+            let normal = opts
+                .get::<Value>("normal")
+                .ok()
+                .and_then(parse_vec3_value)
+                .unwrap_or([0.0, 1.0, 0.0]);
+            let surface_a = opts.get::<String>("surface_a").unwrap_or_default();
+            let surface_b = opts.get::<String>("surface_b").unwrap_or_default();
+            let kind = opts
+                .get::<String>("kind")
+                .ok()
+                .and_then(|s| engine_vfx::ContactKind::parse(&s))
+                .unwrap_or(engine_vfx::ContactKind::Impact);
+            let impulse = opts.get::<f32>("impulse").unwrap_or(5.0);
+            let entity_a = opts.get::<u64>("entity_a").ok().or(Some(owner.0));
+            let entity_b = opts.get::<u64>("entity_b").ok();
+            let player_index = opts.get::<u8>("player_index").ok();
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::VfxAction(
+                    ScriptVfxAction::EmitContact(engine_vfx::ContactEvent {
+                        pos,
+                        normal,
+                        surface_a,
+                        surface_b,
+                        kind,
+                        impulse,
+                        entity_a,
+                        entity_b,
+                        player_index,
+                    }),
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("contact", contact_api)?;
     Ok(())
 }
 

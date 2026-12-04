@@ -63,6 +63,7 @@ pub struct GpuSplatPool {
     pub base_instance_count: u32,
     pub material_count: u32,
     pub material_capacity: u32,
+    pub base_material_count: u32,
     pub use_live: bool,
     /// Incremented whenever buffers reallocate OR active buffer toggles (`rest` <-> `live`),
     /// signaling downstream passes to refresh their cached BindGroups.
@@ -71,10 +72,14 @@ pub struct GpuSplatPool {
     pub instances_cpu: Vec<GpuInstance>,
     pub materials_cpu: Vec<MaterialGpu>,
     pub splat_instance_ids_cpu: Vec<u32>,
-    /// True if any uploaded rest/overlay splat carries `SPLAT_KIND_VOLUMETRIC_MEDIA` (bit 15).
+    /// True if any uploaded rest splat carries `SPLAT_KIND_VOLUMETRIC_MEDIA` (bit 15).
     has_vol_tagged_splats: bool,
-    /// Conservative world-space AABB covering volumetric-media splats (for MBOIT shadow slot bounds).
+    /// Conservative world-space AABB covering static volumetric-media splats.
     vol_tagged_bounds: Option<([f32; 3], [f32; 3])>,
+    /// True if any dynamic Play-mode overlay splat (VFX / Ribbon) carries `SPLAT_KIND_VOLUMETRIC_MEDIA`.
+    has_vol_overlay_splats: bool,
+    /// Conservative world-space AABB covering dynamic volumetric overlay splats.
+    vol_overlay_bounds: Option<([f32; 3], [f32; 3])>,
     /// Conservative world-space AABB covering ALL uploaded splats (fallback when an instance switches to VolumetricMedia at runtime).
     scene_splat_bounds: Option<([f32; 3], [f32; 3])>,
     /// Monotonic counters (used to assert zero-reupload on Transform/Active/Material edits).
@@ -122,6 +127,7 @@ impl GpuSplatPool {
             base_instance_count: 1,
             material_count: 1,
             material_capacity: INITIAL_MATERIAL_CAPACITY,
+            base_material_count: 1,
             use_live: false,
             generation: next_generation(),
             instances_cpu: vec![GpuInstance::identity_live(0)],
@@ -129,6 +135,8 @@ impl GpuSplatPool {
             splat_instance_ids_cpu: vec![0; initial_count],
             has_vol_tagged_splats: false,
             vol_tagged_bounds: None,
+            has_vol_overlay_splats: false,
+            vol_overlay_bounds: None,
             scene_splat_bounds: None,
             splat_upload_count: 0,
             instance_write_count: 0,
@@ -136,12 +144,12 @@ impl GpuSplatPool {
         }
     }
 
-    /// True if any splat, active instance, or material in the pool routes to Track B `VolumetricMedia`.
+    /// True if any splat, active instance, overlay, or material in the pool routes to Track B `VolumetricMedia`.
     pub fn has_vol_media(&self) -> bool {
         if self.splat_count == 0 {
             return false;
         }
-        if self.has_vol_tagged_splats {
+        if self.has_vol_tagged_splats || self.has_vol_overlay_splats {
             return true;
         }
         for inst in &self.instances_cpu {
@@ -166,7 +174,15 @@ impl GpuSplatPool {
         if !self.has_vol_media() {
             return None;
         }
-        self.vol_tagged_bounds.or(self.scene_splat_bounds)
+        match (self.vol_tagged_bounds, self.vol_overlay_bounds) {
+            (Some((a0, a1)), Some((b0, b1))) => Some((
+                [a0[0].min(b0[0]), a0[1].min(b0[1]), a0[2].min(b0[2])],
+                [a1[0].max(b1[0]), a1[1].max(b1[1]), a1[2].max(b1[2])],
+            )),
+            (Some(a), None) => Some(a),
+            (None, Some(b)) => Some(b),
+            (None, None) => self.scene_splat_bounds,
+        }
     }
 
     pub fn splat_upload_count(&self) -> u64 {
@@ -386,6 +402,7 @@ impl GpuSplatPool {
             self.generation = next_generation();
         }
         self.material_count = needed;
+        self.base_material_count = needed;
         queue.write_buffer(&self.materials_buf, 0, bytemuck::cast_slice(effective));
         self.materials_cpu.clear();
         self.materials_cpu.extend_from_slice(effective);
@@ -434,6 +451,26 @@ impl GpuSplatPool {
         true
     }
 
+    /// Partial GPU slice upload directly into `live_splats_buf` during Play mode,
+    /// enabling O(entity_splats) Tier-3 persistent Contact Marks & runtime decals without full scene rebuild!
+    pub fn write_live_splats_slice(
+        &self,
+        queue: &wgpu::Queue,
+        start_idx: usize,
+        splats: &[SplatGpu],
+    ) -> bool {
+        if splats.is_empty() {
+            return false;
+        }
+        let end = start_idx.saturating_add(splats.len());
+        if end > self.base_splat_count as usize {
+            return false;
+        }
+        let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        queue.write_buffer(&self.live_splats_buf, byte_offset, bytemuck::cast_slice(splats));
+        true
+    }
+
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
     /// Copies only `[0..base_splat_count]` so any dynamic Play-mode VFX overlay tail is preserved.
     pub fn copy_rest_to_live(&self, encoder: &mut wgpu::CommandEncoder) {
@@ -460,9 +497,32 @@ impl GpuSplatPool {
         overlay_inst_ids: &[u32],
         overlay_instances: &[GpuInstance],
     ) {
+        self.update_live_overlay_with_materials(
+            device,
+            queue,
+            overlay_splats,
+            overlay_inst_ids,
+            overlay_instances,
+            &[],
+        );
+    }
+
+    /// Append or replace Play-mode dynamic overlay splats, instances, AND dedicated overlay materials
+    /// (for Dual-Track VFX particles, Ribbon Trails, and Tier-2 Transient Contact Marks).
+    /// Automatically tracks `SPLAT_KIND_VOLUMETRIC_MEDIA` so Track B activates dynamically!
+    pub fn update_live_overlay_with_materials(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        overlay_splats: &[SplatGpu],
+        overlay_inst_ids: &[u32],
+        overlay_instances: &[GpuInstance],
+        overlay_materials: &[MaterialGpu],
+    ) {
         debug_assert_eq!(overlay_splats.len(), overlay_inst_ids.len());
         let base_s = self.base_splat_count as usize;
         let base_i = self.base_instance_count as usize;
+        let base_m = self.base_material_count.max(1) as usize;
         let total_splats = base_s + overlay_splats.len();
         let total_padded = Self::padded_for(total_splats);
 
@@ -492,6 +552,29 @@ impl GpuSplatPool {
 
         self.splat_count = total_splats as u32;
         self.padded_count = total_padded;
+
+        // Scan dynamic overlay splats for Track B volumetric media tags & bounds
+        let mut has_vol = false;
+        let mut vmin = [f32::INFINITY; 3];
+        let mut vmax = [f32::NEG_INFINITY; 3];
+        for sp in overlay_splats {
+            if (sp.cov1_kind[3].to_bits() & (engine_splat::types::SPLAT_KIND_VOLUMETRIC_MEDIA as u32)) != 0 {
+                has_vol = true;
+                for a in 0..3 {
+                    let v = sp.pos_density[a];
+                    if v.is_finite() {
+                        vmin[a] = vmin[a].min(v - 0.5);
+                        vmax[a] = vmax[a].max(v + 0.5);
+                    }
+                }
+            }
+        }
+        self.has_vol_overlay_splats = has_vol;
+        self.vol_overlay_bounds = if has_vol && vmin[0].is_finite() {
+            Some((vmin, vmax))
+        } else {
+            None
+        };
 
         if !overlay_splats.is_empty() {
             let splat_off = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
@@ -537,17 +620,48 @@ impl GpuSplatPool {
         }
         self.instance_count = needed_insts;
         self.instance_write_count = self.instance_write_count.saturating_add(1);
+
+        // Update material table tail (preserving base [0..base_m])
+        self.materials_cpu.truncate(base_m);
+        self.materials_cpu.extend_from_slice(overlay_materials);
+        let needed_mats = self.materials_cpu.len().max(1) as u32;
+        if needed_mats > self.material_capacity {
+            let new_cap = needed_mats
+                .next_power_of_two()
+                .max(INITIAL_MATERIAL_CAPACITY);
+            self.materials_buf = allocate_materials_buffer(device, new_cap);
+            self.material_capacity = new_cap;
+            self.generation = next_generation();
+            queue.write_buffer(
+                &self.materials_buf,
+                0,
+                bytemuck::cast_slice(&self.materials_cpu),
+            );
+        } else if !overlay_materials.is_empty() {
+            let off = (base_m as u64) * std::mem::size_of::<MaterialGpu>() as u64;
+            queue.write_buffer(
+                &self.materials_buf,
+                off,
+                bytemuck::cast_slice(overlay_materials),
+            );
+        }
+        self.material_count = needed_mats;
     }
 
-    /// Strip any Play-mode dynamic overlay tail and restore `splat_count` / `instance_count` to rest counts.
+    /// Strip any Play-mode dynamic overlay tail and restore `splat_count` / `instance_count` / `material_count`.
     pub fn clear_live_overlay(&mut self) {
         self.splat_count = self.base_splat_count;
         self.padded_count = Self::padded_for(self.base_splat_count as usize);
         self.instance_count = self.base_instance_count.max(1);
+        self.material_count = self.base_material_count.max(1);
+        self.has_vol_overlay_splats = false;
+        self.vol_overlay_bounds = None;
         self.splat_instance_ids_cpu
             .truncate(self.base_splat_count as usize);
         self.instances_cpu
             .truncate(self.base_instance_count.max(1) as usize);
+        self.materials_cpu
+            .truncate(self.base_material_count.max(1) as usize);
     }
 
     pub fn reset_draw_indirect(&self, queue: &wgpu::Queue) {

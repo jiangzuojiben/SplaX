@@ -724,6 +724,29 @@ pub(crate) fn step_play_gameplay_tick(
             }
         }
 
+        // Emit automatic Material Contact event when the character lands on a surface
+        if step_out.landed_this_tick {
+            let pos = Vec3::from(step_out.new_pos);
+            let surface_a = crate::vfx_bridge::resolve_world_surface_material(pw, Some(cid), pos);
+            let ground_eid = step_out.ground_entity.map(EntityId);
+            let surface_b = crate::vfx_bridge::resolve_world_surface_material(pw, ground_eid, pos);
+            let impulse = (step_out.vertical_speed.abs()).clamp(2.0, 20.0);
+            out.vfx_actions
+                .push(engine_script::ScriptVfxAction::EmitContact(
+                    engine_vfx::ContactEvent {
+                        pos: step_out.new_pos,
+                        normal: [0.0, 1.0, 0.0],
+                        surface_a,
+                        surface_b,
+                        kind: engine_vfx::ContactKind::Land,
+                        impulse,
+                        entity_a: Some(cid.0),
+                        entity_b: step_out.ground_entity,
+                        player_index: Some(0),
+                    },
+                ));
+        }
+
         // Automatically drive AnimPlayerComp locomotion parameters using configurable `GameplayConventions`
         if auto_drive_anim {
             if let Ok(mut ap) = pw.ecs.get::<&mut AnimPlayerComp>(e) {

@@ -70,6 +70,11 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.spline_inspect", "Inspect a SplineComp entity (points, arc-length, bounds)", "object"),
         ("engine.spline_sample", "Sample a world-space point & Parallel Transport frame along a SplineComp", "object"),
         ("engine.spline_closest_point", "Find the closest arc-length point on a SplineComp to a 3D world position", "object"),
+        ("engine.vfx_spawn", "Spawn a data-driven .vfx.ron Effect Recipe or built-in preset at a world position", "object"),
+        ("engine.vfx_inspect", "Inspect active VFX instances, live particle count, transient contact marks, and loaded recipes", "object"),
+        ("engine.vfx_reload", "Reload project .contacts.ron matrix and preloaded .vfx.ron recipes from VFS", "object"),
+        ("engine.contact_emit", "Emit a physical material ContactEvent through the Contact Response Matrix (VFX + Mark + Audio + Rumble)", "object"),
+        ("engine.contact_inspect", "Inspect the active ContactMatrixAsset rules and multi-modal dispatch statistics", "object"),
         ("engine.ui_inspect", "Inspect retained pixel UI canvases and widget trees", "object"),
         ("engine.ui_click", "Programmatically click a named UI Button node", "object"),
         ("engine.ui_set_text", "Update text of a named UI node", "object"),
@@ -142,6 +147,11 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.spline_inspect",
     "engine.spline_sample",
     "engine.spline_closest_point",
+    "engine.vfx_spawn",
+    "engine.vfx_inspect",
+    "engine.vfx_reload",
+    "engine.contact_emit",
+    "engine.contact_inspect",
     "engine.ui_inspect",
     "engine.ui_click",
     "engine.ui_set_text",
@@ -984,6 +994,94 @@ impl EngineHost {
                     "sample": ws,
                 }))
             }
+
+            "engine.vfx_spawn" => {
+                let Some(recipe) = params.get("recipe").and_then(|v| v.as_str()) else {
+                    return Some(Err((-32602, "Missing `recipe` for engine.vfx_spawn".into())));
+                };
+                let pos = params
+                    .get("pos")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([0.0; 3]);
+                let normal = params
+                    .get("normal")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([0.0, 1.0, 0.0]);
+                let scale = params
+                    .get("scale")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(1.0) as f32;
+                if self.vfx.resolve_recipe(recipe).is_none() {
+                    self.load_vfx_recipe_from_vfs(recipe);
+                }
+                match self.vfx.spawn_recipe(
+                    recipe,
+                    None,
+                    glam::Vec3::from(pos),
+                    glam::Vec3::from(normal),
+                    scale,
+                ) {
+                    Some(handle) => {
+                        self.vfx_stats.recipes_spawned =
+                            self.vfx_stats.recipes_spawned.saturating_add(1);
+                        self.vfx_stats.last_vfx_recipe = Some(recipe.to_string());
+                        Ok(serde_json::json!({
+                            "handle": handle,
+                            "recipe": recipe,
+                            "active_instances": self.vfx.instances.len(),
+                        }))
+                    }
+                    None => Err((-32602, format!("Unknown VFX recipe '{recipe}'"))),
+                }
+            }
+
+            "engine.vfx_inspect" => {
+                let mut names: Vec<String> = self.vfx.recipes.keys().cloned().collect();
+                names.sort();
+                Ok(serde_json::json!({
+                    "active_instances": self.vfx.instances.len(),
+                    "particle_count": self.vfx.particle_count(),
+                    "contact_mark_count": self.vfx.contact_mark_count(),
+                    "max_particles": self.vfx.max_particles,
+                    "max_contact_marks": self.vfx.max_contact_marks,
+                    "loaded_recipes": names,
+                    "stats": self.vfx_stats,
+                }))
+            }
+
+            "engine.vfx_reload" => {
+                self.load_project_vfx_assets();
+                Ok(serde_json::json!({
+                    "reloaded": true,
+                    "recipe_count": self.vfx.recipes.len(),
+                    "contact_rule_count": self.vfx.contact_matrix.rules.len(),
+                }))
+            }
+
+            "engine.contact_emit" => {
+                let ev: engine_vfx::ContactEvent = match serde_json::from_value(params) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        return Some(Err((
+                            -32602,
+                            format!("Invalid engine.contact_emit params: {e}"),
+                        )));
+                    }
+                };
+                let plan = self.dispatch_contact_event(ev);
+                Ok(serde_json::json!({
+                    "matched": plan.is_some(),
+                    "plan": plan,
+                    "stats": self.vfx_stats,
+                }))
+            }
+
+            "engine.contact_inspect" => Ok(serde_json::json!({
+                "matrix_name": self.vfx.contact_matrix.name,
+                "rule_count": self.vfx.contact_matrix.rules.len(),
+                "rules": self.vfx.contact_matrix.rules,
+                "stats": self.vfx_stats,
+            })),
 
             "engine.ui_inspect" => {
                 let ent = params.get("entity").and_then(|v| v.as_u64()).map(EntityId);

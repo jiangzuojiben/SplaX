@@ -7,6 +7,7 @@ pub mod native_plugins;
 pub mod rpc;
 pub mod schedule;
 pub mod ui_bridge;
+pub mod vfx_bridge;
 pub mod volume_sync;
 
 #[cfg(test)]
@@ -21,5 +22,7 @@ mod gameplay_tests;
 mod input_tests;
 #[cfg(test)]
 mod living_world_tests;
+#[cfg(test)]
+mod vfx_tests;
 #[cfg(test)]
 mod volume_tests;

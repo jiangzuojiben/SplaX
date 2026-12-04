@@ -8,6 +8,10 @@ use engine_curve::{
     ColorGradient, ControlPoint, Curve1D, Easing, Spline3D, SplineComp, SplineFollowerComp,
     SplineSweepComp, SweepProfile,
 };
+use engine_vfx::{
+    ContactEvent, ContactMarkDef, ContactMatrixAsset, ContactRule, RibbonTrailComp,
+    SurfaceMaterialComp, VfxEmitterComp, VfxRecipeAsset,
+};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::MpmBodyComp;
 use engine_ecs::registry::global_component_registry;
@@ -60,6 +64,8 @@ pub const SCHEMA_TARGETS: &[&str] = &[
     "input",
     "debug",
     "curve",
+    "vfx",
+    "contacts",
 ];
 
 /// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
@@ -166,6 +172,9 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "spline": schema_for!(SplineComp),
             "spline_follower": schema_for!(SplineFollowerComp),
             "spline_sweep": schema_for!(SplineSweepComp),
+            "vfx_emitter": schema_for!(VfxEmitterComp),
+            "ribbon_trail": schema_for!(RibbonTrailComp),
+            "surface_material": schema_for!(SurfaceMaterialComp),
         }),
         "curve" | "spline" => serde_json::json!({
             "easing": schema_for!(Easing),
@@ -177,6 +186,18 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "spline_comp": schema_for!(SplineComp),
             "spline_follower_comp": schema_for!(SplineFollowerComp),
             "spline_sweep_comp": schema_for!(SplineSweepComp),
+        }),
+        "vfx" => serde_json::json!({
+            "vfx_recipe": schema_for!(VfxRecipeAsset),
+            "vfx_emitter": schema_for!(VfxEmitterComp),
+            "ribbon_trail": schema_for!(RibbonTrailComp),
+        }),
+        "contacts" | "contact" => serde_json::json!({
+            "contact_matrix": schema_for!(ContactMatrixAsset),
+            "contact_rule": schema_for!(ContactRule),
+            "contact_mark": schema_for!(ContactMarkDef),
+            "contact_event": schema_for!(ContactEvent),
+            "surface_material": schema_for!(SurfaceMaterialComp),
         }),
         other => {
             return Err(format!(

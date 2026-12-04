@@ -161,6 +161,9 @@ pub struct EngineHost {
     pub debug_draw: engine_debug::DebugDrawQueue,
     /// 240-frame rolling per-stage CPU/Schedule profiler with Perfetto / Chrome Trace export.
     pub profiler: engine_debug::FrameProfiler,
+    /// Data-driven `.vfx.ron` particle simulator, Dual-Track Ribbon Trails & `.contacts.ron` matrix.
+    pub vfx: engine_vfx::VfxSimulator,
+    pub vfx_stats: crate::vfx_bridge::VfxDispatchStats,
     pub frame_counter: u64,
     next_rpc_corr_id: u64,
     /// Explicit 8-stage frame & reconciliation scheduler.
@@ -540,6 +543,8 @@ impl EngineHost {
             debug_cvars,
             debug_draw: engine_debug::DebugDrawQueue::default(),
             profiler: engine_debug::FrameProfiler::default(),
+            vfx: engine_vfx::VfxSimulator::default(),
+            vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
             frame_counter: 0,
             next_rpc_corr_id: 1,
             schedule: EngineSchedule::new(),
@@ -579,6 +584,7 @@ impl EngineHost {
             saved_edit_camera: None,
             last_viewport_size: (vw, vh),
         };
+        host.load_project_vfx_assets();
         // Execute initial sync stages ONCE — zero double-baking!
         let _ = host.run_sync_schedule(device, queue, None);
         host
@@ -1656,6 +1662,8 @@ impl EngineHost {
         self.char_move_holds.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
+        self.vfx.reset_runtime();
+        self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.mark_dirty();
         self.mpm.clear_kinematic_colliders();
         self.clock.reset();
@@ -1734,6 +1742,8 @@ impl EngineHost {
         self.char_move_holds.clear();
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
+        self.vfx.reset_runtime();
+        self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.deactivate_and_restore();
         self.mpm.clear_kinematic_colliders();
         self.pool.clear_live_overlay();
@@ -2275,6 +2285,10 @@ impl EngineHost {
                 if !merged_out.debug_actions.is_empty() {
                     let dacts = std::mem::take(&mut merged_out.debug_actions);
                     self.apply_script_debug_actions(&dacts);
+                }
+                if !merged_out.vfx_actions.is_empty() {
+                    let vacts = std::mem::take(&mut merged_out.vfx_actions);
+                    self.apply_script_vfx_actions(&vacts);
                 }
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
@@ -6152,6 +6166,10 @@ impl EngineHost {
                             let dacts = std::mem::take(&mut out.debug_actions);
                             self.apply_script_debug_actions(&dacts);
                         }
+                        if !out.vfx_actions.is_empty() {
+                            let vacts = std::mem::take(&mut out.vfx_actions);
+                            self.apply_script_vfx_actions(&vacts);
+                        }
                         let t_gp = std::time::Instant::now();
                         step_play_gameplay_tick(
                             &mut pw,
@@ -6204,6 +6222,10 @@ impl EngineHost {
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
+                        if !out.vfx_actions.is_empty() {
+                            let vacts = std::mem::take(&mut out.vfx_actions);
+                            self.apply_script_vfx_actions(&vacts);
+                        }
                         self.apply_play_world_script_output(device, queue, &out);
                         any_script = true;
                     }
@@ -6213,6 +6235,11 @@ impl EngineHost {
                     if self.step_animation_ticks_cpu(device, queue, 1, tick_dt, step_time) {
                         any_anim = true;
                     }
+                }
+                // Step VFX recipes, Dual-Track Ribbon Trails & Contact Marks AFTER Animation/Gameplay
+                // so BoneSocketComp sword tips & character transforms are 100% up to date!
+                if self.mode.is_playing() {
+                    self.step_vfx_and_upload_overlay(device, queue, tick_dt);
                 }
                 if rem_sim > 0 {
                     rem_sim -= 1;

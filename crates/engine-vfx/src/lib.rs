@@ -1,0 +1,96 @@
+//! `engine-vfx`: L1 headless data-driven `.vfx.ron` Effect Recipes, Dual-Track Anisotropic
+//! Splat Ribbon Trails, and `.contacts.ron` Material Contact Response Matrix.
+
+pub mod components;
+pub mod contacts;
+pub mod recipe;
+pub mod ribbon;
+pub mod simulator;
+
+pub use components::{SurfaceMaterialComp, VfxEmitterComp};
+pub use contacts::{
+    ContactEvent, ContactKind, ContactMarkDef, ContactMarkTier, ContactMatrixAsset,
+    ContactResponsePlan, ContactRule,
+};
+pub use recipe::{
+    AppearanceDef, BurstDef, EmissionDef, EmitterShape, KinematicsDef, MAX_SUB_EMITTER_DEPTH,
+    MAX_VFX_LAYERS, PaletteAlignMode, SimulationSpace, SubEmitterDef, SubEmitterTrigger,
+    VfxLayerDef, VfxRecipeAsset, VfxShadingMode,
+};
+pub use ribbon::{MAX_RIBBON_HISTORY, RibbonRenderMode, RibbonSamplePoint, RibbonTrailComp};
+pub use simulator::{ActiveVfxInstance, TransientContactMark, VfxOverlayOutput, VfxSimulator};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Vec3;
+
+    #[test]
+    fn vfx_recipe_ron_roundtrip_and_simulation_collision_sub_emitter() {
+        let mut rec = VfxRecipeAsset::preset_metal_sparks();
+        rec.layers[0].sub_emitters.push(SubEmitterDef {
+            trigger: SubEmitterTrigger::OnDeath,
+            recipe_uri: "dust_puff".into(),
+            inherit_velocity: 0.1,
+            probability: 1.0,
+        });
+        assert!(rec.validate().is_empty());
+        let ron_s = rec.to_ron_pretty().unwrap();
+        let back = VfxRecipeAsset::from_ron(&ron_s).unwrap();
+        assert_eq!(rec, back);
+
+        let mut sim = VfxSimulator::default();
+        let h = sim
+            .spawn_recipe("metal_sparks", Some(rec), Vec3::new(0.0, 1.0, 0.0), Vec3::Y, 1.0)
+            .unwrap();
+        assert!(h > 0);
+        for _ in 0..10 {
+            sim.step(1.0 / 60.0, |p| Some((p.y, Vec3::Y)));
+        }
+        assert!(sim.particle_count() >= 10, "sparks should emit and remain alive");
+        let overlay = sim.build_overlay_splats(None, 4, 4, &[], 0.16);
+        assert!(!overlay.splats.is_empty());
+        assert_eq!(overlay.materials.len(), 3);
+    }
+
+    #[test]
+    fn ribbon_trail_emits_dual_track_anisotropic_splats() {
+        let mut rib = RibbonTrailComp::default();
+        rib.render_mode = RibbonRenderMode::OpaquePixelSlash;
+        for i in 0..8 {
+            let a = i as f32 * 0.25;
+            let base = Vec3::new(a.cos() * 0.5, 1.0, a.sin() * 0.5);
+            let tip = Vec3::new(a.cos() * 1.6, 1.2, a.sin() * 1.6);
+            rib.record_world_sample(base, tip, i as f32 * 0.02);
+        }
+        let mut splats = Vec::new();
+        rib.emit_splats(0.15, None, 2, &mut splats);
+        assert!(splats.len() >= 14, "expected smooth slash splats, got {}", splats.len());
+    }
+
+    #[test]
+    fn contact_matrix_symmetric_specificity_and_ron_roundtrip() {
+        let mat = ContactMatrixAsset::default_gameplay_matrix();
+        let ron_s = mat.to_ron_pretty().unwrap();
+        let back = ContactMatrixAsset::from_ron(&ron_s).unwrap();
+        assert_eq!(mat, back);
+
+        // Symmetric lookup: stone x metal must match metal x stone rule!
+        let ev = ContactEvent {
+            pos: [0.0, 0.5, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            surface_a: "stone".into(),
+            surface_b: "metal".into(),
+            kind: ContactKind::Slash,
+            impulse: 6.0,
+            entity_a: None,
+            entity_b: None,
+            player_index: Some(0),
+        };
+        let plan = mat.resolve(&ev).expect("should match metal x stone slash");
+        assert_eq!(plan.vfx_recipe.as_deref(), Some("metal_sparks"));
+        assert_eq!(plan.audio_event.as_deref(), Some("Play_Impact_Metal_Stone"));
+        assert!(plan.contact_mark.is_some());
+        assert!(plan.rumble.is_some());
+    }
+}

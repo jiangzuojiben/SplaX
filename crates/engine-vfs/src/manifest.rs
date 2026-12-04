@@ -390,6 +390,39 @@ impl Default for ProjectDebugConfig {
     }
 }
 
+/// Assetized VFX recipes & Contact Response Matrix configuration (`claw.project.ron`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectVfxConfig {
+    /// Optional VFS path to `.contacts.ron` matrix (defaults to built-in gameplay matrix when `None`).
+    #[serde(default)]
+    pub contact_matrix: Option<String>,
+    /// Optional `.vfx.ron` recipe URIs to preload on project open.
+    #[serde(default)]
+    pub preload_recipes: Vec<String>,
+    #[serde(default = "default_max_vfx_particles")]
+    pub max_particles: u32,
+    #[serde(default = "default_max_contact_marks")]
+    pub max_contact_marks: u32,
+}
+
+fn default_max_vfx_particles() -> u32 {
+    8192
+}
+fn default_max_contact_marks() -> u32 {
+    512
+}
+
+impl Default for ProjectVfxConfig {
+    fn default() -> Self {
+        Self {
+            contact_matrix: None,
+            preload_recipes: Vec::new(),
+            max_particles: default_max_vfx_particles(),
+            max_contact_marks: default_max_contact_marks(),
+        }
+    }
+}
+
 /// Canonical external game project manifest (`claw.project.ron`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectManifest {
@@ -423,6 +456,8 @@ pub struct ProjectManifest {
     pub shipping: ShippingConfig,
     #[serde(default)]
     pub debug: ProjectDebugConfig,
+    #[serde(default)]
+    pub vfx: ProjectVfxConfig,
 }
 
 impl Default for ProjectManifest {
@@ -442,6 +477,7 @@ impl Default for ProjectManifest {
             render_defaults: None,
             shipping: ShippingConfig::default(),
             debug: ProjectDebugConfig::default(),
+            vfx: ProjectVfxConfig::default(),
         }
     }
 }
