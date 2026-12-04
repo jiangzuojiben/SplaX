@@ -275,10 +275,49 @@ impl EnginePlugin for InputPlugin {
     }
 }
 
+pub struct CurvePlugin;
+impl EnginePlugin for CurvePlugin {
+    fn name(&self) -> &'static str {
+        "curve"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<engine_curve::SplineComp>::new(
+                "spline",
+                "Spline",
+                "Geometry",
+                "〰️",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_reset_runtime(|c| c.reset_runtime()),
+        );
+        reg.register(
+            TypedComponent::<engine_curve::SplineFollowerComp>::new(
+                "spline_follower",
+                "SplineFollower",
+                "Gameplay",
+                "🚆",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_reset_runtime(|c| c.reset_runtime()),
+        );
+        reg.register(
+            TypedComponent::<engine_curve::SplineSweepComp>::new(
+                "spline_sweep",
+                "SplineSweep",
+                "Geometry",
+                "🪢",
+            )
+            .with_sanitize(|c| c.sanitize()),
+        );
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard CodeClaw engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
     reg.add_plugin(SplatPlugin);
+    reg.add_plugin(CurvePlugin);
     reg.add_plugin(GasPlugin);
     reg.add_plugin(AnimPlugin);
     reg.add_plugin(TerrainPlugin);

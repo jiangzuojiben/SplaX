@@ -336,6 +336,56 @@ pub enum EngineCommand {
         entity: EntityId,
         spline: TerrainSpline,
     },
+    /// Replace all control points on a `SplineComp` entity.
+    SplineSetPoints {
+        entity: EntityId,
+        points: Vec<engine_curve::ControlPoint>,
+        #[serde(default)]
+        closed: Option<bool>,
+    },
+    /// Append or insert a control point onto a `SplineComp` entity.
+    SplineAddPoint {
+        entity: EntityId,
+        point: engine_curve::ControlPoint,
+        #[serde(default)]
+        index: Option<usize>,
+    },
+    /// Move a single control point (and optionally adjust its handles/radius/width/bank).
+    SplineMovePoint {
+        entity: EntityId,
+        index: usize,
+        pos: [f32; 3],
+        #[serde(default)]
+        handle_in: Option<[f32; 3]>,
+        #[serde(default)]
+        handle_out: Option<[f32; 3]>,
+        #[serde(default)]
+        radius: Option<f32>,
+        #[serde(default)]
+        width: Option<f32>,
+        #[serde(default)]
+        bank_deg: Option<f32>,
+    },
+    /// Remove a control point by index from a `SplineComp` entity.
+    SplineRemovePoint {
+        entity: EntityId,
+        index: usize,
+    },
+    /// Stamp a `SplineComp` entity onto a `TerrainComp` entity as a Road/River/Ridge spline.
+    SplineApplyToTerrain {
+        spline_entity: EntityId,
+        terrain_entity: EntityId,
+        #[serde(default)]
+        kind: engine_terrain::TerrainSplineKind,
+        #[serde(default = "default_spline_terrain_depth")]
+        depth: f32,
+        #[serde(default = "default_spline_terrain_falloff")]
+        falloff: f32,
+        #[serde(default)]
+        biome_id: Option<u8>,
+        #[serde(default)]
+        flow_speed: Option<f32>,
+    },
     TerrainReclassifyBiomes {
         entity: EntityId,
     },
@@ -505,6 +555,18 @@ pub enum EngineQuery {
     GasInspect { entity: EntityId },
     AnimInspect { entity: EntityId },
     TerrainInspect { entity: EntityId },
+    SplineInspect { entity: EntityId },
+    SplineSample {
+        entity: EntityId,
+        /// Distance (or normalized `[0, 1]` when `normalized == true`).
+        t: f32,
+        #[serde(default)]
+        normalized: bool,
+    },
+    SplineClosestPoint {
+        entity: EntityId,
+        world_pos: [f32; 3],
+    },
     TerrainSample {
         #[serde(default)]
         entity: Option<EntityId>,
@@ -571,6 +633,12 @@ fn default_one_step() -> u32 {
 }
 fn default_blast_power() -> f32 {
     5.0
+}
+fn default_spline_terrain_depth() -> f32 {
+    0.45
+}
+fn default_spline_terrain_falloff() -> f32 {
+    0.75
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

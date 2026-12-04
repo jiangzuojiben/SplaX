@@ -205,6 +205,7 @@ pub(crate) fn world_has_gameplay_components(pw: &GameWorld) -> bool {
                     || pw.ecs.get::<&NavAgentComp>(e).is_ok()
                     || pw.ecs.get::<&TriggerVolumeComp>(e).is_ok()
                     || pw.ecs.get::<&NavGridComp>(e).is_ok()
+                    || pw.ecs.get::<&engine_curve::SplineFollowerComp>(e).is_ok()
             })
             .unwrap_or(false)
     })
@@ -361,6 +362,31 @@ pub(crate) fn step_play_gameplay_tick(
                     NavGoal::FollowEntity { target_entity, .. } => {
                         entity_positions.get(&EntityId(target_entity)).copied()
                     }
+                    NavGoal::FollowSpline {
+                        spline_entity,
+                        loop_spline,
+                        lookahead_dist,
+                    } => pw.hecs_entity(EntityId(spline_entity)).and_then(|se| {
+                        let global = pw
+                            .ecs
+                            .get::<&GlobalTransform>(se)
+                            .map(|g| g.0)
+                            .unwrap_or(Mat4::IDENTITY);
+                        let sp = pw.ecs.get::<&engine_curve::SplineComp>(se).ok()?;
+                        let lut = sp.lut_readonly();
+                        if lut.total_length <= 1e-4 {
+                            return None;
+                        }
+                        let local_q = global.inverse().transform_point3(Vec3::from(agent_pos));
+                        let cp = lut.closest_point(local_q);
+                        let next_d = if loop_spline || lut.closed {
+                            (cp.distance + lookahead_dist).rem_euclid(lut.total_length)
+                        } else {
+                            (cp.distance + lookahead_dist).min(lut.total_length)
+                        };
+                        let ws = lut.sample_by_distance(next_d).transform_world(global);
+                        Some(ws.pos)
+                    }),
                     _ => None,
                 });
             let has_kcc = pw
@@ -713,6 +739,75 @@ pub(crate) fn step_play_gameplay_tick(
                 if !conventions.anim_param_moving.is_empty() {
                     ap.set_bool(conventions.anim_param_moving.clone(), step_out.horizontal_speed > 0.15);
                 }
+            }
+        }
+    }
+
+    // 5b. Step all active `SplineFollowerComp` entities along their referenced `SplineComp` arc-length LUT
+    let follower_ids: Vec<EntityId> = pw
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            pw.is_effective_active(id)
+                && pw
+                    .hecs_entity(id)
+                    .map(|e| pw.ecs.get::<&engine_curve::SplineFollowerComp>(e).is_ok())
+                    .unwrap_or(false)
+        })
+        .collect();
+    for fid in follower_ids {
+        let Some(fe) = pw.hecs_entity(fid) else {
+            continue;
+        };
+        let spline_eid = match pw.ecs.get::<&engine_curve::SplineFollowerComp>(fe) {
+            Ok(f) if f.enabled => EntityId(f.spline_entity_id),
+            _ => continue,
+        };
+        let Some(se) = pw.hecs_entity(spline_eid) else {
+            continue;
+        };
+        let spline_world = pw
+            .ecs
+            .get::<&GlobalTransform>(se)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        let lut_opt = pw
+            .ecs
+            .get::<&engine_curve::SplineComp>(se)
+            .ok()
+            .map(|s| s.lut_readonly());
+        let Some(lut) = lut_opt else {
+            continue;
+        };
+        if lut.total_length <= 1e-4 {
+            continue;
+        }
+        let sample_opt = pw
+            .ecs
+            .get::<&mut engine_curve::SplineFollowerComp>(fe)
+            .ok()
+            .map(|mut fol| {
+                let d = fol.step_distance(lut.total_length, lut.closed, dt);
+                let sp = lut.sample_by_distance(d).transform_world(spline_world);
+                (sp, fol.orient_to_tangent, fol.apply_bank, fol.offset)
+            });
+        if let Some((sp, orient, apply_bank, offset)) = sample_opt {
+            let world_pos = sp.pos_vec()
+                + sp.binormal_vec() * offset[0]
+                + sp.normal_vec() * offset[1]
+                + sp.tangent_vec() * offset[2];
+            if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(fe) {
+                tr.pos = world_pos.to_array();
+                if orient {
+                    let mut rot = sp.euler_deg();
+                    if !apply_bank {
+                        rot[2] = 0.0;
+                    }
+                    tr.rot_deg = rot;
+                }
+                any_transform_changed = true;
+                out.dirty_instances.push(fid);
             }
         }
     }

@@ -305,6 +305,33 @@ export type VolumeApi = {
     spawn_smoke: (name: string, pos: Vec3, scale: Vec3?, density: number?, ttl: number?) -> (),
 }
 
+export type SplineSample = {
+    pos: Vec3,
+    tangent: Vec3,
+    normal: Vec3,
+    binormal: Vec3,
+    rot_deg: Vec3,
+    distance: number,
+    t: number,
+    radius: number,
+    width: number,
+    bank_deg: number,
+}
+
+export type SplineApi = {
+    length: (entity: EntityId) -> number,
+    point_count: (entity: EntityId) -> number,
+    sample: (entity: EntityId, dist_or_t: number, normalized: boolean?) -> SplineSample?,
+    closest_point: (entity: EntityId, world_pos: Vec3) -> { pos: Vec3, distance: number, t: number, dist_sq: number, tangent: Vec3 }?,
+    set_point: (entity: EntityId, index_1based: number, pos: Vec3, radius: number?, width: number?) -> (),
+    add_point: (entity: EntityId, pos: Vec3, radius: number?, width: number?) -> (),
+    set_follower: (entity: EntityId, opts: { speed: number?, distance: number?, enabled: boolean? }) -> (),
+}
+
+export type CurveApi = {
+    eval: (easing_or_keys: string | { x1: number, y1: number, x2: number, y2: number } | { { time: number, value: number } }, t: number) -> number,
+}
+
 export type DebugApi = {
     draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
     draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?) -> (),
@@ -362,6 +389,8 @@ export type ScriptContext = {
     pcg: PcgApi,
     physics: PhysicsApi,
     volume: VolumeApi,
+    spline: SplineApi,
+    curve: CurveApi,
     debug: DebugApi,
 }
 

@@ -4,6 +4,10 @@ use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceC
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
 use engine_core::render_settings::{RenderSettings, VolumeSettings, VolumetricFogSettings};
+use engine_curve::{
+    ColorGradient, ControlPoint, Curve1D, Easing, Spline3D, SplineComp, SplineFollowerComp,
+    SplineSweepComp, SweepProfile,
+};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::MpmBodyComp;
 use engine_ecs::registry::global_component_registry;
@@ -55,6 +59,7 @@ pub const SCHEMA_TARGETS: &[&str] = &[
     "volume",
     "input",
     "debug",
+    "curve",
 ];
 
 /// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
@@ -158,6 +163,20 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "splat_paint_layer": schema_for!(SplatPaintLayerComp),
             "sprite_extrude": schema_for!(SpriteExtrudeComp),
             "volume": schema_for!(VolumeComp),
+            "spline": schema_for!(SplineComp),
+            "spline_follower": schema_for!(SplineFollowerComp),
+            "spline_sweep": schema_for!(SplineSweepComp),
+        }),
+        "curve" | "spline" => serde_json::json!({
+            "easing": schema_for!(Easing),
+            "curve1d": schema_for!(Curve1D),
+            "color_gradient": schema_for!(ColorGradient),
+            "control_point": schema_for!(ControlPoint),
+            "spline3d": schema_for!(Spline3D),
+            "sweep_profile": schema_for!(SweepProfile),
+            "spline_comp": schema_for!(SplineComp),
+            "spline_follower_comp": schema_for!(SplineFollowerComp),
+            "spline_sweep_comp": schema_for!(SplineSweepComp),
         }),
         other => {
             return Err(format!(

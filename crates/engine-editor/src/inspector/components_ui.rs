@@ -82,6 +82,9 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(UiCanvasInspector),
         Box::new(VolumeInspector),
         Box::new(PlayerInputInspector),
+        Box::new(SplineInspector),
+        Box::new(SplineFollowerInspector),
+        Box::new(SplineSweepInspector),
     ]
 }
 
@@ -884,6 +887,19 @@ impl ComponentInspector for ProceduralSdfInspector {
                     changed = true;
                     discrete = true;
                 }
+            }
+            SdfShape::SplineSweep {
+                spline,
+                cap_ends,
+                ..
+            } => {
+                changed |= ui.checkbox(&mut spline.closed, "Closed Loop").changed();
+                changed |= ui.checkbox(cap_ends, "Cap Ends").changed();
+                ui.small(format!(
+                    "SplineSweep: {} control points ({:?})",
+                    spline.points.len(),
+                    spline.kind
+                ));
             }
         }
 
@@ -3641,6 +3657,7 @@ impl ComponentInspector for TerrainInspector {
                             name: format!("River_{}", tc.splines.len() + 1),
                             kind: TerrainSplineKind::River,
                             points_xz: vec![[-half, -half * 0.5], [0.0, 0.0], [half, half * 0.5]],
+                            spline3d: None,
                             width: 1.1,
                             falloff: 0.85,
                             depth: 0.95,
@@ -3660,6 +3677,7 @@ impl ComponentInspector for TerrainInspector {
                             name: format!("Road_{}", tc.splines.len() + 1),
                             kind: TerrainSplineKind::Road,
                             points_xz: vec![[-half, half * 0.4], [0.0, 0.25], [half, -half * 0.35]],
+                            spline3d: None,
                             width: 0.85,
                             falloff: 0.65,
                             depth: 0.12,
@@ -5502,6 +5520,7 @@ fn sdf_shape_label(s: &SdfShape) -> &'static str {
         SdfShape::SplineTube { .. } => "SplineTube",
         SdfShape::LatheProfile { .. } => "LatheProfile",
         SdfShape::ExtrudePolygon { .. } => "ExtrudePolygon",
+        SdfShape::SplineSweep { .. } => "SplineSweep",
     }
 }
 
@@ -6097,6 +6116,7 @@ impl ComponentInspector for NavAgentInspector {
                     NavGoal::Point { .. } => "Point",
                     NavGoal::FollowEntity { .. } => "FollowEntity",
                     NavGoal::Patrol { .. } => "Patrol",
+                    NavGoal::FollowSpline { .. } => "FollowSpline",
                 };
                 egui::ComboBox::from_id_salt(("nav_agent_goal", id.0))
                     .selected_text(cur_goal)
@@ -6117,6 +6137,14 @@ impl ComponentInspector for NavAgentInspector {
                                     waypoints: vec![[-2.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
                                     loop_patrol: true,
                                     wait_seconds: 0.5,
+                                },
+                            ),
+                            (
+                                "FollowSpline",
+                                NavGoal::FollowSpline {
+                                    spline_entity: 1,
+                                    loop_spline: true,
+                                    lookahead_dist: 1.2,
                                 },
                             ),
                         ] {
@@ -6185,6 +6213,26 @@ impl ComponentInspector for NavAgentInspector {
                         waypoints.remove(i);
                         discrete_changed = true;
                     }
+                }
+                NavGoal::FollowSpline {
+                    spline_entity,
+                    loop_spline,
+                    lookahead_dist,
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label("Spline ID / Lookahead:");
+                        continuous_changed |= ui
+                            .add(egui::DragValue::new(spline_entity).speed(1.0))
+                            .changed();
+                        continuous_changed |= ui
+                            .add(
+                                egui::DragValue::new(lookahead_dist)
+                                    .speed(0.05)
+                                    .range(0.2..=20.0),
+                            )
+                            .changed();
+                        discrete_changed |= ui.checkbox(loop_spline, "Loop").changed();
+                    });
                 }
             }
             ui.horizontal(|ui| {
@@ -7713,6 +7761,291 @@ impl ComponentInspector for PlayerInputInspector {
     }
 }
 
+// ─────────────────────────── 42. SplineComp ───────────────────────────
+
+struct SplineInspector;
+
+impl ComponentInspector for SplineInspector {
+    fn type_id(&self) -> &'static str {
+        "spline"
+    }
+    fn title(&self) -> &'static str {
+        "Spline (Parametric 3D)"
+    }
+    fn icon(&self) -> &'static str {
+        "〰️"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("spline")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind: u16) -> EntityPatch {
+        EntityPatch::default().with_set("spline", &engine_curve::SplineComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("spline")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sp) = bp.get_comp::<engine_curve::SplineComp>("spline") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut discrete = false;
+        ui.horizontal_wrapped(|ui| {
+            egui::ComboBox::from_id_salt(("spline_kind", id.0))
+                .selected_text(format!("{:?}", sp.spline.kind))
+                .width(105.0)
+                .show_ui(ui, |ui| {
+                    for k in [
+                        engine_curve::CurveKind::Polyline,
+                        engine_curve::CurveKind::CatmullRom,
+                        engine_curve::CurveKind::CubicBezier,
+                    ] {
+                        if ui.selectable_label(sp.spline.kind == k, format!("{k:?}")).clicked() {
+                            sp.spline.kind = k;
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
+            if ui.checkbox(&mut sp.spline.closed, "Closed").changed() {
+                changed = true;
+                discrete = true;
+            }
+            if ui.checkbox(&mut sp.show_width_ribbon, "Ribbon").changed() {
+                changed = true;
+                discrete = true;
+            }
+        });
+        let lut = sp.lut_readonly();
+        ui.horizontal(|ui| {
+            ui.small(format!(
+                "Pts: {} | Len: {:.2}m",
+                sp.spline.points.len(),
+                lut.total_length
+            ));
+            if ui.small_button("+ Point").clicked() {
+                let last = sp
+                    .spline
+                    .points
+                    .last()
+                    .map(|p| p.pos)
+                    .unwrap_or([0.0; 3]);
+                sp.spline
+                    .points
+                    .push(engine_curve::ControlPoint::at([last[0] + 1.5, last[1], last[2]]));
+                changed = true;
+                discrete = true;
+            }
+        });
+        let mut rm: Option<usize> = None;
+        let can_rm = sp.spline.points.len() > 2;
+        for (i, pt) in sp.spline.points.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.small(format!("#{i}"));
+                changed |= drag_vec3(ui, &mut pt.pos, 0.05);
+                changed |= ui
+                    .add(egui::DragValue::new(&mut pt.radius).speed(0.02).range(0.02..=20.0).prefix("R:"))
+                    .changed();
+                if can_rm && ui.small_button("×").clicked() {
+                    rm = Some(i);
+                }
+            });
+        }
+        if let Some(i) = rm {
+            sp.spline.points.remove(i);
+            changed = true;
+            discrete = true;
+        }
+        if changed {
+            sp.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("spline", &sp)),
+                coalesce_key: if discrete { None } else { Some(format!("spline:{}", id.0)) },
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 43. SplineFollowerComp ───────────────────────────
+
+struct SplineFollowerInspector;
+
+impl ComponentInspector for SplineFollowerInspector {
+    fn type_id(&self) -> &'static str {
+        "spline_follower"
+    }
+    fn title(&self) -> &'static str {
+        "Spline Follower (Rail)"
+    }
+    fn icon(&self) -> &'static str {
+        "🚆"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("spline_follower")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("spline_follower", &engine_curve::SplineFollowerComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("spline_follower")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut fol) = bp.get_comp::<engine_curve::SplineFollowerComp>("spline_follower") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut fol.enabled, "Enabled").changed();
+            ui.label("Spline ID:");
+            changed |= ui.add(egui::DragValue::new(&mut fol.spline_entity_id)).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Speed:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut fol.speed).speed(0.1).range(-100.0..=100.0))
+                .changed();
+            egui::ComboBox::from_id_salt(("fol_loop", id.0))
+                .selected_text(format!("{:?}", fol.loop_mode))
+                .width(85.0)
+                .show_ui(ui, |ui| {
+                    for lm in [
+                        engine_curve::SplineLoopMode::Once,
+                        engine_curve::SplineLoopMode::Loop,
+                        engine_curve::SplineLoopMode::PingPong,
+                    ] {
+                        if ui.selectable_label(fol.loop_mode == lm, format!("{lm:?}")).clicked() {
+                            fol.loop_mode = lm;
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut fol.orient_to_tangent, "Orient").changed();
+            changed |= ui.checkbox(&mut fol.apply_bank, "Bank").changed();
+        });
+        if changed {
+            fol.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("spline_follower", &fol)),
+                coalesce_key: Some(format!("spline_fol:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 44. SplineSweepComp ───────────────────────────
+
+struct SplineSweepInspector;
+
+impl ComponentInspector for SplineSweepInspector {
+    fn type_id(&self) -> &'static str {
+        "spline_sweep"
+    }
+    fn title(&self) -> &'static str {
+        "Spline Sweep (Direct Surfel)"
+    }
+    fn icon(&self) -> &'static str {
+        "🪢"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("spline_sweep")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("spline_sweep", &engine_curve::SplineSweepComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("spline_sweep")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sw) = bp.get_comp::<engine_curve::SplineSweepComp>("spline_sweep") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut sw.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut sw.cap_ends, "Cap Ends").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Step / Segs:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut sw.ring_step).speed(0.01).range(0.04..=2.0))
+                .changed();
+            changed |= ui
+                .add(egui::DragValue::new(&mut sw.radial_segments).range(4..=40))
+                .changed();
+        });
+        let cur_prof = match sw.profile {
+            engine_curve::SweepProfile::Circle => "Circle",
+            engine_curve::SweepProfile::RoundedRect { .. } => "RoundedRect",
+            engine_curve::SweepProfile::Ribbon { .. } => "Ribbon",
+            engine_curve::SweepProfile::Polygon2D { .. } => "Polygon2D",
+        };
+        egui::ComboBox::from_id_salt(("sweep_prof", id.0))
+            .selected_text(cur_prof)
+            .show_ui(ui, |ui| {
+                for (lbl, p) in [
+                    ("Circle", engine_curve::SweepProfile::Circle),
+                    (
+                        "RoundedRect",
+                        engine_curve::SweepProfile::RoundedRect {
+                            aspect: 1.6,
+                            corner_radius: 0.2,
+                        },
+                    ),
+                    (
+                        "Ribbon",
+                        engine_curve::SweepProfile::Ribbon { thickness: 0.12 },
+                    ),
+                ] {
+                    if ui.selectable_label(cur_prof == lbl, lbl).clicked() && cur_prof != lbl {
+                        sw.profile = p;
+                        changed = true;
+                    }
+                }
+            });
+        if changed {
+            sw.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("spline_sweep", &sw)),
+                coalesce_key: Some(format!("spline_sweep:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7721,9 +8054,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 41);
+        assert_eq!(list.len(), 44);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 41, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 44, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));

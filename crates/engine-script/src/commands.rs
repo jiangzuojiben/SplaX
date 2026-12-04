@@ -415,6 +415,26 @@ pub enum ScriptCommand {
     InputAction(ScriptInputAction),
     /// Deferred DebugDraw / CVar / Profiler action emitted by Luau `ctx.debug.*`.
     DebugAction(ScriptDebugAction),
+    /// Mutate a `SplineComp` control point or `SplineFollowerComp` parameter from Luau `ctx.spline.*`.
+    SplineSetPoint {
+        entity: EntityId,
+        index: usize,
+        pos: [f32; 3],
+        radius: Option<f32>,
+        width: Option<f32>,
+    },
+    SplineAddPoint {
+        entity: EntityId,
+        pos: [f32; 3],
+        radius: f32,
+        width: f32,
+    },
+    SplineSetFollower {
+        entity: EntityId,
+        speed: Option<f32>,
+        distance: Option<f32>,
+        enabled: Option<bool>,
+    },
 }
 
 /// Deferred Debug / CVar / Profiler action emitted by Luau `ctx.debug.*` and applied by `EngineHost`.

@@ -985,6 +985,49 @@ fn resolve_entity_base_local_asset_opts(
         return Some((aid, global, None, false, 1));
     }
 
+    // 4b. Direct parametric ring-sweep SplineSweepComp (`4A` Path 2): cached in local space,
+    // bypassing 220^3 dense voxel limits for high-resolution vines, ropes, cables, bridges & rivers.
+    if let Ok(sweep) = world.ecs.get::<&engine_curve::SplineSweepComp>(e) {
+        if sweep.enabled {
+            let spline_opt: Option<engine_curve::Spline3D> = if let Some(ref_id) = sweep.spline_entity_id {
+                world
+                    .hecs_entity(EntityId(ref_id))
+                    .and_then(|re| world.ecs.get::<&engine_curve::SplineComp>(re).ok().map(|s| s.spline.clone()))
+            } else {
+                world
+                    .ecs
+                    .get::<&engine_curve::SplineComp>(e)
+                    .ok()
+                    .map(|s| s.spline.clone())
+            };
+            if let Some(spline3d) = spline_opt {
+                let m = mat.clone().unwrap_or_default();
+                let mut hasher = DefaultHasher::new();
+                hash_str(&mut hasher, "spline_sweep_v1");
+                spline3d.content_hash().hash(&mut hasher);
+                hash_f32(&mut hasher, sweep.ring_step);
+                sweep.radial_segments.hash(&mut hasher);
+                sweep.cap_ends.hash(&mut hasher);
+                if let Ok(pj) = serde_json::to_string(&sweep.profile) {
+                    pj.hash(&mut hasher);
+                }
+                hash_mat(&mut hasher, &m);
+                let hash = hasher.finish();
+                let sweep_cloned = (*sweep).clone();
+                let mat_cloned = m;
+                let aid = assets.get_or_bake_procedural(hash, format!("SplineSweep_{name}"), move || {
+                    engine_splat::baker::bake_spline_sweep_direct(
+                        &spline3d,
+                        &sweep_cloned,
+                        &mat_cloned,
+                        1,
+                    )
+                });
+                return Some((aid, global, None, false, 1));
+            }
+        }
+    }
+
     // 5. ParticleVolumeComp: baked in local space centered at origin -> ZERO re-bake on Transform move!
     if let Ok(pv) = world.ecs.get::<&ParticleVolumeComp>(e) {
         let m = mat.clone().unwrap_or_default();

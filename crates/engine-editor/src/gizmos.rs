@@ -264,6 +264,13 @@ impl GizmoSystem {
                 }
             }
 
+            // SplineComp: 3D arc-length curve + width ribbon + control point knobs & Bezier handles
+            if let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_spline_gizmo(&painter, &proj, global, &sp, is_sel, active);
+                }
+            }
+
             // NavAgentComp: live A* path polyline + Patrol waypoint circuit / Point goal marker
             if let Ok(na) = world.ecs.get::<&NavAgentComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
@@ -1771,4 +1778,79 @@ fn dist_point_to_segment(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     }
     let t = ((p - a).dot(ab) / len2).clamp(0.0, 1.0);
     p.distance(a + ab * t)
+}
+
+fn draw_spline_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    sp: &engine_curve::SplineComp,
+    selected: bool,
+    active: bool,
+) {
+    if !global.is_finite() {
+        return;
+    }
+    let lut = sp.lut_readonly();
+    if lut.samples.len() < 2 {
+        return;
+    }
+    let [r, g, b, a] = sp.gizmo_color;
+    let alpha = if !active {
+        65
+    } else if selected {
+        a.max(220)
+    } else {
+        (a / 2).max(110)
+    };
+    let curve_col = egui::Color32::from_rgba_unmultiplied(r, g, b, alpha);
+    let curve_stroke = egui::Stroke::new(if selected { 2.2 } else { 1.3 }, curve_col);
+    let ribbon_col = egui::Color32::from_rgba_unmultiplied(r, g, b, (alpha / 2).max(45));
+    let ribbon_stroke = egui::Stroke::new(1.0, ribbon_col);
+
+    for win in lut.samples.windows(2) {
+        let a_ws = win[0].transform_world(global);
+        let b_ws = win[1].transform_world(global);
+        proj.line(painter, a_ws.pos_vec(), b_ws.pos_vec(), curve_stroke);
+        if selected && sp.show_width_ribbon {
+            let hw0 = a_ws.width * 0.5;
+            let hw1 = b_ws.width * 0.5;
+            proj.line(
+                painter,
+                a_ws.pos_vec() - a_ws.binormal_vec() * hw0,
+                b_ws.pos_vec() - b_ws.binormal_vec() * hw1,
+                ribbon_stroke,
+            );
+            proj.line(
+                painter,
+                a_ws.pos_vec() + a_ws.binormal_vec() * hw0,
+                b_ws.pos_vec() + b_ws.binormal_vec() * hw1,
+                ribbon_stroke,
+            );
+        }
+    }
+
+    if selected {
+        let knob_col = egui::Color32::from_rgb(255, 224, 96);
+        let handle_col = egui::Color32::from_rgba_unmultiplied(255, 165, 95, 190);
+        let handle_stroke = egui::Stroke::new(1.1, handle_col);
+        for pt in &sp.spline.points {
+            let wp = global.transform_point3(Vec3::from(pt.pos));
+            if let Some(p2) = proj.project(wp) {
+                painter.circle_filled(p2, 4.2, knob_col);
+                painter.circle_stroke(p2, 4.2, egui::Stroke::new(1.0, egui::Color32::BLACK));
+            }
+            if sp.spline.kind == engine_curve::CurveKind::CubicBezier {
+                let hi = global.transform_point3(Vec3::from(pt.pos) + Vec3::from(pt.handle_in));
+                let ho = global.transform_point3(Vec3::from(pt.pos) + Vec3::from(pt.handle_out));
+                proj.line(painter, wp, hi, handle_stroke);
+                proj.line(painter, wp, ho, handle_stroke);
+                for h_pt in [hi, ho] {
+                    if let Some(hp2) = proj.project(h_pt) {
+                        painter.circle_filled(hp2, 2.8, handle_col);
+                    }
+                }
+            }
+        }
+    }
 }

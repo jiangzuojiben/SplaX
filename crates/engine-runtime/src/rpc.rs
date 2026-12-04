@@ -67,6 +67,9 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.debug_profile", "Inspect or clear 240-frame rolling CPU/Schedule stage profiler metrics", "object"),
         ("engine.debug_trace_export", "Export FrameProfiler history in Perfetto / chrome://tracing JSON format", "object"),
         ("engine.debug_bundle", "Generate unified one-shot diagnostic JSON bundle for Coding Agents", "object"),
+        ("engine.spline_inspect", "Inspect a SplineComp entity (points, arc-length, bounds)", "object"),
+        ("engine.spline_sample", "Sample a world-space point & Parallel Transport frame along a SplineComp", "object"),
+        ("engine.spline_closest_point", "Find the closest arc-length point on a SplineComp to a 3D world position", "object"),
         ("engine.ui_inspect", "Inspect retained pixel UI canvases and widget trees", "object"),
         ("engine.ui_click", "Programmatically click a named UI Button node", "object"),
         ("engine.ui_set_text", "Update text of a named UI node", "object"),
@@ -136,6 +139,9 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.debug_profile",
     "engine.debug_trace_export",
     "engine.debug_bundle",
+    "engine.spline_inspect",
+    "engine.spline_sample",
+    "engine.spline_closest_point",
     "engine.ui_inspect",
     "engine.ui_click",
     "engine.ui_set_text",
@@ -862,6 +868,121 @@ impl EngineHost {
                     }
                 }
                 Ok(bundle)
+            }
+
+            "engine.spline_inspect" => {
+                let Some(eid) = params.get("entity").and_then(|v| v.as_u64()) else {
+                    return Some(Err((-32602, "Missing `entity` for engine.spline_inspect".into())));
+                };
+                let world = self.active_world();
+                let Some(e) = world.hecs_entity(EntityId(eid)) else {
+                    return Some(Err((-32000, format!("Entity {eid} not found"))));
+                };
+                let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) else {
+                    return Some(Err((-32000, format!("Entity {eid} has no SplineComp"))));
+                };
+                let lut = sp.lut_readonly();
+                Ok(serde_json::json!({
+                    "entity_id": eid,
+                    "kind": sp.spline.kind,
+                    "closed": sp.spline.closed,
+                    "frame_mode": sp.spline.frame_mode,
+                    "control_point_count": sp.spline.points.len(),
+                    "lut_sample_count": lut.samples.len(),
+                    "total_length": lut.total_length,
+                    "bounds_min": lut.bounds_min.to_array(),
+                    "bounds_max": lut.bounds_max.to_array(),
+                    "points": sp.spline.points,
+                }))
+            }
+
+            "engine.spline_sample" => {
+                let Some(eid) = params.get("entity").and_then(|v| v.as_u64()) else {
+                    return Some(Err((-32602, "Missing `entity` for engine.spline_sample".into())));
+                };
+                let t = params.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                let normalized = params
+                    .get("normalized")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if !t.is_finite() {
+                    return Some(Err((-32602, "`t` must be finite".into())));
+                }
+                let world = self.active_world();
+                let Some(e) = world.hecs_entity(EntityId(eid)) else {
+                    return Some(Err((-32000, format!("Entity {eid} not found"))));
+                };
+                let global = world
+                    .ecs
+                    .get::<&engine_ecs::components::GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) else {
+                    return Some(Err((-32000, format!("Entity {eid} has no SplineComp"))));
+                };
+                let lut = sp.lut_readonly();
+                let local_sp = if normalized {
+                    lut.sample_normalized(t)
+                } else {
+                    lut.sample_by_distance(t)
+                };
+                let ws = local_sp.transform_world(global);
+                Ok(serde_json::json!({
+                    "entity_id": eid,
+                    "total_length": lut.total_length,
+                    "local": local_sp,
+                    "world": ws,
+                    "rot_deg": ws.euler_deg(),
+                }))
+            }
+
+            "engine.spline_closest_point" => {
+                let Some(eid) = params.get("entity").and_then(|v| v.as_u64()) else {
+                    return Some(Err((
+                        -32602,
+                        "Missing `entity` for engine.spline_closest_point".into(),
+                    )));
+                };
+                let Some(pos_arr) = params.get("world_pos").and_then(|v| v.as_array()) else {
+                    return Some(Err((
+                        -32602,
+                        "Missing `world_pos: [x,y,z]` for engine.spline_closest_point".into(),
+                    )));
+                };
+                if pos_arr.len() != 3 {
+                    return Some(Err((-32602, "`world_pos` must have 3 floats".into())));
+                }
+                let q = glam::Vec3::new(
+                    pos_arr[0].as_f64().unwrap_or(0.0) as f32,
+                    pos_arr[1].as_f64().unwrap_or(0.0) as f32,
+                    pos_arr[2].as_f64().unwrap_or(0.0) as f32,
+                );
+                if !q.is_finite() {
+                    return Some(Err((-32602, "`world_pos` must be finite".into())));
+                }
+                let world = self.active_world();
+                let Some(e) = world.hecs_entity(EntityId(eid)) else {
+                    return Some(Err((-32000, format!("Entity {eid} not found"))));
+                };
+                let global = world
+                    .ecs
+                    .get::<&engine_ecs::components::GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) else {
+                    return Some(Err((-32000, format!("Entity {eid} has no SplineComp"))));
+                };
+                let lut = sp.lut_readonly();
+                let cp = lut.closest_point(global.inverse().transform_point3(q));
+                let ws = cp.sample.transform_world(global);
+                Ok(serde_json::json!({
+                    "entity_id": eid,
+                    "pos": ws.pos,
+                    "distance": ws.distance,
+                    "t": ws.t,
+                    "world_dist": q.distance(ws.pos_vec()),
+                    "sample": ws,
+                }))
             }
 
             "engine.ui_inspect" => {

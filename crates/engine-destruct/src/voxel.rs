@@ -1172,6 +1172,10 @@ impl DestructibleVoxelComp {
                             mix_f32(&mut h, p[1]);
                         }
                     }
+                    engine_splat::sdf::SdfShape::SplineSweep { spline, cap_ends, .. } => {
+                        mix_bytes(&mut h, &[16, *cap_ends as u8]);
+                        mix_bytes(&mut h, &spline.content_hash().to_le_bytes());
+                    }
                 }
             }
             VoxelRecipe::Custom { dims, cells } => {

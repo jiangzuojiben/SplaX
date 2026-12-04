@@ -12,6 +12,8 @@ pub mod volume_sync;
 #[cfg(test)]
 mod audio_tests;
 #[cfg(test)]
+mod curve_tests;
+#[cfg(test)]
 mod debug_tests;
 #[cfg(test)]
 mod gameplay_tests;
