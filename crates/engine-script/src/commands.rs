@@ -391,6 +391,26 @@ pub enum ScriptCommand {
         node_id: String,
     },
     BusEmit(ScriptBusEvent),
+    SetVolumeDensity {
+        entity: EntityId,
+        density_scale: f32,
+    },
+    SetVolumeEmissive {
+        entity: EntityId,
+        color: [f32; 3],
+        intensity: f32,
+    },
+    SetVolumeBlackbody {
+        entity: EntityId,
+        temp_k: f32,
+        intensity: f32,
+    },
+    AddFluidImpulse {
+        pos: [f32; 3],
+        dir: [f32; 3],
+        radius: f32,
+        strength: f32,
+    },
 }
 
 /// Deferred audio action emitted by Luau `ctx.audio.*` and executed by `EngineHost::audio`.
@@ -452,6 +472,7 @@ pub enum ScriptAudioAction {
 #[derive(Clone, Debug, Default)]
 pub struct ScriptStepOutput {
     pub impulses: Vec<([f32; 3], [f32; 3], f32)>,
+    pub fluid_impulses: Vec<([f32; 3], [f32; 3], f32, f32)>,
     pub cues: Vec<GameplayCueEvent>,
     pub dirty_instances: Vec<EntityId>,
     pub structure_changed: bool,
@@ -466,12 +487,14 @@ pub struct ScriptStepOutput {
     pub bus_events: Vec<ScriptBusEvent>,
     pub cursor_locked: Option<bool>,
     pub ui_changed: bool,
+    pub volumes_changed: bool,
     pub logs: Vec<ScriptLogEntry>,
 }
 
 impl ScriptStepOutput {
     pub fn extend_from(&mut self, other: ScriptStepOutput) {
         self.impulses.extend(other.impulses);
+        self.fluid_impulses.extend(other.fluid_impulses);
         self.cues.extend(other.cues);
         self.dirty_instances.extend(other.dirty_instances);
         self.structure_changed |= other.structure_changed;
@@ -488,6 +511,7 @@ impl ScriptStepOutput {
             self.cursor_locked = other.cursor_locked;
         }
         self.ui_changed |= other.ui_changed;
+        self.volumes_changed |= other.volumes_changed;
         self.logs.extend(other.logs);
     }
 }

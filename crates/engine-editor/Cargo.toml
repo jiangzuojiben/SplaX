@@ -8,6 +8,7 @@ engine-core.workspace = true
 engine-vfs.workspace = true
 engine-ui.workspace = true
 engine-splat.workspace = true
+engine-volume.workspace = true
 engine-gas.workspace = true
 engine-anim.workspace = true
 engine-terrain.workspace = true

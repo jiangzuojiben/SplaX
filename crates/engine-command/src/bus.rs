@@ -923,6 +923,20 @@ impl CommandBus {
                 };
                 serde_json::to_value(hit).map_err(|e| e.to_string())
             }
+            EngineQuery::VolumeTransmittanceRay { from, to } => {
+                let (transmittance, optical_depth, hit_entity) =
+                    engine_scene::volume_query::raycast_world_volume_transmittance(
+                        &state.world,
+                        Vec3::from(from),
+                        Vec3::from(to),
+                    );
+                Ok(serde_json::json!({
+                    "transmittance": transmittance,
+                    "optical_depth": optical_depth,
+                    "blocked": transmittance < 0.25,
+                    "hit_entity": hit_entity.map(|e| e.0),
+                }))
+            }
             EngineQuery::AabbQuery { min, max } => {
                 if state.baked_world_stale {
                     let wb = engine_scene::scene_doc::bake_world(
@@ -1477,6 +1491,7 @@ fn apply_single_command(
                 other_geom_or_phys_changed || material_needs_rebake || skeleton_needs_rebake;
             let render_instance_changed =
                 non_mat_transform_or_parent || mat_only_gpu_update;
+            let volume_changed = patch.has_component_key("volume");
             let any_light_or_cam_changed = patch.components.keys().any(|k| {
                 matches!(
                     k.as_str(),
@@ -1486,6 +1501,7 @@ fn apply_single_command(
                         | "rect_light"
                         | "sky_light"
                         | "camera"
+                        | "volume"
                 )
             });
             let skeleton_only_non_spatial = match (&patch_skeleton, &prev_skel) {
@@ -1503,7 +1519,7 @@ fn apply_single_command(
                     && !skeleton_needs_rebake
                     && !skeleton_only_non_spatial);
             let any_non_spatial_comp = patch.components.keys().any(|k| {
-                if k == "material" || k == "skeleton" || k == "bone_socket" {
+                if k == "material" || k == "skeleton" || k == "bone_socket" || k == "volume" {
                     return false;
                 }
                 !matches!(
@@ -1547,8 +1563,12 @@ fn apply_single_command(
                 && !was_csg_child
                 && !is_csg_child
             {
-                // Pure Light / Camera entity edits: HierarchyStage only (zero rebake, zero MPM reset!)
-                DirtyFlags::TRANSFORMS
+                // Pure Light / Camera / Volume entity edits: HierarchyStage + O(1) Volume sync (zero rebake, zero MPM reset!)
+                if volume_changed {
+                    DirtyFlags::TRANSFORMS | DirtyFlags::VOLUMES
+                } else {
+                    DirtyFlags::TRANSFORMS
+                }
             } else if !geometry_or_physics_changed
                 && mat_only_gpu_update
                 && !non_mat_transform_or_parent

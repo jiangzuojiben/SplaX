@@ -361,6 +361,7 @@ pub struct EntitySummary {
 /// and O(N) lossless Edit<->Play snapshot cloning.
 pub struct GameWorld {
     pub meta: SceneMeta,
+    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     pub ecs: hecs::World,
     pub registry: Arc<ComponentRegistry>,
     id_to_entity: HashMap<EntityId, hecs::Entity>,
@@ -382,6 +383,7 @@ impl GameWorld {
     pub fn with_registry(meta: SceneMeta, registry: Arc<ComponentRegistry>) -> Self {
         Self {
             meta,
+            volumetric_fog: None,
             ecs: hecs::World::new(),
             registry,
             id_to_entity: HashMap::new(),
@@ -675,6 +677,7 @@ impl GameWorld {
     /// without JSON roundtrip overhead!
     pub fn clone_snapshot(&self) -> Self {
         let mut cloned = Self::with_registry(self.meta.clone(), Arc::clone(&self.registry));
+        cloned.volumetric_fog = self.volumetric_fog.clone();
         for &id in &self.order {
             let Some(&se) = self.id_to_entity.get(&id) else {
                 continue;

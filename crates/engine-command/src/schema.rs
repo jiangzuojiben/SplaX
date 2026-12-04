@@ -3,7 +3,7 @@ use engine_anim::{AnimPlayerComp, SkeletonComp};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::RenderSettings;
+use engine_core::render_settings::{RenderSettings, VolumeSettings, VolumetricFogSettings};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::MpmBodyComp;
 use engine_ecs::registry::global_component_registry;
@@ -17,6 +17,7 @@ use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
 use engine_ui::UiCanvasComp;
 use engine_vfs::ProjectManifest;
+use engine_volume::VolumeComp;
 use schemars::schema_for;
 
 /// Canonical list of supported `claw schema dump <target>` names.
@@ -43,6 +44,7 @@ pub const SCHEMA_TARGETS: &[&str] = &[
     "destruct",
     "paint",
     "sprite",
+    "volume",
 ];
 
 /// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
@@ -99,6 +101,11 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
         "destruct" | "voxel" => serde_json::to_value(schema_for!(DestructibleVoxelComp)).unwrap(),
         "paint" => serde_json::to_value(schema_for!(SplatPaintLayerComp)).unwrap(),
         "sprite" => serde_json::to_value(schema_for!(SpriteExtrudeComp)).unwrap(),
+        "volume" => serde_json::json!({
+            "volume_comp": schema_for!(VolumeComp),
+            "volume_settings": schema_for!(VolumeSettings),
+            "volumetric_fog": schema_for!(VolumetricFogSettings),
+        }),
         "all" => serde_json::json!({
             "commands": schema_for!(EngineCommand),
             "queries": schema_for!(EngineQuery),
@@ -120,6 +127,7 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "destruct": schema_for!(DestructibleVoxelComp),
             "splat_paint_layer": schema_for!(SplatPaintLayerComp),
             "sprite_extrude": schema_for!(SpriteExtrudeComp),
+            "volume": schema_for!(VolumeComp),
         }),
         other => {
             return Err(format!(

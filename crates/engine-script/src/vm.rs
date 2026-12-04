@@ -2315,6 +2315,7 @@ impl LuauRuntime {
                     }
                 }
                 ScriptCommand::SpawnBlueprint { blueprint, ttl } => {
+                    let has_vol = blueprint.has_comp("volume");
                     let spawned = world.spawn_blueprint(blueprint);
                     if let Some(sec) = ttl {
                         if sec.is_finite() && sec > 0.0 {
@@ -2322,6 +2323,9 @@ impl LuauRuntime {
                         }
                     }
                     out.structure_changed = true;
+                    if has_vol {
+                        out.volumes_changed = true;
+                    }
                 }
                 ScriptCommand::DespawnEntity { entity } => {
                     // Immediately drop any suspended coroutines owned by the despawned entity
@@ -3253,6 +3257,51 @@ impl LuauRuntime {
                         solo,
                         bypass_fx,
                     });
+                }
+                ScriptCommand::SetVolumeDensity {
+                    entity,
+                    density_scale,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut vc) = world.ecs.get::<&mut engine_volume::VolumeComp>(e) {
+                            vc.density_scale = density_scale.clamp(0.0, 20.0);
+                            out.volumes_changed = true;
+                        }
+                    }
+                }
+                ScriptCommand::SetVolumeEmissive {
+                    entity,
+                    color,
+                    intensity,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut vc) = world.ecs.get::<&mut engine_volume::VolumeComp>(e) {
+                            vc.emissive_color = color;
+                            vc.emissive_intensity = intensity.clamp(0.0, 50.0);
+                            out.volumes_changed = true;
+                        }
+                    }
+                }
+                ScriptCommand::SetVolumeBlackbody {
+                    entity,
+                    temp_k,
+                    intensity,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut vc) = world.ecs.get::<&mut engine_volume::VolumeComp>(e) {
+                            vc.blackbody_temp_k = temp_k.clamp(0.0, 12000.0);
+                            vc.blackbody_intensity = intensity.clamp(0.0, 50.0);
+                            out.volumes_changed = true;
+                        }
+                    }
+                }
+                ScriptCommand::AddFluidImpulse {
+                    pos,
+                    dir,
+                    radius,
+                    strength,
+                } => {
+                    out.fluid_impulses.push((pos, dir, radius, strength));
                 }
             }
         }

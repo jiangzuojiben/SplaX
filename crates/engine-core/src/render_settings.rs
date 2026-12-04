@@ -151,10 +151,16 @@ pub enum DebugView {
     Ao = 8,
     IndirectGi = 9,
     Reflections = 10,
+    VolumeSegments = 11,
+    VolumeShadows = 12,
+    VolumeAdaptiveGroups = 13,
+    VolumeDensity = 14,
+    VolSplatTransmittance = 15,
+    VolSplatOverdraw = 16,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 11] = [
+    pub const ALL: [DebugView; 17] = [
         DebugView::Final,
         DebugView::RawSplats,
         DebugView::Normals,
@@ -166,6 +172,12 @@ impl DebugView {
         DebugView::Ao,
         DebugView::IndirectGi,
         DebugView::Reflections,
+        DebugView::VolumeSegments,
+        DebugView::VolumeShadows,
+        DebugView::VolumeAdaptiveGroups,
+        DebugView::VolumeDensity,
+        DebugView::VolSplatTransmittance,
+        DebugView::VolSplatOverdraw,
     ];
 
     pub fn label(self) -> &'static str {
@@ -181,6 +193,177 @@ impl DebugView {
             DebugView::Ao => "Hybrid AO (Voxel + GTAO)",
             DebugView::IndirectGi => "Indirect GI (VCT + SSGI)",
             DebugView::Reflections => "Reflections (SSR + VCT + IBL)",
+            DebugView::VolumeSegments => "Volume Segments (Smolder)",
+            DebugView::VolumeShadows => "Volumetric Shadows (4-Moment)",
+            DebugView::VolumeAdaptiveGroups => "Volume Adaptive Groups",
+            DebugView::VolumeDensity => "Volume Integrated Density",
+            DebugView::VolSplatTransmittance => "Volumetric Gaussian Transmittance",
+            DebugView::VolSplatOverdraw => "Volumetric Gaussian Overdraw",
+        }
+    }
+}
+
+/// Blending & anti-popping mode for Track B Native Volumetric Gaussian Splats.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VolSplatBlendMode {
+    /// Automatic per-preset: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
+    /// `Hd2dPbr` / `True-Color` -> `SortedAlpha` (Vol3DGS analytical Beer-Lambert + erf depth clip).
+    #[default]
+    Auto = 0,
+    /// Back-to-front sorted Vol3DGS analytical Beer-Lambert alpha blending with erf opaque depth clip.
+    SortedAlpha = 1,
+    /// Sorting-free 1-SPP Blue-Noise Stochastic Transparency (StochasticSplats ICCV 2025, crisp 1-bit pixel dither).
+    Stochastic1Spp = 2,
+    /// Sorting-free 4-SPP (2x2 sub-pixel) Blue-Noise Stochastic Transparency with exact t_max Depth32Float.
+    Stochastic4Spp = 3,
+}
+
+impl VolSplatBlendMode {
+    pub const ALL: [VolSplatBlendMode; 4] = [
+        VolSplatBlendMode::Auto,
+        VolSplatBlendMode::SortedAlpha,
+        VolSplatBlendMode::Stochastic1Spp,
+        VolSplatBlendMode::Stochastic4Spp,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto (Stylized=4SPP, HD2D=Sorted)",
+            Self::SortedAlpha => "Sorted Alpha (Vol3DGS)",
+            Self::Stochastic1Spp => "Stochastic 1-SPP (Retro Blue-Noise)",
+            Self::Stochastic4Spp => "Stochastic 4-SPP (2x2 Zero-Pop)",
+        }
+    }
+
+    pub fn resolve(self, pipeline_mode: StylizationPipelineMode) -> VolSplatBlendMode {
+        match self {
+            Self::Auto => match pipeline_mode {
+                StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
+                StylizationPipelineMode::Hd2dPbr => Self::SortedAlpha,
+            },
+            other => other,
+        }
+    }
+}
+
+/// Per-volume pixel-art / HD-2D stylization override.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeStylizeMode {
+    /// Follow scene `StylizationPipelineMode` (`StylizedHdrToPixel` pixelizes; `Hd2dPbr` stays smooth HDR).
+    #[default]
+    SceneDefault = 0,
+    /// Force volume into virtual pixel grid quantization + ordered dithering.
+    Pixelized = 1,
+    /// Keep smooth HDR volumetric glow/smoke composited before 32^3 LUT + Bloom (HD-2D style).
+    SmoothHdr = 2,
+}
+
+impl VolumeStylizeMode {
+    pub const ALL: [VolumeStylizeMode; 3] = [
+        VolumeStylizeMode::SceneDefault,
+        VolumeStylizeMode::Pixelized,
+        VolumeStylizeMode::SmoothHdr,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SceneDefault => "Scene Default",
+            Self::Pixelized => "Pixelized (Palette + Dither)",
+            Self::SmoothHdr => "Smooth HDR (HD-2D Glow)",
+        }
+    }
+}
+
+/// Global Smolder Volumetric Rendering configuration.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct VolumeSettings {
+    pub enabled: bool,
+    /// Raymarch step multiplier (`1.0` = nominal voxel step, `< 1.0` = finer, `> 1.0` = faster).
+    pub step_scale: f32,
+    /// Max raymarch steps per segment pass.
+    pub max_steps: u32,
+    /// Use Blue-Noise per-pixel jitter (false = Bayer 4x4 ordered jitter for retro pixel-art look).
+    pub blue_noise_jitter: bool,
+    /// Enable 4x4 workgroup Adaptive Sampling Groups (Full -> Half -> Quarter lighting share).
+    pub adaptive_sampling: bool,
+    /// Transmittance threshold below which a 4x4 group drops from Full to Half lighting rate.
+    pub adaptive_half_threshold: f32,
+    /// Transmittance threshold below which a 4x4 group drops from Half to Quarter lighting rate.
+    pub adaptive_quarter_threshold: f32,
+    /// Enable Smolder 4-Moment MBOIT Volumetric Shadow Maps (self-shadowing + scene soft shadows).
+    pub volumetric_shadows: bool,
+    /// Volumetric shadow atlas resolution (512 or 1024).
+    pub shadow_atlas_res: u32,
+    /// Use Mip 1 half-res bricks when available (low-VRAM scaling mode).
+    pub use_mip1: bool,
+    /// Multi-scattering GI intensity multiplier on volumes.
+    pub gi_intensity: f32,
+    /// Blending / anti-popping mode for Track B Native Volumetric Gaussian Splats.
+    pub vol_splat_blend_mode: VolSplatBlendMode,
+    /// Global optical extinction multiplier for Track B Native Volumetric Gaussian Splats.
+    pub vol_splat_density_scale: f32,
+}
+
+impl Default for VolumeSettings {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            step_scale: 1.0,
+            max_steps: 64,
+            blue_noise_jitter: true,
+            adaptive_sampling: true,
+            adaptive_half_threshold: 0.55,
+            adaptive_quarter_threshold: 0.22,
+            volumetric_shadows: true,
+            shadow_atlas_res: 1024,
+            use_mip1: false,
+            gi_intensity: 1.0,
+            vol_splat_blend_mode: VolSplatBlendMode::Auto,
+            vol_splat_density_scale: 1.0,
+        }
+    }
+}
+
+/// Global Frustum-Aligned Froxel Volumetric Fog settings (unified transmittance with Smolder volumes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct VolumetricFogSettings {
+    pub enabled: bool,
+    /// Base homogeneous extinction density.
+    pub density: f32,
+    /// Exponential height falloff above `base_height`.
+    pub height_falloff: f32,
+    /// World-space Y height where fog density is maximal.
+    pub base_height: f32,
+    /// Linear RGB scattering albedo.
+    pub scattering_color: [f32; 3],
+    /// Henyey-Greenstein anisotropy `g` in `[-0.85, 0.85]` (positive = god-rays toward light).
+    pub anisotropy: f32,
+    /// Maximum view distance covered by the Froxel Fog grid.
+    pub max_distance: f32,
+    /// 3D animated noise modulation strength `[0, 1]`.
+    pub noise_strength: f32,
+    /// Ambient / Surfel GI contribution to volumetric fog.
+    pub ambient_intensity: f32,
+}
+
+impl Default for VolumetricFogSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            density: 0.035,
+            height_falloff: 0.35,
+            base_height: 0.0,
+            scattering_color: [0.76, 0.84, 0.96],
+            anisotropy: 0.55,
+            max_distance: 48.0,
+            noise_strength: 0.25,
+            ambient_intensity: 0.45,
         }
     }
 }
@@ -605,6 +788,10 @@ pub struct RenderSettings {
     pub color: ColorManagementSettings,
     #[serde(default)]
     pub post: PostProcessSettings,
+    #[serde(default)]
+    pub volume: VolumeSettings,
+    #[serde(default)]
+    pub volumetric_fog: VolumetricFogSettings,
 }
 
 impl Default for RenderSettings {
@@ -636,6 +823,8 @@ impl Default for RenderSettings {
             lighting: LightingSettings::default(),
             color: ColorManagementSettings::default(),
             post: PostProcessSettings::default(),
+            volume: VolumeSettings::default(),
+            volumetric_fog: VolumetricFogSettings::default(),
         }
     }
 }

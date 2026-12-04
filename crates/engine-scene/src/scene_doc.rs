@@ -57,6 +57,8 @@ pub struct SceneDoc {
     pub render_settings: Option<RenderSettings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub editor_camera: Option<OrbitCamera>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     pub entities: Vec<EntityBlueprint>,
 }
 
@@ -73,6 +75,8 @@ struct LegacyV0SceneDoc {
     render_settings: Option<RenderSettings>,
     #[serde(default)]
     editor_camera: Option<OrbitCamera>,
+    #[serde(default)]
+    volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     entities: Vec<LegacyV0EntityBlueprint>,
 }
 
@@ -158,6 +162,8 @@ struct LegacyV0EntityBlueprint {
     audio_room: Option<engine_audio::AudioRoomComp>,
     #[serde(default)]
     audio_bank: Option<engine_audio::AudioBankComp>,
+    #[serde(default)]
+    volume: Option<engine_volume::VolumeComp>,
 }
 
 fn default_true_v0() -> bool {
@@ -220,6 +226,7 @@ impl LegacyV0SceneDoc {
                 put!("audio_source", e.audio_source);
                 put!("audio_room", e.audio_room);
                 put!("audio_bank", e.audio_bank);
+                put!("volume", e.volume);
                 bp
             })
             .collect();
@@ -229,6 +236,7 @@ impl LegacyV0SceneDoc {
             meta: self.meta,
             render_settings: self.render_settings,
             editor_camera: self.editor_camera,
+            volumetric_fog: self.volumetric_fog,
             entities,
         }
     }
@@ -242,6 +250,7 @@ impl SceneDoc {
             meta: world.meta.clone(),
             render_settings: None,
             editor_camera: None,
+            volumetric_fog: world.volumetric_fog.clone(),
             entities: world.export_all_blueprints(),
         }
     }
@@ -257,6 +266,7 @@ impl SceneDoc {
             meta: world.meta.clone(),
             render_settings,
             editor_camera,
+            volumetric_fog: world.volumetric_fog.clone(),
             entities: world.export_all_blueprints(),
         }
     }
@@ -264,6 +274,7 @@ impl SceneDoc {
     pub fn to_world(&self) -> GameWorld {
         crate::plugins::ensure_builtin_components_registered();
         let mut world = GameWorld::new(self.meta.clone());
+        world.volumetric_fog = self.volumetric_fog.clone();
         world.spawn_batch(self.entities.iter().cloned());
         world
     }
@@ -1062,6 +1073,8 @@ fn resolve_entity_base_local_asset_opts(
 pub fn apply_pixel_material_to_external_splat(ws: &mut SplatGpu, m: &PixelMaterialComp) {
     let (orig_rgb, orig_ramp) = unpack_rgb_ramp(ws.cov0_color[3]);
     let (_, _, seed) = unpack_kind_footprint(ws.cov1_kind[3]);
+    let is_vol = ws.is_volumetric_media()
+        || m.shading_model == engine_splat::ShadingModel::VolumetricMedia;
     let rgb = if m.tint_override { m.color } else { orig_rgb };
     let ramp = if m.tint_override || m.ramp_id > 0 {
         m.ramp_id
@@ -1069,8 +1082,14 @@ pub fn apply_pixel_material_to_external_splat(ws: &mut SplatGpu, m: &PixelMateri
         orig_ramp
     };
     ws.cov0_color[3] = pack_rgb_ramp(rgb, ramp);
-    ws.cov1_kind[3] = pack_kind_footprint(m.outline_group_id, m.footprint, seed);
-    ws.pos_density[3] = (ws.pos_density[3] * m.opacity).clamp(0.0, 1.0);
+    let kind_id = if is_vol {
+        (m.outline_group_id & 0x7FFF) | engine_splat::types::SPLAT_KIND_VOLUMETRIC_MEDIA
+    } else {
+        m.outline_group_id & 0x7FFF
+    };
+    ws.cov1_kind[3] = pack_kind_footprint(kind_id, m.footprint, seed);
+    let max_d = if is_vol { 64.0 } else { 1.0 };
+    ws.pos_density[3] = (ws.pos_density[3] * m.opacity).clamp(0.0, max_d);
 }
 
 /// Per-entity local-space GPU skinning binding produced during scene assembly for
@@ -1760,8 +1779,14 @@ pub fn build_entity_gpu_instance_with_mat(
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }
     let active = world.is_effective_active(id);
+    let is_vol_mat = world
+        .ecs
+        .get::<&PixelMaterialComp>(e)
+        .map(|m| m.shading_model == engine_splat::ShadingModel::VolumetricMedia)
+        .unwrap_or(false);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
-        .with_material_id(material_id, per_splat_mat);
+        .with_material_id(material_id, per_splat_mat)
+        .with_volumetric_media(is_vol_mat);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let own_active_paint = world
         .ecs
@@ -2343,6 +2368,9 @@ pub fn resolve_effective_render_settings(world: &GameWorld, base: &RenderSetting
         settings.sun_color_srgb = light.color;
         settings.relight_strength = light.intensity.clamp(0.0, 1.5);
         settings.ambient_strength = light.ambient.clamp(0.0, 1.0);
+    }
+    if let Some(ref fog) = world.volumetric_fog {
+        settings.volumetric_fog = fog.clone();
     }
     settings
 }

@@ -16,6 +16,7 @@ bitflags! {
         const TRANSFORMS      = 1 << 6;
         const SYNC_INSTANCES  = 1 << 7;
         const MATERIALS       = 1 << 8;
+        const VOLUMES         = 1 << 9;
     }
 }
 

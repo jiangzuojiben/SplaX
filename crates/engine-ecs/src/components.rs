@@ -265,6 +265,7 @@ pub enum MpmMaterialKind {
     DynamicRigid = 4,
     KinematicRigid = 5,
     Cloth = 6,
+    Smoke = 7,
 }
 
 fn default_youngs() -> f32 {

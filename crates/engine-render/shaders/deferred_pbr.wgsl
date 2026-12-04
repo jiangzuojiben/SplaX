@@ -75,6 +75,60 @@ struct LightingUniform {
 @group(0) @binding(17) var linear_sampler: sampler;
 @group(0) @binding(18) var blue_noise: texture_2d<f32>;
 
+// Group 1: Phase 3 Smolder 4-Moment MBOIT Volumetric Shadow Maps (Volume -> Scene!)
+@group(1) @binding(0) var<uniform> vol_u: VolumePassUniform;
+@group(1) @binding(1) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
+@group(1) @binding(2) var vol_shadow_m0_atlas: texture_2d<f32>;
+@group(1) @binding(3) var vol_shadow_m14_atlas: texture_2d<f32>;
+
+fn sample_vol_shadow_for_light(light_idx: u32, world_pos: vec3<f32>) -> f32 {
+    if ((vol_u.counts.z & 4u) == 0u) {
+        return 1.0;
+    }
+    let slot_count = arrayLength(&vol_shadow_slots);
+    for (var i = 0u; i < min(slot_count, 14u); i = i + 1u) {
+        let sl = vol_shadow_slots[i];
+        if (sl.slot_meta.z == 0u || sl.slot_meta.x != light_idx) {
+            continue;
+        }
+        var uv = vec2<f32>(0.0);
+        var depth01 = 0.0;
+        if (sl.slot_meta.y == 2u) {
+            let dvec = world_pos - sl.light_pos_range.xyz;
+            let dist = length(dvec);
+            let range = max(sl.light_pos_range.w, 0.1);
+            if (dist >= range || dist < 1e-4) {
+                return 1.0;
+            }
+            uv = vol_oct_encode(dvec / dist);
+            depth01 = clamp(dist / range, 0.0, 1.0);
+        } else {
+            let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
+            if (abs(clip.w) < 1e-5) {
+                return 1.0;
+            }
+            let ndc = clip.xyz / clip.w;
+            uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+            if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+                continue;
+            }
+            depth01 = clamp(ndc.z, 0.0, 1.0);
+        }
+        let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+        let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+        if (m0.r < 1e-4 || depth01 <= m0.g) {
+            return 1.0;
+        }
+        if (depth01 >= m0.b) {
+            return exp(-m0.r);
+        }
+        let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+        return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+    }
+    return 1.0;
+}
+
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
@@ -449,8 +503,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let surf = build_surface_pbr(albedo, rough, metal, ao, shading_model, mat);
 
-    // 1. Directional Sun + B3 Hybrid 3DGS Shadows
-    let sun_vis = eval_dir_shadow(world_pos, n, sun_dir, depth, px, dims);
+    // 1. Directional Sun + B3 Hybrid 3DGS Shadows + Phase 3 4-Moment MBOIT Volumetric Shadows
+    let sun_vol_vis = sample_vol_shadow_for_light(0xFFFFu, world_pos);
+    let sun_vis = eval_dir_shadow(world_pos, n, sun_dir, depth, px, dims) * sun_vol_vis;
     let sun_bxdf = eval_ue5_direct_bxdf(surf, n, v, sun_dir);
     let sun_radiance = style.sun_color.rgb * (PI * (0.95 - ambient * 0.20));
     var direct_rgb = (sun_bxdf.diffuse + sun_bxdf.specular) * sun_radiance * sun_vis
@@ -524,7 +579,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             continue;
         }
 
-        let l_vis = eval_local_shadow(l, kind, base_slot, world_pos, n, filter_mode, px);
+        let l_vis = eval_local_shadow(l, kind, base_slot, world_pos, n, filter_mode, px)
+            * sample_vol_shadow_for_light(li, world_pos);
         if (l_vis <= 1e-4) {
             continue;
         }

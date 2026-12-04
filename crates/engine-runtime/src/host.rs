@@ -163,7 +163,7 @@ pub struct EngineHost {
     instance_local_bounds: Vec<(Vec3, Vec3)>,
     /// Dedicated CPU mirror of `pool.rest_splats_buf` (decoupled from `state.baked_world` so
     /// failed `CommandBus::execute_batch` rollbacks can never corrupt the local-space GPU mirror).
-    pool_splats_cpu: Vec<SplatGpu>,
+    pub(crate) pool_splats_cpu: Vec<SplatGpu>,
 
     pub elapsed_anim: f32,
     pub fps_smooth: f32,
@@ -1615,6 +1615,7 @@ impl EngineHost {
             .truncate(self.pool.base_splat_count as usize);
         self.pool.set_use_live(false);
         self.mpm.clear_pending_impulse();
+        self.renderer.reset_volume_sim();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_reset = false;
         self.pending_step_ticks = 0;
@@ -2195,6 +2196,12 @@ impl EngineHost {
     ) {
         for &(pos, imp, rad) in &out.impulses {
             self.mpm.queue_impulse(pos, imp, rad);
+        }
+        for &(pos, dir, rad, strength) in &out.fluid_impulses {
+            self.renderer.push_fluid_impulse(pos, dir, rad, strength);
+        }
+        if out.volumes_changed {
+            self.state.dirty.flags.insert(DirtyFlags::VOLUMES);
         }
         if !out.dirty_instances.is_empty() || out.structure_changed {
             self.apply_play_world_visual_script_output(device, queue, out);
@@ -5933,7 +5940,7 @@ impl EngineHost {
     }
 
     /// Collect live Point/Spot/Rect/Sky/Directional lighting + scene AABB and upload into `SplatRenderer`.
-    fn sync_scene_lighting(&mut self, eff_settings: &RenderSettings) {
+    pub(crate) fn sync_scene_lighting(&mut self, eff_settings: &RenderSettings) {
         let (bmin, bmax) = if !self.instance_local_bounds.is_empty() {
             compute_instances_world_bounds(&self.pool.instances_cpu, &self.instance_local_bounds)
         } else {
@@ -5941,6 +5948,27 @@ impl EngineHost {
         };
         let input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
         self.renderer.set_scene_lighting(input);
+        let elapsed = if self.mode.is_playing() {
+            self.clock.sim_time as f32
+        } else {
+            self.elapsed_anim
+        };
+        let vol_input = if let Some(ref pw) = self.play_world {
+            crate::volume_sync::collect_scene_volumes(
+                pw,
+                &mut self.state.assets,
+                elapsed,
+                eff_settings.volume.use_mip1,
+            )
+        } else {
+            crate::volume_sync::collect_scene_volumes(
+                &self.state.world,
+                &mut self.state.assets,
+                elapsed,
+                eff_settings.volume.use_mip1,
+            )
+        };
+        self.renderer.set_scene_volumes(vol_input);
     }
 
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
@@ -10052,6 +10080,39 @@ transform: Transform::default(),
         assert!(
             host.pool.material_write_count() >= mat_writes_before + 6,
             "Each shading model update should write O(1) MaterialGpu slot"
+        );
+        // Switching to VolumetricMedia in loop must have flagged pool.has_vol_media() with zero re-uploads!
+        assert!(host.pool.has_vol_media());
+
+        // Restore surface DefaultLit before testing opaque G-Buffer RT5 picking!
+        let restore_mat = MaterialComp {
+            shading_model: ShadingModel::DefaultLit,
+            outline_group_id: 7,
+            ..Default::default()
+        };
+        host.execute_command(
+            &gpu.device,
+            &gpu.queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity {
+                id: sphere_id,
+                patch: EntityPatch::default().with_set("material", &restore_mat),
+            },
+            Some("pbr_restore"),
+        )
+        .unwrap();
+        host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+        let eff_cam = host.effective_camera();
+        let eff_settings = host.effective_render_settings();
+        let _ = host.renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &host.pool,
+            &host.pool_splats_cpu,
+            &eff_cam,
+            &eff_settings,
+            0.0,
+            1,
         );
 
         // Exact 64-bit EntityId pick through RT5 (R32Uint instance_idx+1) must still resolve sphere_id!

@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, PostProcessSettings, RenderSettings, StylizationPipelineMode,
+    ColorManagementSettings, PostProcessSettings, RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -163,11 +163,12 @@ pub struct FinalCompositeUniform {
     pub params_b: [f32; 4],
     /// `[virtual_w, virtual_h, output_w, output_h]`
     pub dims: [f32; 4],
-    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=Hd2dPbr), bloom_space, bloom_active, 0]`
+    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=Hd2dPbr), bloom_space, bloom_active, smooth_vol_active]`
     pub flags: [u32; 4],
 }
 
 impl FinalCompositeUniform {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_settings(
         settings: &RenderSettings,
         virtual_w: u32,
@@ -176,6 +177,7 @@ impl FinalCompositeUniform {
         output_h: u32,
         output_format: wgpu::TextureFormat,
         bloom_active: bool,
+        smooth_vol_active: bool,
         frame_index: u64,
     ) -> Self {
         let apply_oetf = if output_format.is_srgb() { 0.0 } else { 1.0 };
@@ -206,11 +208,7 @@ impl FinalCompositeUniform {
                 settings.pipeline_mode as u32,
                 settings.post.bloom_space as u32,
                 if bloom_active { 1 } else { 0 },
-                if settings.pipeline_mode == StylizationPipelineMode::Hd2dPbr {
-                    1
-                } else {
-                    0
-                },
+                if smooth_vol_active { 1 } else { 0 },
             ],
         }
     }
@@ -256,6 +254,7 @@ mod tests {
             600,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             true,
+            false,
             0,
         );
         let u_unorm = FinalCompositeUniform::from_settings(
@@ -266,6 +265,7 @@ mod tests {
             600,
             wgpu::TextureFormat::Bgra8Unorm,
             true,
+            false,
             0,
         );
         assert_eq!(u_srgb.params_b[1], 0.0);

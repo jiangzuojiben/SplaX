@@ -9,6 +9,8 @@ const MAT_SNOW: u32 = 3u;
 const MAT_DYNAMIC_RIGID: u32 = 4u;
 const MAT_KINEMATIC_RIGID: u32 = 5u;
 const MAT_CLOTH: u32 = 6u;
+const MAT_SMOKE: u32 = 7u;
+const SPLAT_KIND_VOLUMETRIC_MEDIA_BIT: u32 = 0x8000u;
 
 struct SyncUniform {
     num_particles: u32,
@@ -116,7 +118,13 @@ fn cs_sync_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
     var sigma_out = sigma0;
     var n_out = normalize(R * rest_n);
 
-    // Stratified Pixel-Art Anti-Needle Covariance Policy (PhysGaussian adapted for crisp pixel surfels)
+    let orig = rest_splats[splat_idx];
+    let orig_kind_bits = bitcast<u32>(orig.cov1_kind.w);
+    let is_vol_splat = (mat_kind == MAT_SMOKE) || ((orig_kind_bits & SPLAT_KIND_VOLUMETRIC_MEDIA_BIT) != 0u);
+    var eff_density = rest_density;
+    var anim_w_out = pack_normal_static(n_out);
+
+    // Stratified Pixel-Art Anti-Needle Covariance Policy (PhysGaussian + Track B GauSmoke Velocity-Stretched Ellipsoids)
     if (mat_kind == MAT_DYNAMIC_RIGID || mat_kind == MAT_KINEMATIC_RIGID) {
         // Pure rigid rotation: zero shear or scale distortion
         sigma_out = R * sigma0 * transpose(R);
@@ -138,22 +146,36 @@ fn cs_sync_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
     } else if (mat_kind == MAT_SAND || mat_kind == MAT_SNOW) {
         // Spin-only tumble rotation: never stretch grains/chunks into needles
         sigma_out = R * sigma0 * transpose(R);
-    } else if (mat_kind == MAT_FLUID) {
-        // Isotropic droplet with gentle capped velocity elongation (aspect <= 1.8)
+    } else if (mat_kind == MAT_FLUID || mat_kind == MAT_SMOKE) {
+        // Track B Direct Volumetric Gaussian Ellipsoids: velocity-aligned anisotropic stretch + expansion!
         let spd = length(vel);
         let r0 = sqrt(max(sigma0[0].x, 1e-5));
-        if (spd > 0.35) {
+        let exp_rad = select(1.0, clamp(pow(max(jp, 0.45), 0.22), 0.90, 1.32), mat_kind == MAT_SMOKE);
+        let max_aspect = select(1.8, 2.4, is_vol_splat);
+        let stretch_gain = select(0.14, 0.30, is_vol_splat);
+        let stretch = clamp(1.0 + spd * stretch_gain, 1.0, max_aspect);
+        if (spd > 0.20) {
             let vdir = vel / spd;
-            let stretch = clamp(1.0 + spd * 0.14, 1.0, 1.8);
             let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(vdir.y) < 0.95);
             let t1 = normalize(cross(up, vdir));
             let t2 = cross(vdir, t1);
-            let B = mat3x3<f32>(vdir * (r0 * stretch), t1 * r0, t2 * r0);
+            let r_perp = r0 * exp_rad / sqrt(max(stretch, 1.0));
+            let B = mat3x3<f32>(vdir * (r0 * exp_rad * stretch), t1 * r_perp, t2 * r_perp);
             sigma_out = B * transpose(B);
         } else {
-            sigma_out = sigma0;
+            sigma_out = sigma0 * (exp_rad * exp_rad);
         }
         n_out = vec3<f32>(0.0, 1.0, 0.0);
+        if (is_vol_splat) {
+            // Volume-conserving peak density attenuation + live kinetic/explosion thermal Blackbody heat!
+            eff_density = rest_density / clamp(exp_rad * exp_rad * pow(stretch, 0.35), 0.80, 3.5);
+            let orig_anim = bitcast<u32>(orig.anim_extra.w);
+            let base_temp = f32(orig_anim & 0xFFu) / 255.0;
+            let kinetic_heat = clamp((spd - 1.2) * 0.22, 0.0, 1.0);
+            let temp_u8 = u32(round(clamp(max(base_temp, kinetic_heat), 0.0, 1.0) * 255.0)) & 0xFFu;
+            // Preserve per-splat phase_g (bits 8..16) & absorb (bits 16..24); anim_mode = 0 (MPM driven)
+            anim_w_out = bitcast<f32>(temp_u8 | (orig_anim & 0x00FFFF00u));
+        }
     } else if (mat_kind == MAT_CLOTH && body_id < su.num_cloth_sheets) {
         // Reconstruct exact folded cloth tangent frame (t1, t2, n) from 2D grid neighbors!
         let sh = cloth_sheets[body_id];
@@ -183,7 +205,10 @@ fn cs_sync_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         sigma_out = B * transpose(B);
     }
 
-    let orig = rest_splats[splat_idx];
+    if (!is_vol_splat) {
+        anim_w_out = pack_normal_static(n_out);
+    }
+
     var color_word = orig.cov0_color.w;
     if (su.debug_mode == 5u) {
         // MpmVelocity heatmap
@@ -194,15 +219,16 @@ fn cs_sync_splats(@builtin(global_invocation_id) gid: vec3<u32>) {
         let fb = p * 3u;
         let F = mat3x3<f32>(deform_f[fb].xyz, deform_f[fb + 1u].xyz, deform_f[fb + 2u].xyz);
         let det_f = dot(F[0], cross(F[1], F[2]));
-        let strain = select(abs(det_f - 1.0) * 3.0, abs(jp - 1.0) * 3.0, mat_kind == MAT_FLUID);
+        let strain = select(abs(det_f - 1.0) * 3.0, abs(jp - 1.0) * 3.0, mat_kind == MAT_FLUID || mat_kind == MAT_SMOKE);
         let hm = heatmap_color(strain);
         color_word = pack_rgb_keep_ramp(hm, bitcast<u32>(orig.cov0_color.w));
     }
 
+    let kind_out = select(orig.cov1_kind.w, bitcast<f32>(orig_kind_bits | SPLAT_KIND_VOLUMETRIC_MEDIA_BIT), mat_kind == MAT_SMOKE);
     live_splats[splat_idx] = SplatGpu(
-        vec4<f32>(pos, rest_density),
+        vec4<f32>(pos, eff_density),
         vec4<f32>(sigma_out[0].x, sigma_out[1].x, sigma_out[2].x, color_word),
-        vec4<f32>(sigma_out[1].y, sigma_out[2].y, sigma_out[2].z, orig.cov1_kind.w),
-        vec4<f32>(orig.anim_extra.x, orig.anim_extra.y, orig.anim_extra.z, pack_normal_static(n_out))
+        vec4<f32>(sigma_out[1].y, sigma_out[2].y, sigma_out[2].z, kind_out),
+        vec4<f32>(orig.anim_extra.x, orig.anim_extra.y, orig.anim_extra.z, anim_w_out)
     );
 }

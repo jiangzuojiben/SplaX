@@ -9,7 +9,7 @@ use engine_audio::{
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
-use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_core::render_settings::{AnimMode, FootprintShape, VolumeStylizeMode};
 use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, ColliderLayerComp, CsgGroupComp, CustomDataComp,
@@ -18,6 +18,7 @@ use engine_ecs::components::{
     ScriptComp, ScriptValue, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp,
     Transform,
 };
+use engine_volume::{VolumeComp, VolumeProceduralShape, VolumeSourceKind};
 use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
 use engine_ecs::world::{EntityBlueprint, EntityPatch};
 use engine_gameplay::{
@@ -79,6 +80,7 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(PrefabRefInspector),
         Box::new(ColliderLayerInspector),
         Box::new(UiCanvasInspector),
+        Box::new(VolumeInspector),
     ]
 }
 
@@ -1505,6 +1507,63 @@ impl ComponentInspector for PixelMaterialInspector {
                     .add(egui::Slider::new(&mut m.subsurface_opacity, 0.0..=1.0).text(op_lbl))
                     .changed();
             }
+            ShadingModel::VolumetricMedia => {
+                ui.separator();
+                ui.strong("Volumetric Gaussian Media");
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_density, 0.05..=12.0).text("Density σt"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_absorption, 0.0..=4.0).text("Absorption"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_phase_g_fwd, -0.5..=0.95).text("HG Fwd g"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut m.vol_phase_g_back, -0.8..=0.4).text("HG Back g"))
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_phase_lobe_blend, 0.0..=1.0)
+                            .text("Lobe Blend"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_multi_scatter, 0.0..=2.0)
+                            .text("Multi-Scatter"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_blackbody_temp_k, 0.0..=6500.0)
+                            .text("Blackbody K"),
+                    )
+                    .changed();
+                changed |= ui
+                    .add(
+                        egui::Slider::new(&mut m.vol_blackbody_intensity, 0.0..=8.0)
+                            .text("Blackbody Int"),
+                    )
+                    .changed();
+                ui.horizontal(|ui| {
+                    changed |= ui.checkbox(&mut m.vol_cast_shadow, "Cast MBOIT").changed();
+                    changed |= ui.checkbox(&mut m.vol_receive_shadows, "Recv Shadows").changed();
+                });
+                egui::ComboBox::from_id_salt(("mat_vol_stylize", id.0))
+                    .selected_text(format!("{:?}", m.vol_stylize_mode))
+                    .show_ui(ui, |ui| {
+                        for sm in [
+                            engine_core::render_settings::VolumeStylizeMode::SceneDefault,
+                            engine_core::render_settings::VolumeStylizeMode::Pixelized,
+                            engine_core::render_settings::VolumeStylizeMode::SmoothHdr,
+                        ] {
+                            changed |= ui
+                                .selectable_value(&mut m.vol_stylize_mode, sm, format!("{sm:?}"))
+                                .changed();
+                        }
+                    });
+            }
             _ => {}
         }
 
@@ -1692,6 +1751,7 @@ impl ComponentInspector for MpmBodyInspector {
                     MpmMaterialKind::DynamicRigid,
                     MpmMaterialKind::KinematicRigid,
                     MpmMaterialKind::Cloth,
+                    MpmMaterialKind::Smoke,
                 ] {
                     changed |= ui
                         .selectable_value(&mut mpm.material, mat, format!("{mat:?}"))
@@ -5125,6 +5185,233 @@ impl ComponentInspector for SpriteExtrudeInspector {
                 } else {
                     Some(format!("sprite_extrude:{}", id.0))
                 },
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 40. Smolder Volume ───────────────────────────
+
+struct VolumeInspector;
+
+impl ComponentInspector for VolumeInspector {
+    fn type_id(&self) -> &'static str {
+        "volume"
+    }
+    fn title(&self) -> &'static str {
+        "Smolder Volume"
+    }
+    fn icon(&self) -> &'static str {
+        "💨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("volume")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("volume", &VolumeComp::smoke_preset())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("volume")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut vc) = bp.get_comp::<VolumeComp>("volume") else {
+            return ComponentEditOut::default();
+        };
+        let is_playing = ui_state.viewport_ctx.is_playing;
+        let mut changed = false;
+
+        ui.add_enabled_ui(!is_playing, |ui| {
+            changed |= ui.checkbox(&mut vc.enabled, "Enabled").changed();
+            ui.horizontal(|ui| {
+                ui.label("Preset:");
+                if ui.small_button("Smoke").clicked() {
+                    vc = VolumeComp::smoke_preset();
+                    changed = true;
+                }
+                if ui.small_button("Fire").clicked() {
+                    vc = VolumeComp::fire_preset();
+                    changed = true;
+                }
+                if ui.small_button("Cloud").clicked() {
+                    vc = VolumeComp::cloud_preset();
+                    changed = true;
+                }
+                if ui.small_button("Fluid Sim").clicked() {
+                    vc = VolumeComp::fluid_sim_preset();
+                    changed = true;
+                }
+            });
+
+            let src_label = match &vc.source {
+                VolumeSourceKind::Procedural { .. } => "Procedural SDF/FBM",
+                VolumeSourceKind::SparseAsset { .. } => "Sparse .cvol Asset",
+                VolumeSourceKind::FluidSim { .. } => "GPU 3D Fluid Sim",
+                VolumeSourceKind::MpmInject { .. } => "MLS-MPM Particle Inject",
+            };
+            egui::ComboBox::from_id_salt(("vol_src", id.0))
+                .selected_text(src_label)
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_label(matches!(vc.source, VolumeSourceKind::Procedural { .. }), "Procedural SDF/FBM")
+                        .clicked()
+                    {
+                        vc.source = VolumeSourceKind::Procedural {
+                            shape: VolumeProceduralShape::Sphere,
+                            fbm_octaves: 3,
+                            fbm_scale: 3.5,
+                            scroll_vel: [0.0, -0.35, 0.0],
+                            edge_softness: 0.25,
+                        };
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(matches!(vc.source, VolumeSourceKind::SparseAsset { .. }), "Sparse .cvol Asset")
+                        .clicked()
+                    {
+                        vc.source = VolumeComp::smoke_preset().source;
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(matches!(vc.source, VolumeSourceKind::FluidSim { .. }), "GPU 3D Fluid Sim")
+                        .clicked()
+                    {
+                        vc.source = VolumeComp::fluid_sim_preset().source;
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_label(matches!(vc.source, VolumeSourceKind::MpmInject { .. }), "MLS-MPM Particle Inject")
+                        .clicked()
+                    {
+                        vc.source = VolumeSourceKind::MpmInject {
+                            source_tag: String::new(),
+                            splat_radius: 0.28,
+                            inject_density: 1.2,
+                        };
+                        changed = true;
+                    }
+                });
+
+            match &mut vc.source {
+                VolumeSourceKind::Procedural {
+                    shape,
+                    fbm_octaves,
+                    fbm_scale,
+                    scroll_vel,
+                    edge_softness,
+                } => {
+                    egui::ComboBox::from_id_salt(("vol_proc_shape", id.0))
+                        .selected_text(format!("{shape:?}"))
+                        .show_ui(ui, |ui| {
+                            for sh in VolumeProceduralShape::ALL {
+                                changed |= ui
+                                    .selectable_value(shape, sh, sh.label())
+                                    .changed();
+                            }
+                        });
+                    changed |= ui.add(egui::Slider::new(fbm_octaves, 0..=4).text("FBM Octaves")).changed();
+                    changed |= ui.add(egui::Slider::new(fbm_scale, 0.5..=12.0).text("FBM Scale")).changed();
+                    changed |= ui.add(egui::Slider::new(edge_softness, 0.04..=0.5).text("Edge Softness")).changed();
+                    ui.horizontal(|ui| {
+                        ui.label("Scroll:");
+                        changed |= drag_vec3(ui, scroll_vel, 0.05);
+                    });
+                }
+                VolumeSourceKind::SparseAsset {
+                    uri,
+                    preset,
+                    bake_res,
+                    frame_rate,
+                    looping,
+                    ..
+                } => {
+                    ui.horizontal(|ui| {
+                        ui.label(".cvol URI:");
+                        changed |= ui
+                            .add(egui::TextEdit::singleline(uri).hint_text("(procedural preset)").desired_width(130.0))
+                            .changed();
+                    });
+                    egui::ComboBox::from_id_salt(("vol_preset", id.0))
+                        .selected_text(format!("{preset:?}"))
+                        .show_ui(ui, |ui| {
+                            for pk in [
+                                engine_volume::VolumePresetKind::SmokePlume,
+                                engine_volume::VolumePresetKind::CumulusCloud,
+                                engine_volume::VolumePresetKind::ExplosionFireball,
+                                engine_volume::VolumePresetKind::ToxicMist,
+                            ] {
+                                changed |= ui.selectable_value(preset, pk, format!("{pk:?}")).changed();
+                            }
+                        });
+                    changed |= ui.add(egui::Slider::new(bake_res, 16..=64).text("Bake Res")).changed();
+                    changed |= ui.add(egui::Slider::new(frame_rate, 1.0..=30.0).text("FPS")).changed();
+                    changed |= ui.checkbox(looping, "Loop Animation").changed();
+                }
+                VolumeSourceKind::FluidSim {
+                    buoyancy,
+                    vorticity,
+                    dissipation,
+                    fuel_rate,
+                    emitter_radius,
+                    ..
+                } => {
+                    changed |= ui.add(egui::Slider::new(buoyancy, 0.0..=8.0).text("Buoyancy")).changed();
+                    changed |= ui.add(egui::Slider::new(vorticity, 0.0..=6.0).text("Vorticity")).changed();
+                    changed |= ui.add(egui::Slider::new(dissipation, 0.85..=0.999).text("Dissipation")).changed();
+                    changed |= ui.add(egui::Slider::new(fuel_rate, 0.0..=2.5).text("Fuel Rate")).changed();
+                    changed |= ui.add(egui::Slider::new(emitter_radius, 0.08..=0.45).text("Emitter Radius")).changed();
+                }
+                VolumeSourceKind::MpmInject {
+                    splat_radius,
+                    inject_density,
+                    ..
+                } => {
+                    changed |= ui.add(egui::Slider::new(splat_radius, 0.08..=0.8).text("Splat Radius")).changed();
+                    changed |= ui.add(egui::Slider::new(inject_density, 0.1..=4.0).text("Inject Density")).changed();
+                }
+            }
+
+            ui.separator();
+            changed |= edit_rgb_f32(ui, "Albedo", &mut vc.albedo);
+            changed |= ui.add(egui::Slider::new(&mut vc.density_scale, 0.0..=10.0).text("Density")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.absorption_scale, 0.1..=4.0).text("Absorption")).changed();
+            changed |= edit_rgb_f32(ui, "Emissive", &mut vc.emissive_color);
+            changed |= ui.add(egui::Slider::new(&mut vc.emissive_intensity, 0.0..=10.0).text("Emissive Int.")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_temp_k, 0.0..=6500.0).text("Blackbody K")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.blackbody_intensity, 0.0..=10.0).text("Blackbody Int.")).changed();
+
+            ui.separator();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_forward, -0.85..=0.85).text("Phase g Fwd")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_g_back, -0.85..=0.85).text("Phase g Back")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.phase_lobe_blend, 0.0..=1.0).text("Lobe Blend")).changed();
+            changed |= ui.add(egui::Slider::new(&mut vc.multi_scatter_strength, 0.0..=1.0).text("Multi-Scatter")).changed();
+
+            ui.separator();
+            changed |= ui.checkbox(&mut vc.cast_volumetric_shadow, "Cast Volumetric Shadow").changed();
+            changed |= ui.checkbox(&mut vc.receive_shadows, "Receive Shadows").changed();
+            egui::ComboBox::from_id_salt(("vol_stylize", id.0))
+                .selected_text(vc.stylize_mode.label())
+                .show_ui(ui, |ui| {
+                    for sm in VolumeStylizeMode::ALL {
+                        changed |= ui.selectable_value(&mut vc.stylize_mode, sm, sm.label()).changed();
+                    }
+                });
+        });
+
+        if !is_playing && changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("volume", &vc)),
+                coalesce_key: Some(format!("volume:{}", id.0)),
+                ..Default::default()
             }
         } else {
             ComponentEditOut::default()
@@ -7338,9 +7625,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 39);
+        assert_eq!(list.len(), 40);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 39, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 40, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
@@ -7355,6 +7642,7 @@ mod tests {
         assert!(ids.contains("prefab_ref"));
         assert!(ids.contains("collider_layer"));
         assert!(ids.contains("ui_canvas"));
+        assert!(ids.contains("volume"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
@@ -7387,6 +7675,7 @@ mod tests {
             "prefab_ref",
             "collider_layer",
             "ui_canvas",
+            "volume",
         ] {
             let insp = list.iter().find(|i| i.type_id() == tid).unwrap();
             assert!(matches!(insp.add_default(&bp, 1).components.get(tid), Some(Some(_))));

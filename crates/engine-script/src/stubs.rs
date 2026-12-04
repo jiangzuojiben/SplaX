@@ -240,6 +240,16 @@ export type PhysicsApi = {
     apply_impulse: (pos: Vec3, impulse: Vec3, radius: number) -> (),
 }
 
+export type VolumeApi = {
+    set_density: (entity: EntityId, density_scale: number) -> (),
+    set_emissive: (entity: EntityId, color: { number }, intensity: number) -> (),
+    set_blackbody: (entity: EntityId, temp_k: number, intensity: number) -> (),
+    add_fluid_impulse: (pos: Vec3, dir: Vec3, radius: number, strength: number) -> (),
+    sample_density: (pos: Vec3) -> number,
+    raycast_transmittance: (from: Vec3, to: Vec3) -> (number, number, EntityId?),
+    spawn_smoke: (name: string, pos: Vec3, scale: Vec3?, density: number?, ttl: number?) -> (),
+}
+
 export type ScriptContext = {
     owner: EntityId,
     target: EntityId?,
@@ -274,6 +284,7 @@ export type ScriptContext = {
     sprite: SpriteApi,
     pcg: PcgApi,
     physics: PhysicsApi,
+    volume: VolumeApi,
 }
 
 -- Godot-style Entity Behavior Script Stub Interface

@@ -2,9 +2,11 @@ use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
 use engine_splat::types::{SplatGpu, compute_bounds};
+use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
 use glam::Vec3;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// Immutable local-space Gaussian Splat asset owned by `AssetServer`.
 /// Can originate either from an external file (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`,
@@ -43,6 +45,8 @@ pub struct AssetServer {
     uri_opts_index: HashMap<(String, u64), AssetId>,
     proc_hash_index: HashMap<u64, AssetId>,
     base_dir: Option<PathBuf>,
+    volume_uri_cache: HashMap<String, Arc<VolumeAsset>>,
+    volume_preset_cache: HashMap<(VolumePresetKind, u32), Arc<VolumeAsset>>,
     next_id: u64,
     bake_count: u64,
     file_load_count: u64,
@@ -56,6 +60,8 @@ impl AssetServer {
             uri_opts_index: HashMap::new(),
             proc_hash_index: HashMap::new(),
             base_dir: None,
+            volume_uri_cache: HashMap::new(),
+            volume_preset_cache: HashMap::new(),
             next_id: 1,
             bake_count: 0,
             file_load_count: 0,
@@ -216,6 +222,7 @@ impl AssetServer {
     }
 
     /// Ensure an asset referenced by `source_uri` is loaded with default options.
+    /// Also supports built-in `gaussian://<preset>[?count=N&seed=S]` volumetric Gaussian cloud URIs!
     pub fn ensure_uri_loaded(&mut self, uri: &str) -> Result<AssetId, String> {
         self.ensure_uri_loaded_with_options(uri, &AssetImportOptions::default())
     }
@@ -229,6 +236,29 @@ impl AssetServer {
         let opts_hash = opts.cache_hash();
         if let Some(&existing) = self.uri_opts_index.get(&(uri.to_string(), opts_hash)) {
             return Ok(existing);
+        }
+        if let Some(spec) = uri.strip_prefix("gaussian://") {
+            let (preset, query) = spec.split_once('?').unwrap_or((spec, ""));
+            let mut count = 256usize;
+            let mut seed = 42u32;
+            for kv in query.split('&') {
+                if let Some((k, v)) = kv.split_once('=') {
+                    if k == "count" {
+                        if let Ok(n) = v.parse::<usize>() {
+                            count = n.clamp(16, 4096);
+                        }
+                    } else if k == "seed" {
+                        if let Ok(s) = v.parse::<u32>() {
+                            seed = s;
+                        }
+                    }
+                }
+            }
+            let splats = engine_volume::bake_gaussian_cloud_preset(preset, count, seed);
+            let id = self.insert_raw(format!("GaussianCloud({preset})"), Some(uri.to_string()), splats);
+            self.uri_index.insert(uri.to_string(), id);
+            self.uri_opts_index.insert((uri.to_string(), opts_hash), id);
+            return Ok(id);
         }
         let resolved = self.resolve_uri_path(uri);
         let norm = normalize_uri_with_base(&resolved, self.base_dir.as_deref());
@@ -290,6 +320,47 @@ impl AssetServer {
             },
         );
         id
+    }
+
+    /// Load and cache a `.cvol` Smolder sparse volume asset from disk (deduplicated by URI).
+    pub fn load_volume_file(&mut self, path: &Path) -> Result<Arc<VolumeAsset>, String> {
+        let uri = normalize_uri(path);
+        if let Some(existing) = self.volume_uri_cache.get(&uri) {
+            return Ok(Arc::clone(existing));
+        }
+        let asset = Arc::new(VolumeAsset::load_from_file(path)?);
+        self.volume_uri_cache.insert(uri, Arc::clone(&asset));
+        self.file_load_count += 1;
+        Ok(asset)
+    }
+
+    /// Look up or lazily bake a built-in `.cvol` sparse brick volume preset (zero re-bake across frames).
+    pub fn get_or_bake_volume_preset(
+        &mut self,
+        preset: VolumePresetKind,
+        resolution: u32,
+    ) -> Arc<VolumeAsset> {
+        let res = resolution.clamp(12, 64);
+        let key = (preset, res);
+        if let Some(existing) = self.volume_preset_cache.get(&key) {
+            return Arc::clone(existing);
+        }
+        let asset = Arc::new(bake_preset_volume(&VolumeBakeConfig {
+            name: preset.label().to_string(),
+            preset,
+            resolution: res,
+            frames: 8,
+            frame_rate: 12.0,
+            empty_threshold: 0.02,
+            generate_mip1: true,
+        }));
+        self.volume_preset_cache.insert(key, Arc::clone(&asset));
+        self.bake_count += 1;
+        asset
+    }
+
+    pub fn volume_cache_count(&self) -> usize {
+        self.volume_uri_cache.len() + self.volume_preset_cache.len()
     }
 }
 

@@ -1,6 +1,6 @@
 use crate::sdf::{CsgOp, SdfModifier, SdfShape};
 use crate::types::{MaterialGpu, SplatSliceHandle};
-use engine_core::render_settings::FootprintShape;
+use engine_core::render_settings::{FootprintShape, VolumeStylizeMode};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -72,7 +72,7 @@ impl Default for ProceduralSdfComp {
     }
 }
 
-/// Unreal Engine 5.9-inspired PBR shading model selector.
+/// Unreal Engine 5.9-inspired PBR shading model selector (plus Track B `VolumetricMedia`).
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -84,16 +84,18 @@ pub enum ShadingModel {
     TwoSidedFoliage = 3,
     ClearCoat = 4,
     Cloth = 5,
+    VolumetricMedia = 6,
 }
 
 impl ShadingModel {
-    pub const ALL: [ShadingModel; 6] = [
+    pub const ALL: [ShadingModel; 7] = [
         ShadingModel::Unlit,
         ShadingModel::DefaultLit,
         ShadingModel::Subsurface,
         ShadingModel::TwoSidedFoliage,
         ShadingModel::ClearCoat,
         ShadingModel::Cloth,
+        ShadingModel::VolumetricMedia,
     ];
 
     pub fn label(self) -> &'static str {
@@ -104,6 +106,7 @@ impl ShadingModel {
             ShadingModel::TwoSidedFoliage => "Two-Sided Foliage",
             ShadingModel::ClearCoat => "Clear Coat",
             ShadingModel::Cloth => "Cloth (Fuzz)",
+            ShadingModel::VolumetricMedia => "Volumetric Media (3DGS)",
         }
     }
 }
@@ -138,8 +141,32 @@ impl MaterialPaletteMode {
     }
 }
 
+fn default_mat_vol_density() -> f32 {
+    2.2
+}
+fn default_mat_vol_absorption() -> f32 {
+    1.0
+}
+fn default_mat_vol_phase_g_fwd() -> f32 {
+    0.58
+}
+fn default_mat_vol_phase_g_back() -> f32 {
+    -0.22
+}
+fn default_mat_vol_phase_blend() -> f32 {
+    0.72
+}
+fn default_mat_vol_multi_scatter() -> f32 {
+    0.55
+}
+fn default_mat_vol_true() -> bool {
+    true
+}
+
 /// Unified PBR + Pixel-Art surface material component usable by SDFs, imported `.ply`/`.splat`
 /// assets, Particle Volumes, CSG children, and Cloth Sheets alike.
+/// When `shading_model == ShadingModel::VolumetricMedia`, the `vol_*` optical fields drive
+/// Track B Native Volumetric Gaussian Beer-Lambert integration & 4-Moment MBOIT shadows!
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct MaterialComp {
     #[serde(alias = "base_color")]
@@ -171,6 +198,30 @@ pub struct MaterialComp {
     pub subsurface_color: [u8; 3],
     #[serde(default = "default_sss_opacity")]
     pub subsurface_opacity: f32,
+
+    // --- Track B Volumetric Media Parameters (active when `shading_model == VolumetricMedia`) ---
+    #[serde(default = "default_mat_vol_density")]
+    pub vol_density: f32,
+    #[serde(default = "default_mat_vol_absorption")]
+    pub vol_absorption: f32,
+    #[serde(default = "default_mat_vol_phase_g_fwd")]
+    pub vol_phase_g_fwd: f32,
+    #[serde(default = "default_mat_vol_phase_g_back")]
+    pub vol_phase_g_back: f32,
+    #[serde(default = "default_mat_vol_phase_blend")]
+    pub vol_phase_lobe_blend: f32,
+    #[serde(default)]
+    pub vol_blackbody_temp_k: f32,
+    #[serde(default)]
+    pub vol_blackbody_intensity: f32,
+    #[serde(default = "default_mat_vol_multi_scatter")]
+    pub vol_multi_scatter: f32,
+    #[serde(default = "default_mat_vol_true")]
+    pub vol_cast_shadow: bool,
+    #[serde(default = "default_mat_vol_true")]
+    pub vol_receive_shadows: bool,
+    #[serde(default)]
+    pub vol_stylize_mode: VolumeStylizeMode,
 
     #[serde(default)]
     pub ramp_id: u8,
@@ -207,6 +258,17 @@ impl Default for MaterialComp {
             clear_coat_roughness: default_cc_roughness(),
             subsurface_color: default_sss_color(),
             subsurface_opacity: default_sss_opacity(),
+            vol_density: default_mat_vol_density(),
+            vol_absorption: default_mat_vol_absorption(),
+            vol_phase_g_fwd: default_mat_vol_phase_g_fwd(),
+            vol_phase_g_back: default_mat_vol_phase_g_back(),
+            vol_phase_lobe_blend: default_mat_vol_phase_blend(),
+            vol_blackbody_temp_k: 0.0,
+            vol_blackbody_intensity: 0.0,
+            vol_multi_scatter: default_mat_vol_multi_scatter(),
+            vol_cast_shadow: true,
+            vol_receive_shadows: true,
+            vol_stylize_mode: VolumeStylizeMode::SceneDefault,
             ramp_id: 0,
             footprint: FootprintShape::HardDisc,
             color_noise: 0.06,
@@ -235,7 +297,7 @@ impl MaterialComp {
     }
 
     pub fn to_gpu(&self, override_meta: bool) -> MaterialGpu {
-        MaterialGpu::from_params(
+        let gpu = MaterialGpu::from_params(
             self.color,
             self.opacity,
             self.metallic,
@@ -256,7 +318,24 @@ impl MaterialComp {
             self.pixel_override,
             self.tint_override,
             override_meta,
-        )
+        );
+        if self.shading_model == ShadingModel::VolumetricMedia {
+            gpu.with_volumetric_media_params(
+                self.vol_density,
+                self.vol_absorption,
+                self.vol_phase_g_fwd,
+                self.vol_phase_g_back,
+                self.vol_phase_lobe_blend,
+                self.vol_blackbody_temp_k,
+                self.vol_blackbody_intensity,
+                self.vol_multi_scatter,
+                self.vol_stylize_mode as u8,
+                self.vol_cast_shadow,
+                self.vol_receive_shadows,
+            )
+        } else {
+            gpu
+        }
     }
 }
 

@@ -230,6 +230,21 @@ impl EnginePlugin for AudioPlugin {
     }
 }
 
+pub struct VolumePlugin;
+impl EnginePlugin for VolumePlugin {
+    fn name(&self) -> &'static str {
+        "volume"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(TypedComponent::<engine_volume::VolumeComp>::new(
+            "volume",
+            "Volume",
+            "Volumetric",
+            "☁",
+        ));
+    }
+}
+
 pub struct UiPlugin;
 impl EnginePlugin for UiPlugin {
     fn name(&self) -> &'static str {
@@ -257,6 +272,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(DestructPlugin);
     reg.add_plugin(GameplayPlugin);
     reg.add_plugin(AudioPlugin);
+    reg.add_plugin(VolumePlugin);
     reg.add_plugin(UiPlugin);
     reg
 }
