@@ -3,6 +3,7 @@ mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
 mod spline_cmds;
+mod vfx_cmds;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use engine_anim::{AnimParamValue, AnimPlayerComp, SkeletonComp};
@@ -406,6 +407,16 @@ enum Commands {
     Spline {
         #[command(subcommand)]
         action: spline_cmds::SplineAction,
+    },
+    /// Assetized `.vfx.ron` Effect Recipes: list, validate, init-preset, spawn & inspect
+    Vfx {
+        #[command(subcommand)]
+        action: vfx_cmds::VfxAction,
+    },
+    /// Material Contact Response Matrix (`.contacts.ron`): inspect, dry-run test, emit & validate
+    Contact {
+        #[command(subcommand)]
+        action: vfx_cmds::ContactAction,
     },
 }
 
@@ -2215,6 +2226,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Log { action } => debug_cmds::run_log_live(&rpc, action, cli.scene.as_deref()),
         Commands::Debug { action } => debug_cmds::run_debug_live(&rpc, action),
         Commands::Spline { action } => spline_cmds::run_spline_live(&rpc, action),
+        Commands::Vfx { action } => vfx_cmds::run_vfx_live(&rpc, action),
+        Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
             SceneAction::Validate => query(EngineQuery::SceneInspect),
@@ -3969,6 +3982,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Spline { action } => {
             spline_cmds::run_spline_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
         }
+        Commands::Vfx { action } => vfx_cmds::run_vfx_offline(action),
+        Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
 
         Commands::Volume { action } => match action {
             VolumeAction::Bake {

@@ -237,6 +237,10 @@ pub struct MaterialComp {
     pub pixel_override: bool,
     #[serde(default)]
     pub tint_override: bool,
+    /// Optional physical surface material tag (`"stone"`, `"metal"`, `"wood"`, `"grass"`, etc.)
+    /// consumed by the Contact Response Matrix & Wwise surface switches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface_material: Option<String>,
 }
 
 pub type PixelMaterialComp = MaterialComp;
@@ -276,6 +280,7 @@ impl Default for MaterialComp {
             palette_mode: MaterialPaletteMode::SceneDefault,
             pixel_override: false,
             tint_override: false,
+            surface_material: None,
         }
     }
 }

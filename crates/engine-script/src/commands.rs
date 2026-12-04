@@ -435,6 +435,27 @@ pub enum ScriptCommand {
         distance: Option<f32>,
         enabled: Option<bool>,
     },
+    /// Deferred VFX / Contact Matrix action emitted by Luau `ctx.vfx.*` or `ctx.contact.*`.
+    VfxAction(ScriptVfxAction),
+}
+
+/// Deferred VFX / Ribbon / Contact action executed by `EngineHost::vfx`.
+#[derive(Clone, Debug)]
+pub enum ScriptVfxAction {
+    Spawn {
+        recipe: String,
+        pos: [f32; 3],
+        normal: [f32; 3],
+        scale: f32,
+    },
+    Stop {
+        handle: u64,
+    },
+    SetRibbonEmitting {
+        entity: EntityId,
+        emitting: bool,
+    },
+    EmitContact(engine_vfx::ContactEvent),
 }
 
 /// Deferred Debug / CVar / Profiler action emitted by Luau `ctx.debug.*` and applied by `EngineHost`.
@@ -576,6 +597,7 @@ pub struct ScriptStepOutput {
     pub audio_actions: Vec<ScriptAudioAction>,
     pub input_actions: Vec<ScriptInputAction>,
     pub debug_actions: Vec<ScriptDebugAction>,
+    pub vfx_actions: Vec<ScriptVfxAction>,
     pub camera_actions: Vec<ScriptCameraAction>,
     pub scene_actions: Vec<ScriptSceneAction>,
     pub bus_events: Vec<ScriptBusEvent>,
@@ -600,6 +622,7 @@ impl ScriptStepOutput {
         self.audio_actions.extend(other.audio_actions);
         self.input_actions.extend(other.input_actions);
         self.debug_actions.extend(other.debug_actions);
+        self.vfx_actions.extend(other.vfx_actions);
         self.camera_actions.extend(other.camera_actions);
         self.scene_actions.extend(other.scene_actions);
         self.bus_events.extend(other.bus_events);

@@ -85,6 +85,9 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(SplineInspector),
         Box::new(SplineFollowerInspector),
         Box::new(SplineSweepInspector),
+        Box::new(VfxEmitterInspector),
+        Box::new(RibbonTrailInspector),
+        Box::new(SurfaceMaterialInspector),
     ]
 }
 
@@ -1630,6 +1633,23 @@ impl ComponentInspector for PixelMaterialInspector {
                 .checkbox(&mut m.tint_override, "Override Imported RGB")
                 .changed();
         }
+
+        ui.horizontal(|ui| {
+            ui.label("Surface:");
+            let mut surf = m.surface_material.clone().unwrap_or_default();
+            if ui
+                .add(
+                    egui::TextEdit::singleline(&mut surf)
+                        .hint_text("auto (stone/metal...)")
+                        .desired_width(130.0),
+                )
+                .changed()
+            {
+                let trimmed = surf.trim().to_string();
+                m.surface_material = if trimmed.is_empty() { None } else { Some(trimmed) };
+                changed = true;
+            }
+        });
 
         if changed {
             ComponentEditOut {
@@ -8046,6 +8066,262 @@ impl ComponentInspector for SplineSweepInspector {
     }
 }
 
+// ─────────────────────────── 45. VfxEmitterComp ───────────────────────────
+
+struct VfxEmitterInspector;
+
+impl ComponentInspector for VfxEmitterInspector {
+    fn type_id(&self) -> &'static str {
+        "vfx_emitter"
+    }
+    fn title(&self) -> &'static str {
+        "VFX Emitter (Recipe)"
+    }
+    fn icon(&self) -> &'static str {
+        "✨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("vfx_emitter")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("vfx_emitter", &engine_vfx::VfxEmitterComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("vfx_emitter")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut em) = bp.get_comp::<engine_vfx::VfxEmitterComp>("vfx_emitter") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut discrete = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut em.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut em.auto_play, "Auto Play").changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Recipe:");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut em.recipe_uri).desired_width(150.0))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            for preset in engine_vfx::VfxRecipeAsset::builtin_presets() {
+                if ui.small_button(&preset.name).clicked() && em.recipe_uri != preset.name {
+                    em.recipe_uri = preset.name;
+                    em.inline_recipe = None;
+                    changed = true;
+                    discrete = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Scale:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut em.scale).speed(0.05).range(0.05..=20.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Offset:");
+            changed |= drag_vec3(ui, &mut em.local_offset, 0.02);
+        });
+        if changed {
+            em.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("vfx_emitter", &em)),
+                coalesce_key: if discrete { None } else { Some(format!("vfx_em:{}", id.0)) },
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 46. RibbonTrailComp ───────────────────────────
+
+struct RibbonTrailInspector;
+
+impl ComponentInspector for RibbonTrailInspector {
+    fn type_id(&self) -> &'static str {
+        "ribbon_trail"
+    }
+    fn title(&self) -> &'static str {
+        "Ribbon Trail (Slash/Glow)"
+    }
+    fn icon(&self) -> &'static str {
+        "⚔"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("ribbon_trail")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("ribbon_trail", &engine_vfx::RibbonTrailComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("ribbon_trail")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut rib) = bp.get_comp::<engine_vfx::RibbonTrailComp>("ribbon_trail") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        let mut discrete = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut rib.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut rib.emitting, "Emitting").changed();
+        });
+        egui::ComboBox::from_id_salt(("rib_mode", id.0))
+            .selected_text(format!("{:?}", rib.render_mode))
+            .show_ui(ui, |ui| {
+                for m in [
+                    engine_vfx::RibbonRenderMode::OpaquePixelSlash,
+                    engine_vfx::RibbonRenderMode::VolumetricGlow,
+                ] {
+                    if ui.selectable_label(rib.render_mode == m, format!("{m:?}")).clicked() {
+                        rib.render_mode = m;
+                        changed = true;
+                        discrete = true;
+                    }
+                }
+            });
+        ui.horizontal(|ui| {
+            ui.label("Life(s):");
+            changed |= ui
+                .add(egui::DragValue::new(&mut rib.lifetime_sec).speed(0.02).range(0.02..=5.0))
+                .changed();
+            ui.label("Thick:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut rib.thickness).speed(0.005).range(0.005..=1.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Base:");
+            changed |= drag_vec3(ui, &mut rib.base_offset_local, 0.02);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tip:");
+            changed |= drag_vec3(ui, &mut rib.tip_offset_local, 0.02);
+        });
+        ui.horizontal(|ui| {
+            ui.label("Emissive:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut rib.emissive_intensity).speed(0.1).range(0.0..=30.0))
+                .changed();
+            ui.label("Subdiv:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut rib.subdivisions_per_seg).range(1..=12))
+                .changed();
+        });
+        egui::CollapsingHeader::new("Width Over Life")
+            .id_salt(("rib_wcurve", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= crate::curve_ui::draw_curve1d_editor(
+                    ui,
+                    ("rib_width_curve", id.0),
+                    &mut rib.width_over_life,
+                    72.0,
+                );
+            });
+        egui::CollapsingHeader::new("Color Over Life")
+            .id_salt(("rib_cgrad", id.0))
+            .default_open(false)
+            .show(ui, |ui| {
+                changed |= crate::curve_ui::draw_color_gradient_editor(
+                    ui,
+                    &mut rib.color_over_life,
+                );
+            });
+        if changed {
+            rib.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("ribbon_trail", &rib)),
+                coalesce_key: if discrete { None } else { Some(format!("rib:{}", id.0)) },
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 47. SurfaceMaterialComp ───────────────────────────
+
+struct SurfaceMaterialInspector;
+
+impl ComponentInspector for SurfaceMaterialInspector {
+    fn type_id(&self) -> &'static str {
+        "surface_material"
+    }
+    fn title(&self) -> &'static str {
+        "Surface Material (Contact)"
+    }
+    fn icon(&self) -> &'static str {
+        "🧱"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("surface_material")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("surface_material", &engine_vfx::SurfaceMaterialComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("surface_material")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut sm) = bp.get_comp::<engine_vfx::SurfaceMaterialComp>("surface_material") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Material:");
+            changed |= ui
+                .add(egui::TextEdit::singleline(&mut sm.material).desired_width(140.0))
+                .changed();
+        });
+        ui.horizontal_wrapped(|ui| {
+            for tag in ["stone", "metal", "wood", "grass", "dirt", "water", "flesh", "ice"] {
+                if ui.small_button(tag).clicked() && sm.material != tag {
+                    sm.material = tag.to_string();
+                    changed = true;
+                }
+            }
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("surface_material", &sm)),
+                coalesce_key: Some(format!("surf_mat:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8054,9 +8330,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 44);
+        assert_eq!(list.len(), 47);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 44, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 47, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
@@ -8073,6 +8349,9 @@ mod tests {
         assert!(ids.contains("ui_canvas"));
         assert!(ids.contains("volume"));
         assert!(ids.contains("player_input"));
+        assert!(ids.contains("vfx_emitter"));
+        assert!(ids.contains("ribbon_trail"));
+        assert!(ids.contains("surface_material"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();

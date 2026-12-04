@@ -63,6 +63,30 @@ fn default_max_slope() -> f32 {
     90.0
 }
 
+impl BiomeLayer {
+    /// Canonical lowercase physical surface material tag for Contact Response Matrix & Wwise switches.
+    pub fn effective_surface_material(&self) -> &'static str {
+        let lower = self.name.to_ascii_lowercase();
+        if lower.contains("water") || lower.contains("river") {
+            "water"
+        } else if lower.contains("snow") || lower.contains("glacier") || lower.contains("ice") {
+            "snow"
+        } else if lower.contains("sand") || lower.contains("desert") || lower.contains("beach") {
+            "sand"
+        } else if lower.contains("rock")
+            || lower.contains("cliff")
+            || lower.contains("stone")
+            || lower.contains("canyon")
+        {
+            "stone"
+        } else if lower.contains("dirt") || lower.contains("mud") || lower.contains("swamp") {
+            "dirt"
+        } else {
+            "grass"
+        }
+    }
+}
+
 impl Default for BiomeLayer {
     fn default() -> Self {
         Self {

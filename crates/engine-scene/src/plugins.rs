@@ -313,11 +313,47 @@ impl EnginePlugin for CurvePlugin {
     }
 }
 
+pub struct VfxPlugin;
+impl EnginePlugin for VfxPlugin {
+    fn name(&self) -> &'static str {
+        "vfx"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<engine_vfx::VfxEmitterComp>::new(
+                "vfx_emitter",
+                "VFX Emitter",
+                "VFX",
+                "✨",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_reset_runtime(|c| c.reset_runtime()),
+        );
+        reg.register(
+            TypedComponent::<engine_vfx::RibbonTrailComp>::new(
+                "ribbon_trail",
+                "Ribbon Trail",
+                "VFX",
+                "⚔",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_reset_runtime(|c| c.reset_runtime()),
+        );
+        reg.register(TypedComponent::<engine_vfx::SurfaceMaterialComp>::new(
+            "surface_material",
+            "Surface Material",
+            "Physics",
+            "🧱",
+        ));
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard CodeClaw engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
     reg.add_plugin(SplatPlugin);
     reg.add_plugin(CurvePlugin);
+    reg.add_plugin(VfxPlugin);
     reg.add_plugin(GasPlugin);
     reg.add_plugin(AnimPlugin);
     reg.add_plugin(TerrainPlugin);

@@ -724,6 +724,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "env_logger",
  "glam",
@@ -1218,6 +1219,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "glam",
  "schemars",
@@ -1320,6 +1322,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "glam",
  "log",
@@ -1460,6 +1463,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "glam",
  "image",
@@ -1516,6 +1520,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "glam",
  "ron",
@@ -1545,6 +1550,7 @@ dependencies = [
  "engine-terrain",
  "engine-ui",
  "engine-vfs",
+ "engine-vfx",
  "engine-volume",
  "glam",
  "mlua",
@@ -1598,6 +1604,20 @@ dependencies = [
  "engine-core",
  "flate2",
  "log",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "engine-vfx"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-curve",
+ "engine-splat",
+ "glam",
  "ron",
  "schemars",
  "serde",
