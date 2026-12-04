@@ -49,6 +49,9 @@ pub struct ScriptRuntimeSnapshot {
     pub mouse_pressed: [bool; 3],
     pub mouse_just_pressed: [bool; 3],
     pub input_actions: InputActionMap,
+    pub enhanced_input: crate::gas_bridge::EnhancedInputSnapshot,
+    pub cvar_snapshot: HashMap<String, String>,
+    pub profiler_stats: engine_debug::ProfilerStats,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_fov_deg: f32,
@@ -67,6 +70,9 @@ impl Default for ScriptRuntimeSnapshot {
             mouse_pressed: [false; 3],
             mouse_just_pressed: [false; 3],
             input_actions: InputActionMap::default(),
+            enhanced_input: crate::gas_bridge::EnhancedInputSnapshot::default(),
+            cvar_snapshot: HashMap::new(),
+            profiler_stats: engine_debug::ProfilerStats::default(),
             camera_eye: [0.0, 2.0, 6.0],
             camera_target: [0.0, 0.0, 0.0],
             camera_fov_deg: 45.0,
@@ -378,6 +384,9 @@ impl LuauRuntime {
         bridge.mouse_pressed = self.runtime_snapshot.mouse_pressed;
         bridge.mouse_just_pressed = self.runtime_snapshot.mouse_just_pressed;
         bridge.input_actions = self.runtime_snapshot.input_actions.clone();
+        bridge.enhanced_input = self.runtime_snapshot.enhanced_input.clone();
+        bridge.cvar_snapshot = self.runtime_snapshot.cvar_snapshot.clone();
+        bridge.profiler_stats = self.runtime_snapshot.profiler_stats.clone();
         bridge.camera_eye = self.runtime_snapshot.camera_eye;
         bridge.camera_target = self.runtime_snapshot.camera_target;
         bridge.camera_fov_deg = self.runtime_snapshot.camera_fov_deg;
@@ -606,9 +615,30 @@ impl LuauRuntime {
     }
 
     pub fn push_log(&mut self, level: ScriptLogLevel, source: impl Into<String>, message: String) {
+        let src = source.into();
+        let hub_level = match level {
+            ScriptLogLevel::Info => engine_debug::LogLevel::Info,
+            ScriptLogLevel::Warn => engine_debug::LogLevel::Warn,
+            ScriptLogLevel::Error => engine_debug::LogLevel::Error,
+        };
+        let cat = if src.starts_with("Ability.") || src.contains("abilities/") {
+            engine_debug::LogCategory::Gas
+        } else {
+            engine_debug::LogCategory::Script
+        };
+        engine_debug::global_log_hub().push_structured(
+            hub_level,
+            cat,
+            None,
+            src.clone(),
+            message.clone(),
+            None,
+            None,
+            None,
+        );
         self.logs.push(ScriptLogEntry {
             level,
-            source: source.into(),
+            source: src,
             message,
         });
         if self.logs.len() > MAX_CONSOLE_LOGS {
@@ -932,7 +962,8 @@ impl LuauRuntime {
         // 0c. Advance general `ctx.timer` timers (`after` / `every`)
         self.tick_script_timers(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
 
-        // 0d. Dispatch Godot-style `on_input` / `on_unhandled_input` for newly pressed keys & mouse buttons
+        // 0d. Dispatch Godot-style `on_input` / `on_unhandled_input` AND Enhanced Input `on_action` callbacks
+        self.dispatch_enhanced_action_events(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
         self.dispatch_input_events(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
 
         // 1. Ensure runtime init on all active AbilitySystemComp entities & tick their GEs/timers
@@ -967,8 +998,8 @@ impl LuauRuntime {
             );
         }
 
-        // 2. Input-key triggered GameplayAbilities (`AbilityDef.input_key`)
-        if !keys_just_pressed.is_empty() {
+        // 2. Input-key & Enhanced Input Action triggered GameplayAbilities (`AbilityDef.input_key` / `input_action`)
+        {
             let mut to_activate: Vec<(EntityId, String)> = Vec::new();
             for &id in &entity_ids {
                 if !world.is_effective_active(id) {
@@ -977,12 +1008,45 @@ impl LuauRuntime {
                 let Some(e) = world.hecs_entity(id) else {
                     continue;
                 };
+                let player_idx = world
+                    .ecs
+                    .get::<&engine_input::PlayerInputComp>(e)
+                    .map(|p| p.player_index)
+                    .unwrap_or(0);
                 if let Ok(asc) = world.ecs.get::<&AbilitySystemComp>(e) {
                     for spec in &asc.granted_abilities {
-                        if let Some(ref key) = spec.def.input_key {
-                            if keys_just_pressed.contains(&key.to_ascii_lowercase()) {
-                                to_activate.push((id, spec.def.id.clone()));
+                        let mut matched = false;
+                        if let Some(ref act_name) = spec.def.input_action {
+                            let req_ev = spec
+                                .def
+                                .input_trigger
+                                .as_deref()
+                                .and_then(engine_input::TriggerEvent::parse)
+                                .unwrap_or(engine_input::TriggerEvent::Triggered);
+                            if let Some(p_snap) =
+                                self.runtime_snapshot.enhanced_input.player(player_idx)
+                            {
+                                if let Some(st) = p_snap.actions.get(act_name) {
+                                    matched = match req_ev {
+                                        engine_input::TriggerEvent::Started => st.started,
+                                        engine_input::TriggerEvent::Ongoing => st.ongoing,
+                                        engine_input::TriggerEvent::Triggered => st.triggered,
+                                        engine_input::TriggerEvent::Completed => st.completed,
+                                        engine_input::TriggerEvent::Canceled => st.canceled,
+                                        engine_input::TriggerEvent::None => false,
+                                    };
+                                }
                             }
+                        }
+                        if !matched {
+                            if let Some(ref key) = spec.def.input_key {
+                                if keys_just_pressed.contains(&key.to_ascii_lowercase()) {
+                                    matched = true;
+                                }
+                            }
+                        }
+                        if matched {
+                            to_activate.push((id, spec.def.id.clone()));
                         }
                     }
                 }
@@ -3303,6 +3367,12 @@ impl LuauRuntime {
                 } => {
                     out.fluid_impulses.push((pos, dir, radius, strength));
                 }
+                ScriptCommand::InputAction(act) => {
+                    out.input_actions.push(act);
+                }
+                ScriptCommand::DebugAction(act) => {
+                    out.debug_actions.push(act);
+                }
             }
         }
         if transform_dirty {
@@ -3970,6 +4040,120 @@ impl LuauRuntime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn dispatch_enhanced_action_events(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+    ) {
+        let events = self.runtime_snapshot.enhanced_input.frame_events.clone();
+        if events.is_empty() {
+            return;
+        }
+        let ids: Vec<EntityId> = world.entity_ids().to_vec();
+        for ev in events {
+            let mut handled = false;
+            for &id in &ids {
+                if handled {
+                    break;
+                }
+                if !world.is_effective_active(id) {
+                    continue;
+                }
+                let Some(e) = world.hecs_entity(id) else {
+                    continue;
+                };
+                // Respect PlayerInputComp.player_index if attached on this entity
+                if let Ok(pi) = world.ecs.get::<&engine_input::PlayerInputComp>(e) {
+                    if pi.player_index != ev.player_index {
+                        continue;
+                    }
+                } else if ev.player_index != 0 {
+                    continue;
+                }
+                let sc_opt = world
+                    .ecs
+                    .get::<&ScriptComp>(e)
+                    .ok()
+                    .map(|s| (*s).clone());
+                let Some(sc) = sc_opt else {
+                    continue;
+                };
+                if !sc.enabled || sc.script_path.trim().is_empty() {
+                    continue;
+                }
+                let Ok(tbl) = self.load_module_table(&sc.script_path) else {
+                    continue;
+                };
+                let Ok(func) = tbl.get::<Function>("on_action") else {
+                    continue;
+                };
+                let bridge =
+                    self.make_frame_bridge(world, dt, sim_time, keys_pressed, keys_just_pressed);
+                self.lua.set_app_data(RefCell::new(bridge));
+                let self_tbl = self.ensure_entity_state(id).ok();
+                let game_tbl = self.game_state_table().ok();
+                let call_res: mlua::Result<bool> = (|| {
+                    let ctx = build_script_context(
+                        &self.lua,
+                        id,
+                        None,
+                        None,
+                        &sc.script_path,
+                        &sc.params,
+                        None,
+                    )?;
+                    if let Some(ref st) = self_tbl {
+                        let _ = ctx.set("self_state", st.clone());
+                    }
+                    if let Some(ref gs) = game_tbl {
+                        let _ = ctx.set("game_state", gs.clone());
+                    }
+                    let ev_tbl = self.lua.create_table()?;
+                    ev_tbl.set("player_index", ev.player_index)?;
+                    ev_tbl.set("action", ev.action.as_str())?;
+                    ev_tbl.set("event", ev.event.as_str())?;
+                    ev_tbl.set("value", ev.value.as_axis1d())?;
+                    let v2 = self.lua.create_table()?;
+                    let a2 = ev.value.as_axis2d();
+                    v2.set(1, a2[0])?;
+                    v2.set(2, a2[1])?;
+                    ev_tbl.set("vec2", v2)?;
+                    let v3 = self.lua.create_table()?;
+                    let a3 = ev.value.as_axis3d();
+                    v3.set(1, a3[0])?;
+                    v3.set(2, a3[1])?;
+                    v3.set(3, a3[2])?;
+                    ev_tbl.set("vec3", v3)?;
+                    ev_tbl.set("elapsed_ongoing", ev.elapsed_ongoing_sec)?;
+                    ev_tbl.set("elapsed_triggered", ev.elapsed_triggered_sec)?;
+                    let st = self_tbl.unwrap_or(self.lua.create_table()?);
+                    self.reset_interrupt_budget();
+                    let ret: Value = func.call((ctx, st, ev_tbl))?;
+                    Ok(matches!(ret, Value::Boolean(true)))
+                })();
+                let (cmds, logs) = self.take_bridge_outputs();
+                self.record_logs(&logs, out);
+                if let Ok(true) = call_res {
+                    handled = true;
+                }
+                self.flush_commands(
+                    world,
+                    cmds,
+                    dt,
+                    sim_time,
+                    keys_pressed,
+                    keys_just_pressed,
+                    out,
+                    0,
+                );
+            }
+        }
+    }
+
     fn dispatch_input_events(
         &mut self,
         world: &mut GameWorld,

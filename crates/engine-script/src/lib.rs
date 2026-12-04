@@ -7,9 +7,11 @@ pub mod tasks;
 pub mod vm;
 
 pub use commands::{
-    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptLogEntry,
-    ScriptLogLevel, ScriptPaintAction, ScriptSceneAction, ScriptStepOutput,
+    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptDebugAction,
+    ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction, ScriptSceneAction,
+    ScriptStepOutput,
 };
+pub use gas_bridge::{EnhancedInputSnapshot, PlayerInputSnapshot};
 pub use reloader::ScriptHotReloader;
 pub use stubs::{generate_luau_type_stubs, generate_luaurc_json};
 pub use tasks::{RunningAbilityTask, TaskWaitCondition};

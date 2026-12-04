@@ -411,6 +411,78 @@ pub enum ScriptCommand {
         radius: f32,
         strength: f32,
     },
+    /// Deferred Enhanced Input mutation emitted by Luau `ctx.input.*`.
+    InputAction(ScriptInputAction),
+    /// Deferred DebugDraw / CVar / Profiler action emitted by Luau `ctx.debug.*`.
+    DebugAction(ScriptDebugAction),
+}
+
+/// Deferred Debug / CVar / Profiler action emitted by Luau `ctx.debug.*` and applied by `EngineHost`.
+#[derive(Clone, Debug)]
+pub enum ScriptDebugAction {
+    Draw {
+        primitive: engine_debug::DebugPrimitive,
+        color: [u8; 4],
+        category: engine_debug::DebugDrawCategory,
+        duration_sec: f32,
+        thickness: f32,
+    },
+    ClearDraw,
+    CVarSet {
+        name: String,
+        value: String,
+    },
+    ConsoleExec {
+        line: String,
+    },
+    ProfileScope {
+        name: String,
+        duration_us: u64,
+    },
+}
+
+/// Deferred Enhanced Input command emitted by Luau `ctx.input.*` and applied by `EngineHost`.
+#[derive(Clone, Debug)]
+pub enum ScriptInputAction {
+    AddContext {
+        player_index: u8,
+        context: String,
+        priority: i32,
+    },
+    RemoveContext {
+        player_index: u8,
+        context: String,
+    },
+    ClearContexts {
+        player_index: u8,
+    },
+    ConsumeBuffered {
+        player_index: u8,
+        action: String,
+    },
+    BeginRebind {
+        player_index: u8,
+        context: String,
+        action: String,
+        mapping_index: usize,
+        timeout_sec: f32,
+    },
+    CancelRebind,
+    SaveOverrides {
+        player_index: u8,
+    },
+    ResetOverrides {
+        player_index: u8,
+    },
+    PlayRumble {
+        player_index: u8,
+        low_freq: f32,
+        high_freq: f32,
+        duration_sec: f32,
+    },
+    StopRumble {
+        player_index: u8,
+    },
 }
 
 /// Deferred audio action emitted by Luau `ctx.audio.*` and executed by `EngineHost::audio`.
@@ -482,6 +554,8 @@ pub struct ScriptStepOutput {
     pub destruct_blasts: Vec<(Option<EntityId>, [f32; 3], f32, f32)>,
     pub paint_actions: Vec<ScriptPaintAction>,
     pub audio_actions: Vec<ScriptAudioAction>,
+    pub input_actions: Vec<ScriptInputAction>,
+    pub debug_actions: Vec<ScriptDebugAction>,
     pub camera_actions: Vec<ScriptCameraAction>,
     pub scene_actions: Vec<ScriptSceneAction>,
     pub bus_events: Vec<ScriptBusEvent>,
@@ -504,6 +578,8 @@ impl ScriptStepOutput {
         self.destruct_blasts.extend(other.destruct_blasts);
         self.paint_actions.extend(other.paint_actions);
         self.audio_actions.extend(other.audio_actions);
+        self.input_actions.extend(other.input_actions);
+        self.debug_actions.extend(other.debug_actions);
         self.camera_actions.extend(other.camera_actions);
         self.scene_actions.extend(other.scene_actions);
         self.bus_events.extend(other.bus_events);

@@ -260,6 +260,21 @@ impl EnginePlugin for UiPlugin {
     }
 }
 
+pub struct InputPlugin;
+impl EnginePlugin for InputPlugin {
+    fn name(&self) -> &'static str {
+        "input"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(TypedComponent::<engine_input::PlayerInputComp>::new(
+            "player_input",
+            "PlayerInput",
+            "Gameplay",
+            "🎮",
+        ));
+    }
+}
+
 /// Build the default `PluginRegistry` containing all standard CodeClaw engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
@@ -274,6 +289,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(AudioPlugin);
     reg.add_plugin(VolumePlugin);
     reg.add_plugin(UiPlugin);
+    reg.add_plugin(InputPlugin);
     reg
 }
 

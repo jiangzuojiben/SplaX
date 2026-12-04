@@ -81,6 +81,8 @@ pub struct ProjectPaths {
     pub palettes: String,
     #[serde(default = "default_audio_dir")]
     pub audio: String,
+    #[serde(default = "default_input_dir")]
+    pub input: String,
     #[serde(default = "default_plugins_dir")]
     pub plugins: String,
 }
@@ -103,6 +105,9 @@ fn default_palettes_dir() -> String {
 fn default_audio_dir() -> String {
     "audio".to_string()
 }
+fn default_input_dir() -> String {
+    "input".to_string()
+}
 fn default_plugins_dir() -> String {
     "plugins".to_string()
 }
@@ -116,6 +121,7 @@ impl Default for ProjectPaths {
             prefabs: default_prefabs_dir(),
             palettes: default_palettes_dir(),
             audio: default_audio_dir(),
+            input: default_input_dir(),
             plugins: default_plugins_dir(),
         }
     }
@@ -349,6 +355,41 @@ impl Default for ShippingConfig {
     }
 }
 
+fn default_log_level() -> String {
+    "info".to_string()
+}
+fn default_max_log_mb() -> u32 {
+    4
+}
+
+/// Unified logging, rotating JSONL file sink & shipping debug/cheat gate configuration (`claw.project.ron`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct ProjectDebugConfig {
+    /// Minimum log level (`"trace"` | `"debug"` | `"info"` | `"warn"` | `"error"`).
+    #[serde(default = "default_log_level")]
+    pub log_level: String,
+    /// Enable automatic rotating JSONL log file (`user://logs/codeclaw.jsonl`) in Studio & Player.
+    #[serde(default = "default_true")]
+    pub log_to_file: bool,
+    /// Max size per rotated `.jsonl` log file in MiB (default 4 MiB × 3 files).
+    #[serde(default = "default_max_log_mb")]
+    pub max_log_file_mb: u32,
+    /// Allow `cheat`-flagged CVars (e.g. `time.scale`) in shipping `.clawpak` builds (default `false`).
+    #[serde(default)]
+    pub allow_cheats_in_shipping: bool,
+}
+
+impl Default for ProjectDebugConfig {
+    fn default() -> Self {
+        Self {
+            log_level: default_log_level(),
+            log_to_file: true,
+            max_log_file_mb: default_max_log_mb(),
+            allow_cheats_in_shipping: false,
+        }
+    }
+}
+
 /// Canonical external game project manifest (`claw.project.ron`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectManifest {
@@ -366,6 +407,10 @@ pub struct ProjectManifest {
     pub paths: ProjectPaths,
     #[serde(default)]
     pub input_actions: InputActionMap,
+    /// Optional Enhanced Input configuration asset path (e.g. `"res://input/default.input.ron"`).
+    /// When `None`, `input_actions` is automatically upgraded into a default `InputConfigAsset`.
+    #[serde(default)]
+    pub input_asset: Option<String>,
     #[serde(default)]
     pub audio: ProjectAudioConfig,
     #[serde(default)]
@@ -376,6 +421,8 @@ pub struct ProjectManifest {
     pub render_defaults: Option<RenderSettings>,
     #[serde(default)]
     pub shipping: ShippingConfig,
+    #[serde(default)]
+    pub debug: ProjectDebugConfig,
 }
 
 impl Default for ProjectManifest {
@@ -388,11 +435,13 @@ impl Default for ProjectManifest {
             window: WindowConfig::default(),
             paths: ProjectPaths::default(),
             input_actions: InputActionMap::default(),
+            input_asset: None,
             audio: ProjectAudioConfig::default(),
             scripts: ProjectScriptConfig::default(),
             conventions: GameplayConventions::default(),
             render_defaults: None,
             shipping: ShippingConfig::default(),
+            debug: ProjectDebugConfig::default(),
         }
     }
 }

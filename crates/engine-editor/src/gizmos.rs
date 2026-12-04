@@ -459,6 +459,140 @@ impl GizmoSystem {
 
         GizmoFrameResult { consumed_pointer }
     }
+
+    /// Render the Studio-only 3D Debug Draw queue (`engine_debug::DebugDrawQueue`)
+    /// directly onto the `egui` viewport painter (keeps `claw-player` & offline PNGs 100% pure).
+    pub fn draw_debug_draw_queue(
+        &self,
+        ui: &mut egui::Ui,
+        viewport_rect: egui::Rect,
+        camera: &OrbitCamera,
+        virt_size: (u32, u32),
+        queue: &engine_debug::DebugDrawQueue,
+    ) {
+        if !queue.enabled || queue.is_empty() {
+            return;
+        }
+        let painter = ui.painter_at(viewport_rect);
+        let proj = Projector {
+            camera,
+            rect: viewport_rect,
+            virt_w: virt_size.0.max(1),
+            virt_h: virt_size.1.max(1),
+        };
+        for item in queue.visible_items() {
+            let [r, g, b, a] = item.color;
+            let col = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
+            let width = if item.thickness.is_finite() {
+                item.thickness.clamp(0.5, 10.0)
+            } else {
+                1.5
+            };
+            let stroke = egui::Stroke::new(width, col);
+            match &item.primitive {
+                engine_debug::DebugPrimitive::Line { start, end } => {
+                    proj.line(&painter, Vec3::from(*start), Vec3::from(*end), stroke);
+                }
+                engine_debug::DebugPrimitive::Ray { origin, dir, length } => {
+                    let o = Vec3::from(*origin);
+                    let d = Vec3::from(*dir).normalize_or_zero();
+                    let len = if length.is_finite() { length.max(0.0) } else { 1.0 };
+                    proj.arrow(&painter, o, o + d * len, col, width);
+                }
+                engine_debug::DebugPrimitive::Arrow {
+                    start,
+                    end,
+                    head_size,
+                } => {
+                    let a_pt = Vec3::from(*start);
+                    let b_pt = Vec3::from(*end);
+                    if let (Some(p0), Some(p1)) = (proj.project(a_pt), proj.project(b_pt)) {
+                        let head_px = (head_size.clamp(0.05, 4.0) * 32.0).clamp(4.0, 24.0);
+                        draw_arrow_2d(&painter, p0, p1, col, width, head_px);
+                    }
+                }
+                engine_debug::DebugPrimitive::Box {
+                    center,
+                    half_extents,
+                } => {
+                    let m = Mat4::from_translation(Vec3::from(*center));
+                    draw_obb_wireframe(&painter, &proj, m, Vec3::from(*half_extents), col, width);
+                }
+                engine_debug::DebugPrimitive::Sphere {
+                    center,
+                    radius,
+                    segments,
+                } => {
+                    let c = Vec3::from(*center);
+                    let rad = radius.max(0.01);
+                    let segs = (*segments).clamp(8, 64) as usize;
+                    draw_circle_3d(&painter, &proj, c, Vec3::X, Vec3::Z, rad, segs, stroke);
+                    draw_circle_3d(&painter, &proj, c, Vec3::X, Vec3::Y, rad, segs, stroke);
+                    draw_circle_3d(&painter, &proj, c, Vec3::Y, Vec3::Z, rad, segs, stroke);
+                }
+                engine_debug::DebugPrimitive::Capsule {
+                    center,
+                    radius,
+                    half_height,
+                } => {
+                    let c = Vec3::from(*center);
+                    let rad = radius.max(0.01);
+                    let hh = half_height.max(0.0);
+                    let top = c + Vec3::Y * hh;
+                    let bot = c - Vec3::Y * hh;
+                    draw_circle_3d(&painter, &proj, top, Vec3::X, Vec3::Z, rad, 20, stroke);
+                    draw_circle_3d(&painter, &proj, bot, Vec3::X, Vec3::Z, rad, 20, stroke);
+                    for dir in [Vec3::X, -Vec3::X, Vec3::Z, -Vec3::Z] {
+                        proj.line(&painter, bot + dir * rad, top + dir * rad, stroke);
+                    }
+                    // Top & bottom hemisphere arcs
+                    draw_circle_3d(&painter, &proj, top, Vec3::X, Vec3::Y, rad, 16, stroke);
+                    draw_circle_3d(&painter, &proj, bot, Vec3::Z, Vec3::Y, rad, 16, stroke);
+                }
+                engine_debug::DebugPrimitive::Axes { origin, size } => {
+                    let o = Vec3::from(*origin);
+                    let s = size.max(0.05);
+                    proj.arrow(
+                        &painter,
+                        o,
+                        o + Vec3::X * s,
+                        egui::Color32::from_rgb(245, 85, 85),
+                        width,
+                    );
+                    proj.arrow(
+                        &painter,
+                        o,
+                        o + Vec3::Y * s,
+                        egui::Color32::from_rgb(95, 230, 120),
+                        width,
+                    );
+                    proj.arrow(
+                        &painter,
+                        o,
+                        o + Vec3::Z * s,
+                        egui::Color32::from_rgb(95, 165, 255),
+                        width,
+                    );
+                }
+                engine_debug::DebugPrimitive::WorldText { pos, text } => {
+                    if let Some(p2) = proj.project(Vec3::from(*pos)) {
+                        let font = egui::FontId::monospace(11.0);
+                        let galley = painter.layout_no_wrap(text.clone(), font, col);
+                        let bg_rect = egui::Rect::from_min_size(
+                            p2 + egui::vec2(4.0, -galley.size().y * 0.5),
+                            galley.size() + egui::vec2(6.0, 4.0),
+                        );
+                        painter.rect_filled(
+                            bg_rect,
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(15, 18, 24, 195),
+                        );
+                        painter.galley(bg_rect.min + egui::vec2(3.0, 2.0), galley, col);
+                    }
+                }
+            }
+        }
+    }
 }
 
 // ─────────────────────────── Projection & Component Drawers ───────────────────────────

@@ -1,5 +1,7 @@
 pub mod audio_panel;
+pub mod debug_panel;
 pub mod gizmos;
+pub mod input_panel;
 pub mod inspector;
 pub mod living_world_tools;
 pub mod paint_tool;

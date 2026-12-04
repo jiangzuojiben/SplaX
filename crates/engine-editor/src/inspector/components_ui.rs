@@ -81,6 +81,7 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(ColliderLayerInspector),
         Box::new(UiCanvasInspector),
         Box::new(VolumeInspector),
+        Box::new(PlayerInputInspector),
     ]
 }
 
@@ -7617,6 +7618,101 @@ impl ComponentInspector for UiCanvasInspector {
     }
 }
 
+// ─────────────────────────── 41. PlayerInput (Enhanced Input) ───────────────────────────
+
+struct PlayerInputInspector;
+
+impl ComponentInspector for PlayerInputInspector {
+    fn type_id(&self) -> &'static str {
+        "player_input"
+    }
+    fn title(&self) -> &'static str {
+        "Player Input (Enhanced)"
+    }
+    fn icon(&self) -> &'static str {
+        "🎮"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("player_input")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("player_input", &engine_input::PlayerInputComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("player_input")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut pi) = bp.get_comp::<engine_input::PlayerInputComp>("player_input") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Player Index:");
+            let mut idx = pi.player_index;
+            if ui.add(egui::DragValue::new(&mut idx).range(0..=3)).changed() {
+                pi.player_index = idx;
+                changed = true;
+            }
+            changed |= ui.checkbox(&mut pi.auto_possess, "Auto Possess").changed();
+            changed |= ui
+                .checkbox(&mut pi.block_when_ui_focused, "Block On UI")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            let mut custom_gp = pi.paired_gamepad_slot.is_some();
+            if ui.checkbox(&mut custom_gp, "Explicit Gamepad Slot").changed() {
+                pi.paired_gamepad_slot = if custom_gp { Some(pi.player_index) } else { None };
+                changed = true;
+            }
+            if let Some(ref mut slot) = pi.paired_gamepad_slot {
+                changed |= ui.add(egui::DragValue::new(slot).range(0..=3)).changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label(format!("Default IMCs ({}):", pi.default_contexts.len()));
+            if ui.small_button("+ IMC").clicked() {
+                pi.default_contexts.push(engine_input::ContextBindingEntry {
+                    context: "IMC_Gameplay".into(),
+                    priority: 0,
+                });
+                changed = true;
+            }
+        });
+        let mut rm: Option<usize> = None;
+        for (i, c) in pi.default_contexts.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                changed |= ui
+                    .add(egui::TextEdit::singleline(&mut c.context).desired_width(120.0))
+                    .changed();
+                changed |= ui.add(egui::DragValue::new(&mut c.priority).prefix("P:")).changed();
+                if ui.small_button("×").clicked() {
+                    rm = Some(i);
+                }
+            });
+        }
+        if let Some(i) = rm {
+            pi.default_contexts.remove(i);
+            changed = true;
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("player_input", &pi)),
+                coalesce_key: Some(format!("player_input:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -7625,9 +7721,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 40);
+        assert_eq!(list.len(), 41);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 40, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 41, "all inspector type_ids must be unique");
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));
@@ -7643,6 +7739,7 @@ mod tests {
         assert!(ids.contains("collider_layer"));
         assert!(ids.contains("ui_canvas"));
         assert!(ids.contains("volume"));
+        assert!(ids.contains("player_input"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();
@@ -7676,6 +7773,7 @@ mod tests {
             "collider_layer",
             "ui_canvas",
             "volume",
+            "player_input",
         ] {
             let insp = list.iter().find(|i| i.type_id() == tid).unwrap();
             assert!(matches!(insp.add_default(&bp, 1).components.get(tid), Some(Some(_))));

@@ -1,3 +1,4 @@
+mod debug_cmds;
 mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
@@ -83,7 +84,7 @@ mod exit_code {
 }
 
 #[derive(Debug)]
-struct CliErr {
+pub(crate) struct CliErr {
     code: i32,
     tag: &'static str,
     message: String,
@@ -91,7 +92,7 @@ struct CliErr {
 }
 
 impl CliErr {
-    fn validation(msg: impl Into<String>) -> Self {
+    pub(crate) fn validation(msg: impl Into<String>) -> Self {
         Self {
             code: exit_code::VALIDATION,
             tag: "validation_error",
@@ -99,7 +100,7 @@ impl CliErr {
             data: None,
         }
     }
-    fn not_found(msg: impl Into<String>) -> Self {
+    pub(crate) fn not_found(msg: impl Into<String>) -> Self {
         Self {
             code: exit_code::NOT_FOUND,
             tag: "not_found",
@@ -107,7 +108,7 @@ impl CliErr {
             data: None,
         }
     }
-    fn assertion_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
+    pub(crate) fn assertion_with_data(msg: impl Into<String>, data: serde_json::Value) -> Self {
         Self {
             code: exit_code::ASSERTION_FAILED,
             tag: "assertion_failed",
@@ -115,7 +116,7 @@ impl CliErr {
             data: Some(data),
         }
     }
-    fn internal(msg: impl Into<String>) -> Self {
+    pub(crate) fn internal(msg: impl Into<String>) -> Self {
         Self {
             code: exit_code::INTERNAL,
             tag: "internal_error",
@@ -123,7 +124,7 @@ impl CliErr {
             data: None,
         }
     }
-    fn from_rpc(e: (i32, &'static str, String)) -> Self {
+    pub(crate) fn from_rpc(e: (i32, &'static str, String)) -> Self {
         Self {
             code: e.0,
             tag: e.1,
@@ -390,6 +391,16 @@ enum Commands {
         #[command(subcommand)]
         action: RpcAction,
     },
+    /// Coding-Agent-Native structured log triage, incremental queries, context, bookmarks & assertions
+    Log {
+        #[command(subcommand)]
+        action: debug_cmds::LogAction,
+    },
+    /// Runtime CVars, console commands, Studio 3D DebugDraw, CPU Profiler, Chrome Trace & diagnostic bundle
+    Debug {
+        #[command(subcommand)]
+        action: debug_cmds::DebugAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -434,6 +445,81 @@ enum InputAction {
         name: String,
         #[arg(long, default_value_t = 1)]
         frames: u32,
+    },
+    /// Inspect Enhanced Input contexts, actions, triggers, gamepads & replay state (live or offline asset)
+    Inspect {
+        #[arg(long)]
+        player: Option<u8>,
+        /// Optional offline `.input.ron` file to inspect without attaching
+        #[arg(long)]
+        file: Option<PathBuf>,
+    },
+    /// Validate a `.input.ron` Enhanced Input asset offline (checks deadzones, actions, and chord/combo cycles)
+    Validate { file: PathBuf },
+    /// Generate a starter `.input.ron` Enhanced Input asset file
+    InitAsset {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Manage active InputMappingContexts (`list` | `add` | `remove` | `clear`)
+    Context {
+        op: String,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long)]
+        priority: Option<i32>,
+        #[arg(long)]
+        player: Option<u8>,
+    },
+    /// Inject virtual gamepad events (`connect` | `disconnect` | `button` | `stick` | `trigger` | `rumble`)
+    Gamepad {
+        op: String,
+        #[arg(long, default_value_t = 0)]
+        slot: u8,
+        #[arg(long)]
+        button: Option<String>,
+        #[arg(long)]
+        down: Option<bool>,
+        #[arg(long, default_value_t = false)]
+        right: bool,
+        #[arg(long)]
+        x: Option<f32>,
+        #[arg(long)]
+        y: Option<f32>,
+        #[arg(long)]
+        value: Option<f32>,
+        #[arg(long)]
+        low: Option<f32>,
+        #[arg(long)]
+        high: Option<f32>,
+        #[arg(long)]
+        duration: Option<f32>,
+    },
+    /// Programmatically rebind, listen, save, reset, or list overrides (`list` | `set` | `begin` | `cancel` | `save` | `reset`)
+    Rebind {
+        op: String,
+        #[arg(long)]
+        context: Option<String>,
+        #[arg(long)]
+        action: Option<String>,
+        #[arg(long)]
+        mapping_index: Option<usize>,
+        #[arg(long)]
+        key: Option<String>,
+        #[arg(long)]
+        player: Option<u8>,
+    },
+    /// Start or stop deterministic input recording (`start` | `stop`)
+    Record {
+        op: String,
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Control deterministic input replay (`play` | `stop` | `status`)
+    Replay {
+        op: String,
+        #[arg(long)]
+        file: Option<PathBuf>,
     },
 }
 
@@ -1987,7 +2073,11 @@ fn build_style_patch(
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
+    let _ = engine_debug::init_global_logger(
+        engine_debug::LogLevel::Warn,
+        true,
+        engine_debug::LogLevel::Warn,
+    );
     engine_scene::plugins::ensure_builtin_components_registered();
     let t0 = Instant::now();
     let raw_wants_json = std::env::args().any(|a| a == "--json");
@@ -2116,6 +2206,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         } => rpc
             .call("rpc.openrpc", serde_json::Value::Null)
             .map_err(CliErr::from_rpc),
+        Commands::Log { action } => debug_cmds::run_log_live(&rpc, action, cli.scene.as_deref()),
+        Commands::Debug { action } => debug_cmds::run_debug_live(&rpc, action),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
             SceneAction::Validate => query(EngineQuery::SceneInspect),
@@ -3651,6 +3743,151 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                     serde_json::json!({ "op": "action", "action": name, "frames": frames }),
                 )
                 .map_err(CliErr::from_rpc),
+            InputAction::Inspect { player, file } => {
+                if let Some(p) = file {
+                    let text = std::fs::read_to_string(&p)
+                        .map_err(|e| CliErr::not_found(format!("Failed to read '{}': {e}", p.display())))?;
+                    let asset = engine_input::InputConfigAsset::from_ron_or_json(&text)
+                        .map_err(CliErr::validation)?;
+                    let eng = engine_input::EnhancedInputEngine::new_headless(asset);
+                    Ok(eng.inspect_json(*player))
+                } else {
+                    rpc.call("engine.input_inspect", serde_json::json!({ "player": player }))
+                        .map_err(CliErr::from_rpc)
+                }
+            }
+            InputAction::Validate { file } => {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|e| CliErr::not_found(format!("Failed to read '{}': {e}", file.display())))?;
+                let asset = engine_input::InputConfigAsset::from_ron_or_json(&text)
+                    .map_err(CliErr::validation)?;
+                let errs = asset.validate();
+                if !errs.is_empty() {
+                    return Err(CliErr::validation(format!(
+                        "Input asset validation failed ({} error(s)): {}",
+                        errs.len(),
+                        errs.join("; ")
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "valid": true,
+                    "file": file.display().to_string(),
+                    "actions": asset.actions.len(),
+                    "contexts": asset.contexts.len(),
+                    "control_schemes": asset.control_schemes.len(),
+                }))
+            }
+            InputAction::InitAsset { out } => {
+                let asset = engine_input::InputConfigAsset::standard_gameplay_preset();
+                let ron_text = asset.to_ron_pretty().map_err(CliErr::internal)?;
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| CliErr::internal(format!("mkdir failed: {e}")))?;
+                    }
+                }
+                std::fs::write(out, ron_text)
+                    .map_err(|e| CliErr::internal(format!("write failed: {e}")))?;
+                Ok(serde_json::json!({
+                    "created": out.display().to_string(),
+                    "actions": asset.actions.len(),
+                    "contexts": asset.contexts.len(),
+                }))
+            }
+            InputAction::Context {
+                op,
+                name,
+                priority,
+                player,
+            } => rpc
+                .call(
+                    "engine.input_context",
+                    serde_json::json!({
+                        "op": op,
+                        "context": name,
+                        "priority": priority,
+                        "player": player,
+                    }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::Gamepad {
+                op,
+                slot,
+                button,
+                down,
+                right,
+                x,
+                y,
+                value,
+                low,
+                high,
+                duration,
+            } => rpc
+                .call(
+                    "engine.input_gamepad",
+                    serde_json::json!({
+                        "op": op,
+                        "slot": slot,
+                        "button": button,
+                        "down": down,
+                        "right": right,
+                        "x": x,
+                        "y": y,
+                        "value": value,
+                        "low": low,
+                        "high": high,
+                        "duration": duration,
+                    }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::Rebind {
+                op,
+                context,
+                action,
+                mapping_index,
+                key,
+                player,
+            } => rpc
+                .call(
+                    "engine.input_rebind",
+                    serde_json::json!({
+                        "op": op,
+                        "context": context,
+                        "action": action,
+                        "mapping_index": mapping_index,
+                        "key": key,
+                        "player": player,
+                    }),
+                )
+                .map_err(CliErr::from_rpc),
+            InputAction::Record { op, out } => {
+                let op_lc = op.to_ascii_lowercase();
+                let rpc_op = match op_lc.as_str() {
+                    "start" | "record_start" => "record_start",
+                    "stop" | "record_stop" => "record_stop",
+                    other => other,
+                };
+                let abs_out = match out {
+                    Some(p) => Some(resolve_cli_abs_path(p)?.display().to_string()),
+                    None => None,
+                };
+                rpc.call(
+                    "engine.input_replay",
+                    serde_json::json!({ "op": rpc_op, "path": abs_out }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
+            InputAction::Replay { op, file } => {
+                let abs_file = match file {
+                    Some(p) => Some(resolve_cli_abs_path(p)?.display().to_string()),
+                    None => None,
+                };
+                rpc.call(
+                    "engine.input_replay",
+                    serde_json::json!({ "op": op, "path": abs_file }),
+                )
+                .map_err(CliErr::from_rpc)
+            }
         },
         Commands::Prefab { action } => match action {
             PrefabAction::Create { entity_id, out } => {
@@ -3718,6 +3955,10 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Rpc {
             action: RpcAction::Discover,
         } => Ok(engine_runtime::rpc::openrpc_document()),
+        Commands::Log { action } => debug_cmds::run_log_offline(action, cli.scene.as_deref()),
+        Commands::Debug { action } => {
+            debug_cmds::run_debug_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
 
         Commands::Volume { action } => match action {
             VolumeAction::Bake {
@@ -7911,9 +8152,61 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }
             }
         }
-        Commands::Input { .. } => Err(CliErr::validation(
-            "`claw input` requires `--attach auto` on a running Studio or Player instance",
-        )),
+        Commands::Input { action } => match action {
+            InputAction::Validate { file } => {
+                let text = std::fs::read_to_string(file)
+                    .map_err(|e| CliErr::not_found(format!("Failed to read '{}': {e}", file.display())))?;
+                let asset = engine_input::InputConfigAsset::from_ron_or_json(&text)
+                    .map_err(CliErr::validation)?;
+                let errs = asset.validate();
+                if !errs.is_empty() {
+                    return Err(CliErr::validation(format!(
+                        "Input asset validation failed ({} error(s)): {}",
+                        errs.len(),
+                        errs.join("; ")
+                    )));
+                }
+                Ok(serde_json::json!({
+                    "valid": true,
+                    "file": file.display().to_string(),
+                    "actions": asset.actions.len(),
+                    "contexts": asset.contexts.len(),
+                    "control_schemes": asset.control_schemes.len(),
+                }))
+            }
+            InputAction::InitAsset { out } => {
+                let asset = engine_input::InputConfigAsset::standard_gameplay_preset();
+                let ron_text = asset.to_ron_pretty().map_err(CliErr::internal)?;
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| CliErr::internal(format!("mkdir failed: {e}")))?;
+                    }
+                }
+                std::fs::write(out, ron_text)
+                    .map_err(|e| CliErr::internal(format!("write failed: {e}")))?;
+                Ok(serde_json::json!({
+                    "created": out.display().to_string(),
+                    "actions": asset.actions.len(),
+                    "contexts": asset.contexts.len(),
+                }))
+            }
+            InputAction::Inspect { player, file } => {
+                let asset = if let Some(p) = file {
+                    let text = std::fs::read_to_string(p)
+                        .map_err(|e| CliErr::not_found(format!("Failed to read '{}': {e}", p.display())))?;
+                    engine_input::InputConfigAsset::from_ron_or_json(&text)
+                        .map_err(CliErr::validation)?
+                } else {
+                    engine_input::InputConfigAsset::standard_gameplay_preset()
+                };
+                let eng = engine_input::EnhancedInputEngine::new_headless(asset);
+                Ok(eng.inspect_json(*player))
+            }
+            _ => Err(CliErr::validation(
+                "Live `claw input` injection/replay subcommands require `--attach auto` on a running Studio or Player instance (offline subcommands: `validate`, `init-asset`, `inspect`)",
+            )),
+        },
         Commands::Prefab { action } => match action {
             PrefabAction::Inspect { path } => {
                 if !path.exists() {
@@ -9072,7 +9365,7 @@ fn validate_sprite_sheet_dims(
     Ok((sheet_w, sheet_h))
 }
 
-fn parse_cli_vec3(s: &str) -> Result<[f32; 3], CliErr> {
+pub(crate) fn parse_cli_vec3(s: &str) -> Result<[f32; 3], CliErr> {
     let parts: Vec<f32> = s
         .split(',')
         .map(|p| p.trim().parse::<f32>())
@@ -11547,7 +11840,7 @@ fn parse_cli_wwise_manifest(path: &Path) -> Result<serde_json::Value, CliErr> {
     serde_json::to_value(manifest).map_err(|e| CliErr::internal(e.to_string()))
 }
 
-fn resolve_cli_abs_path(p: &Path) -> Result<PathBuf, CliErr> {
+pub(crate) fn resolve_cli_abs_path(p: &Path) -> Result<PathBuf, CliErr> {
     if p.is_absolute() {
         Ok(p.to_path_buf())
     } else {

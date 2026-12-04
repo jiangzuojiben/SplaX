@@ -12,7 +12,11 @@ pub mod volume_sync;
 #[cfg(test)]
 mod audio_tests;
 #[cfg(test)]
+mod debug_tests;
+#[cfg(test)]
 mod gameplay_tests;
+#[cfg(test)]
+mod input_tests;
 #[cfg(test)]
 mod living_world_tests;
 #[cfg(test)]

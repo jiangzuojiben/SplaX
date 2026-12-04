@@ -9,6 +9,7 @@ path = "src/main.rs"
 
 [dependencies]
 engine-vfs.workspace = true
+engine-debug.workspace = true
 engine-gpu.workspace = true
 engine-runtime.workspace = true
 wgpu.workspace = true

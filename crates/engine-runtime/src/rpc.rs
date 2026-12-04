@@ -51,6 +51,22 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.audio_bus_set", "Modify AudioServer mixer bus volume/mute/solo/bypass", "object"),
         ("engine.audio_bounce_wav", "Bounce deterministic offline stereo WAV + optional waveform PNG", "object"),
         ("engine.input", "Inject live keyboard/mouse/action inputs into Play mode", "object"),
+        ("engine.input_inspect", "Inspect Enhanced Input contexts, actions, triggers, gamepads & replay state", "object"),
+        ("engine.input_context", "Add, remove, clear, or list active InputMappingContexts for a player", "object"),
+        ("engine.input_gamepad", "Inject virtual gamepad buttons/sticks/triggers or play dual-motor rumble", "object"),
+        ("engine.input_rebind", "Programmatically rebind, listen, save, or reset input overrides", "object"),
+        ("engine.input_replay", "Start/stop deterministic input recording or playback (.clawreplay)", "object"),
+        ("engine.log_summary", "Fetch ultra-compact Coding-Agent log triage digest (counts + top deduplicated errors/warnings)", "object"),
+        ("engine.log_query", "Query unified LogHub with incremental seq/mark cursors, category/level/corr_id filters, collapse & byte budget", "object"),
+        ("engine.log_context", "Fetch causal log neighborhood before/after a target seq ID", "object"),
+        ("engine.log_mark", "Set a named log cursor bookmark at the current latest_seq", "object"),
+        ("engine.log_config", "Update global/per-category log level, clear ring buffer, or export JSONL", "object"),
+        ("engine.log_assert", "Assert error/warning limits and expected/forbidden log patterns", "object"),
+        ("engine.debug_cvar", "List, get, set, execute, reset, or save typed CVars & console commands", "object"),
+        ("engine.debug_draw", "Push or clear 3D DebugDraw primitives rendered in Studio viewport", "object"),
+        ("engine.debug_profile", "Inspect or clear 240-frame rolling CPU/Schedule stage profiler metrics", "object"),
+        ("engine.debug_trace_export", "Export FrameProfiler history in Perfetto / chrome://tracing JSON format", "object"),
+        ("engine.debug_bundle", "Generate unified one-shot diagnostic JSON bundle for Coding Agents", "object"),
         ("engine.ui_inspect", "Inspect retained pixel UI canvases and widget trees", "object"),
         ("engine.ui_click", "Programmatically click a named UI Button node", "object"),
         ("engine.ui_set_text", "Update text of a named UI node", "object"),
@@ -104,6 +120,22 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "rpc.openrpc",
     "engine.render_stats",
     "engine.input",
+    "engine.input_inspect",
+    "engine.input_context",
+    "engine.input_gamepad",
+    "engine.input_rebind",
+    "engine.input_replay",
+    "engine.log_summary",
+    "engine.log_query",
+    "engine.log_context",
+    "engine.log_mark",
+    "engine.log_config",
+    "engine.log_assert",
+    "engine.debug_cvar",
+    "engine.debug_draw",
+    "engine.debug_profile",
+    "engine.debug_trace_export",
+    "engine.debug_bundle",
     "engine.ui_inspect",
     "engine.ui_click",
     "engine.ui_set_text",
@@ -291,6 +323,545 @@ impl EngineHost {
                         }
                     }
                 }
+            }
+
+            "engine.input_inspect" => {
+                let player = params
+                    .get("player")
+                    .and_then(|v| v.as_u64())
+                    .map(|v| v as u8);
+                Ok(self.enhanced_input.inspect_json(player))
+            }
+
+            "engine.input_context" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .to_ascii_lowercase();
+                let player_idx = params
+                    .get("player")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u8;
+                match op.as_str() {
+                    "list" => Ok(serde_json::json!({
+                        "player": player_idx,
+                        "active_contexts": self.enhanced_input.player(player_idx).active_contexts,
+                        "available_contexts": self.enhanced_input.asset.contexts.keys().collect::<Vec<_>>(),
+                    })),
+                    "add" => {
+                        let Some(name) = params
+                            .get("context")
+                            .or_else(|| params.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Some(Err((-32602, "Missing `context` name for engine.input_context add".into())));
+                        };
+                        let priority = params
+                            .get("priority")
+                            .and_then(|v| v.as_i64())
+                            .map(|v| v as i32)
+                            .unwrap_or_else(|| {
+                                self.enhanced_input
+                                    .asset
+                                    .contexts
+                                    .get(name)
+                                    .map(|c| c.default_priority)
+                                    .unwrap_or(0)
+                            });
+                        self.enhanced_input
+                            .player_mut(player_idx)
+                            .add_context(name.to_string(), priority);
+                        Ok(serde_json::json!({
+                            "op": "add",
+                            "player": player_idx,
+                            "context": name,
+                            "priority": priority,
+                            "active_contexts": self.enhanced_input.player(player_idx).active_contexts,
+                        }))
+                    }
+                    "remove" => {
+                        let Some(name) = params
+                            .get("context")
+                            .or_else(|| params.get("name"))
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            return Some(Err((-32602, "Missing `context` name for engine.input_context remove".into())));
+                        };
+                        let removed = self.enhanced_input.player_mut(player_idx).remove_context(name);
+                        Ok(serde_json::json!({
+                            "op": "remove",
+                            "player": player_idx,
+                            "context": name,
+                            "removed": removed,
+                            "active_contexts": self.enhanced_input.player(player_idx).active_contexts,
+                        }))
+                    }
+                    "clear" => {
+                        self.enhanced_input.player_mut(player_idx).clear_contexts();
+                        Ok(serde_json::json!({ "op": "clear", "player": player_idx }))
+                    }
+                    other => Err((-32602, format!("Unknown engine.input_context op '{other}'"))),
+                }
+            }
+
+            "engine.input_gamepad" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let slot = params.get("slot").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                if slot >= engine_input::MAX_GAMEPADS {
+                    return Some(Err((-32602, format!("Gamepad slot {slot} out of range 0..3"))));
+                }
+                match op.as_str() {
+                    "connect" => {
+                        let name = params.get("name").and_then(|v| v.as_str());
+                        self.enhanced_input.set_virtual_gamepad_connected(slot, true, name);
+                        Ok(serde_json::json!({ "op": "connect", "slot": slot, "connected": true }))
+                    }
+                    "disconnect" => {
+                        self.enhanced_input.set_virtual_gamepad_connected(slot, false, None);
+                        Ok(serde_json::json!({ "op": "disconnect", "slot": slot, "connected": false }))
+                    }
+                    "button" => {
+                        let Some(btn_str) = params.get("button").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `button` for engine.input_gamepad".into())));
+                        };
+                        let Some(btn) = engine_input::GamepadButton::parse(btn_str) else {
+                            return Some(Err((-32602, format!("Unknown gamepad button '{btn_str}'"))));
+                        };
+                        let down = params.get("down").and_then(|v| v.as_bool()).unwrap_or(true);
+                        self.enhanced_input.set_virtual_gamepad_button(slot, btn, down);
+                        Ok(serde_json::json!({ "op": "button", "slot": slot, "button": btn_str, "down": down }))
+                    }
+                    "stick" => {
+                        let right = params.get("right").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let x = params.get("x").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        let y = params.get("y").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        self.enhanced_input.set_virtual_gamepad_stick(slot, right, x, y);
+                        Ok(serde_json::json!({ "op": "stick", "slot": slot, "right": right, "x": x, "y": y }))
+                    }
+                    "trigger" => {
+                        let right = params.get("right").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let value = params.get("value").and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+                        self.enhanced_input.set_virtual_gamepad_trigger(slot, right, value);
+                        Ok(serde_json::json!({ "op": "trigger", "slot": slot, "right": right, "value": value }))
+                    }
+                    "rumble" => {
+                        let low = params.get("low").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                        let high = params.get("high").and_then(|v| v.as_f64()).unwrap_or(0.5) as f32;
+                        let dur = params.get("duration").and_then(|v| v.as_f64()).unwrap_or(0.25) as f32;
+                        self.enhanced_input.haptics.play(slot, low, high, dur);
+                        Ok(serde_json::json!({ "op": "rumble", "slot": slot, "low": low, "high": high, "duration": dur }))
+                    }
+                    other => Err((-32602, format!("Unknown engine.input_gamepad op '{other}'"))),
+                }
+            }
+
+            "engine.input_rebind" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .to_ascii_lowercase();
+                let player_idx = params.get("player").and_then(|v| v.as_u64()).unwrap_or(0) as u8;
+                match op.as_str() {
+                    "list" => Ok(serde_json::json!({
+                        "player": player_idx,
+                        "rebind_state": self.enhanced_input.rebind_state,
+                        "overrides": self.enhanced_input.player(player_idx).overrides,
+                    })),
+                    "set" => {
+                        let context = params.get("context").and_then(|v| v.as_str()).unwrap_or("IMC_Gameplay");
+                        let Some(action) = params.get("action").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) else {
+                            return Some(Err((-32602, "Missing `action` for engine.input_rebind set".into())));
+                        };
+                        let Some(key_str) = params.get("key").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `key` for engine.input_rebind set".into())));
+                        };
+                        let Some(parsed_key) = engine_input::InputKey::parse(key_str) else {
+                            return Some(Err((-32602, format!("Unknown input key '{key_str}'"))));
+                        };
+                        let mapping_index = params
+                            .get("mapping_index")
+                            .and_then(|v| v.as_u64())
+                            .map(|v| v as usize)
+                            .or_else(|| {
+                                self.enhanced_input
+                                    .asset
+                                    .contexts
+                                    .get(context)
+                                    .and_then(|c| c.mappings.iter().position(|m| m.action == action))
+                            })
+                            .unwrap_or(0);
+                        let new_src = engine_input::InputBindingSource::Single(parsed_key.clone());
+                        let conflicts = self
+                            .enhanced_input
+                            .player(player_idx)
+                            .overrides
+                            .detect_conflicts(&self.enhanced_input.asset, context, &new_src, Some(mapping_index));
+                        self.enhanced_input.player_mut(player_idx).overrides.set_override(
+                            context,
+                            action,
+                            mapping_index,
+                            new_src,
+                        );
+                        Ok(serde_json::json!({
+                            "op": "set",
+                            "player": player_idx,
+                            "context": context,
+                            "action": action,
+                            "mapping_index": mapping_index,
+                            "key": parsed_key.to_string(),
+                            "conflicts": conflicts,
+                        }))
+                    }
+                    "begin" => {
+                        let context = params.get("context").and_then(|v| v.as_str()).unwrap_or("IMC_Gameplay");
+                        let action = params.get("action").and_then(|v| v.as_str()).unwrap_or("jump");
+                        let mapping_index = params.get("mapping_index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let timeout = params.get("timeout").and_then(|v| v.as_f64()).unwrap_or(10.0) as f32;
+                        self.enhanced_input.begin_rebind(player_idx, context, action, mapping_index, timeout);
+                        Ok(serde_json::json!({ "op": "begin", "rebind_state": self.enhanced_input.rebind_state }))
+                    }
+                    "cancel" => {
+                        self.enhanced_input.cancel_rebind();
+                        Ok(serde_json::json!({ "op": "cancel" }))
+                    }
+                    "save" => {
+                        self.apply_script_input_actions(&[engine_script::ScriptInputAction::SaveOverrides { player_index: player_idx }]);
+                        Ok(serde_json::json!({ "op": "save", "player": player_idx }))
+                    }
+                    "reset" => {
+                        self.apply_script_input_actions(&[engine_script::ScriptInputAction::ResetOverrides { player_index: player_idx }]);
+                        Ok(serde_json::json!({ "op": "reset", "player": player_idx }))
+                    }
+                    other => Err((-32602, format!("Unknown engine.input_rebind op '{other}'"))),
+                }
+            }
+
+            "engine.input_replay" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status")
+                    .to_ascii_lowercase();
+                match op.as_str() {
+                    "record_start" | "start_record" => {
+                        let scene_name = params
+                            .get("scene_name")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or(&self.state.world.meta.name)
+                            .to_string();
+                        self.enhanced_input.start_recording(scene_name.clone());
+                        Ok(serde_json::json!({ "op": "record_start", "scene_name": scene_name }))
+                    }
+                    "record_stop" | "stop_record" => {
+                        let track = self.enhanced_input.stop_recording();
+                        let saved_path = if let Some(p) = params.get("path").and_then(|v| v.as_str()) {
+                            let json = match track.to_json_pretty() {
+                                Ok(j) => j,
+                                Err(e) => return Some(Err((-32000, e))),
+                            };
+                            if let Some(parent) = std::path::Path::new(p).parent() {
+                                if !parent.as_os_str().is_empty() {
+                                    let _ = std::fs::create_dir_all(parent);
+                                }
+                            }
+                            if let Err(e) = std::fs::write(p, json) {
+                                return Some(Err((-32000, format!("Write replay failed: {e}"))));
+                            }
+                            Some(p.to_string())
+                        } else {
+                            None
+                        };
+                        Ok(serde_json::json!({
+                            "op": "record_stop",
+                            "frames": track.frames.len(),
+                            "saved_path": saved_path,
+                        }))
+                    }
+                    "play" => {
+                        let Some(p) = params.get("path").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `path` for engine.input_replay play".into())));
+                        };
+                        let text = match std::fs::read_to_string(p) {
+                            Ok(t) => t,
+                            Err(e) => return Some(Err((-32000, format!("Failed to read replay '{p}': {e}")))),
+                        };
+                        let track = match engine_input::InputReplayTrack::from_json_or_ron(&text) {
+                            Ok(t) => t,
+                            Err(e) => return Some(Err((-32602, format!("Invalid replay file '{p}': {e}")))),
+                        };
+                        let frame_count = track.frames.len();
+                        self.enhanced_input.start_replay(track);
+                        Ok(serde_json::json!({ "op": "play", "path": p, "frames": frame_count }))
+                    }
+                    "stop" => {
+                        self.enhanced_input.stop_replay();
+                        Ok(serde_json::json!({ "op": "stop" }))
+                    }
+                    "status" => Ok(serde_json::json!({
+                        "recording": self.enhanced_input.replay.recording,
+                        "recorded_frames": self.enhanced_input.replay.recorded.frames.len(),
+                        "playing": self.enhanced_input.replay.is_playing(),
+                        "play_cursor": self.enhanced_input.replay.play_cursor,
+                    })),
+                    other => Err((-32602, format!("Unknown engine.input_replay op '{other}'"))),
+                }
+            }
+
+            "engine.log_summary" => {
+                let since_seq = params.get("since_seq").and_then(|v| v.as_u64());
+                let since_mark = params.get("since_mark").and_then(|v| v.as_str());
+                let top_k = params.get("top_k").and_then(|v| v.as_u64()).unwrap_or(10) as usize;
+                let summary = engine_debug::global_log_hub().summary(since_seq, since_mark, top_k);
+                Ok(serde_json::to_value(summary).unwrap_or_default())
+            }
+
+            "engine.log_query" => {
+                let q: engine_debug::LogQuery = match serde_json::from_value(params) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err((-32602, format!("Invalid engine.log_query params: {e}")))),
+                };
+                let res = engine_debug::global_log_hub().query(&q);
+                Ok(serde_json::to_value(res).unwrap_or_default())
+            }
+
+            "engine.log_context" => {
+                let Some(seq) = params.get("seq").and_then(|v| v.as_u64()) else {
+                    return Some(Err((-32602, "Missing `seq` for engine.log_context".into())));
+                };
+                let before = params.get("before").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                let after = params.get("after").and_then(|v| v.as_u64()).unwrap_or(4) as usize;
+                let records = engine_debug::global_log_hub().context_around(seq, before, after);
+                Ok(serde_json::json!({
+                    "target_seq": seq,
+                    "count": records.len(),
+                    "records": records,
+                }))
+            }
+
+            "engine.log_mark" => {
+                let Some(name) = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return Some(Err((-32602, "Missing non-empty `name` for engine.log_mark".into())));
+                };
+                let seq = engine_debug::global_log_hub().set_mark(name);
+                Ok(serde_json::json!({ "name": name, "seq": seq }))
+            }
+
+            "engine.log_config" => {
+                let hub = engine_debug::global_log_hub();
+                if params.get("clear").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    hub.clear();
+                }
+                if let Some(lvl_s) = params.get("level").and_then(|v| v.as_str()) {
+                    let Some(lvl) = engine_debug::LogLevel::parse(lvl_s) else {
+                        return Some(Err((-32602, format!("Invalid log level '{lvl_s}'"))));
+                    };
+                    if let Some(cat_s) = params.get("category").and_then(|v| v.as_str()) {
+                        let Some(cat) = engine_debug::LogCategory::parse(cat_s) else {
+                            return Some(Err((-32602, format!("Invalid log category '{cat_s}'"))));
+                        };
+                        hub.set_category_level(cat, Some(lvl));
+                    } else {
+                        hub.set_min_level(lvl);
+                        let _ = self.debug_cvars.set(
+                            "log.level",
+                            engine_debug::CVarValue::String(lvl.as_str().into()),
+                        );
+                    }
+                }
+                let mut exported = None;
+                if let Some(out_p) = params.get("export_path").and_then(|v| v.as_str()) {
+                    match hub.export_jsonl(std::path::Path::new(out_p)) {
+                        Ok(n) => exported = Some(serde_json::json!({ "path": out_p, "records": n })),
+                        Err(e) => return Some(Err((-32000, e))),
+                    }
+                }
+                Ok(serde_json::json!({
+                    "min_level": hub.min_level().as_str(),
+                    "latest_seq": hub.latest_seq(),
+                    "log_file": hub.file_sink_path().map(|p| p.display().to_string()),
+                    "exported": exported,
+                }))
+            }
+
+            "engine.log_assert" => {
+                let spec: engine_debug::LogAssertSpec = match serde_json::from_value(params) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err((-32602, format!("Invalid engine.log_assert params: {e}")))),
+                };
+                let res = engine_debug::global_log_hub().assert_logs(&spec);
+                Ok(serde_json::to_value(res).unwrap_or_default())
+            }
+
+            "engine.debug_cvar" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list")
+                    .to_ascii_lowercase();
+                match op.as_str() {
+                    "list" => {
+                        let prefix = params.get("prefix").and_then(|v| v.as_str());
+                        let items = self.debug_cvars.list(prefix);
+                        Ok(serde_json::json!({ "count": items.len(), "cvars": items }))
+                    }
+                    "get" => {
+                        let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `name` for engine.debug_cvar get".into())));
+                        };
+                        match self.debug_cvars.get(name) {
+                            Some(entry) => Ok(serde_json::to_value(entry).unwrap_or_default()),
+                            None => Err((-32602, format!("Unknown CVar '{name}'"))),
+                        }
+                    }
+                    "set" => {
+                        let Some(name) = params.get("name").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `name` for engine.debug_cvar set".into())));
+                        };
+                        let val_str = match params.get("value") {
+                            Some(serde_json::Value::String(s)) => s.clone(),
+                            Some(serde_json::Value::Bool(b)) => b.to_string(),
+                            Some(serde_json::Value::Number(n)) => n.to_string(),
+                            _ => return Some(Err((-32602, "Missing `value` for engine.debug_cvar set".into()))),
+                        };
+                        match self.debug_cvars.set_from_str(name, &val_str) {
+                            Ok(v) => {
+                                self.sync_debug_cvars();
+                                Ok(serde_json::json!({ "name": name, "value": v }))
+                            }
+                            Err(e) => Err((-32602, e)),
+                        }
+                    }
+                    "exec" => {
+                        let Some(line) = params.get("line").and_then(|v| v.as_str()) else {
+                            return Some(Err((-32602, "Missing `line` for engine.debug_cvar exec".into())));
+                        };
+                        let r = self.debug_cvars.execute_line(line);
+                        self.sync_debug_cvars();
+                        if r.ok {
+                            Ok(serde_json::to_value(r).unwrap_or_default())
+                        } else {
+                            Err((-32602, r.output))
+                        }
+                    }
+                    "reset" => {
+                        self.debug_cvars.reset_all();
+                        self.sync_debug_cvars();
+                        Ok(serde_json::json!({ "reset": true }))
+                    }
+                    "save" => match self.debug_cvars.save_archive_ron() {
+                        Ok(txt) => {
+                            let _ = self.project.vfs.write_user_bytes("debug_cvars.ron", txt.as_bytes());
+                            Ok(serde_json::json!({ "saved": "user://debug_cvars.ron" }))
+                        }
+                        Err(e) => Err((-32000, e)),
+                    },
+                    other => Err((-32602, format!("Unknown engine.debug_cvar op '{other}'"))),
+                }
+            }
+
+            "engine.debug_draw" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stats")
+                    .to_ascii_lowercase();
+                match op.as_str() {
+                    "clear" => {
+                        self.debug_draw.clear();
+                        Ok(serde_json::json!({ "cleared": true }))
+                    }
+                    "stats" => Ok(serde_json::json!({
+                        "enabled": self.debug_draw.enabled,
+                        "primitive_count": self.debug_draw.len(),
+                    })),
+                    "push" => {
+                        let prim_val = params.get("primitive").cloned().unwrap_or(serde_json::Value::Null);
+                        let prim: engine_debug::DebugPrimitive = match serde_json::from_value(prim_val) {
+                            Ok(p) => p,
+                            Err(e) => return Some(Err((-32602, format!("Invalid `primitive`: {e}")))),
+                        };
+                        let color = params
+                            .get("color")
+                            .and_then(|v| serde_json::from_value::<[u8; 4]>(v.clone()).ok())
+                            .unwrap_or([80, 235, 140, 255]);
+                        let duration = params
+                            .get("duration")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(3.0) as f32;
+                        let thickness = params
+                            .get("thickness")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(1.5) as f32;
+                        self.debug_draw.push(
+                            prim,
+                            color,
+                            engine_debug::DebugDrawCategory::User,
+                            duration,
+                            thickness,
+                        );
+                        Ok(serde_json::json!({
+                            "pushed": true,
+                            "primitive_count": self.debug_draw.len(),
+                        }))
+                    }
+                    other => Err((-32602, format!("Unknown engine.debug_draw op '{other}'"))),
+                }
+            }
+
+            "engine.debug_profile" => {
+                let op = params
+                    .get("op")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("stats")
+                    .to_ascii_lowercase();
+                if op == "clear" {
+                    self.profiler.clear();
+                }
+                Ok(serde_json::to_value(self.profiler.stats()).unwrap_or_default())
+            }
+
+            "engine.debug_trace_export" => {
+                let Some(out_p) = params.get("out").and_then(|v| v.as_str()) else {
+                    return Some(Err((-32602, "Missing `out` path for engine.debug_trace_export".into())));
+                };
+                match self.profiler.export_chrome_trace(std::path::Path::new(out_p)) {
+                    Ok(events) => Ok(serde_json::json!({ "out": out_p, "events": events })),
+                    Err(e) => Err((-32000, e)),
+                }
+            }
+
+            "engine.debug_bundle" => {
+                let since_seq = params.get("since_seq").and_then(|v| v.as_u64());
+                let since_mark = params.get("since_mark").and_then(|v| v.as_str());
+                let bundle = self.build_debug_bundle_json(since_seq, since_mark);
+                if let Some(out_p) = params.get("out").and_then(|v| v.as_str()) {
+                    if let Ok(txt) = serde_json::to_string_pretty(&bundle) {
+                        if let Some(parent) = std::path::Path::new(out_p).parent() {
+                            if !parent.as_os_str().is_empty() {
+                                let _ = std::fs::create_dir_all(parent);
+                            }
+                        }
+                        if let Err(e) = std::fs::write(out_p, txt) {
+                            return Some(Err((-32000, format!("Write bundle failed: {e}"))));
+                        }
+                    }
+                }
+                Ok(bundle)
             }
 
             "engine.ui_inspect" => {
@@ -533,7 +1104,26 @@ impl EngineHost {
                             "result": val,
                             "logs": step_out.logs,
                         })),
-                        Err(e) => Err((-32000, e)),
+                        Err(e) => {
+                            let code = engine_debug::infer_diagnostic_code(
+                                engine_debug::LogLevel::Error,
+                                engine_debug::LogCategory::Script,
+                                &e,
+                            )
+                            .or_else(|| Some("LUAU_RUNTIME_ERR".to_string()));
+                            let loc = engine_debug::extract_luau_location(&e);
+                            engine_debug::global_log_hub().push_structured(
+                                engine_debug::LogLevel::Error,
+                                engine_debug::LogCategory::Script,
+                                code,
+                                module_opt.unwrap_or("inline_script").to_string(),
+                                e.clone(),
+                                loc,
+                                None,
+                                None,
+                            );
+                            Err((-32000, e))
+                        }
                     }
                 }
             }

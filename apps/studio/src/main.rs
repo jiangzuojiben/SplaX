@@ -66,6 +66,7 @@ impl StudioState {
             project,
             initial_scene.as_deref(),
         );
+        host.enable_project_log_file("studio");
         host.install_sample_pack(
             &engine_samples::sample_builtin_scripts(),
             &["cues/combat_cues"],
@@ -399,7 +400,11 @@ impl ApplicationHandler<AppEvent> for StudioApp {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let _ = engine_debug::init_global_logger(
+        engine_debug::LogLevel::Info,
+        true,
+        engine_debug::LogLevel::Info,
+    );
     let mut project_dir: Option<PathBuf> = None;
     let mut initial_scene: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);

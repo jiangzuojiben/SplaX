@@ -803,6 +803,15 @@ pub(crate) fn attach_sdk_apis(
                 Ok(res)
             })?,
         )?;
+        attach_enhanced_input_player_methods(lua, &input_api, 0)?;
+        input_api.set(
+            "player",
+            lua.create_function(|lua, idx: u8| -> LuaResult<Table> {
+                let tbl = lua.create_table()?;
+                attach_enhanced_input_player_methods(lua, &tbl, idx)?;
+                Ok(tbl)
+            })?,
+        )?;
     }
 
     // ── 3. ctx.camera ──
@@ -1671,6 +1680,861 @@ pub(crate) fn attach_sdk_apis(
             })?,
         )?;
     }
+
+    attach_debug_sdk(lua, ctx, owner, "Luau")?;
+
+    Ok(())
+}
+
+fn parse_debug_rgba(val: Option<Value>, fallback: [u8; 4]) -> [u8; 4] {
+    let Some(Value::Table(t)) = val else {
+        return fallback;
+    };
+    let r = t.get::<u8>(1).unwrap_or(fallback[0]);
+    let g = t.get::<u8>(2).unwrap_or(fallback[1]);
+    let b = t.get::<u8>(3).unwrap_or(fallback[2]);
+    let a = t.get::<u8>(4).unwrap_or(255);
+    [r, g, b, a]
+}
+
+fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> LuaResult<()> {
+    use crate::commands::ScriptDebugAction;
+    use engine_debug::{DebugDrawCategory, DebugPrimitive, LogCategory, LogLevel};
+
+    let src_dbg = source.to_string();
+    ctx.set(
+        "log_debug",
+        lua.create_function(move |_, msg: String| -> LuaResult<()> {
+            engine_debug::global_log_hub().push_structured(
+                LogLevel::Debug,
+                LogCategory::Script,
+                None,
+                src_dbg.clone(),
+                msg,
+                None,
+                Some(owner.0),
+                None,
+            );
+            Ok(())
+        })?,
+    )?;
+
+    let src_trc = source.to_string();
+    ctx.set(
+        "log_trace",
+        lua.create_function(move |_, msg: String| -> LuaResult<()> {
+            engine_debug::global_log_hub().push_structured(
+                LogLevel::Trace,
+                LogCategory::Script,
+                None,
+                src_trc.clone(),
+                msg,
+                None,
+                Some(owner.0),
+                None,
+            );
+            Ok(())
+        })?,
+    )?;
+
+    let debug_api = lua.create_table()?;
+
+    debug_api.set(
+        "draw_line",
+        lua.create_function(
+            |lua, (a_v, b_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let start = parse_vec3(&a_v)?;
+                let end = parse_vec3(&b_v)?;
+                let color = parse_debug_rgba(col_v, [80, 235, 140, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Line { start, end },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.5,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_ray",
+        lua.create_function(
+            |lua, (o_v, d_v, len, col_v, dur): (Value, Value, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let origin = parse_vec3(&o_v)?;
+                let dir = parse_vec3(&d_v)?;
+                let color = parse_debug_rgba(col_v, [255, 220, 75, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Ray {
+                                origin,
+                                dir,
+                                length: len,
+                            },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.5,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_arrow",
+        lua.create_function(
+            |lua, (a_v, b_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let start = parse_vec3(&a_v)?;
+                let end = parse_vec3(&b_v)?;
+                let color = parse_debug_rgba(col_v, [110, 210, 255, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Arrow {
+                                start,
+                                end,
+                                head_size: 0.18,
+                            },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.8,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_box",
+        lua.create_function(
+            |lua, (c_v, h_v, col_v, dur): (Value, Value, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let center = parse_vec3(&c_v)?;
+                let half_extents = parse_vec3(&h_v)?;
+                let color = parse_debug_rgba(col_v, [255, 165, 65, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Box {
+                                center,
+                                half_extents,
+                            },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.5,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_sphere",
+        lua.create_function(
+            |lua, (c_v, radius, col_v, dur): (Value, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let center = parse_vec3(&c_v)?;
+                let color = parse_debug_rgba(col_v, [95, 225, 255, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Sphere {
+                                center,
+                                radius,
+                                segments: 20,
+                            },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.5,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_capsule",
+        lua.create_function(
+            |lua, (c_v, radius, half_h, col_v, dur): (Value, f32, f32, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let center = parse_vec3(&c_v)?;
+                let color = parse_debug_rgba(col_v, [160, 255, 110, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Capsule {
+                                center,
+                                radius,
+                                half_height: half_h,
+                            },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.5,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_axes",
+        lua.create_function(
+            |lua, (o_v, size, dur): (Value, Option<f32>, Option<f32>)| -> LuaResult<()> {
+                let origin = parse_vec3(&o_v)?;
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::Axes {
+                                origin,
+                                size: size.unwrap_or(0.5),
+                            },
+                            color: [255, 255, 255, 255],
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.8,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "draw_text_3d",
+        lua.create_function(
+            |lua, (p_v, text, col_v, dur): (Value, String, Option<Value>, Option<f32>)| -> LuaResult<()> {
+                let pos = parse_vec3(&p_v)?;
+                let color = parse_debug_rgba(col_v, [255, 240, 140, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::Draw {
+                            primitive: DebugPrimitive::WorldText { pos, text },
+                            color,
+                            category: DebugDrawCategory::User,
+                            duration_sec: dur.unwrap_or(0.0),
+                            thickness: 1.0,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    debug_api.set(
+        "clear_draw",
+        lua.create_function(|lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::DebugAction(ScriptDebugAction::ClearDraw));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    debug_api.set(
+        "cvar_get",
+        lua.create_function(|lua, name: String| -> LuaResult<Option<String>> {
+            let key = name.trim().to_ascii_lowercase();
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().cvar_snapshot.get(&key).cloned()))
+        })?,
+    )?;
+
+    debug_api.set(
+        "cvar_set",
+        lua.create_function(|lua, (name, val): (String, Value)| -> LuaResult<()> {
+            let val_str = match val {
+                Value::Boolean(b) => b.to_string(),
+                Value::Integer(i) => i.to_string(),
+                Value::Number(f) => f.to_string(),
+                Value::String(s) => s.to_str().map(|x| x.to_string()).unwrap_or_default(),
+                _ => String::new(),
+            };
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                    ScriptDebugAction::CVarSet {
+                        name,
+                        value: val_str,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    debug_api.set(
+        "exec",
+        lua.create_function(|lua, line: String| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::DebugAction(
+                    ScriptDebugAction::ConsoleExec { line },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    debug_api.set(
+        "profile_begin",
+        lua.create_function(|lua, name: String| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .active_profile_scopes
+                    .push((name, std::time::Instant::now()));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    debug_api.set(
+        "profile_end",
+        lua.create_function(|lua, _name: Option<String>| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                if let Some((scope_name, start)) = br.active_profile_scopes.pop() {
+                    let dur_us = start.elapsed().as_micros() as u64;
+                    br.commands.push(ScriptCommand::DebugAction(
+                        ScriptDebugAction::ProfileScope {
+                            name: format!("Luau::{scope_name}"),
+                            duration_us: dur_us,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+
+    debug_api.set(
+        "stats",
+        lua.create_function(|lua, ()| -> LuaResult<Table> {
+            let st = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().profiler_stats.clone())
+                .unwrap_or_default();
+            let t = lua.create_table()?;
+            t.set("fps_avg", st.fps_avg)?;
+            t.set("frame_ms_avg", st.frame_ms_avg)?;
+            t.set("frame_ms_p50", st.frame_ms_p50)?;
+            t.set("frame_ms_p95", st.frame_ms_p95)?;
+            t.set("frame_ms_p99", st.frame_ms_p99)?;
+            t.set("frame_ms_max", st.frame_ms_max)?;
+            t.set("sample_count", st.sample_count)?;
+            Ok(t)
+        })?,
+    )?;
+
+    let src_log = source.to_string();
+    debug_api.set(
+        "log",
+        lua.create_function(
+            move |lua, (level_s, msg, fields_v, code_opt): (String, String, Option<Value>, Option<String>)| -> LuaResult<()> {
+                let level = LogLevel::parse(&level_s).unwrap_or(LogLevel::Info);
+                let fields = fields_v
+                    .and_then(|v| lua.from_value::<serde_json::Value>(v).ok())
+                    .filter(|v| !v.is_null());
+                engine_debug::global_log_hub().push_structured(
+                    level,
+                    LogCategory::Game,
+                    code_opt,
+                    src_log.clone(),
+                    msg,
+                    None,
+                    Some(owner.0),
+                    fields,
+                );
+                Ok(())
+            },
+        )?,
+    )?;
+
+    let src_assert = source.to_string();
+    debug_api.set(
+        "assert",
+        lua.create_function(move |_, (cond, msg): (bool, Option<String>)| -> LuaResult<bool> {
+            if !cond {
+                engine_debug::global_log_hub().push_structured(
+                    LogLevel::Error,
+                    LogCategory::Script,
+                    Some("LUAU_ASSERT_FAILED".into()),
+                    src_assert.clone(),
+                    msg.unwrap_or_else(|| "Luau ctx.debug.assert failed".into()),
+                    None,
+                    Some(owner.0),
+                    None,
+                );
+            }
+            Ok(cond)
+        })?,
+    )?;
+
+    ctx.set("debug", debug_api)?;
+    Ok(())
+}
+
+fn attach_enhanced_input_player_methods(
+    lua: &Lua,
+    tbl: &Table,
+    player_index: u8,
+) -> LuaResult<()> {
+    use crate::commands::ScriptInputAction;
+
+    tbl.set(
+        "action",
+        lua.create_function(move |lua, name: String| -> LuaResult<Table> {
+            let st = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).cloned())
+                })
+                .unwrap_or_default();
+            let out = lua.create_table()?;
+            out.set("event", st.event.as_str())?;
+            out.set("triggered", st.triggered)?;
+            out.set("started", st.started)?;
+            out.set("ongoing", st.ongoing)?;
+            out.set("completed", st.completed)?;
+            out.set("canceled", st.canceled)?;
+            out.set("value", st.value.as_axis1d())?;
+            out.set("vec2", vec2_to_table(lua, st.value.as_axis2d())?)?;
+            out.set("vec3", vec3_to_table(lua, st.value.as_axis3d())?)?;
+            out.set("elapsed_ongoing", st.elapsed_ongoing_sec)?;
+            out.set("elapsed_triggered", st.elapsed_triggered_sec)?;
+            out.set("buffered", st.buffer_remaining_sec > 0.0)?;
+            out.set("buffer_remaining", st.buffer_remaining_sec)?;
+            Ok(out)
+        })?,
+    )?;
+
+    tbl.set(
+        "action_vec2",
+        lua.create_function(move |lua, name: String| -> LuaResult<Table> {
+            let v = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.value.as_axis2d()))
+                })
+                .unwrap_or([0.0, 0.0]);
+            vec2_to_table(lua, v)
+        })?,
+    )?;
+
+    tbl.set(
+        "action_vec3",
+        lua.create_function(move |lua, name: String| -> LuaResult<Table> {
+            let v = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.value.as_axis3d()))
+                })
+                .unwrap_or([0.0, 0.0, 0.0]);
+            vec3_to_table(lua, v)
+        })?,
+    )?;
+
+    tbl.set(
+        "action_axis1d",
+        lua.create_function(move |lua, name: String| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.value.as_axis1d()))
+                })
+                .unwrap_or(0.0))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_triggered",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.triggered))
+                })
+                .unwrap_or(false))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_started",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.started))
+                })
+                .unwrap_or(false))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_ongoing",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.ongoing))
+                })
+                .unwrap_or(false))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_completed",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.completed))
+                })
+                .unwrap_or(false))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_canceled",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.actions.get(&name).map(|s| s.canceled))
+                })
+                .unwrap_or(false))
+        })?,
+    )?;
+
+    tbl.set(
+        "action_elapsed",
+        lua.create_function(move |lua, name: String| -> LuaResult<f32> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| {
+                            p.actions.get(&name).map(|s| {
+                                s.elapsed_ongoing_sec.max(s.elapsed_triggered_sec)
+                            })
+                        })
+                })
+                .unwrap_or(0.0))
+        })?,
+    )?;
+
+    tbl.set(
+        "consume_buffered",
+        lua.create_function(move |lua, name: String| -> LuaResult<bool> {
+            let mut consumed = false;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let mut br = b.borrow_mut();
+                if let Some(p) = br.enhanced_input.player_mut(player_index) {
+                    if let Some(st) = p.actions.get_mut(&name) {
+                        if st.buffer_remaining_sec > 0.0 || st.triggered {
+                            st.buffer_remaining_sec = 0.0;
+                            consumed = true;
+                        }
+                    }
+                }
+                if consumed {
+                    br.commands
+                        .push(ScriptCommand::InputAction(ScriptInputAction::ConsumeBuffered {
+                            player_index,
+                            action: name,
+                        }));
+                }
+            }
+            Ok(consumed)
+        })?,
+    )?;
+
+    tbl.set(
+        "add_context",
+        lua.create_function(move |lua, (context, priority): (String, Option<i32>)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::AddContext {
+                        player_index,
+                        context,
+                        priority: priority.unwrap_or(0),
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "remove_context",
+        lua.create_function(move |lua, context: String| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::RemoveContext {
+                        player_index,
+                        context,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "clear_contexts",
+        lua.create_function(move |lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::ClearContexts {
+                        player_index,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "active_contexts",
+        lua.create_function(move |lua, ()| -> LuaResult<Table> {
+            let out = lua.create_table()?;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                if let Some(p) = b.borrow().enhanced_input.player(player_index) {
+                    for (i, c) in p.active_contexts.iter().enumerate() {
+                        let row = lua.create_table()?;
+                        row.set("name", c.name.as_str())?;
+                        row.set("priority", c.priority)?;
+                        out.set(i + 1, row)?;
+                    }
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    tbl.set(
+        "active_scheme",
+        lua.create_function(move |lua, ()| -> LuaResult<String> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .map(|p| p.active_scheme.clone())
+                })
+                .unwrap_or_else(|| "KeyboardMouse".to_string()))
+        })?,
+    )?;
+
+    tbl.set(
+        "binding_display",
+        lua.create_function(move |lua, action: String| -> LuaResult<String> {
+            Ok(lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| {
+                    b.borrow()
+                        .enhanced_input
+                        .player(player_index)
+                        .and_then(|p| p.prompts.get(&action).cloned())
+                })
+                .unwrap_or_default())
+        })?,
+    )?;
+
+    tbl.set(
+        "begin_rebind",
+        lua.create_function(
+            move |lua,
+                  (context, action, mapping_index, timeout_sec): (
+                String,
+                String,
+                Option<usize>,
+                Option<f32>,
+            )|
+                  -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::InputAction(
+                        ScriptInputAction::BeginRebind {
+                            player_index,
+                            context,
+                            action,
+                            mapping_index: mapping_index.unwrap_or(0),
+                            timeout_sec: timeout_sec.unwrap_or(10.0),
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    tbl.set(
+        "cancel_rebind",
+        lua.create_function(move |lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::CancelRebind));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "rebind_status",
+        lua.create_function(move |lua, ()| -> LuaResult<Table> {
+            let st = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .map(|b| b.borrow().enhanced_input.rebind_state.clone())
+                .unwrap_or_default();
+            let out = lua.create_table()?;
+            match st {
+                engine_input::RebindListenState::Idle => {
+                    out.set("state", "idle")?;
+                }
+                engine_input::RebindListenState::Listening {
+                    context,
+                    action,
+                    mapping_index,
+                    timeout_sec,
+                    ..
+                } => {
+                    out.set("state", "listening")?;
+                    out.set("context", context)?;
+                    out.set("action", action)?;
+                    out.set("mapping_index", mapping_index)?;
+                    out.set("timeout_sec", timeout_sec)?;
+                }
+                engine_input::RebindListenState::Completed {
+                    context,
+                    action,
+                    mapping_index,
+                    new_key,
+                    conflicts,
+                } => {
+                    out.set("state", "completed")?;
+                    out.set("context", context)?;
+                    out.set("action", action)?;
+                    out.set("mapping_index", mapping_index)?;
+                    out.set("key", new_key.to_string())?;
+                    out.set("conflict_count", conflicts.len())?;
+                }
+                engine_input::RebindListenState::Canceled => {
+                    out.set("state", "canceled")?;
+                }
+            }
+            Ok(out)
+        })?,
+    )?;
+
+    tbl.set(
+        "save_overrides",
+        lua.create_function(move |lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::SaveOverrides {
+                        player_index,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "reset_overrides",
+        lua.create_function(move |lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::InputAction(
+                    ScriptInputAction::ResetOverrides { player_index },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+
+    tbl.set(
+        "rumble",
+        lua.create_function(
+            move |lua, (low, high, duration_sec): (f32, f32, f32)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::InputAction(
+                        ScriptInputAction::PlayRumble {
+                            player_index,
+                            low_freq: low,
+                            high_freq: high,
+                            duration_sec,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    tbl.set(
+        "stop_rumble",
+        lua.create_function(move |lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::InputAction(ScriptInputAction::StopRumble {
+                        player_index,
+                    }));
+            }
+            Ok(())
+        })?,
+    )?;
 
     Ok(())
 }

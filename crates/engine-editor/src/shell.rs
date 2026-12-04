@@ -1,4 +1,8 @@
 use crate::audio_panel::{AudioMixerUiState, draw_audio_mixer_panel};
+use crate::debug_panel::{
+    DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
+};
+use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::gizmos::GizmoSystem;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
 use crate::living_world_tools::{
@@ -46,7 +50,6 @@ use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
 use engine_render::settings::{DebugView, DitherMode, SortMode};
 use engine_runtime::host::{EngineHost, EngineMode};
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
-use engine_script::ScriptLogLevel;
 use engine_splat::paint::{PaintDab, PaintStrokeStyle};
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
@@ -64,8 +67,10 @@ pub enum EditorTab {
     StyleAndPalette,
     WorldSettings,
     ConsoleAndHistory,
+    Profiler,
     Timeline,
     AudioMixer,
+    InputDebugger,
     ContentBrowser,
 }
 
@@ -122,6 +127,8 @@ pub struct EditorShell {
     pub inspector_ui: InspectorUiState,
     pub timeline_ui: TimelineUiState,
     pub audio_mixer_ui: AudioMixerUiState,
+    pub input_panel_ui: InputPanelUiState,
+    pub debug_panel_ui: DebugPanelUiState,
     pub project_ui: ProjectUiState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
@@ -149,8 +156,10 @@ impl EditorShell {
             0.75,
             vec![
                 EditorTab::ConsoleAndHistory,
+                EditorTab::Profiler,
                 EditorTab::Timeline,
                 EditorTab::AudioMixer,
+                EditorTab::InputDebugger,
                 EditorTab::ContentBrowser,
             ],
         );
@@ -168,6 +177,8 @@ impl EditorShell {
             inspector_ui: InspectorUiState::default(),
             timeline_ui: TimelineUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
+            input_panel_ui: InputPanelUiState::default(),
+            debug_panel_ui: DebugPanelUiState::default(),
             project_ui: ProjectUiState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
@@ -184,9 +195,19 @@ impl EditorShell {
     ) -> EditorFrameOutput {
         let mut out = EditorFrameOutput::default();
 
-        // Forward Play-mode keyboard input to `host.input` (clear immediately on Edit or text-box focus!)
-        if host.mode.is_playing() && !ctx.wants_keyboard_input() {
+        // Forward Play-mode (or active Rebind-listening) keyboard input to `host.input`
+        let listening_rebind = matches!(
+            host.enhanced_input.rebind_state,
+            engine_input::RebindListenState::Listening { .. }
+        );
+        if (host.mode.is_playing() || listening_rebind) && !ctx.wants_keyboard_input() {
             sync_egui_keys_to_input(ctx, &mut host.input);
+            if listening_rebind && !host.mode.is_playing() {
+                host.enhanced_input.sync_from_legacy(&host.input);
+                host.enhanced_input.tick(1.0 / 60.0);
+                host.input.clear_edge_triggers();
+                host.enhanced_input.clear_edge_triggers();
+            }
         } else {
             host.input.clear_all();
         }
@@ -326,6 +347,8 @@ impl EditorShell {
             inspector_ui: &mut self.inspector_ui,
             timeline_ui: &mut self.timeline_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
+            input_panel_ui: &mut self.input_panel_ui,
+            debug_panel_ui: &mut self.debug_panel_ui,
             project_ui: &mut self.project_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
@@ -654,6 +677,8 @@ struct StudioTabViewer<'a> {
     inspector_ui: &'a mut InspectorUiState,
     timeline_ui: &'a mut TimelineUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
+    input_panel_ui: &'a mut InputPanelUiState,
+    debug_panel_ui: &'a mut DebugPanelUiState,
     project_ui: &'a mut ProjectUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
@@ -672,8 +697,10 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::StyleAndPalette => "Style & Palette".into(),
             EditorTab::WorldSettings => "World Settings".into(),
             EditorTab::ConsoleAndHistory => "Console & History".into(),
+            EditorTab::Profiler => "📊 Profiler".into(),
             EditorTab::Timeline => "Timeline".into(),
             EditorTab::AudioMixer => "🔊 Audio".into(),
+            EditorTab::InputDebugger => "🎮 Input".into(),
             EditorTab::ContentBrowser => "📁 Content".into(),
         }
     }
@@ -686,6 +713,9 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::StyleAndPalette => self.ui_style(ui),
             EditorTab::WorldSettings => self.ui_world_settings(ui),
             EditorTab::ConsoleAndHistory => self.ui_console(ui),
+            EditorTab::Profiler => {
+                draw_profiler_debug_panel(ui, self.host, self.debug_panel_ui);
+            }
             EditorTab::Timeline => self.ui_timeline(ui),
             EditorTab::AudioMixer => {
                 draw_audio_mixer_panel(
@@ -694,6 +724,9 @@ impl TabViewer for StudioTabViewer<'_> {
                     self.audio_mixer_ui,
                     &mut self.out.commands,
                 );
+            }
+            EditorTab::InputDebugger => {
+                draw_input_panel(ui, self.host, self.input_panel_ui);
             }
             EditorTab::ContentBrowser => {
                 draw_content_browser_panel(ui, self.host, self.project_ui);
@@ -1024,6 +1057,14 @@ impl StudioTabViewer<'_> {
             if previewing_game_cam { active_cam_id } else { None },
             preview_bones,
             &mut self.out.commands,
+        );
+        // Studio-only 3D Debug Draw overlay (2B: never drawn on claw-player or offline render PNGs)
+        self.gizmos.draw_debug_draw_queue(
+            ui,
+            resp.rect,
+            &eff_cam,
+            self.host.renderer.virtual_size(),
+            &self.host.debug_draw,
         );
 
         let splat_paint_res = if splat_paint_active {
@@ -2923,81 +2964,13 @@ transform: Transform {
     }
 
     fn ui_console(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.checkbox(&mut self.host.reloader.enabled, "Hot-Reload");
-            ui.label(&self.host.reloader.last_status);
-            ui.separator();
-            if ui
-                .button("🔄 Reload Scripts")
-                .on_hover_text("Hot-reload all Luau scripts under scripts/")
-                .clicked()
-            {
-                self.out
-                    .commands
-                    .push((EngineCommand::ScriptReload { module: None }, None));
-            }
-            ui.separator();
-            ui.add(egui::TextEdit::singleline(self.checkpoint_name).desired_width(110.0));
-            if ui.button("Save Checkpoint").clicked() {
-                self.out.commands.push((
-                    EngineCommand::Checkpoint {
-                        name: self.checkpoint_name.clone(),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("Rollback").clicked() {
-                self.out.commands.push((
-                    EngineCommand::Rollback {
-                        name: self.checkpoint_name.clone(),
-                    },
-                    None,
-                ));
-            }
-        });
-        ui.separator();
-
-        egui::ScrollArea::vertical()
-            .id_salt("console_history_scroll")
-            .stick_to_bottom(true)
-            .show(ui, |ui| {
-                for entry in self.host.bus.recent_log() {
-                    let (tag, color) = match entry.source {
-                        CommandSource::Ui => ("[User]", egui::Color32::from_rgb(100, 210, 255)),
-                        CommandSource::Rpc | CommandSource::Cli => {
-                            ("[Agent]", egui::Color32::from_rgb(255, 190, 80))
-                        }
-                        CommandSource::Replay => {
-                            ("[Replay]", egui::Color32::from_rgb(180, 140, 255))
-                        }
-                    };
-                    ui.horizontal(|ui| {
-                        ui.colored_label(color, tag);
-                        ui.label(format!("#{} {}", entry.id, entry.label));
-                    });
-                }
-                if !self.host.scripts.logs.is_empty() {
-                    ui.separator();
-                    for log in &self.host.scripts.logs {
-                        let (tag, color) = match log.level {
-                            ScriptLogLevel::Info => {
-                                ("[Luau]", egui::Color32::from_rgb(105, 230, 145))
-                            }
-                            ScriptLogLevel::Warn => {
-                                ("[Luau Warn]", egui::Color32::from_rgb(245, 200, 75))
-                            }
-                            ScriptLogLevel::Error => {
-                                ("[Luau Error]", egui::Color32::from_rgb(250, 95, 95))
-                            }
-                        };
-                        ui.horizontal(|ui| {
-                            ui.colored_label(color, tag);
-                            ui.weak(format!("[{}]", log.source));
-                            ui.label(&log.message);
-                        });
-                    }
-                }
-            });
+        draw_enhanced_console_panel(
+            ui,
+            self.host,
+            self.debug_panel_ui,
+            self.checkpoint_name,
+            &mut self.out.commands,
+        );
     }
 }
 

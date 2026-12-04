@@ -6,8 +6,8 @@ pub mod vfs;
 pub use manifest::{
     AudioCueRoute, ENGINE_VERSION_STR, GameplayConventions, InputActionMap,
     PROJECT_MANIFEST_FILENAME, PROJECT_MANIFEST_SCHEMA_VERSION, ProjectAudioConfig,
-    ProjectManifest, ProjectPaths, ProjectScriptConfig, RtpcBindingDef, ShippingConfig,
-    WindowConfig,
+    ProjectDebugConfig, ProjectManifest, ProjectPaths, ProjectScriptConfig, RtpcBindingDef,
+    ShippingConfig, WindowConfig,
 };
 pub use pak::{
     CLAWPAK_MAGIC, ClawPakArchive, ClawPakEntry, ClawPakIndex, ClawPakReport, normalize_rel_path,

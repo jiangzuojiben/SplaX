@@ -21,6 +21,12 @@ pub struct AbilityDef {
     /// Optional input key binding (e.g. `"1"`, `"2"`, `"3"`, `"Space"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_key: Option<String>,
+    /// Optional Enhanced Input Action binding (e.g. `"primary_fire"`, `"charge_attack"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_action: Option<String>,
+    /// Optional Enhanced Input TriggerEvent filter (`"Started"`, `"Ongoing"`, `"Triggered"`, `"Completed"`, `"Canceled"`; defaults to `"Triggered"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_trigger: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ability_tags: Vec<GameplayTag>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

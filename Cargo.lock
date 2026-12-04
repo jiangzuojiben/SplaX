@@ -705,11 +705,13 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-debug",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
+ "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
  "engine-render",
@@ -737,6 +739,7 @@ dependencies = [
 name = "claw-player"
 version = "0.2.0"
 dependencies = [
+ "engine-debug",
  "engine-gpu",
  "engine-runtime",
  "engine-vfs",
@@ -754,6 +757,7 @@ dependencies = [
  "egui-wgpu",
  "egui-winit",
  "engine-command",
+ "engine-debug",
  "engine-editor",
  "engine-gpu",
  "engine-runtime",
@@ -1198,10 +1202,12 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-core",
+ "engine-debug",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
+ "engine-input",
  "engine-pcg",
  "engine-samples",
  "engine-scene",
@@ -1225,6 +1231,19 @@ dependencies = [
  "glam",
  "schemars",
  "serde",
+]
+
+[[package]]
+name = "engine-debug"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "glam",
+ "log",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1267,11 +1286,13 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-debug",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
+ "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
  "engine-render",
@@ -1328,6 +1349,20 @@ dependencies = [
  "log",
  "pollster",
  "wgpu",
+]
+
+[[package]]
+name = "engine-input"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "glam",
+ "libloading",
+ "log",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1391,11 +1426,13 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-debug",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
  "engine-gpu",
+ "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
  "engine-render",
@@ -1455,6 +1492,7 @@ dependencies = [
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
+ "engine-input",
  "engine-pcg",
  "engine-splat",
  "engine-terrain",
@@ -1476,10 +1514,12 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-core",
+ "engine-debug",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
+ "engine-input",
  "engine-pcg",
  "engine-scene",
  "engine-splat",

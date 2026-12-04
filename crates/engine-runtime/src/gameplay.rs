@@ -243,6 +243,7 @@ pub(crate) fn step_play_gameplay_tick(
     pw: &mut GameWorld,
     scripts: &mut LuauRuntime,
     input: &InputState,
+    enhanced_input: &mut engine_input::EnhancedInputEngine,
     input_actions: &InputActionMap,
     conventions: &GameplayConventions,
     effective_cam: &OrbitCamera,
@@ -521,30 +522,77 @@ pub(crate) fn step_play_gameplay_tick(
             cc.runtime.scripted_jump = false;
             cc.runtime.scripted_sprint = false;
 
+            let player_idx = pw
+                .ecs
+                .get::<&engine_input::PlayerInputComp>(e)
+                .map(|pi| pi.player_index)
+                .unwrap_or(0);
+
             let (wish_move_xz, jump_pressed, mut jump_held, sprint) = match cc.control_mode {
                 CharacterControlMode::PlayerInput => {
+                    // 1. Prefer Enhanced Input analog 2D `move` + buffered `jump` + `sprint`
                     let mut fwd_in = 0.0f32;
                     let mut right_in = 0.0f32;
-                    if input_actions.is_any_active("move_forward", &input.pressed) {
-                        fwd_in += 1.0;
+                    let mut used_enhanced_move = false;
+                    if let Some(move_st) = enhanced_input.player(player_idx).action_state("move") {
+                        let mv = move_st.value.as_axis2d();
+                        if mv[0].hypot(mv[1]) > 1e-3 {
+                            right_in = mv[0];
+                            fwd_in = mv[1];
+                            used_enhanced_move = true;
+                        }
                     }
-                    if input_actions.is_any_active("move_back", &input.pressed) {
-                        fwd_in -= 1.0;
-                    }
-                    if input_actions.is_any_active("move_right", &input.pressed) {
-                        right_in += 1.0;
-                    }
-                    if input_actions.is_any_active("move_left", &input.pressed) {
-                        right_in -= 1.0;
+                    if !used_enhanced_move {
+                        if input_actions.is_any_active("move_forward", &input.pressed) {
+                            fwd_in += 1.0;
+                        }
+                        if input_actions.is_any_active("move_back", &input.pressed) {
+                            fwd_in -= 1.0;
+                        }
+                        if input_actions.is_any_active("move_right", &input.pressed) {
+                            right_in += 1.0;
+                        }
+                        if input_actions.is_any_active("move_left", &input.pressed) {
+                            right_in -= 1.0;
+                        }
                     }
                     let mut wx = cam_fwd[0] * fwd_in + cam_right[0] * right_in;
                     let mut wz = cam_fwd[1] * fwd_in + cam_right[1] * right_in;
-                    let mut jp =
-                        input_actions.is_any_active("jump", &input.just_pressed) || scripted_jump;
-                    let mut jh =
-                        input_actions.is_any_active("jump", &input.pressed) || scripted_jump;
-                    let mut sp =
-                        input_actions.is_any_active("sprint", &input.pressed) || scripted_sprint;
+
+                    // Jump: consume Enhanced Input buffer when grounded/coyote-ready, or immediate trigger
+                    let enh_jump_triggered = enhanced_input
+                        .player(player_idx)
+                        .action_state("jump")
+                        .map(|s| s.triggered || s.started)
+                        .unwrap_or(false);
+                    let enh_jump_buffered = if cc.runtime.grounded || cc.runtime.coyote_timer > 0.0 {
+                        enhanced_input
+                            .player_mut(player_idx)
+                            .consume_buffered_action("jump")
+                    } else {
+                        false
+                    };
+                    let enh_jump_held = enhanced_input
+                        .player(player_idx)
+                        .action_state("jump")
+                        .map(|s| s.value.as_bool())
+                        .unwrap_or(false);
+                    let enh_sprint = enhanced_input
+                        .player(player_idx)
+                        .action_state("sprint")
+                        .map(|s| s.triggered || s.value.as_bool())
+                        .unwrap_or(false);
+
+                    let mut jp = enh_jump_triggered
+                        || enh_jump_buffered
+                        || input_actions.is_any_active("jump", &input.just_pressed)
+                        || scripted_jump;
+                    let mut jh = enh_jump_held
+                        || input_actions.is_any_active("jump", &input.pressed)
+                        || scripted_jump;
+                    let mut sp = enh_sprint
+                        || input_actions.is_any_active("sprint", &input.pressed)
+                        || scripted_sprint;
 
                     if scripted_jump {
                         cc.runtime.scripted_jump_rising = true;

@@ -16,6 +16,14 @@ use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
 use engine_ui::UiCanvasComp;
+use engine_input::{
+    InputActionDef, InputConfigAsset, InputMappingContext, InputModifier, InputRebindOverrides,
+    InputReplayTrack, InputTrigger, PlayerInputComp,
+};
+use engine_debug::{
+    CVarEntry, CollapsedLogRecord, DebugPrimitive, LogAssertSpec, LogQuery, LogRecord, LogSummary,
+    ProfilerStats,
+};
 use engine_vfs::ProjectManifest;
 use engine_volume::VolumeComp;
 use schemars::schema_for;
@@ -45,6 +53,8 @@ pub const SCHEMA_TARGETS: &[&str] = &[
     "paint",
     "sprite",
     "volume",
+    "input",
+    "debug",
 ];
 
 /// Fallible machine-readable JSON Schema dumper (returns `Err` on unknown target so CLI exits with code 2).
@@ -105,6 +115,26 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
             "volume_comp": schema_for!(VolumeComp),
             "volume_settings": schema_for!(VolumeSettings),
             "volumetric_fog": schema_for!(VolumetricFogSettings),
+        }),
+        "input" | "enhanced_input" => serde_json::json!({
+            "input_config_asset": schema_for!(InputConfigAsset),
+            "input_action_def": schema_for!(InputActionDef),
+            "input_mapping_context": schema_for!(InputMappingContext),
+            "input_modifier": schema_for!(InputModifier),
+            "input_trigger": schema_for!(InputTrigger),
+            "player_input_comp": schema_for!(PlayerInputComp),
+            "input_rebind_overrides": schema_for!(InputRebindOverrides),
+            "input_replay_track": schema_for!(InputReplayTrack),
+        }),
+        "debug" | "log" | "profiler" => serde_json::json!({
+            "log_record": schema_for!(LogRecord),
+            "collapsed_log_record": schema_for!(CollapsedLogRecord),
+            "log_query": schema_for!(LogQuery),
+            "log_summary": schema_for!(LogSummary),
+            "log_assert_spec": schema_for!(LogAssertSpec),
+            "cvar_entry": schema_for!(CVarEntry),
+            "debug_primitive": schema_for!(DebugPrimitive),
+            "profiler_stats": schema_for!(ProfilerStats),
         }),
         "all" => serde_json::json!({
             "commands": schema_for!(EngineCommand),

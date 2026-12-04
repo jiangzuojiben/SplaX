@@ -28,6 +28,64 @@ use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+/// Per-player read-only snapshot of Enhanced Input states pushed into `LuauRuntime` each tick.
+#[derive(Clone, Debug, Default)]
+pub struct PlayerInputSnapshot {
+    pub player_index: u8,
+    pub active_scheme: String,
+    pub active_contexts: Vec<engine_input::ActiveContextEntry>,
+    pub actions: BTreeMap<String, engine_input::ActionRuntimeState>,
+    pub prompts: HashMap<String, String>,
+}
+
+/// Complete tick snapshot of `EnhancedInputEngine` exposed to Luau `ctx.input.*`, `on_action`, and GAS.
+#[derive(Clone, Debug, Default)]
+pub struct EnhancedInputSnapshot {
+    pub players: Vec<PlayerInputSnapshot>,
+    pub frame_events: Vec<engine_input::ActionEvent>,
+    pub rebind_state: engine_input::RebindListenState,
+}
+
+impl EnhancedInputSnapshot {
+    pub fn from_engine(eng: &engine_input::EnhancedInputEngine) -> Self {
+        let players = eng
+            .players
+            .iter()
+            .map(|p| {
+                let mut prompts = HashMap::new();
+                for act in eng.asset.actions.keys() {
+                    prompts.insert(act.clone(), p.binding_display(&eng.asset, act));
+                }
+                PlayerInputSnapshot {
+                    player_index: p.player_index,
+                    active_scheme: p.active_scheme.clone(),
+                    active_contexts: p.active_contexts.clone(),
+                    actions: p.actions.clone(),
+                    prompts,
+                }
+            })
+            .collect();
+        Self {
+            players,
+            frame_events: eng.frame_events.clone(),
+            rebind_state: eng.rebind_state.clone(),
+        }
+    }
+
+    pub fn player(&self, idx: u8) -> Option<&PlayerInputSnapshot> {
+        self.players.get(idx as usize).or_else(|| self.players.first())
+    }
+
+    pub fn player_mut(&mut self, idx: u8) -> Option<&mut PlayerInputSnapshot> {
+        let len = self.players.len();
+        if len == 0 {
+            return None;
+        }
+        let i = (idx as usize).min(len - 1);
+        Some(&mut self.players[i])
+    }
+}
+
 /// Per-step read/write bridge stored temporarily in `Lua::app_data` during Luau callbacks & coroutine resumes.
 /// Keeps `ctx` 100% safe across multi-frame `coroutine.yield()` boundaries with zero `unsafe` and zero dangling borrows.
 pub struct FrameBridge {
@@ -66,6 +124,10 @@ pub struct FrameBridge {
     pub mouse_pressed: [bool; 3],
     pub mouse_just_pressed: [bool; 3],
     pub input_actions: engine_vfs::InputActionMap,
+    pub enhanced_input: EnhancedInputSnapshot,
+    pub cvar_snapshot: HashMap<String, String>,
+    pub profiler_stats: engine_debug::ProfilerStats,
+    pub active_profile_scopes: Vec<(String, std::time::Instant)>,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_fov_deg: f32,
@@ -257,6 +319,10 @@ impl FrameBridge {
             mouse_pressed: [false; 3],
             mouse_just_pressed: [false; 3],
             input_actions: engine_vfs::InputActionMap::default(),
+            enhanced_input: EnhancedInputSnapshot::default(),
+            cvar_snapshot: HashMap::new(),
+            profiler_stats: engine_debug::ProfilerStats::default(),
+            active_profile_scopes: Vec::new(),
             camera_eye: [0.0, 2.0, 6.0],
             camera_target: [0.0, 0.0, 0.0],
             camera_fov_deg: 45.0,

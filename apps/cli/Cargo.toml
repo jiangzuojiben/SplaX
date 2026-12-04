@@ -21,6 +21,8 @@ engine-destruct.workspace = true
 engine-gameplay.workspace = true
 engine-audio = { workspace = true, features = ["waapi"] }
 engine-ui.workspace = true
+engine-input.workspace = true
+engine-debug.workspace = true
 engine-ecs.workspace = true
 engine-scene.workspace = true
 engine-samples.workspace = true

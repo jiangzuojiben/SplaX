@@ -113,6 +113,7 @@ impl PlayerState {
             project,
             args.explicit_scene.as_deref(),
         );
+        host.enable_project_log_file("player");
         host.preview_game_camera = !free_orbit_camera;
         host.adopt_primary_camera();
         host.enter_play();
@@ -308,6 +309,12 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
                             st.host.input.release_key("mouse_middle");
                         }
                     }
+                    MouseButton::Back => {
+                        st.host.enhanced_input.raw.set_mouse_button(3, p);
+                    }
+                    MouseButton::Forward => {
+                        st.host.enhanced_input.raw.set_mouse_button(4, p);
+                    }
                     _ => {}
                 }
             }
@@ -393,7 +400,11 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
 }
 
 fn main() {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
+    let _ = engine_debug::init_global_logger(
+        engine_debug::LogLevel::Info,
+        true,
+        engine_debug::LogLevel::Info,
+    );
     let args = PlayerLaunchArgs::parse();
     let project = ProjectContext::discover(
         args.explicit_project_or_pak
@@ -460,12 +471,55 @@ fn physical_key_name(pk: PhysicalKey) -> Option<&'static str> {
         KeyCode::Enter => "enter",
         KeyCode::Escape => "escape",
         KeyCode::Tab => "tab",
-        KeyCode::ShiftLeft | KeyCode::ShiftRight => "shift",
-        KeyCode::ControlLeft | KeyCode::ControlRight => "ctrl",
+        KeyCode::Backspace => "backspace",
+        KeyCode::ShiftLeft => "shift",
+        KeyCode::ShiftRight => "shiftright",
+        KeyCode::ControlLeft => "ctrl",
+        KeyCode::ControlRight => "ctrlright",
+        KeyCode::AltLeft => "alt",
+        KeyCode::AltRight => "altright",
+        KeyCode::F1 => "f1",
+        KeyCode::F2 => "f2",
+        KeyCode::F3 => "f3",
+        KeyCode::F4 => "f4",
+        KeyCode::F5 => "f5",
+        KeyCode::F6 => "f6",
+        KeyCode::F7 => "f7",
+        KeyCode::F8 => "f8",
+        KeyCode::F9 => "f9",
+        KeyCode::F10 => "f10",
+        KeyCode::F11 => "f11",
+        KeyCode::F12 => "f12",
         KeyCode::ArrowUp => "up",
         KeyCode::ArrowDown => "down",
         KeyCode::ArrowLeft => "left",
         KeyCode::ArrowRight => "right",
+        KeyCode::Home => "home",
+        KeyCode::End => "end",
+        KeyCode::PageUp => "pageup",
+        KeyCode::PageDown => "pagedown",
+        KeyCode::Insert => "insert",
+        KeyCode::Delete => "delete",
+        KeyCode::Minus => "minus",
+        KeyCode::Equal => "equal",
+        KeyCode::BracketLeft => "bracketleft",
+        KeyCode::BracketRight => "bracketright",
+        KeyCode::Semicolon => "semicolon",
+        KeyCode::Quote => "quote",
+        KeyCode::Backquote => "backquote",
+        KeyCode::Comma => "comma",
+        KeyCode::Period => "period",
+        KeyCode::Slash => "slash",
+        KeyCode::Numpad0 => "num0",
+        KeyCode::Numpad1 => "num1",
+        KeyCode::Numpad2 => "num2",
+        KeyCode::Numpad3 => "num3",
+        KeyCode::Numpad4 => "num4",
+        KeyCode::Numpad5 => "num5",
+        KeyCode::Numpad6 => "num6",
+        KeyCode::Numpad7 => "num7",
+        KeyCode::Numpad8 => "num8",
+        KeyCode::Numpad9 => "num9",
         _ => return None,
     })
 }

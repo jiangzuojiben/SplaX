@@ -153,6 +153,16 @@ pub struct EngineHost {
     pub audio: AudioEngine,
     /// Normalized keyboard input state fed by Studio/Player and exposed to Luau & GAS input bindings.
     pub input: InputState,
+    /// Unreal/Unity-inspired Enhanced Input engine (IMCs, Modifiers, Triggers, XInput Gamepads, Rebinding, Replay).
+    pub enhanced_input: engine_input::EnhancedInputEngine,
+    /// Typed Console Variables (`r.*`, `log.*`, `debug.*`, `time.scale`, `sim.*`) with shipping cheat gate.
+    pub debug_cvars: engine_debug::CVarRegistry,
+    /// Immediate & TTL 3D Debug Draw queue (rendered inside Studio viewport per 2B).
+    pub debug_draw: engine_debug::DebugDrawQueue,
+    /// 240-frame rolling per-stage CPU/Schedule profiler with Perfetto / Chrome Trace export.
+    pub profiler: engine_debug::FrameProfiler,
+    pub frame_counter: u64,
+    next_rpc_corr_id: u64,
     /// Explicit 8-stage frame & reconciliation scheduler.
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
@@ -210,6 +220,103 @@ pub struct EngineHost {
     saved_edit_settings: Option<RenderSettings>,
     saved_edit_camera: Option<OrbitCamera>,
     last_viewport_size: (u32, u32),
+}
+
+fn load_project_input_engine(project: &ProjectContext) -> engine_input::EnhancedInputEngine {
+    let asset = project
+        .manifest
+        .input_asset
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .and_then(|uri| match project.vfs.read_res_string(uri) {
+            Ok(text) => match engine_input::InputConfigAsset::from_ron_or_json(&text) {
+                Ok(a) => {
+                    let errs = a.validate();
+                    if !errs.is_empty() {
+                        log::warn!(
+                            "EnhancedInput asset '{uri}' has validation warnings: {}",
+                            errs.join("; ")
+                        );
+                    }
+                    Some(a)
+                }
+                Err(e) => {
+                    log::warn!("Failed to parse EnhancedInput asset '{uri}': {e}");
+                    None
+                }
+            },
+            Err(e) => {
+                log::warn!("Could not read EnhancedInput asset '{uri}': {e}");
+                None
+            }
+        })
+        .unwrap_or_else(|| {
+            engine_input::InputConfigAsset::from_legacy_action_map(
+                &project.manifest.input_actions.actions,
+            )
+        });
+
+    let mut eng = engine_input::EnhancedInputEngine::new(asset);
+    for p_idx in 0..engine_input::MAX_LOCAL_PLAYERS as u8 {
+        let key = if p_idx == 0 {
+            "input_overrides.ron".to_string()
+        } else {
+            format!("input_overrides_p{p_idx}.ron")
+        };
+        if let Ok(bytes) = project.vfs.read_user_bytes(&key) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                if let Ok(ov) = engine_input::InputRebindOverrides::from_ron_or_json(&text) {
+                    eng.player_mut(p_idx).overrides = ov;
+                }
+            }
+        }
+    }
+    eng
+}
+
+fn parse_debug_view_token(s: &str) -> Option<engine_core::render_settings::DebugView> {
+    use engine_core::render_settings::DebugView;
+    Some(match s.trim().to_ascii_lowercase().as_str() {
+        "final" => DebugView::Final,
+        "raw" | "raw_splats" => DebugView::RawSplats,
+        "normals" => DebugView::Normals,
+        "depth" => DebugView::Depth,
+        "kind" | "kind_id" => DebugView::KindId,
+        "mpm_vel" | "mpm_velocity" => DebugView::MpmVelocity,
+        "mpm_stress" => DebugView::MpmStress,
+        "shadows" => DebugView::Shadows,
+        "ao" => DebugView::Ao,
+        "gi" | "indirect_gi" => DebugView::IndirectGi,
+        "reflections" => DebugView::Reflections,
+        "volume_segments" => DebugView::VolumeSegments,
+        "volume_shadows" => DebugView::VolumeShadows,
+        "volume_groups" => DebugView::VolumeAdaptiveGroups,
+        "volume_density" => DebugView::VolumeDensity,
+        "vol_splat_transmittance" => DebugView::VolSplatTransmittance,
+        "vol_splat_overdraw" => DebugView::VolSplatOverdraw,
+        _ => return None,
+    })
+}
+
+fn load_project_debug_cvars(project: &ProjectContext) -> engine_debug::CVarRegistry {
+    let mut reg = engine_debug::CVarRegistry::with_builtin_engine_cvars();
+    reg.shipping_mode = project.vfs.is_shipping();
+    reg.allow_cheats_in_shipping = project.manifest.debug.allow_cheats_in_shipping;
+    if let Some(lvl) = engine_debug::LogLevel::parse(&project.manifest.debug.log_level) {
+        let _ = reg.set("log.level", engine_debug::CVarValue::String(lvl.as_str().into()));
+        engine_debug::global_log_hub().set_min_level(lvl);
+    }
+    let _ = reg.set(
+        "log.file_enabled",
+        engine_debug::CVarValue::Bool(project.manifest.debug.log_to_file),
+    );
+    if let Ok(bytes) = project.vfs.read_user_bytes("debug_cvars.ron") {
+        if let Ok(text) = String::from_utf8(bytes) {
+            let _ = reg.load_archive_ron(&text);
+        }
+    }
+    reg.drain_dirty();
+    reg
 }
 
 impl EngineHost {
@@ -405,6 +512,8 @@ impl EngineHost {
             native_plugins.scan_and_load(root, &project.manifest.paths.plugins);
         }
 
+        let enhanced_input = load_project_input_engine(&project);
+        let debug_cvars = load_project_debug_cvars(&project);
         let mut host = Self {
             project,
             plugins,
@@ -427,6 +536,12 @@ impl EngineHost {
             scripts,
             audio,
             input: InputState::new(),
+            enhanced_input,
+            debug_cvars,
+            debug_draw: engine_debug::DebugDrawQueue::default(),
+            profiler: engine_debug::FrameProfiler::default(),
+            frame_counter: 0,
+            next_rpc_corr_id: 1,
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
             entity_to_material: HashMap::new(),
@@ -540,6 +655,8 @@ impl EngineHost {
             self.native_plugins
                 .scan_and_load(root, &project.manifest.paths.plugins);
         }
+        self.enhanced_input = load_project_input_engine(&project);
+        self.debug_cvars = load_project_debug_cvars(&project);
         self.project = project;
     }
 
@@ -1524,9 +1641,12 @@ impl EngineHost {
         self.script_playing_id_map.clear();
         self.audio.reset_play_session();
         sync_audio_bank_for_play(&mut pw, &mut self.audio);
+        self.enhanced_input.reset_play_state();
+        self.sync_player_input_components_for_play(&pw);
         self.play_world = Some(pw);
         self.scripts.reset_for_play();
         self.input.clear_all();
+        self.enhanced_input.raw.clear_all();
         self.play_world_visuals_dirty = had_edit_preview;
         self.play_world_structure_dirty = false;
         self.edit_anim_preview_active = false;
@@ -1577,6 +1697,12 @@ impl EngineHost {
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
         self.input.clear_all();
+        self.enhanced_input.raw.clear_all();
+        self.enhanced_input.reset_play_state();
+        self.debug_draw.clear();
+        let _ = self
+            .debug_cvars
+            .set("time.scale", engine_debug::CVarValue::Float(1.0));
         self.pending_clicked_ui_nodes.clear();
         self.camera_shake = None;
         if let Some(rs) = self.saved_edit_settings.take() {
@@ -1990,9 +2116,14 @@ impl EngineHost {
         viewport_h: u32,
     ) -> u32 {
         let dt = dt.clamp(0.0001, 0.1);
+        self.frame_counter = self.frame_counter.saturating_add(1);
+        engine_debug::global_log_hub().set_frame_context(self.frame_counter, self.clock.sim_time);
+        self.sync_debug_cvars();
+        self.profiler.begin_frame(self.frame_counter);
         let inst_fps = 1.0 / dt;
         self.fps_smooth = self.fps_smooth * 0.9 + inst_fps * 0.1;
         self.frame_ms = 1000.0 / self.fps_smooth.max(1.0);
+        self.debug_draw.tick(dt);
 
         if self.state.camera.auto_turntable {
             self.state.camera.yaw += dt * self.state.camera.turntable_speed;
@@ -2038,7 +2169,8 @@ impl EngineHost {
                 (0, self.clock.fixed_dt)
             }
             EngineMode::Play { paused: false } => {
-                let n = self.clock.accumulate(dt);
+                let time_scale = self.debug_cvars.get_f32("time.scale", 1.0).clamp(0.05, 4.0);
+                let n = self.clock.accumulate(dt * time_scale);
                 self.elapsed_anim = self.clock.sim_time * self.state.settings.anim_speed;
                 (n, self.clock.fixed_dt)
             }
@@ -2120,7 +2252,12 @@ impl EngineHost {
                 }
                 sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                 self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
+                let t_in = std::time::Instant::now();
+                self.advance_enhanced_input_tick(tick_dt);
+                self.profiler
+                    .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
                 self.push_script_runtime_snapshot(&eff_cam);
+                let t_sc = std::time::Instant::now();
                 let out = self.scripts.step_tick(
                     &mut pw,
                     tick_dt,
@@ -2128,13 +2265,25 @@ impl EngineHost {
                     &self.input.pressed,
                     &self.input.just_pressed,
                 );
+                self.profiler
+                    .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
                 merged_out.extend_from(out);
+                if !merged_out.input_actions.is_empty() {
+                    let iacts = std::mem::take(&mut merged_out.input_actions);
+                    self.apply_script_input_actions(&iacts);
+                }
+                if !merged_out.debug_actions.is_empty() {
+                    let dacts = std::mem::take(&mut merged_out.debug_actions);
+                    self.apply_script_debug_actions(&dacts);
+                }
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
+                let t_gp = std::time::Instant::now();
                 step_play_gameplay_tick(
                     &mut pw,
                     &mut self.scripts,
                     &self.input,
+                    &mut self.enhanced_input,
                     &self.project.manifest.input_actions,
                     &self.project.manifest.conventions,
                     &eff_cam,
@@ -2143,6 +2292,8 @@ impl EngineHost {
                     step_time,
                     &mut merged_out,
                 );
+                self.profiler
+                    .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                 engine_ecs::plugin::NativeExtensionHost::tick_all(
                     &mut self.native_plugins,
                     tick_dt,
@@ -2181,6 +2332,7 @@ impl EngineHost {
 
                 // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
                 self.input.clear_edge_triggers();
+                self.enhanced_input.clear_edge_triggers();
             }
             self.play_world = Some(pw);
         }
@@ -2334,6 +2486,12 @@ impl EngineHost {
     fn push_script_runtime_snapshot(&mut self, eff_cam: &OrbitCamera) {
         let clicked = std::mem::take(&mut self.pending_clicked_ui_nodes);
         let (vw, vh) = self.last_viewport_size;
+        let cvar_snapshot: HashMap<String, String> = self
+            .debug_cvars
+            .list(None)
+            .into_iter()
+            .map(|e| (e.name, e.value.as_string()))
+            .collect();
         self.scripts
             .set_runtime_snapshot(engine_script::ScriptRuntimeSnapshot {
                 keys_just_released: self.input.just_released.clone(),
@@ -2343,6 +2501,11 @@ impl EngineHost {
                 mouse_pressed: self.input.mouse_pressed,
                 mouse_just_pressed: self.input.mouse_just_pressed,
                 input_actions: self.project.manifest.input_actions.clone(),
+                enhanced_input: engine_script::EnhancedInputSnapshot::from_engine(
+                    &self.enhanced_input,
+                ),
+                cvar_snapshot,
+                profiler_stats: self.profiler.stats(),
                 camera_eye: eff_cam.eye_position().to_array(),
                 camera_target: eff_cam.target.to_array(),
                 camera_fov_deg: eff_cam.fov_y_deg,
@@ -2350,6 +2513,339 @@ impl EngineHost {
                 clicked_ui_nodes: clicked,
                 current_scene_uri: self.current_scene_uri.clone(),
             });
+    }
+
+    fn sync_player_input_components_for_play(&mut self, pw: &GameWorld) {
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = pw.hecs_entity(id) else {
+                continue;
+            };
+            let Ok(pi) = pw.ecs.get::<&engine_input::PlayerInputComp>(e) else {
+                continue;
+            };
+            if !pi.auto_possess {
+                continue;
+            }
+            let p = self.enhanced_input.player_mut(pi.player_index);
+            if let Some(slot) = pi.paired_gamepad_slot {
+                p.paired_gamepad = (slot as usize).min(engine_input::MAX_GAMEPADS - 1);
+            }
+            if !pi.default_contexts.is_empty() {
+                p.clear_contexts();
+                for c in &pi.default_contexts {
+                    p.add_context(c.context.clone(), c.priority);
+                }
+            }
+        }
+    }
+
+    fn advance_enhanced_input_tick(&mut self, tick_dt: f32) {
+        let playing_replay = self.enhanced_input.replay.is_playing();
+        if !playing_replay {
+            self.enhanced_input.sync_from_legacy(&self.input);
+        }
+        self.enhanced_input.tick(tick_dt);
+        // Mirror replayed keys & mouse back into `self.input` so legacy `ctx.input.is_pressed` & UI clicks replay deterministically!
+        if playing_replay {
+            self.input.pressed.clear();
+            self.input.just_pressed.clear();
+            self.input.just_released.clear();
+            for &kc in &self.enhanced_input.raw.keys_down {
+                self.input.pressed.insert(kc.legacy_token().to_string());
+            }
+            for &kc in &self.enhanced_input.raw.keys_just_pressed {
+                self.input.just_pressed.insert(kc.legacy_token().to_string());
+            }
+            for &kc in &self.enhanced_input.raw.keys_just_released {
+                self.input.just_released.insert(kc.legacy_token().to_string());
+            }
+            for i in 0..3 {
+                self.input.mouse_pressed[i] = self.enhanced_input.raw.mouse_buttons[i];
+                self.input.mouse_just_pressed[i] = self.enhanced_input.raw.mouse_just_pressed[i];
+                self.input.mouse_just_released[i] = self.enhanced_input.raw.mouse_just_released[i];
+            }
+            self.input.mouse_pos = self.enhanced_input.raw.mouse_pos;
+            self.input.mouse_delta = self.enhanced_input.raw.mouse_delta;
+            self.input.mouse_wheel = self.enhanced_input.raw.mouse_wheel;
+        }
+    }
+
+    pub fn apply_script_input_actions(
+        &mut self,
+        actions: &[engine_script::ScriptInputAction],
+    ) {
+        use engine_script::ScriptInputAction;
+        for act in actions {
+            match act {
+                ScriptInputAction::AddContext {
+                    player_index,
+                    context,
+                    priority,
+                } => {
+                    self.enhanced_input
+                        .player_mut(*player_index)
+                        .add_context(context.clone(), *priority);
+                }
+                ScriptInputAction::RemoveContext {
+                    player_index,
+                    context,
+                } => {
+                    self.enhanced_input
+                        .player_mut(*player_index)
+                        .remove_context(context);
+                }
+                ScriptInputAction::ClearContexts { player_index } => {
+                    self.enhanced_input.player_mut(*player_index).clear_contexts();
+                }
+                ScriptInputAction::ConsumeBuffered {
+                    player_index,
+                    action,
+                } => {
+                    self.enhanced_input
+                        .player_mut(*player_index)
+                        .consume_buffered_action(action);
+                }
+                ScriptInputAction::BeginRebind {
+                    player_index,
+                    context,
+                    action,
+                    mapping_index,
+                    timeout_sec,
+                } => {
+                    self.enhanced_input.begin_rebind(
+                        *player_index,
+                        context.clone(),
+                        action.clone(),
+                        *mapping_index,
+                        *timeout_sec,
+                    );
+                }
+                ScriptInputAction::CancelRebind => {
+                    self.enhanced_input.cancel_rebind();
+                }
+                ScriptInputAction::SaveOverrides { player_index } => {
+                    if let Ok(text) = self
+                        .enhanced_input
+                        .player(*player_index)
+                        .overrides
+                        .to_ron_pretty()
+                    {
+                        let key = if *player_index == 0 {
+                            "input_overrides.ron".to_string()
+                        } else {
+                            format!("input_overrides_p{player_index}.ron")
+                        };
+                        let _ = self.project.vfs.write_user_bytes(&key, text.as_bytes());
+                    }
+                }
+                ScriptInputAction::ResetOverrides { player_index } => {
+                    self.enhanced_input
+                        .player_mut(*player_index)
+                        .overrides
+                        .clear();
+                    let key = if *player_index == 0 {
+                        "input_overrides.ron".to_string()
+                    } else {
+                        format!("input_overrides_p{player_index}.ron")
+                    };
+                    if let Ok(text) = self
+                        .enhanced_input
+                        .player(*player_index)
+                        .overrides
+                        .to_ron_pretty()
+                    {
+                        let _ = self.project.vfs.write_user_bytes(&key, text.as_bytes());
+                    }
+                }
+                ScriptInputAction::PlayRumble {
+                    player_index,
+                    low_freq,
+                    high_freq,
+                    duration_sec,
+                } => {
+                    self.enhanced_input.play_rumble(
+                        *player_index,
+                        *low_freq,
+                        *high_freq,
+                        *duration_sec,
+                    );
+                }
+                ScriptInputAction::StopRumble { player_index } => {
+                    self.enhanced_input.stop_rumble(*player_index);
+                }
+            }
+        }
+    }
+
+    /// Enable rotating JSONL log file under `user://logs/codeclaw.jsonl` (called by Studio & Player per A1).
+    pub fn enable_project_log_file(&self, role: &str) {
+        if !self.project.manifest.debug.log_to_file {
+            return;
+        }
+        let log_path = self.project.vfs.user_data_root().join("logs").join("codeclaw.jsonl");
+        let max_bytes = (self.project.manifest.debug.max_log_file_mb.max(1) as u64) * 1024 * 1024;
+        let meta = serde_json::json!({
+            "role": role,
+            "pid": std::process::id(),
+            "project": self.project.manifest.name,
+            "scene": self.state.world.meta.name,
+            "shipping": self.project.vfs.is_shipping(),
+        });
+        if let Err(e) = engine_debug::global_log_hub().enable_file_sink(
+            log_path,
+            max_bytes,
+            engine_debug::DEFAULT_ROTATE_KEEP_FILES,
+            Some(meta),
+        ) {
+            log::warn!("Could not open rotating log file: {e}");
+        }
+    }
+
+    /// Synchronize dirty CVar changes (`log.*`, `r.*`, `debug.*`, `prof.*`, `sim.pause`) into live subsystems.
+    pub fn sync_debug_cvars(&mut self) {
+        let dirty = self.debug_cvars.drain_dirty();
+        for name in dirty {
+            match name.as_str() {
+                "log.level" => {
+                    if let Some(s) = self.debug_cvars.get_string("log.level") {
+                        if let Some(lvl) = engine_debug::LogLevel::parse(&s) {
+                            engine_debug::global_log_hub().set_min_level(lvl);
+                        }
+                    }
+                }
+                "log.file_enabled" => {
+                    if self.debug_cvars.get_bool("log.file_enabled", true) {
+                        self.enable_project_log_file("runtime");
+                    } else {
+                        engine_debug::global_log_hub().disable_file_sink();
+                    }
+                }
+                "r.debug_view" => {
+                    if let Some(s) = self.debug_cvars.get_string("r.debug_view") {
+                        if let Some(dv) = parse_debug_view_token(&s) {
+                            self.state.settings.debug_view = dv;
+                        }
+                    }
+                }
+                "r.pixel_scale" => {
+                    let sc = self.debug_cvars.get_i64("r.pixel_scale", 2).clamp(1, 6) as u32;
+                    self.state.settings.pixel_scale = sc;
+                }
+                "r.style_preset" => {
+                    if let Some(s) = self.debug_cvars.get_string("r.style_preset") {
+                        match s.trim().to_ascii_lowercase().as_str() {
+                            "stylized" | "stylized_pbr_pixel" => {
+                                self.state.settings.apply_stylized_pbr_pixel_preset();
+                            }
+                            "hd2d" | "hd2d_pbr" => {
+                                self.state.settings.apply_hd2d_pbr_preset();
+                            }
+                            "true_color" | "true_color_pbr" => {
+                                self.state.settings.apply_true_color_pbr_preset();
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                "debug.draw" => {
+                    self.debug_draw.enabled = self.debug_cvars.get_bool("debug.draw", true);
+                }
+                "prof.enabled" => {
+                    self.profiler.enabled = self.debug_cvars.get_bool("prof.enabled", true);
+                }
+                "sim.pause" => {
+                    let want_pause = self.debug_cvars.get_bool("sim.pause", false);
+                    if self.mode.is_playing() {
+                        self.mode = EngineMode::Play { paused: want_pause };
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    pub fn apply_script_debug_actions(&mut self, actions: &[engine_script::ScriptDebugAction]) {
+        use engine_script::ScriptDebugAction;
+        for act in actions {
+            match act {
+                ScriptDebugAction::Draw {
+                    primitive,
+                    color,
+                    category,
+                    duration_sec,
+                    thickness,
+                } => {
+                    self.debug_draw
+                        .push(primitive.clone(), *color, *category, *duration_sec, *thickness);
+                }
+                ScriptDebugAction::ClearDraw => {
+                    self.debug_draw.clear();
+                }
+                ScriptDebugAction::CVarSet { name, value } => {
+                    if let Err(e) = self.debug_cvars.set_from_str(name, value) {
+                        log::warn!("Luau cvar_set('{name}') rejected: {e}");
+                    }
+                    self.sync_debug_cvars();
+                }
+                ScriptDebugAction::ConsoleExec { line } => {
+                    let res = self.debug_cvars.execute_line(line);
+                    if !res.ok {
+                        log::warn!("Luau debug.exec('{line}'): {}", res.output);
+                    }
+                    self.sync_debug_cvars();
+                }
+                ScriptDebugAction::ProfileScope { name, duration_us } => {
+                    self.profiler
+                        .record_scope_us(name.clone(), "luau", *duration_us);
+                }
+            }
+        }
+    }
+
+    /// Build a compact, token-efficient unified diagnostic JSON bundle for Coding Agents (`claw debug bundle`).
+    pub fn build_debug_bundle_json(
+        &self,
+        since_seq: Option<u64>,
+        since_mark: Option<&str>,
+    ) -> serde_json::Value {
+        let log_summary = engine_debug::global_log_hub().summary(since_seq, since_mark, 10);
+        let prof_stats = self.profiler.stats();
+        let rg = self.renderer.last_graph_stats();
+        let active_cvars: serde_json::Map<String, serde_json::Value> = self
+            .debug_cvars
+            .list(None)
+            .into_iter()
+            .map(|e| (e.name, serde_json::json!(e.value)))
+            .collect();
+        serde_json::json!({
+            "project": self.project.manifest.name,
+            "scene": self.state.world.meta.name,
+            "mode": self.mode.label(),
+            "shipping": self.project.vfs.is_shipping(),
+            "frame": self.frame_counter,
+            "sim_time": self.clock.sim_time,
+            "fps_smooth": self.fps_smooth,
+            "world": {
+                "entity_count": self.active_world().entity_count(),
+                "splat_count": self.pool.splat_count,
+                "mpm_particles": self.mpm.particle_count(),
+                "debug_draw_primitives": self.debug_draw.len(),
+            },
+            "render_graph": {
+                "passes_total": rg.total_passes,
+                "passes_live": rg.live_passes,
+                "passes_culled": rg.culled_passes,
+                "live_transient_textures": rg.live_transient_textures,
+                "live_transient_buffers": rg.live_transient_buffers,
+            },
+            "profiler": prof_stats,
+            "log_summary": log_summary,
+            "cvars": active_cvars,
+            "log_file": engine_debug::global_log_hub().file_sink_path().map(|p| p.display().to_string()),
+        })
     }
 
     fn apply_script_camera_actions(&mut self, actions: &[engine_script::ScriptCameraAction]) {
@@ -2542,6 +3038,9 @@ impl EngineHost {
             self.input.mouse_pressed[0],
             true,
         );
+        if !batch.clicked_events.is_empty() {
+            self.enhanced_input.ui_consumed_pointer = true;
+        }
         for ev in &batch.clicked_events {
             if !self.pending_clicked_ui_nodes.contains(&ev.node_id) {
                 self.pending_clicked_ui_nodes.push(ev.node_id.clone());
@@ -5570,7 +6069,7 @@ impl EngineHost {
         }
     }
 
-    pub(crate) fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+    pub fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if !self.state.dirty.is_empty()
             || !self.state.pending_runtime_hooks.is_empty()
             || self.pending_mpm_rest_instance_restore
@@ -5629,7 +6128,12 @@ impl EngineHost {
                         sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                         let mut out = ScriptStepOutput::default();
                         self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut out);
+                        let t_in = std::time::Instant::now();
+                        self.advance_enhanced_input_tick(tick_dt);
+                        self.profiler
+                            .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
                         self.push_script_runtime_snapshot(&eff_cam);
+                        let t_sc = std::time::Instant::now();
                         let tick_out = self.scripts.step_tick(
                             &mut pw,
                             tick_dt,
@@ -5637,11 +6141,23 @@ impl EngineHost {
                             &self.input.pressed,
                             &self.input.just_pressed,
                         );
+                        self.profiler
+                            .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
                         out.extend_from(tick_out);
+                        if !out.input_actions.is_empty() {
+                            let iacts = std::mem::take(&mut out.input_actions);
+                            self.apply_script_input_actions(&iacts);
+                        }
+                        if !out.debug_actions.is_empty() {
+                            let dacts = std::mem::take(&mut out.debug_actions);
+                            self.apply_script_debug_actions(&dacts);
+                        }
+                        let t_gp = std::time::Instant::now();
                         step_play_gameplay_tick(
                             &mut pw,
                             &mut self.scripts,
                             &self.input,
+                            &mut self.enhanced_input,
                             &self.project.manifest.input_actions,
                             &self.project.manifest.conventions,
                             &eff_cam,
@@ -5650,6 +6166,8 @@ impl EngineHost {
                             step_time,
                             &mut out,
                         );
+                        self.profiler
+                            .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
                         engine_ecs::plugin::NativeExtensionHost::tick_all(
                             &mut self.native_plugins,
                             tick_dt,
@@ -5684,6 +6202,7 @@ impl EngineHost {
                         }
                         step_play_audio_tick(&mut pw, &mut self.audio, &eff_cam, tick_dt);
                         self.input.clear_edge_triggers();
+                        self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
                         self.apply_play_world_script_output(device, queue, &out);
                         any_script = true;
@@ -6005,9 +6524,13 @@ impl EngineHost {
         encoder: &mut wgpu::CommandEncoder,
         output_view: &wgpu::TextureView,
     ) {
+        let t_r = std::time::Instant::now();
         let mut sched = std::mem::take(&mut self.schedule);
         sched.run_gpu_frame_stages(self, device, queue, encoder, output_view);
         self.schedule = sched;
+        self.profiler
+            .record_scope_us("Render", "gpu", t_r.elapsed().as_micros() as u64);
+        self.profiler.end_frame();
     }
 
     /// Drain incoming JSON-RPC 2.0 requests from `IpcServer` on the main loop (zero locks!).
@@ -6037,6 +6560,9 @@ impl EngineHost {
         method: &str,
         params: serde_json::Value,
     ) -> Result<serde_json::Value, (i32, String)> {
+        let corr_id = format!("rpc-{}", self.next_rpc_corr_id);
+        self.next_rpc_corr_id = self.next_rpc_corr_id.saturating_add(1);
+        let _corr_guard = engine_debug::CorrIdGuard::enter(corr_id);
         match method {
             "rpc.discover" => {
                 let mut methods = vec![

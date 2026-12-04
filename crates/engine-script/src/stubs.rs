@@ -72,7 +72,61 @@ export type WorldApi = {
     despawn: (entity: EntityId) -> (),
 }
 
-export type InputApi = {
+export type InputActionState = {
+    event: "None" | "Started" | "Ongoing" | "Triggered" | "Completed" | "Canceled",
+    triggered: boolean,
+    started: boolean,
+    ongoing: boolean,
+    completed: boolean,
+    canceled: boolean,
+    value: number,
+    vec2: Vec2,
+    vec3: Vec3,
+    elapsed_ongoing: number,
+    elapsed_triggered: number,
+    buffered: boolean,
+    buffer_remaining: number,
+}
+
+export type InputActionEvent = {
+    player_index: number,
+    action: string,
+    event: "Started" | "Ongoing" | "Triggered" | "Completed" | "Canceled",
+    value: number,
+    vec2: Vec2,
+    vec3: Vec3,
+    elapsed_ongoing: number,
+    elapsed_triggered: number,
+}
+
+export type EnhancedInputPlayerApi = {
+    action: (name: string) -> InputActionState,
+    action_vec2: (name: string) -> Vec2,
+    action_vec3: (name: string) -> Vec3,
+    action_axis1d: (name: string) -> number,
+    action_triggered: (name: string) -> boolean,
+    action_started: (name: string) -> boolean,
+    action_ongoing: (name: string) -> boolean,
+    action_completed: (name: string) -> boolean,
+    action_canceled: (name: string) -> boolean,
+    action_elapsed: (name: string) -> number,
+    consume_buffered: (name: string) -> boolean,
+    add_context: (context: string, priority: number?) -> (),
+    remove_context: (context: string) -> (),
+    clear_contexts: () -> (),
+    active_contexts: () -> { { name: string, priority: number } },
+    active_scheme: () -> string,
+    binding_display: (action: string) -> string,
+    begin_rebind: (context: string, action: string, mapping_index: number?, timeout_sec: number?) -> (),
+    cancel_rebind: () -> (),
+    rebind_status: () -> { state: string, context: string?, action: string?, mapping_index: number?, key: string?, conflict_count: number?, timeout_sec: number? },
+    save_overrides: () -> (),
+    reset_overrides: () -> (),
+    rumble: (low_freq: number, high_freq: number, duration_sec: number) -> (),
+    stop_rumble: () -> (),
+}
+
+export type InputApi = EnhancedInputPlayerApi & {
     is_pressed: (key: string) -> boolean,
     just_pressed: (key: string) -> boolean,
     just_released: (key: string) -> boolean,
@@ -86,6 +140,7 @@ export type InputApi = {
     mouse_wheel: () -> number,
     set_cursor_locked: (locked: boolean) -> (),
     screen_to_world_ray: (x: number, y: number) -> { origin: Vec3, dir: Vec3 },
+    player: (index: number) -> EnhancedInputPlayerApi,
 }
 
 export type CameraApi = {
@@ -250,6 +305,26 @@ export type VolumeApi = {
     spawn_smoke: (name: string, pos: Vec3, scale: Vec3?, density: number?, ttl: number?) -> (),
 }
 
+export type DebugApi = {
+    draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
+    draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?) -> (),
+    draw_arrow: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
+    draw_box: (center: Vec3, half_extents: Vec3, color: ColorRgba?, duration: number?) -> (),
+    draw_sphere: (center: Vec3, radius: number, color: ColorRgba?, duration: number?) -> (),
+    draw_capsule: (center: Vec3, radius: number, half_height: number, color: ColorRgba?, duration: number?) -> (),
+    draw_axes: (origin: Vec3, size: number?, duration: number?) -> (),
+    draw_text_3d: (pos: Vec3, text: string, color: ColorRgba?, duration: number?) -> (),
+    clear_draw: () -> (),
+    cvar_get: (name: string) -> string?,
+    cvar_set: (name: string, value: boolean | number | string) -> (),
+    exec: (command_line: string) -> (),
+    profile_begin: (name: string) -> (),
+    profile_end: (name: string?) -> (),
+    stats: () -> { fps_avg: number, frame_ms_avg: number, frame_ms_p50: number, frame_ms_p95: number, frame_ms_p99: number, frame_ms_max: number, sample_count: number },
+    log: (level: "trace" | "debug" | "info" | "warn" | "error", msg: string, fields: { [string]: any }?, code: string?) -> (),
+    assert: (cond: boolean, msg: string?) -> boolean,
+}
+
 export type ScriptContext = {
     owner: EntityId,
     target: EntityId?,
@@ -259,6 +334,8 @@ export type ScriptContext = {
     self_state: { [string]: any },
     game_state: { [string]: any },
     log: (msg: string) -> (),
+    log_debug: (msg: string) -> (),
+    log_trace: (msg: string) -> (),
     warn: (msg: string) -> (),
     error: (msg: string) -> (),
     cue: (tag: string, opts: { [string]: any }?) -> (),
@@ -285,6 +362,7 @@ export type ScriptContext = {
     pcg: PcgApi,
     physics: PhysicsApi,
     volume: VolumeApi,
+    debug: DebugApi,
 }
 
 -- Godot-style Entity Behavior Script Stub Interface
@@ -296,6 +374,7 @@ export type EntityBehavior = {
     on_tick: ((ctx: ScriptContext, dt: number) -> ())?,
     on_frame: ((ctx: ScriptContext, self: { [string]: any }, dt: number) -> ())?,
     on_input: ((ctx: ScriptContext, self: { [string]: any }, event: InputEvent) -> boolean?)?,
+    on_action: ((ctx: ScriptContext, self: { [string]: any }, event: InputActionEvent) -> boolean?)?,
     on_unhandled_input: ((ctx: ScriptContext, self: { [string]: any }, event: InputEvent) -> ())?,
     on_trigger_enter: ((ctx: ScriptContext, other_id: EntityId, trigger_id: EntityId) -> ())?,
     on_trigger_stay: ((ctx: ScriptContext, other_id: EntityId, trigger_id: EntityId, dt: number) -> ())?,
