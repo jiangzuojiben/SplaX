@@ -881,6 +881,18 @@ pub enum NavGoal {
         #[serde(default)]
         wait_seconds: f32,
     },
+    /// Smooth arc-length spline path following referencing an entity with `SplineComp`.
+    FollowSpline {
+        spline_entity: u64,
+        #[serde(default = "default_true")]
+        loop_spline: bool,
+        #[serde(default = "default_lookahead")]
+        lookahead_dist: f32,
+    },
+}
+
+fn default_lookahead() -> f32 {
+    1.2
 }
 
 impl NavGoal {
@@ -890,6 +902,7 @@ impl NavGoal {
             Self::Point { .. } => "Point",
             Self::FollowEntity { .. } => "FollowEntity",
             Self::Patrol { .. } => "Patrol",
+            Self::FollowSpline { .. } => "FollowSpline",
         }
     }
 }
@@ -995,6 +1008,9 @@ impl NavAgentComp {
                 *wait_seconds = safe_f32(*wait_seconds, 0.0).clamp(0.0, 300.0);
                 waypoints.retain(|w| w.iter().all(|v| v.is_finite()));
             }
+            NavGoal::FollowSpline { lookahead_dist, .. } => {
+                *lookahead_dist = safe_f32(*lookahead_dist, default_lookahead()).clamp(0.2, 20.0);
+            }
         }
     }
 
@@ -1093,7 +1109,9 @@ pub fn step_nav_agent(
     let target_opt: Option<Vec3> = match &comp.goal {
         NavGoal::Idle => None,
         NavGoal::Point { pos: tp } => Some(Vec3::from(*tp)),
-        NavGoal::FollowEntity { .. } => follow_target_pos.map(Vec3::from),
+        NavGoal::FollowEntity { .. } | NavGoal::FollowSpline { .. } => {
+            follow_target_pos.map(Vec3::from)
+        }
         NavGoal::Patrol {
             waypoints,
             loop_patrol,

@@ -705,6 +705,7 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-curve",
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
@@ -1138,6 +1139,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 name = "engine-anim"
 version = "0.2.0"
 dependencies = [
+ "engine-curve",
  "glam",
  "schemars",
  "serde",
@@ -1202,6 +1204,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-core",
+ "engine-curve",
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
@@ -1231,6 +1234,18 @@ dependencies = [
  "glam",
  "schemars",
  "serde",
+]
+
+[[package]]
+name = "engine-curve"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -1286,6 +1301,7 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-curve",
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
@@ -1426,6 +1442,7 @@ dependencies = [
  "engine-chemistry",
  "engine-command",
  "engine-core",
+ "engine-curve",
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
@@ -1488,6 +1505,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-core",
+ "engine-curve",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
@@ -1514,6 +1532,7 @@ dependencies = [
  "engine-audio",
  "engine-chemistry",
  "engine-core",
+ "engine-curve",
  "engine-debug",
  "engine-destruct",
  "engine-ecs",
@@ -1540,6 +1559,7 @@ version = "0.2.0"
 dependencies = [
  "bytemuck",
  "engine-core",
+ "engine-curve",
  "glam",
  "ron",
  "schemars",
@@ -1552,6 +1572,7 @@ name = "engine-terrain"
 version = "0.2.0"
 dependencies = [
  "engine-core",
+ "engine-curve",
  "engine-splat",
  "glam",
  "ron",

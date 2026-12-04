@@ -339,6 +339,106 @@ fn emit_particles(em: &ParticleVolume, out: &mut Vec<SplatGpu>) {
     }
 }
 
+/// Direct parametric ring-sweep surfel baker (`4A` Path 2):
+/// Sweeps a 2D cross-section profile along the arc-length LUT of `spline` in `O(L / ring_step * radial_segments)`,
+/// bypassing `220^3` dense voxel grids for crisp high-resolution ropes, vines, pipes, bridges, and rivers.
+pub fn bake_spline_sweep_direct(
+    spline: &engine_curve::Spline3D,
+    sweep: &engine_curve::SplineSweepComp,
+    mat: &crate::components::PixelMaterialComp,
+    kind_id: u16,
+) -> Vec<SplatGpu> {
+    if !sweep.enabled {
+        return Vec::new();
+    }
+    let lut = spline.build_lut();
+    if lut.samples.len() < 2 || lut.total_length <= 1e-4 {
+        return Vec::new();
+    }
+    let step = sweep.ring_step.clamp(0.03, 4.0);
+    let rings = lut.resample_uniform(step);
+    let radial_segs = (sweep.radial_segments as usize).clamp(4, 48);
+    let mut out = Vec::with_capacity((rings.len() * radial_segs).min(120_000));
+    let mut rng = FastRng::new((kind_id as u32).wrapping_mul(0x9E37_79B9) ^ 0x51A7);
+    let rgb = mat.color;
+    let ramp_id = mat.ramp_id;
+    let footprint = mat.footprint;
+    let density = mat.opacity.clamp(0.05, 1.0);
+
+    for (ri, sp) in rings.iter().enumerate() {
+        let center = sp.pos_vec();
+        let tangent = sp.tangent_vec();
+        let normal = sp.normal_vec();
+        let binormal = sp.binormal_vec();
+        let ring2d = sweep.profile.sample_ring_2d(sp.radius, sp.width, radial_segs);
+        let ring_n = ring2d.len().max(1);
+        let approx_perim = match &sweep.profile {
+            engine_curve::SweepProfile::Circle => std::f32::consts::TAU * sp.radius.max(0.02),
+            engine_curve::SweepProfile::Ribbon { .. } => 2.0 * sp.width.max(0.1),
+            _ => 4.0 * (sp.radius + sp.width * 0.25).max(0.05),
+        };
+        let s_ring = ((approx_perim / ring_n as f32) * 0.72).clamp(0.015, 1.2);
+        let s_tan = (step * 0.70).clamp(0.015, 1.5);
+        let s_thick = (s_ring.min(s_tan) * 0.28).clamp(0.008, 0.25);
+
+        for (pi, &(xy, n2)) in ring2d.iter().enumerate() {
+            let p = center + binormal * xy[0] + normal * xy[1];
+            let n3 = (binormal * n2[0] + normal * n2[1]).normalize_or_zero();
+            let n3 = if n3.length_squared() > 1e-5 { n3 } else { normal };
+            let t_ring = tangent.cross(n3).normalize_or_zero();
+            let t_ring = if t_ring.length_squared() > 1e-5 {
+                t_ring
+            } else {
+                binormal
+            };
+            let cov = covariance_from_basis(tangent, t_ring, n3, s_tan, s_ring, s_thick);
+            let seed = ((rng.next_u32() ^ (ri as u32 * 31) ^ (pi as u32 * 17)) & 0xFF) as u8;
+            out.push(SplatGpu::new(
+                p,
+                density,
+                cov,
+                rgb,
+                ramp_id,
+                kind_id,
+                footprint,
+                seed,
+                n3,
+                AnimMode::Static,
+                (ri as f32 * 0.15) % std::f32::consts::TAU,
+                0.0,
+                0.0,
+            ));
+        }
+    }
+
+    // Optional flat end-caps for open splines
+    if sweep.cap_ends && !lut.closed && rings.len() >= 2 {
+        for (sp, sign) in [(rings.first().unwrap(), -1.0f32), (rings.last().unwrap(), 1.0f32)] {
+            let c = sp.pos_vec();
+            let n_cap = sp.tangent_vec() * sign;
+            let (t1, t2) = tangent_basis(n_cap);
+            let cap_r = sp.radius.max(0.03) * 0.85;
+            let cov = covariance_from_basis(t1, t2, n_cap, cap_r, cap_r, (cap_r * 0.25).max(0.01));
+            out.push(SplatGpu::new(
+                c,
+                density,
+                cov,
+                rgb,
+                ramp_id,
+                kind_id,
+                footprint,
+                (rng.next_u32() & 0xFF) as u8,
+                n_cap,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+        }
+    }
+    out
+}
+
 /// Generate a high-count procedural Galaxy / Vortex stress field (e.g. 250k - 500k splats)
 /// for benchmarking GPU culling, GPU Radix Sort, and draw_indirect throughput.
 pub fn generate_stress_field(count: usize) -> WorldBuffer {

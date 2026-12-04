@@ -1,94 +1,11 @@
-use crate::skeleton::{
-    BonePose, SkeletonRig, euler_deg_to_quat, sanitize_clamp, sanitize_quat, sanitize_vec3,
-};
+use crate::skeleton::{BonePose, SkeletonRig, euler_deg_to_quat, sanitize_quat, sanitize_vec3};
+pub use engine_curve::Easing;
 use glam::{Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 fn default_true() -> bool {
     true
-}
-
-/// Interpolation easing curve between two consecutive keyframes.
-#[derive(Copy, Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum Easing {
-    Step,
-    #[default]
-    Linear,
-    EaseIn,
-    EaseOut,
-    EaseInOut,
-    CubicBezier {
-        x1: f32,
-        y1: f32,
-        x2: f32,
-        y2: f32,
-    },
-}
-
-impl Easing {
-    pub fn eval(self, u: f32) -> f32 {
-        let t = if u.is_finite() { u.clamp(0.0, 1.0) } else { 0.0 };
-        match self {
-            Easing::Step => {
-                if t >= 1.0 { 1.0 } else { 0.0 }
-            }
-            Easing::Linear => t,
-            Easing::EaseIn => t * t,
-            Easing::EaseOut => 1.0 - (1.0 - t) * (1.0 - t),
-            Easing::EaseInOut => t * t * (3.0 - 2.0 * t),
-            Easing::CubicBezier { x1, y1, x2, y2 } => eval_cubic_bezier(t, x1, y1, x2, y2),
-        }
-    }
-}
-
-fn eval_cubic_bezier(x: f32, x1: f32, y1: f32, x2: f32, y2: f32) -> f32 {
-    let cx1 = sanitize_clamp(x1, 0.0, 1.0, 0.25);
-    let cx2 = sanitize_clamp(x2, 0.0, 1.0, 0.75);
-    let cy1 = if y1.is_finite() { y1 } else { 0.0 };
-    let cy2 = if y2.is_finite() { y2 } else { 1.0 };
-
-    let sample_x = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * cx1 + 3.0 * inv * u * u * cx2 + u * u * u
-    };
-    let sample_dx = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * cx1 + 6.0 * inv * u * (cx2 - cx1) + 3.0 * u * u * (1.0 - cx2)
-    };
-    let sample_y = |u: f32| -> f32 {
-        let inv = 1.0 - u;
-        3.0 * inv * inv * u * cy1 + 3.0 * inv * u * u * cy2 + u * u * u
-    };
-
-    // Solve x(u) = x via Newton-Raphson with bisection fallback
-    let mut u = x;
-    let mut lo = 0.0f32;
-    let mut hi = 1.0f32;
-    for _ in 0..8 {
-        let err = sample_x(u) - x;
-        if err.abs() < 1e-5 {
-            break;
-        }
-        if err < 0.0 {
-            lo = u;
-        } else {
-            hi = u;
-        }
-        let d = sample_dx(u);
-        if d.abs() > 1e-5 {
-            let next = u - err / d;
-            u = if next > lo && next < hi {
-                next
-            } else {
-                0.5 * (lo + hi)
-            };
-        } else {
-            u = 0.5 * (lo + hi);
-        }
-    }
-    sample_y(u.clamp(0.0, 1.0))
 }
 
 /// Sparse per-bone keyframe: any omitted channel (`None`) leaves that channel free for independent timing!

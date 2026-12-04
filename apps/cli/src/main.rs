@@ -2,6 +2,7 @@ mod debug_cmds;
 mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
+mod spline_cmds;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use engine_anim::{AnimParamValue, AnimPlayerComp, SkeletonComp};
@@ -400,6 +401,11 @@ enum Commands {
     Debug {
         #[command(subcommand)]
         action: debug_cmds::DebugAction,
+    },
+    /// Parametric 3D splines: create, inspect, arc-length sample, edit & stamp onto terrain
+    Spline {
+        #[command(subcommand)]
+        action: spline_cmds::SplineAction,
     },
 }
 
@@ -1965,7 +1971,7 @@ enum SchemaAction {
     Discover,
 }
 
-fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<EngineState, CliErr> {
+pub(crate) fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<EngineState, CliErr> {
     engine_scene::plugins::ensure_builtin_components_registered();
     if let Some(p) = scene {
         if !p.exists() {
@@ -2208,6 +2214,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             .map_err(CliErr::from_rpc),
         Commands::Log { action } => debug_cmds::run_log_live(&rpc, action, cli.scene.as_deref()),
         Commands::Debug { action } => debug_cmds::run_debug_live(&rpc, action),
+        Commands::Spline { action } => spline_cmds::run_spline_live(&rpc, action),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
             SceneAction::Validate => query(EngineQuery::SceneInspect),
@@ -3958,6 +3965,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Log { action } => debug_cmds::run_log_offline(action, cli.scene.as_deref()),
         Commands::Debug { action } => {
             debug_cmds::run_debug_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
+        Commands::Spline { action } => {
+            spline_cmds::run_spline_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
         }
 
         Commands::Volume { action } => match action {
@@ -9014,6 +9024,7 @@ fn build_cli_terrain_spline(
         name: name.to_string(),
         kind,
         points_xz: pts,
+        spline3d: None,
         width,
         falloff: falloff.max(0.05),
         depth,

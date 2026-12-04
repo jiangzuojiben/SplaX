@@ -1,0 +1,12 @@
+[package]
+name = "engine-curve"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+glam.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true
+schemars.workspace = true

@@ -1033,6 +1033,102 @@ impl CommandBus {
                     .map_err(|_| format!("Entity {} has no TerrainComp", entity.0))?;
                 serde_json::to_value(tc.inspect_snapshot()).map_err(|e| e.to_string())
             }
+            EngineQuery::SplineInspect { entity } => {
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let sp = state
+                    .world
+                    .ecs
+                    .get::<&engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                let lut = sp.lut_readonly();
+                Ok(serde_json::json!({
+                    "entity_id": entity.0,
+                    "kind": sp.spline.kind,
+                    "closed": sp.spline.closed,
+                    "frame_mode": sp.spline.frame_mode,
+                    "control_point_count": sp.spline.points.len(),
+                    "lut_sample_count": lut.samples.len(),
+                    "total_length": lut.total_length,
+                    "bounds_min": lut.bounds_min.to_array(),
+                    "bounds_max": lut.bounds_max.to_array(),
+                    "points": sp.spline.points,
+                }))
+            }
+            EngineQuery::SplineSample {
+                entity,
+                t,
+                normalized,
+            } => {
+                if !t.is_finite() {
+                    return Err("SplineSample `t` must be finite".into());
+                }
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let global = state
+                    .world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                let sp = state
+                    .world
+                    .ecs
+                    .get::<&engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                let lut = sp.lut_readonly();
+                let local_sample = if normalized {
+                    lut.sample_normalized(t)
+                } else {
+                    lut.sample_by_distance(t)
+                };
+                let world_sample = local_sample.transform_world(global);
+                Ok(serde_json::json!({
+                    "entity_id": entity.0,
+                    "total_length": lut.total_length,
+                    "local": local_sample,
+                    "world": world_sample,
+                    "rot_deg": world_sample.euler_deg(),
+                }))
+            }
+            EngineQuery::SplineClosestPoint { entity, world_pos } => {
+                if !world_pos.iter().all(|v| v.is_finite()) {
+                    return Err("SplineClosestPoint `world_pos` must be finite".into());
+                }
+                let e = state
+                    .world
+                    .hecs_entity(entity)
+                    .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+                let global = state
+                    .world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(glam::Mat4::IDENTITY);
+                let inv = global.inverse();
+                let local_q = inv.transform_point3(glam::Vec3::from(world_pos));
+                let sp = state
+                    .world
+                    .ecs
+                    .get::<&engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                let lut = sp.lut_readonly();
+                let cp = lut.closest_point(local_q);
+                let world_sp = cp.sample.transform_world(global);
+                let world_d = glam::Vec3::from(world_pos).distance(world_sp.pos_vec());
+                Ok(serde_json::json!({
+                    "entity_id": entity.0,
+                    "pos": world_sp.pos,
+                    "distance": cp.distance,
+                    "t": cp.t,
+                    "world_dist": world_d,
+                    "sample": world_sp,
+                }))
+            }
             EngineQuery::TerrainSample { entity, x, z } => {
                 let tid = match entity {
                     Some(id) => id,
@@ -1876,6 +1972,216 @@ fn apply_single_command(
             }
             Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
         }
+        EngineCommand::SplineSetPoints {
+            entity,
+            mut points,
+            closed,
+        } => {
+            if points.len() < 2 || points.len() > engine_curve::MAX_SPLINE_POINTS {
+                return Err(format!(
+                    "SplineSetPoints requires 2..={} points (got {})",
+                    engine_curve::MAX_SPLINE_POINTS,
+                    points.len()
+                ));
+            }
+            for p in &mut points {
+                p.sanitize();
+            }
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut sp = state
+                    .world
+                    .ecs
+                    .get::<&mut engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                sp.spline.points = points;
+                if let Some(c) = closed {
+                    sp.spline.closed = c;
+                }
+                sp.sanitize();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::SplineAddPoint {
+            entity,
+            mut point,
+            index,
+        } => {
+            point.sanitize();
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut sp = state
+                    .world
+                    .ecs
+                    .get::<&mut engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                if sp.spline.points.len() >= engine_curve::MAX_SPLINE_POINTS {
+                    return Err("Spline reached MAX_SPLINE_POINTS".into());
+                }
+                let idx = index.unwrap_or(sp.spline.points.len()).min(sp.spline.points.len());
+                sp.spline.points.insert(idx, point);
+                sp.sanitize();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::SplineMovePoint {
+            entity,
+            index,
+            pos,
+            handle_in,
+            handle_out,
+            radius,
+            width,
+            bank_deg,
+        } => {
+            if !pos.iter().all(|v| v.is_finite()) {
+                return Err("SplineMovePoint `pos` must be finite".into());
+            }
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut sp = state
+                    .world
+                    .ecs
+                    .get::<&mut engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                let pt = sp
+                    .spline
+                    .points
+                    .get_mut(index)
+                    .ok_or_else(|| format!("Spline point index {index} out of range"))?;
+                pt.pos = pos;
+                if let Some(hi) = handle_in {
+                    pt.handle_in = hi;
+                }
+                if let Some(ho) = handle_out {
+                    pt.handle_out = ho;
+                }
+                if let Some(r) = radius {
+                    pt.radius = r;
+                }
+                if let Some(w) = width {
+                    pt.width = w;
+                }
+                if let Some(b) = bank_deg {
+                    pt.bank_deg = b;
+                }
+                sp.sanitize();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::SplineRemovePoint { entity, index } => {
+            let e = state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            {
+                let mut sp = state
+                    .world
+                    .ecs
+                    .get::<&mut engine_curve::SplineComp>(e)
+                    .map_err(|_| format!("Entity {} has no SplineComp", entity.0))?;
+                if sp.spline.points.len() <= 2 {
+                    return Err("Spline must keep at least 2 control points".into());
+                }
+                if index >= sp.spline.points.len() {
+                    return Err(format!("Spline point index {index} out of range"));
+                }
+                sp.spline.points.remove(index);
+                sp.sanitize();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(entity), true))
+        }
+        EngineCommand::SplineApplyToTerrain {
+            spline_entity,
+            terrain_entity,
+            kind,
+            depth,
+            falloff,
+            biome_id,
+            flow_speed,
+        } => {
+            let se = state
+                .world
+                .hecs_entity(spline_entity)
+                .ok_or_else(|| format!("Spline entity {} not found", spline_entity.0))?;
+            let te = state
+                .world
+                .hecs_entity(terrain_entity)
+                .ok_or_else(|| format!("Terrain entity {} not found", terrain_entity.0))?;
+            let s_global = state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(se)
+                .map(|g| g.0)
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let t_global = state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(te)
+                .map(|g| g.0)
+                .unwrap_or(glam::Mat4::IDENTITY);
+            let s_to_t = t_global.inverse() * s_global;
+            let mut local_spline = state
+                .world
+                .ecs
+                .get::<&engine_curve::SplineComp>(se)
+                .map_err(|_| format!("Entity {} has no SplineComp", spline_entity.0))?
+                .spline
+                .clone();
+            for p in &mut local_spline.points {
+                p.pos = s_to_t.transform_point3(glam::Vec3::from(p.pos)).to_array();
+                p.handle_in = s_to_t.transform_vector3(glam::Vec3::from(p.handle_in)).to_array();
+                p.handle_out = s_to_t.transform_vector3(glam::Vec3::from(p.handle_out)).to_array();
+            }
+            local_spline.sanitize();
+            let pts_xz: Vec<[f32; 2]> = local_spline
+                .points
+                .iter()
+                .map(|p| [p.pos[0], p.pos[2]])
+                .collect();
+            let avg_w = if local_spline.points.is_empty() {
+                1.0
+            } else {
+                local_spline.points.iter().map(|p| p.width * 0.5).sum::<f32>()
+                    / local_spline.points.len() as f32
+            };
+            let default_biome = match kind {
+                engine_terrain::TerrainSplineKind::Road => 1,
+                engine_terrain::TerrainSplineKind::River => 5,
+                engine_terrain::TerrainSplineKind::Ridge => 2,
+            };
+            let ts = engine_terrain::TerrainSpline {
+                name: format!("Spline_{}", spline_entity.0),
+                kind,
+                points_xz: pts_xz,
+                spline3d: Some(local_spline),
+                width: avg_w.clamp(0.1, 12.0),
+                falloff: falloff.clamp(0.05, 16.0),
+                depth: depth.clamp(-10.0, 10.0),
+                biome_id: biome_id.unwrap_or(default_biome),
+                flow_speed: flow_speed.unwrap_or(if kind == engine_terrain::TerrainSplineKind::River { 1.8 } else { 0.0 }),
+            };
+            {
+                let mut tc = state
+                    .world
+                    .ecs
+                    .get::<&mut TerrainComp>(te)
+                    .map_err(|_| format!("Entity {} has no TerrainComp", terrain_entity.0))?;
+                tc.splines.push(ts);
+                tc.reset_runtime_state();
+                tc.ensure_grid();
+            }
+            Ok((DirtyFlags::REBAKE_SDF, Some(terrain_entity), true))
+        }
         EngineCommand::TerrainReclassifyBiomes { entity } => {
             let e = state
                 .world
@@ -2612,6 +2918,12 @@ fn validate_nav_goal(goal: &NavGoal) -> Result<(), String> {
             }
             Ok(())
         }
+        NavGoal::FollowSpline { lookahead_dist, .. } => {
+            if !lookahead_dist.is_finite() || *lookahead_dist <= 0.0 {
+                return Err("NavGoal::FollowSpline lookahead_dist must be finite and > 0".to_string());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -2850,6 +3162,29 @@ fn command_label(cmd: &EngineCommand) -> String {
         }
         EngineCommand::TerrainAddSpline { entity, spline } => {
             format!("Add Terrain {:?} '{}' #{}", spline.kind, spline.name, entity.0)
+        }
+        EngineCommand::SplineSetPoints { entity, points, .. } => {
+            format!("Set Spline Points ({}) #{}", points.len(), entity.0)
+        }
+        EngineCommand::SplineAddPoint { entity, .. } => {
+            format!("Add Spline Point #{}", entity.0)
+        }
+        EngineCommand::SplineMovePoint { entity, index, .. } => {
+            format!("Move Spline Point[{index}] #{}", entity.0)
+        }
+        EngineCommand::SplineRemovePoint { entity, index } => {
+            format!("Remove Spline Point[{index}] #{}", entity.0)
+        }
+        EngineCommand::SplineApplyToTerrain {
+            spline_entity,
+            terrain_entity,
+            kind,
+            ..
+        } => {
+            format!(
+                "Apply Spline #{} ({kind:?}) -> Terrain #{}",
+                spline_entity.0, terrain_entity.0
+            )
         }
         EngineCommand::TerrainReclassifyBiomes { entity } => {
             format!("Reclassify Terrain Biomes #{}", entity.0)
@@ -3519,6 +3854,7 @@ mod tests {
                     name: "TestRiver".into(),
                     kind: TerrainSplineKind::River,
                     points_xz: vec![[-1.5, 0.0], [0.0, 0.0], [1.5, 0.0]],
+                    spline3d: None,
                     width: 0.8,
                     falloff: 0.5,
                     depth: 0.5,
@@ -3563,6 +3899,7 @@ mod tests {
                         name: "BadSpline".into(),
                         kind: TerrainSplineKind::River,
                         points_xz: vec![[0.0, 0.0]],
+                        spline3d: None,
                         width: 0.8,
                         falloff: 0.5,
                         depth: 0.5,

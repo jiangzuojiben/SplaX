@@ -3373,6 +3373,72 @@ impl LuauRuntime {
                 ScriptCommand::DebugAction(act) => {
                     out.debug_actions.push(act);
                 }
+                ScriptCommand::SplineSetPoint {
+                    entity,
+                    index,
+                    pos,
+                    radius,
+                    width,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sp) = world.ecs.get::<&mut engine_curve::SplineComp>(e) {
+                            if let Some(pt) = sp.spline.points.get_mut(index) {
+                                pt.pos = pos;
+                                if let Some(r) = radius {
+                                    pt.radius = r;
+                                }
+                                if let Some(w) = width {
+                                    pt.width = w;
+                                }
+                                sp.sanitize();
+                                out.structure_changed = true;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::SplineAddPoint {
+                    entity,
+                    pos,
+                    radius,
+                    width,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut sp) = world.ecs.get::<&mut engine_curve::SplineComp>(e) {
+                            if sp.spline.points.len() < engine_curve::MAX_SPLINE_POINTS {
+                                sp.spline.points.push(
+                                    engine_curve::ControlPoint::at(pos)
+                                        .with_radius(radius)
+                                        .with_width(width),
+                                );
+                                sp.sanitize();
+                                out.structure_changed = true;
+                            }
+                        }
+                    }
+                }
+                ScriptCommand::SplineSetFollower {
+                    entity,
+                    speed,
+                    distance,
+                    enabled,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut fol) = world.ecs.get::<&mut engine_curve::SplineFollowerComp>(e) {
+                            if let Some(s) = speed {
+                                fol.speed = s;
+                            }
+                            if let Some(d) = distance {
+                                fol.runtime.initialized = true;
+                                fol.runtime.current_distance = d.max(0.0);
+                                fol.runtime.finished = false;
+                            }
+                            if let Some(en) = enabled {
+                                fol.enabled = en;
+                            }
+                            fol.sanitize();
+                        }
+                    }
+                }
             }
         }
         if transform_dirty {

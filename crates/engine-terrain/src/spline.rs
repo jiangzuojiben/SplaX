@@ -25,6 +25,10 @@ pub struct TerrainSpline {
     pub kind: TerrainSplineKind,
     /// Ordered local-space XZ control points `[[x, z], ...]`.
     pub points_xz: Vec<[f32; 2]>,
+    /// Optional full 3D parametric spline (`engine_curve::Spline3D`) overriding `points_xz`
+    /// with uniform arc-length resampling and per-point width/depth modulation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub spline3d: Option<engine_curve::Spline3D>,
     /// Core half-width of the stamped road/river/ridge (world units).
     #[serde(default = "default_width")]
     pub width: f32,
@@ -64,6 +68,7 @@ impl Default for TerrainSpline {
             name: "Spline".into(),
             kind: TerrainSplineKind::Road,
             points_xz: vec![[-2.0, 0.0], [0.0, 0.4], [2.0, -0.2]],
+            spline3d: None,
             width: default_width(),
             falloff: default_falloff(),
             depth: default_depth(),
@@ -120,13 +125,36 @@ pub fn sample_catmull_rom(points: &[[f32; 2]], subdivisions_per_seg: usize) -> V
 
 /// Stamp a `TerrainSpline` deterministically onto a `HeightfieldGrid` (heights, biomes, and river flow).
 pub fn apply_spline(grid: &mut HeightfieldGrid, spline: &TerrainSpline, max_biome_id: u8) {
-    let samples = sample_catmull_rom(&spline.points_xz, 10);
+    let width_default = sanitize_f32(spline.width, 0.55).clamp(0.08, 12.0);
+    // Support both full parametric `Spline3D` (arc-length LUT + per-point half-width) and legacy `points_xz`
+    let samples: Vec<(Vec2, Vec2, f32)> = if let Some(ref s3) = spline.spline3d {
+        let lut = s3.build_lut();
+        let step = (grid.cell_size * 0.75).clamp(0.15, 2.0);
+        lut.resample_uniform(step)
+            .into_iter()
+            .map(|sp| {
+                let p = Vec2::new(sp.pos[0], sp.pos[2]);
+                let t = Vec2::new(sp.tangent[0], sp.tangent[2]).normalize_or_zero();
+                let t = if t.length_squared() > 1e-4 { t } else { Vec2::X };
+                let hw = (sp.width * 0.5).clamp(0.08, 12.0);
+                (p, t, hw)
+            })
+            .collect()
+    } else {
+        sample_catmull_rom(&spline.points_xz, 10)
+            .into_iter()
+            .map(|(p, t)| (p, t, width_default))
+            .collect()
+    };
     if samples.len() < 2 {
         return;
     }
-    let width = sanitize_f32(spline.width, 0.55).clamp(0.08, 12.0);
+    let max_width = samples
+        .iter()
+        .map(|s| s.2)
+        .fold(width_default, f32::max);
     let falloff = sanitize_f32(spline.falloff, 0.75).clamp(0.05, 16.0);
-    let total_r = width + falloff;
+    let total_r_max = max_width + falloff;
     let depth = sanitize_f32(spline.depth, 0.55).clamp(-10.0, 10.0);
     let flow_spd = sanitize_f32(spline.flow_speed, 1.8).clamp(0.0, 12.0);
     let biome_clamped = spline.biome_id.min(max_biome_id);
@@ -134,7 +162,7 @@ pub fn apply_spline(grid: &mut HeightfieldGrid, spline: &TerrainSpline, max_biom
     // Pre-sample smoothed elevation profile along spline for `Road` leveling
     let sample_heights: Vec<f32> = samples
         .iter()
-        .map(|(p, _)| grid.sample_height(p.x, p.y))
+        .map(|(p, _, _)| grid.sample_height(p.x, p.y))
         .collect();
     let mut smooth_heights = sample_heights.clone();
     for _ in 0..3 {
@@ -147,12 +175,12 @@ pub fn apply_spline(grid: &mut HeightfieldGrid, spline: &TerrainSpline, max_biom
     // Compute spline bounding box to skip distant cells fast
     let mut min_p = Vec2::splat(f32::INFINITY);
     let mut max_p = Vec2::splat(f32::NEG_INFINITY);
-    for (p, _) in &samples {
+    for (p, _, _) in &samples {
         min_p = min_p.min(*p);
         max_p = max_p.max(*p);
     }
-    min_p -= Vec2::splat(total_r);
-    max_p += Vec2::splat(total_r);
+    min_p -= Vec2::splat(total_r_max);
+    max_p += Vec2::splat(total_r_max);
 
     let wl = grid.water_level.unwrap_or(-0.12);
     for iz in 0..grid.grid_z {
@@ -166,6 +194,7 @@ pub fn apply_spline(grid: &mut HeightfieldGrid, spline: &TerrainSpline, max_biom
             let mut best_d2 = f32::INFINITY;
             let mut best_tan = Vec2::X;
             let mut best_h = 0.0f32;
+            let mut best_w = width_default;
             for i in 0..(samples.len() - 1) {
                 let a = samples[i].0;
                 let b = samples[i + 1].0;
@@ -182,8 +211,11 @@ pub fn apply_spline(grid: &mut HeightfieldGrid, spline: &TerrainSpline, max_biom
                     best_d2 = d2;
                     best_tan = samples[i].1.lerp(samples[i + 1].1, t).normalize_or_zero();
                     best_h = smooth_heights[i] + (smooth_heights[i + 1] - smooth_heights[i]) * t;
+                    best_w = samples[i].2 + (samples[i + 1].2 - samples[i].2) * t;
                 }
             }
+            let width = best_w;
+            let total_r = width + falloff;
             let d = best_d2.sqrt();
             if d > total_r {
                 continue;

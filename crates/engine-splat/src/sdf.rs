@@ -51,6 +51,14 @@ pub enum SdfShape {
         #[serde(default)]
         bevel: f32,
     },
+    /// Smooth 2D cross-section swept along a parametric `Spline3D` (vines, ropes, pipes, bridges).
+    SplineSweep {
+        spline: engine_curve::Spline3D,
+        #[serde(default)]
+        profile: engine_curve::SweepProfile,
+        #[serde(default)]
+        cap_ends: bool,
+    },
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -302,6 +310,11 @@ impl SdfShape {
                 half_depth,
                 bevel,
             } => eval_extrude_polygon(p, points, *half_depth, *bevel),
+            SdfShape::SplineSweep {
+                spline,
+                profile,
+                cap_ends,
+            } => eval_spline_sweep(p, spline, profile, *cap_ends),
         }
     }
 
@@ -423,7 +436,94 @@ impl SdfShape {
                 }
                 Vec3::new(max_x + bv, max_y + bv, hd + bv)
             }
+            SdfShape::SplineSweep { spline, .. } => {
+                let lut = spline.build_lut();
+                if lut.is_empty() {
+                    return Vec3::splat(0.25);
+                }
+                lut.bounds_min.abs().max(lut.bounds_max.abs()).max(Vec3::splat(0.1))
+            }
         }
+    }
+}
+
+/// Evaluate swept 2D profile SDF along a parametric `Spline3D` using a thread-local LUT cache
+/// (keyed by `spline.content_hash()`) and segment-AABB culling for fast voxel baking & raycasting.
+fn eval_spline_sweep(
+    p: Vec3,
+    spline: &engine_curve::Spline3D,
+    profile: &engine_curve::SweepProfile,
+    _cap_ends: bool,
+) -> f32 {
+    use std::cell::RefCell;
+    use std::collections::HashMap;
+    use std::sync::Arc;
+
+    thread_local! {
+        static LUT_CACHE: RefCell<HashMap<u64, Arc<engine_curve::ArcLengthLut>>> =
+            RefCell::new(HashMap::new());
+    }
+
+    let key = spline.content_hash();
+    let lut = LUT_CACHE.with(|cell| {
+        let mut map = cell.borrow_mut();
+        if let Some(cached) = map.get(&key) {
+            return Arc::clone(cached);
+        }
+        if map.len() >= 32 {
+            map.clear();
+        }
+        let built = Arc::new(spline.build_lut());
+        map.insert(key, Arc::clone(&built));
+        built
+    });
+    if lut.samples.is_empty() {
+        return p.length() - 0.25;
+    }
+    let cp = lut.closest_point(p);
+    let sp = cp.sample;
+    let rel = p - sp.pos_vec();
+    let x = rel.dot(sp.binormal_vec());
+    let y = rel.dot(sp.normal_vec());
+    let z = rel.dot(sp.tangent_vec());
+    let r = sp.radius.max(0.02);
+    let hw = (sp.width * 0.5).max(r);
+
+    let d2d = match profile {
+        engine_curve::SweepProfile::Circle => Vec2::new(x, y).length() - r,
+        engine_curve::SweepProfile::RoundedRect {
+            aspect,
+            corner_radius,
+        } => {
+            let rx = (r * aspect.clamp(0.2, 20.0)).max(hw * 0.5);
+            let ry = r;
+            let cr = corner_radius.clamp(0.0, 0.95) * rx.min(ry);
+            let q = Vec2::new(x.abs() - (rx - cr), y.abs() - (ry - cr));
+            q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0) - cr
+        }
+        engine_curve::SweepProfile::Ribbon { thickness } => {
+            let th = (thickness.clamp(0.01, 4.0) * 0.5).max(0.01);
+            let q = Vec2::new(x.abs() - hw, y.abs() - th);
+            q.max(Vec2::ZERO).length() + q.x.max(q.y).min(0.0)
+        }
+        engine_curve::SweepProfile::Polygon2D { verts } => {
+            if verts.len() >= 3 {
+                let scaled: Vec<Vec2> = verts
+                    .iter()
+                    .map(|v| Vec2::new(v[0] * r, v[1] * r))
+                    .collect();
+                sd_polygon_2d(Vec2::new(x, y), &scaled)
+            } else {
+                Vec2::new(x, y).length() - r
+            }
+        }
+    };
+    // Combine cross-section distance with axial overhang beyond open endpoints
+    if z.abs() > 1e-4 && !lut.closed && (cp.t <= 1e-4 || cp.t >= 1.0 - 1e-4) {
+        let w = Vec2::new(d2d.max(0.0), z.abs());
+        d2d.max(z.abs()).min(0.0) + w.length()
+    } else {
+        d2d
     }
 }
 

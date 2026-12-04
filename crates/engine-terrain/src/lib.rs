@@ -186,6 +186,9 @@ impl TerrainComp {
                 p[0].to_bits().hash(&mut h);
                 p[1].to_bits().hash(&mut h);
             }
+            if let Some(ref s3) = sp.spline3d {
+                s3.content_hash().hash(&mut h);
+            }
         }
         self.height_deltas.len().hash(&mut h);
         for (&k, &v) in &self.height_deltas {
@@ -666,6 +669,7 @@ mod tests {
                 name: "ValleyRiver".into(),
                 kind: TerrainSplineKind::River,
                 points_xz: vec![[-2.8, -2.2], [-0.5, 0.0], [2.6, 2.2]],
+                spline3d: None,
                 width: 0.5,
                 falloff: 0.6,
                 depth: 0.65,

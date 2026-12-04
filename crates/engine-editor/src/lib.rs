@@ -1,4 +1,5 @@
 pub mod audio_panel;
+pub mod curve_ui;
 pub mod debug_panel;
 pub mod gizmos;
 pub mod input_panel;

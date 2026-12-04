@@ -1682,7 +1682,232 @@ pub(crate) fn attach_sdk_apis(
     }
 
     attach_debug_sdk(lua, ctx, owner, "Luau")?;
+    attach_spline_and_curve_sdk(lua, ctx)?;
 
+    Ok(())
+}
+
+fn parse_vec3_value(v: Value) -> Option<[f32; 3]> {
+    let Value::Table(t) = v else {
+        return None;
+    };
+    let x = t.get::<f32>("x").or_else(|_| t.get::<f32>(1)).ok()?;
+    let y = t.get::<f32>("y").or_else(|_| t.get::<f32>(2)).ok()?;
+    let z = t.get::<f32>("z").or_else(|_| t.get::<f32>(3)).ok()?;
+    if x.is_finite() && y.is_finite() && z.is_finite() {
+        Some([x, y, z])
+    } else {
+        None
+    }
+}
+
+fn attach_spline_and_curve_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
+    let spline_api = lua.create_table()?;
+
+    spline_api.set(
+        "length",
+        lua.create_function(|lua, eid: u64| -> LuaResult<f32> {
+            let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                return Ok(0.0);
+            };
+            let br = b.borrow();
+            let Some((mat, sp)) = br.splines.get(&EntityId(eid)) else {
+                return Ok(0.0);
+            };
+            let lut = sp.lut_readonly();
+            let s = mat.x_axis.truncate().length()
+                .max(mat.y_axis.truncate().length())
+                .max(mat.z_axis.truncate().length())
+                .max(1e-4);
+            Ok(lut.total_length * s)
+        })?,
+    )?;
+
+    spline_api.set(
+        "point_count",
+        lua.create_function(|lua, eid: u64| -> LuaResult<usize> {
+            let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                return Ok(0);
+            };
+            Ok(b.borrow()
+                .splines
+                .get(&EntityId(eid))
+                .map(|(_, sp)| sp.spline.points.len())
+                .unwrap_or(0))
+        })?,
+    )?;
+
+    spline_api.set(
+        "sample",
+        lua.create_function(
+            |lua, (eid, t, normalized): (u64, f32, Option<bool>)| -> LuaResult<Value> {
+                let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                    return Ok(Value::Nil);
+                };
+                let br = b.borrow();
+                let Some((mat, sp)) = br.splines.get(&EntityId(eid)) else {
+                    return Ok(Value::Nil);
+                };
+                let lut = sp.lut_readonly();
+                let local_sp = if normalized.unwrap_or(false) {
+                    lut.sample_normalized(t)
+                } else {
+                    lut.sample_by_distance(t)
+                };
+                let ws = local_sp.transform_world(*mat);
+                let out = lua.create_table()?;
+                out.set("pos", vec3_to_table(lua, ws.pos)?)?;
+                out.set("tangent", vec3_to_table(lua, ws.tangent)?)?;
+                out.set("normal", vec3_to_table(lua, ws.normal)?)?;
+                out.set("binormal", vec3_to_table(lua, ws.binormal)?)?;
+                out.set("rot_deg", vec3_to_table(lua, ws.euler_deg())?)?;
+                out.set("distance", ws.distance)?;
+                out.set("t", ws.t)?;
+                out.set("radius", ws.radius)?;
+                out.set("width", ws.width)?;
+                out.set("bank_deg", ws.bank_deg)?;
+                Ok(Value::Table(out))
+            },
+        )?,
+    )?;
+
+    spline_api.set(
+        "closest_point",
+        lua.create_function(|lua, (eid, pos_v): (u64, Value)| -> LuaResult<Value> {
+            let Some(pos) = parse_vec3_value(pos_v) else {
+                return Ok(Value::Nil);
+            };
+            let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() else {
+                return Ok(Value::Nil);
+            };
+            let br = b.borrow();
+            let Some((mat, sp)) = br.splines.get(&EntityId(eid)) else {
+                return Ok(Value::Nil);
+            };
+            let local_q = mat.inverse().transform_point3(glam::Vec3::from(pos));
+            let lut = sp.lut_readonly();
+            let cp = lut.closest_point(local_q);
+            let ws = cp.sample.transform_world(*mat);
+            let out = lua.create_table()?;
+            out.set("pos", vec3_to_table(lua, ws.pos)?)?;
+            out.set("distance", ws.distance)?;
+            out.set("t", ws.t)?;
+            out.set(
+                "dist_sq",
+                (glam::Vec3::from(pos) - ws.pos_vec()).length_squared(),
+            )?;
+            out.set("tangent", vec3_to_table(lua, ws.tangent)?)?;
+            Ok(Value::Table(out))
+        })?,
+    )?;
+
+    spline_api.set(
+        "set_point",
+        lua.create_function(
+            |lua, (eid, idx_1based, pos_v, radius, width): (u64, usize, Value, Option<f32>, Option<f32>)| -> LuaResult<()> {
+                let Some(pos) = parse_vec3_value(pos_v) else {
+                    return Ok(());
+                };
+                if idx_1based == 0 {
+                    return Ok(());
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SplineSetPoint {
+                        entity: EntityId(eid),
+                        index: idx_1based - 1,
+                        pos,
+                        radius,
+                        width,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    spline_api.set(
+        "add_point",
+        lua.create_function(
+            |lua, (eid, pos_v, radius, width): (u64, Value, Option<f32>, Option<f32>)| -> LuaResult<()> {
+                let Some(pos) = parse_vec3_value(pos_v) else {
+                    return Ok(());
+                };
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SplineAddPoint {
+                        entity: EntityId(eid),
+                        pos,
+                        radius: radius.unwrap_or(0.25),
+                        width: width.unwrap_or(1.5),
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    spline_api.set(
+        "set_follower",
+        lua.create_function(
+            |lua, (eid, opts): (u64, Table)| -> LuaResult<()> {
+                let speed = opts.get::<Option<f32>>("speed").ok().flatten();
+                let distance = opts.get::<Option<f32>>("distance").ok().flatten();
+                let enabled = opts.get::<Option<bool>>("enabled").ok().flatten();
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SplineSetFollower {
+                        entity: EntityId(eid),
+                        speed,
+                        distance,
+                        enabled,
+                    });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+
+    ctx.set("spline", spline_api)?;
+
+    // Stateless `ctx.curve.eval(easing_name_or_bezier_table, t)`
+    let curve_api = lua.create_table()?;
+    curve_api.set(
+        "eval",
+        lua.create_function(|_, (spec, t): (Value, f32)| -> LuaResult<f32> {
+            match spec {
+                Value::String(s) => {
+                    let ease = s
+                        .to_str()
+                        .ok()
+                        .and_then(|txt| engine_curve::Easing::parse(&txt))
+                        .unwrap_or(engine_curve::Easing::Linear);
+                    Ok(ease.eval(t))
+                }
+                Value::Table(tbl) => {
+                    if let (Ok(x1), Ok(y1), Ok(x2), Ok(y2)) = (
+                        tbl.get::<f32>("x1"),
+                        tbl.get::<f32>("y1"),
+                        tbl.get::<f32>("x2"),
+                        tbl.get::<f32>("y2"),
+                    ) {
+                        return Ok(engine_curve::eval_cubic_bezier(t, x1, y1, x2, y2));
+                    }
+                    // Array of `{time, value}` keys
+                    let mut keys = Vec::new();
+                    for pair in tbl.sequence_values::<Table>().flatten() {
+                        if let (Ok(kt), Ok(kv)) = (pair.get::<f32>("time"), pair.get::<f32>("value")) {
+                            keys.push(engine_curve::CurveKey::linear(kt, kv));
+                        }
+                    }
+                    if !keys.is_empty() {
+                        let c = engine_curve::Curve1D::from_keys(keys);
+                        return Ok(c.eval(t));
+                    }
+                    Ok(t.clamp(0.0, 1.0))
+                }
+                _ => Ok(t.clamp(0.0, 1.0)),
+            }
+        })?,
+    )?;
+    ctx.set("curve", curve_api)?;
     Ok(())
 }
 
