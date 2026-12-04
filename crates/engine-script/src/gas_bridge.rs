@@ -116,6 +116,7 @@ pub struct FrameBridge {
     pub pcg_seed: Option<u32>,
     pub volumes: Vec<(EntityId, Mat4, VolumeComp)>,
     pub splines: HashMap<EntityId, (Mat4, engine_curve::SplineComp)>,
+    pub sequencer_states: HashMap<EntityId, (bool, f32)>,
     pub keys_pressed: HashSet<String>,
     pub keys_just_pressed: HashSet<String>,
     pub keys_just_released: HashSet<String>,
@@ -183,6 +184,7 @@ impl FrameBridge {
         let mut pcg_seed = None;
         let mut volumes = Vec::new();
         let mut splines = HashMap::new();
+        let mut sequencer_states = HashMap::new();
 
         for &id in world.entity_ids() {
             let Some(e) = world.hecs_entity(id) else {
@@ -285,6 +287,9 @@ impl FrameBridge {
                 if let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) {
                     splines.insert(id, (model, (*sp).clone()));
                 }
+                if let Ok(seq) = world.ecs.get::<&engine_cinematics::SequencerComp>(e) {
+                    sequencer_states.insert(id, (seq.runtime.playing, seq.runtime.time));
+                }
             }
         }
 
@@ -316,6 +321,7 @@ impl FrameBridge {
             pcg_seed,
             volumes,
             splines,
+            sequencer_states,
             keys_pressed: keys_pressed.clone(),
             keys_just_pressed: keys_just_pressed.clone(),
             keys_just_released: HashSet::new(),

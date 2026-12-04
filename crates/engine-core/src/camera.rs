@@ -33,6 +33,9 @@ pub struct OrbitCamera {
     pub target: Vec3,
     pub yaw: f32,
     pub pitch: f32,
+    /// Optional camera roll around forward axis in radians (Dutch angle / spline banking / trauma shake).
+    #[serde(default)]
+    pub roll_rad: f32,
     pub distance: f32,
     pub fov_y_deg: f32,
     pub ortho_half_height: f32,
@@ -50,6 +53,7 @@ impl OrbitCamera {
             target: Vec3::new(0.0, 0.35, 0.0),
             yaw: std::f32::consts::FRAC_PI_4,
             pitch: (1.0f32 / 2.0f32.sqrt()).atan(),
+            roll_rad: 0.0,
             distance: 9.0,
             fov_y_deg: 42.0,
             ortho_half_height: 3.1,
@@ -111,9 +115,16 @@ impl OrbitCamera {
         let sy = self.yaw.sin();
         let forward_from_target = Vec3::new(cp * sy, sp, cp * cy).normalize();
         let forward = -forward_from_target;
-        let right = forward.cross(Vec3::Y).normalize_or_zero();
-        let up = right.cross(forward).normalize_or_zero();
-        (forward, right, up)
+        let right0 = forward.cross(Vec3::Y).normalize_or_zero();
+        let up0 = right0.cross(forward).normalize_or_zero();
+        if self.roll_rad.is_finite() && self.roll_rad.abs() > 1e-6 {
+            let (sr, cr) = self.roll_rad.sin_cos();
+            let right = (right0 * cr + up0 * sr).normalize_or_zero();
+            let up = (-right0 * sr + up0 * cr).normalize_or_zero();
+            (forward, right, up)
+        } else {
+            (forward, right0, up0)
+        }
     }
 
     pub fn eye_position(&self) -> Vec3 {
@@ -190,9 +201,14 @@ impl OrbitCamera {
             }
         }
 
-        let (forward, _, _) = self.basis();
+        let (forward, _, view_up) = self.basis();
         let eye = target - forward * self.distance;
-        let view = Mat4::look_at_rh(eye, target, Vec3::Y);
+        let up_arg = if view_up.is_finite() && view_up.length_squared() > 0.25 {
+            view_up
+        } else {
+            Vec3::Y
+        };
+        let view = Mat4::look_at_rh(eye, target, up_arg);
 
         let (proj, focal_x, focal_y, is_ortho) = match self.projection {
             ProjectionMode::Perspective => {

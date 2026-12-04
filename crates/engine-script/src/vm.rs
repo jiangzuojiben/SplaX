@@ -3439,6 +3439,9 @@ impl LuauRuntime {
                         }
                     }
                 }
+                ScriptCommand::SequenceAction(act) => {
+                    out.sequence_actions.push(act);
+                }
             }
         }
         if transform_dirty {

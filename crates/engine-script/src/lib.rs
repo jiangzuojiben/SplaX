@@ -9,7 +9,7 @@ pub mod vm;
 pub use commands::{
     ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptDebugAction,
     ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction, ScriptSceneAction,
-    ScriptStepOutput,
+    ScriptSequenceAction, ScriptStepOutput,
 };
 pub use gas_bridge::{EnhancedInputSnapshot, PlayerInputSnapshot};
 pub use reloader::ScriptHotReloader;

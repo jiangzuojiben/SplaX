@@ -18,6 +18,7 @@ use crate::project_panel::{
     ProjectUiState, apply_project_actions, draw_content_browser_panel,
     draw_project_settings_modal, draw_project_toolbar_menu,
 };
+use crate::sequencer_panel::{SequencerUiState, draw_sequencer_panel};
 use crate::terrain_tools::{
     TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
     interact_and_draw_terrain_brush,
@@ -69,6 +70,7 @@ pub enum EditorTab {
     ConsoleAndHistory,
     Profiler,
     Timeline,
+    Sequencer,
     AudioMixer,
     InputDebugger,
     ContentBrowser,
@@ -126,6 +128,7 @@ pub struct EditorShell {
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
     pub timeline_ui: TimelineUiState,
+    pub sequencer_ui: SequencerUiState,
     pub audio_mixer_ui: AudioMixerUiState,
     pub input_panel_ui: InputPanelUiState,
     pub debug_panel_ui: DebugPanelUiState,
@@ -158,6 +161,7 @@ impl EditorShell {
                 EditorTab::ConsoleAndHistory,
                 EditorTab::Profiler,
                 EditorTab::Timeline,
+                EditorTab::Sequencer,
                 EditorTab::AudioMixer,
                 EditorTab::InputDebugger,
                 EditorTab::ContentBrowser,
@@ -176,6 +180,7 @@ impl EditorShell {
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
             timeline_ui: TimelineUiState::default(),
+            sequencer_ui: SequencerUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
             input_panel_ui: InputPanelUiState::default(),
             debug_panel_ui: DebugPanelUiState::default(),
@@ -346,6 +351,7 @@ impl EditorShell {
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
             timeline_ui: &mut self.timeline_ui,
+            sequencer_ui: &mut self.sequencer_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
             input_panel_ui: &mut self.input_panel_ui,
             debug_panel_ui: &mut self.debug_panel_ui,
@@ -388,6 +394,7 @@ impl EditorShell {
         self.selected_entity = None;
         self.viewport_tool_tab = ViewportToolTab::SelectGizmo;
         self.timeline_ui = TimelineUiState::default();
+        self.sequencer_ui = SequencerUiState::default();
         self.splat_paint = SplatPaintToolState::default();
         self.terrain_brush = TerrainBrushUiState::default();
         self.chem_brush = ChemBrushState::default();
@@ -660,6 +667,25 @@ impl EditorShell {
         if apply_project_actions(device, queue, host, &mut self.project_ui) {
             self.reset_scene_state();
         }
+        if self.sequencer_ui.pending_reset_preview {
+            self.sequencer_ui.pending_reset_preview = false;
+            host.clear_edit_seq_preview(queue);
+        }
+        if let Some((sid, t)) = self.sequencer_ui.pending_scrub.take() {
+            if !host.mode.is_playing() {
+                let _ = host.preview_sequence_scrub_edit(device, queue, sid, t);
+            } else {
+                if let Some(ref mut pw) = host.play_world {
+                    if let Some(e) = pw.hecs_entity(sid) {
+                        if let Ok(mut sc) = pw.ecs.get::<&mut engine_cinematics::SequencerComp>(e) {
+                            sc.runtime.time = t;
+                            sc.runtime.prev_time = t;
+                        }
+                    }
+                }
+                host.step_sequencers_and_camera_brain(device, queue, 0.0);
+            }
+        }
     }
 }
 
@@ -676,6 +702,7 @@ struct StudioTabViewer<'a> {
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
     timeline_ui: &'a mut TimelineUiState,
+    sequencer_ui: &'a mut SequencerUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
     input_panel_ui: &'a mut InputPanelUiState,
     debug_panel_ui: &'a mut DebugPanelUiState,
@@ -699,6 +726,7 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::ConsoleAndHistory => "Console & History".into(),
             EditorTab::Profiler => "📊 Profiler".into(),
             EditorTab::Timeline => "Timeline".into(),
+            EditorTab::Sequencer => "🎬 Sequencer".into(),
             EditorTab::AudioMixer => "🔊 Audio".into(),
             EditorTab::InputDebugger => "🎮 Input".into(),
             EditorTab::ContentBrowser => "📁 Content".into(),
@@ -717,6 +745,9 @@ impl TabViewer for StudioTabViewer<'_> {
                 draw_profiler_debug_panel(ui, self.host, self.debug_panel_ui);
             }
             EditorTab::Timeline => self.ui_timeline(ui),
+            EditorTab::Sequencer => {
+                draw_sequencer_panel(ui, self.host, self.sequencer_ui);
+            }
             EditorTab::AudioMixer => {
                 draw_audio_mixer_panel(
                     ui,

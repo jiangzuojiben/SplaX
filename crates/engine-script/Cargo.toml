@@ -6,6 +6,7 @@ edition.workspace = true
 [dependencies]
 engine-core.workspace = true
 engine-curve.workspace = true
+engine-cinematics.workspace = true
 engine-vfs.workspace = true
 engine-splat.workspace = true
 engine-volume.workspace = true

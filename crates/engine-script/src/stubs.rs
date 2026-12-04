@@ -151,6 +151,19 @@ export type CameraApi = {
     set_active: (entity: EntityId) -> (),
     shake: (amplitude: number, duration: number, frequency: number?) -> (),
     world_to_screen: (world_pos: Vec3) -> Vec2?,
+    set_virtual_priority: (entity: EntityId, priority: number) -> (),
+    blend_to: (entity: EntityId, duration: number?, easing: string?) -> (),
+    add_trauma: (amount: number) -> (),
+    set_dolly: (entity: EntityId, path_t: number) -> (),
+}
+
+export type SequenceApi = {
+    play: (entity: EntityId) -> (),
+    pause: (entity: EntityId) -> (),
+    stop: (entity: EntityId) -> (),
+    seek: (entity: EntityId, time: number) -> (),
+    is_playing: (entity: EntityId) -> boolean,
+    time: (entity: EntityId) -> number,
 }
 
 export type UiApi = {
@@ -370,6 +383,7 @@ export type ScriptContext = {
     world: WorldApi,
     input: InputApi,
     camera: CameraApi,
+    sequence: SequenceApi,
     ui: UiApi,
     scene: SceneApi,
     storage: StorageApi,

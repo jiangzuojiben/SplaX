@@ -703,6 +703,7 @@ dependencies = [
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-command",
  "engine-core",
  "engine-curve",
@@ -1196,6 +1197,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "engine-cinematics"
+version = "0.2.0"
+dependencies = [
+ "engine-core",
+ "engine-curve",
+ "glam",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "engine-command"
 version = "0.2.0"
 dependencies = [
@@ -1203,6 +1217,7 @@ dependencies = [
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-core",
  "engine-curve",
  "engine-debug",
@@ -1299,6 +1314,7 @@ dependencies = [
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-command",
  "engine-core",
  "engine-curve",
@@ -1440,6 +1456,7 @@ dependencies = [
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-command",
  "engine-core",
  "engine-curve",
@@ -1504,6 +1521,7 @@ dependencies = [
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-core",
  "engine-curve",
  "engine-destruct",
@@ -1531,6 +1549,7 @@ dependencies = [
  "engine-anim",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-core",
  "engine-curve",
  "engine-debug",

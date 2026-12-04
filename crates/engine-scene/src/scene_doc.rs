@@ -2471,6 +2471,7 @@ pub fn resolve_primary_camera(
             target: pos - actual_back * dist,
             yaw,
             pitch,
+            roll_rad: 0.0,
             distance: dist,
             fov_y_deg: cc.fov_y_deg.clamp(15.0, 110.0),
             ortho_half_height: cc.ortho_half_height.max(0.25),

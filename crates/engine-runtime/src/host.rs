@@ -161,6 +161,13 @@ pub struct EngineHost {
     pub debug_draw: engine_debug::DebugDrawQueue,
     /// 240-frame rolling per-stage CPU/Schedule profiler with Perfetto / Chrome Trace export.
     pub profiler: engine_debug::FrameProfiler,
+    /// Cinemachine-style Virtual Camera Stack Brain runtime.
+    pub camera_brain: engine_cinematics::CameraBrainRuntime,
+    /// Recorded Level Sequencer impulse events (for manifest & inspection).
+    pub cinematics_events: Vec<crate::cinematics_bridge::CinematicsEventRecord>,
+    /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
+    pub edit_seq_preview_camera: Option<OrbitCamera>,
+    pub edit_seq_preview_settings: Option<RenderSettings>,
     pub frame_counter: u64,
     next_rpc_corr_id: u64,
     /// Explicit 8-stage frame & reconciliation scheduler.
@@ -191,9 +198,9 @@ pub struct EngineHost {
     pending_anim_init_pose: bool,
     pub(crate) pending_mpm_rest_instance_restore: bool,
     pending_sim_dt: f32,
-    play_world_visuals_dirty: bool,
+    pub(crate) play_world_visuals_dirty: bool,
     play_world_structure_dirty: bool,
-    edit_anim_preview_active: bool,
+    pub(crate) edit_anim_preview_active: bool,
     /// Transient world-space bone matrices cached during Edit-mode Timeline scrub preview so
     /// Viewport 3D bone & socket gizmos track the scrubbed pose without mutating `state.world`.
     pub edit_anim_preview_bones: HashMap<EntityId, Vec<Mat4>>,
@@ -540,6 +547,10 @@ impl EngineHost {
             debug_cvars,
             debug_draw: engine_debug::DebugDrawQueue::default(),
             profiler: engine_debug::FrameProfiler::default(),
+            camera_brain: engine_cinematics::CameraBrainRuntime::default(),
+            cinematics_events: Vec::new(),
+            edit_seq_preview_camera: None,
+            edit_seq_preview_settings: None,
             frame_counter: 0,
             next_rpc_corr_id: 1,
             schedule: EngineSchedule::new(),
@@ -1604,13 +1615,27 @@ impl EngineHost {
 
     /// Compute effective frame `RenderSettings` with any active `DirectionalLightComp` entity applied live.
     pub fn effective_render_settings(&self) -> RenderSettings {
-        resolve_effective_render_settings(self.active_world(), &self.state.settings)
+        let base = self
+            .edit_seq_preview_settings
+            .as_ref()
+            .unwrap_or(&self.state.settings);
+        resolve_effective_render_settings(self.active_world(), base)
     }
 
-    /// Effective frame camera: returns the primary `CameraComp` when `preview_game_camera` is enabled,
-    /// otherwise returns the free editor/runtime `state.camera`.
+    /// Effective frame camera: respects Edit Sequencer preview, active Cinemachine `CameraBrainRuntime`
+    /// in Play / game-camera preview, legacy primary `CameraComp`, or free editor `state.camera`.
     pub fn effective_camera(&self) -> OrbitCamera {
-        let mut cam = if self.preview_game_camera {
+        let mut cam = if let Some(ref seq_cam) = self.edit_seq_preview_camera {
+            seq_cam.clone()
+        } else if (self.mode.is_playing() || self.preview_game_camera)
+            && self.camera_brain.current_pose.is_some()
+        {
+            self.camera_brain
+                .current_pose
+                .as_ref()
+                .unwrap()
+                .to_orbit_camera()
+        } else if self.preview_game_camera {
             if let Some((c, _)) = self.active_primary_camera() {
                 c
             } else {
@@ -1644,6 +1669,7 @@ impl EngineHost {
         self.enhanced_input.reset_play_state();
         self.sync_player_input_components_for_play(&pw);
         self.play_world = Some(pw);
+        self.start_auto_play_sequencers();
         self.scripts.reset_for_play();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
@@ -1705,6 +1731,10 @@ impl EngineHost {
             .set("time.scale", engine_debug::CVarValue::Float(1.0));
         self.pending_clicked_ui_nodes.clear();
         self.camera_shake = None;
+        self.camera_brain.reset();
+        self.cinematics_events.clear();
+        self.edit_seq_preview_camera = None;
+        self.edit_seq_preview_settings = None;
         if let Some(rs) = self.saved_edit_settings.take() {
             self.state.settings = rs;
         }
@@ -2416,8 +2446,9 @@ impl EngineHost {
                 );
             }
         }
-        if !out.camera_actions.is_empty() {
+        if !out.camera_actions.is_empty() || !out.sequence_actions.is_empty() {
             self.apply_script_camera_actions(&out.camera_actions);
+            self.apply_script_cinematics_actions(&out.camera_actions, &out.sequence_actions);
         }
         if !out.paint_actions.is_empty() {
             for act in &out.paint_actions {
@@ -2967,6 +2998,10 @@ impl EngineHost {
                         self.camera_shake = Some((*amplitude, *duration, *duration, *frequency));
                     }
                 }
+                ScriptCameraAction::SetVirtualPriority { .. }
+                | ScriptCameraAction::BlendTo { .. }
+                | ScriptCameraAction::AddTrauma { .. }
+                | ScriptCameraAction::SetDolly { .. } => {}
             }
         }
     }
@@ -5754,7 +5789,7 @@ impl EngineHost {
 
     /// O(1) GPU instance sync from `pw` (zero CPU rebake, zero splat buffer re-upload)
     /// supporting both non-MPM instanced scenes and static/articulated/skinned entities inside MPM worlds.
-    fn sync_play_world_instances_o1(&mut self, queue: &wgpu::Queue, pw: &GameWorld) {
+    pub(crate) fn sync_play_world_instances_o1(&mut self, queue: &wgpu::Queue, pw: &GameWorld) {
         let is_mpm = self.mpm.particle_count() > 0;
         for (&eid, &inst_idx) in &self.entity_to_instance {
             if is_mpm {
@@ -6214,6 +6249,9 @@ impl EngineHost {
                         any_anim = true;
                     }
                 }
+                if self.mode.is_playing() {
+                    self.step_sequencers_and_camera_brain(device, queue, tick_dt);
+                }
                 if rem_sim > 0 {
                     rem_sim -= 1;
                     if self.mode.is_playing() && self.mpm.particle_count() > 0 {
@@ -6317,7 +6355,8 @@ impl EngineHost {
             return;
         }
 
-        if self.run_script_and_gas_ticks(device, queue) {
+        let single_tick_ran = self.run_script_and_gas_ticks(device, queue);
+        if single_tick_ran {
             self.schedule.metrics.script_gas_runs =
                 self.schedule.metrics.script_gas_runs.saturating_add(1);
         }
@@ -6336,6 +6375,10 @@ impl EngineHost {
                 live_copied_needs_mpm_sync |=
                     self.mode.is_playing() && self.mpm.particle_count() > 0;
             }
+        }
+        if self.mode.is_playing() && single_tick_ran {
+            let dt = self.pending_sim_dt;
+            self.step_sequencers_and_camera_brain(device, queue, dt);
         }
         if self.pending_rest_to_live_copy {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {

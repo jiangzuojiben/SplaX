@@ -940,7 +940,145 @@ pub(crate) fn attach_sdk_apis(
             Ok(Value::Table(vec2_to_table(lua, [sx, sy])?))
         })?,
     )?;
+    camera_api.set(
+        "set_virtual_priority",
+        lua.create_function(|lua, (eid, priority): (u64, i32)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::CameraAction(
+                    crate::commands::ScriptCameraAction::SetVirtualPriority {
+                        entity: EntityId(eid),
+                        priority,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "blend_to",
+        lua.create_function(
+            |lua, (eid, duration_opt, ease_opt): (u64, Option<f32>, Option<String>)| -> LuaResult<()> {
+                let dur = finite_f32(duration_opt.unwrap_or(0.65), 0.65).clamp(0.0, 20.0);
+                let easing = ease_opt.unwrap_or_else(|| "ease_in_out".into());
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::CameraAction(
+                        crate::commands::ScriptCameraAction::BlendTo {
+                            entity: EntityId(eid),
+                            duration: dur,
+                            easing,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    camera_api.set(
+        "add_trauma",
+        lua.create_function(|lua, amount: f32| -> LuaResult<()> {
+            let amt = finite_f32(amount, 0.25).clamp(0.0, 1.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::CameraAction(
+                    crate::commands::ScriptCameraAction::AddTrauma { amount: amt },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    camera_api.set(
+        "set_dolly",
+        lua.create_function(|lua, (eid, path_t): (u64, f32)| -> LuaResult<()> {
+            let t = finite_f32(path_t, 0.0).clamp(0.0, 1.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::CameraAction(
+                    crate::commands::ScriptCameraAction::SetDolly {
+                        entity: EntityId(eid),
+                        path_t: t,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
     ctx.set("camera", camera_api)?;
+
+    // ── 3b. ctx.sequence (Multi-Track Level Sequencer SDK) ──
+    let seq_api = lua.create_table()?;
+    seq_api.set(
+        "play",
+        lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SequenceAction(
+                    crate::commands::ScriptSequenceAction::Play {
+                        entity: EntityId(eid),
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    seq_api.set(
+        "pause",
+        lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SequenceAction(
+                    crate::commands::ScriptSequenceAction::Pause {
+                        entity: EntityId(eid),
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    seq_api.set(
+        "stop",
+        lua.create_function(|lua, eid: u64| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SequenceAction(
+                    crate::commands::ScriptSequenceAction::Stop {
+                        entity: EntityId(eid),
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    seq_api.set(
+        "seek",
+        lua.create_function(|lua, (eid, time): (u64, f32)| -> LuaResult<()> {
+            let t = finite_f32(time, 0.0).max(0.0);
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::SequenceAction(
+                    crate::commands::ScriptSequenceAction::Seek {
+                        entity: EntityId(eid),
+                        time: t,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    seq_api.set(
+        "is_playing",
+        lua.create_function(|lua, eid: u64| -> LuaResult<bool> {
+            let playing = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sequencer_states.get(&EntityId(eid)).map(|&(p, _)| p))
+                .unwrap_or(false);
+            Ok(playing)
+        })?,
+    )?;
+    seq_api.set(
+        "time",
+        lua.create_function(|lua, eid: u64| -> LuaResult<f32> {
+            let t = lua
+                .app_data_ref::<RefCell<FrameBridge>>()
+                .and_then(|b| b.borrow().sequencer_states.get(&EntityId(eid)).map(|&(_, t)| t))
+                .unwrap_or(0.0);
+            Ok(t)
+        })?,
+    )?;
+    ctx.set("sequence", seq_api)?;
 
     // ── 4. ctx.ui (Headless Pixel-Art Retained UI SDK) ──
     let ui_api = lua.create_table()?;
