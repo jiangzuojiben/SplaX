@@ -94,6 +94,12 @@ fn default_phase_blend() -> f32 {
 fn default_multi_scatter() -> f32 {
     0.45
 }
+fn default_band_flow_speeds() -> [f32; 4] {
+    [0.2, 0.35, 0.5, 0.65]
+}
+fn default_band_softness() -> f32 {
+    0.35
+}
 
 /// Data source driving a `VolumeComp` entity (Smolder unified 3-tier volume model).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -213,6 +219,15 @@ pub struct VolumeComp {
     /// Per-volume pixel-art / HD-2D stylization override.
     #[serde(default)]
     pub stylize_mode: VolumeStylizeMode,
+    /// Optional iridescent multi-band cloud stops (`[r, g, b, weight]` linear RGB, up to 4). Empty = standard single-albedo volume.
+    #[serde(default)]
+    pub band_palette: Vec<[f32; 4]>,
+    /// Independent horizontal flow speeds for up to 4 cloud bands.
+    #[serde(default = "default_band_flow_speeds")]
+    pub band_flow_speeds: [f32; 4],
+    /// Vertical softness blending between adjacent iridescent cloud bands (`0.05..=1.0`).
+    #[serde(default = "default_band_softness")]
+    pub band_softness: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -235,6 +250,9 @@ impl Default for VolumeComp {
             cast_volumetric_shadow: true,
             receive_shadows: true,
             stylize_mode: VolumeStylizeMode::SceneDefault,
+            band_palette: Vec::new(),
+            band_flow_speeds: default_band_flow_speeds(),
+            band_softness: default_band_softness(),
             enabled: true,
         }
     }

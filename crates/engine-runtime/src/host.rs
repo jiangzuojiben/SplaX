@@ -95,11 +95,25 @@ use engine_splat::types::{
 };
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::{TerrainComp, TerrainTrailContact, TrailChannel};
-use engine_vfs::{AudioCueRoute, ProjectContext};
+use engine_vfs::{AudioCueRoute, ProjectContext, Vfs};
 use glam::{Mat4, Vec3};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Bridges `engine_vfs::Vfs` (both `DirVfs` and `SplaxPakVfs`) into `engine_assets::AssetByteSource`
+/// so external `.glb`/`.gltf`/`.obj`/`.vox`/`.ply`/`.spz`/`.cvol` assets load seamlessly inside `.splaxpak` and WebGPU!
+pub(crate) struct VfsAssetByteSource(pub Arc<dyn Vfs>);
+
+impl engine_assets::asset_server::AssetByteSource for VfsAssetByteSource {
+    fn read_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
+        self.0.read_res_bytes(uri)
+    }
+
+    fn exists(&self, uri: &str) -> bool {
+        self.0.exists_res(uri)
+    }
+}
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum EngineMode {
@@ -254,6 +268,10 @@ pub struct EngineHost {
     last_viewport_size: (u32, u32),
     /// Last loaded FFT Convolution Bloom kernel URI/path synced into `self.renderer`.
     loaded_bloom_kernel_uri: String,
+    video_cache: crate::video_bridge::VideoPlaybackCache,
+    pending_video_dt: f32,
+    dynamic_splat_ranges: HashMap<EntityId, (u32, u32)>,
+    loaded_custom_graph_uris: HashMap<String, Option<String>>,
 }
 
 fn load_project_input_engine(project: &ProjectContext) -> engine_input::EnhancedInputEngine {
@@ -459,9 +477,12 @@ impl EngineHost {
             st
         };
 
+        let asset_vfs: Arc<dyn engine_assets::asset_server::AssetByteSource> =
+            Arc::new(VfsAssetByteSource(Arc::clone(&project.vfs)));
         state
             .assets
             .set_base_dir(project.vfs.project_root().map(|p| p.to_path_buf()));
+        state.assets.set_byte_source(Some(asset_vfs));
 
         let pool = GpuSplatPool::new(device, 256);
         let skinner = GpuSplatSkinner::new(device);
@@ -637,6 +658,10 @@ impl EngineHost {
             saved_edit_camera: None,
             last_viewport_size: (vw, vh),
             loaded_bloom_kernel_uri: String::new(),
+            video_cache: crate::video_bridge::VideoPlaybackCache::default(),
+            pending_video_dt: 0.0,
+            dynamic_splat_ranges: HashMap::new(),
+            loaded_custom_graph_uris: HashMap::new(),
         };
         host.load_project_vfx_assets();
         // Execute initial sync stages ONCE — zero double-baking!
@@ -711,9 +736,19 @@ impl EngineHost {
 
     /// Switch the host onto a different `ProjectContext` at runtime (used by Studio Project Switcher).
     pub fn apply_project_context(&mut self, project: ProjectContext) {
+        self.video_cache.clear_for_scene();
+        self.renderer.clear_transient_dynamic_textures();
+        self.renderer.clear_custom_graphs();
+        self.renderer.reset_painterly_history();
+        self.loaded_custom_graph_uris.clear();
+        self.dynamic_splat_ranges.clear();
+        self.pending_video_dt = 0.0;
+        let asset_vfs: Arc<dyn engine_assets::asset_server::AssetByteSource> =
+            Arc::new(VfsAssetByteSource(Arc::clone(&project.vfs)));
         self.state
             .assets
             .set_base_dir(project.vfs.project_root().map(|p| p.to_path_buf()));
+        self.state.assets.set_byte_source(Some(asset_vfs));
         let scripts_root = project
             .vfs
             .project_root()
@@ -1228,6 +1263,11 @@ impl EngineHost {
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
+            self.dynamic_splat_ranges = assembled
+                .dynamic_splat_bindings
+                .into_iter()
+                .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
+                .collect();
         }
         if find_active_chemistry_entity(&self.state.world).is_none() {
             self.chemistry_surface.deactivate_and_restore();
@@ -1830,6 +1870,10 @@ impl EngineHost {
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
+        self.video_cache.clear_transient();
+        self.renderer.clear_transient_dynamic_textures();
+        self.renderer.mark_custom_graphs_persistent_dirty();
+        self.pending_video_dt = 0.0;
         if let Some(rs) = self.saved_edit_settings.take() {
             self.state.settings = rs;
         }
@@ -1876,6 +1920,7 @@ impl EngineHost {
         self.pool.set_use_live(false);
         self.mpm.clear_pending_impulse();
         self.renderer.reset_volume_sim();
+        self.renderer.reset_painterly_history();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_reset = false;
         self.pending_step_ticks = 0;
@@ -1939,8 +1984,20 @@ impl EngineHost {
         if self.mode.is_playing() {
             self.stop_play();
         }
-        let st = load_scene_into_state(path, &mut self.reloader)?;
+        let mut st = load_scene_into_state(path, &mut self.reloader)?;
+        let asset_vfs: Arc<dyn engine_assets::asset_server::AssetByteSource> =
+            Arc::new(VfsAssetByteSource(Arc::clone(&self.project.vfs)));
+        st.assets
+            .set_base_dir(self.project.vfs.project_root().map(|p| p.to_path_buf()));
+        st.assets.set_byte_source(Some(asset_vfs));
         self.state = st;
+        self.video_cache.clear_for_scene();
+        self.renderer.clear_transient_dynamic_textures();
+        self.renderer.clear_custom_graphs();
+        self.renderer.reset_painterly_history();
+        self.loaded_custom_graph_uris.clear();
+        self.dynamic_splat_ranges.clear();
+        self.pending_video_dt = 0.0;
         self.current_scene_uri = self.resolve_scene_uri_for_path(path);
         let _ = self.run_sync_schedule(device, queue, None);
         self.status_message = format!(
@@ -2351,7 +2408,9 @@ impl EngineHost {
         let (fixed_ticks, tick_dt) = match self.mode {
             EngineMode::Edit => {
                 if self.state.settings.animate {
-                    self.elapsed_anim += dt * self.state.settings.anim_speed;
+                    let adv = dt * self.state.settings.anim_speed;
+                    self.elapsed_anim += adv;
+                    self.pending_video_dt += adv;
                 }
                 (0, self.clock.fixed_dt)
             }
@@ -2359,6 +2418,7 @@ impl EngineHost {
                 let time_scale = self.debug_cvars.get_f32("time.scale", 1.0).clamp(0.05, 4.0);
                 let n = self.clock.accumulate(dt * time_scale);
                 self.elapsed_anim = self.clock.sim_time * self.state.settings.anim_speed;
+                self.pending_video_dt += dt * time_scale * self.state.settings.anim_speed;
                 (n, self.clock.fixed_dt)
             }
             EngineMode::Play { paused: true } => {
@@ -2406,6 +2466,7 @@ impl EngineHost {
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(n);
         self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(n);
         self.pending_sim_dt = step_dt.unwrap_or(self.clock.fixed_dt);
+        self.pending_video_dt += (n as f32) * self.pending_sim_dt * self.state.settings.anim_speed;
         n
     }
 
@@ -2680,6 +2741,157 @@ impl EngineHost {
                 if let Err(err) = self.transition_play_scene(device, queue, &target_uri) {
                     log::error!("ctx.scene transition failed for '{target_uri}': {err}");
                     self.status_message = err;
+                }
+            }
+        }
+        self.apply_render_ext_script_output(device, queue, out);
+    }
+
+    fn apply_render_ext_script_output(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        out: &ScriptStepOutput,
+    ) {
+        use crate::script_shim::{ScriptRenderExtCmd, ScriptTextureCmd};
+        use engine_core::render_ext::DynamicTextureFormat;
+        use engine_splat::types::{AnimMode, FootprintShape, SplatGpu};
+
+        for cmd in &out.render_cmds {
+            match cmd {
+                ScriptRenderExtCmd::LoadGraph { uri } => {
+                    if let Err(e) = self.load_custom_render_graph_uri(device, queue, uri) {
+                        log::warn!("ctx.render.load_graph('{uri}') failed: {e}");
+                    }
+                }
+                ScriptRenderExtCmd::SetGraphEnabled { name, enabled } => {
+                    self.renderer.set_custom_graph_enabled(name, *enabled);
+                }
+                ScriptRenderExtCmd::SetParamFloats {
+                    graph,
+                    buffer,
+                    values,
+                } => {
+                    if let Err(e) = self
+                        .renderer
+                        .set_custom_graph_param(queue, graph, buffer, values)
+                    {
+                        log::warn!("ctx.render.set_param('{graph}', '{buffer}') failed: {e}");
+                    }
+                }
+            }
+        }
+
+        for cmd in &out.texture_cmds {
+            match cmd {
+                ScriptTextureCmd::Create {
+                    name,
+                    width,
+                    height,
+                    format,
+                } => {
+                    let fmt = DynamicTextureFormat::from_str_name(format).unwrap_or_default();
+                    let _ = self
+                        .renderer
+                        .dynamic_textures_mut()
+                        .ensure_slot(device, name, *width, *height, fmt);
+                }
+                ScriptTextureCmd::UploadRgba8 {
+                    name,
+                    width,
+                    height,
+                    srgb,
+                    bytes,
+                } => {
+                    let _ = self.renderer.dynamic_textures_mut().upload_rgba8(
+                        device,
+                        queue,
+                        name,
+                        *width,
+                        *height,
+                        *srgb,
+                        bytes,
+                    );
+                }
+                ScriptTextureCmd::DrawTextGrid {
+                    name,
+                    cols,
+                    rows,
+                    text,
+                    fg,
+                    bg,
+                } => {
+                    let c = (*cols).clamp(1, 256) as usize;
+                    let r = (*rows).clamp(1, 128) as usize;
+                    let mut cells = vec![b' '; c * r];
+                    for (ri, line) in text.lines().take(r).enumerate() {
+                        for (ci, ch) in line.bytes().take(c).enumerate() {
+                            cells[ri * c + ci] = ch;
+                        }
+                    }
+                    let _ = self.renderer.dynamic_textures_mut().draw_text_grid(
+                        device,
+                        queue,
+                        name,
+                        *cols,
+                        *rows,
+                        &cells,
+                        *fg,
+                        *bg,
+                    );
+                }
+            }
+        }
+
+        for patch in &out.splat_patches {
+            let abs_off = if patch.entity.0 == 0 {
+                patch.offset
+            } else if let Some(&(base, cap)) = self.dynamic_splat_ranges.get(&patch.entity) {
+                if patch.offset >= cap {
+                    continue;
+                }
+                base + patch.offset
+            } else {
+                continue;
+            };
+            let max_len = if patch.entity.0 == 0 {
+                patch.splats.len()
+            } else {
+                let cap = self.dynamic_splat_ranges[&patch.entity].1;
+                patch.splats.len().min((cap - patch.offset) as usize)
+            };
+            let gpu_splats: Vec<SplatGpu> = patch.splats[..max_len]
+                .iter()
+                .map(|pt| {
+                    SplatGpu::new(
+                        Vec3::from(pt.pos),
+                        pt.opacity,
+                        [
+                            pt.scale[0] * pt.scale[0],
+                            0.0,
+                            0.0,
+                            pt.scale[1] * pt.scale[1],
+                            0.0,
+                            pt.scale[2] * pt.scale[2],
+                        ],
+                        pt.color,
+                        0,
+                        0,
+                        FootprintShape::default(),
+                        0,
+                        Vec3::from(pt.normal),
+                        AnimMode::Static,
+                        0.0,
+                        0.0,
+                        0.0,
+                    )
+                })
+                .collect();
+            if let Ok(n) = self.pool.patch_splat_slice(queue, abs_off, &gpu_splats) {
+                let start = abs_off as usize;
+                let end = (start + n).min(self.pool_splats_cpu.len());
+                if end > start {
+                    self.pool_splats_cpu[start..end].copy_from_slice(&gpu_splats[..(end - start)]);
                 }
             }
         }
@@ -3571,6 +3783,11 @@ impl EngineHost {
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
+            self.dynamic_splat_ranges = assembled
+                .dynamic_splat_bindings
+                .into_iter()
+                .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
+                .collect();
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -4411,6 +4628,11 @@ impl EngineHost {
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
+            self.dynamic_splat_ranges = assembled
+                .dynamic_splat_bindings
+                .into_iter()
+                .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
+                .collect();
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -5361,6 +5583,11 @@ impl EngineHost {
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
             self.entity_to_material = assembled.entity_to_material;
+            self.dynamic_splat_ranges = assembled
+                .dynamic_splat_bindings
+                .into_iter()
+                .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
+                .collect();
         }
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
@@ -6935,6 +7162,233 @@ impl EngineHost {
         self.loaded_bloom_kernel_uri = target_uri.to_string();
     }
 
+    /// Sync `VideoSourceComp`, `TexturedSurfaceComp`, and offscreen RTT `UiCanvasComp` batches to `SplatRenderer`.
+    pub fn sync_dynamic_surfaces_and_videos(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dt: f32,
+        advance_time: bool,
+    ) {
+        if let Some(ref mut pw) = self.play_world {
+            crate::video_bridge::sync_textured_surfaces_and_videos(
+                pw,
+                &self.state.assets,
+                device,
+                queue,
+                &mut self.renderer,
+                &mut self.video_cache,
+                dt,
+                advance_time,
+            );
+        } else {
+            crate::video_bridge::sync_textured_surfaces_and_videos(
+                &mut self.state.world,
+                &self.state.assets,
+                device,
+                queue,
+                &mut self.renderer,
+                &mut self.video_cache,
+                dt,
+                advance_time,
+            );
+        }
+    }
+
+    pub fn flush_dynamic_surfaces_and_videos(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        let dt = std::mem::take(&mut self.pending_video_dt);
+        self.sync_dynamic_surfaces_and_videos(device, queue, dt, dt > 0.0);
+    }
+
+    pub fn active_web_video_targets(&self) -> Vec<(String, String)> {
+        use engine_core::render_ext::VideoSourceKind;
+        use engine_ecs::components::VideoSourceComp;
+        let world = self.active_world();
+        let mut out = Vec::new();
+        for &id in world.entity_ids() {
+            if !world.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = world.hecs_entity(id) else {
+                continue;
+            };
+            if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
+                if let VideoSourceKind::WebVideoElement { ref element_id } = vs.source {
+                    let slot = vs.target_slot.trim();
+                    if !slot.is_empty() && !element_id.trim().is_empty() {
+                        out.push((slot.to_string(), element_id.trim().to_string()));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    pub fn load_custom_render_graph_uri(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        uri: &str,
+    ) -> Result<String, String> {
+        let trimmed = uri.trim();
+        let bytes = self.state.assets.read_raw_uri_bytes(trimmed)?;
+        let ron_text = String::from_utf8(bytes)
+            .map_err(|e| format!("Custom RenderGraph '{trimmed}' is not valid UTF-8: {e}"))?;
+        let spec: engine_core::render_ext::CustomRenderGraphSpec = ron::from_str(&ron_text)
+            .map_err(|e| format!("Failed to parse Custom RenderGraph '{trimmed}': {e}"))?;
+        let name = spec.name.clone();
+        self.register_custom_render_graph_spec(device, queue, spec)?;
+        self.loaded_custom_graph_uris
+            .insert(trimmed.to_string(), Some(name.clone()));
+        Ok(name)
+    }
+
+    pub fn register_custom_render_graph_spec(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        spec: engine_core::render_ext::CustomRenderGraphSpec,
+    ) -> Result<(), String> {
+        let mut shaders = HashMap::new();
+        for pass in &spec.passes {
+            if pass.inline_wgsl.is_none() {
+                let s_uri = pass.shader_uri.trim();
+                if !s_uri.is_empty() && !shaders.contains_key(s_uri) {
+                    let s_bytes = self.state.assets.read_raw_uri_bytes(s_uri)?;
+                    let wgsl = String::from_utf8(s_bytes).map_err(|e| {
+                        format!("Shader '{s_uri}' is not valid UTF-8: {e}")
+                    })?;
+                    shaders.insert(s_uri.to_string(), wgsl);
+                }
+            }
+        }
+        self.renderer
+            .register_custom_render_graph(device, queue, spec, &shaders)
+    }
+
+    pub fn sync_custom_render_passes(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use engine_ecs::components::CustomRenderPassComp;
+
+        let mut comps: Vec<(String, bool, Vec<(String, Vec<f32>)>)> = Vec::new();
+        let world = self.active_world();
+        for &id in world.entity_ids() {
+            if !world.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = world.hecs_entity(id) else {
+                continue;
+            };
+            if let Ok(cr) = world.ecs.get::<&CustomRenderPassComp>(e) {
+                let uri = cr.graph_uri.trim();
+                if !uri.is_empty() {
+                    let params = cr
+                        .params
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect();
+                    comps.push((uri.to_string(), cr.enabled, params));
+                }
+            }
+        }
+
+        for (uri, enabled, params) in comps {
+            let graph_name = if let Some(cached) = self.loaded_custom_graph_uris.get(&uri) {
+                cached.clone()
+            } else {
+                match self.load_custom_render_graph_uri(device, queue, &uri) {
+                    Ok(name) => Some(name),
+                    Err(e) => {
+                        log::warn!("CustomRenderPassComp load '{uri}' failed: {e}");
+                        self.loaded_custom_graph_uris.insert(uri.clone(), None);
+                        None
+                    }
+                }
+            };
+            if let Some(graph_name) = graph_name {
+                self.renderer.set_custom_graph_enabled(&graph_name, enabled);
+                for (buf, vals) in params {
+                    let _ = self
+                        .renderer
+                        .set_custom_graph_param(queue, &graph_name, &buf, &vals);
+                }
+            }
+        }
+
+        self.drain_native_render_ext_cmds(device, queue);
+    }
+
+    fn drain_native_render_ext_cmds(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        use crate::native_plugins::NativeRenderExtCmd;
+        use engine_splat::types::SplatGpu;
+
+        for cmd in crate::native_plugins::drain_render_ext_cmds() {
+            match cmd {
+                NativeRenderExtCmd::RegisterRenderGraph { ron_spec } => {
+                    match ron::from_str::<engine_core::render_ext::CustomRenderGraphSpec>(&ron_spec)
+                    {
+                        Ok(spec) => {
+                            if let Err(e) = self.register_custom_render_graph_spec(device, queue, spec) {
+                                log::warn!("[native-plugin] register_render_graph failed: {e}");
+                            }
+                        }
+                        Err(e) => {
+                            log::warn!("[native-plugin] invalid CustomRenderGraphSpec RON: {e}");
+                        }
+                    }
+                }
+                NativeRenderExtCmd::SetRenderParam {
+                    graph,
+                    buffer,
+                    values,
+                } => {
+                    let _ = self
+                        .renderer
+                        .set_custom_graph_param(queue, &graph, &buffer, &values);
+                }
+                NativeRenderExtCmd::UploadTextureRgba8 {
+                    slot,
+                    width,
+                    height,
+                    rgba,
+                } => {
+                    let _ = self.renderer.dynamic_textures_mut().upload_rgba8(
+                        device,
+                        queue,
+                        &slot,
+                        width,
+                        height,
+                        true,
+                        &rgba,
+                    );
+                }
+                NativeRenderExtCmd::PatchSplatSlice {
+                    entity_id,
+                    offset,
+                    raw_splat_bytes,
+                } => {
+                    let splats: &[SplatGpu] = bytemuck::cast_slice(&raw_splat_bytes);
+                    let abs_off = if entity_id == 0 {
+                        offset
+                    } else if let Some(&(base, cap)) =
+                        self.dynamic_splat_ranges.get(&EntityId(entity_id))
+                    {
+                        if offset >= cap {
+                            continue;
+                        }
+                        base + offset
+                    } else {
+                        continue;
+                    };
+                    let _ = self.pool.patch_splat_slice(queue, abs_off, splats);
+                }
+            }
+        }
+    }
+
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
     pub(crate) fn encode_render_stage(
         &mut self,
@@ -6947,6 +7401,23 @@ impl EngineHost {
         let eff_settings = self.effective_render_settings();
         self.sync_scene_lighting(&eff_settings);
         self.sync_bloom_kernel(device, queue, &eff_settings);
+        self.flush_dynamic_surfaces_and_videos(device, queue);
+        self.sync_custom_render_passes(device, queue);
+        let rtt_cams =
+            engine_scene::scene_doc::resolve_rtt_cameras(self.active_world(), &eff_cam);
+        for (slot, sub_cam) in rtt_cams {
+            self.renderer.render_sub_camera_to_slot(
+                device,
+                queue,
+                encoder,
+                &slot,
+                &self.pool,
+                &self.pool_splats_cpu,
+                &sub_cam,
+                &eff_settings,
+                self.elapsed_anim,
+            );
+        }
         let (vw, vh) = self.last_viewport_size;
         self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
         self.renderer.encode_frame(

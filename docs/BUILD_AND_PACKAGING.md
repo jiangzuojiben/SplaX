@@ -21,7 +21,7 @@ cargo run --release -p xtask -- dist-engine --out-dir dist/engine
 cargo run --release -p xtask -- dist-engine --skip-web --out-dir dist/engine
 
 # Verify SHA-256 digests of every staged export template
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.1.0/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.2.0/templates
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
@@ -63,10 +63,11 @@ python -m http.server 8080 --directory dist/web
 ```
 
 ### WebGPU Production Checklist
-- **Shader Limits**: All engine WGSL shaders enforce `maxStorageBuffersPerShaderStage ≤ 8` and 16-byte uniform alignment.
+- **Shader Limits**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, and 16-byte uniform alignment.
+- **VFS-First External Assets**: `splaxpak` shipping archives bundle external `.glb`/`.ply`/`.vox`/`.cvol`, shaders, and frames via `AssetByteSource`, loading without raw disk files.
 - **Fonts**: Bundled `SmileySans-Oblique.woff2` lives under `templates/web_shell/fonts/` for zero external CDN dependency.
-- **Audio & Input**: Browser WebAudio unlocks on first user gesture; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.
-- **Luau Sidecar**: Place compiled `luau_vm.wasm` (built from `native/luau_wasm_sidecar/`) next to `luau_bridge.js` for full browser Luau execution.
+- **Audio, Video & Input**: Browser WebAudio unlocks on first user gesture; `VideoSourceComp::WebVideoElement` syncs `<video>` elements via `copyExternalImageToTexture`; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.
+- **Luau Sidecar**: Build `luau_vm.wasm` via `cargo run -p xtask -- build-luau-wasm` and place next to `luau_bridge.js` for full browser Luau `LuauWebRuntime` execution.
 
 ---
 

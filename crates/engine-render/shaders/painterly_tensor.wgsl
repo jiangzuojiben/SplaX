@@ -25,6 +25,10 @@ struct PainterlyUniform {
     ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
     ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
     frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
+    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
+    relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
+    zone_bounds: array<vec4<f32>, 4>,
+    zone_mods: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;

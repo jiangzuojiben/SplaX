@@ -577,14 +577,15 @@ fn cs_volume_raymarch(
                     let smp = sample_volume_at_world(v, wpos, time);
                     let d = smp.x * v.albedo_density.w;
                     if (d > 1e-4 || smp.y > 1e-4) {
+                        let bc = eval_iridescent_band_color(v, wpos, time);
                         d_total = d_total + d;
-                        albedo_acc = albedo_acc + v.albedo_density.rgb * d;
+                        albedo_acc = albedo_acc + bc.rgb * d;
                         absorb_acc = absorb_acc + v.emissive_absorb.w * d;
                         phase_acc = phase_acc + v.phase_params * d;
                         gi_occ_acc = gi_occ_acc + smp.z * d;
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
-                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
+                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bc.rgb * (bc.w * 0.45 * d) + bb;
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -593,14 +594,15 @@ fn cs_volume_raymarch(
                     let smp = sample_volume_at_world(v, wpos, time);
                     let d = smp.x * v.albedo_density.w;
                     if (d > 1e-4 || smp.y > 1e-4) {
+                        let bc = eval_iridescent_band_color(v, wpos, time);
                         d_total = d_total + d;
-                        albedo_acc = albedo_acc + v.albedo_density.rgb * d;
+                        albedo_acc = albedo_acc + bc.rgb * d;
                         absorb_acc = absorb_acc + v.emissive_absorb.w * d;
                         phase_acc = phase_acc + v.phase_params * d;
                         gi_occ_acc = gi_occ_acc + smp.z * d;
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
-                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
+                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bc.rgb * (bc.w * 0.45 * d) + bb;
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -609,14 +611,15 @@ fn cs_volume_raymarch(
                     let smp = sample_volume_at_world(v, wpos, time);
                     let d = smp.x * v.albedo_density.w;
                     if (d > 1e-4 || smp.y > 1e-4) {
+                        let bc = eval_iridescent_band_color(v, wpos, time);
                         d_total = d_total + d;
-                        albedo_acc = albedo_acc + v.albedo_density.rgb * d;
+                        albedo_acc = albedo_acc + bc.rgb * d;
                         absorb_acc = absorb_acc + v.emissive_absorb.w * d;
                         phase_acc = phase_acc + v.phase_params * d;
                         gi_occ_acc = gi_occ_acc + smp.z * d;
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
-                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
+                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bc.rgb * (bc.w * 0.45 * d) + bb;
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -625,14 +628,15 @@ fn cs_volume_raymarch(
                     let smp = sample_volume_at_world(v, wpos, time);
                     let d = smp.x * v.albedo_density.w;
                     if (d > 1e-4 || smp.y > 1e-4) {
+                        let bc = eval_iridescent_band_color(v, wpos, time);
                         d_total = d_total + d;
-                        albedo_acc = albedo_acc + v.albedo_density.rgb * d;
+                        albedo_acc = albedo_acc + bc.rgb * d;
                         absorb_acc = absorb_acc + v.emissive_absorb.w * d;
                         phase_acc = phase_acc + v.phase_params * d;
                         gi_occ_acc = gi_occ_acc + smp.z * d;
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
-                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
+                        emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bc.rgb * (bc.w * 0.45 * d) + bb;
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }

@@ -547,3 +547,270 @@ fn infra_splaxpak_cooked_bundle_and_user_save_roundtrip() {
     host.stop_play();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn splaxpak_loads_external_glb_ply_vox_cvol_without_disk_files() {
+    use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_splats_to_bytes};
+    use engine_core::render_settings::{AnimMode, FootprintShape};
+    use engine_ecs::components::{DirectionalLightComp, SplatAssetRefComp};
+    use engine_splat::types::SplatGpu;
+    use engine_volume::{
+        VolumeBakeConfig, VolumeComp, VolumePresetKind, VolumeSourceKind, bake_preset_volume,
+    };
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let Ok(gpu) = GpuContext::new_headless() else {
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join("splax_m1_pak_external_assets_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let proj_dir = tmp_dir.join("game_src");
+    std::fs::create_dir_all(proj_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(proj_dir.join("assets")).unwrap();
+
+    // 1. Generate valid synthetic .glb, .ply, .vox, and .cvol assets inside game_src/assets/
+    let sample_splats = vec![
+        SplatGpu::new(
+            Vec3::new(0.0, 0.2, 0.0),
+            0.95,
+            [0.08, 0.0, 0.0, 0.08, 0.0, 0.08],
+            [240, 120, 60],
+            0,
+            10,
+            FootprintShape::HardDisc,
+            1,
+            Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        ),
+        SplatGpu::new(
+            Vec3::new(0.35, 0.4, 0.1),
+            0.95,
+            [0.08, 0.0, 0.0, 0.08, 0.0, 0.08],
+            [60, 210, 140],
+            0,
+            11,
+            FootprintShape::HardDisc,
+            2,
+            Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        ),
+    ];
+
+    let glb_bytes = export_splats_to_bytes(
+        &sample_splats,
+        &AssetExportOptions {
+            format: AssetFormat::Glb,
+            ..Default::default()
+        },
+    )
+    .expect("export glb");
+    let ply_bytes = export_splats_to_bytes(
+        &sample_splats,
+        &AssetExportOptions {
+            format: AssetFormat::Ply,
+            ..Default::default()
+        },
+    )
+    .expect("export ply");
+    let vox_bytes = export_splats_to_bytes(
+        &sample_splats,
+        &AssetExportOptions {
+            format: AssetFormat::Vox,
+            ..Default::default()
+        },
+    )
+    .expect("export vox");
+    let cvol = bake_preset_volume(&VolumeBakeConfig {
+        name: "PakCloud".into(),
+        preset: VolumePresetKind::SmokePlume,
+        resolution: 16,
+        frames: 2,
+        frame_rate: 8.0,
+        empty_threshold: 0.02,
+        generate_mip1: true,
+    });
+    let cvol_bytes = cvol.to_bytes();
+
+    std::fs::write(proj_dir.join("assets/prop.glb"), &glb_bytes).unwrap();
+    std::fs::write(proj_dir.join("assets/cloud.ply"), &ply_bytes).unwrap();
+    std::fs::write(proj_dir.join("assets/block.vox"), &vox_bytes).unwrap();
+    std::fs::write(proj_dir.join("assets/smoke.cvol"), &cvol_bytes).unwrap();
+
+    // 2. Build a SceneDoc v1 referencing all 4 external assets via res://assets/*
+    let mut world = engine_ecs::world::GameWorld::new(engine_ecs::world::SceneMeta {
+        name: "Packed External Assets Scene".into(),
+        default_res: 0.12,
+        default_palette: None,
+        background: [0.05, 0.07, 0.12],
+    });
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PakGlb".into(),
+            transform: Transform {
+                pos: [-1.2, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                source_uri: Some("res://assets/prop.glb".into()),
+                ..Default::default()
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PakPly".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                source_uri: Some("res://assets/cloud.ply".into()),
+                ..Default::default()
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PakVox".into(),
+            transform: Transform {
+                pos: [1.2, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                source_uri: Some("res://assets/block.vox".into()),
+                ..Default::default()
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PakVolume".into(),
+            transform: Transform {
+                pos: [0.0, 0.8, 0.0],
+                scale: [1.5, 1.5, 1.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "volume",
+            &VolumeComp {
+                source: VolumeSourceKind::SparseAsset {
+                    uri: "res://assets/smoke.cvol".into(),
+                    preset: VolumePresetKind::SmokePlume,
+                    bake_res: 16,
+                    frame_rate: 8.0,
+                    looping: true,
+                    playback_time: 0.0,
+                },
+                density_scale: 2.0,
+                absorption_scale: 0.4,
+                cast_volumetric_shadow: false,
+                ..Default::default()
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Sun".into(),
+            ..Default::default()
+        }
+        .with_comp("directional_light", &DirectionalLightComp::default()),
+    );
+    let doc = SceneDoc::from_world(&world);
+    doc.save_ron(&proj_dir.join("scenes/main.ron")).unwrap();
+
+    let mut manifest = ProjectManifest::default();
+    manifest.name = "M1PakTest".into();
+    manifest.startup_scene = "res://scenes/main.ron".into();
+    std::fs::write(
+        proj_dir.join(PROJECT_MANIFEST_FILENAME),
+        ron::ser::to_string_pretty(&manifest, ron::ser::PrettyConfig::default()).unwrap(),
+    )
+    .unwrap();
+
+    let pak_path = tmp_dir.join("standalone.splaxpak");
+    let report = pack_directory_with_options(&proj_dir, &pak_path, &SplaxPakCookOptions::default())
+        .expect("pack external assets");
+    assert_eq!(report.file_count, 6);
+
+    // 3. Delete source folder completely so ZERO disk files remain!
+    std::fs::remove_dir_all(&proj_dir).expect("remove source dir");
+    assert!(!proj_dir.exists());
+
+    // 4. Load purely from .splaxpak and verify splats + cvol + headless render succeed!
+    let project = ProjectContext::open_pak(&pak_path).expect("open standalone pak");
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        200,
+        project,
+        None,
+    );
+    host.state.camera.target = Vec3::new(0.0, 0.25, 0.0);
+    host.state.camera.distance = 4.2;
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let eff_cam = host.effective_camera();
+    let eff_settings = host.effective_render_settings();
+    host.sync_scene_lighting(&eff_settings);
+
+    assert!(
+        host.pool.splat_count >= 4,
+        "Expected GLB+PLY+VOX splats loaded strictly from .splaxpak, got {}",
+        host.pool.splat_count
+    );
+    assert!(
+        host.state.assets.volume_cache_count() >= 1,
+        "Expected .cvol volume cached from .splaxpak"
+    );
+    // Verify repeated URI load hits the VFS volume cache (0 extra disk/file loads!)
+    let loads_before = host.state.assets.file_load_count();
+    let vol_ref = host
+        .state
+        .assets
+        .ensure_volume_uri_loaded("res://assets/smoke.cvol")
+        .expect("ensure_volume_uri_loaded res://assets/smoke.cvol");
+    assert_eq!(vol_ref.name, "PakCloud");
+    assert_eq!(host.state.assets.file_load_count(), loads_before);
+
+    let (_w, _h, rgba) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &eff_cam,
+        &eff_settings,
+        0.1,
+        1,
+    );
+    let unique_colors: std::collections::HashSet<[u8; 3]> =
+        rgba.chunks_exact(4).map(|c| [c[0], c[1], c[2]]).collect();
+    assert!(
+        unique_colors.len() >= 4,
+        "Packed .splaxpak scene with GLB/PLY/VOX/CVOL must render rich pixels, got {} unique colors",
+        unique_colors.len()
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

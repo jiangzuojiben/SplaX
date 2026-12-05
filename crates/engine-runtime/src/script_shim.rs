@@ -177,6 +177,36 @@ mod null_backend {
         SetBus { bus: String, volume_db: Option<f32>, mute: Option<bool>, solo: Option<bool>, bypass_fx: Option<bool> },
     }
 
+    #[derive(Clone, Debug)]
+    pub enum ScriptRenderExtCmd {
+        LoadGraph { uri: String },
+        SetGraphEnabled { name: String, enabled: bool },
+        SetParamFloats { graph: String, buffer: String, values: Vec<f32> },
+    }
+
+    #[derive(Clone, Debug)]
+    pub enum ScriptTextureCmd {
+        Create { name: String, width: u32, height: u32, format: String },
+        UploadRgba8 { name: String, width: u32, height: u32, srgb: bool, bytes: Vec<u8> },
+        DrawTextGrid { name: String, cols: u32, rows: u32, text: String, fg: [u8; 4], bg: [u8; 4] },
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct DynamicSplatPointDto {
+        pub pos: [f32; 3],
+        pub scale: [f32; 3],
+        pub color: [u8; 3],
+        pub opacity: f32,
+        pub normal: [f32; 3],
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ScriptSplatPatchCmd {
+        pub entity: EntityId,
+        pub offset: u32,
+        pub splats: Vec<DynamicSplatPointDto>,
+    }
+
     #[derive(Clone, Debug, Default)]
     pub struct ScriptStepOutput {
         pub impulses: Vec<([f32; 3], [f32; 3], f32)>,
@@ -201,6 +231,9 @@ mod null_backend {
         pub cursor_locked: Option<bool>,
         pub ui_changed: bool,
         pub volumes_changed: bool,
+        pub render_cmds: Vec<ScriptRenderExtCmd>,
+        pub texture_cmds: Vec<ScriptTextureCmd>,
+        pub splat_patches: Vec<ScriptSplatPatchCmd>,
         pub logs: Vec<ScriptLogEntry>,
     }
 
@@ -230,6 +263,9 @@ mod null_backend {
             }
             self.ui_changed |= other.ui_changed;
             self.volumes_changed |= other.volumes_changed;
+            self.render_cmds.extend(other.render_cmds);
+            self.texture_cmds.extend(other.texture_cmds);
+            self.splat_patches.extend(other.splat_patches);
             self.logs.extend(other.logs);
         }
     }

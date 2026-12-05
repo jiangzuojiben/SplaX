@@ -58,6 +58,9 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly; Level Sequencer `play`, `pause`, `stop`, `seek` |
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
 | `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
+| `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over `.rgraph.ron` + WebGPU-verified WGSL passes |
+| `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for 3D `TexturedSurfaceComp` (`dyn://<slot>`) & custom WGSL bindings |
+| `ctx.splat` | Play-mode bounded GPU splat buffer patching (`update_range`, `<= 16,384` splats/frame) against pre-allocated `DynamicSplatComp` slices with `Stop` rollback |
 | `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |
 
 ---

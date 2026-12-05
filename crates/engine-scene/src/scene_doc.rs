@@ -1495,6 +1495,12 @@ pub fn spawn_compiled_world_plan(
 /// Transform/Active/Material edits update a single 96B GPU instance slot and recompute world
 /// bounds in O(instances) with ZERO CPU re-baking and ZERO splat buffer re-uploads!
 #[derive(Clone, Debug)]
+pub struct DynamicSplatBinding {
+    pub entity_id: EntityId,
+    pub splat_offset: u32,
+    pub capacity: u32,
+}
+
 pub struct AssembledScene {
     pub local_splats: Vec<SplatGpu>,
     pub splat_instance_ids: Vec<u32>,
@@ -1507,6 +1513,7 @@ pub struct AssembledScene {
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
     pub wind_foliage_bindings: Vec<WindFoliageBinding>,
+    pub dynamic_splat_bindings: Vec<DynamicSplatBinding>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -1776,6 +1783,7 @@ pub fn assemble_scene_instances(
     let mut terrain_trail_bindings = Vec::new();
     let mut chemistry_surface_bindings = Vec::new();
     let mut wind_foliage_bindings = Vec::new();
+    let mut dynamic_splat_bindings = Vec::new();
 
     for &id in world.entity_ids() {
         // 0. Chunked TerrainComp entity (incremental per-chunk AssetServer cache!)
@@ -1884,6 +1892,64 @@ pub fn assemble_scene_instances(
         let Some((aid, _model, _ext_mat, _is_external)) =
             resolve_entity_local_asset_opts(world, id, assets, default_res, true)
         else {
+            if let Some(e) = world.hecs_entity(id) {
+                if let Ok(dsc) = world.ecs.get::<&engine_ecs::components::DynamicSplatComp>(e) {
+                    if dsc.enabled && world.is_effective_active(id) {
+                        let cap = dsc.capacity.clamp(1, 65_536);
+                        let (mat_base, per_splat_mat) = emit_entity_materials(
+                            world,
+                            id,
+                            &mut materials,
+                            Some(&mut entity_to_material),
+                            true,
+                        );
+                        if let Some(inst) =
+                            build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat)
+                        {
+                            let inst_idx = instances.len() as u32;
+                            instances.push(inst);
+                            instance_local_bounds
+                                .push((Vec3::splat(-4.0), Vec3::splat(4.0)));
+                            entity_to_instance.insert(id, inst_idx);
+                            let splat_offset = local_splats.len() as u32;
+                            let init_splats: Vec<SplatGpu> = dsc
+                                .initial_uri
+                                .as_deref()
+                                .map(|u| u.trim())
+                                .filter(|u| !u.is_empty())
+                                .and_then(|u| assets.ensure_uri_loaded(u).ok())
+                                .and_then(|aid| assets.get(aid))
+                                .map(|a| a.splats.clone())
+                                .unwrap_or_default();
+                            let placeholder = SplatGpu::new(
+                                Vec3::ZERO,
+                                0.0,
+                                [0.0001, 0.0, 0.0, 0.0001, 0.0, 0.0001],
+                                [255, 255, 255],
+                                0,
+                                0,
+                                engine_splat::types::FootprintShape::default(),
+                                0,
+                                Vec3::Y,
+                                engine_splat::types::AnimMode::Static,
+                                0.0,
+                                0.0,
+                                0.0,
+                            );
+                            for i in 0..(cap as usize) {
+                                local_splats
+                                    .push(init_splats.get(i).copied().unwrap_or(placeholder));
+                            }
+                            splat_instance_ids.resize(local_splats.len(), inst_idx);
+                            dynamic_splat_bindings.push(DynamicSplatBinding {
+                                entity_id: id,
+                                splat_offset,
+                                capacity: cap,
+                            });
+                        }
+                    }
+                }
+            }
             continue;
         };
         let Some(asset) = assets.get(aid) else {
@@ -1993,6 +2059,7 @@ pub fn assemble_scene_instances(
         terrain_trail_bindings,
         chemistry_surface_bindings,
         wind_foliage_bindings,
+        dynamic_splat_bindings,
         bounds_min,
         bounds_max,
     }
@@ -2351,6 +2418,54 @@ pub fn resolve_effective_render_settings(world: &GameWorld, base: &RenderSetting
 /// Find the active primary `CameraComp` entity (falling back to any active `CameraComp`) and
 /// convert its pure `GlobalTransform` rotation/translation + projection parameters into an `OrbitCamera`.
 /// Preserves exact `eye_position() == pos` even at steep top-down/up pitch (`±90°`) and under non-uniform parent scale!
+pub fn orbit_camera_from_comp(
+    cc: &CameraComp,
+    global: Mat4,
+    base_cam: &OrbitCamera,
+) -> OrbitCamera {
+    let pos = global.transform_point3(Vec3::ZERO);
+    // Orthonormal basis via direct axis transform (safe even under sheared non-uniform parent scale!)
+    let fwd = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    let fwd = if fwd.length_squared() > 1e-4 {
+        fwd
+    } else {
+        Vec3::NEG_Z
+    };
+    let right_raw = global.transform_vector3(Vec3::X).normalize_or_zero();
+    let right = if right_raw.length_squared() > 1e-4 {
+        right_raw
+    } else {
+        Vec3::X
+    };
+    let back = -fwd;
+    let pitch = back.y.clamp(-1.0, 1.0).asin().clamp(-1.48, 1.48);
+    let yaw = if back.x * back.x + back.z * back.z > 1e-6 {
+        back.x.atan2(back.z)
+    } else {
+        // Looking straight down/up: recover yaw from camera's world +X right axis!
+        (-right.z).atan2(right.x)
+    };
+    let dist = cc.focus_distance.max(0.5);
+    // Compute target from the clamped (yaw, pitch) basis so eye_position() == pos exactly!
+    let actual_back = Vec3::new(pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos())
+        .normalize();
+    OrbitCamera {
+        target: pos - actual_back * dist,
+        yaw,
+        pitch,
+        roll_rad: 0.0,
+        distance: dist,
+        fov_y_deg: cc.fov_y_deg.clamp(15.0, 110.0),
+        ortho_half_height: cc.ortho_half_height.max(0.25),
+        near: cc.near.max(0.01),
+        far: cc.far.max(cc.near + 1.0),
+        projection: cc.projection,
+        pixel_snap: base_cam.pixel_snap,
+        auto_turntable: false,
+        turntable_speed: base_cam.turntable_speed,
+    }
+}
+
 pub fn resolve_primary_camera(
     world: &GameWorld,
     base_cam: &OrbitCamera,
@@ -2371,47 +2486,7 @@ pub fn resolve_primary_camera(
             .get::<&GlobalTransform>(e)
             .map(|g| g.0)
             .unwrap_or(Mat4::IDENTITY);
-        let pos = global.transform_point3(Vec3::ZERO);
-        // Orthonormal basis via direct axis transform (safe even under sheared non-uniform parent scale!)
-        let fwd = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
-        let fwd = if fwd.length_squared() > 1e-4 {
-            fwd
-        } else {
-            Vec3::NEG_Z
-        };
-        let right_raw = global.transform_vector3(Vec3::X).normalize_or_zero();
-        let right = if right_raw.length_squared() > 1e-4 {
-            right_raw
-        } else {
-            Vec3::X
-        };
-        let back = -fwd;
-        let pitch = back.y.clamp(-1.0, 1.0).asin().clamp(-1.48, 1.48);
-        let yaw = if back.x * back.x + back.z * back.z > 1e-6 {
-            back.x.atan2(back.z)
-        } else {
-            // Looking straight down/up: recover yaw from camera's world +X right axis!
-            (-right.z).atan2(right.x)
-        };
-        let dist = cc.focus_distance.max(0.5);
-        // Compute target from the clamped (yaw, pitch) basis so eye_position() == pos exactly!
-        let actual_back = Vec3::new(pitch.cos() * yaw.sin(), pitch.sin(), pitch.cos() * yaw.cos())
-            .normalize();
-        let cam = OrbitCamera {
-            target: pos - actual_back * dist,
-            yaw,
-            pitch,
-            roll_rad: 0.0,
-            distance: dist,
-            fov_y_deg: cc.fov_y_deg.clamp(15.0, 110.0),
-            ortho_half_height: cc.ortho_half_height.max(0.25),
-            near: cc.near.max(0.01),
-            far: cc.far.max(cc.near + 1.0),
-            projection: cc.projection,
-            pixel_snap: base_cam.pixel_snap,
-            auto_turntable: false,
-            turntable_speed: base_cam.turntable_speed,
-        };
+        let cam = orbit_camera_from_comp(&cc, global, base_cam);
         if cc.is_primary {
             return Some((cam, id));
         }
@@ -2420,6 +2495,39 @@ pub fn resolve_primary_camera(
         }
     }
     fallback
+}
+
+/// Resolve all active secondary `CameraComp` entities that target an offscreen `DynamicTexturePool` RTT slot.
+pub fn resolve_rtt_cameras(
+    world: &GameWorld,
+    base_cam: &OrbitCamera,
+) -> Vec<(String, OrbitCamera)> {
+    let mut out = Vec::new();
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        let Ok(cc) = world.ecs.get::<&CameraComp>(e) else {
+            continue;
+        };
+        let Some(slot) = cc.render_target.as_deref() else {
+            continue;
+        };
+        let slot = slot.trim();
+        if cc.is_primary || slot.is_empty() {
+            continue;
+        }
+        let global = world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .map(|g| g.0)
+            .unwrap_or(Mat4::IDENTITY);
+        out.push((slot.to_string(), orbit_camera_from_comp(&cc, global, base_cam)));
+    }
+    out
 }
 
 /// Bake / assemble an entire `GameWorld` into a world-space `WorldBuffer`, caching all local-space

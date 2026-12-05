@@ -78,7 +78,7 @@ pub fn build_world_ui_overlay_batch(
             continue;
         };
         if let Ok(uc) = world.ecs.get::<&UiCanvasComp>(e) {
-            if uc.enabled {
+            if uc.enabled && uc.render_target.is_none() {
                 canvases.push((uc.layer_order, id, (*uc).clone()));
             }
         }
@@ -158,6 +158,49 @@ pub fn build_world_ui_overlay_batch(
         hovered_node_id,
         clicked_events,
     }
+}
+
+/// Lay out all enabled offscreen-RTT `UiCanvasComp`s (`render_target.is_some()`) into `PendingRttUi` batches.
+pub fn build_world_ui_rtt_batches(world: &GameWorld) -> Vec<engine_render::pipeline::PendingRttUi> {
+    let mut canvases: Vec<(i32, EntityId, UiCanvasComp)> = Vec::new();
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        if let Ok(uc) = world.ecs.get::<&UiCanvasComp>(e) {
+            if uc.enabled
+                && uc
+                    .render_target
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+            {
+                canvases.push((uc.layer_order, id, (*uc).clone()));
+            }
+        }
+    }
+    canvases.sort_by_key(|(layer, id, _)| (*layer, id.0));
+
+    let mut batches = Vec::with_capacity(canvases.len());
+    for (_, _, uc) in canvases {
+        let Some(slot) = uc.render_target.as_deref() else {
+            continue;
+        };
+        let w = uc.render_target_size[0].clamp(16, 4096);
+        let h = uc.render_target_size[1].clamp(16, 4096);
+        let nodes = compute_ui_layout(&uc, w, h, &|_, _| None);
+        let (vertices, indices) = build_ui_quad_batch(&nodes, w, h, None, None);
+        batches.push(engine_render::pipeline::PendingRttUi {
+            target_slot: slot.trim().to_string(),
+            width: w,
+            height: h,
+            vertices,
+            indices,
+        });
+    }
+    batches
 }
 
 /// Inspect all `UiCanvasComp` trees in `world` (used by `splax ui inspect` and `engine.ui_inspect`).

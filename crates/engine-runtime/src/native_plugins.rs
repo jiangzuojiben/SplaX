@@ -15,7 +15,15 @@ use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const SPLAX_PLUGIN_ABI_VERSION: u32 = 1;
+pub const SPLAX_PLUGIN_ABI_VERSION: u32 = 2;
+
+#[derive(Clone, Debug)]
+pub enum NativeRenderExtCmd {
+    RegisterRenderGraph { ron_spec: String },
+    SetRenderParam { graph: String, buffer: String, values: Vec<f32> },
+    UploadTextureRgba8 { slot: String, width: u32, height: u32, rgba: Vec<u8> },
+    PatchSplatSlice { entity_id: u64, offset: u32, raw_splat_bytes: Vec<u8> },
+}
 
 #[repr(C)]
 pub struct SplaxPluginInfo {
@@ -32,6 +40,10 @@ pub struct SplaxHostApi {
     pub log_warn: extern "C" fn(*const c_char),
     pub log_error: extern "C" fn(*const c_char),
     pub emit_bus_event: extern "C" fn(*const c_char, *const c_char) -> i32,
+    pub register_render_graph: extern "C" fn(*const c_char) -> i32,
+    pub set_render_param: extern "C" fn(*const c_char, *const c_char, *const f32, u32) -> i32,
+    pub upload_texture_rgba8: extern "C" fn(*const c_char, u32, u32, *const u8, u32) -> i32,
+    pub patch_splat_slice: extern "C" fn(u64, u32, *const std::ffi::c_void, u32) -> i32,
 }
 
 #[cfg(feature = "native-plugins")]
@@ -47,6 +59,132 @@ type ShutdownFn = unsafe extern "C" fn();
 fn bus_event_queue() -> &'static Mutex<Vec<(String, String)>> {
     static QUEUE: OnceLock<Mutex<Vec<(String, String)>>> = OnceLock::new();
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn render_ext_cmd_queue() -> &'static Mutex<Vec<NativeRenderExtCmd>> {
+    static QUEUE: OnceLock<Mutex<Vec<NativeRenderExtCmd>>> = OnceLock::new();
+    QUEUE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+pub fn drain_render_ext_cmds() -> Vec<NativeRenderExtCmd> {
+    if let Ok(mut q) = render_ext_cmd_queue().lock() {
+        std::mem::take(&mut *q)
+    } else {
+        Vec::new()
+    }
+}
+
+#[cfg(feature = "native-plugins")]
+extern "C" fn host_register_render_graph(ron_spec: *const c_char) -> i32 {
+    if ron_spec.is_null() {
+        return -1;
+    }
+    let Ok(s) = unsafe { CStr::from_ptr(ron_spec) }.to_str() else {
+        return -1;
+    };
+    if let Ok(mut q) = render_ext_cmd_queue().lock() {
+        q.push(NativeRenderExtCmd::RegisterRenderGraph {
+            ron_spec: s.to_string(),
+        });
+        0
+    } else {
+        -2
+    }
+}
+
+#[cfg(feature = "native-plugins")]
+extern "C" fn host_set_render_param(
+    graph: *const c_char,
+    buffer: *const c_char,
+    values: *const f32,
+    count: u32,
+) -> i32 {
+    if graph.is_null() || buffer.is_null() || (count > 0 && values.is_null()) {
+        return -1;
+    }
+    let (Ok(g), Ok(b)) = (
+        unsafe { CStr::from_ptr(graph) }.to_str(),
+        unsafe { CStr::from_ptr(buffer) }.to_str(),
+    ) else {
+        return -1;
+    };
+    let n = (count as usize).min(1024);
+    let vals = if n == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(values, n) }.to_vec()
+    };
+    if let Ok(mut q) = render_ext_cmd_queue().lock() {
+        q.push(NativeRenderExtCmd::SetRenderParam {
+            graph: g.to_string(),
+            buffer: b.to_string(),
+            values: vals,
+        });
+        0
+    } else {
+        -2
+    }
+}
+
+#[cfg(feature = "native-plugins")]
+extern "C" fn host_upload_texture_rgba8(
+    slot: *const c_char,
+    width: u32,
+    height: u32,
+    rgba_ptr: *const u8,
+    byte_len: u32,
+) -> i32 {
+    if slot.is_null() || rgba_ptr.is_null() || width == 0 || height == 0 {
+        return -1;
+    }
+    let Ok(s) = unsafe { CStr::from_ptr(slot) }.to_str() else {
+        return -1;
+    };
+    let expected = (width as usize).saturating_mul(height as usize).saturating_mul(4);
+    if (byte_len as usize) < expected || expected > 64 * 1024 * 1024 {
+        return -1;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(rgba_ptr, expected) }.to_vec();
+    if let Ok(mut q) = render_ext_cmd_queue().lock() {
+        q.push(NativeRenderExtCmd::UploadTextureRgba8 {
+            slot: s.to_string(),
+            width,
+            height,
+            rgba: bytes,
+        });
+        0
+    } else {
+        -2
+    }
+}
+
+#[cfg(feature = "native-plugins")]
+extern "C" fn host_patch_splat_slice(
+    entity_id: u64,
+    offset: u32,
+    splat64_ptr: *const std::ffi::c_void,
+    splat_count: u32,
+) -> i32 {
+    if splat64_ptr.is_null() && splat_count > 0 {
+        return -1;
+    }
+    let capped = (splat_count as usize).min(engine_gpu::splat_pool::MAX_CPU_SPLAT_PATCH_PER_FRAME);
+    let byte_len = capped * std::mem::size_of::<engine_splat::types::SplatGpu>();
+    let bytes = if byte_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(splat64_ptr as *const u8, byte_len) }.to_vec()
+    };
+    if let Ok(mut q) = render_ext_cmd_queue().lock() {
+        q.push(NativeRenderExtCmd::PatchSplatSlice {
+            entity_id,
+            offset,
+            raw_splat_bytes: bytes,
+        });
+        0
+    } else {
+        -2
+    }
 }
 
 #[cfg(feature = "native-plugins")]
@@ -197,9 +335,9 @@ impl NativePluginHost {
                 )
             })?;
         let abi = unsafe { abi_fn() };
-        if abi != SPLAX_PLUGIN_ABI_VERSION {
+        if abi != 1 && abi != SPLAX_PLUGIN_ABI_VERSION {
             return Err(format!(
-                "Native plugin '{}' ABI mismatch: expected {}, got {}",
+                "Native plugin '{}' ABI mismatch: expected 1 or {}, got {}",
                 path.display(),
                 SPLAX_PLUGIN_ABI_VERSION,
                 abi
@@ -276,6 +414,10 @@ impl NativePluginHost {
             log_warn: host_log_warn,
             log_error: host_log_error,
             emit_bus_event: host_emit_bus_event,
+            register_render_graph: host_register_render_graph,
+            set_render_param: host_set_render_param,
+            upload_texture_rgba8: host_upload_texture_rgba8,
+            patch_splat_slice: host_patch_splat_slice,
         };
         let root_cstr = CString::new(project_root.to_string_lossy().as_ref())
             .unwrap_or_else(|_| CString::new("").unwrap());

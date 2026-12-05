@@ -1,4 +1,6 @@
 pub mod bloom_kernel;
+pub mod custom_graph;
+pub mod dynamic_textures;
 pub mod graph;
 pub mod lighting;
 pub mod observability;
@@ -8,6 +10,7 @@ pub mod radix_sort;
 pub mod recorder;
 pub mod settings;
 pub mod targets;
+pub mod textured_surface;
 pub mod ui_overlay;
 pub mod volume;
 pub mod volume_sim;

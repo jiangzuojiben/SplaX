@@ -410,6 +410,83 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
         }
     }
 
+    // Validate project shaders (`shaders/**/*.rgraph.ron` and `shaders/**/*.wgsl`) for WebGPU Core compliance
+    let mut shaders_checked = 0usize;
+    let mut rgraphs_checked = 0usize;
+    if let Some(root) = ctx.vfs.project_root() {
+        let shaders_dir = root.join("shaders");
+        if shaders_dir.is_dir() {
+            let mut stack = vec![shaders_dir];
+            while let Some(dir) = stack.pop() {
+                let Ok(entries) = std::fs::read_dir(&dir) else {
+                    continue;
+                };
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_dir() {
+                        stack.push(p);
+                        continue;
+                    }
+                    let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                    if name.ends_with(".wgsl") {
+                        shaders_checked += 1;
+                        match std::fs::read_to_string(&p) {
+                            Ok(src) => {
+                                if let Err(e) =
+                                    engine_render::custom_graph::validate_custom_wgsl(&src)
+                                {
+                                    issues.push(format!("Shader '{}': {e}", p.display()));
+                                }
+                            }
+                            Err(e) => {
+                                issues.push(format!("Failed to read shader '{}': {e}", p.display()));
+                            }
+                        }
+                    } else if name.ends_with(".rgraph.ron") {
+                        rgraphs_checked += 1;
+                        match std::fs::read_to_string(&p) {
+                            Ok(src) => {
+                                match ron::from_str::<
+                                    engine_core::render_ext::CustomRenderGraphSpec,
+                                >(&src)
+                                {
+                                    Ok(spec) => {
+                                        for pass in &spec.passes {
+                                            if let Some(ref inline) = pass.inline_wgsl {
+                                                shaders_checked += 1;
+                                                if let Err(e) =
+                                                    engine_render::custom_graph::validate_custom_wgsl(inline)
+                                                {
+                                                    issues.push(format!(
+                                                        "RenderGraph '{}' pass '{}': {e}",
+                                                        p.display(),
+                                                        pass.id
+                                                    ));
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(e) => {
+                                        issues.push(format!(
+                                            "RenderGraph '{}': RON parse error: {e}",
+                                            p.display()
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                issues.push(format!(
+                                    "Failed to read RenderGraph '{}': {e}",
+                                    p.display()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     Ok(serde_json::json!({
         "healthy": issues.is_empty(),
         "project_name": ctx.manifest.name,
@@ -417,6 +494,8 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
         "startup_scene": ctx.manifest.startup_scene,
         "startup_scene_ok": startup_ok,
         "scripts_checked": scripts_checked,
+        "shaders_checked": shaders_checked,
+        "rgraphs_checked": rgraphs_checked,
         "autoloads": ctx.manifest.scripts.autoloads,
         "issues": issues,
         "warnings": warnings,

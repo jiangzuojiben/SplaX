@@ -9,7 +9,6 @@ use engine_splat::types::{SplatGpu, WorldBuffer};
 use glam::{Vec2, Vec3};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
-use std::path::Path;
 
 #[derive(Clone, Debug)]
 struct ObjMaterial {
@@ -89,11 +88,9 @@ pub fn decode_obj(
                 }
             }
             "mtllib" => {
-                if let Some(dir) = opts.base_dir.as_deref() {
-                    let mtl_rel = line.strip_prefix("mtllib").unwrap_or("").trim();
-                    if !mtl_rel.is_empty() {
-                        load_mtl_file(&dir.join(mtl_rel), &mut materials);
-                    }
+                let mtl_rel = line.strip_prefix("mtllib").unwrap_or("").trim();
+                if !mtl_rel.is_empty() {
+                    load_mtl_sidecar(mtl_rel, opts, &mut materials);
                 }
             }
             "usemtl" => {
@@ -186,11 +183,22 @@ fn parse_obj_index(tok: &str, len: usize) -> Option<usize> {
     }
 }
 
-fn load_mtl_file(path: &Path, out: &mut HashMap<String, ObjMaterial>) {
-    let Ok(text) = std::fs::read_to_string(path) else {
+fn load_mtl_sidecar(
+    mtl_rel: &str,
+    opts: &AssetImportOptions,
+    out: &mut HashMap<String, ObjMaterial>,
+) {
+    let Ok(bytes) = opts.read_sidecar_bytes(mtl_rel) else {
         return;
     };
-    let dir = path.parent();
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return;
+    };
+    let mtl_rel_norm = mtl_rel.replace('\\', "/");
+    let mtl_sub_dir = mtl_rel_norm
+        .rsplit_once('/')
+        .map(|(d, _)| d)
+        .unwrap_or("");
     let mut cur_name: Option<String> = None;
     for raw_line in text.lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
@@ -231,9 +239,14 @@ fn load_mtl_file(path: &Path, out: &mut HashMap<String, ObjMaterial>) {
                 }
             }
             "map_Kd" => {
-                if let (Some(nm), Some(d)) = (cur_name.as_ref(), dir) {
+                if let Some(nm) = cur_name.as_ref() {
                     let tex_rel = line.strip_prefix("map_Kd").unwrap_or("").trim();
-                    if let Ok(png_bytes) = std::fs::read(d.join(tex_rel)) {
+                    let rel_from_obj = if mtl_sub_dir.is_empty() {
+                        tex_rel.to_string()
+                    } else {
+                        format!("{mtl_sub_dir}/{}", tex_rel.trim_start_matches("./"))
+                    };
+                    if let Ok(png_bytes) = opts.read_sidecar_bytes(&rel_from_obj) {
                         if let Ok(tex) = TextureImage::from_png_bytes(&png_bytes) {
                             if let Some(m) = out.get_mut(nm) {
                                 m.texture = Some(tex);

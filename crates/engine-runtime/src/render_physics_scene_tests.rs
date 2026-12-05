@@ -911,3 +911,882 @@ fn clay_debug_view_strips_albedo_and_preserves_colored_lighting() {
         "Clay view must retain colored local lighting (left_g={clay_left_g:.1}, right_g={clay_right_g:.1})"
     );
 }
+
+#[test]
+fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
+    use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
+    use engine_ecs::components::{TexturedSurfaceComp, VideoSourceComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+    use engine_ui::{UiAnchor, UiCanvasComp, UiNode, UiNodeKind};
+    use engine_vfs::ProjectContext;
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping M2 RTT UI / TexturedSurface GPU test (no GPU adapter available)");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_m2_rtt_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let frames_dir = tmp_dir.join("frames");
+    std::fs::create_dir_all(&frames_dir).unwrap();
+    let scene_path = tmp_dir.join("scene.ron");
+
+    // Write 2 synthetic PNG frames (frame 0 = solid red, frame 1 = solid blue)
+    let img0 = image::RgbaImage::from_pixel(16, 16, image::Rgba([240, 20, 20, 255]));
+    img0.save(frames_dir.join("f_0000.png")).unwrap();
+    let img1 = image::RgbaImage::from_pixel(16, 16, image::Rgba([20, 30, 245, 255]));
+    img1.save(frames_dir.join("f_0001.png")).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    // 1. Offscreen UI RTT canvas driving "crt_tex"
+    let mut crt_root = UiNode::root_container();
+    crt_root.bg_color = [10, 20, 12, 255];
+    let mut panel = UiNode::root_container();
+    panel.id = "crt_glow_bar".to_string();
+    panel.kind = UiNodeKind::Panel;
+    panel.anchor = UiAnchor::Center;
+    panel.size = [110.0, 96.0];
+    panel.bg_color = [30, 255, 70, 255];
+    let mut label = UiNode::root_container();
+    label.id = "crt_text".to_string();
+    label.kind = UiNodeKind::Label;
+    label.anchor = UiAnchor::Center;
+    label.size = [100.0, 24.0];
+    label.text = "SYS OK".to_string();
+    label.text_color = [255, 255, 255, 255];
+    panel.children.push(label);
+    crt_root.children.push(panel);
+
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CrtUiRtt".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "ui_canvas",
+            &UiCanvasComp {
+                enabled: true,
+                layer_order: 0,
+                pixel_scale: 1,
+                render_target: Some("crt_tex".to_string()),
+                render_target_size: [128, 128],
+                root: crt_root,
+            },
+        ),
+    );
+
+    // 2. Left 3D quad bound to "dyn://crt_tex" with bright emissive glow -> HDR + Bloom
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CrtScreen3D".into(),
+            transform: Transform {
+                pos: [-1.15, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "textured_surface",
+            &TexturedSurfaceComp {
+                mesh: TexturedSurfaceMeshKind::Quad {
+                    width: 1.8,
+                    height: 1.8,
+                },
+                albedo_tex: Some("dyn://crt_tex".to_string()),
+                emissive_tex: Some("dyn://crt_tex".to_string()),
+                base_color: [20, 30, 20],
+                emissive_color: [0.3, 1.0, 0.3],
+                emissive_intensity: 2.5,
+                roughness: 0.4,
+                metallic: 0.0,
+                double_sided: true,
+                outline_group_id: 1,
+                cast_shadows: false,
+                enabled: true,
+                ..TexturedSurfaceComp::default()
+            },
+        ),
+    );
+
+    // 3. 3DGS Splat sphere positioned IN FRONT of right edge of CrtScreen3D to test G-Buffer occlusion!
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "FrontOcclusionSphere".into(),
+            transform: Transform {
+                pos: [-0.55, 0.0, 1.1],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.45 },
+                op: CsgOp::Union,
+                res_override: Some(0.08),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [240, 220, 40],
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+
+    // 4. Right 3D quad bound to VideoSourceComp deterministic image sequence "video_seq"
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "VideoBoard".into(),
+            transform: Transform {
+                pos: [1.15, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "video_source",
+            &VideoSourceComp {
+                target_slot: "video_seq".to_string(),
+                source: VideoSourceKind::ImageSequence {
+                    uri_pattern: "res://frames/f_{:04}.png".to_string(),
+                    frame_count: 2,
+                    fps: 10.0,
+                    looping: true,
+                },
+                playing: true,
+                playback_time: 0.0,
+                speed: 1.0,
+            },
+        )
+        .with_comp(
+            "textured_surface",
+            &TexturedSurfaceComp {
+                mesh: TexturedSurfaceMeshKind::Quad {
+                    width: 1.8,
+                    height: 1.8,
+                },
+                albedo_tex: Some("dyn://video_seq".to_string()),
+                emissive_tex: None,
+                base_color: [255, 255, 255],
+                emissive_color: [0.0, 0.0, 0.0],
+                emissive_intensity: 0.0,
+                roughness: 0.5,
+                metallic: 0.0,
+                double_sided: true,
+                outline_group_id: 2,
+                cast_shadows: false,
+                enabled: true,
+                ..TexturedSurfaceComp::default()
+            },
+        ),
+    );
+
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        240,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 4.6;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.outline_enabled = false;
+    host.state.settings.post.bloom_enabled = true;
+    host.state.settings.post.bloom_threshold = 0.8;
+    host.state.settings.post.bloom_intensity = 0.6;
+    host.state.settings.ambient_strength = 0.7;
+
+    let sample_avg_rgb = |rgba: &[u8], w: u32, h: u32, x0: u32, x1: u32| -> (f64, f64, f64) {
+        let mut r = 0.0f64;
+        let mut g = 0.0f64;
+        let mut b = 0.0f64;
+        let mut cnt = 0usize;
+        for y in (h / 3)..((2 * h) / 3) {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                r += rgba[i] as f64;
+                g += rgba[i + 1] as f64;
+                b += rgba[i + 2] as f64;
+                cnt += 1;
+            }
+        }
+        let c = cnt.max(1) as f64;
+        (r / c, g / c, b / c)
+    };
+
+    // Frame 0: CRT screen (left) glows green, Video board (right) shows frame 0 (red)
+    host.sync_dynamic_surfaces_and_videos(&gpu.device, &gpu.queue, 0.0, false);
+    let cam = host.effective_camera();
+    let settings = host.effective_render_settings();
+    host.sync_scene_lighting(&settings);
+    let (w0, h0, px0) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.0,
+        1,
+    );
+    assert!(
+        host.renderer.dynamic_textures().contains("crt_tex"),
+        "UiCanvasComp RTT must allocate and populate 'crt_tex' in DynamicTexturePool"
+    );
+    assert!(
+        host.renderer.dynamic_textures().contains("video_seq"),
+        "VideoSourceComp must upload 'video_seq' in DynamicTexturePool"
+    );
+    let (crt_r, crt_g, crt_b) = sample_avg_rgb(&px0, w0, h0, (w0 * 10) / 100, (w0 * 18) / 100);
+    assert!(
+        crt_g > crt_r + 30.0 && crt_g > crt_b + 30.0 && crt_g > 90.0,
+        "Left 3D CRT quad must show glowing green offscreen RTT UI (r={crt_r:.1}, g={crt_g:.1}, b={crt_b:.1})"
+    );
+    let (vid0_r, _, vid0_b) = sample_avg_rgb(&px0, w0, h0, (w0 * 2) / 3, (w0 * 7) / 8);
+    assert!(
+        vid0_r > vid0_b + 30.0,
+        "Video board frame 0 must display red frame (r={vid0_r:.1}, b={vid0_b:.1})"
+    );
+
+    // Advance 0.15s (@ 10 fps -> frame 1 = blue!)
+    host.sync_dynamic_surfaces_and_videos(&gpu.device, &gpu.queue, 0.15, true);
+    let (w1, h1, px1) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.15,
+        1,
+    );
+    let (vid1_r, _, vid1_b) = sample_avg_rgb(&px1, w1, h1, (w1 * 2) / 3, (w1 * 7) / 8);
+    assert!(
+        vid1_b > vid1_r + 30.0,
+        "Video board after 0.15s must advance deterministically to blue frame 1 (r={vid1_r:.1}, b={vid1_b:.1})"
+    );
+    let vid_rmse = rgba8_rgb_rmse(&px0, &px1);
+    assert!(
+        vid_rmse > 0.05,
+        "Advancing VideoSourceComp frame must measurably change rendered output (rmse={vid_rmse:.4})"
+    );
+
+    // Verify front 3DGS occlusion on center-left where FrontOcclusionSphere (yellow) occludes CrtScreen3D!
+    let (occ_r, occ_g, occ_b) = sample_avg_rgb(&px1, w1, h1, (w1 * 34) / 100, (w1 * 41) / 100);
+    assert!(
+        occ_r > occ_b + 20.0 && occ_g > occ_b + 20.0,
+        "Front 3DGS splat sphere must occlude rear TexturedSurfaceComp (r={occ_r:.1}, g={occ_g:.1}, b={occ_b:.1})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m3_custom_rgraph_glyphoras_and_scanline_ca_and_dynamic_splat_patch() {
+    use engine_core::render_ext::{
+        CustomBindingRef, CustomBufDesc, CustomBufKind, CustomPassDesc, CustomPassKind,
+        CustomRenderGraphSpec, CustomRenderHook, CustomTexDesc, CustomTexSize,
+        CustomWorkgroupMode, DynamicTextureFormat,
+    };
+    use engine_ecs::components::{CustomRenderPassComp, DynamicSplatComp, ScriptComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+    use engine_vfs::ProjectContext;
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping M3 CustomRenderGraph GPU test (no GPU adapter available)");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_m3_rgraph_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("shaders")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+    let scene_path = tmp_dir.join("scene.ron");
+
+    // 1. Write a BeforeBloom WGSL + .rgraph.ron demonstrating `#include "splax/common.wgsl"` + persistent ping-pong
+    let glyph_wgsl = r#"
+#include "splax/common.wgsl"
+
+struct GlyphParams {
+    tint_strength: f32,
+    _pad0: f32,
+    _pad1: f32,
+    _pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> frame: CustomFrameUniform;
+@group(0) @binding(1) var src_hdr: texture_2d<f32>;
+@group(0) @binding(2) var prev_hist: texture_2d<f32>;
+@group(0) @binding(3) var<uniform> params: GlyphParams;
+@group(0) @binding(4) var dst_hdr: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(5) var dst_hist: texture_storage_2d<rgba16float, write>;
+
+@compute @workgroup_size(8, 8, 1)
+fn cs_glyph(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let w = u32(max(frame.params.z, 1.0));
+    let h = u32(max(frame.params.w, 1.0));
+    if (gid.x >= w || gid.y >= h) {
+        return;
+    }
+    let px = vec2<i32>(gid.xy);
+    let base = textureLoad(src_hdr, px, 0).rgb;
+    let prev = textureLoad(prev_hist, px, 0).rgb;
+    let cell = ((gid.x / 8u + gid.y / 8u) & 1u) == 0u;
+    let accent = select(vec3<f32>(0.05, 0.25, 0.9), vec3<f32>(0.1, 0.95, 0.35), cell);
+    let blended = mixbox_lerp(base, accent, clamp(params.tint_strength, 0.0, 1.0));
+    let next_h = mix(blended, prev, 0.25);
+    textureStore(dst_hist, px, vec4<f32>(next_h, 1.0));
+    textureStore(dst_hdr, px, vec4<f32>(next_h, 1.0));
+}
+"#;
+    std::fs::write(tmp_dir.join("shaders/glyph.wgsl"), glyph_wgsl).unwrap();
+
+    let rgraph_spec = CustomRenderGraphSpec {
+        name: "m3_glyph_tint".to_string(),
+        hook: CustomRenderHook::BeforeBloom,
+        enabled: true,
+        priority: 0,
+        textures: vec![CustomTexDesc {
+            name: "hist".to_string(),
+            size: CustomTexSize::Virtual,
+            format: DynamicTextureFormat::Rgba16Float,
+            persistent: true,
+        }],
+        buffers: vec![CustomBufDesc {
+            name: "params".to_string(),
+            kind: CustomBufKind::Uniform,
+            size_bytes: 16,
+            initial_floats: vec![0.75, 0.0, 0.0, 0.0],
+        }],
+        passes: vec![CustomPassDesc {
+            id: "glyph_pass".to_string(),
+            kind: CustomPassKind::Compute {
+                workgroup_mode: CustomWorkgroupMode::TextureTiles8x8,
+            },
+            shader_uri: "res://shaders/glyph.wgsl".to_string(),
+            inline_wgsl: None,
+            entry_point: "cs_glyph".to_string(),
+            bindings: vec![
+                CustomBindingRef::EngineFrameUniform,
+                CustomBindingRef::EngineTex("scene_hdr".to_string()),
+                CustomBindingRef::LocalPrevTex("hist".to_string()),
+                CustomBindingRef::ParamBuf("params".to_string()),
+                CustomBindingRef::EngineTarget("scene_hdr".to_string()),
+                CustomBindingRef::LocalTarget("hist".to_string()),
+            ],
+            color_targets: Vec::new(),
+        }],
+    };
+    let ron_str = ron::ser::to_string_pretty(&rgraph_spec, Default::default()).unwrap();
+    std::fs::write(tmp_dir.join("shaders/glyph.rgraph.ron"), &ron_str).unwrap();
+
+    // 2. Write a Luau script that spawns bright green dynamic splats via `ctx.splat.update_range` during Play
+    let dyn_lua = r#"
+local M = {}
+function M.on_ready(ctx, self)
+    ctx.splat.update_range(ctx.owner, 0, {
+        { pos = { -0.5,  0.0, 0.2 }, scale = { 0.75, 0.75, 0.75 }, color = { 20, 255, 45 }, opacity = 1.0 },
+        { pos = {  0.5,  0.0, 0.2 }, scale = { 0.75, 0.75, 0.75 }, color = { 20, 255, 45 }, opacity = 1.0 },
+        { pos = {  0.0,  0.4, 0.2 }, scale = { 0.75, 0.75, 0.75 }, color = { 20, 255, 45 }, opacity = 1.0 },
+        { pos = {  0.0, -0.4, 0.2 }, scale = { 0.75, 0.75, 0.75 }, color = { 20, 255, 45 }, opacity = 1.0 },
+    })
+end
+return M
+"#;
+    std::fs::write(tmp_dir.join("scripts/dyn_cloud.luau"), dyn_lua).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "StaticBackdropSphere".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, -0.8],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.7 },
+                op: CsgOp::Union,
+                res_override: Some(0.1),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [220, 220, 220],
+                ..PixelMaterialComp::default()
+            },
+        )
+        .with_comp(
+            "custom_render_pass",
+            &CustomRenderPassComp {
+                graph_uri: "res://shaders/glyph.rgraph.ron".to_string(),
+                enabled: false,
+                params: Default::default(),
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "DynCloud".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "dynamic_splat",
+            &DynamicSplatComp {
+                capacity: 64,
+                initial_uri: None,
+                enabled: true,
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "dyn_cloud".to_string(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 3.8;
+    host.state.settings.pixel_scale = 1;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+    host.state.settings.outline_enabled = false;
+    host.state.settings.ambient_strength = 0.8;
+
+    // Baseline frame (custom graph disabled -> 0 custom passes injected)
+    host.sync_custom_render_passes(&gpu.device, &gpu.queue);
+    let cam = host.effective_camera();
+    let settings = host.effective_render_settings();
+    host.sync_scene_lighting(&settings);
+    let (_, _, base_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.0,
+        1,
+    );
+
+    // Invalid WGSL must return Err cleanly without panicking
+    let bad_err = engine_render::custom_graph::validate_custom_wgsl("@compute fn bad( { }");
+    assert!(bad_err.is_err(), "Invalid WGSL must return Err cleanly");
+
+    // Enable the custom BeforeBloom RenderGraph and verify output visibly changes!
+    assert!(
+        host.renderer.set_custom_graph_enabled("m3_glyph_tint", true),
+        "m3_glyph_tint must be registered by CustomRenderPassComp"
+    );
+    let (_, _, custom_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.016,
+        1,
+    );
+    let rgraph_rmse = rgba8_rgb_rmse(&base_px, &custom_px);
+    assert!(
+        rgraph_rmse > 0.05,
+        "Enabling BeforeBloom Custom RenderGraph must visibly alter output (rmse={rgraph_rmse:.4})"
+    );
+
+    // Enter Play -> `ctx.splat.update_range` patches DynamicSplatComp -> Stop rolls back!
+    host.renderer.set_custom_graph_enabled("m3_glyph_tint", false);
+    host.enter_play();
+    host.pause_play();
+    host.step_sim(1, Some(1.0 / 60.0));
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    let cam_play = host.effective_camera();
+    let set_play = host.effective_render_settings();
+    host.sync_scene_lighting(&set_play);
+    let (_, _, play_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_play,
+        &set_play,
+        0.032,
+        1,
+    );
+    let dyn_rmse = rgba8_rgb_rmse(&base_px, &play_px);
+    assert!(
+        dyn_rmse > 0.04,
+        "ctx.splat.update_range must visibly draw dynamic green splats (rmse={dyn_rmse:.4})"
+    );
+
+    host.stop_play();
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    let (_, _, stop_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.0,
+        1,
+    );
+    let stop_rmse = rgba8_rgb_rmse(&base_px, &stop_px);
+    assert!(
+        stop_rmse < 0.01,
+        "stop_play() must roll back DynamicSplatComp & persistent ping-pong state (rmse={stop_rmse:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn m4_stylized_2_painterly_history_mixbox_pixel_rules_scanline_ca_and_iridescent_clouds() {
+    use engine_core::render_settings::{
+        ChromaticAberrationMode, LitEdgeMode, MaterialDitherRule, PainterlyBrushZone,
+        PainterlyReliefLightMode, StylizationPipelineMode,
+    };
+    use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_vfs::ProjectContext;
+    use engine_volume::components::{VolumeComp, VolumeProceduralShape, VolumeSourceKind};
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping M4 Stylized 2.0 GPU test (no GPU adapter available)");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_m4_stylized2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let scene_path = tmp_dir.join("scene.ron");
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let sphere_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "StylizedHeroSphere".into(),
+            transform: Transform {
+                pos: [-0.45, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.95 },
+                op: CsgOp::Union,
+                res_override: Some(0.08),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [55, 130, 235],
+                outline_group_id: 7,
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+    let cloud_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "IridescentCloud".into(),
+            transform: Transform {
+                pos: [0.65, 0.1, 0.0],
+                scale: [1.8, 1.4, 1.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "volume",
+            &VolumeComp {
+                source: VolumeSourceKind::Procedural {
+                    shape: VolumeProceduralShape::Sphere,
+                    fbm_octaves: 3,
+                    fbm_scale: 2.5,
+                    scroll_vel: [0.0; 3],
+                    edge_softness: 0.25,
+                },
+                albedo: [0.88, 0.90, 0.94],
+                density_scale: 3.4,
+                absorption_scale: 0.85,
+                ..VolumeComp::default()
+            },
+        ),
+    );
+
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 4.2;
+    host.state.settings.pixel_scale = 1;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+    host.state.settings.outline_enabled = true;
+    host.state.settings.ambient_strength = 0.45;
+    host.state.settings.relight_strength = 1.4;
+
+    // 1. Painterly Impasto 2.0: off history vs Mixbox + Point2D + 4-Zone Brush + Ping-Pong History
+    host.state.settings.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
+    host.state.settings.painterly.history_enabled = false;
+    host.state.settings.painterly.mixbox_blend = 0.0;
+    host.state.settings.painterly.relief_light_mode = PainterlyReliefLightMode::SceneSun;
+    let cam = host.effective_camera();
+    let s_paint0 = host.effective_render_settings();
+    host.sync_scene_lighting(&s_paint0);
+    let (_, _, paint_base) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_paint0,
+        0.0,
+        1,
+    );
+    assert!(
+        !host
+            .renderer
+            .last_graph_stats()
+            .live_pass_names
+            .contains(&"painterly_history_blend_pass"),
+        "painterly_history_blend_pass must be zero-overhead skipped when history_enabled=false"
+    );
+
+    host.state.settings.painterly.mixbox_blend = 1.0;
+    host.state.settings.painterly.relief_light_mode = PainterlyReliefLightMode::Point2D;
+    host.state.settings.painterly.relief_point_uv = [0.2, 0.8];
+    host.state.settings.painterly.brush_zones[0] = PainterlyBrushZone {
+        enabled: true,
+        hue_range: [0.0, 1.0],
+        sat_min: 0.0,
+        val_min: 0.0,
+        brush_size_mult: 1.65,
+        bristle_density_mult: 1.8,
+        grain_mult: 1.4,
+        paint_opacity_mult: 1.0,
+    };
+    host.state.settings.painterly.history_enabled = true;
+    let s_paint1 = host.effective_render_settings();
+    let (_, _, paint_2_f0) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_paint1,
+        0.016,
+        1,
+    );
+    assert!(
+        host.renderer
+            .last_graph_stats()
+            .live_pass_names
+            .contains(&"painterly_history_blend_pass"),
+        "painterly_history_blend_pass must run when history_enabled=true"
+    );
+    let paint_rmse = rgba8_rgb_rmse(&paint_base, &paint_2_f0);
+    assert!(
+        paint_rmse > 0.03,
+        "Painterly 2.0 Mixbox + Point2D + BrushZone must visibly alter frame (rmse={paint_rmse:.4})"
+    );
+    // Second frame tests cross-frame ping-pong read path cleanly without GPU validation issues
+    let (_, _, _) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_paint1,
+        0.032,
+        1,
+    );
+    host.renderer.reset_painterly_history();
+
+    // 2. Per-Material Pixel Rules & Lit-Side Warm Edge (zero MaterialGpu struct growth)
+    host.state.settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+    host.state.settings.painterly.history_enabled = false;
+    let s_pix0 = host.effective_render_settings();
+    let (_, _, pix_base) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_pix0,
+        0.0,
+        1,
+    );
+
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Rpc,
+        EngineCommand::PatchEntity {
+            id: sphere_id,
+            patch: engine_ecs::world::EntityPatch::default().with_set(
+                "material",
+                &PixelMaterialComp {
+                    color: [55, 130, 235],
+                    outline_group_id: 7,
+                    pixel_dither: MaterialDitherRule::Bayer2x2,
+                    pixel_shade_steps: 4,
+                    lit_edge_mode: LitEdgeMode::LitSideWarm,
+                    lit_edge_color: [255, 224, 120],
+                    edge_dither_fade: 0.75,
+                    ..PixelMaterialComp::default()
+                },
+            ),
+        },
+        None,
+    )
+    .unwrap();
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    let (_, _, pix_rules) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_pix0,
+        0.0,
+        1,
+    );
+    let mat_rules_rmse = rgba8_rgb_rmse(&pix_base, &pix_rules);
+    assert!(
+        mat_rules_rmse > 0.025,
+        "Per-material dither/shade_steps/lit_edge/edge_dither_fade must visibly change Pixel output (rmse={mat_rules_rmse:.4})"
+    );
+
+    // 3. Directional & Masked One-Sided Scanline Chromatic Aberration
+    host.state.settings.post.chromatic_aberration = 2.0;
+    host.state.settings.post.ca_mode = ChromaticAberrationMode::DirectionalScanline;
+    host.state.settings.post.ca_dir_xy = [1.0, 0.0];
+    host.state.settings.post.ca_mask_outline_group_id = 7;
+    host.state.settings.post.ca_one_sided = true;
+    let s_ca = host.effective_render_settings();
+    let (_, _, pix_ca) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_ca,
+        0.016,
+        1,
+    );
+    let ca_rmse = rgba8_rgb_rmse(&pix_rules, &pix_ca);
+    assert!(
+        ca_rmse > 0.015,
+        "Masked directional one-sided scanline CA must visibly displace RGB streaks (rmse={ca_rmse:.4})"
+    );
+
+    // 4. Iridescent Multi-Band Clouds (VolumeComp.band_palette)
+    host.state.settings.post.chromatic_aberration = 0.0;
+    let s_vol = host.effective_render_settings();
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Rpc,
+        EngineCommand::PatchEntity {
+            id: cloud_id,
+            patch: engine_ecs::world::EntityPatch::default().with_set(
+                "volume",
+                &VolumeComp {
+                    source: VolumeSourceKind::Procedural {
+                        shape: VolumeProceduralShape::Sphere,
+                        fbm_octaves: 3,
+                        fbm_scale: 2.5,
+                        scroll_vel: [0.0; 3],
+                        edge_softness: 0.25,
+                    },
+                    albedo: [0.88, 0.90, 0.94],
+                    density_scale: 3.4,
+                    absorption_scale: 0.85,
+                    band_palette: vec![
+                        [1.0, 0.20, 0.72, 1.2],
+                        [0.20, 0.95, 1.0, 1.2],
+                        [1.0, 0.88, 0.22, 1.2],
+                    ],
+                    band_flow_speeds: [0.3, 0.55, 0.8, 1.0],
+                    band_softness: 0.25,
+                    ..VolumeComp::default()
+                },
+            ),
+        },
+        None,
+    )
+    .unwrap();
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    host.sync_scene_lighting(&s_vol);
+    let (_, _, vol_irid) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_vol,
+        0.5,
+        1,
+    );
+    let cloud_rmse = rgba8_rgb_rmse(&pix_rules, &vol_irid);
+    assert!(
+        cloud_rmse > 0.02,
+        "Iridescent multi-band clouds must visibly tint & animate cloud bands (rmse={cloud_rmse:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

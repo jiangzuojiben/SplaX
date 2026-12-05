@@ -841,6 +841,8 @@ pub fn preset_mpm_playground() -> GameWorld {
             far: 150.0,
             focus_distance: 10.5,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });
@@ -1216,6 +1218,8 @@ pub fn preset_gas_arena() -> GameWorld {
             far: 150.0,
             focus_distance: 10.0,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });
@@ -2289,6 +2293,8 @@ pub fn preset_anim_showcase() -> GameWorld {
             far: 150.0,
             focus_distance: 9.0,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });
@@ -3025,6 +3031,8 @@ pub fn preset_terrain_valley() -> GameWorld {
             far: 120.0,
             focus_distance: 15.8,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });

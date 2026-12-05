@@ -530,6 +530,8 @@ pub fn preset_curve_spline_lab() -> GameWorld {
                 far: 150.0,
                 focus_distance: 10.5,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },
@@ -1150,6 +1152,8 @@ pub fn preset_vfx_contact_lab() -> GameWorld {
                 far: 120.0,
                 focus_distance: 8.2,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },
@@ -1855,6 +1859,8 @@ pub fn preset_cinematics_studio_lab() -> GameWorld {
                 far: 140.0,
                 focus_distance: 8.2,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },

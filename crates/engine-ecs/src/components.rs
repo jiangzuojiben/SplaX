@@ -1,3 +1,4 @@
+use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
 use engine_core::render_settings::{AnimMode, AssetId};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
@@ -631,6 +632,10 @@ fn default_focus_dist() -> f32 {
     9.0
 }
 
+fn default_rtt_size() -> [u32; 2] {
+    [256, 256]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct CameraComp {
     #[serde(default)]
@@ -647,6 +652,12 @@ pub struct CameraComp {
     pub focus_distance: f32,
     #[serde(default)]
     pub is_primary: bool,
+    /// Optional `DynamicTexturePool` slot name for offscreen Render-to-Texture (mirrors, CCTV, portals).
+    #[serde(default)]
+    pub render_target: Option<String>,
+    /// Resolution `[width, height]` when `render_target` is `Some(_)`.
+    #[serde(default = "default_rtt_size")]
+    pub render_target_size: [u32; 2],
 }
 
 impl Default for CameraComp {
@@ -659,6 +670,144 @@ impl Default for CameraComp {
             far: default_cam_far(),
             focus_distance: default_focus_dist(),
             is_primary: true,
+            render_target: None,
+            render_target_size: default_rtt_size(),
+        }
+    }
+}
+
+// ─────────────────────────── M2 / M3 Extensibility Components (L1 Pure Data) ───────────────────────────
+
+fn default_surface_color() -> [u8; 3] {
+    [255, 255, 255]
+}
+fn default_roughness_half() -> f32 {
+    0.55
+}
+
+/// Optional 3D textured triangle surface participating in the unified G-Buffer & emissive HDR pass
+/// alongside 3DGS splats (enables 3D CRT/monitor screens bound to UI RTT/video, crisp polygon walls, water planes).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TexturedSurfaceComp {
+    #[serde(default)]
+    pub mesh: TexturedSurfaceMeshKind,
+    /// Static `res://...` image URI OR `dyn://<slot>` dynamic/RTT/video texture slot.
+    #[serde(default)]
+    pub albedo_tex: Option<String>,
+    /// Optional per-texel HDR emissive texture URI (`res://...` or `dyn://<slot>`).
+    #[serde(default)]
+    pub emissive_tex: Option<String>,
+    #[serde(default = "default_surface_color")]
+    pub base_color: [u8; 3],
+    #[serde(default)]
+    pub emissive_color: [f32; 3],
+    #[serde(default)]
+    pub emissive_intensity: f32,
+    #[serde(default = "default_roughness_half")]
+    pub roughness: f32,
+    #[serde(default)]
+    pub metallic: f32,
+    #[serde(default = "default_true")]
+    pub double_sided: bool,
+    #[serde(default)]
+    pub outline_group_id: u16,
+    #[serde(default)]
+    pub cast_shadows: bool,
+    #[serde(default = "default_true")]
+    pub pixel_filter_nearest: bool,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+impl Default for TexturedSurfaceComp {
+    fn default() -> Self {
+        Self {
+            mesh: TexturedSurfaceMeshKind::default(),
+            albedo_tex: None,
+            emissive_tex: None,
+            base_color: default_surface_color(),
+            emissive_color: [1.0, 1.0, 1.0],
+            emissive_intensity: 0.0,
+            roughness: default_roughness_half(),
+            metallic: 0.0,
+            double_sided: true,
+            outline_group_id: 0,
+            cast_shadows: false,
+            pixel_filter_nearest: true,
+            enabled: true,
+        }
+    }
+}
+
+/// Video / animated frame pump writing frames into a named `DynamicTexturePool` slot (`dyn://<target_slot>`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct VideoSourceComp {
+    #[serde(default)]
+    pub target_slot: String,
+    #[serde(default)]
+    pub source: VideoSourceKind,
+    #[serde(default = "default_true")]
+    pub playing: bool,
+    #[serde(default)]
+    pub playback_time: f32,
+    #[serde(default = "default_one")]
+    pub speed: f32,
+}
+
+impl Default for VideoSourceComp {
+    fn default() -> Self {
+        Self {
+            target_slot: "video_main".to_string(),
+            source: VideoSourceKind::default(),
+            playing: true,
+            playback_time: 0.0,
+            speed: 1.0,
+        }
+    }
+}
+
+/// Attaches a project-level declarative `.rgraph.ron` + `.wgsl` RenderGraph extension to the scene.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CustomRenderPassComp {
+    #[serde(default)]
+    pub graph_uri: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    #[serde(default)]
+    pub params: BTreeMap<String, Vec<f32>>,
+}
+
+impl Default for CustomRenderPassComp {
+    fn default() -> Self {
+        Self {
+            graph_uri: String::new(),
+            enabled: true,
+            params: BTreeMap::new(),
+        }
+    }
+}
+
+/// Reserves a dynamic writable GPU splat slice for incremental Luau / C-ABI plugin updates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct DynamicSplatComp {
+    #[serde(default = "default_dyn_splat_cap")]
+    pub capacity: u32,
+    #[serde(default)]
+    pub initial_uri: Option<String>,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_dyn_splat_cap() -> u32 {
+    4096
+}
+
+impl Default for DynamicSplatComp {
+    fn default() -> Self {
+        Self {
+            capacity: default_dyn_splat_cap(),
+            initial_uri: None,
+            enabled: true,
         }
     }
 }

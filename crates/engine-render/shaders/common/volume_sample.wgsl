@@ -10,12 +10,45 @@ struct VolumeInstanceGpu {
     phase_params: vec4<f32>,    // x = g_fwd, y = g_back, z = lobe_blend, w = multi_scatter
     blackbody_proc: vec4<f32>,  // x = blackbody_temp_k, y = blackbody_intensity, z = fbm_scale, w = edge_softness
     scroll_step: vec4<f32>,     // xyz = scroll_vel, w = world_voxel_step
-    meta_flags: vec4<u32>,      // x = source_kind, y = shape_or_sim_slot, z = oct | (stylize<<8) | (flags<<16), w = brick_count
+    meta_flags: vec4<u32>,      // x = source_kind, y = shape_or_sim_slot, z = oct | (stylize<<8) | (flags<<16) | (band_count<<24), w = brick_count
     sparse_offsets: vec4<u32>,  // x = bitmask_off, y = indirection_off, z = gi_occ_off, w = brick_meta_off
     grid_dims_a: vec4<u32>,     // xyz = voxel_dims, w = brick_data_off
     grid_dims_b: vec4<u32>,     // xyz = brick_dims, w = bmx | (bmy<<10) | (bmz<<20)
     gi_occ_dims: vec4<u32>,     // xyz = gi_occ_dims, w = sim_slot
+    band_colors: array<vec4<f32>, 4>,
+    band_flow_soft: vec4<f32>,  // xyz = flow_speeds[0..2], w = band_softness
 };
+
+fn eval_iridescent_band_color(v: VolumeInstanceGpu, wpos: vec3<f32>, time: f32) -> vec4<f32> {
+    let band_count = (v.meta_flags.z >> 24u) & 0x7u;
+    if (band_count == 0u) {
+        return vec4<f32>(v.albedo_density.rgb, 0.0);
+    }
+    let lp = (v.world_to_local * vec4<f32>(wpos, 1.0)).xyz;
+    let y01 = clamp(lp.y + 0.5, 0.0, 1.0);
+    let h_coord = lp.x * 2.2 + lp.z * 1.15;
+    let soft = max(v.band_flow_soft.w, 0.05);
+    let sigma = 0.16 + soft * 0.42;
+
+    var sum_rgb = vec3<f32>(0.0);
+    var sum_w = 0.0;
+    for (var b = 0u; b < band_count; b = b + 1u) {
+        var spd = v.band_flow_soft.x;
+        if (b == 1u) { spd = v.band_flow_soft.y; }
+        else if (b >= 2u) { spd = v.band_flow_soft.z; }
+        let wave = 0.12 * sin(h_coord * (2.5 + f32(b) * 0.9) - time * (1.2 + abs(spd) * 2.5));
+        let band_y = (f32(b) + 0.5) / f32(band_count) + wave;
+        let diff = (y01 - band_y) / sigma;
+        let w = exp(-diff * diff) * max(v.band_colors[b].w, 0.05);
+        sum_rgb = sum_rgb + v.band_colors[b].rgb * w;
+        sum_w = sum_w + w;
+    }
+    if (sum_w > 1e-4) {
+        let irid = sum_rgb / sum_w;
+        return vec4<f32>(mix(v.albedo_density.rgb, irid, 0.88), clamp(sum_w, 0.0, 1.0));
+    }
+    return vec4<f32>(v.albedo_density.rgb, 0.0);
+}
 
 struct TileSegmentGpu {
     vol_indices: u32,

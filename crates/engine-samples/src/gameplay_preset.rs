@@ -1063,6 +1063,8 @@ pub fn preset_gameplay_arena() -> GameWorld {
             far: 120.0,
             focus_distance: 15.6,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });

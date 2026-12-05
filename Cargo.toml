@@ -40,7 +40,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 authors = ["SplaX Contributors"]
 description = "SplaX — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"
@@ -77,6 +77,7 @@ libloading = "0.8"
 
 # Graphics, Windowing & UI
 wgpu = "24"
+naga = { version = "24", features = ["wgsl-in"] }
 winit = "0.30"
 ab_glyph = "0.2"
 egui = "0.31"

@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 pub const POOL_BLOCK_ALIGN: u32 = 256;
 pub const INITIAL_INSTANCE_CAPACITY: u32 = 256;
 pub const INITIAL_MATERIAL_CAPACITY: u32 = 256;
+pub const MAX_CPU_SPLAT_PATCH_PER_FRAME: usize = 16_384;
 
 static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -469,6 +470,38 @@ impl GpuSplatPool {
         let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
         queue.write_buffer(&self.live_splats_buf, byte_offset, bytemuck::cast_slice(splats));
         true
+    }
+
+    /// Bounded per-frame incremental patch into active splats (`MAX_CPU_SPLAT_PATCH_PER_FRAME = 16,384`),
+    /// returning the actual patched count. Rejects out-of-bounds slices cleanly.
+    pub fn patch_splat_slice(
+        &mut self,
+        queue: &wgpu::Queue,
+        offset: u32,
+        splats: &[SplatGpu],
+    ) -> Result<usize, String> {
+        if splats.is_empty() {
+            return Ok(0);
+        }
+        let count = splats.len().min(MAX_CPU_SPLAT_PATCH_PER_FRAME);
+        let start = offset as usize;
+        let end = start.saturating_add(count);
+        if end > self.splat_count as usize {
+            return Err(format!(
+                "patch_splat_slice range [{start}..{end}) exceeds pool splat_count ({})",
+                self.splat_count
+            ));
+        }
+        let byte_offset = (start as u64) * (std::mem::size_of::<SplatGpu>() as u64);
+        let bytes = bytemuck::cast_slice(&splats[..count]);
+        if self.use_live {
+            queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
+        } else {
+            queue.write_buffer(&self.rest_splats_buf, byte_offset, bytes);
+            queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
+        }
+        self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+        Ok(count)
     }
 
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.

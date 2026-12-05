@@ -143,7 +143,7 @@ pub enum GltfExportMode {
 }
 
 /// Options controlling external 3D / 3DGS import & mesh-to-splat baking.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, JsonSchema)]
 pub struct AssetImportOptions {
     /// Optional target sampling spacing (in asset units) for triangle meshes & `.vox` voxels.
     #[serde(default)]
@@ -160,6 +160,37 @@ pub struct AssetImportOptions {
     /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
     #[serde(skip)]
     pub base_dir: Option<std::path::PathBuf>,
+    /// Optional VFS-backed byte source for reading companion `.bin`/`.mtl`/texture URIs inside `.splaxpak`.
+    #[serde(skip)]
+    pub byte_source: Option<std::sync::Arc<dyn crate::asset_server::AssetByteSource>>,
+    /// Optional base URI (e.g. `res://assets/props`) paired with `byte_source`.
+    #[serde(skip)]
+    pub base_uri: Option<String>,
+}
+
+impl std::fmt::Debug for AssetImportOptions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AssetImportOptions")
+            .field("res", &self.res)
+            .field("max_splats", &self.max_splats)
+            .field("stylize_pixel", &self.stylize_pixel)
+            .field("coord_system", &self.coord_system)
+            .field("base_dir", &self.base_dir)
+            .field("has_byte_source", &self.byte_source.is_some())
+            .field("base_uri", &self.base_uri)
+            .finish()
+    }
+}
+
+impl PartialEq for AssetImportOptions {
+    fn eq(&self, other: &Self) -> bool {
+        self.res == other.res
+            && self.max_splats == other.max_splats
+            && self.stylize_pixel == other.stylize_pixel
+            && self.coord_system == other.coord_system
+            && self.base_dir == other.base_dir
+            && self.base_uri == other.base_uri
+    }
 }
 
 fn default_max_mesh_splats() -> u32 {
@@ -177,6 +208,8 @@ impl Default for AssetImportOptions {
             stylize_pixel: true,
             coord_system: CoordSystem::Auto,
             base_dir: None,
+            byte_source: None,
+            base_uri: None,
         }
     }
 }
@@ -195,7 +228,29 @@ impl AssetImportOptions {
             stylize_pixel: self.stylize_pixel,
             coord_system: self.coord_system,
             base_dir: self.base_dir.clone(),
+            byte_source: self.byte_source.clone(),
+            base_uri: self.base_uri.clone(),
         }
+    }
+
+    pub fn read_sidecar_bytes(&self, rel_uri: &str) -> Result<Vec<u8>, String> {
+        if let Some(ref src) = self.byte_source {
+            let joined = crate::asset_server::join_uri(self.base_uri.as_deref(), rel_uri);
+            if src.exists(&joined) {
+                return src.read_bytes(&joined);
+            }
+            if src.exists(rel_uri) {
+                return src.read_bytes(rel_uri);
+            }
+        }
+        if let Some(ref dir) = self.base_dir {
+            let p = dir.join(rel_uri);
+            return std::fs::read(&p)
+                .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()));
+        }
+        Err(format!(
+            "Cannot resolve companion URI '{rel_uri}' without byte_source or base_dir"
+        ))
     }
 
     pub fn cache_hash(&self) -> u64 {

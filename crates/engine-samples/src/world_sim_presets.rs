@@ -478,6 +478,8 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
                 far: 120.0,
                 focus_distance: 15.0,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },
@@ -674,6 +676,8 @@ pub fn preset_pcg_biomes_lab() -> GameWorld {
                 far: 140.0,
                 focus_distance: 15.2,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },

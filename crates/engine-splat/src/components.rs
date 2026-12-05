@@ -1,6 +1,8 @@
 use crate::sdf::{CsgOp, SdfModifier, SdfShape};
 use crate::types::{MaterialGpu, SplatSliceHandle};
-use engine_core::render_settings::{FootprintShape, VolumeStylizeMode};
+use engine_core::render_settings::{
+    FootprintShape, LitEdgeMode, MaterialDitherRule, VolumeStylizeMode,
+};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +38,9 @@ fn default_sss_color() -> [u8; 3] {
 }
 fn default_sss_opacity() -> f32 {
     0.5
+}
+fn default_lit_edge_color() -> [u8; 3] {
+    [255, 224, 150]
 }
 
 /// Pure geometric SDF shape source (position/rotation/scale live strictly on `Transform`;
@@ -241,6 +246,19 @@ pub struct MaterialComp {
     /// consumed by the Contact Response Matrix & Wwise surface switches.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub surface_material: Option<String>,
+
+    // ── Per-Material Pixel Stylization Rules (M4) ──
+    #[serde(default)]
+    pub pixel_dither: MaterialDitherRule,
+    /// Discrete lighting bands (`0` = scene default continuous/palette, `2..=16` = quantized steps).
+    #[serde(default)]
+    pub pixel_shade_steps: u8,
+    #[serde(default)]
+    pub lit_edge_mode: LitEdgeMode,
+    #[serde(default = "default_lit_edge_color")]
+    pub lit_edge_color: [u8; 3],
+    #[serde(default)]
+    pub edge_dither_fade: f32,
 }
 
 pub type PixelMaterialComp = MaterialComp;
@@ -281,6 +299,11 @@ impl Default for MaterialComp {
             pixel_override: false,
             tint_override: false,
             surface_material: None,
+            pixel_dither: MaterialDitherRule::SceneDefault,
+            pixel_shade_steps: 0,
+            lit_edge_mode: LitEdgeMode::Off,
+            lit_edge_color: default_lit_edge_color(),
+            edge_dither_fade: 0.0,
         }
     }
 }
@@ -302,7 +325,7 @@ impl MaterialComp {
     }
 
     pub fn to_gpu(&self, override_meta: bool) -> MaterialGpu {
-        let gpu = MaterialGpu::from_params(
+        let mut gpu = MaterialGpu::from_params(
             self.color,
             self.opacity,
             self.metallic,
@@ -339,6 +362,13 @@ impl MaterialComp {
                 self.vol_receive_shadows,
             )
         } else {
+            gpu.set_pixel_stylize_meta(
+                self.pixel_dither as u8,
+                self.pixel_shade_steps,
+                self.lit_edge_mode as u8,
+                self.edge_dither_fade,
+                self.lit_edge_color,
+            );
             gpu
         }
     }

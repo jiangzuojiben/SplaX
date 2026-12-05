@@ -211,6 +211,8 @@ pub fn preset_infra_debug_lab() -> GameWorld {
                 far: 140.0,
                 focus_distance: 9.0,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },

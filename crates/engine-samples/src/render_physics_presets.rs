@@ -581,6 +581,8 @@ pub fn preset_mpm_stress_lab() -> GameWorld {
                 far: 160.0,
                 focus_distance: 11.8,
                 is_primary: true,
+                ..Default::default()
+
             }),
             ..Default::default()
         },

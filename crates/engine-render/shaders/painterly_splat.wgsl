@@ -37,6 +37,10 @@ struct PainterlyUniform {
     ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
     ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
     frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
+    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
+    relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
+    zone_bounds: array<vec4<f32>, 4>,
+    zone_mods: array<vec4<f32>, 4>,
 };
 
 struct ProjectedSplat {
@@ -65,6 +69,7 @@ struct VsOut {
     @location(0) local_uv: vec2<f32>,       // normalized brush coordinates in [-pad, +pad]
     @location(1) stroke_rgb_op: vec4<f32>,  // rgb = linear lit HDR pigment, a = stroke opacity
     @location(2) brush_params: vec4<f32>,   // x = bend_signed, y = roundness, z = seed_phase, w = height_scale
+    @location(3) zone_mods: vec2<f32>,      // x = bristle_mult, y = grain_mult
 };
 
 struct FsOut {
@@ -99,6 +104,69 @@ fn rotate_hue_linear(col: vec3<f32>, angle_rad: f32) -> vec3<f32> {
     let c = cos(angle_rad);
     let s = sin(angle_rad);
     return max(col * c + cross(k, col) * s + k * dot(k, col) * (1.0 - c), vec3<f32>(0.0));
+}
+
+fn mixbox_rgb_to_ks(c: vec3<f32>) -> vec3<f32> {
+    let r = clamp(c, vec3<f32>(0.002), vec3<f32>(0.998));
+    return ((vec3<f32>(1.0) - r) * (vec3<f32>(1.0) - r)) / (2.0 * r);
+}
+
+fn mixbox_ks_to_rgb(ks: vec3<f32>) -> vec3<f32> {
+    let k = max(ks, vec3<f32>(0.0));
+    return clamp(vec3<f32>(1.0) + k - sqrt(k * k + 2.0 * k), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn mixbox_lerp_hdr(a: vec3<f32>, b: vec3<f32>, t_in: f32) -> vec3<f32> {
+    let t = clamp(t_in, 0.0, 1.0);
+    let peak = max(1.0, max(max(a.r, max(a.g, a.b)), max(b.r, max(b.g, b.b))));
+    let an = clamp(a / peak, vec3<f32>(0.0), vec3<f32>(1.0));
+    let bn = clamp(b / peak, vec3<f32>(0.0), vec3<f32>(1.0));
+    let ks = mix(mixbox_rgb_to_ks(an), mixbox_rgb_to_ks(bn), t);
+    let km = mixbox_ks_to_rgb(ks) * peak;
+    let lin = mix(a, b, t);
+    return mix(lin, km, 0.78);
+}
+
+fn rgb_to_hsv(c_in: vec3<f32>) -> vec3<f32> {
+    let c = c_in / max(1.0, max(c_in.r, max(c_in.g, c_in.b)));
+    let cmax = max(c.r, max(c.g, c.b));
+    let cmin = min(c.r, min(c.g, c.b));
+    let delta = cmax - cmin;
+    var h = 0.0;
+    if (delta > 1e-4) {
+        if (cmax == c.r) {
+            h = (c.g - c.b) / delta;
+            if (h < 0.0) { h = h + 6.0; }
+        } else if (cmax == c.g) {
+            h = (c.b - c.r) / delta + 2.0;
+        } else {
+            h = (c.r - c.g) / delta + 4.0;
+        }
+        h = fract(h / 6.0);
+    }
+    let s = select(0.0, delta / cmax, cmax > 1e-4);
+    return vec3<f32>(h, s, cmax);
+}
+
+fn eval_brush_zone_mod(rgb: vec3<f32>) -> vec4<f32> {
+    var acc = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    let hsv = rgb_to_hsv(max(rgb, vec3<f32>(0.0)));
+    for (var i = 0u; i < 4u; i = i + 1u) {
+        let zm = paint_u.zone_mods[i];
+        if (zm.x <= 0.0) {
+            continue;
+        }
+        let zb = paint_u.zone_bounds[i];
+        let h_match = select(
+            hsv.x >= zb.x && hsv.x <= zb.y,
+            hsv.x >= zb.x || hsv.x <= zb.y,
+            zb.x > zb.y
+        );
+        if (h_match && hsv.y >= zb.z && hsv.z >= zb.w) {
+            acc = vec4<f32>(acc.x * zm.x, acc.y * zm.y, acc.z * zm.z, acc.w * zm.w);
+        }
+    }
+    return acc;
 }
 
 @vertex
@@ -151,10 +219,13 @@ fn vs_main(
         round_off = -0.06;
     }
 
+    // Evaluate HSV 4-zone brush modulation early so size & pigment respond cohesively
+    let zmod = eval_brush_zone_mod(max(p.color_ramp.rgb, vec3<f32>(0.0)));
+
     // Sample screen-space structure tensor & depth/detail adaptive size factor
     let tensor = textureLoad(paint_tensor, ipx, 0);
     let adaptive_scale = tensor.w;
-    let size_mult = paint_u.brush_a.x * adaptive_scale;
+    let size_mult = paint_u.brush_a.x * adaptive_scale * zmod.x;
 
     // Extract true 1-sigma 2D projected splat radii from `inv_axes` (which has 1.85x baked in `project_splats`)
     let inv_s1 = max(length(p.inv_axes.xy), 1e-4);
@@ -238,9 +309,16 @@ fn vs_main(
     let val_mult = 1.0 + (h3 - 0.5) * 2.0 * paint_u.flow_a.y;
     let warm_cool = clamp((lum - 0.32) * 0.9, -1.0, 1.0) * paint_u.flow_a.y * 0.38;
     let temp_tint = vec3<f32>(1.0 + warm_cool * 0.35, 1.0 + warm_cool * 0.08, 1.0 - warm_cool * 0.45);
-    lit_rgb = max(lit_rgb * val_mult * temp_tint, vec3<f32>(0.0));
+    if (paint_u.history_a.z > 0.001) {
+        // Kubelka-Munk subtractive Mixbox pigment mixing toward warm ochre light / ultramarine shadow
+        let pigment_target = mix(vec3<f32>(0.06, 0.14, 0.55), vec3<f32>(0.95, 0.80, 0.25), clamp(lum * 0.75 + 0.15, 0.0, 1.0));
+        let km_col = mixbox_lerp_hdr(lit_rgb * val_mult, pigment_target, 0.28);
+        lit_rgb = max(mix(lit_rgb * val_mult * temp_tint, km_col, paint_u.history_a.z), vec3<f32>(0.0));
+    } else {
+        lit_rgb = max(lit_rgb * val_mult * temp_tint, vec3<f32>(0.0));
+    }
 
-    let stroke_op = clamp(p.conic_opacity.w * paint_u.brush_c.z * (0.86 + h0 * 0.22), 0.05, 1.0);
+    let stroke_op = clamp(p.conic_opacity.w * paint_u.brush_c.z * zmod.w * (0.86 + h0 * 0.22), 0.05, 1.0);
     let roundness = clamp(paint_u.brush_a.w + round_off, 0.0, 1.0);
     // Distinct per-dab paint height lets overlapping strokes create crisp tactile impasto ridges
     let height_scale = 0.55 + h2 * 0.85;
@@ -252,6 +330,7 @@ fn vs_main(
     out.local_uv = local_uv;
     out.stroke_rgb_op = vec4<f32>(lit_rgb, stroke_op);
     out.brush_params = vec4<f32>(bend_signed, roundness, h3 * 64.0 + h0 * 13.0, height_scale);
+    out.zone_mods = zmod.yz;
     return out;
 }
 
@@ -300,8 +379,8 @@ fn fs_main(in: VsOut) -> FsOut {
     }
 
     // 3. Procedural bristle tracks along major stroke axis (subtle fine hairs, never corduroy stripes)
-    let bristle_dens = paint_u.brush_b.z * 0.42;
-    let grain_str = paint_u.brush_b.w;
+    let bristle_dens = paint_u.brush_b.z * in.zone_mods.x * 0.42;
+    let grain_str = paint_u.brush_b.w * in.zone_mods.y;
     let streak_len = max(paint_u.brush_c.x, 0.2);
 
     let track_coord = vb * bristle_dens + seed_phase * 3.1;

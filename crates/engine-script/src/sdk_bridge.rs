@@ -1823,6 +1823,7 @@ pub(crate) fn attach_sdk_apis(
     attach_spline_and_curve_sdk(lua, ctx)?;
     attach_vfx_and_contact_sdk(lua, ctx, owner)?;
     attach_wind_sdk(lua, ctx)?;
+    attach_render_ext_sdk(lua, ctx)?;
 
     Ok(())
 }
@@ -3124,6 +3125,190 @@ fn attach_enhanced_input_player_methods(
             Ok(())
         })?,
     )?;
+
+    Ok(())
+}
+
+fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
+    use crate::commands::{
+        DynamicSplatPointDto, ScriptRenderExtCmd, ScriptSplatPatchCmd, ScriptTextureCmd,
+    };
+
+    // ── ctx.render ────────────────────────────────────────────────────────────
+    let render_api = lua.create_table()?;
+    render_api.set(
+        "load_graph",
+        lua.create_function(|lua, uri: String| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::RenderExt(ScriptRenderExtCmd::LoadGraph { uri }));
+            }
+            Ok(())
+        })?,
+    )?;
+    render_api.set(
+        "set_enabled",
+        lua.create_function(|lua, (name, enabled): (String, bool)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                    ScriptRenderExtCmd::SetGraphEnabled { name, enabled },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    render_api.set(
+        "set_param",
+        lua.create_function(|lua, (graph, buffer, vals): (String, String, Table)| -> LuaResult<()> {
+            let mut values = Vec::new();
+            for pair in vals.sequence_values::<f32>() {
+                if let Ok(v) = pair {
+                    values.push(v);
+                }
+            }
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                    ScriptRenderExtCmd::SetParamFloats {
+                        graph,
+                        buffer,
+                        values,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("render", render_api)?;
+
+    // ── ctx.texture ───────────────────────────────────────────────────────────
+    let tex_api = lua.create_table()?;
+    tex_api.set(
+        "create",
+        lua.create_function(
+            |lua, (name, width, height, format): (String, u32, u32, Option<String>)| -> LuaResult<()> {
+                let fmt = format.unwrap_or_else(|| "rgba8_srgb".to_string());
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::Texture(
+                        ScriptTextureCmd::Create {
+                            name,
+                            width,
+                            height,
+                            format: fmt,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    tex_api.set(
+        "upload_rgba8",
+        lua.create_function(
+            |lua, (name, width, height, data, srgb): (String, u32, u32, Value, Option<bool>)| -> LuaResult<()> {
+                let mut bytes = Vec::new();
+                match data {
+                    Value::String(s) => bytes.extend_from_slice(&s.as_bytes()),
+                    Value::Table(t) => {
+                        for v in t.sequence_values::<u8>().flatten() {
+                            bytes.push(v);
+                        }
+                    }
+                    _ => {}
+                }
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::Texture(
+                        ScriptTextureCmd::UploadRgba8 {
+                            name,
+                            width,
+                            height,
+                            srgb: srgb.unwrap_or(true),
+                            bytes,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    tex_api.set(
+        "draw_text_grid",
+        lua.create_function(
+            |lua, (name, cols, rows, text, fg, bg): (String, u32, u32, String, Option<Value>, Option<Value>)| -> LuaResult<()> {
+                let fg_rgba = parse_debug_rgba(fg, [255, 255, 255, 255]);
+                let bg_rgba = parse_debug_rgba(bg, [0, 0, 0, 255]);
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::Texture(
+                        ScriptTextureCmd::DrawTextGrid {
+                            name,
+                            cols,
+                            rows,
+                            text,
+                            fg: fg_rgba,
+                            bg: bg_rgba,
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("texture", tex_api)?;
+
+    // ── ctx.splat ─────────────────────────────────────────────────────────────
+    let splat_api = lua.create_table()?;
+    splat_api.set(
+        "update_range",
+        lua.create_function(|lua, (entity_id, offset, pts_tbl): (u64, u32, Table)| -> LuaResult<()> {
+            let mut splats = Vec::new();
+            for item in pts_tbl.sequence_values::<Table>().flatten() {
+                let pos = item
+                    .get::<Value>("pos")
+                    .ok()
+                    .and_then(parse_vec3_value)
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let scale = item
+                    .get::<Value>("scale")
+                    .ok()
+                    .and_then(parse_vec3_value)
+                    .unwrap_or([0.06, 0.06, 0.06]);
+                let normal = item
+                    .get::<Value>("normal")
+                    .ok()
+                    .and_then(parse_vec3_value)
+                    .unwrap_or([0.0, 1.0, 0.0]);
+                let col_rgba = item
+                    .get::<Value>("color")
+                    .ok()
+                    .and_then(|v| parse_rgba(&v))
+                    .unwrap_or([255, 255, 255, 255]);
+                let opacity = item.get::<f32>("opacity").unwrap_or(1.0);
+                splats.push(DynamicSplatPointDto {
+                    pos,
+                    scale,
+                    color: [col_rgba[0], col_rgba[1], col_rgba[2]],
+                    opacity,
+                    normal,
+                });
+                if splats.len() >= 16_384 {
+                    break;
+                }
+            }
+            if !splats.is_empty() {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SplatPatch(
+                        ScriptSplatPatchCmd {
+                            entity: EntityId(entity_id),
+                            offset,
+                            splats,
+                        },
+                    ));
+                }
+            }
+            Ok(())
+        })?,
+    )?;
+    ctx.set("splat", splat_api)?;
 
     Ok(())
 }

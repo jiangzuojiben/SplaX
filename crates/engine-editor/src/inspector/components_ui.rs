@@ -9,14 +9,16 @@ use engine_audio::{
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
+use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
 use engine_core::render_settings::{AnimMode, FootprintShape, VolumeStylizeMode};
 use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, ColliderLayerComp, CsgGroupComp, CustomDataComp,
-    DirectionalLightComp, EntityId, ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind,
-    ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
-    ScriptComp, ScriptValue, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp,
-    Transform,
+    CustomRenderPassComp, DirectionalLightComp, DynamicSplatComp, EntityId, ForceFieldComp,
+    ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, PointLightComp,
+    PrefabRefComp, ProceduralAnimComp, RectLightComp, ScriptComp, ScriptValue, SkyLightComp,
+    SkyLightMode, SplatAssetRefComp, SpotLightComp, TexturedSurfaceComp, Transform,
+    VideoSourceComp,
 };
 use engine_volume::{VolumeComp, VolumeProceduralShape, VolumeSourceKind};
 use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
@@ -94,6 +96,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(WindFieldInspector),
         Box::new(WindMotorInspector),
         Box::new(WindResponderInspector),
+        Box::new(TexturedSurfaceInspector),
+        Box::new(VideoSourceInspector),
+        Box::new(CustomRenderPassInspector),
+        Box::new(DynamicSplatInspector),
     ]
 }
 
@@ -1686,6 +1692,44 @@ impl ComponentInspector for PixelMaterialInspector {
         changed |= ui
             .add(egui::Slider::new(&mut m.color_noise, 0.0..=0.4).text("Color Noise"))
             .changed();
+
+        ui.collapsing("Pixel Stylize Rules", |ui| {
+            egui::ComboBox::from_id_salt(("mat_dither_rule", id.0))
+                .selected_text(m.pixel_dither.label())
+                .show_ui(ui, |ui| {
+                    for rule in engine_core::render_settings::MaterialDitherRule::ALL {
+                        changed |= ui
+                            .selectable_value(&mut m.pixel_dither, rule, rule.label())
+                            .changed();
+                    }
+                });
+            let mut steps = m.pixel_shade_steps as i32;
+            if ui
+                .add(egui::Slider::new(&mut steps, 0..=16).text("Shade Steps (0=Default)"))
+                .changed()
+            {
+                m.pixel_shade_steps = if steps == 1 { 2 } else { steps.clamp(0, 16) as u8 };
+                changed = true;
+            }
+            egui::ComboBox::from_id_salt(("mat_lit_edge", id.0))
+                .selected_text(m.lit_edge_mode.label())
+                .show_ui(ui, |ui| {
+                    for lm in engine_core::render_settings::LitEdgeMode::ALL {
+                        changed |= ui
+                            .selectable_value(&mut m.lit_edge_mode, lm, lm.label())
+                            .changed();
+                    }
+                });
+            if m.lit_edge_mode != engine_core::render_settings::LitEdgeMode::Off {
+                ui.horizontal(|ui| {
+                    ui.label("Edge Warm Color");
+                    changed |= ui.color_edit_button_srgb(&mut m.lit_edge_color).changed();
+                });
+            }
+            changed |= ui
+                .add(egui::Slider::new(&mut m.edge_dither_fade, 0.0..=1.0).text("Silhouette Dither Fade"))
+                .changed();
+        });
 
         if bp.has_comp("splat_asset") {
             changed |= ui
@@ -5503,6 +5547,52 @@ impl ComponentInspector for VolumeInspector {
                         changed |= ui.selectable_value(&mut vc.stylize_mode, sm, sm.label()).changed();
                     }
                 });
+
+            ui.separator();
+            ui.collapsing("Iridescent Multi-Band Clouds", |ui| {
+                ui.horizontal(|ui| {
+                    if ui.button("+ Add Band Stop").clicked() && vc.band_palette.len() < 4 {
+                        let preset = match vc.band_palette.len() {
+                            0 => [1.0, 0.45, 0.72, 1.0],
+                            1 => [0.35, 0.88, 1.0, 1.0],
+                            2 => [0.98, 0.85, 0.35, 1.0],
+                            _ => [0.65, 0.55, 1.0, 1.0],
+                        };
+                        vc.band_palette.push(preset);
+                        changed = true;
+                    }
+                    if ui.button("Clear Bands").clicked() && !vc.band_palette.is_empty() {
+                        vc.band_palette.clear();
+                        changed = true;
+                    }
+                });
+                if !vc.band_palette.is_empty() {
+                    changed |= ui
+                        .add(egui::Slider::new(&mut vc.band_softness, 0.05..=1.0).text("Band Softness"))
+                        .changed();
+                    for (bi, stop) in vc.band_palette.iter_mut().enumerate() {
+                        ui.push_id(bi, |ui| {
+                            ui.horizontal(|ui| {
+                                let mut rgb = [stop[0], stop[1], stop[2]];
+                                if ui.color_edit_button_rgb(&mut rgb).changed() {
+                                    stop[0] = rgb[0];
+                                    stop[1] = rgb[1];
+                                    stop[2] = rgb[2];
+                                    changed = true;
+                                }
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut stop[3]).speed(0.05).range(0.0..=3.0).prefix("W:"))
+                                    .changed();
+                                if bi < 4 {
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut vc.band_flow_speeds[bi]).speed(0.02).range(-2.0..=2.0).prefix("Spd:"))
+                                        .changed();
+                                }
+                            });
+                        });
+                    }
+                }
+            });
         });
 
         if !is_playing && changed {
@@ -9097,6 +9187,275 @@ impl ComponentInspector for WindResponderInspector {
     }
 }
 
+struct TexturedSurfaceInspector;
+
+impl ComponentInspector for TexturedSurfaceInspector {
+    fn type_id(&self) -> &'static str {
+        "textured_surface"
+    }
+    fn title(&self) -> &'static str {
+        "Textured Surface (3D)"
+    }
+    fn icon(&self) -> &'static str {
+        "▢"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("textured_surface")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("textured_surface", &TexturedSurfaceComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("textured_surface")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut ts) = bp.get_comp::<TexturedSurfaceComp>("textured_surface") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut ts.enabled, "Enabled").changed();
+        match &mut ts.mesh {
+            TexturedSurfaceMeshKind::Quad { width, height } => {
+                ui.horizontal(|ui| {
+                    ui.label("Quad W/H:");
+                    changed |= ui.add(egui::DragValue::new(width).speed(0.05).range(0.05..=200.0)).changed();
+                    changed |= ui.add(egui::DragValue::new(height).speed(0.05).range(0.05..=200.0)).changed();
+                });
+            }
+            TexturedSurfaceMeshKind::PlaneGrid { width, height, .. } => {
+                ui.horizontal(|ui| {
+                    ui.label("Grid W/H:");
+                    changed |= ui.add(egui::DragValue::new(width).speed(0.05).range(0.05..=200.0)).changed();
+                    changed |= ui.add(egui::DragValue::new(height).speed(0.05).range(0.05..=200.0)).changed();
+                });
+            }
+            TexturedSurfaceMeshKind::BoxCube { size } => {
+                ui.horizontal(|ui| {
+                    ui.label("Box Size:");
+                    for v in size.iter_mut() {
+                        changed |= ui.add(egui::DragValue::new(v).speed(0.05).range(0.05..=200.0)).changed();
+                    }
+                });
+            }
+        }
+        let mut alb = ts.albedo_tex.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Albedo Tex:");
+            if ui.text_edit_singleline(&mut alb).changed() {
+                ts.albedo_tex = if alb.trim().is_empty() { None } else { Some(alb) };
+                changed = true;
+            }
+        });
+        let mut em = ts.emissive_tex.clone().unwrap_or_default();
+        ui.horizontal(|ui| {
+            ui.label("Emissive Tex:");
+            if ui.text_edit_singleline(&mut em).changed() {
+                ts.emissive_tex = if em.trim().is_empty() { None } else { Some(em) };
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Emissive Int:");
+            changed |= ui.add(egui::DragValue::new(&mut ts.emissive_intensity).speed(0.05).range(0.0..=20.0)).changed();
+            changed |= ui.checkbox(&mut ts.pixel_filter_nearest, "Nearest").changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("textured_surface", &ts)),
+                coalesce_key: Some(format!("textured_surface:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct VideoSourceInspector;
+
+impl ComponentInspector for VideoSourceInspector {
+    fn type_id(&self) -> &'static str {
+        "video_source"
+    }
+    fn title(&self) -> &'static str {
+        "Video Source"
+    }
+    fn icon(&self) -> &'static str {
+        "🎞"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("video_source")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("video_source", &VideoSourceComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("video_source")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut vs) = bp.get_comp::<VideoSourceComp>("video_source") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut vs.playing, "Playing").changed();
+        ui.horizontal(|ui| {
+            ui.label("Target Slot:");
+            changed |= ui.text_edit_singleline(&mut vs.target_slot).changed();
+        });
+        match &mut vs.source {
+            VideoSourceKind::ImageSequence { uri_pattern, fps, frame_count, looping } => {
+                ui.horizontal(|ui| {
+                    ui.label("Pattern:");
+                    changed |= ui.text_edit_singleline(uri_pattern).changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Frames/FPS:");
+                    changed |= ui.add(egui::DragValue::new(frame_count).range(1..=10000)).changed();
+                    changed |= ui.add(egui::DragValue::new(fps).speed(0.5).range(1.0..=120.0)).changed();
+                    changed |= ui.checkbox(looping, "Loop").changed();
+                });
+            }
+            VideoSourceKind::AnimatedImage { uri, fps, looping }
+            | VideoSourceKind::FfmpegFile { uri, fps, looping } => {
+                ui.horizontal(|ui| {
+                    ui.label("URI:");
+                    changed |= ui.text_edit_singleline(uri).changed();
+                });
+                ui.horizontal(|ui| {
+                    ui.label("FPS:");
+                    changed |= ui.add(egui::DragValue::new(fps).speed(0.5).range(1.0..=120.0)).changed();
+                    changed |= ui.checkbox(looping, "Loop").changed();
+                });
+            }
+            VideoSourceKind::WebVideoElement { element_id } => {
+                ui.horizontal(|ui| {
+                    ui.label("DOM ID:");
+                    changed |= ui.text_edit_singleline(element_id).changed();
+                });
+            }
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("video_source", &vs)),
+                coalesce_key: Some(format!("video_source:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct CustomRenderPassInspector;
+
+impl ComponentInspector for CustomRenderPassInspector {
+    fn type_id(&self) -> &'static str {
+        "custom_render_pass"
+    }
+    fn title(&self) -> &'static str {
+        "Custom Render Pass"
+    }
+    fn icon(&self) -> &'static str {
+        "✨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("custom_render_pass")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("custom_render_pass", &CustomRenderPassComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("custom_render_pass")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut cr) = bp.get_comp::<CustomRenderPassComp>("custom_render_pass") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut cr.enabled, "Enabled").changed();
+        ui.horizontal(|ui| {
+            ui.label("Graph URI:");
+            changed |= ui.text_edit_singleline(&mut cr.graph_uri).changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("custom_render_pass", &cr)),
+                coalesce_key: Some(format!("custom_render_pass:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct DynamicSplatInspector;
+
+impl ComponentInspector for DynamicSplatInspector {
+    fn type_id(&self) -> &'static str {
+        "dynamic_splat"
+    }
+    fn title(&self) -> &'static str {
+        "Dynamic Splat Pool"
+    }
+    fn icon(&self) -> &'static str {
+        "✦"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("dynamic_splat")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("dynamic_splat", &DynamicSplatComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("dynamic_splat")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut ds) = bp.get_comp::<DynamicSplatComp>("dynamic_splat") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut ds.enabled, "Enabled").changed();
+        ui.horizontal(|ui| {
+            ui.label("Capacity:");
+            changed |= ui.add(egui::DragValue::new(&mut ds.capacity).range(64..=262144)).changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("dynamic_splat", &ds)),
+                coalesce_key: Some(format!("dynamic_splat:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9105,9 +9464,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 53);
+        assert_eq!(list.len(), 57);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 53, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 57, "all inspector type_ids must be unique");
         assert!(ids.contains("wind_field"));
         assert!(ids.contains("wind_motor"));
         assert!(ids.contains("wind_responder"));

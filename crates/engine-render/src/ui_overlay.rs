@@ -3,6 +3,7 @@
 //! leaving the WebGPU Core Spec 8-storage-buffer ceiling 100% untouched.
 
 use engine_ui::{UiGlyphAtlas, UiQuadVertex, default_ui_atlas};
+use std::collections::HashMap;
 
 const UI_OVERLAY_WGSL: &str = r#"
 @group(0) @binding(0) var t_atlas: texture_2d<f32>;
@@ -37,7 +38,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 "#;
 
 pub struct UiOverlayRenderer {
+    shader: wgpu::ShaderModule,
+    pipeline_layout: wgpu::PipelineLayout,
     pipeline: wgpu::RenderPipeline,
+    format_pipelines: HashMap<wgpu::TextureFormat, wgpu::RenderPipeline>,
     atlas_bgl: wgpu::BindGroupLayout,
     atlas_sampler: wgpu::Sampler,
     atlas_tex: wgpu::Texture,
@@ -49,6 +53,10 @@ pub struct UiOverlayRenderer {
     vertex_cap: usize,
     index_buf: wgpu::Buffer,
     index_cap: usize,
+    rtt_vertex_buf: wgpu::Buffer,
+    rtt_vertex_cap: usize,
+    rtt_index_buf: wgpu::Buffer,
+    rtt_index_cap: usize,
 }
 
 impl UiOverlayRenderer {
@@ -83,58 +91,20 @@ impl UiOverlayRenderer {
             bind_group_layouts: &[&atlas_bgl],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("ui_overlay_pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: Default::default(),
-                buffers: &[wgpu::VertexBufferLayout {
-                    array_stride: std::mem::size_of::<UiQuadVertex>() as wgpu::BufferAddress,
-                    step_mode: wgpu::VertexStepMode::Vertex,
-                    attributes: &[
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 0,
-                            shader_location: 0,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x2,
-                            offset: 8,
-                            shader_location: 1,
-                        },
-                        wgpu::VertexAttribute {
-                            format: wgpu::VertexFormat::Float32x4,
-                            offset: 16,
-                            shader_location: 2,
-                        },
-                    ],
-                }],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: Default::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: target_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                strip_index_format: None,
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: None,
-                unclipped_depth: false,
-                polygon_mode: wgpu::PolygonMode::Fill,
-                conservative: false,
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview: None,
-            cache: None,
+        let pipeline = Self::build_pipeline(device, &shader, &layout, target_format);
+        let rtt_vertex_cap = 1024;
+        let rtt_index_cap = 1536;
+        let rtt_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui_overlay_rtt_vb"),
+            size: (rtt_vertex_cap * std::mem::size_of::<UiQuadVertex>()) as u64,
+            usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rtt_index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui_overlay_rtt_ib"),
+            size: (rtt_index_cap * std::mem::size_of::<u32>()) as u64,
+            usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
         });
 
         let atlas_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -168,7 +138,10 @@ impl UiOverlayRenderer {
         });
 
         Self {
+            shader,
+            pipeline_layout: layout,
             pipeline,
+            format_pipelines: HashMap::new(),
             atlas_bgl,
             atlas_sampler,
             atlas_tex,
@@ -180,7 +153,72 @@ impl UiOverlayRenderer {
             vertex_cap,
             index_buf,
             index_cap,
+            rtt_vertex_buf,
+            rtt_vertex_cap,
+            rtt_index_buf,
+            rtt_index_cap,
         }
+    }
+
+    fn build_pipeline(
+        device: &wgpu::Device,
+        shader: &wgpu::ShaderModule,
+        layout: &wgpu::PipelineLayout,
+        target_format: wgpu::TextureFormat,
+    ) -> wgpu::RenderPipeline {
+        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("ui_overlay_pipeline"),
+            layout: Some(layout),
+            vertex: wgpu::VertexState {
+                module: shader,
+                entry_point: Some("vs_main"),
+                compilation_options: Default::default(),
+                buffers: &[wgpu::VertexBufferLayout {
+                    array_stride: std::mem::size_of::<UiQuadVertex>() as wgpu::BufferAddress,
+                    step_mode: wgpu::VertexStepMode::Vertex,
+                    attributes: &[
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 0,
+                            shader_location: 0,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x2,
+                            offset: 8,
+                            shader_location: 1,
+                        },
+                        wgpu::VertexAttribute {
+                            format: wgpu::VertexFormat::Float32x4,
+                            offset: 16,
+                            shader_location: 2,
+                        },
+                    ],
+                }],
+            },
+            fragment: Some(wgpu::FragmentState {
+                module: shader,
+                entry_point: Some("fs_main"),
+                compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState {
+                    format: target_format,
+                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                    write_mask: wgpu::ColorWrites::ALL,
+                })],
+            }),
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                strip_index_format: None,
+                front_face: wgpu::FrontFace::Ccw,
+                cull_mode: None,
+                unclipped_depth: false,
+                polygon_mode: wgpu::PolygonMode::Fill,
+                conservative: false,
+            },
+            depth_stencil: None,
+            multisample: wgpu::MultisampleState::default(),
+            multiview: None,
+            cache: None,
+        })
     }
 
     fn create_atlas_resources(
@@ -348,5 +386,131 @@ impl UiOverlayRenderer {
     ) {
         let count = self.upload(device, queue, vertices, indices);
         self.encode_pass(encoder, target_view, count);
+    }
+
+    fn ensure_format_pipeline(&mut self, device: &wgpu::Device, target_format: wgpu::TextureFormat) {
+        if target_format != self.format && !self.format_pipelines.contains_key(&target_format) {
+            let p = Self::build_pipeline(device, &self.shader, &self.pipeline_layout, target_format);
+            self.format_pipelines.insert(target_format, p);
+        }
+    }
+
+    /// Render a single offscreen UI RTT batch (`LoadOp::Clear(TRANSPARENT)`).
+    pub fn render_to_rtt_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        target_view: &wgpu::TextureView,
+        target_format: wgpu::TextureFormat,
+        vertices: &[UiQuadVertex],
+        indices: &[u32],
+    ) {
+        self.render_rtt_batches(
+            device,
+            queue,
+            encoder,
+            &[(target_view, target_format, vertices, indices)],
+        );
+    }
+
+    /// Render one or more offscreen UI RTT canvases in a single combined vertex/index upload (`LoadOp::Clear(TRANSPARENT)`).
+    pub fn render_rtt_batches(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        encoder: &mut wgpu::CommandEncoder,
+        batches: &[(&wgpu::TextureView, wgpu::TextureFormat, &[UiQuadVertex], &[u32])],
+    ) {
+        if batches.is_empty() {
+            return;
+        }
+        if let Ok(atlas) = default_ui_atlas().lock() {
+            self.sync_atlas(device, queue, &atlas);
+        }
+
+        let mut all_verts: Vec<UiQuadVertex> = Vec::new();
+        let mut all_indices: Vec<u32> = Vec::new();
+        let mut ranges: Vec<(usize, u32, usize, u32, wgpu::TextureFormat)> =
+            Vec::with_capacity(batches.len());
+
+        for &(_, fmt, verts, indices) in batches {
+            self.ensure_format_pipeline(device, fmt);
+            let v_start = all_verts.len();
+            let i_start = all_indices.len();
+            if !verts.is_empty() && !indices.is_empty() {
+                all_verts.extend_from_slice(verts);
+                all_indices.extend_from_slice(indices);
+            }
+            ranges.push((
+                v_start,
+                verts.len() as u32,
+                i_start,
+                indices.len() as u32,
+                fmt,
+            ));
+        }
+
+        if !all_verts.is_empty() && !all_indices.is_empty() {
+            if all_verts.len() > self.rtt_vertex_cap {
+                self.rtt_vertex_cap = all_verts.len().next_power_of_two();
+                self.rtt_vertex_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ui_overlay_rtt_vb"),
+                    size: (self.rtt_vertex_cap * std::mem::size_of::<UiQuadVertex>()) as u64,
+                    usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            if all_indices.len() > self.rtt_index_cap {
+                self.rtt_index_cap = all_indices.len().next_power_of_two();
+                self.rtt_index_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("ui_overlay_rtt_ib"),
+                    size: (self.rtt_index_cap * std::mem::size_of::<u32>()) as u64,
+                    usage: wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+            }
+            queue.write_buffer(&self.rtt_vertex_buf, 0, bytemuck::cast_slice(&all_verts));
+            queue.write_buffer(&self.rtt_index_buf, 0, bytemuck::cast_slice(&all_indices));
+        }
+
+        let v_stride = std::mem::size_of::<UiQuadVertex>();
+        let i_stride = std::mem::size_of::<u32>();
+        for (idx, (view, _, _, _)) in batches.iter().enumerate() {
+            let (v_start, v_count, i_start, i_count, fmt) = ranges[idx];
+            let pipeline = if fmt == self.format {
+                &self.pipeline
+            } else {
+                &self.format_pipelines[&fmt]
+            };
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("ui_overlay_rtt_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+            });
+            if v_count > 0 && i_count > 0 {
+                let v_byte_start = (v_start * v_stride) as u64;
+                let v_byte_end = ((v_start + v_count as usize) * v_stride) as u64;
+                let i_byte_start = (i_start * i_stride) as u64;
+                let i_byte_end = ((i_start + i_count as usize) * i_stride) as u64;
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, &self.atlas_bg, &[]);
+                pass.set_vertex_buffer(0, self.rtt_vertex_buf.slice(v_byte_start..v_byte_end));
+                pass.set_index_buffer(
+                    self.rtt_index_buf.slice(i_byte_start..i_byte_end),
+                    wgpu::IndexFormat::Uint32,
+                );
+                pass.draw_indexed(0..i_count, 0, 0..1);
+            }
+        }
     }
 }

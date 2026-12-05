@@ -2,6 +2,9 @@ use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
 use engine_destruct::DestructibleVoxelComp;
+use engine_ecs::components::{
+    CustomRenderPassComp, DynamicSplatComp, TexturedSurfaceComp, VideoSourceComp,
+};
 use engine_ecs::plugin::{EnginePlugin, PluginRegistry};
 use engine_ecs::registry::{
     ComponentRegistry, TypedComponent, global_component_registry, register_global_component,
@@ -47,6 +50,37 @@ impl EnginePlugin for SplatPlugin {
                 "SpriteExtrude",
                 "Authoring",
                 "🖼",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<TexturedSurfaceComp>::new(
+                "textured_surface",
+                "TexturedSurface",
+                "Rendering",
+                "▢",
+            )
+            .with_spatial_visual(true),
+        );
+        reg.register(TypedComponent::<VideoSourceComp>::new(
+            "video_source",
+            "VideoSource",
+            "Rendering",
+            "🎞",
+        ));
+        reg.register(TypedComponent::<CustomRenderPassComp>::new(
+            "custom_render_pass",
+            "CustomRenderPass",
+            "Rendering",
+            "✨",
+        ));
+        reg.register(
+            TypedComponent::<DynamicSplatComp>::new(
+                "dynamic_splat",
+                "DynamicSplat",
+                "Geometry",
+                "✦",
             )
             .with_asset_rebuild(true)
             .with_spatial_visual(true),

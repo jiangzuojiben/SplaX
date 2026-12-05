@@ -9,7 +9,8 @@ struct FinalCompositeUniform {
     params_a: vec4<f32>, // x = bloom_intensity, y = vignette_intensity, z = chromatic_aberration, w = sharpen_strength
     params_b: vec4<f32>, // x = film_grain, y = apply_srgb_oetf, z = dither_8bit, w = frame_seed
     dims: vec4<f32>,     // xy = virtual_w, virtual_h; zw = output_w, output_h
-    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = 0
+    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = ca_mask_outline_group_id
+    ca_params: vec4<f32>, // xy = ca_dir, z = ca_mode (0=Radial, 1=DirectionalScanline), w = ca_one_sided
 };
 
 @group(0) @binding(0) var<uniform> comp_u: FinalCompositeUniform;
@@ -18,6 +19,7 @@ struct FinalCompositeUniform {
 @group(0) @binding(3) var color_lut_3d: texture_3d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var blue_noise_tex: texture_2d<f32>;
+@group(0) @binding(6) var gbuf_mat_kind: texture_2d<u32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -50,6 +52,11 @@ fn load_virtual_nearest(uv: vec2<f32>, vdims: vec2<i32>) -> vec3<f32> {
     return textureLoad(stylized_virtual, px, 0).rgb;
 }
 
+fn load_kind_at(uv: vec2<f32>, vdims: vec2<i32>) -> u32 {
+    let px = clamp(vec2<i32>(floor(uv * vec2<f32>(vdims))), vec2<i32>(0), vdims - vec2<i32>(1));
+    return textureLoad(gbuf_mat_kind, px, 0).y;
+}
+
 fn linear_to_srgb_channel(c: f32) -> f32 {
     let x = clamp(c, 0.0, 1.0);
     if (x <= 0.0031308) {
@@ -78,15 +85,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vdims = vec2<i32>(textureDimensions(stylized_virtual, 0));
     let out_px = vec2<i32>(floor(in.pos.xy));
 
-    // 1. Exact Nearest-Neighbor virtual pixel sample (+ optional radial Chromatic Aberration)
+    // 1. Exact Nearest-Neighbor virtual pixel sample (+ Radial OR Directional/Masked Scanline CA)
     let ca = comp_u.params_a.z;
     var base_col: vec3<f32>;
     if (ca > 1e-4) {
-        let delta = (in.uv - vec2<f32>(0.5)) * (ca * 0.004);
-        let r = load_virtual_nearest(in.uv + delta, vdims).r;
-        let g = load_virtual_nearest(in.uv, vdims).g;
-        let b = load_virtual_nearest(in.uv - delta, vdims).b;
-        base_col = vec3<f32>(r, g, b);
+        if (comp_u.ca_params.z >= 0.5) {
+            let scan_row = floor(in.uv.y * f32(vdims.y));
+            let scan = fract(sin(scan_row * 12.9898 + comp_u.params_b.w * 0.37) * 43758.5453);
+            let delta = comp_u.ca_params.xy * (ca * 0.008 * (0.55 + 0.90 * scan));
+            let uv_r = in.uv + delta;
+            let uv_g = select(in.uv, in.uv + delta * 0.5, comp_u.ca_params.w > 0.5);
+            let uv_b = select(in.uv - delta, in.uv, comp_u.ca_params.w > 0.5);
+            let cur_col = load_virtual_nearest(in.uv, vdims);
+            let mask_id = comp_u.flags.w;
+            if (mask_id > 0u) {
+                let k_cur = load_kind_at(in.uv, vdims);
+                let k_r = load_kind_at(uv_r, vdims);
+                let k_g = load_kind_at(uv_g, vdims);
+                let k_b = load_kind_at(uv_b, vdims);
+                let r = select(cur_col.r, load_virtual_nearest(uv_r, vdims).r, (k_cur == mask_id) || (k_r == mask_id));
+                let g = select(cur_col.g, load_virtual_nearest(uv_g, vdims).g, (k_cur == mask_id) || (k_g == mask_id));
+                let b = select(cur_col.b, load_virtual_nearest(uv_b, vdims).b, (k_cur == mask_id) || (k_b == mask_id));
+                base_col = vec3<f32>(r, g, b);
+            } else {
+                let r = load_virtual_nearest(uv_r, vdims).r;
+                let g = load_virtual_nearest(uv_g, vdims).g;
+                let b = load_virtual_nearest(uv_b, vdims).b;
+                base_col = vec3<f32>(r, g, b);
+            }
+        } else {
+            let delta = (in.uv - vec2<f32>(0.5)) * (ca * 0.004);
+            let r = load_virtual_nearest(in.uv + delta, vdims).r;
+            let g = load_virtual_nearest(in.uv, vdims).g;
+            let b = load_virtual_nearest(in.uv - delta, vdims).b;
+            base_col = vec3<f32>(r, g, b);
+        }
     } else {
         base_col = load_virtual_nearest(in.uv, vdims);
     }

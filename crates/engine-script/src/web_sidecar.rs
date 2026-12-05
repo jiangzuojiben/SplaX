@@ -6,10 +6,11 @@
 
 use crate::commands::{
     ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptLogEntry, ScriptLogLevel,
-    ScriptSceneAction, ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction,
+    ScriptSceneAction, ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction, ScriptWindAction,
 };
 use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
-use engine_ecs::components::{EntityId, Name, ScriptComp, Transform};
+use engine_anim::AnimPlayerComp;
+use engine_ecs::components::{EntityId, Name, ScriptComp, Tags, Transform};
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::TriggerEvent;
 use engine_gas::{
@@ -25,6 +26,7 @@ use std::sync::Arc;
 struct SidecarEntityDto {
     id: u64,
     name: String,
+    tags: Vec<String>,
     pos: [f32; 3],
     rot_deg: [f32; 3],
     scale: [f32; 3],
@@ -82,6 +84,34 @@ enum SidecarCmdDto {
     CameraShake { amplitude: f32, duration: f32, frequency: Option<f32> },
     SequencePlay { entity: u64 },
     SequenceStop { entity: u64 },
+    DestroyEntity { entity: u64 },
+    WindImpulse { pos: [f32; 3], dir: [f32; 3], strength: f32, radius: f32 },
+    WindTarget { target: Option<[f32; 3]> },
+    AnimPlay { entity: u64, clip: String, #[serde(default)] looping: bool },
+    AnimSetParam { entity: u64, param: String, value: f32 },
+    #[serde(alias = "render_mount_graph")]
+    RenderLoadGraph { uri: String },
+    RenderSetEnabled { name: String, enabled: bool },
+    RenderSetParam { graph: String, buffer: String, values: Vec<f32> },
+    TextureCreate { name: String, width: u32, height: u32, format: String },
+    TextureDrawTextGrid {
+        name: String,
+        cols: u32,
+        rows: u32,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        lines: Vec<String>,
+        #[serde(default)]
+        fg: [u8; 4],
+        #[serde(default)]
+        bg: [u8; 4],
+    },
+    SplatUpdateRange {
+        entity: u64,
+        offset: u32,
+        splats: Vec<serde_json::Value>,
+    },
 }
 
 /// Web-portable `LuauRuntime` backed by the browser `luau_vm.wasm` sidecar (Option 1A).
@@ -433,9 +463,14 @@ impl LuauRuntime {
                     .get_comp::<Name>(id)
                     .map(|n| n.0.clone())
                     .unwrap_or_default();
+                let tags = world
+                    .get_comp::<Tags>(id)
+                    .map(|t| t.0.clone())
+                    .unwrap_or_default();
                 SidecarEntityDto {
                     id: id.0,
                     name,
+                    tags,
                     pos: tf.pos,
                     rot_deg: tf.rot_deg,
                     scale: tf.scale,
@@ -601,6 +636,164 @@ impl LuauRuntime {
                     out.sequence_actions.push(ScriptSequenceAction::Stop {
                         entity: EntityId(entity),
                     });
+                }
+                SidecarCmdDto::DestroyEntity { entity } => {
+                    let eid = EntityId(entity);
+                    if world.despawn(eid).is_some() {
+                        out.dirty_instances.push(eid);
+                        out.structure_changed = true;
+                    }
+                }
+                SidecarCmdDto::WindImpulse {
+                    pos,
+                    dir,
+                    strength,
+                    radius,
+                } => {
+                    out.wind_actions.push(ScriptWindAction::AddImpulse {
+                        pos,
+                        dir,
+                        strength,
+                        radius,
+                        ttl: 0.35,
+                    });
+                }
+                SidecarCmdDto::WindTarget { target } => {
+                    out.wind_actions.push(ScriptWindAction::SetGuidingTarget {
+                        target,
+                        weight: 1.0,
+                    });
+                }
+                SidecarCmdDto::AnimPlay {
+                    entity,
+                    clip,
+                    looping,
+                } => {
+                    let _ = looping;
+                    let eid = EntityId(entity);
+                    if let Some(e) = world.hecs_entity(eid) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
+                            let _ = ap.play(&clip, 0.15);
+                        }
+                    }
+                }
+                SidecarCmdDto::AnimSetParam {
+                    entity,
+                    param,
+                    value,
+                } => {
+                    let eid = EntityId(entity);
+                    if let Some(e) = world.hecs_entity(eid) {
+                        if let Ok(mut ap) = world.ecs.get::<&mut AnimPlayerComp>(e) {
+                            ap.set_float(param, value);
+                        }
+                    }
+                }
+                SidecarCmdDto::RenderLoadGraph { uri } => {
+                    out.render_cmds
+                        .push(crate::commands::ScriptRenderExtCmd::LoadGraph { uri });
+                }
+                SidecarCmdDto::RenderSetEnabled { name, enabled } => {
+                    out.render_cmds.push(
+                        crate::commands::ScriptRenderExtCmd::SetGraphEnabled { name, enabled },
+                    );
+                }
+                SidecarCmdDto::RenderSetParam {
+                    graph,
+                    buffer,
+                    values,
+                } => {
+                    out.render_cmds.push(
+                        crate::commands::ScriptRenderExtCmd::SetParamFloats {
+                            graph,
+                            buffer,
+                            values,
+                        },
+                    );
+                }
+                SidecarCmdDto::TextureCreate {
+                    name,
+                    width,
+                    height,
+                    format,
+                } => {
+                    out.texture_cmds
+                        .push(crate::commands::ScriptTextureCmd::Create {
+                            name,
+                            width,
+                            height,
+                            format,
+                        });
+                }
+                SidecarCmdDto::TextureDrawTextGrid {
+                    name,
+                    cols,
+                    rows,
+                    text,
+                    lines,
+                    fg,
+                    bg,
+                } => {
+                    let joined = if !text.is_empty() {
+                        text
+                    } else {
+                        lines.join("\n")
+                    };
+                    out.texture_cmds
+                        .push(crate::commands::ScriptTextureCmd::DrawTextGrid {
+                            name,
+                            cols,
+                            rows,
+                            text: joined,
+                            fg,
+                            bg,
+                        });
+                }
+                SidecarCmdDto::SplatUpdateRange {
+                    entity,
+                    offset,
+                    splats,
+                } => {
+                    let mut dtos = Vec::new();
+                    for v in splats {
+                        let arr3 = |key: &str, def: [f32; 3]| -> [f32; 3] {
+                            v.get(key)
+                                .and_then(|a| a.as_array())
+                                .map(|a| {
+                                    [
+                                        a.first().and_then(|x| x.as_f64()).unwrap_or(def[0] as f64) as f32,
+                                        a.get(1).and_then(|x| x.as_f64()).unwrap_or(def[1] as f64) as f32,
+                                        a.get(2).and_then(|x| x.as_f64()).unwrap_or(def[2] as f64) as f32,
+                                    ]
+                                })
+                                .unwrap_or(def)
+                        };
+                        let col = v
+                            .get("color")
+                            .and_then(|a| a.as_array())
+                            .map(|a| {
+                                [
+                                    a.first().and_then(|x| x.as_u64()).unwrap_or(255) as u8,
+                                    a.get(1).and_then(|x| x.as_u64()).unwrap_or(255) as u8,
+                                    a.get(2).and_then(|x| x.as_u64()).unwrap_or(255) as u8,
+                                ]
+                            })
+                            .unwrap_or([255, 255, 255]);
+                        dtos.push(crate::commands::DynamicSplatPointDto {
+                            pos: arr3("pos", [0.0, 0.0, 0.0]),
+                            scale: arr3("scale", [0.06, 0.06, 0.06]),
+                            color: col,
+                            opacity: v.get("opacity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
+                            normal: arr3("normal", [0.0, 1.0, 0.0]),
+                        });
+                    }
+                    if !dtos.is_empty() {
+                        out.splat_patches.push(crate::commands::ScriptSplatPatchCmd {
+                            entity: EntityId(entity),
+                            offset,
+                            splats: dtos,
+                        });
+                    }
                 }
             }
         }

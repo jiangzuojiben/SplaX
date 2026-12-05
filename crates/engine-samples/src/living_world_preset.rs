@@ -791,6 +791,8 @@ pub fn living_world_preset_world() -> GameWorld {
             far: 140.0,
             focus_distance: cam_dist,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });

@@ -15,7 +15,6 @@ use engine_render::volume_sim::SceneVolumeForce;
 use glam::{Mat4, Vec3};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::path::Path;
 use std::sync::Arc;
 
 pub fn collect_scene_volumes(
@@ -93,7 +92,7 @@ pub fn collect_scene_volumes(
                 source_kind = VOL_SOURCE_SPARSE_BRICK;
                 let asset = if !uri.trim().is_empty() {
                     assets
-                        .load_volume_file(Path::new(uri.trim()))
+                        .ensure_volume_uri_loaded(uri.trim())
                         .unwrap_or_else(|_| assets.get_or_bake_volume_preset(*preset, *bake_res))
                 } else {
                     assets.get_or_bake_volume_preset(*preset, *bake_res)
@@ -178,6 +177,16 @@ pub fn collect_scene_volumes(
         vc.cast_volumetric_shadow.hash(&mut hasher);
         vc.receive_shadows.hash(&mut hasher);
         (vc.stylize_mode as u32).hash(&mut hasher);
+        vc.band_palette.len().hash(&mut hasher);
+        for stop in &vc.band_palette {
+            for f in stop {
+                f.to_bits().hash(&mut hasher);
+            }
+        }
+        for sp in vc.band_flow_speeds {
+            sp.to_bits().hash(&mut hasher);
+        }
+        vc.band_softness.to_bits().hash(&mut hasher);
 
         volumes.push(SceneVolumeItem {
             entity_id: id.0,
@@ -212,6 +221,9 @@ pub fn collect_scene_volumes(
             is_mpm_inject,
             mpm_splat_radius,
             mpm_inject_density,
+            band_palette: vc.band_palette.clone(),
+            band_flow_speeds: vc.band_flow_speeds,
+            band_softness: vc.band_softness,
         });
     }
 

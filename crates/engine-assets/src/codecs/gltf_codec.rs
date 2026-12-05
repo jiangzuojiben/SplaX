@@ -15,7 +15,6 @@ use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu, WorldBuffer};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde_json::{Value, json};
 use std::collections::HashMap;
-use std::path::Path;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION_2: u32 = 2;
@@ -90,7 +89,7 @@ pub fn decode_gltf(
 fn resolve_gltf_buffers(
     root: &Value,
     glb_bin: Option<&[u8]>,
-    base_dir: Option<&Path>,
+    opts: &AssetImportOptions,
 ) -> Result<Vec<Vec<u8>>, String> {
     let Some(arr) = root.get("buffers").and_then(|v| v.as_array()) else {
         return Ok(glb_bin.map(|b| vec![b.to_vec()]).unwrap_or_default());
@@ -103,15 +102,11 @@ fn resolve_gltf_buffers(
                     .decode(b64_part.trim())
                     .map_err(|e| format!("Invalid base64 glTF buffer[{idx}]: {e}"))?;
                 out.push(decoded);
-            } else if let Some(dir) = base_dir {
-                let p = dir.join(uri);
-                let data = std::fs::read(&p)
-                    .map_err(|e| format!("Failed to read external glTF buffer '{}': {e}", p.display()))?;
-                out.push(data);
             } else {
-                return Err(format!(
-                    "Cannot resolve external glTF buffer URI '{uri}' without base directory"
-                ));
+                let data = opts.read_sidecar_bytes(uri).map_err(|e| {
+                    format!("Failed to resolve external glTF buffer URI '{uri}': {e}")
+                })?;
+                out.push(data);
             }
         } else if idx == 0 {
             if let Some(b) = glb_bin {
@@ -133,7 +128,7 @@ fn decode_gltf_document(
     opts: &AssetImportOptions,
 ) -> Result<WorldBuffer, String> {
     let name_str = name.into();
-    let buffers = resolve_gltf_buffers(root, glb_bin, opts.base_dir.as_deref())?;
+    let buffers = resolve_gltf_buffers(root, glb_bin, opts)?;
     let buffer_views = root
         .get("bufferViews")
         .and_then(|v| v.as_array())
@@ -161,7 +156,7 @@ fn decode_gltf_document(
         .unwrap_or_default();
 
     // Pre-decode all raster textures referenced by materials (PNG, JPEG, WebP, BMP)
-    let textures = load_gltf_textures(root, &buffers, &buffer_views, opts.base_dir.as_deref());
+    let textures = load_gltf_textures(root, &buffers, &buffer_views, opts);
     let mut mat_table = GltfMaterialTable::new();
 
     // Traverse scene graph to collect `(mesh_index, world_transform)` pairs
@@ -582,7 +577,7 @@ fn load_gltf_textures(
     root: &Value,
     buffers: &[Vec<u8>],
     buffer_views: &[Value],
-    base_dir: Option<&Path>,
+    opts: &AssetImportOptions,
 ) -> Vec<Option<TextureImage>> {
     let Some(images_val) = root.get("images").and_then(|v| v.as_array()) else {
         return Vec::new();
@@ -598,7 +593,7 @@ fn load_gltf_textures(
                 if let Some((_, b64)) = uri.split_once(";base64,") {
                     base64::engine::general_purpose::STANDARD.decode(b64.trim()).ok()
                 } else {
-                    base_dir.and_then(|d| std::fs::read(d.join(uri)).ok())
+                    opts.read_sidecar_bytes(uri).ok()
                 }
             } else {
                 None

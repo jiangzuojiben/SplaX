@@ -15,9 +15,10 @@ pub mod vm;
 pub mod web_sidecar;
 
 pub use commands::{
-    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptDebugAction,
-    ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction, ScriptSceneAction,
-    ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction, ScriptWindAction,
+    DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,
+    ScriptDebugAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction,
+    ScriptRenderExtCmd, ScriptSceneAction, ScriptSequenceAction, ScriptSplatPatchCmd,
+    ScriptStepOutput, ScriptTextureCmd, ScriptVfxAction, ScriptWindAction,
 };
 pub use editor_hooks::{
     EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,

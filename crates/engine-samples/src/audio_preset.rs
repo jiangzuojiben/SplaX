@@ -759,6 +759,8 @@ pub fn preset_audio_showcase() -> GameWorld {
             far: 120.0,
             focus_distance: 15.5,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });

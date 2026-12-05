@@ -1075,6 +1075,112 @@ impl StylizationPipelineMode {
     }
 }
 
+/// Per-material ordered dither rule override (`PixelMaterialComp::pixel_dither`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum MaterialDitherRule {
+    #[default]
+    SceneDefault = 0,
+    None = 1,
+    Bayer2x2 = 2,
+    Bayer4x4 = 3,
+    BlueNoise = 4,
+}
+
+impl MaterialDitherRule {
+    pub const ALL: [Self; 5] = [
+        Self::SceneDefault,
+        Self::None,
+        Self::Bayer2x2,
+        Self::Bayer4x4,
+        Self::BlueNoise,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SceneDefault => "Scene Default",
+            Self::None => "No Dither (Hard Bands)",
+            Self::Bayer2x2 => "Bayer 2x2",
+            Self::Bayer4x4 => "Bayer 4x4",
+            Self::BlueNoise => "Blue Noise",
+        }
+    }
+}
+
+/// Per-material outline warm-edge lighting mode (`PixelMaterialComp::lit_edge_mode`).
+#[repr(u8)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum LitEdgeMode {
+    #[default]
+    Off = 0,
+    LitSideWarm = 1,
+    AllWarm = 2,
+}
+
+impl LitEdgeMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::LitSideWarm, Self::AllWarm];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Standard Ink Outline",
+            Self::LitSideWarm => "Lit-Side Warm Edge",
+            Self::AllWarm => "All Edges Warm",
+        }
+    }
+}
+
+/// Impasto relief lighting source mode for `PainterlyImpasto`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PainterlyReliefLightMode {
+    #[default]
+    SceneSun = 0,
+    Point2D = 1,
+}
+
+impl PainterlyReliefLightMode {
+    pub const ALL: [Self; 2] = [Self::SceneSun, Self::Point2D];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SceneSun => "Scene Sun Direction",
+            Self::Point2D => "Movable 2D Point Light",
+        }
+    }
+}
+
+/// Color/value zone brush override (`hue_range`, `sat_min`, `val_min`) for `PainterlySettings`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PainterlyBrushZone {
+    pub enabled: bool,
+    pub hue_range: [f32; 2],
+    pub sat_min: f32,
+    pub val_min: f32,
+    pub brush_size_mult: f32,
+    pub bristle_density_mult: f32,
+    pub grain_mult: f32,
+    pub paint_opacity_mult: f32,
+}
+
+impl Default for PainterlyBrushZone {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hue_range: [0.0, 1.0],
+            sat_min: 0.0,
+            val_min: 0.0,
+            brush_size_mult: 1.0,
+            bristle_density_mult: 1.0,
+            grain_mult: 1.0,
+            paint_opacity_mult: 1.0,
+        }
+    }
+}
+
 /// Configuration for the 3DGS-Native Procedural Layered Impasto Painting pipeline
 /// (inspired by Maxime Heckel's `painting9` shader, adapted for 3D-coherent Gaussian splats).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -1160,6 +1266,24 @@ pub struct PainterlySettings {
     pub frame_margin_px: f32,
     /// Rag-paper frame color in sRGB (`[0..1]^3`).
     pub frame_color_srgb: [f32; 3],
+
+    // ── Painterly 2.0 (Cross-Frame History, Mixbox, 4-Zone Brushes, Point Relief) ──
+    /// Retain previous frame pigment & height ping-pong buffers and selectively repaint moving regions.
+    pub history_enabled: bool,
+    /// Cross-frame pigment & impasto height retention strength (`0.0..=0.98`).
+    pub history_retention: f32,
+    /// Normalized color difference threshold above which pixels repaint aggressively (`0.005..=0.5`).
+    pub motion_repaint_threshold: f32,
+    /// Hint for camera motion awareness during temporal retention.
+    pub camera_reproject: bool,
+    /// Blend factor from linear RGB lerp to subtractive Kubelka-Munk Mixbox pigment mixing (`0.0..=1.0`).
+    pub mixbox_blend: f32,
+    /// Impasto relief lighting source (`SceneSun` vs movable `Point2D`).
+    pub relief_light_mode: PainterlyReliefLightMode,
+    /// Normalized viewport UV `[0..1]^2` of movable `Point2D` relief light.
+    pub relief_point_uv: [f32; 2],
+    /// Up to 4 HSV-zoned brush parameter multipliers (`hue_range`, `sat_min`, `val_min`).
+    pub brush_zones: [PainterlyBrushZone; 4],
 }
 
 impl Default for PainterlySettings {
@@ -1207,6 +1331,14 @@ impl PainterlySettings {
             frame_enabled: false,
             frame_margin_px: 48.0,
             frame_color_srgb: [0.97, 0.96, 0.94],
+            history_enabled: false,
+            history_retention: 0.85,
+            motion_repaint_threshold: 0.04,
+            camera_reproject: true,
+            mixbox_blend: 0.0,
+            relief_light_mode: PainterlyReliefLightMode::SceneSun,
+            relief_point_uv: [0.5, 0.5],
+            brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
         }
     }
 
@@ -1248,6 +1380,14 @@ impl PainterlySettings {
             frame_enabled: false,
             frame_margin_px: 48.0,
             frame_color_srgb: [0.97, 0.96, 0.94],
+            history_enabled: false,
+            history_retention: 0.85,
+            motion_repaint_threshold: 0.04,
+            camera_reproject: true,
+            mixbox_blend: 0.0,
+            relief_light_mode: PainterlyReliefLightMode::SceneSun,
+            relief_point_uv: [0.5, 0.5],
+            brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
         }
     }
 
@@ -1289,6 +1429,14 @@ impl PainterlySettings {
             frame_enabled: false,
             frame_margin_px: 54.0,
             frame_color_srgb: [0.98, 0.965, 0.935],
+            history_enabled: false,
+            history_retention: 0.85,
+            motion_repaint_threshold: 0.04,
+            camera_reproject: true,
+            mixbox_blend: 0.0,
+            relief_light_mode: PainterlyReliefLightMode::SceneSun,
+            relief_point_uv: [0.5, 0.5],
+            brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
         }
     }
 }
@@ -1547,6 +1695,27 @@ impl BloomSpace {
     }
 }
 
+/// Chromatic aberration geometry & masking mode (`PostProcessSettings::ca_mode`).
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum ChromaticAberrationMode {
+    #[default]
+    Radial = 0,
+    DirectionalScanline = 1,
+}
+
+impl ChromaticAberrationMode {
+    pub const ALL: [Self; 2] = [Self::Radial, Self::DirectionalScanline];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Radial => "Radial Lens Dispersion",
+            Self::DirectionalScanline => "Directional Scanline Streaks",
+        }
+    }
+}
+
 /// HDR Post-Processing settings: EV100 Exposure, UE5-style FFT Convolution Bloom, Lens FX & 8-bit Dither.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1586,6 +1755,13 @@ pub struct PostProcessSettings {
 
     pub vignette_intensity: f32,
     pub chromatic_aberration: f32,
+    pub ca_mode: ChromaticAberrationMode,
+    /// Directional CA streak vector `[x, y]` in screen UV space.
+    pub ca_dir_xy: [f32; 2],
+    /// Optional `outline_group_id` mask (`0` = full screen, `> 0` = pull streaks only from matching pixels).
+    pub ca_mask_outline_group_id: u16,
+    /// One-sided streak displacement (`+delta` only, ideal for horizontal tower streaks).
+    pub ca_one_sided: bool,
     pub sharpen_strength: f32,
     pub film_grain: f32,
     pub dither_8bit: bool,
@@ -1617,6 +1793,10 @@ impl Default for PostProcessSettings {
             bloom_pre_filter_mult: 1.0,
             vignette_intensity: 0.0,
             chromatic_aberration: 0.0,
+            ca_mode: ChromaticAberrationMode::Radial,
+            ca_dir_xy: [1.0, 0.0],
+            ca_mask_outline_group_id: 0,
+            ca_one_sided: false,
             sharpen_strength: 0.0,
             film_grain: 0.0,
             dither_8bit: true,

@@ -37,9 +37,12 @@ SplaX enforces **unidirectional, data-only decoupling** between core engine syst
 ## 3. Rendering Architecture (7-MRT RenderGraph)
 
 - **Graph Compilation & Surgical Pass Culling** (`engine-render/src/graph/`):
-  - Every frame registers geometry, shadow, Froxel clustering, Hi-Z, Surfel VCT, Hybrid AO, Deferred PBR, GI/SSR, Smolder/Vol3DGS volumetrics, Painterly Impasto, LUT/Exposure/Bloom, and Debug Resolve passes into `RenderGraphBuilder`.
+  - Every frame registers geometry, shadow, Froxel clustering, Hi-Z, Surfel VCT, Hybrid AO, Deferred PBR, GI/SSR, Smolder/Vol3DGS volumetrics (including iridescent multi-band clouds), `TexturedSurfaceComp` unified G-Buffer meshes, Stylized Pipeline 2.0 (Painterly Impasto 2.0 ping-pong history + Mixbox + 4-zone brushes + 2D point relief light; per-material Pixel rules & lit-side warm edges; directional/masked scanline CA), LUT/Exposure/Bloom, project-level `.rgraph.ron` `CustomRenderHook` passes (`naga`-verified for WebGPU Core), and Debug Resolve passes into `RenderGraphBuilder`.
   - Dead-pass culling automatically eliminates unused branches per `DebugView` (e.g., all 12 G-Buffer/Material views cull all 5 lighting/AO/GI passes; Direct views cull Hi-Z/AO/GI/SSR; AO views cull Froxel/Direct/GI/SSR).
   - `TransientResourcePool` aliases non-overlapping transient GPU textures and reserves `ExternalTexture::Retained` physical IDs via `reserve_imported_texture()` so cross-frame extracted buffers (picking, retained debug sheets, history) never alias live render targets.
+- **Project-Level Extensibility & Decoupling** (`engine-core/src/render_ext.rs`, `engine-render/src/{dynamic_textures,textured_surface,custom_graph}.rs`):
+  - Projects author custom GPU effects declaratively via `.rgraph.ron` + `.wgsl` (`#include "splax/common.wgsl"`) validated at load time by `naga` (WebGPU Core limits, `storage <= 8`, `workgroup <= 256`), avoiding reverse `wgpu` dependencies in `engine-script` or `engine-ecs`.
+  - `DynamicTexturePool` unifies script pixel/ASCII uploads, `UiCanvasComp` offscreen RTT, secondary `CameraComp` RTT slots, and `VideoSourceComp` frame decoding (`dyn://<slot>`), bound cleanly onto 3D `TexturedSurfaceComp` meshes inside the deferred G-Buffer + HDR emissive pass.
 - **WebGPU Portability Constraints**:
   - `StyleUniform` is strictly 112 bytes; `LightingUniform` is 16-byte aligned with `debug_flags` / `debug_params`.
   - Every WGSL shader stays strictly within WebGPU default `maxStorageBuffersPerShaderStage ≤ 8`, enabling identical execution on DX12, Vulkan, Metal, and Chrome/Edge WebGPU.

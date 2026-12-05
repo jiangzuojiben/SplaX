@@ -3104,6 +3104,77 @@ transform: Transform {
                                     .changed();
                             }
 
+                            ui.separator();
+                            ui.label(egui::RichText::new("Painterly 2.0 (History / Mixbox / Point Relief / Zones)").strong());
+                            changed |= ui
+                                .checkbox(&mut p.history_enabled, "Temporal Stroke History")
+                                .changed();
+                            if p.history_enabled {
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.history_retention, 0.0..=0.98).text("History Retention"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.motion_repaint_threshold, 0.005..=0.5).text("Motion Repaint Threshold"))
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut p.camera_reproject, "Camera Reproject")
+                                    .changed();
+                            }
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.mixbox_blend, 0.0..=1.0).text("Mixbox Pigment Blend"))
+                                .changed();
+                            egui::ComboBox::from_label("Relief Light Source")
+                                .selected_text(p.relief_light_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in engine_core::render_settings::PainterlyReliefLightMode::ALL {
+                                        changed |= ui
+                                            .selectable_value(&mut p.relief_light_mode, mode, mode.label())
+                                            .changed();
+                                    }
+                                });
+                            if p.relief_light_mode == engine_core::render_settings::PainterlyReliefLightMode::Point2D {
+                                ui.horizontal(|ui| {
+                                    ui.label("Point UV:");
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut p.relief_point_uv[0]).speed(0.01).range(0.0..=1.0))
+                                        .changed();
+                                    changed |= ui
+                                        .add(egui::DragValue::new(&mut p.relief_point_uv[1]).speed(0.01).range(0.0..=1.0))
+                                        .changed();
+                                });
+                            }
+                            for (zi, zone) in p.brush_zones.iter_mut().enumerate() {
+                                ui.push_id(zi, |ui| {
+                                    ui.collapsing(format!("Brush Zone {zi}"), |ui| {
+                                        changed |= ui.checkbox(&mut zone.enabled, "Enabled").changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.hue_range[0], 0.0..=1.0).text("Hue Min"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.hue_range[1], 0.0..=1.0).text("Hue Max"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.sat_min, 0.0..=1.0).text("Sat Min"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.val_min, 0.0..=1.0).text("Val Min"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.brush_size_mult, 0.2..=2.5).text("Size Mult"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.bristle_density_mult, 0.2..=2.5).text("Bristle Mult"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.grain_mult, 0.0..=2.5).text("Grain Mult"))
+                                            .changed();
+                                        changed |= ui
+                                            .add(egui::Slider::new(&mut zone.paint_opacity_mult, 0.1..=2.0).text("Opacity Mult"))
+                                            .changed();
+                                    });
+                                });
+                            }
+
                             if changed {
                                 self.out.commands.push((
                                     EngineCommand::SetRenderSettings {
@@ -3436,6 +3507,35 @@ transform: Transform {
                                     .text("Chromatic Ab."),
                             )
                             .changed();
+                        egui::ComboBox::from_label("CA Mode")
+                            .selected_text(p.ca_mode.label())
+                            .show_ui(ui, |ui| {
+                                for cm in engine_core::render_settings::ChromaticAberrationMode::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut p.ca_mode, cm, cm.label())
+                                        .changed();
+                                }
+                            });
+                        if p.ca_mode == engine_core::render_settings::ChromaticAberrationMode::DirectionalScanline {
+                            ui.horizontal(|ui| {
+                                ui.label("CA Dir:");
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut p.ca_dir_xy[0]).speed(0.02).range(-2.0..=2.0))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut p.ca_dir_xy[1]).speed(0.02).range(-2.0..=2.0))
+                                    .changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("CA Mask Outline ID (0=All):");
+                                changed |= ui
+                                    .add(egui::DragValue::new(&mut p.ca_mask_outline_group_id).range(0..=65535))
+                                    .changed();
+                            });
+                            changed |= ui
+                                .checkbox(&mut p.ca_one_sided, "One-Sided Streaks")
+                                .changed();
+                        }
                         changed |= ui
                             .add(
                                 egui::Slider::new(&mut p.sharpen_strength, 0.0..=1.0)

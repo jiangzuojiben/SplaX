@@ -2289,6 +2289,7 @@ fn apply_single_command(
                             far: 140.0,
                             focus_distance: 16.0,
                             is_primary: true,
+                            ..Default::default()
                         },
                     ),
                 );

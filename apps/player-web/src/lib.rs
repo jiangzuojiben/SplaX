@@ -334,6 +334,67 @@ mod web_app {
             }
         }
 
+        fn sync_web_video_elements(
+            host: &mut EngineHost,
+            device: &wgpu::Device,
+            queue: &wgpu::Queue,
+        ) {
+            use engine_core::render_ext::DynamicTextureFormat;
+            use wasm_bindgen::JsCast;
+
+            let Some(doc) = web_sys::window().and_then(|w| w.document()) else {
+                return;
+            };
+            let targets = host.active_web_video_targets();
+            if targets.is_empty() {
+                return;
+            }
+            let pool = host.renderer.dynamic_textures_mut();
+            for (slot, elem_id) in targets {
+                let Some(el) = doc.get_element_by_id(&elem_id) else {
+                    continue;
+                };
+                let Ok(video) = el.dyn_into::<web_sys::HtmlVideoElement>() else {
+                    continue;
+                };
+                if video.ready_state() < 2 {
+                    continue;
+                }
+                let w = video.video_width().max(1);
+                let h = video.video_height().max(1);
+                let Ok(entry) = pool.ensure_slot(
+                    device,
+                    &slot,
+                    w,
+                    h,
+                    DynamicTextureFormat::Rgba8UnormSrgb,
+                ) else {
+                    continue;
+                };
+                #[cfg(target_arch = "wasm32")]
+                queue.copy_external_image_to_texture(
+                    &wgpu::CopyExternalImageSourceInfo {
+                        source: wgpu::ExternalImageSource::HTMLVideoElement(video),
+                        origin: wgpu::Origin2d::ZERO,
+                        flip_y: false,
+                    },
+                    wgpu::CopyExternalImageDestInfo {
+                        texture: &entry.texture,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d::ZERO,
+                        aspect: wgpu::TextureAspect::All,
+                        color_space: wgpu::PredefinedColorSpace::Srgb,
+                        premultiplied_alpha: false,
+                    },
+                    wgpu::Extent3d {
+                        width: w,
+                        height: h,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+        }
+
         fn unlock_audio_if_needed(&mut self) {
             if !self.audio_unlocked {
                 if let Some(ref mut st) = self.ready {
@@ -353,6 +414,7 @@ mod web_app {
             self.last_frame = now;
 
             Self::poll_web_gamepads(&mut st.host);
+            Self::sync_web_video_elements(&mut st.host, &st.gpu.device, &st.gpu.queue);
             let _ = st.host.tick_frame(
                 &st.gpu.device,
                 &st.gpu.queue,

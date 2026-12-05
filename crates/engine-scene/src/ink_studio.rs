@@ -252,6 +252,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
                 far: cam.far,
                 focus_distance: cam.distance,
                 is_primary: true,
+                ..Default::default()
             },
         ),
     );

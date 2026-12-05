@@ -41,6 +41,7 @@ engine-physics-mpm.workspace = true
 engine-render.workspace = true
 wgpu.workspace = true
 glam.workspace = true
+bytemuck.workspace = true
 crossbeam-channel.workspace = true
 tiny_http = { workspace = true, optional = true }
 image.workspace = true
@@ -53,4 +54,3 @@ libloading = { workspace = true, optional = true }
 [dev-dependencies]
 engine-samples.workspace = true
 ureq.workspace = true
-bytemuck.workspace = true

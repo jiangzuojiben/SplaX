@@ -287,6 +287,7 @@ impl LivingFxRuntime {
                     is_mpm_inject: false,
                     mpm_splat_radius: 0.25,
                     mpm_inject_density: 1.0,
+                    ..Default::default()
                 },
                 TransientVolumeKind::SteamCloud => SceneVolumeItem {
                     entity_id: v.id,
@@ -321,6 +322,7 @@ impl LivingFxRuntime {
                     is_mpm_inject: false,
                     mpm_splat_radius: 0.25,
                     mpm_inject_density: 1.0,
+                    ..Default::default()
                 },
             };
 

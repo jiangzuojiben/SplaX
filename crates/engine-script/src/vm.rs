@@ -3486,6 +3486,15 @@ impl LuauRuntime {
                 ScriptCommand::SequenceAction(act) => {
                     out.sequence_actions.push(act);
                 }
+                ScriptCommand::RenderExt(cmd) => {
+                    out.render_cmds.push(cmd);
+                }
+                ScriptCommand::Texture(cmd) => {
+                    out.texture_cmds.push(cmd);
+                }
+                ScriptCommand::SplatPatch(cmd) => {
+                    out.splat_patches.push(cmd);
+                }
             }
         }
         if transform_dirty {

@@ -78,6 +78,52 @@ pub struct SceneVolumeItem {
     pub is_mpm_inject: bool,
     pub mpm_splat_radius: f32,
     pub mpm_inject_density: f32,
+    /// Optional iridescent multi-band cloud palette (`[r, g, b, weight]`, up to 4).
+    pub band_palette: Vec<[f32; 4]>,
+    pub band_flow_speeds: [f32; 4],
+    pub band_softness: f32,
+}
+
+impl Default for SceneVolumeItem {
+    fn default() -> Self {
+        Self {
+            entity_id: 0,
+            model: Mat4::IDENTITY,
+            source_kind: VOL_SOURCE_PROCEDURAL,
+            shape_or_sim_slot: 0,
+            fbm_octaves: 3,
+            fbm_scale: 2.8,
+            scroll_vel: [0.0; 3],
+            edge_softness: 0.25,
+            albedo: [0.86, 0.88, 0.92],
+            density_scale: 2.2,
+            absorption_scale: 1.0,
+            emissive_color: [0.0; 3],
+            emissive_intensity: 0.0,
+            blackbody_temp_k: 0.0,
+            blackbody_intensity: 0.0,
+            phase_g_forward: 0.55,
+            phase_g_back: -0.20,
+            phase_lobe_blend: 0.72,
+            multi_scatter_strength: 0.45,
+            cast_volumetric_shadow: true,
+            receive_shadows: true,
+            stylize_mode: VolumeStylizeMode::SceneDefault,
+            sparse_frame: None,
+            voxel_size_local: 1.0 / 24.0,
+            sim_buoyancy: 0.0,
+            sim_vorticity: 0.0,
+            sim_dissipation: 0.0,
+            sim_fuel_rate: 0.0,
+            sim_emitter_radius: 0.2,
+            is_mpm_inject: false,
+            mpm_splat_radius: 0.2,
+            mpm_inject_density: 1.0,
+            band_palette: Vec::new(),
+            band_flow_speeds: [0.2, 0.35, 0.5, 0.65],
+            band_softness: 0.35,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default)]
@@ -87,7 +133,7 @@ pub struct SceneVolumeInput {
     pub signature: u64,
 }
 
-/// 288-byte GPU volume descriptor (18 x vec4, 16-byte aligned).
+/// 368-byte GPU volume descriptor (23 x vec4, 16-byte aligned).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct VolumeInstanceGpu {
@@ -103,7 +149,7 @@ pub struct VolumeInstanceGpu {
     pub blackbody_proc: [f32; 4],
     /// `xyz = scroll_vel`, `w = world_voxel_step`.
     pub scroll_step: [f32; 4],
-    /// `x = source_kind`, `y = shape_or_sim_slot`, `z = fbm_octaves | (stylize_mode << 8) | (flags << 16)`, `w = brick_count`.
+    /// `x = source_kind`, `y = shape_or_sim_slot`, `z = fbm_octaves | (stylize_mode << 8) | (flags << 16) | (band_count << 24)`, `w = brick_count`.
     pub meta_flags: [u32; 4],
     /// Offsets (in `u32` words) inside unified `vol_sparse_u32`:
     /// `x = bitmask_off`, `y = indirection_off`, `z = gi_occ_off`, `w = brick_meta_off`.
@@ -114,6 +160,10 @@ pub struct VolumeInstanceGpu {
     pub grid_dims_b: [u32; 4],
     /// `x = gi_occ_dims.x`, `y = gi_occ_dims.y`, `z = gi_occ_dims.z`, `w = sim_slot_or_pad`.
     pub gi_occ_dims: [u32; 4],
+    /// Iridescent multi-band colors (`[lin_r, lin_g, lin_b, weight]`) for up to 4 bands.
+    pub band_colors: [[f32; 4]; 4],
+    /// `[flow_speed_0, flow_speed_1, flow_speed_2, band_softness]`
+    pub band_flow_soft: [f32; 4],
 }
 
 /// 32-byte per-tile (8x8 virtual pixel) Smolder Segment Culling output.
@@ -512,9 +562,21 @@ impl GpuVolumePool {
                 gdims = [1, 1, 1];
             }
 
+            let band_count = item.band_palette.len().min(4) as u32;
+            let mut band_colors = [[0.0f32; 4]; 4];
+            for (bi, stop) in item.band_palette.iter().take(4).enumerate() {
+                band_colors[bi] = [
+                    stop[0].clamp(0.0, 2.0),
+                    stop[1].clamp(0.0, 2.0),
+                    stop[2].clamp(0.0, 2.0),
+                    stop[3].clamp(0.0, 4.0),
+                ];
+            }
+
             let packed_meta_z = (item.fbm_octaves & 0xFF)
                 | (((item.stylize_mode as u32) & 0xFF) << 8)
-                | (flags << 16);
+                | ((flags & 0xFF) << 16)
+                | ((band_count & 0x7) << 24);
             let packed_bm_dims =
                 (bmdims[0] & 0x3FF) | ((bmdims[1] & 0x3FF) << 10) | ((bmdims[2] & 0x3FF) << 20);
 
@@ -561,6 +623,13 @@ impl GpuVolumePool {
                 grid_dims_a: [vdims[0], vdims[1], vdims[2], brick_data_off],
                 grid_dims_b: [bdims[0], bdims[1], bdims[2], packed_bm_dims],
                 gi_occ_dims: [gdims[0], gdims[1], gdims[2], item.shape_or_sim_slot],
+                band_colors,
+                band_flow_soft: [
+                    item.band_flow_speeds[0],
+                    item.band_flow_speeds[1],
+                    item.band_flow_speeds[2],
+                    item.band_softness.clamp(0.05, 1.0),
+                ],
             });
         }
 
@@ -814,7 +883,7 @@ mod tests {
 
     #[test]
     fn gpu_volume_structs_match_wgsl_16byte_alignment() {
-        assert_eq!(std::mem::size_of::<VolumeInstanceGpu>(), 288);
+        assert_eq!(std::mem::size_of::<VolumeInstanceGpu>(), 368);
         assert_eq!(std::mem::size_of::<TileSegmentGpu>(), 32);
         assert_eq!(std::mem::size_of::<VolumePassUniform>(), 64);
         assert_eq!(std::mem::size_of::<VolShadowSlotGpu>(), 176);

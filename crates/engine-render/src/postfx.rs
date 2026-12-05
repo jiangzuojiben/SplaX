@@ -1,6 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, PainterlySettings, PostProcessSettings, RenderSettings,
+    ColorManagementSettings, PainterlyReliefLightMode, PainterlySettings, PostProcessSettings,
+    RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -249,7 +250,7 @@ impl ConvolutionBloomUniform {
     }
 }
 
-/// 64-byte GPU uniform for `final_composite` (Pixel / Painterly + LensFX + OETF).
+/// 80-byte GPU uniform for `final_composite` (Pixel / Painterly + LensFX + OETF).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct FinalCompositeUniform {
@@ -259,8 +260,10 @@ pub struct FinalCompositeUniform {
     pub params_b: [f32; 4],
     /// `[virtual_w, virtual_h, output_w, output_h]`
     pub dims: [f32; 4],
-    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), bloom_space, bloom_active, 0]`
+    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), bloom_space, bloom_active, ca_mask_outline_group_id]`
     pub flags: [u32; 4],
+    /// `[ca_dir_x, ca_dir_y, ca_mode (0=Radial, 1=DirectionalScanline), ca_one_sided]`
+    pub ca_params: [f32; 4],
 }
 
 impl FinalCompositeUniform {
@@ -276,6 +279,14 @@ impl FinalCompositeUniform {
         frame_index: u64,
     ) -> Self {
         let apply_oetf = if output_format.is_srgb() { 0.0 } else { 1.0 };
+        let dx = settings.post.ca_dir_xy[0];
+        let dy = settings.post.ca_dir_xy[1];
+        let dlen = (dx * dx + dy * dy).sqrt();
+        let (ndx, ndy) = if dlen > 1e-4 {
+            (dx / dlen, dy / dlen)
+        } else {
+            (1.0, 0.0)
+        };
         Self {
             params_a: [
                 if bloom_active {
@@ -303,7 +314,13 @@ impl FinalCompositeUniform {
                 settings.pipeline_mode as u32,
                 settings.post.bloom_space as u32,
                 if bloom_active { 1 } else { 0 },
-                0,
+                settings.post.ca_mask_outline_group_id as u32,
+            ],
+            ca_params: [
+                ndx,
+                ndy,
+                settings.post.ca_mode as u32 as f32,
+                if settings.post.ca_one_sided { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -318,7 +335,7 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     }
 }
 
-/// 160-byte GPU uniform driving all 4 passes of the 3DGS-Native Painterly Impasto pipeline.
+/// 320-byte GPU uniform driving all passes of the 3DGS-Native Painterly Impasto 2.0 pipeline.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct PainterlyUniform {
@@ -342,10 +359,22 @@ pub struct PainterlyUniform {
     pub ink_b: [f32; 4],
     /// `[frame_r_lin, frame_g_lin, frame_b_lin, 0.0]`
     pub frame_col: [f32; 4],
+    /// `[history_retention, motion_repaint_threshold, mixbox_blend, relief_light_mode]`
+    pub history_a: [f32; 4],
+    /// `[relief_point_u, relief_point_v, history_valid, camera_reproject]`
+    pub relief_point: [f32; 4],
+    /// Per-zone HSV thresholds: `[hue_min, hue_max, sat_min, val_min]` for up to 4 zones.
+    pub zone_bounds: [[f32; 4]; 4],
+    /// Per-zone multipliers: `[brush_size_mult (0=disabled), bristle_density_mult, grain_mult, paint_opacity_mult]`.
+    pub zone_mods: [[f32; 4]; 4],
 }
 
 impl PainterlyUniform {
     pub fn from_settings(p: &PainterlySettings) -> Self {
+        Self::from_settings_with_history(p, false)
+    }
+
+    pub fn from_settings_with_history(p: &PainterlySettings, history_valid: bool) -> Self {
         let mut flags = 0u32;
         if p.ink_outline_enabled {
             flags |= 1 << 0;
@@ -356,8 +385,31 @@ impl PainterlyUniform {
         if p.frame_enabled {
             flags |= 1 << 2;
         }
+        if p.history_enabled {
+            flags |= 1 << 3;
+        }
         let min_m = p.min_size_mult.clamp(0.25, 1.5);
         let max_m = p.max_size_mult.clamp(min_m, 3.0);
+        let mut zone_bounds = [[0.0; 4]; 4];
+        let mut zone_mods = [[0.0; 4]; 4];
+        for (i, z) in p.brush_zones.iter().enumerate() {
+            zone_bounds[i] = [
+                z.hue_range[0].clamp(0.0, 1.0),
+                z.hue_range[1].clamp(0.0, 1.0),
+                z.sat_min.clamp(0.0, 1.0),
+                z.val_min.clamp(0.0, 1.0),
+            ];
+            zone_mods[i] = if z.enabled {
+                [
+                    z.brush_size_mult.clamp(0.2, 3.0),
+                    z.bristle_density_mult.clamp(0.2, 3.0),
+                    z.grain_mult.clamp(0.0, 3.0),
+                    z.paint_opacity_mult.clamp(0.1, 2.0),
+                ]
+            } else {
+                [0.0, 1.0, 1.0, 1.0]
+            };
+        }
         Self {
             brush_a: [
                 p.brush_size.clamp(0.4, 3.5),
@@ -419,6 +471,23 @@ impl PainterlyUniform {
                 srgb_to_linear_f32(p.frame_color_srgb[2]),
                 0.0,
             ],
+            history_a: [
+                p.history_retention.clamp(0.0, 0.98),
+                p.motion_repaint_threshold.clamp(0.002, 1.0),
+                p.mixbox_blend.clamp(0.0, 1.0),
+                match p.relief_light_mode {
+                    PainterlyReliefLightMode::SceneSun => 0.0,
+                    PainterlyReliefLightMode::Point2D => 1.0,
+                },
+            ],
+            relief_point: [
+                p.relief_point_uv[0].clamp(0.0, 1.0),
+                p.relief_point_uv[1].clamp(0.0, 1.0),
+                if p.history_enabled && history_valid { 1.0 } else { 0.0 },
+                if p.camera_reproject { 1.0 } else { 0.0 },
+            ],
+            zone_bounds,
+            zone_mods,
         }
     }
 }
@@ -433,8 +502,8 @@ mod tests {
         assert_eq!(std::mem::size_of::<CombineLutUniform>(), 384);
         assert_eq!(std::mem::size_of::<ExposureUniform>(), 48);
         assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
-        assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 64);
-        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 160);
+        assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
+        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 320);
     }
 
     #[test]

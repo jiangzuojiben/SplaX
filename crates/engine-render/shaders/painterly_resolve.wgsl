@@ -32,6 +32,10 @@ struct PainterlyUniform {
     ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
     ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
     frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
+    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
+    relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
+    zone_bounds: array<vec4<f32>, 4>,
+    zone_mods: array<vec4<f32>, 4>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -185,22 +189,36 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gy = (-h00 - 2.0 * h10 - h20 + h02 + 2.0 * h12 + h22) * 1.15;
     let n_impasto = normalize(vec3<f32>(-gx, gy, 1.0));
 
-    // 2. View-space relief light linked to scene Sun + user light_offset_xy / light_height
-    let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-    let sun_v = view_rot * style.sun_relight.xyz;
-    let l_dir = normalize(vec3<f32>(
-        sun_v.x + paint_u.impasto_b.x,
-        sun_v.y + paint_u.impasto_b.y,
-        max(paint_u.impasto_b.z, 0.12)
-    ));
+    // 2. View-space relief light linked to scene Sun OR movable 2D Point Relief Light
+    var l_dir: vec3<f32>;
+    var pt_atten = 1.0;
+    if (paint_u.history_a.w > 0.5) {
+        let aspect = f32(dims.x) / f32(max(dims.y, 1));
+        let dxy = paint_u.relief_point.xy - in.uv;
+        l_dir = normalize(vec3<f32>(
+            dxy.x * aspect * 2.2 + paint_u.impasto_b.x,
+            -dxy.y * 2.2 + paint_u.impasto_b.y,
+            max(paint_u.impasto_b.z, 0.12)
+        ));
+        pt_atten = 1.0 / (1.0 + dot(dxy, dxy) * 2.8);
+    } else {
+        let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+        let sun_v = view_rot * style.sun_relight.xyz;
+        l_dir = normalize(vec3<f32>(
+            sun_v.x + paint_u.impasto_b.x,
+            sun_v.y + paint_u.impasto_b.y,
+            max(paint_u.impasto_b.z, 0.12)
+        ));
+    }
     let v_dir = vec3<f32>(0.0, 0.0, 1.0);
     let h_dir = normalize(l_dir + v_dir);
 
-    let ndotl = max(dot(n_impasto, l_dir), 0.0);
+    let ndotl = max(dot(n_impasto, l_dir), 0.0) * pt_atten;
     let relief_presence = clamp(paint_u.impasto_a.x * 1.15 + paint_u.impasto_a.z * 0.45, 0.0, 1.0);
     // Centered near 0.96 so PBR midtones stay saturated while paint ridges pop with subtle light & micro-shadow
     let diff_mod = mix(1.0, 0.68 + 0.52 * ndotl, relief_presence);
     let spec_term = pow(max(dot(n_impasto, h_dir), 0.0), 28.0)
+        * pt_atten
         * paint_u.impasto_a.y
         * clamp(ph_center.r * 1.25, 0.0, 1.0);
 

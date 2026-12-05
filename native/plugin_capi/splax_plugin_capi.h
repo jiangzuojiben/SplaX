@@ -13,7 +13,7 @@
 extern "C" {
 #endif
 
-#define SPLAX_PLUGIN_ABI_VERSION 1u
+#define SPLAX_PLUGIN_ABI_VERSION 2u
 
 typedef struct SplaxPluginInfo {
     uint32_t abi_version;
@@ -30,6 +30,11 @@ typedef struct SplaxHostApi {
     void (*log_error)(const char* msg);
     /* Emit a JSON event into SplaX's Luau EventBus (`ctx.bus`). */
     int32_t (*emit_bus_event)(const char* topic, const char* json_payload);
+    /* ABI v2 Render / Texture / Dynamic Splat Extension Callbacks (safe, queued; never expose raw wgpu handles): */
+    int32_t (*register_render_graph)(const char* ron_spec_utf8);
+    int32_t (*set_render_param)(const char* graph_name, const char* buffer_name, const float* values, uint32_t float_count);
+    int32_t (*upload_texture_rgba8)(const char* slot_name, uint32_t width, uint32_t height, const uint8_t* rgba_ptr, uint32_t byte_len);
+    int32_t (*patch_splat_slice)(uint64_t entity_id, uint32_t offset, const void* splat64_ptr, uint32_t splat_count);
 } SplaxHostApi;
 
 /* Required exports for any SplaX Native Extension DLL/SO/DYLIB: */

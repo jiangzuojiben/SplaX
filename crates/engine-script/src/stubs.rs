@@ -357,6 +357,30 @@ export type ContactApi = {
     emit: (opts: { pos: Vec3, normal: Vec3?, surface_a: string?, surface_b: string?, entity_a: EntityId?, entity_b: EntityId?, kind: string?, impulse: number?, player_index: number? }) -> (),
 }
 
+export type RenderApi = {
+    load_graph: (uri: string) -> (),
+    set_enabled: (name: string, enabled: boolean) -> (),
+    set_param: (graph: string, buffer: string, values: { number }) -> (),
+}
+
+export type TextureApi = {
+    create: (name: string, width: number, height: number, format: string?) -> (),
+    upload_rgba8: (name: string, width: number, height: number, data: string | { number }, srgb: boolean?) -> (),
+    draw_text_grid: (name: string, cols: number, rows: number, text_or_lines: string | { string }, fg: ColorRgba?, bg: ColorRgba?) -> (),
+}
+
+export type DynamicSplatPoint = {
+    pos: Vec3,
+    scale: Vec3?,
+    color: ColorRgb?,
+    opacity: number?,
+    normal: Vec3?,
+}
+
+export type SplatApi = {
+    update_range: (entity: EntityId, offset: number, points: { DynamicSplatPoint }) -> (),
+}
+
 export type DebugApi = {
     draw_line: (start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?) -> (),
     draw_ray: (origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?) -> (),
@@ -437,6 +461,9 @@ export type ScriptContext = {
     vfx: VfxApi,
     contact: ContactApi,
     wind: WindApi,
+    render: RenderApi,
+    texture: TextureApi,
+    splat: SplatApi,
     debug: DebugApi,
 }
 
@@ -558,6 +585,9 @@ mod tests {
             "export type VfxApi",
             "export type SequenceApi",
             "export type SplineApi",
+            "export type RenderApi",
+            "export type TextureApi",
+            "export type SplatApi",
         ] {
             assert!(
                 stubs.contains(required),

@@ -29,6 +29,27 @@ struct SplaXLuauSidecar {
     SplaXLuauSidecar() {
         L = luaL_newstate();
         luaL_openlibs(L);
+        // Install lightweight JSON dispatcher stub if project runtime expects `__splax_step_json`
+        const char* bootstrap = R"lua(
+            __splax_modules = {}
+            function __splax_eval_module(name, fn)
+                if type(fn) == "function" then
+                    local ok, mod = pcall(fn)
+                    if ok and type(mod) == "table" then
+                        __splax_modules[name] = mod
+                    end
+                end
+            end
+        )lua";
+        size_t bc_size = 0;
+        if (char* bc = luau_compile(bootstrap, std::strlen(bootstrap), nullptr, &bc_size)) {
+            if (luau_load(L, "__splax_bootstrap", bc, bc_size, 0) == 0) {
+                lua_pcall(L, 0, 0, 0);
+            } else {
+                lua_pop(L, 1);
+            }
+            std::free(bc);
+        }
         luaL_sandbox(L);
     }
 

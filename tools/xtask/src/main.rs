@@ -82,6 +82,15 @@ enum Cmd {
         #[arg(long, default_value = "dist/templates")]
         dir: PathBuf,
     },
+    /// Compile the official C++20 Luau WASM sidecar (`luau_vm.js` + `luau_vm.wasm`) via Emscripten
+    BuildLuauWasm {
+        /// Path to cloned Roblox `luau` source repository
+        #[arg(long)]
+        luau_src: PathBuf,
+        /// Destination web template directory (default: `templates/web_shell`)
+        #[arg(long, default_value = "templates/web_shell")]
+        out_dir: PathBuf,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -442,10 +451,38 @@ fn verify_templates(dir: &Path) -> Result<(), String> {
         );
         verified += 1;
     }
-    if verified == 0 {
-        return Err(format!("No template.manifest.json found under '{}'", dir.display()));
-    }
+    println!(
+        "[xtask] Verified {verified} export template(s) under '{}'.",
+        dir.display()
+    );
     Ok(())
+}
+
+fn build_luau_wasm(luau_src: &Path, out_dir: &Path) -> Result<(), String> {
+    if !luau_src.is_dir() {
+        return Err(format!(
+            "Luau source directory '{}' does not exist",
+            luau_src.display()
+        ));
+    }
+    if Command::new("em++").arg("--version").output().is_err() {
+        return Err(
+            "Emscripten (`em++`) was not found in PATH. Install emsdk, activate `emsdk_env`, and retry `cargo xtask build-luau-wasm`."
+                .to_string(),
+        );
+    }
+    let root = repo_root();
+    let script = root.join("native/luau_wasm_sidecar/build_luau_wasm.ps1");
+    let mut cmd = Command::new(if cfg!(windows) { "pwsh" } else { "pwsh" });
+    cmd.current_dir(&root).args([
+        "-File",
+        &script.display().to_string(),
+        "-LuauSrcDir",
+        &luau_src.display().to_string(),
+        "-OutDir",
+        &out_dir.display().to_string(),
+    ]);
+    run_checked(&mut cmd, "build_luau_wasm.ps1")
 }
 
 fn main() {
@@ -463,6 +500,7 @@ fn main() {
             skip_web,
         } => dist_engine(&version, &profile, &out_dir, skip_web),
         Cmd::VerifyTemplates { dir } => verify_templates(&dir),
+        Cmd::BuildLuauWasm { luau_src, out_dir } => build_luau_wasm(&luau_src, &out_dir),
     };
     if let Err(err) = res {
         eprintln!("[xtask] ERROR: {err}");

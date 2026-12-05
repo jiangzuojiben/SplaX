@@ -480,6 +480,7 @@ pub fn preset_ui_input_sandbox() -> GameWorld {
         layer_order: 0,
         pixel_scale: 1,
         root: UiNode::root_container(),
+        ..Default::default()
     };
     let mut hud_panel = UiNode::panel("hud_panel", UiAnchor::TopLeft, [12.0, 12.0], [260.0, 118.0]);
     hud_panel.bg_color = [16, 22, 36, 225];
@@ -582,6 +583,7 @@ pub fn preset_ui_input_sandbox() -> GameWorld {
         layer_order: 10,
         pixel_scale: 1,
         root: UiNode::root_container(),
+        ..Default::default()
     };
     let mut modal_panel = UiNode::panel(
         "modal_panel",
@@ -682,6 +684,8 @@ pub fn preset_ui_input_sandbox() -> GameWorld {
             far: 120.0,
             focus_distance: 11.5,
             is_primary: true,
+            ..Default::default()
+
         }),
         ..Default::default()
     });

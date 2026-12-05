@@ -342,12 +342,22 @@ pub struct UiCanvasComp {
     /// Optional integer pixel scale multiplier (`1` = native viewport pixels).
     #[serde(default = "default_pixel_scale")]
     pub pixel_scale: u32,
+    /// Optional `DynamicTexturePool` slot name (e.g. `"crt_screen"`): when `Some`, renders this UI
+    /// canvas offscreen into a reusable texture instead of compositing over the main viewport!
+    #[serde(default)]
+    pub render_target: Option<String>,
+    /// Offscreen RTT dimensions `[width, height]` when `render_target` is `Some(_)`.
+    #[serde(default = "default_ui_rtt_size")]
+    pub render_target_size: [u32; 2],
     #[serde(default = "UiNode::root_container")]
     pub root: UiNode,
 }
 
 fn default_pixel_scale() -> u32 {
     1
+}
+fn default_ui_rtt_size() -> [u32; 2] {
+    [256, 256]
 }
 
 impl Default for UiCanvasComp {
@@ -356,6 +366,8 @@ impl Default for UiCanvasComp {
             enabled: true,
             layer_order: 0,
             pixel_scale: 1,
+            render_target: None,
+            render_target_size: default_ui_rtt_size(),
             root: UiNode::root_container(),
         }
     }

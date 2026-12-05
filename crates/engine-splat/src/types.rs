@@ -200,7 +200,8 @@ pub struct MaterialGpu {
     /// `[0]`: `sss_rgb24 | (shading_model:4 << 24) | (palette_mode:2 << 28) | (flags:2 << 30)`
     /// `[1]`: `cc_u8 | (cc_rough_u8 << 8) | (footprint:4 << 16) | (ramp_id:4 << 20) | (shadow_flags:8 << 24)`
     /// `[2]`: `outline_group_id:16 | (ext_flags:16 << 16)`
-    /// `[3]`: reserved
+    /// `[3]`: `VolumetricMedia`: `temp_u16 | (ms_u8 << 16) | (vflags << 24)`;
+    ///        Non-volumetric: `dither_rule:3 | (shade_steps:5 << 3) | (lit_edge_mode:2 << 8) | (edge_dither_fade_u4:4 << 10) | (lit_edge_rgb666:18 << 14)`
     pub packed_ext: [u32; 4],
 }
 
@@ -336,6 +337,30 @@ impl MaterialGpu {
     #[inline]
     pub fn is_volumetric_media(&self) -> bool {
         ((self.packed_ext[0] >> 24) & 0xF) == (SHADING_MODEL_VOLUMETRIC_MEDIA as u32)
+    }
+
+    /// Pack per-material pixel stylization overrides (`dither_rule`, `shade_steps`, `lit_edge_mode`,
+    /// `edge_dither_fade`, `lit_edge_color`) into `packed_ext[3]` when `!self.is_volumetric_media()`.
+    pub fn set_pixel_stylize_meta(
+        &mut self,
+        dither_rule: u8,
+        shade_steps: u8,
+        lit_edge_mode: u8,
+        edge_dither_fade: f32,
+        lit_edge_color: [u8; 3],
+    ) {
+        if self.is_volumetric_media() {
+            return;
+        }
+        let dr = (dither_rule as u32) & 0x7;
+        let ss = (shade_steps.min(16) as u32) & 0x1F;
+        let lem = (lit_edge_mode as u32) & 0x3;
+        let edf = ((edge_dither_fade.clamp(0.0, 1.0) * 15.0).round() as u32) & 0xF;
+        let r6 = ((lit_edge_color[0] >> 2) as u32) & 0x3F;
+        let g6 = ((lit_edge_color[1] >> 2) as u32) & 0x3F;
+        let b6 = ((lit_edge_color[2] >> 2) as u32) & 0x3F;
+        let rgb666 = r6 | (g6 << 6) | (b6 << 12);
+        self.packed_ext[3] = dr | (ss << 3) | (lem << 8) | (edf << 10) | (rgb666 << 14);
     }
 }
 

@@ -1,28 +1,836 @@
 // SplaX Web Luau Sidecar Bridge (`luau_bridge.js`)
 //
 // Option 1A Architecture:
-// 1. If official Emscripten-built `luau_vm.wasm` (and optional `luau_vm.js` loader) is present
-//    in the Web export directory, boots the authentic C++20 Luau VM sidecar and delegates
-//    `registerModule` / `reset` / `stepJson` directly to it.
-// 2. Otherwise falls back seamlessly to a deterministic zero-dependency Luau-compatible shim
-//    so starter/gameplay scripts (`on_ready`, `on_physics_tick`, `on_frame`, `on_scene_loaded`,
-//    `ctx.world.*`, `ctx.input.*`, `ctx.ui.*`, `ctx.bus.*`, `ctx.game_state`) work out of the box
-//    even on developer machines without Emscripten installed.
+// 1. If official Emscripten-built `luau_vm.wasm` (+ `luau_vm.js`) is present in the Web export directory,
+//    boots the authentic C++20 Luau VM sidecar (`official_luau_wasm_sidecar`) and delegates directly to it.
+// 2. Otherwise boots `LuauWebRuntime` (`web_luau_transpiler_vm`), a self-contained tokenizer + recursive-descent
+//    Luau-to-JS compiler + 1-based Luau table & stdlib VM that executes real project `.luau` modules
+//    (`on_ready`, `on_physics_tick`, `on_frame`, `on_scene_loaded`, `bus_event`, `require`, `self` state,
+//    `local`, `if/elseif/else`, `for`/`while`/`repeat`, `math.*`, `string.*`, `table.*`, `pairs`/`ipairs`,
+//    typed annotations) deterministically in any WebGPU browser with zero external toolchain dependencies.
 
-class LuauCompatShim {
+const __MRET = Symbol("luau_mret");
+function __mret(...vals) {
+  return { [__MRET]: vals };
+}
+function __first(v) {
+  return v && typeof v === "object" && __MRET in v ? v[__MRET][0] : v;
+}
+function __unpackMret(v) {
+  return v && typeof v === "object" && __MRET in v ? v[__MRET] : [v];
+}
+function __truthy(v) {
+  return v !== false && v !== null && v !== undefined;
+}
+function __len(v) {
+  if (typeof v === "string") return v.length;
+  if (Array.isArray(v)) return v.length;
+  if (v && typeof v === "object") {
+    let n = 0;
+    while (v[n + 1] !== undefined && v[n + 1] !== null) n++;
+    return n;
+  }
+  return 0;
+}
+function __tbl(arr, kv) {
+  const o = {};
+  if (arr) {
+    for (let i = 0; i < arr.length; i++) {
+      o[i + 1] = arr[i];
+    }
+  }
+  if (kv) {
+    for (const [k, v] of kv) {
+      o[k] = v;
+    }
+  }
+  return o;
+}
+function __toVec3(v, fallback = [0, 0, 0]) {
+  if (!v || typeof v !== "object") return fallback;
+  if (Array.isArray(v)) return [Number(v[0] ?? 0), Number(v[1] ?? 0), Number(v[2] ?? 0)];
+  return [
+    Number(v[1] ?? v.x ?? fallback[0]),
+    Number(v[2] ?? v.y ?? fallback[1]),
+    Number(v[3] ?? v.z ?? fallback[2]),
+  ];
+}
+function __vecToLua(arr) {
+  return __tbl([Number(arr[0] ?? 0), Number(arr[1] ?? 0), Number(arr[2] ?? 0)]);
+}
+
+function __makeStdlib(logs, sourceName, moduleLoader) {
+  const mathLib = {
+    abs: Math.abs,
+    acos: Math.acos,
+    asin: Math.asin,
+    atan: Math.atan,
+    atan2: Math.atan2,
+    ceil: Math.ceil,
+    cos: Math.cos,
+    deg: (r) => (r * 180) / Math.PI,
+    exp: Math.exp,
+    floor: Math.floor,
+    fmod: (a, b) => a % b,
+    huge: Infinity,
+    log: (x, base) => (base === undefined ? Math.log(x) : Math.log(x) / Math.log(base)),
+    log10: Math.log10,
+    max: Math.max,
+    min: Math.min,
+    modf: (x) => {
+      const i = x < 0 ? Math.ceil(x) : Math.floor(x);
+      return __mret(i, x - i);
+    },
+    pi: Math.PI,
+    pow: Math.pow,
+    rad: (d) => (d * Math.PI) / 180,
+    random: (a, b) => {
+      if (a === undefined) return Math.random();
+      if (b === undefined) return Math.floor(Math.random() * a) + 1;
+      return Math.floor(Math.random() * (b - a + 1)) + a;
+    },
+    round: Math.round,
+    sign: Math.sign,
+    sin: Math.sin,
+    sqrt: Math.sqrt,
+    tan: Math.tan,
+    clamp: (v, lo, hi) => Math.max(lo, Math.min(hi, v)),
+    lerp: (a, b, t) => a + (b - a) * t,
+  };
+  const tableLib = {
+    insert: (t, posOrVal, valOpt) => {
+      const n = __len(t);
+      if (valOpt === undefined) {
+        t[n + 1] = posOrVal;
+      } else {
+        const pos = Math.max(1, Math.min(n + 1, Number(posOrVal)));
+        for (let i = n; i >= pos; i--) t[i + 1] = t[i];
+        t[pos] = valOpt;
+      }
+    },
+    remove: (t, posOpt) => {
+      const n = __len(t);
+      if (n === 0) return undefined;
+      const pos = posOpt === undefined ? n : Number(posOpt);
+      if (pos < 1 || pos > n) return undefined;
+      const removed = t[pos];
+      for (let i = pos; i < n; i++) t[i] = t[i + 1];
+      delete t[n];
+      return removed;
+    },
+    concat: (t, sep = "", i = 1, j = __len(t)) => {
+      const parts = [];
+      for (let k = i; k <= j; k++) parts.push(String(t[k] ?? ""));
+      return parts.join(sep);
+    },
+    sort: (t, cmp) => {
+      const n = __len(t);
+      const arr = [];
+      for (let i = 1; i <= n; i++) arr.push(t[i]);
+      arr.sort(cmp ? (a, b) => (__truthy(cmp(a, b)) ? -1 : __truthy(cmp(b, a)) ? 1 : 0) : (a, b) => (a < b ? -1 : a > b ? 1 : 0));
+      for (let i = 0; i < n; i++) t[i + 1] = arr[i];
+    },
+    clone: (t) => (t && typeof t === "object" ? { ...t } : t),
+    find: (t, needle, init = 1) => {
+      const n = __len(t);
+      for (let i = init; i <= n; i++) if (t[i] === needle) return i;
+      return undefined;
+    },
+    clear: (t) => {
+      if (t && typeof t === "object") for (const k of Object.keys(t)) delete t[k];
+    },
+  };
+  const stringLib = {
+    len: (s) => String(s).length,
+    lower: (s) => String(s).toLowerCase(),
+    upper: (s) => String(s).toUpperCase(),
+    sub: (s, i, j) => {
+      const str = String(s);
+      const len = str.length;
+      let start = i < 0 ? Math.max(0, len + i) : Math.max(0, i - 1);
+      let end = j === undefined ? len : j < 0 ? len + j + 1 : Math.min(len, j);
+      return start >= end ? "" : str.slice(start, end);
+    },
+    format: (fmt, ...args) => {
+      let idx = 0;
+      return String(fmt).replace(/%([+-]?\d*(?:\.\d+)?[dfsxX%])/g, (m, spec) => {
+        if (spec === "%") return "%";
+        const arg = args[idx++];
+        if (spec.endsWith("d")) return String(Math.trunc(Number(arg ?? 0)));
+        if (spec.endsWith("f")) {
+          const p = spec.match(/\.(\d+)f/);
+          return Number(arg ?? 0).toFixed(p ? Number(p[1]) : 6);
+        }
+        if (spec.endsWith("x")) return Math.trunc(Number(arg ?? 0)).toString(16);
+        if (spec.endsWith("X")) return Math.trunc(Number(arg ?? 0)).toString(16).toUpperCase();
+        return String(arg ?? "");
+      });
+    },
+    find: (s, pat, init = 1) => {
+      const idx = String(s).indexOf(String(pat), Math.max(0, init - 1));
+      return idx < 0 ? undefined : __mret(idx + 1, idx + String(pat).length);
+    },
+    split: (s, sep = "") => {
+      const parts = String(s).split(String(sep));
+      return __tbl(parts);
+    },
+    rep: (s, n) => String(s).repeat(Math.max(0, n | 0)),
+  };
+  return {
+    math: mathLib,
+    table: tableLib,
+    string: stringLib,
+    tostring: (v) => (v === undefined || v === null ? "nil" : String(v)),
+    tonumber: (v) => {
+      const n = Number(v);
+      return Number.isFinite(n) ? n : undefined;
+    },
+    type: (v) => {
+      if (v === undefined || v === null) return "nil";
+      if (typeof v === "boolean") return "boolean";
+      if (typeof v === "number") return "number";
+      if (typeof v === "string") return "string";
+      if (typeof v === "function") return "function";
+      return "table";
+    },
+    pairs: (t) => {
+      if (!t || typeof t !== "object") return [];
+      return Object.entries(t).map(([k, v]) => [isNaN(Number(k)) ? k : Number(k), v]);
+    },
+    ipairs: (t) => {
+      if (!t || typeof t !== "object") return [];
+      const out = [];
+      for (let i = 1; t[i] !== undefined && t[i] !== null; i++) out.push([i, t[i]]);
+      return out;
+    },
+    unpack: (t, i = 1, j = __len(t)) => {
+      const vals = [];
+      for (let k = i; k <= j; k++) vals.push(t[k]);
+      return __mret(...vals);
+    },
+    select: (index, ...args) => (index === "#" ? args.length : __mret(...args.slice(Number(index) - 1))),
+    print: (...args) => logs.push({ level: "info", source: sourceName(), message: args.map(String).join("\t") }),
+    warn: (...args) => logs.push({ level: "warn", source: sourceName(), message: args.map(String).join("\t") }),
+    error: (msg) => {
+      throw new Error(String(msg));
+    },
+    pcall: (fn, ...args) => {
+      try {
+        const res = fn(...args);
+        return __mret(true, ...__unpackMret(res));
+      } catch (e) {
+        return __mret(false, String(e?.message || e));
+      }
+    },
+    setmetatable: (t) => t,
+    getmetatable: () => undefined,
+    require: (name) => moduleLoader(String(name)),
+    Vector3: { new: (x = 0, y = 0, z = 0) => __tbl([x, y, z]) },
+  };
+}
+
+// ── Compact Luau Tokenizer & Recursive-Descent Transpiler to JS ──
+const LUAU_KEYWORDS = new Set([
+  "and", "break", "do", "else", "elseif", "end", "false", "for", "function",
+  "if", "in", "local", "nil", "not", "or", "repeat", "return", "then", "true",
+  "until", "while", "continue",
+]);
+
+function tokenizeLuau(src) {
+  const toks = [];
+  let i = 0;
+  const n = src.length;
+  const readLongBracket = (start) => {
+    if (src[start] !== "[") return null;
+    let eq = 0;
+    let p = start + 1;
+    while (p < n && src[p] === "=") {
+      eq++;
+      p++;
+    }
+    if (src[p] !== "[") return null;
+    p++;
+    if (src[p] === "\r") p++;
+    if (src[p] === "\n") p++;
+    const close = "]" + "=".repeat(eq) + "]";
+    const endIdx = src.indexOf(close, p);
+    if (endIdx < 0) return { text: src.slice(p), next: n };
+    return { text: src.slice(p, endIdx), next: endIdx + close.length };
+  };
+
+  while (i < n) {
+    const ch = src[i];
+    if (/\s/.test(ch)) {
+      i++;
+      continue;
+    }
+    if (ch === "-" && src[i + 1] === "-") {
+      i += 2;
+      const lb = readLongBracket(i);
+      if (lb) {
+        i = lb.next;
+      } else {
+        while (i < n && src[i] !== "\n") i++;
+      }
+      continue;
+    }
+    if (ch === "[") {
+      const lb = readLongBracket(i);
+      if (lb) {
+        toks.push({ t: "str", v: lb.text });
+        i = lb.next;
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      i++;
+      let out = "";
+      while (i < n && src[i] !== q) {
+        if (src[i] === "\\" && i + 1 < n) {
+          i++;
+          const esc = src[i++];
+          out += esc === "n" ? "\n" : esc === "r" ? "\r" : esc === "t" ? "\t" : esc;
+        } else {
+          out += src[i++];
+        }
+      }
+      if (i < n) i++;
+      toks.push({ t: "str", v: out });
+      continue;
+    }
+    if (ch === "`") {
+      i++;
+      let out = "";
+      while (i < n && src[i] !== "`") out += src[i++];
+      if (i < n) i++;
+      toks.push({ t: "str", v: out });
+      continue;
+    }
+    if (/[0-9]/.test(ch) || (ch === "." && /[0-9]/.test(src[i + 1] || ""))) {
+      let start = i;
+      if (ch === "0" && (src[i + 1] === "x" || src[i + 1] === "X")) {
+        i += 2;
+        while (i < n && /[0-9a-fA-F_]/.test(src[i])) i++;
+      } else if (ch === "0" && (src[i + 1] === "b" || src[i + 1] === "B")) {
+        i += 2;
+        while (i < n && /[01_]/.test(src[i])) i++;
+      } else {
+        while (i < n && /[0-9_]/.test(src[i])) i++;
+        if (src[i] === "." && src[i + 1] !== ".") {
+          i++;
+          while (i < n && /[0-9_]/.test(src[i])) i++;
+        }
+        if (src[i] === "e" || src[i] === "E") {
+          i++;
+          if (src[i] === "+" || src[i] === "-") i++;
+          while (i < n && /[0-9_]/.test(src[i])) i++;
+        }
+      }
+      toks.push({ t: "num", v: Number(src.slice(start, i).replace(/_/g, "")) });
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let start = i;
+      while (i < n && /[A-Za-z0-9_]/.test(src[i])) i++;
+      const word = src.slice(start, i);
+      toks.push({ t: LUAU_KEYWORDS.has(word) ? "kw" : "id", v: word });
+      continue;
+    }
+    const two = src.slice(i, i + 2);
+    const three = src.slice(i, i + 3);
+    if (three === "...") {
+      toks.push({ t: "op", v: "..." });
+      i += 3;
+    } else if (["==", "~=", "<=", ">=", "..", "//", "::", "->", "+=", "-=", "*=", "/="].includes(two)) {
+      toks.push({ t: "op", v: two });
+      i += 2;
+    } else {
+      toks.push({ t: "op", v: ch });
+      i++;
+    }
+  }
+  toks.push({ t: "eof", v: "" });
+  return toks;
+}
+
+export function compileLuauToJs(source, chunkName = "chunk") {
+  const toks = tokenizeLuau(source);
+  let pos = 0;
+  let tmpId = 0;
+  const fresh = (p = "_t") => `${p}${tmpId++}`;
+  const cur = () => toks[pos] || { t: "eof", v: "" };
+  const is = (t, v) => cur().t === t && (v === undefined || cur().v === v);
+  const eat = (t, v) => {
+    if (is(t, v)) return toks[pos++];
+    return null;
+  };
+  const expect = (t, v) => {
+    const tok = eat(t, v);
+    if (!tok) throw new SyntaxError(`[Luau:${chunkName}] expected '${v || t}', got '${cur().v}'`);
+    return tok;
+  };
+
+  // Skip optional Luau type annotation after `:`
+  function skipTypeAnnotation(allowRetArrow = true) {
+    let depthParen = 0;
+    let depthBrace = 0;
+    let depthAngle = 0;
+    while (!is("eof")) {
+      const tok = cur();
+      if (depthParen === 0 && depthBrace === 0 && depthAngle === 0) {
+        if (tok.t === "op" && [",", "=", ")", "}", "]"].includes(tok.v)) break;
+        if (tok.t === "kw" && ["then", "do", "in", "else", "elseif", "end", "until", "return", "local", "if", "for", "while", "repeat", "function", "break"].includes(tok.v)) break;
+        if (!allowRetArrow && tok.t === "op" && tok.v === "->") break;
+      }
+      if (tok.v === "(") depthParen++;
+      else if (tok.v === ")" && depthParen > 0) depthParen--;
+      else if (tok.v === ")" && depthParen === 0) break;
+      else if (tok.v === "{") depthBrace++;
+      else if (tok.v === "}" && depthBrace > 0) depthBrace--;
+      else if (tok.v === "}" && depthBrace === 0) break;
+      else if (tok.v === "<") depthAngle++;
+      else if (tok.v === ">" && depthAngle > 0) depthAngle--;
+      pos++;
+    }
+  }
+
+  function skipTypeStatement() {
+    while (!is("eof") && !is("op", "=")) pos++;
+    if (eat("op", "=")) {
+      // Skip RHS type expression up to statement boundary
+      let depth = 0;
+      while (!is("eof")) {
+        const tok = cur();
+        if (tok.v === "(" || tok.v === "{" || tok.v === "<") depth++;
+        else if (tok.v === ")" || tok.v === "}" || tok.v === ">") depth = Math.max(0, depth - 1);
+        else if (depth === 0) {
+          if (tok.t === "kw" || (tok.t === "id" && toks[pos + 1]?.v === "type") || (tok.t === "id" && toks[pos + 1]?.v === "=")) {
+            if (!["nil", "true", "false"].includes(tok.v)) break;
+          }
+          if (tok.v === ";") {
+            pos++;
+            break;
+          }
+        }
+        pos++;
+      }
+    }
+  }
+
+  function parseBlock(stopWords) {
+    const out = [];
+    while (!is("eof")) {
+      while (eat("op", ";")) {}
+      if (is("eof") || (cur().t === "kw" && stopWords.includes(cur().v))) break;
+      out.push(parseStmt());
+    }
+    return out.join("\n");
+  }
+
+  function parseParams() {
+    expect("op", "(");
+    const params = [];
+    while (!is("op", ")") && !is("eof")) {
+      if (eat("op", "...")) {
+        params.push("...__varargs");
+        if (eat("op", ":")) skipTypeAnnotation();
+        break;
+      }
+      const id = expect("id").v;
+      if (eat("op", ":")) skipTypeAnnotation();
+      params.push(id);
+      if (!eat("op", ",")) break;
+    }
+    expect("op", ")");
+    if (eat("op", ":")) skipTypeAnnotation(true);
+    return params;
+  }
+
+  function parseFuncBody(prependSelf = false) {
+    const params = parseParams();
+    if (prependSelf && params[0] !== "self") params.unshift("self");
+    const body = parseBlock(["end"]);
+    expect("kw", "end");
+    return `function(${params.join(", ")}) {\n${body}\n}`;
+  }
+
+  function parseStmt() {
+    if ((is("id", "export") && toks[pos + 1]?.v === "type") || (is("id", "type") && toks[pos + 1]?.t === "id")) {
+      if (is("id", "export")) pos++;
+      pos++;
+      skipTypeStatement();
+      return "";
+    }
+    if (eat("kw", "local")) {
+      if (eat("kw", "function")) {
+        const name = expect("id").v;
+        return `let ${name} = ${parseFuncBody(false)};`;
+      }
+      const names = [];
+      do {
+        names.push(expect("id").v);
+        if (eat("op", ":")) skipTypeAnnotation();
+      } while (eat("op", ","));
+      if (eat("op", "=")) {
+        const exprs = parseExprList();
+        if (names.length === 1 && exprs.length === 1) {
+          return `let ${names[0]} = __first(${exprs[0]});`;
+        }
+        return compileMultiAssign(names, exprs, true);
+      }
+      return names.map((n) => `let ${n} = undefined;`).join(" ");
+    }
+    if (eat("kw", "function")) {
+      let target = expect("id").v;
+      let isMethod = false;
+      while (eat("op", ".")) {
+        target += `.${expect("id").v}`;
+      }
+      if (eat("op", ":")) {
+        target += `.${expect("id").v}`;
+        isMethod = true;
+      }
+      return `${target} = ${parseFuncBody(isMethod)};`;
+    }
+    if (eat("kw", "if")) {
+      let js = `if (__truthy(${parseExpr()})) {\n`;
+      expect("kw", "then");
+      js += parseBlock(["elseif", "else", "end"]) + "\n}";
+      while (eat("kw", "elseif")) {
+        js += ` else if (__truthy(${parseExpr()})) {\n`;
+        expect("kw", "then");
+        js += parseBlock(["elseif", "else", "end"]) + "\n}";
+      }
+      if (eat("kw", "else")) {
+        js += ` else {\n${parseBlock(["end"])}\n}`;
+      }
+      expect("kw", "end");
+      return js;
+    }
+    if (eat("kw", "while")) {
+      const cond = parseExpr();
+      expect("kw", "do");
+      const body = parseBlock(["end"]);
+      expect("kw", "end");
+      return `while (__truthy(${cond})) {\n${body}\n}`;
+    }
+    if (eat("kw", "repeat")) {
+      const body = parseBlock(["until"]);
+      expect("kw", "until");
+      const cond = parseExpr();
+      return `do {\n${body}\n} while (!__truthy(${cond}));`;
+    }
+    if (eat("kw", "do")) {
+      const body = parseBlock(["end"]);
+      expect("kw", "end");
+      return `{\n${body}\n}`;
+    }
+    if (eat("kw", "for")) {
+      const firstVar = expect("id").v;
+      if (eat("op", ":")) skipTypeAnnotation();
+      if (eat("op", "=")) {
+        const start = parseExpr();
+        expect("op", ",");
+        const limit = parseExpr();
+        const step = eat("op", ",") ? parseExpr() : "1";
+        expect("kw", "do");
+        const body = parseBlock(["end"]);
+        expect("kw", "end");
+        const sVar = fresh("_step");
+        const lVar = fresh("_lim");
+        return `{ let ${sVar} = ${step}; let ${lVar} = ${limit}; for (let ${firstVar} = ${start}; ${sVar} >= 0 ? ${firstVar} <= ${lVar} : ${firstVar} >= ${lVar}; ${firstVar} += ${sVar}) {\n${body}\n} }`;
+      } else {
+        const vars = [firstVar];
+        while (eat("op", ",")) {
+          vars.push(expect("id").v);
+          if (eat("op", ":")) skipTypeAnnotation();
+        }
+        expect("kw", "in");
+        const iter = parseExprList();
+        expect("kw", "do");
+        const body = parseBlock(["end"]);
+        expect("kw", "end");
+        const row = fresh("_row");
+        const assign = vars.map((v, idx) => `let ${v} = ${row}[${idx}];`).join(" ");
+        return `for (const ${row} of (${iter[0]})) {\n${assign}\n${body}\n}`;
+      }
+    }
+    if (eat("kw", "return")) {
+      if (is("eof") || (cur().t === "kw" && ["end", "else", "elseif", "until"].includes(cur().v)) || is("op", ";")) {
+        return "return undefined;";
+      }
+      const vals = parseExprList();
+      if (vals.length === 1) return `return ${vals[0]};`;
+      return `return __mret(${vals.join(", ")});`;
+    }
+    if (eat("kw", "break")) return "break;";
+    if (eat("kw", "continue")) return "continue;";
+
+    // Assignment or Call expression
+    const lhs = [parseSuffixedExpr()];
+    if (is("op", "+=") || is("op", "-=") || is("op", "*=") || is("op", "/=")) {
+      const op = eat("op").v;
+      const rhs = parseExpr();
+      return `${lhs[0]} = (${lhs[0]}) ${op[0]} (${rhs});`;
+    }
+    while (eat("op", ",")) {
+      lhs.push(parseSuffixedExpr());
+    }
+    if (eat("op", "=")) {
+      const rhs = parseExprList();
+      if (lhs.length === 1 && rhs.length === 1) {
+        return `${lhs[0]} = __first(${rhs[0]});`;
+      }
+      return compileMultiAssign(lhs, rhs, false);
+    }
+    return `${lhs[0]};`;
+  }
+
+  function compileMultiAssign(lhs, rhs, isDecl) {
+    const tmp = fresh("_rhs");
+    let lines = [];
+    if (rhs.length === 1) {
+      lines.push(`const ${tmp} = __unpackMret(${rhs[0]});`);
+      for (let i = 0; i < lhs.length; i++) {
+        lines.push(`${isDecl ? "let " : ""}${lhs[i]} = ${tmp}[${i}];`);
+      }
+    } else {
+      const evals = rhs.slice(0, -1).map((e) => `__first(${e})`);
+      const lastTmp = fresh("_last");
+      lines.push(`const ${lastTmp} = __unpackMret(${rhs[rhs.length - 1]});`);
+      const combined = [...evals];
+      for (let i = 0; combined.length < lhs.length; i++) combined.push(`${lastTmp}[${i}]`);
+      lines.push(`const ${tmp} = [${combined.join(", ")}];`);
+      for (let i = 0; i < lhs.length; i++) {
+        lines.push(`${isDecl ? "let " : ""}${lhs[i]} = ${tmp}[${i}];`);
+      }
+    }
+    return lines.join(" ");
+  }
+
+  function parseExprList() {
+    const list = [parseExpr()];
+    while (eat("op", ",")) list.push(parseExpr());
+    return list;
+  }
+
+  function parseExpr() {
+    return parseOr();
+  }
+  function parseOr() {
+    let e = parseAnd();
+    while (eat("kw", "or")) {
+      const r = parseAnd();
+      const t = fresh("_or");
+      e = `((() => { const ${t} = ${e}; return __truthy(${t}) ? ${t} : ${r}; })())`;
+    }
+    return e;
+  }
+  function parseAnd() {
+    let e = parseCmp();
+    while (eat("kw", "and")) {
+      const r = parseCmp();
+      const t = fresh("_and");
+      e = `((() => { const ${t} = ${e}; return __truthy(${t}) ? ${r} : ${t}; })())`;
+    }
+    return e;
+  }
+  function parseCmp() {
+    let e = parseConcat();
+    while (cur().t === "op" && ["==", "~=", "<", "<=", ">", ">="].includes(cur().v)) {
+      const op = eat("op").v;
+      const r = parseConcat();
+      const jsOp = op === "~=" ? "!==" : op === "==" ? "===" : op;
+      e = `((__first(${e})) ${jsOp} (__first(${r})))`;
+    }
+    return e;
+  }
+  function parseConcat() {
+    let e = parseAdd();
+    if (eat("op", "..")) {
+      const r = parseConcat();
+      return `(String(__first(${e})) + String(__first(${r})))`;
+    }
+    return e;
+  }
+  function parseAdd() {
+    let e = parseMul();
+    while (cur().t === "op" && (cur().v === "+" || cur().v === "-")) {
+      const op = eat("op").v;
+      const r = parseMul();
+      e = `(__first(${e}) ${op} __first(${r}))`;
+    }
+    return e;
+  }
+  function parseMul() {
+    let e = parseUnary();
+    while (cur().t === "op" && ["*", "/", "//", "%"].includes(cur().v)) {
+      const op = eat("op").v;
+      const r = parseUnary();
+      if (op === "//") e = `Math.floor(__first(${e}) / __first(${r}))`;
+      else e = `(__first(${e}) ${op} __first(${r}))`;
+    }
+    return e;
+  }
+  function parseUnary() {
+    if (eat("kw", "not")) return `(!__truthy(${parseUnary()}))`;
+    if (eat("op", "-")) return `(-__first(${parseUnary()}))`;
+    if (eat("op", "#")) return `(__len(${parseUnary()}))`;
+    return parsePow();
+  }
+  function parsePow() {
+    let e = parsePrimary();
+    if (eat("op", "^")) {
+      const r = parseUnary();
+      return `Math.pow(__first(${e}), __first(${r}))`;
+    }
+    if (eat("op", "::")) {
+      skipTypeAnnotation();
+    }
+    return e;
+  }
+  function parsePrimary() {
+    let e = parseSimpleExpr();
+    while (true) {
+      if (eat("op", ".")) {
+        e = `${e}.${expect("id").v}`;
+      } else if (eat("op", "[")) {
+        const idx = parseExpr();
+        expect("op", "]");
+        e = `${e}[__first(${idx})]`;
+      } else if (eat("op", ":")) {
+        const method = expect("id").v;
+        const args = parseCallArgs();
+        const recv = fresh("_recv");
+        e = `((() => { const ${recv} = ${e}; return ${recv}.${method}(${[recv, ...args].join(", ")}); })())`;
+      } else if (is("op", "(") || is("op", "{") || is("str")) {
+        const args = parseCallArgs();
+        e = `(${e})(${args.join(", ")})`;
+      } else {
+        break;
+      }
+    }
+    return e;
+  }
+  function parseSuffixedExpr() {
+    let e = parseAtomExpr();
+    while (true) {
+      if (eat("op", ".")) {
+        e = `${e}.${expect("id").v}`;
+      } else if (eat("op", "[")) {
+        const idx = parseExpr();
+        expect("op", "]");
+        e = `${e}[__first(${idx})]`;
+      } else if (eat("op", ":")) {
+        const method = expect("id").v;
+        const args = parseCallArgs();
+        const recv = fresh("_recv");
+        e = `((() => { const ${recv} = ${e}; return ${recv}.${method}(${[recv, ...args].join(", ")}); })())`;
+      } else if (is("op", "(") || is("op", "{") || is("str")) {
+        const args = parseCallArgs();
+        e = `(${e})(${args.join(", ")})`;
+      } else {
+        break;
+      }
+    }
+    return e;
+  }
+  function parseAtomExpr() {
+    if (eat("op", "(")) {
+      const e = parseExpr();
+      expect("op", ")");
+      return `(${e})`;
+    }
+    return expect("id").v;
+  }
+  function parseCallArgs() {
+    if (eat("op", "(")) {
+      const args = [];
+      if (!is("op", ")")) {
+        do {
+          args.push(parseExpr());
+        } while (eat("op", ","));
+      }
+      expect("op", ")");
+      return args;
+    }
+    if (is("op", "{")) return [parseTable()];
+    if (is("str")) return [JSON.stringify(eat("str").v)];
+    throw new SyntaxError(`[Luau:${chunkName}] expected call arguments`);
+  }
+  function parseTable() {
+    expect("op", "{");
+    const arr = [];
+    const kv = [];
+    while (!is("op", "}") && !is("eof")) {
+      if (eat("op", "[")) {
+        const k = parseExpr();
+        expect("op", "]");
+        expect("op", "=");
+        const v = parseExpr();
+        kv.push(`[__first(${k}), __first(${v})]`);
+      } else if (is("id") && toks[pos + 1]?.t === "op" && toks[pos + 1]?.v === "=") {
+        const k = eat("id").v;
+        eat("op", "=");
+        const v = parseExpr();
+        kv.push(`[${JSON.stringify(k)}, __first(${v})]`);
+      } else {
+        arr.push(`__first(${parseExpr()})`);
+      }
+      if (!eat("op", ",") && !eat("op", ";")) break;
+    }
+    expect("op", "}");
+    return `__tbl([${arr.join(", ")}], [${kv.join(", ")}])`;
+  }
+  function parseSimpleExpr() {
+    if (eat("kw", "nil")) return "undefined";
+    if (eat("kw", "true")) return "true";
+    if (eat("kw", "false")) return "false";
+    if (eat("op", "...")) return "__mret(...__varargs)";
+    if (is("num")) return String(eat("num").v);
+    if (is("str")) return JSON.stringify(eat("str").v);
+    if (is("op", "{")) return parseTable();
+    if (eat("kw", "function")) return parseFuncBody(false);
+    if (eat("kw", "if")) {
+      let js = `(__truthy(${parseExpr()}) ? (`;
+      expect("kw", "then");
+      js += `${parseExpr()}) : `;
+      while (eat("kw", "elseif")) {
+        js += `(__truthy(${parseExpr()}) ? (`;
+        expect("kw", "then");
+        js += `${parseExpr()}) : `;
+      }
+      expect("kw", "else");
+      js += `(${parseExpr()}))`;
+      return js;
+    }
+    return parseAtomExpr();
+  }
+
+  const body = parseBlock(["eof"]);
+  return body;
+}
+
+export class LuauWebRuntime {
   constructor() {
     this.modules = new Map();
+    this.compiled = new Map();
+    this.loadedModules = new Map();
     this.gameState = {};
     this.entityStates = new Map();
     this.autoloadStates = new Map();
     this.busListeners = [];
     this.initializedEntities = new Set();
     this.initializedAutoloads = new Set();
-    this.mode = "js_luau_compat_shim";
+    this.mode = "web_luau_transpiler_vm";
   }
 
   registerModule(name, source) {
-    this.modules.set(name, String(source || ""));
+    const key = String(name || "");
+    this.modules.set(key, String(source || ""));
+    this.compiled.delete(key);
+    this.loadedModules.delete(key);
   }
 
   reset(keepAutoloads, _seed) {
@@ -32,9 +840,43 @@ class LuauCompatShim {
       this.gameState = {};
       this.autoloadStates.clear();
       this.initializedAutoloads.clear();
+      this.loadedModules.clear();
       this.busListeners = [];
     } else {
       this.busListeners = this.busListeners.filter((l) => l.persistent);
+    }
+  }
+
+  _compileModule(name, logs, sourceTag) {
+    if (this.loadedModules.has(name)) return this.loadedModules.get(name);
+    const src = this.modules.get(name);
+    if (src === undefined) return null;
+    try {
+      let fn = this.compiled.get(name);
+      if (!fn) {
+        const jsBody = compileLuauToJs(src, name);
+        fn = new Function(
+          "env",
+          "__mret",
+          "__first",
+          "__unpackMret",
+          "__truthy",
+          "__len",
+          "__tbl",
+          `with (env) {\n${jsBody}\n}`,
+        );
+        this.compiled.set(name, fn);
+      }
+      const env = __makeStdlib(logs, () => sourceTag.value, (reqName) => {
+        const norm = reqName.replace(/^@game\//, "").replace(/\.luau$/, "");
+        return this._compileModule(norm, logs, sourceTag) || {};
+      });
+      const exported = fn(env, __mret, __first, __unpackMret, __truthy, __len, __tbl) || {};
+      this.loadedModules.set(name, exported);
+      return exported;
+    } catch (err) {
+      logs.push({ level: "error", source: name, message: `Luau web compile/load error: ${err?.message || err}` });
+      return null;
     }
   }
 
@@ -42,10 +884,12 @@ class LuauCompatShim {
     const req = JSON.parse(jsonStr);
     const logs = [];
     const commands = [];
+    const sourceTag = { value: "luau" };
     const keysDown = new Set((req.keys_pressed || []).map((k) => String(k).toLowerCase()));
     const keysJust = new Set((req.keys_just_pressed || []).map((k) => String(k).toLowerCase()));
     const clicked = new Set((req.snapshot && req.snapshot.clicked_ui_nodes) || []);
     const inputMap = (req.snapshot && req.snapshot.input_actions) || {};
+    const entitiesById = new Map((req.entities || []).map((e) => [Number(e.id), e]));
 
     const actionDown = (act) => {
       const binds = inputMap[act] || defaultActionKeys(act);
@@ -64,23 +908,46 @@ class LuauCompatShim {
       log: (msg) => logs.push({ level: "info", source: sourceName, message: String(msg) }),
       warn: (msg) => logs.push({ level: "warn", source: sourceName, message: String(msg) }),
       world: {
+        get_pos: (eid) => {
+          const ent = entitiesById.get(Number(eid));
+          return ent ? __vecToLua(ent.pos) : undefined;
+        },
+        get_rot: (eid) => {
+          const ent = entitiesById.get(Number(eid));
+          return ent ? __vecToLua(ent.rot_deg) : undefined;
+        },
+        get_scale: (eid) => {
+          const ent = entitiesById.get(Number(eid));
+          return ent ? __vecToLua(ent.scale) : undefined;
+        },
         translate: (eid, delta) =>
-          commands.push({ op: "translate", entity: Number(eid), delta: delta.map(Number) }),
+          commands.push({ op: "translate", entity: Number(eid), delta: __toVec3(delta) }),
         set_pos: (eid, pos) =>
-          commands.push({ op: "set_pos", entity: Number(eid), pos: pos.map(Number) }),
+          commands.push({ op: "set_pos", entity: Number(eid), pos: __toVec3(pos) }),
         set_rot: (eid, rot) =>
-          commands.push({ op: "set_rot", entity: Number(eid), rot_deg: rot.map(Number) }),
+          commands.push({ op: "set_rot", entity: Number(eid), rot_deg: __toVec3(rot) }),
+        set_scale: (eid, sc) =>
+          commands.push({ op: "set_scale", entity: Number(eid), scale: __toVec3(sc, [1, 1, 1]) }),
+        find_by_name: (name) => {
+          const ent = (req.entities || []).find((e) => e.name === String(name));
+          return ent ? Number(ent.id) : undefined;
+        },
+        find_by_tag: (tag) => {
+          const ids = (req.entities || []).filter((e) => Array.isArray(e.tags) && e.tags.includes(String(tag))).map((e) => Number(e.id));
+          return __tbl(ids);
+        },
+        destroy: (eid) => commands.push({ op: "destroy_entity", entity: Number(eid) }),
         spawn_prefab: (uri, opts) =>
           commands.push({
             op: "spawn_prefab",
             uri: String(uri),
-            pos: opts && opts.pos ? opts.pos.map(Number) : null,
+            pos: opts && opts.pos ? __toVec3(opts.pos) : null,
             name: opts && opts.name ? String(opts.name) : null,
           }),
       },
       input: {
-        is_key_down: (k) => keysDown.has(k),
-        was_key_just_pressed: (k) => keysJust.has(k),
+        is_key_down: (k) => keysDown.has(String(k).toLowerCase()),
+        was_key_just_pressed: (k) => keysJust.has(String(k).toLowerCase()),
         action_pressed: actionDown,
         action_just_pressed: actionJust,
         action_axis: (neg, pos) => (actionDown(pos) ? 1 : 0) - (actionDown(neg) ? 1 : 0),
@@ -105,7 +972,7 @@ class LuauCompatShim {
               try {
                 l.fn(p, makeCtx(0, "ctx.bus", l.persistent));
               } catch (e) {
-                logs.push({ level: "error", source: "ctx.bus", message: String(e) });
+                logs.push({ level: "error", source: "ctx.bus", message: String(e?.message || e) });
               }
             }
           }
@@ -120,9 +987,27 @@ class LuauCompatShim {
           commands.push({
             op: "vfx_spawn",
             recipe: String(recipe),
-            pos: pos.map(Number),
-            normal: normal ? normal.map(Number) : null,
+            pos: __toVec3(pos),
+            normal: normal ? __toVec3(normal, [0, 1, 0]) : null,
           }),
+      },
+      wind: {
+        add_impulse: (pos, dir, strength, radius) =>
+          commands.push({
+            op: "wind_impulse",
+            pos: __toVec3(pos),
+            dir: __toVec3(dir, [1, 0, 0]),
+            strength: Number(strength ?? 10),
+            radius: Number(radius ?? 3),
+          }),
+        set_guiding_target: (target) =>
+          commands.push({ op: "wind_target", target: target ? __toVec3(target) : null }),
+      },
+      anim: {
+        play: (eid, clip, loop = true) =>
+          commands.push({ op: "anim_play", entity: Number(eid), clip: String(clip), looping: Boolean(loop) }),
+        set_param: (eid, param, val) =>
+          commands.push({ op: "anim_set_param", entity: Number(eid), param: String(param), value: Number(val) }),
       },
       camera: {
         shake: (amplitude, duration, frequency) =>
@@ -137,51 +1022,109 @@ class LuauCompatShim {
         load: (uri) => commands.push({ op: "load_scene", uri: String(uri) }),
         reload: () => commands.push({ op: "reload_scene" }),
       },
+      sequence: {
+        play: (eid) => commands.push({ op: "sequence_play", entity: Number(eid) }),
+        stop: (eid) => commands.push({ op: "sequence_stop", entity: Number(eid) }),
+      },
+      render: {
+        load_graph: (uri) => commands.push({ op: "render_load_graph", uri: String(uri) }),
+        mount_graph: (uri) => commands.push({ op: "render_load_graph", uri: String(uri) }),
+        unmount_graph: (name) => commands.push({ op: "render_unmount_graph", name: String(name) }),
+        set_enabled: (name, enabled) => commands.push({ op: "render_set_enabled", name: String(name), enabled: Boolean(enabled) }),
+        set_param: (graph, buffer, values) => {
+          const vals = [];
+          const n = __len(values);
+          if (n > 0) for (let i = 1; i <= n; i++) vals.push(Number(values[i] ?? 0));
+          else if (Array.isArray(values)) for (const x of values) vals.push(Number(x ?? 0));
+          commands.push({ op: "render_set_param", graph: String(graph), buffer: String(buffer), values: vals });
+        },
+      },
+      texture: {
+        create: (name, w, h, fmt = "rgba8_srgb") =>
+          commands.push({ op: "texture_create", name: String(name), width: Number(w), height: Number(h), format: String(fmt) }),
+        load_uri: (name, uri) =>
+          commands.push({ op: "texture_load_uri", name: String(name), uri: String(uri) }),
+        draw_text_grid: (name, cols, rows, lines, fg, bg) => {
+          const isStr = typeof lines === "string";
+          const arr = [];
+          if (!isStr) {
+            const n = __len(lines);
+            for (let i = 1; i <= n; i++) arr.push(String(lines[i] ?? ""));
+          }
+          commands.push({
+            op: "texture_draw_text_grid",
+            name: String(name),
+            cols: Number(cols),
+            rows: Number(rows),
+            text: isStr ? lines : "",
+            lines: arr,
+            fg: fg ? [fg[1] ?? 0, fg[2] ?? 255, fg[3] ?? 120, fg[4] ?? 255] : [120, 255, 160, 255],
+            bg: bg ? [bg[1] ?? 0, bg[2] ?? 0, bg[3] ?? 0, bg[4] ?? 255] : [8, 16, 12, 255],
+          });
+        },
+      },
+      splat: {
+        update_range: (eid, offset, pts) => {
+          const arr = [];
+          const n = __len(pts);
+          for (let i = 1; i <= n; i++) {
+            const p = pts[i];
+            if (!p) continue;
+            arr.push({
+              pos: p.pos ? [Number(p.pos[1] ?? 0), Number(p.pos[2] ?? 0), Number(p.pos[3] ?? 0)] : [0, 0, 0],
+              scale: p.scale ? [Number(p.scale[1] ?? 0.06), Number(p.scale[2] ?? 0.06), Number(p.scale[3] ?? 0.06)] : [0.06, 0.06, 0.06],
+              normal: p.normal ? [Number(p.normal[1] ?? 0), Number(p.normal[2] ?? 1), Number(p.normal[3] ?? 0)] : [0, 1, 0],
+              color: p.color ? [Number(p.color[1] ?? 255), Number(p.color[2] ?? 255), Number(p.color[3] ?? 255)] : [255, 255, 255],
+              opacity: p.opacity !== undefined ? Number(p.opacity) : 1.0,
+            });
+          }
+          commands.push({ op: "splat_update_range", entity: Number(eid), offset: Number(offset || 0), splats: arr });
+        },
+      },
     });
 
-    // Execute basic lifecycle hooks for registered starter scripts cleanly
+    const invokeHook = (mod, selfTbl, fnName, args) => {
+      if (!mod || typeof mod[fnName] !== "function") return;
+      try {
+        mod[fnName](selfTbl, ...args);
+      } catch (err) {
+        logs.push({ level: "error", source: sourceTag.value, message: `${fnName}: ${err?.message || err}` });
+      }
+    };
+
     for (const modName of req.autoloads || []) {
-      if (!this.initializedAutoloads.has(modName) && this.modules.has(modName)) {
+      sourceTag.value = modName;
+      const mod = this._compileModule(modName, logs, sourceTag);
+      if (!mod) continue;
+      if (!this.initializedAutoloads.has(modName)) {
         this.initializedAutoloads.add(modName);
         const st = {};
         this.autoloadStates.set(modName, st);
-        const ctx = makeCtx(0, modName, true);
-        if (this.gameState.score === undefined) this.gameState.score = 0;
-        ctx.bus.on("score.add", (payload, c) => {
-          c.game_state.score = (c.game_state.score || 0) + (payload.amount || 10);
-          c.ui.set_text("score_label", `SCORE: ${c.game_state.score}`);
-        });
-        ctx.log(`${modName} ready (web sidecar)`);
+        invokeHook(mod, st, "on_ready", [makeCtx(0, modName, true)]);
       }
+      const st = this.autoloadStates.get(modName) || {};
+      if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [makeCtx(0, modName, true), req.dt || 0]);
+      else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [makeCtx(0, modName, true), req.dt || 0]);
+      else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [makeCtx(0, modName, true), req.extra?.scene_uri || ""]);
     }
 
-    if (req.phase === "physics_tick") {
-      for (const ent of req.entities || []) {
-        if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
-        const src = this.modules.get(ent.script_path);
-        const ctx = makeCtx(ent.id, ent.script_path, false);
-        if (!this.initializedEntities.has(ent.id)) {
-          this.initializedEntities.add(ent.id);
-          this.entityStates.set(ent.id, { hp: 100, max_hp: 100, elapsed: 0 });
-          if (src.includes("hp_bar")) ctx.ui.set_progress("hp_bar", 1.0);
-          ctx.log(`${ent.name || "Entity"} ready on #${ent.id}`);
-        }
-        const st = this.entityStates.get(ent.id);
-        st.elapsed = (st.elapsed || 0) + (req.dt || 0);
-        if (src.includes("action_axis")) {
-          const ax = ctx.input.action_axis("move_left", "move_right");
-          const az = ctx.input.action_axis("move_forward", "move_back");
-          if (Math.abs(ax) > 0.01 || Math.abs(az) > 0.01) {
-            ctx.world.translate(ent.id, [ax * 3.5 * req.dt, 0, az * 3.5 * req.dt]);
-          }
-        }
-        if (src.includes("score.add") && (ctx.input.action_just_pressed("interact") || ctx.ui.was_clicked("boost_btn"))) {
-          ctx.bus.emit("score.add", { amount: 25 });
-          if (src.includes("coin.prefab.ron")) {
-            ctx.world.spawn_prefab("res://prefabs/coin.prefab.ron", { pos: [1.6, 0.75, 0.0] });
-          }
-        }
+    for (const ent of req.entities || []) {
+      if (!ent.script_path || !this.modules.has(ent.script_path)) continue;
+      sourceTag.value = ent.script_path;
+      const mod = this._compileModule(ent.script_path, logs, sourceTag);
+      if (!mod) continue;
+      const ctx = makeCtx(ent.id, ent.script_path, false);
+      if (!this.initializedEntities.has(ent.id)) {
+        this.initializedEntities.add(ent.id);
+        const st = { id: Number(ent.id), name: ent.name || "" };
+        if (ent.params && typeof ent.params === "object") Object.assign(st, ent.params);
+        this.entityStates.set(ent.id, st);
+        invokeHook(mod, st, "on_ready", [ctx]);
       }
+      const st = this.entityStates.get(ent.id);
+      if (req.phase === "physics_tick") invokeHook(mod, st, "on_physics_tick", [ctx, req.dt || 0]);
+      else if (req.phase === "frame") invokeHook(mod, st, "on_frame", [ctx, req.dt || 0]);
+      else if (req.phase === "scene_loaded") invokeHook(mod, st, "on_scene_loaded", [ctx, req.extra?.scene_uri || ""]);
     }
 
     return JSON.stringify({ logs, commands });
@@ -210,7 +1153,7 @@ export async function installLuauBridge({ wasmUrl } = {}) {
         if (typeof mod.default === "function") {
           const em = await mod.default({ locateFile: () => wasmUrl });
           const vmPtr = em._splax_luau_new();
-          window.__splaxLuauBridge = {
+          globalThis.__splaxLuauBridge = {
             mode: "official_luau_wasm_sidecar",
             registerModule(name, source) {
               em.ccall("splax_luau_register", "number", ["number", "string", "string"], [vmPtr, name, source]);
@@ -226,12 +1169,12 @@ export async function installLuauBridge({ wasmUrl } = {}) {
         }
       }
     } catch (err) {
-      console.info("[SplaX] Official luau_vm.wasm not packaged; using LuauCompatShim:", err?.message || err);
+      console.info("[SplaX] Official luau_vm.wasm not packaged; using LuauWebRuntime:", err?.message || err);
     }
   }
 
-  // 2. Fallback to zero-dependency Luau-compatible shim
-  const shim = new LuauCompatShim();
-  window.__splaxLuauBridge = shim;
-  return shim.mode;
+  // 2. Boot deterministic zero-dependency Luau transpiler VM
+  const rt = new LuauWebRuntime();
+  globalThis.__splaxLuauBridge = rt;
+  return rt.mode;
 }

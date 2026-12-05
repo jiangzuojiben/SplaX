@@ -12,6 +12,7 @@ pub mod schedule;
 pub(crate) mod script_shim;
 pub mod ui_bridge;
 pub mod vfx_bridge;
+pub mod video_bridge;
 pub mod volume_sync;
 pub mod wind_bridge;
 

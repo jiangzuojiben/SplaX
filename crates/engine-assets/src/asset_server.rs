@@ -39,6 +39,68 @@ impl SplatAsset {
     }
 }
 
+/// Pluggable byte-source abstraction (implemented by `VirtualFileSystem` in `engine-runtime`)
+/// so `AssetServer` and external codecs read packed `.splaxpak` resources without depending on `engine-vfs`.
+pub trait AssetByteSource: Send + Sync {
+    fn read_bytes(&self, uri: &str) -> Result<Vec<u8>, String>;
+    fn exists(&self, uri: &str) -> bool;
+}
+
+/// Normalize a relative or `res://` path cleanly using forward slashes.
+pub fn parent_uri(uri: &str) -> Option<String> {
+    let norm = uri.trim().replace('\\', "/");
+    let (prefix, rest) = if let Some(r) = norm.strip_prefix("res://") {
+        ("res://", r)
+    } else if let Some(r) = norm.strip_prefix("RES://") {
+        ("res://", r)
+    } else {
+        ("", norm.as_str())
+    };
+    let idx = rest.rfind('/')?;
+    if idx == 0 {
+        if prefix.is_empty() {
+            Some("/".to_string())
+        } else {
+            Some(prefix.to_string())
+        }
+    } else {
+        Some(format!("{prefix}{}", &rest[..idx]))
+    }
+}
+
+/// Join a base URI (e.g. `res://assets/props`) with a relative asset reference (`textures/albedo.png`).
+pub fn join_uri(base_uri: Option<&str>, rel: &str) -> String {
+    let rel_clean = rel.trim().replace('\\', "/");
+    if rel_clean.starts_with("res://") || rel_clean.starts_with("RES://") {
+        return rel_clean;
+    }
+    let Some(base) = base_uri else {
+        return rel_clean;
+    };
+    let base_trimmed = base.trim_end_matches('/');
+    if base_trimmed == "res:/" || base_trimmed == "res://" {
+        return format!("res://{}", rel_clean.trim_start_matches('/'));
+    }
+    let joined = format!("{base_trimmed}/{}", rel_clean.trim_start_matches("./"));
+    // Collapse simple `..` segments inside relative/res paths
+    let (prefix, body) = if let Some(r) = joined.strip_prefix("res://") {
+        ("res://", r)
+    } else {
+        ("", joined.as_str())
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in body.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                let _ = parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    format!("{prefix}{}", parts.join("/"))
+}
+
 /// Central asset cache & loader for SplaX Engine.
 /// Deduplicates external files by `(path URI, import options hash)` and procedural bakes by
 /// content hash so moving/rotating/hiding entities or reloading identical assets incurs ZERO CPU re-baking.
@@ -49,6 +111,7 @@ pub struct AssetServer {
     uri_opts_index: HashMap<(String, u64), AssetId>,
     proc_hash_index: HashMap<u64, AssetId>,
     base_dir: Option<PathBuf>,
+    byte_source: Option<Arc<dyn AssetByteSource>>,
     volume_uri_cache: HashMap<String, Arc<VolumeAsset>>,
     volume_preset_cache: HashMap<(VolumePresetKind, u32), Arc<VolumeAsset>>,
     next_id: u64,
@@ -64,6 +127,7 @@ impl AssetServer {
             uri_opts_index: HashMap::new(),
             proc_hash_index: HashMap::new(),
             base_dir: None,
+            byte_source: None,
             volume_uri_cache: HashMap::new(),
             volume_preset_cache: HashMap::new(),
             next_id: 1,
@@ -76,6 +140,16 @@ impl AssetServer {
     /// paths cleanly without persisting machine-local absolute paths.
     pub fn set_base_dir(&mut self, dir: Option<PathBuf>) {
         self.base_dir = dir;
+    }
+
+    /// Inject a VFS-backed `AssetByteSource` so shipped `.splaxpak` and WebGPU archives resolve
+    /// external 3D/Splat/Volume/Texture/WGSL URIs directly from memory without disk access.
+    pub fn set_byte_source(&mut self, src: Option<Arc<dyn AssetByteSource>>) {
+        self.byte_source = src;
+    }
+
+    pub fn byte_source(&self) -> Option<&Arc<dyn AssetByteSource>> {
+        self.byte_source.as_ref()
     }
 
     pub fn base_dir(&self) -> Option<&Path> {
@@ -106,6 +180,28 @@ impl AssetServer {
             }
         }
         p.to_path_buf()
+    }
+
+    /// Read raw file bytes using VFS-first order (`byte_source` -> `resolve_uri_path` on disk).
+    pub fn read_raw_uri_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let trimmed = uri.trim();
+        if let Some(src) = self.byte_source.as_ref() {
+            if src.exists(trimmed) {
+                return src.read_bytes(trimmed);
+            }
+            let norm = trimmed.replace('\\', "/");
+            if norm != trimmed && src.exists(&norm) {
+                return src.read_bytes(&norm);
+            }
+            if !norm.starts_with("res://") && !Path::new(trimmed).is_absolute() {
+                let res_uri = format!("res://{}", norm.trim_start_matches("./").trim_start_matches('/'));
+                if src.exists(&res_uri) {
+                    return src.read_bytes(&res_uri);
+                }
+            }
+        }
+        let resolved = self.resolve_uri_path(trimmed);
+        std::fs::read(&resolved).map_err(|e| format!("Failed to read URI '{trimmed}' ({}): {e}", resolved.display()))
     }
 
     fn alloc_id(&mut self) -> AssetId {
@@ -268,6 +364,100 @@ impl AssetServer {
             self.uri_opts_index.insert((uri.to_string(), opts_hash), id);
             return Ok(id);
         }
+        // 1. VFS-first load (handles shipped `.splaxpak` and WebGPU memory archives with zero disk files!)
+        if let Some(src) = self.byte_source.clone() {
+            let norm_input = uri.trim().replace('\\', "/");
+            let candidate_uri = if src.exists(uri.trim()) {
+                Some(uri.trim().to_string())
+            } else if src.exists(&norm_input) {
+                Some(norm_input.clone())
+            } else if !norm_input.starts_with("res://") && !Path::new(uri.trim()).is_absolute() {
+                let res_uri = format!(
+                    "res://{}",
+                    norm_input.trim_start_matches("./").trim_start_matches('/')
+                );
+                if src.exists(&res_uri) {
+                    Some(res_uri)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some(vfs_uri) = candidate_uri {
+                if let Some(&existing) = self.uri_opts_index.get(&(vfs_uri.clone(), opts_hash)) {
+                    return Ok(existing);
+                }
+                let bytes = src.read_bytes(&vfs_uri)?;
+                let mut vfs_opts = opts.sanitized();
+                vfs_opts.byte_source = Some(src);
+                vfs_opts.base_uri = parent_uri(&vfs_uri);
+                let path_hint = Path::new(&vfs_uri);
+                let asset_name = path_hint
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("Packed Asset")
+                    .to_string();
+                let ext = path_hint
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let wb = if ext == "ron" || ext == "json" {
+                    let txt = String::from_utf8(bytes)
+                        .map_err(|e| format!("Asset '{vfs_uri}' is not valid UTF-8: {e}"))?;
+                    let script = if ext == "json" {
+                        serde_json::from_str::<engine_splat::scene_script::SceneScript>(&txt)
+                            .map_err(|e| format!("Invalid SceneScript JSON '{vfs_uri}': {e}"))?
+                    } else {
+                        ron::from_str::<engine_splat::scene_script::SceneScript>(&txt)
+                            .map_err(|e| format!("Invalid SceneScript RON '{vfs_uri}': {e}"))?
+                    };
+                    engine_splat::baker::bake_scene_script(&script, vfs_opts.res)
+                } else {
+                    let format = crate::codecs::AssetFormat::from_path(path_hint).ok_or_else(|| {
+                        format!(
+                            "Unsupported packed 3D asset extension on '{vfs_uri}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .glb, .gltf, .obj, .vox, .ron, .json"
+                        )
+                    })?;
+                    let (wb, _) =
+                        crate::codecs::import_splats_from_bytes(&asset_name, &bytes, format, &vfs_opts)?;
+                    wb
+                };
+
+                let id = self.alloc_id();
+                let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
+                self.uri_opts_index.insert((uri.to_string(), opts_hash), id);
+                self.uri_opts_index.insert((vfs_uri.clone(), opts_hash), id);
+                if opts_hash == AssetImportOptions::default().cache_hash()
+                    || !self.uri_index.contains_key(uri)
+                {
+                    self.uri_index.insert(uri.to_string(), id);
+                    self.uri_index.insert(vfs_uri.clone(), id);
+                }
+                self.file_load_count += 1;
+                self.assets.insert(
+                    id,
+                    SplatAsset {
+                        id,
+                        name: wb.name,
+                        source_uri: Some(vfs_uri),
+                        splats: wb.splats,
+                        materials: wb.materials,
+                        skin_weights: wb.skin_weights,
+                        extra_meta: Vec::new(),
+                        bounds_min,
+                        bounds_max,
+                        content_hash: opts_hash ^ id.0,
+                        is_procedural: false,
+                    },
+                );
+                return Ok(id);
+            }
+        }
+
+        // 2. Fallback to host filesystem resolution
         let resolved = self.resolve_uri_path(uri);
         let norm = normalize_uri_with_base(&resolved, self.base_dir.as_deref());
         if let Some(&existing) = self.uri_opts_index.get(&(norm, opts_hash)) {
@@ -334,12 +524,25 @@ impl AssetServer {
 
     /// Load and cache a `.cvol` Smolder sparse volume asset from disk (deduplicated by URI).
     pub fn load_volume_file(&mut self, path: &Path) -> Result<Arc<VolumeAsset>, String> {
-        let uri = normalize_uri(path);
-        if let Some(existing) = self.volume_uri_cache.get(&uri) {
+        self.ensure_volume_uri_loaded(&path.to_string_lossy())
+    }
+
+    /// Load and cache a `.cvol` Smolder sparse volume asset using VFS-first resolution
+    /// (supports `.splaxpak` packed volumes as well as host disk files).
+    pub fn ensure_volume_uri_loaded(&mut self, uri: &str) -> Result<Arc<VolumeAsset>, String> {
+        let trimmed = uri.trim();
+        let norm_key = trimmed.replace('\\', "/");
+        if let Some(existing) = self
+            .volume_uri_cache
+            .get(trimmed)
+            .or_else(|| self.volume_uri_cache.get(&norm_key))
+        {
             return Ok(Arc::clone(existing));
         }
-        let asset = Arc::new(VolumeAsset::load_from_file(path)?);
-        self.volume_uri_cache.insert(uri, Arc::clone(&asset));
+        let bytes = self.read_raw_uri_bytes(trimmed)?;
+        let asset = Arc::new(VolumeAsset::from_bytes(&bytes)?);
+        self.volume_uri_cache
+            .insert(norm_key, Arc::clone(&asset));
         self.file_load_count += 1;
         Ok(asset)
     }

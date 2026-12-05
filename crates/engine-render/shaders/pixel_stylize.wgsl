@@ -34,6 +34,7 @@ struct FinalCompositeUniform {
     params_b: vec4<f32>,
     dims: vec4<f32>,
     flags: vec4<u32>, // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto)
+    ca_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -128,6 +129,41 @@ fn bayer8x8(p: vec2<i32>) -> f32 {
     let b4 = (bayer4x4(vec2<i32>(i32(x2), i32(y2))) + 0.5) * 16.0 - 0.5;
     let v = b4 * 4.0 + sub_val;
     return (v + 0.5) / 64.0 - 0.5;
+}
+
+fn bayer2x2(p: vec2<i32>) -> f32 {
+    let x = u32(p.x) & 1u;
+    let y = u32(p.y) & 1u;
+    let idx = y * 2u + x;
+    let m = array<f32, 4>(0.0, 2.0, 3.0, 1.0);
+    return (m[idx] + 0.5) / 4.0 - 0.5;
+}
+
+fn srgb_u6_to_lin(u: u32) -> f32 {
+    let s = f32(u & 0x3Fu) / 63.0;
+    return select(pow((s + 0.055) / 1.055, 2.4), s / 12.92, s <= 0.04045);
+}
+
+fn decode_lit_edge_color(pix_meta: u32) -> vec3<f32> {
+    let rgb666 = (pix_meta >> 14u) & 0x3FFFFu;
+    return vec3<f32>(
+        srgb_u6_to_lin(rgb666),
+        srgb_u6_to_lin(rgb666 >> 6u),
+        srgb_u6_to_lin(rgb666 >> 12u)
+    );
+}
+
+fn sample_mat_dither(px: vec2<i32>, rule: u32, fallback_mode: u32) -> f32 {
+    switch (rule) {
+        case 1u: { return 0.0; }
+        case 2u: { return bayer2x2(px); }
+        case 3u: { return bayer4x4(px); }
+        case 4u: {
+            let bn = textureLoad(blue_noise_tex, vec2<i32>(px.x & 63, px.y & 63), 0).r;
+            return bn - 0.5;
+        }
+        default: { return sample_dither(px, fallback_mode); }
+    }
 }
 
 fn sample_dither(px: vec2<i32>, mode: u32) -> f32 {
@@ -226,13 +262,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dither_strength = style.post_params.y;
     let dither_val = sample_dither(px, dither_mode);
 
-    // Background pixel: crisp 1px outer silhouette if touching foreground (unless occluded by dense pixelized volume)
+    let mat_len = arrayLength(&materials);
+
+    // Background pixel: crisp 1px outer silhouette if touching foreground (supports LitSideWarm/AllWarm!)
     if (!is_fg) {
         if (outline_on && scene_sample.a < 0.35) {
             for (var i = 0; i < 4; i = i + 1) {
                 let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
                 if (textureLoad(gbuf_albedo, np, 0).a >= 0.20) {
-                    return vec4<f32>(style.outline_color_norm.rgb, 1.0);
+                    var edge_col = style.outline_color_norm.rgb;
+                    let n_mk = textureLoad(gbuf_mat_kind, np, 0).xy;
+                    let n_mid = select(0u, n_mk.x, n_mk.x < mat_len);
+                    let n_mat = materials[n_mid];
+                    let n_sm = (n_mat.packed_ext.x >> 24u) & 0xFu;
+                    let n_meta = select(0u, n_mat.packed_ext.w, n_sm != 6u);
+                    let n_lem = (n_meta >> 8u) & 0x3u;
+                    if (n_lem == 2u) {
+                        edge_col = decode_lit_edge_color(n_meta);
+                    } else if (n_lem == 1u) {
+                        let nn = decode_octahedral_normal(textureLoad(gbuf_normal, np, 0).xy);
+                        if (dot(nn, style.sun_relight.xyz) > 0.05) {
+                            edge_col = decode_lit_edge_color(n_meta);
+                        }
+                    }
+                    return vec4<f32>(edge_col, 1.0);
                 }
             }
         }
@@ -249,14 +302,47 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
 
     // ─── StylizedHdrToPixel (32^3 LUT -> Dither + Ramp/OKLab + 1px Outlines) ──
-    let sdr_lit = sample_color_lut_3d(hdr_exposed);
+    var sdr_lit = sample_color_lut_3d(hdr_exposed);
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let ramp_id = (pbr_u.a >> 4u) & 0xFu;
 
-    let mat_len = arrayLength(&materials);
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
     let mat = materials[mat_id];
     let mat_pal_mode = unpack_material_palette_mode(mat);
+    let shading_model = (mat.packed_ext.x >> 24u) & 0xFu;
+    let pix_meta = select(0u, mat.packed_ext.w, shading_model != 6u);
+    let mat_dither_rule = pix_meta & 0x7u;
+    let mat_shade_steps = (pix_meta >> 3u) & 0x1Fu;
+    let mat_lit_edge_mode = (pix_meta >> 8u) & 0x3u;
+    let mat_edge_dither_fade = f32((pix_meta >> 10u) & 0xFu) / 15.0;
+    let eff_dither = sample_mat_dither(px, mat_dither_rule, dither_mode);
+    let eff_dither_strength = select(dither_strength, 0.0, mat_dither_rule == 1u);
+
+    // Optional outer-rim Bayer dither fade into background
+    if (mat_edge_dither_fade > 0.01) {
+        var touches_bg = false;
+        for (var i = 0; i < 4; i = i + 1) {
+            let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
+            if (textureLoad(gbuf_albedo, np, 0).a < 0.08) {
+                touches_bg = true;
+                break;
+            }
+        }
+        if (touches_bg && (bayer4x4(px) + 0.5) < mat_edge_dither_fade * 0.85) {
+            let bg_sdr = sample_color_lut_3d(max(style.bg_ambient.rgb, vec3<f32>(0.0)));
+            return vec4<f32>(bg_sdr, 1.0);
+        }
+    }
+
+    if (mat_shade_steps >= 2u) {
+        let lum = dot(sdr_lit, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (lum > 1e-4) {
+            let steps_f = f32(mat_shade_steps);
+            let shifted = clamp(lum + eff_dither * eff_dither_strength * 0.25, 0.0, 0.9999);
+            let quant = floor(shifted * steps_f) / max(steps_f - 1.0, 1.0);
+            sdr_lit = sdr_lit * (quant / lum);
+        }
+    }
 
     var resolved: vec3<f32>;
     let is_clay = style.counts_debug.z == 17u;
@@ -266,18 +352,24 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             || (mat_pal_mode == 0u && palette.header.y == 0u && palette.header.z != 0u && ramp_id > 0u));
 
     if (force_true_color) {
-        resolved = max(sdr_lit + vec3<f32>(dither_val * dither_strength * 0.04), vec3<f32>(0.0));
+        resolved = max(sdr_lit + vec3<f32>(eff_dither * eff_dither_strength * 0.04), vec3<f32>(0.0));
     } else if (use_ramp) {
         let lit_lum = clamp(dot(sdr_lit, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 0.999);
         let shade = clamp(pow(lit_lum, 0.55), 0.0, 0.999);
-        resolved = ramp_color_lookup(ramp_id, shade, dither_val, dither_strength);
+        resolved = ramp_color_lookup(ramp_id, shade, eff_dither, eff_dither_strength);
     } else {
-        resolved = match_palette_oklab(sdr_lit, dither_val * dither_strength * 0.13);
+        resolved = match_palette_oklab(sdr_lit, eff_dither * eff_dither_strength * 0.13);
     }
 
     if (outline_on && is_internal_outline_pixel(px, dims, mat_kind.y, outline_depth_thresh, outline_norm_thresh)) {
-        let tinted_ink = mix(style.outline_color_norm.rgb, resolved * 0.25, 0.25);
-        resolved = select(match_palette_oklab(tinted_ink, 0.0), tinted_ink, force_true_color);
+        if (mat_lit_edge_mode == 2u) {
+            resolved = decode_lit_edge_color(pix_meta);
+        } else if (mat_lit_edge_mode == 1u && dot(decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy), style.sun_relight.xyz) > 0.05) {
+            resolved = decode_lit_edge_color(pix_meta);
+        } else {
+            let tinted_ink = mix(style.outline_color_norm.rgb, resolved * 0.25, 0.25);
+            resolved = select(match_palette_oklab(tinted_ink, 0.0), tinted_ink, force_true_color);
+        }
     }
 
     return vec4<f32>(resolved, 1.0);
