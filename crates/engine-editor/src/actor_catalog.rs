@@ -1,0 +1,1021 @@
+//! Declarative UE5-style Actor Spawn Catalog driving both Main Toolbar `+ Add` and `Place Actors` panel.
+//! Replaces the 28-button wall that previously cluttered the left Hierarchy panel.
+
+use crate::icons::IconKind;
+use crate::theme;
+use egui::Color32;
+use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
+use engine_chemistry::EnvironmentFieldComp;
+use engine_cinematics::{SequencerComp, VirtualCameraComp};
+use engine_core::render_settings::FootprintShape;
+use engine_curve::SplineComp;
+use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
+use engine_ecs::components::{
+    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
+    ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, PointLightComp,
+    RectLightComp, SkyLightComp, SplatAssetRefComp, SpotLightComp, Transform,
+};
+use engine_ecs::world::EntityBlueprint;
+use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
+use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_terrain::TerrainComp;
+use engine_vfx::VfxEmitterComp;
+use engine_volume::VolumeComp;
+use engine_wind::{WindFieldComp, WindMotorComp};
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum ActorCategory {
+    Basic,
+    Lights,
+    Volumes,
+    PhysicsAndDestruct,
+    GameplayAndAi,
+    CinematicsAndVfx,
+    Audio,
+}
+
+impl ActorCategory {
+    pub const ALL: &'static [ActorCategory] = &[
+        ActorCategory::Basic,
+        ActorCategory::Lights,
+        ActorCategory::Volumes,
+        ActorCategory::PhysicsAndDestruct,
+        ActorCategory::GameplayAndAi,
+        ActorCategory::CinematicsAndVfx,
+        ActorCategory::Audio,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Basic => "Basic & Shapes",
+            Self::Lights => "Lights & Sky",
+            Self::Volumes => "Volumes & Weather",
+            Self::PhysicsAndDestruct => "Physics & Destructibles",
+            Self::GameplayAndAi => "Gameplay & AI",
+            Self::CinematicsAndVfx => "Cinematics, VFX & Splines",
+            Self::Audio => "Audio",
+        }
+    }
+
+    pub fn icon(self) -> IconKind {
+        match self {
+            Self::Basic => IconKind::Cube,
+            Self::Lights => IconKind::Light,
+            Self::Volumes => IconKind::Volume,
+            Self::PhysicsAndDestruct => IconKind::Physics,
+            Self::GameplayAndAi => IconKind::Character,
+            Self::CinematicsAndVfx => IconKind::Vfx,
+            Self::Audio => IconKind::Audio,
+        }
+    }
+
+    pub fn color(self) -> Color32 {
+        match self {
+            Self::Basic => theme::CAT_MESH,
+            Self::Lights => theme::CAT_LIGHT,
+            Self::Volumes => theme::CAT_TERRAIN,
+            Self::PhysicsAndDestruct => theme::CAT_PHYSICS,
+            Self::GameplayAndAi => theme::CAT_GAMEPLAY,
+            Self::CinematicsAndVfx => theme::CAT_VFX,
+            Self::Audio => theme::CAT_AUDIO,
+        }
+    }
+}
+
+pub struct ActorTemplate {
+    pub id: &'static str,
+    pub label: &'static str,
+    pub category: ActorCategory,
+    pub icon: IconKind,
+    pub tooltip: &'static str,
+    pub build: fn(usize, Option<EntityId>) -> EntityBlueprint,
+}
+
+/// Complete catalog of spawnable Studio Actors (all 28 legacy actors + Spline/VFX/VCam/Sequencer).
+pub fn actor_catalog() -> &'static [ActorTemplate] {
+    static CATALOG: &[ActorTemplate] = &[
+        // ── Basic & Shapes ──
+        ActorTemplate {
+            id: "empty",
+            label: "Empty Actor",
+            category: ActorCategory::Basic,
+            icon: IconKind::Select,
+            tooltip: "Empty transform node (child of currently selected entity if any)",
+            build: |n, parent| EntityBlueprint {
+                name: format!("Node_{}", n + 1),
+                parent,
+                ..Default::default()
+            },
+        },
+        ActorTemplate {
+            id: "terrain",
+            label: "Terrain Heightfield",
+            category: ActorCategory::Basic,
+            icon: IconKind::Terrain,
+            tooltip: "Chunked 2.5D sculptable heightfield terrain",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("Terrain_{}", n + 1),
+                    tags: vec!["terrain".into(), "ground".into()],
+                    ..Default::default()
+                }
+                .with_comp("terrain", &TerrainComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "sprite_2d",
+            label: "Pixel Sprite 2D",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "2D Pixel Art Sprite Extrusion (Inflated 16x16 Sword)",
+            build: |n, _| {
+                let id_hint = (n + 20) as u16;
+                EntityBlueprint {
+                    name: format!("PixelSprite_{id_hint}"),
+                    tags: vec!["sprite".into(), "pixel_art".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.04, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sprite_extrude",
+                    &SpriteExtrudeComp {
+                        source_uri: None,
+                        builtin_sprite: BuiltInSprite::Sword,
+                        profile: SpriteExtrudeProfile::Inflated {
+                            max_depth_layers: 6,
+                            roundness: 0.85,
+                        },
+                        outline_group_id: id_hint,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        // ── Lights & Sky ──
+        ActorTemplate {
+            id: "dir_light",
+            label: "Directional Sun Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Primary sun directional light with shadow casting",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "DirectionalLight".into(),
+                    tags: vec!["light".into()],
+                    transform: Transform {
+                        pos: [2.5, 3.5, 2.0],
+                        rot_deg: [-42.0, 35.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("directional_light", &DirectionalLightComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "point_light",
+            label: "Point Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Omnidirectional local point light",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "PointLight".into(),
+                    tags: vec!["light".into(), "point".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.2, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("point_light", &PointLightComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "spot_light",
+            label: "Spot Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Cone-focused spot light",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "SpotLight".into(),
+                    tags: vec!["light".into(), "spot".into()],
+                    transform: Transform {
+                        pos: [-1.8, 3.2, 1.8],
+                        rot_deg: [-55.0, -35.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("spot_light", &SpotLightComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "rect_light",
+            label: "Rect Area Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Rectangular area light",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "RectLight".into(),
+                    tags: vec!["light".into(), "rect".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.8, 2.0],
+                        rot_deg: [-35.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("rect_light", &RectLightComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "sky_light",
+            label: "Sky Light (SH IBL)",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Hemisphere ambient SkyLight & IBL",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "SkyLight".into(),
+                    tags: vec!["light".into(), "sky".into()],
+                    ..Default::default()
+                }
+                .with_comp("sky_light", &SkyLightComp::default())
+            },
+        },
+        // ── Volumes & Weather ──
+        ActorTemplate {
+            id: "vol_smoke",
+            label: "Smoke Plume Volume",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Smolder sparse volumetric smoke plume",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "SmokePlume".into(),
+                    tags: vec!["volume".into(), "smoke".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.4, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [2.4, 2.8, 2.4],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("volume", &VolumeComp::smoke_preset())
+            },
+        },
+        ActorTemplate {
+            id: "vol_fire",
+            label: "Fireball Volume",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Blackbody emissive volumetric fireball",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "Fireball".into(),
+                    tags: vec!["volume".into(), "fire".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.2, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [2.0, 2.2, 2.0],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("volume", &VolumeComp::fire_preset())
+            },
+        },
+        ActorTemplate {
+            id: "vol_cloud",
+            label: "Cumulus Cloud Volume",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Sparse brick volumetric cumulus cloud",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "CumulusCloud".into(),
+                    tags: vec!["volume".into(), "cloud".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.6, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [3.2, 1.8, 2.4],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("volume", &VolumeComp::cloud_preset())
+            },
+        },
+        ActorTemplate {
+            id: "vol_fluid",
+            label: "Fluid Smoke Simulation",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Real-time GPU 3D Eulerian smoke fluid simulation",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "FluidSmokeSim".into(),
+                    tags: vec!["volume".into(), "fluid".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.6, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [3.0, 3.0, 2.6],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("volume", &VolumeComp::fluid_sim_preset())
+            },
+        },
+        ActorTemplate {
+            id: "vol_gaussian_cloud",
+            label: "Gaussian Cloud (Track B)",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Native Volumetric Gaussian Splat cloud",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "GaussianCumulusCloud".into(),
+                    tags: vec!["volume".into(), "gaussian_cloud".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.8, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [2.8, 1.5, 2.2],
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "splat_asset",
+                    &SplatAssetRefComp {
+                        asset: engine_core::render_settings::AssetId(0),
+                        source_uri: Some("gaussian://cvol_fit:cumulus_cloud?count=280&seed=42".into()),
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [246, 249, 255],
+                        shading_model: engine_splat::ShadingModel::VolumetricMedia,
+                        vol_density: 2.8,
+                        vol_absorption: 0.75,
+                        vol_phase_g_fwd: 0.72,
+                        vol_phase_g_back: -0.22,
+                        vol_phase_lobe_blend: 0.78,
+                        vol_multi_scatter: 0.72,
+                        vol_cast_shadow: true,
+                        vol_receive_shadows: true,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "vol_mpm_smoke",
+            label: "MPM Smoke Plume",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "Buoyant MLS-MPM volumetric smoke particle emitter",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "MpmSmokePlume".into(),
+                    tags: vec!["volume".into(), "mpm_smoke".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.75, 0.0],
+                        rot_deg: [0.0; 3],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "particle_volume",
+                    &ParticleVolumeComp {
+                        half_extents: [0.55, 0.45, 0.55],
+                        count: 240,
+                        radius: 0.17,
+                        seed: 1337,
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [216, 222, 232],
+                        shading_model: engine_splat::ShadingModel::VolumetricMedia,
+                        vol_density: 2.4,
+                        vol_absorption: 1.05,
+                        vol_phase_g_fwd: 0.58,
+                        vol_phase_g_back: -0.18,
+                        vol_phase_lobe_blend: 0.72,
+                        vol_multi_scatter: 0.55,
+                        vol_blackbody_temp_k: 2800.0,
+                        vol_blackbody_intensity: 1.2,
+                        vol_cast_shadow: true,
+                        vol_receive_shadows: true,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "mpm_body",
+                    &MpmBodyComp {
+                        material: MpmMaterialKind::Smoke,
+                        density: 0.65,
+                        fill_interior: false,
+                        initial_velocity: [0.0, 0.85, 0.0],
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "chem_field",
+            label: "Chemistry Environment Field",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Chem,
+            tooltip: "Persistent elemental chemistry field (fire/water/oil/frost/electricity)",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("ChemistryField_{}", n + 1),
+                    tags: vec!["chemistry".into(), "environment".into()],
+                    ..Default::default()
+                }
+                .with_comp("environment_field", &EnvironmentFieldComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "unified_wind_field",
+            label: "Unified 3D Wind Field",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Volume,
+            tooltip: "God-of-War 3D Eulerian Wind Field driving foliage, MPM cloth/snow, VFX, chemistry & audio",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("UnifiedWindField_{}", n + 1),
+                    tags: vec!["wind".into(), "environment".into()],
+                    ..Default::default()
+                }
+                .with_comp("wind_field", &WindFieldComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "wind_motor_vortex",
+            label: "Wind Motor (Vortex Tornado)",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Vfx,
+            tooltip: "Analytical Vortex Wind Motor swirling air, leaves, cloth & foliage",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("WindVortex_{}", n + 1),
+                    tags: vec!["wind".into(), "motor".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.5, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("wind_motor", &WindMotorComp::vortex_tornado(16.0, 3.0, 6.0))
+            },
+        },
+        ActorTemplate {
+            id: "wind_motor_fan",
+            label: "Wind Motor (Directional Fan)",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Physics,
+            tooltip: "Directional Wind Motor jetting localized wind gusts along its forward axis",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("WindFan_{}", n + 1),
+                    tags: vec!["wind".into(), "motor".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.2, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "wind_motor",
+                    &WindMotorComp::directional_fan([1.0, 0.0, 0.0], 14.0, 4.0),
+                )
+            },
+        },
+        ActorTemplate {
+            id: "wind_motor_thermal",
+            label: "Wind Motor (Thermal Updraft)",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Chem,
+            tooltip: "BotW-style rising Thermal Updraft column lifting leaves, embers & cloth",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("ThermalUpdraft_{}", n + 1),
+                    tags: vec!["wind".into(), "motor".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.0, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("wind_motor", &WindMotorComp::thermal_column(2.2, 6.5, 13.0))
+            },
+        },
+        ActorTemplate {
+            id: "wind_field",
+            label: "Wind Force Field",
+            category: ActorCategory::Volumes,
+            icon: IconKind::Physics,
+            tooltip: "Directional wind force field affecting MPM cloth & particles",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "WindField".into(),
+                    tags: vec!["field".into()],
+                    ..Default::default()
+                }
+                .with_comp(
+                    "force_field",
+                    &ForceFieldComp {
+                        kind: ForceFieldKind::Wind,
+                        strength: 8.0,
+                        radius: 12.0,
+                        direction: [1.0, 0.1, 0.2],
+                        enabled: true,
+                    },
+                )
+            },
+        },
+        // ── Physics & Destructibles ──
+        ActorTemplate {
+            id: "elastic_sphere",
+            label: "Elastic Sphere (MPM)",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Physics,
+            tooltip: "Bouncy elastic MLS-MPM sphere",
+            build: |n, _| {
+                let id_hint = (n + 10) as u16;
+                EntityBlueprint {
+                    name: format!("ElasticSphere_{id_hint}"),
+                    tags: vec!["sdf".into(), "mpm".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.6, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::Sphere { radius: 0.42 },
+                        op: CsgOp::Union,
+                        modifiers: Vec::new(),
+                        res_override: None,
+                        splat_scale: 0.88,
+                        anisotropy: 0.25,
+                        jitter: 0.25,
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [255, 110, 150],
+                        ramp_id: 5,
+                        footprint: FootprintShape::HardDisc,
+                        opacity: 0.98,
+                        color_noise: 0.08,
+                        outline_group_id: id_hint,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "mpm_body",
+                    &MpmBodyComp {
+                        material: MpmMaterialKind::Elastic,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "rigid_crate",
+            label: "Rigid Crate (MPM)",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Cube,
+            tooltip: "Dynamic rigid wooden crate",
+            build: |n, _| {
+                let id_hint = (n + 10) as u16;
+                EntityBlueprint {
+                    name: format!("RigidCrate_{id_hint}"),
+                    tags: vec!["sdf".into(), "rigid".into()],
+                    transform: Transform {
+                        pos: [0.4, 2.8, 0.2],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "sdf",
+                    &ProceduralSdfComp {
+                        shape: SdfShape::RoundBox {
+                            half_extents: [0.35, 0.35, 0.35],
+                            radius: 0.04,
+                        },
+                        op: CsgOp::Union,
+                        modifiers: Vec::new(),
+                        res_override: None,
+                        splat_scale: 0.88,
+                        anisotropy: 0.22,
+                        jitter: 0.2,
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [184, 111, 80],
+                        ramp_id: 4,
+                        footprint: FootprintShape::Square,
+                        opacity: 0.98,
+                        color_noise: 0.08,
+                        outline_group_id: id_hint,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "mpm_body",
+                    &MpmBodyComp {
+                        material: MpmMaterialKind::DynamicRigid,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "cloth_flag",
+            label: "Cloth Banner",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Physics,
+            tooltip: "Tearable MLS-MPM cloth sheet pinned along left edge",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "ClothBanner".into(),
+                    tags: vec!["cloth".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.4, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "cloth",
+                    &ClothSheetComp {
+                        cols: 14,
+                        rows: 10,
+                        spacing: 0.10,
+                        pin_mode: ClothPinMode::LeftEdge,
+                        stretch_stiffness: 0.88,
+                        bend_stiffness: 0.25,
+                        tear_stretch_ratio: 2.4,
+                    },
+                )
+                .with_comp(
+                    "material",
+                    &PixelMaterialComp {
+                        color: [228, 59, 68],
+                        ramp_id: 7,
+                        footprint: FootprintShape::Square,
+                        opacity: 0.98,
+                        outline_group_id: 30,
+                        ..Default::default()
+                    },
+                )
+                .with_comp(
+                    "mpm_body",
+                    &MpmBodyComp {
+                        material: MpmMaterialKind::Cloth,
+                        fill_interior: false,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "watchtower",
+            label: "Destructible Watchtower",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Destruct,
+            tooltip: "Voxel-backed structural destructible watchtower",
+            build: |n, _| {
+                let id_hint = (n + 20) as u16;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::Watchtower {
+                        width: 10,
+                        height: 16,
+                        depth: 10,
+                    },
+                    0.20,
+                );
+                vox.outline_group_id = id_hint;
+                EntityBlueprint {
+                    name: format!("Watchtower_{id_hint}"),
+                    tags: vec!["destructible".into(), "watchtower".into()],
+                    ..Default::default()
+                }
+                .with_comp("destructible_voxel", &vox)
+            },
+        },
+        ActorTemplate {
+            id: "wooden_bridge",
+            label: "Destructible Wooden Bridge",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Destruct,
+            tooltip: "Voxel-backed wooden bridge with structural collapse",
+            build: |n, _| {
+                let id_hint = (n + 20) as u16;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::WoodenBridge {
+                        length: 18,
+                        width: 4,
+                        thickness: 2,
+                        pillar_height: 4,
+                    },
+                    0.20,
+                );
+                vox.outline_group_id = id_hint;
+                EntityBlueprint {
+                    name: format!("WoodenBridge_{id_hint}"),
+                    tags: vec!["destructible".into(), "bridge".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.0, 2.2],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("destructible_voxel", &vox)
+            },
+        },
+        ActorTemplate {
+            id: "oil_barrel",
+            label: "Explosive Oil Barrel",
+            category: ActorCategory::PhysicsAndDestruct,
+            icon: IconKind::Destruct,
+            tooltip: "Destructible explosive oil barrel",
+            build: |n, _| {
+                let id_hint = (n + 20) as u16;
+                let mut vox = DestructibleVoxelComp::new(
+                    VoxelRecipe::OilBarrel {
+                        radius_vox: 2,
+                        height: 6,
+                    },
+                    0.18,
+                );
+                vox.outline_group_id = id_hint;
+                EntityBlueprint {
+                    name: format!("OilBarrel_{id_hint}"),
+                    tags: vec!["destructible".into(), "explosive".into()],
+                    transform: Transform {
+                        pos: [1.5, 0.0, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("destructible_voxel", &vox)
+            },
+        },
+        // ── Gameplay & AI ──
+        ActorTemplate {
+            id: "character",
+            label: "Character Controller (KCC)",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Character,
+            tooltip: "Kinematic Character Controller capsule actor",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("Character_{}", n + 1),
+                    tags: vec!["player".into(), "character".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.2, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("character_controller", &CharacterControllerComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "trigger_volume",
+            label: "Trigger Volume",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Select,
+            tooltip: "Luau-callback spatial TriggerVolumeComp sensor",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("TriggerZone_{}", n + 1),
+                    tags: vec!["trigger".into()],
+                    transform: Transform {
+                        pos: [0.0, 0.5, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("trigger_volume", &TriggerVolumeComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "nav_grid",
+            label: "Navigation Grid 2.5D",
+            category: ActorCategory::GameplayAndAi,
+            icon: IconKind::Grid,
+            tooltip: "2.5D layered dynamic pathfinding NavGridComp volume",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("NavGrid_{}", n + 1),
+                    tags: vec!["nav".into(), "navgrid".into()],
+                    ..Default::default()
+                }
+                .with_comp("nav_grid", &NavGridComp::default())
+            },
+        },
+        // ── Cinematics, VFX & Splines ──
+        ActorTemplate {
+            id: "camera",
+            label: "Game Camera",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Camera,
+            tooltip: "Primary gameplay camera entity",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "GameCamera".into(),
+                    tags: vec!["camera".into()],
+                    transform: Transform {
+                        pos: [5.5, 4.5, 5.5],
+                        rot_deg: [-32.0, 45.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("camera", &CameraComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "virtual_camera",
+            label: "Virtual Camera Rig",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Camera,
+            tooltip: "Cinemachine-style VirtualCameraComp with SpringArm & priority blending",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("VCam_{}", n + 1),
+                    tags: vec!["camera".into(), "vcam".into()],
+                    transform: Transform {
+                        pos: [0.0, 3.0, 6.0],
+                        rot_deg: [-20.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp("virtual_camera", &VirtualCameraComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "sequencer",
+            label: "Level Sequencer",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Sequence,
+            tooltip: "Multi-track nested cutscene Level Sequencer actor",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("LevelSequencer_{}", n + 1),
+                    tags: vec!["cinematics".into(), "sequencer".into()],
+                    ..Default::default()
+                }
+                .with_comp("sequencer", &SequencerComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "spline",
+            label: "3D Parametric Spline",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Spline,
+            tooltip: "Arc-length parameterized 3D Catmull-Rom / Bezier spline",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("Spline_{}", n + 1),
+                    tags: vec!["spline".into()],
+                    ..Default::default()
+                }
+                .with_comp("spline", &SplineComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "vfx_emitter",
+            label: "VFX Recipe Emitter",
+            category: ActorCategory::CinematicsAndVfx,
+            icon: IconKind::Vfx,
+            tooltip: "Data-driven .vfx.ron particle emitter",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("VfxEmitter_{}", n + 1),
+                    tags: vec!["vfx".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.0, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("vfx_emitter", &VfxEmitterComp::default())
+            },
+        },
+        // ── Audio ──
+        ActorTemplate {
+            id: "audio_source",
+            label: "Audio Source 3D",
+            category: ActorCategory::Audio,
+            icon: IconKind::Audio,
+            tooltip: "3D Godot/Wwise spatial AudioSourceComp emitter",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("AudioSource_{}", n + 1),
+                    tags: vec!["audio".into(), "source".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.0, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("audio_source", &AudioSourceComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "audio_listener",
+            label: "Audio Listener 3D",
+            category: ActorCategory::Audio,
+            icon: IconKind::Audio,
+            tooltip: "3D AudioListenerComp (Godot AudioListener3D / Wwise AkListener)",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("AudioListener_{}", n + 1),
+                    tags: vec!["audio".into(), "listener".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.6, 3.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("audio_listener", &AudioListenerComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "audio_room",
+            label: "Audio Reverb Room",
+            category: ActorCategory::Audio,
+            icon: IconKind::Audio,
+            tooltip: "Acoustic Reverb Zone + optional Spatial Portal (AkRoom/AkPortal)",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("AudioRoom_{}", n + 1),
+                    tags: vec!["audio".into(), "room".into()],
+                    transform: Transform {
+                        pos: [0.0, 1.5, 0.0],
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("audio_room", &AudioRoomComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "audio_bank",
+            label: "Audio Bank & Bus",
+            category: ActorCategory::Audio,
+            icon: IconKind::Audio,
+            tooltip: "Scene AudioBankComp (Godot BusLayout + Wwise SoundBanks)",
+            build: |n, _| {
+                EntityBlueprint {
+                    name: format!("AudioBank_{}", n + 1),
+                    tags: vec!["audio".into(), "bank".into()],
+                    ..Default::default()
+                }
+                .with_comp("audio_bank", &AudioBankComp::default())
+            },
+        },
+    ];
+    CATALOG
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::HashSet;
+
+    #[test]
+    fn actor_catalog_templates_are_unique_and_build_cleanly() {
+        let cat = actor_catalog();
+        assert!(cat.len() >= 30);
+        let mut ids = HashSet::new();
+        for t in cat {
+            assert!(ids.insert(t.id), "duplicate actor template id '{}'", t.id);
+            let bp = (t.build)(1, None);
+            assert!(!bp.name.trim().is_empty());
+        }
+    }
+}

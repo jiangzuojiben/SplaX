@@ -24,7 +24,7 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "codeclaw_cinematics_e2e_{}",
+        "splax_cinematics_e2e_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -352,7 +352,7 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
     let mut manifest = ProjectManifest::default();
     manifest.name = "BossCinematicsTest".into();
     manifest.startup_scene = "res://scenes/boss_arena.ron".into();
-    manifest.save_ron(&tmp_dir.join("claw.project.ron")).unwrap();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     let project = ProjectContext::open_dir(&tmp_dir).unwrap();
     let mut host = EngineHost::new_with_project(
@@ -480,7 +480,7 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
     assert_eq!(last_frame.active_camera, Some(vcam_close.0));
     assert!(last_frame.roll_deg < -2.0, "expected Dutch roll on VCam_BossClose, got {}", last_frame.roll_deg);
 
-    if let Ok(out_sheet) = std::env::var("CODECLAW_CAPTURE_CINEMATICS_SHEET_PNG") {
+    if let Ok(out_sheet) = std::env::var("SPLAX_CAPTURE_CINEMATICS_SHEET_PNG") {
         let dst = PathBuf::from(out_sheet);
         if let Some(parent) = dst.parent() {
             let _ = std::fs::create_dir_all(parent);
@@ -488,5 +488,332 @@ fn cinematics_e2e_vcam_blend_spring_arm_nested_sequencer_and_offline_trailer_she
         std::fs::copy(render_dir.join("contact_sheet.png"), &dst).unwrap();
     }
 
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn sequencer_and_luau_drive_rect_light_and_emissive_o1() {
+    use engine_cinematics::{LightingStyleKey, SequenceLoopMode, SequenceTrack, TrackBinding};
+    use engine_ecs::components::{RectLightComp, ScriptComp};
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let gpu = match GpuContext::new_headless() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "splax_rect_emissive_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta {
+        name: "RectLightAndEmissiveSync".into(),
+        ..SceneMeta::default()
+    });
+    let crt_light = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CrtRectLight".into(),
+            transform: Transform {
+                pos: [0.0, 1.0, 1.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "rect_light",
+            &RectLightComp {
+                color: [0.1, 1.0, 0.3],
+                intensity: 2.0,
+                radius: 6.0,
+                width: 0.8,
+                height: 0.6,
+                cast_shadows: false,
+                enabled: true,
+            },
+        ),
+    );
+    let mech_core = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "MechCore".into(),
+            transform: Transform {
+                pos: [0.0, 1.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.45 },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [220, 220, 220],
+                emissive_color: [0.1, 1.0, 0.3],
+                emissive_intensity: 0.0,
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+
+    let seq_asset = SequenceAsset {
+        name: "CrtMechPulse".into(),
+        duration: 1.0,
+        fps: 60.0,
+        loop_mode: SequenceLoopMode::Once,
+        quantize_fps: None,
+        tracks: vec![
+            SequenceTrack::LightingAndStyle {
+                name: "CrtShift".into(),
+                binding: Some(TrackBinding::EntityName("CrtRectLight".into())),
+                keys: vec![
+                    LightingStyleKey {
+                        time: 0.0,
+                        light_intensity: Some(2.0),
+                        light_color: Some([0.0, 1.0, 0.2]),
+                        easing: Easing::Linear,
+                        ..Default::default()
+                    },
+                    LightingStyleKey {
+                        time: 1.0,
+                        light_intensity: Some(8.0),
+                        light_color: Some([0.0, 0.8, 1.0]),
+                        easing: Easing::Linear,
+                        ..Default::default()
+                    },
+                ],
+            },
+            SequenceTrack::LightingAndStyle {
+                name: "MechPulse".into(),
+                binding: Some(TrackBinding::EntityName("MechCore".into())),
+                keys: vec![
+                    LightingStyleKey {
+                        time: 0.0,
+                        emissive_intensity: Some(0.0),
+                        emissive_color: Some([1.0, 0.1, 0.1]),
+                        easing: Easing::Linear,
+                        ..Default::default()
+                    },
+                    LightingStyleKey {
+                        time: 1.0,
+                        emissive_intensity: Some(6.0),
+                        emissive_color: Some([0.1, 1.0, 0.4]),
+                        easing: Easing::Linear,
+                        ..Default::default()
+                    },
+                ],
+            },
+        ],
+    };
+
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PulseSequencer".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "sequencer",
+            &SequencerComp {
+                sequence_uri: String::new(),
+                inline_asset: Some(seq_asset),
+                auto_play: true,
+                play_rate: 1.0,
+                loop_mode_override: None,
+                runtime: Default::default(),
+            },
+        ),
+    );
+
+    let find_by_name = |w: &GameWorld, target: &str| -> engine_ecs::components::EntityId {
+        w.entity_ids()
+            .iter()
+            .copied()
+            .find(|&id| {
+                w.hecs_entity(id)
+                    .and_then(|e| {
+                        w.ecs
+                            .get::<&engine_ecs::components::Name>(e)
+                            .ok()
+                            .map(|n| n.0 == target)
+                    })
+                    .unwrap_or(false)
+            })
+            .expect(target)
+    };
+
+    // 1. Verify Sequencer drives RectLightComp & PixelMaterialComp emissive + O(1) GPU material table
+    let scene1 = tmp_dir.join("seq_scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene1).unwrap();
+    let mut host = EngineHost::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        180,
+        Some(&scene1),
+    );
+    host.enter_play();
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host.step_sim(30, Some(1.0 / 60.0)); // t = 0.5s
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    {
+        let pw = host.play_world.as_ref().expect("play_world");
+        let crt_id = find_by_name(pw, "CrtRectLight");
+        let mech_id = find_by_name(pw, "MechCore");
+        let _ = (crt_light, mech_core);
+        let rl = pw
+            .ecs
+            .get::<&RectLightComp>(pw.hecs_entity(crt_id).unwrap())
+            .unwrap();
+        assert!(
+            (rl.intensity - 5.0).abs() < 0.25,
+            "Sequencer must interpolate RectLightComp intensity to ~5.0, got {}",
+            rl.intensity
+        );
+        assert!(
+            rl.color[2] > 0.5,
+            "Sequencer must interpolate RectLightComp color toward cyan, got {:?}",
+            rl.color
+        );
+        let mat = pw
+            .ecs
+            .get::<&PixelMaterialComp>(pw.hecs_entity(mech_id).unwrap())
+            .unwrap();
+        assert!(
+            (mat.emissive_intensity - 3.0).abs() < 0.25,
+            "Sequencer must interpolate emissive_intensity to ~3.0, got {}",
+            mat.emissive_intensity
+        );
+        let inst_idx = *host.entity_to_instance.get(&mech_id).unwrap();
+        let mat_slot = host.pool.instances_cpu[inst_idx as usize].material_id() as usize;
+        assert!(
+            host.pool.materials_cpu[mat_slot].emissive_sss[1] > 1.2,
+            "GPU MaterialGpu slot must reflect live emissive pulse, got {:?}",
+            host.pool.materials_cpu[mat_slot].emissive_sss
+        );
+    }
+    host.stop_play();
+
+    // 2. Verify Luau ctx.world.set_emissive & ctx.world.set_light drive both components + GPU O(1)
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+    std::fs::write(
+        tmp_dir.join("scripts/drive_light_emissive.luau"),
+        r#"
+return {
+    on_tick = function(ctx, dt)
+        local lamp = ctx.world.find_by_name("Lamp")
+        if lamp then
+            ctx.world.set_light(lamp, 9.5, {0.0, 0.9, 1.0}, true)
+        end
+        local core = ctx.world.find_by_name("Core")
+        if core then
+            ctx.world.set_emissive(core, 5.0, {0.2, 1.0, 0.5})
+        end
+    end
+}
+"#,
+    )
+    .unwrap();
+
+    let mut world2 = GameWorld::new(SceneMeta {
+        name: "LuauLightEmissive".into(),
+        ..SceneMeta::default()
+    });
+    world2.spawn_blueprint(
+        EntityBlueprint {
+            name: "Lamp".into(),
+            transform: Transform {
+                pos: [0.0, 2.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp("rect_light", &RectLightComp::default()),
+    );
+    world2.spawn_blueprint(
+        EntityBlueprint {
+            name: "Core".into(),
+            transform: Transform {
+                pos: [0.0, 0.5, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.4 },
+                op: CsgOp::Union,
+                res_override: Some(0.15),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp("material", &PixelMaterialComp::default())
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "scripts/drive_light_emissive.luau".into(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+    SceneDoc::from_world(&world2)
+        .save_ron(&tmp_dir.join("scenes/luau_scene.ron"))
+        .unwrap();
+    let mut manifest = ProjectManifest::default();
+    manifest.name = "LuauLightEmissiveProj".into();
+    manifest.startup_scene = "res://scenes/luau_scene.ron".into();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
+    let proj = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host2 = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        180,
+        proj,
+        None,
+    );
+    host2.enter_play();
+    host2.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host2.step_sim(2, Some(1.0 / 60.0));
+    host2.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    {
+        let pw2 = host2.play_world.as_ref().expect("play_world2");
+        let l2 = find_by_name(pw2, "Lamp");
+        let core2 = find_by_name(pw2, "Core");
+        let rl2 = pw2
+            .ecs
+            .get::<&RectLightComp>(pw2.hecs_entity(l2).unwrap())
+            .unwrap();
+        assert!((rl2.intensity - 9.5).abs() < 1e-3);
+        assert!((rl2.color[2] - 1.0).abs() < 1e-3);
+
+        let mat2 = pw2
+            .ecs
+            .get::<&PixelMaterialComp>(pw2.hecs_entity(core2).unwrap())
+            .unwrap();
+        assert!((mat2.emissive_intensity - 5.0).abs() < 1e-3);
+        assert!((mat2.emissive_color[1] - 1.0).abs() < 1e-3);
+        let inst_idx2 = *host2.entity_to_instance.get(&core2).unwrap();
+        let mat_slot2 = host2.pool.instances_cpu[inst_idx2 as usize].material_id() as usize;
+        assert!(
+            (host2.pool.materials_cpu[mat_slot2].emissive_sss[1] - 5.0).abs() < 1e-2,
+            "Luau set_emissive must hot-sync GPU materials_buf"
+        );
+    }
+    host2.stop_play();
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }

@@ -1,7 +1,7 @@
-// CodeClaw Native Audiokinetic Wwise SDK C++20 Bridge (ABI v1)
+// SplaX Native Audiokinetic Wwise SDK C++20 Bridge (ABI v1)
 // Compiles cleanly against Audiokinetic Wwise SDK 2022.1 / 2023.1 / 2024.1+ when %WWISESDK% is set.
 
-#include "codeclaw_wwise_capi.h"
+#include "splax_wwise_capi.h"
 
 #include <AK/SoundEngine/Common/AkMemoryMgr.h>
 #include <AK/SoundEngine/Common/AkMemoryMgrModule.h>
@@ -33,11 +33,11 @@ bool g_initialized = false;
 bool g_comm_initialized = false;
 
 std::mutex g_cb_mutex;
-std::vector<CcWwiseCallbackEvent> g_cb_queue;
+std::vector<SplaxWwiseCallbackEvent> g_cb_queue;
 
 void wwise_event_callback(AkCallbackType in_eType, AkCallbackInfo* in_pCallbackInfo) {
     if (!in_pCallbackInfo) return;
-    CcWwiseCallbackEvent ev{};
+    SplaxWwiseCallbackEvent ev{};
     ev.game_obj_id = static_cast<uint64_t>(in_pCallbackInfo->gameObjID);
     if (in_eType == AK_EndOfEvent) {
         auto* info = static_cast<AkEventCallbackInfo*>(in_pCallbackInfo);
@@ -80,11 +80,11 @@ int32_t ak_rc(AKRESULT r) {
 
 extern "C" {
 
-uint32_t cc_wwise_abi_version(void) {
-    return CODECLAW_WWISE_ABI_VERSION;
+uint32_t splax_wwise_abi_version(void) {
+    return SPLAX_WWISE_ABI_VERSION;
 }
 
-int32_t cc_wwise_init(const char* base_path_utf8, uint32_t enable_comm_profiler, uint16_t comm_port) {
+int32_t splax_wwise_init(const char* base_path_utf8, uint32_t enable_comm_profiler, uint16_t comm_port) {
     if (g_initialized) return 0;
 
     AkMemSettings memSettings;
@@ -109,7 +109,7 @@ int32_t cc_wwise_init(const char* base_path_utf8, uint32_t enable_comm_profiler,
     }
 
     if (base_path_utf8 && *base_path_utf8) {
-        cc_wwise_set_base_path(base_path_utf8);
+        splax_wwise_set_base_path(base_path_utf8);
     }
 
     AkInitSettings initSettings;
@@ -137,7 +137,7 @@ int32_t cc_wwise_init(const char* base_path_utf8, uint32_t enable_comm_profiler,
         if (comm_port > 0) {
             commSettings.ports.uDiscoveryBroadcast = comm_port;
         }
-        std::strncpy(commSettings.szAppNetworkName, "CodeClaw Engine", sizeof(commSettings.szAppNetworkName) - 1);
+        std::strncpy(commSettings.szAppNetworkName, "SplaX Engine", sizeof(commSettings.szAppNetworkName) - 1);
         g_comm_initialized = (AK::Comm::Init(commSettings) == AK_Success);
     }
 #else
@@ -149,7 +149,7 @@ int32_t cc_wwise_init(const char* base_path_utf8, uint32_t enable_comm_profiler,
     return 0;
 }
 
-void cc_wwise_term(void) {
+void splax_wwise_term(void) {
     if (!g_initialized) return;
 #ifndef AK_OPTIMIZED
     if (g_comm_initialized) {
@@ -167,12 +167,12 @@ void cc_wwise_term(void) {
     g_initialized = false;
 }
 
-int32_t cc_wwise_render_audio(void) {
+int32_t splax_wwise_render_audio(void) {
     if (!g_initialized) return 0;
     return ak_rc(AK::SoundEngine::RenderAudio());
 }
 
-int32_t cc_wwise_set_base_path(const char* base_path_utf8) {
+int32_t splax_wwise_set_base_path(const char* base_path_utf8) {
     if (!base_path_utf8) return -1;
 #if defined(_WIN32)
     auto wpath = utf8_to_wide(base_path_utf8);
@@ -182,7 +182,7 @@ int32_t cc_wwise_set_base_path(const char* base_path_utf8) {
 #endif
 }
 
-int32_t cc_wwise_load_bank(const char* bank_name_utf8, uint32_t* out_bank_id) {
+int32_t splax_wwise_load_bank(const char* bank_name_utf8, uint32_t* out_bank_id) {
     if (!g_initialized || !bank_name_utf8) return -1;
     AkBankID bid = AK_INVALID_BANK_ID;
     AKRESULT r = AK::SoundEngine::LoadBank(bank_name_utf8, bid);
@@ -190,24 +190,24 @@ int32_t cc_wwise_load_bank(const char* bank_name_utf8, uint32_t* out_bank_id) {
     return ak_rc(r);
 }
 
-int32_t cc_wwise_unload_bank(const char* bank_name_utf8) {
+int32_t splax_wwise_unload_bank(const char* bank_name_utf8) {
     if (!g_initialized || !bank_name_utf8) return -1;
     return ak_rc(AK::SoundEngine::UnloadBank(bank_name_utf8, nullptr));
 }
 
-int32_t cc_wwise_register_game_obj(uint64_t game_obj_id, const char* name_utf8) {
+int32_t splax_wwise_register_game_obj(uint64_t game_obj_id, const char* name_utf8) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SoundEngine::RegisterGameObj(
         static_cast<AkGameObjectID>(game_obj_id),
         name_utf8 ? name_utf8 : "GameObj"));
 }
 
-int32_t cc_wwise_unregister_game_obj(uint64_t game_obj_id) {
+int32_t splax_wwise_unregister_game_obj(uint64_t game_obj_id) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SoundEngine::UnregisterGameObj(static_cast<AkGameObjectID>(game_obj_id)));
 }
 
-int32_t cc_wwise_set_default_listeners(const uint64_t* listener_ids, uint32_t count) {
+int32_t splax_wwise_set_default_listeners(const uint64_t* listener_ids, uint32_t count) {
     if (!g_initialized || !listener_ids || count == 0) return -1;
     std::vector<AkGameObjectID> ids(count);
     for (uint32_t i = 0; i < count; ++i) {
@@ -216,7 +216,7 @@ int32_t cc_wwise_set_default_listeners(const uint64_t* listener_ids, uint32_t co
     return ak_rc(AK::SoundEngine::SetDefaultListeners(ids.data(), count));
 }
 
-int32_t cc_wwise_set_position(
+int32_t splax_wwise_set_position(
     uint64_t game_obj_id,
     float pos_x, float pos_y, float pos_z,
     float fwd_x, float fwd_y, float fwd_z,
@@ -227,7 +227,7 @@ int32_t cc_wwise_set_position(
     return ak_rc(AK::SoundEngine::SetPosition(static_cast<AkGameObjectID>(game_obj_id), sp));
 }
 
-uint32_t cc_wwise_post_event(const char* event_name_utf8, uint64_t game_obj_id) {
+uint32_t splax_wwise_post_event(const char* event_name_utf8, uint64_t game_obj_id) {
     if (!g_initialized || !event_name_utf8) return 0;
     AkPlayingID pid = AK::SoundEngine::PostEvent(
         event_name_utf8,
@@ -238,14 +238,14 @@ uint32_t cc_wwise_post_event(const char* event_name_utf8, uint64_t game_obj_id) 
     return static_cast<uint32_t>(pid);
 }
 
-void cc_wwise_stop_playing_id(uint32_t playing_id, int32_t transition_ms) {
+void splax_wwise_stop_playing_id(uint32_t playing_id, int32_t transition_ms) {
     if (!g_initialized) return;
     AK::SoundEngine::StopPlayingID(
         static_cast<AkPlayingID>(playing_id),
         static_cast<AkTimeMs>(std::max(0, transition_ms)));
 }
 
-void cc_wwise_stop_all(uint64_t game_obj_id) {
+void splax_wwise_stop_all(uint64_t game_obj_id) {
     if (!g_initialized) return;
     AkGameObjectID id = (game_obj_id == UINT64_MAX)
         ? AK_INVALID_GAME_OBJECT
@@ -253,7 +253,7 @@ void cc_wwise_stop_all(uint64_t game_obj_id) {
     AK::SoundEngine::StopAll(id);
 }
 
-int32_t cc_wwise_set_rtpc_value(const char* rtpc_name_utf8, float value, uint64_t game_obj_id, int32_t interp_ms) {
+int32_t splax_wwise_set_rtpc_value(const char* rtpc_name_utf8, float value, uint64_t game_obj_id, int32_t interp_ms) {
     if (!g_initialized || !rtpc_name_utf8) return -1;
     AkGameObjectID id = (game_obj_id == UINT64_MAX)
         ? AK_INVALID_GAME_OBJECT
@@ -265,23 +265,23 @@ int32_t cc_wwise_set_rtpc_value(const char* rtpc_name_utf8, float value, uint64_
         static_cast<AkTimeMs>(std::max(0, interp_ms))));
 }
 
-int32_t cc_wwise_set_switch(const char* group_utf8, const char* state_utf8, uint64_t game_obj_id) {
+int32_t splax_wwise_set_switch(const char* group_utf8, const char* state_utf8, uint64_t game_obj_id) {
     if (!g_initialized || !group_utf8 || !state_utf8) return -1;
     return ak_rc(AK::SoundEngine::SetSwitch(
         group_utf8, state_utf8, static_cast<AkGameObjectID>(game_obj_id)));
 }
 
-int32_t cc_wwise_set_state(const char* group_utf8, const char* state_utf8) {
+int32_t splax_wwise_set_state(const char* group_utf8, const char* state_utf8) {
     if (!g_initialized || !group_utf8 || !state_utf8) return -1;
     return ak_rc(AK::SoundEngine::SetState(group_utf8, state_utf8));
 }
 
-int32_t cc_wwise_post_trigger(const char* trigger_utf8, uint64_t game_obj_id) {
+int32_t splax_wwise_post_trigger(const char* trigger_utf8, uint64_t game_obj_id) {
     if (!g_initialized || !trigger_utf8) return -1;
     return ak_rc(AK::SoundEngine::PostTrigger(trigger_utf8, static_cast<AkGameObjectID>(game_obj_id)));
 }
 
-int32_t cc_wwise_set_obstruction_occlusion(uint64_t emitter_id, uint64_t listener_id, float obstruction, float occlusion) {
+int32_t splax_wwise_set_obstruction_occlusion(uint64_t emitter_id, uint64_t listener_id, float obstruction, float occlusion) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SoundEngine::SetObjectObstructionAndOcclusion(
         static_cast<AkGameObjectID>(emitter_id),
@@ -290,7 +290,7 @@ int32_t cc_wwise_set_obstruction_occlusion(uint64_t emitter_id, uint64_t listene
         occlusion));
 }
 
-int32_t cc_wwise_set_room(const CcWwiseRoomParams* params) {
+int32_t splax_wwise_set_room(const SplaxWwiseRoomParams* params) {
     if (!g_initialized || !params) return -1;
     AkRoomParams rp;
     rp.Front.Set(params->front[0], params->front[1], params->front[2]);
@@ -299,15 +299,15 @@ int32_t cc_wwise_set_room(const CcWwiseRoomParams* params) {
     rp.ReverbLevel = params->reverb_level;
     rp.TransmissionLoss = params->wall_occlusion;
     rp.KeepRegistered = (params->keep_registered != 0);
-    return ak_rc(AK::SpatialAudio::SetRoom(static_cast<AkRoomID>(params->room_id), rp, "CodeClawRoom"));
+    return ak_rc(AK::SpatialAudio::SetRoom(static_cast<AkRoomID>(params->room_id), rp, "SplaXRoom"));
 }
 
-int32_t cc_wwise_remove_room(uint64_t room_id) {
+int32_t splax_wwise_remove_room(uint64_t room_id) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SpatialAudio::RemoveRoom(static_cast<AkRoomID>(room_id)));
 }
 
-int32_t cc_wwise_set_portal(const CcWwisePortalParams* params) {
+int32_t splax_wwise_set_portal(const SplaxWwisePortalParams* params) {
     if (!g_initialized || !params) return -1;
     AkPortalParams pp;
     pp.Transform.Set(
@@ -320,22 +320,22 @@ int32_t cc_wwise_set_portal(const CcWwisePortalParams* params) {
     pp.bEnabled = (params->enabled != 0);
     pp.FrontRoom = static_cast<AkRoomID>(params->front_room_id);
     pp.BackRoom = static_cast<AkRoomID>(params->back_room_id);
-    return ak_rc(AK::SpatialAudio::SetPortal(static_cast<AkPortalID>(params->portal_id), pp, "CodeClawPortal"));
+    return ak_rc(AK::SpatialAudio::SetPortal(static_cast<AkPortalID>(params->portal_id), pp, "SplaXPortal"));
 }
 
-int32_t cc_wwise_remove_portal(uint64_t portal_id) {
+int32_t splax_wwise_remove_portal(uint64_t portal_id) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SpatialAudio::RemovePortal(static_cast<AkPortalID>(portal_id)));
 }
 
-int32_t cc_wwise_set_game_obj_in_room(uint64_t game_obj_id, uint64_t room_id) {
+int32_t splax_wwise_set_game_obj_in_room(uint64_t game_obj_id, uint64_t room_id) {
     if (!g_initialized) return -1;
     return ak_rc(AK::SpatialAudio::SetGameObjectInRoom(
         static_cast<AkGameObjectID>(game_obj_id),
         static_cast<AkRoomID>(room_id)));
 }
 
-int32_t cc_wwise_set_geometry(
+int32_t splax_wwise_set_geometry(
     uint64_t geom_id,
     const float* vertices_xyz, uint32_t vertex_count,
     const uint16_t* triangles_u16, uint32_t triangle_count,
@@ -365,7 +365,7 @@ int32_t cc_wwise_set_geometry(
     return ak_rc(AK::SpatialAudio::SetGeometry(static_cast<AkGeometrySetID>(geom_id), gp));
 }
 
-uint32_t cc_wwise_poll_callbacks(CcWwiseCallbackEvent* out_events, uint32_t max_count) {
+uint32_t splax_wwise_poll_callbacks(SplaxWwiseCallbackEvent* out_events, uint32_t max_count) {
     if (!out_events || max_count == 0) return 0;
     std::lock_guard<std::mutex> lock(g_cb_mutex);
     uint32_t n = static_cast<uint32_t>(std::min<size_t>(g_cb_queue.size(), max_count));

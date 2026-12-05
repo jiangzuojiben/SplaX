@@ -1,0 +1,90 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>{{TITLE}}</title>
+  <style>
+    @font-face {
+      font-family: "Smiley Sans";
+      src: url("./fonts/SmileySans-Oblique.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    html, body {
+      width: 100%; height: 100%; overflow: hidden;
+      background: {{CANVAS_BG}};
+      color: #e6edf3;
+      font-family: "Smiley Sans", system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      touch-action: none;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    #stage {
+      position: relative; width: 100vw; height: 100vh;
+      display: flex; align-items: center; justify-content: center;
+    }
+    #splax-canvas {
+      display: block;
+      outline: none;
+      image-rendering: pixelated;
+      background: {{CANVAS_BG}};
+      {{CANVAS_STYLE}}
+    }
+    #overlay {
+      position: fixed; inset: 0; z-index: 20;
+      display: flex; flex-direction: column; align-items: center; justify-content: center;
+      gap: 14px; background: rgba(13, 17, 23, 0.92);
+      transition: opacity 0.25s ease;
+    }
+    #overlay.hidden { opacity: 0; pointer-events: none; }
+    .brand { font-size: 20px; font-weight: 700; letter-spacing: 0.04em; color: #f0f6fc; }
+    .bar-track {
+      width: min(320px, 80vw); height: 8px; border-radius: 999px;
+      background: #21262d; overflow: hidden; border: 1px solid #30363d;
+    }
+    .bar-fill {
+      width: 0%; height: 100%; border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #818cf8);
+      transition: width 0.12s ease;
+    }
+    .status { font-size: 13px; color: #8b949e; text-align: center; max-width: 440px; padding: 0 16px; }
+    .error-card {
+      display: none; max-width: 480px; padding: 20px 24px; border-radius: 12px;
+      background: #161b22; border: 1px solid #f85149; color: #f0f6fc; text-align: left;
+    }
+    .error-card h2 { font-size: 16px; color: #ff7b72; margin-bottom: 8px; }
+    .error-card p { font-size: 13px; line-height: 1.5; color: #c9d1d9; }
+    #hud-badge {
+      position: fixed; left: 12px; bottom: 12px; z-index: 10;
+      padding: 4px 10px; border-radius: 6px; font-size: 11px;
+      background: rgba(13, 17, 23, 0.65); color: #8b949e; border: 1px solid rgba(255,255,255,0.08);
+      pointer-events: none;
+    }
+  </style>
+</head>
+<body>
+  <div id="stage">
+    <canvas id="splax-canvas" tabindex="0"></canvas>
+  </div>
+
+  <div id="overlay">
+    <div class="brand">{{TITLE}}</div>
+    <div class="bar-track"><div id="bar-fill" class="bar-fill"></div></div>
+    <div id="status" class="status">Initializing WebGPU &amp; streaming {{PAK_NAME}}...</div>
+    <div id="error-card" class="error-card">
+      <h2 id="error-title">WebGPU Unavailable</h2>
+      <p id="error-msg"></p>
+    </div>
+  </div>
+
+  <div id="hud-badge">SplaX WebGPU</div>
+
+  <script>
+    window.__SPLAX_BOOT_CONFIG = {{BOOT_CONFIG_JSON}};
+  </script>
+  <script type="module" src="./boot.js"></script>
+</body>
+</html>

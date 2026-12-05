@@ -1822,7 +1822,122 @@ pub(crate) fn attach_sdk_apis(
     attach_debug_sdk(lua, ctx, owner, "Luau")?;
     attach_spline_and_curve_sdk(lua, ctx)?;
     attach_vfx_and_contact_sdk(lua, ctx, owner)?;
+    attach_wind_sdk(lua, ctx)?;
 
+    Ok(())
+}
+
+fn attach_wind_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
+    use crate::commands::ScriptWindAction;
+
+    let wind_api = lua.create_table()?;
+    wind_api.set(
+        "sample",
+        lua.create_function(|lua, (x, y, z): (f32, f32, f32)| -> LuaResult<Table> {
+            let out = lua.create_table()?;
+            let mut vel = glam::Vec3::ZERO;
+            let mut turb = 0.0f32;
+            let mut gust = 0.0f32;
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                let br = b.borrow();
+                if let Some(ref wf) = br.wind_field {
+                    let p = glam::Vec3::new(x, y, z);
+                    let g = engine_wind::eval_global_wind(wf, p, br.sim_time);
+                    vel = g.vel_vec3();
+                    turb = g.turbulence;
+                    gust = g.gust;
+                    for m in &br.wind_motors {
+                        let (mv, mt) = engine_wind::eval_motor_at(m, p, wf.voxel_size, br.sim_time);
+                        vel += mv;
+                        turb += mt;
+                    }
+                }
+            }
+            out.set("vx", vel.x)?;
+            out.set("vy", vel.y)?;
+            out.set("vz", vel.z)?;
+            out.set("speed", vel.length())?;
+            out.set("turbulence", turb)?;
+            out.set("gust", gust)?;
+            Ok(out)
+        })?,
+    )?;
+    wind_api.set(
+        "set_global",
+        lua.create_function(|lua, (dx, dy, dz, speed): (f32, f32, f32, f32)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::WindAction(
+                    ScriptWindAction::SetGlobal {
+                        direction: [dx, dy, dz],
+                        speed,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    wind_api.set(
+        "set_guiding_target",
+        lua.create_function(
+            |lua, (x, y, z, weight): (f32, f32, f32, Option<f32>)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::WindAction(
+                        ScriptWindAction::SetGuidingTarget {
+                            target: Some([x, y, z]),
+                            weight: weight.unwrap_or(0.85),
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    wind_api.set(
+        "clear_guiding_target",
+        lua.create_function(|lua, ()| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut().commands.push(ScriptCommand::WindAction(
+                    ScriptWindAction::SetGuidingTarget {
+                        target: None,
+                        weight: 0.0,
+                    },
+                ));
+            }
+            Ok(())
+        })?,
+    )?;
+    wind_api.set(
+        "add_impulse",
+        lua.create_function(
+            |lua,
+             (x, y, z, dx, dy, dz, strength, radius, ttl): (
+                f32,
+                f32,
+                f32,
+                f32,
+                f32,
+                f32,
+                f32,
+                Option<f32>,
+                Option<f32>,
+            )|
+             -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::WindAction(
+                        ScriptWindAction::AddImpulse {
+                            pos: [x, y, z],
+                            dir: [dx, dy, dz],
+                            strength,
+                            radius: radius.unwrap_or(3.0),
+                            ttl: ttl.unwrap_or(0.45),
+                        },
+                    ));
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    ctx.set("wind", wind_api)?;
     Ok(())
 }
 
@@ -2476,7 +2591,7 @@ fn attach_debug_sdk(lua: &Lua, ctx: &Table, owner: EntityId, source: &str) -> Lu
             if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
                 b.borrow_mut()
                     .active_profile_scopes
-                    .push((name, std::time::Instant::now()));
+                    .push((name, engine_core::time::Instant::now()));
             }
             Ok(())
         })?,

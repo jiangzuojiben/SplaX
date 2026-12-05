@@ -1,0 +1,1174 @@
+//! UE5-style Top Menu Bar, Main Toolbar, Build & Export runner, and `Ctrl+P` Command Palette.
+
+use crate::actor_catalog::actor_catalog;
+use crate::content_browser::ContentBrowserState;
+use crate::icons::{self, IconKind};
+use crate::layout::{EditorTab, WorkspacePreset, is_tab_open};
+use crate::living_world_tools::ViewportToolTab;
+use crate::outliner::draw_quick_add_actor_menu_contents;
+use crate::project_panel::ProjectUiState;
+use crate::shell::PlayTool;
+use crate::theme;
+use egui_dock::DockState;
+use engine_assets::codecs::{AssetFormat, GltfExportMode};
+use engine_command::command::{EngineCommand, SimControl};
+use engine_ecs::components::EntityId;
+use engine_runtime::host::{EngineHost, EngineMode};
+use std::path::PathBuf;
+
+/// Target loaded by an entry in the `Labs (23)` menu and `Ctrl+P` Command Palette.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum LabTarget {
+    Preset(&'static str),
+    SceneUri(&'static str),
+}
+
+impl LabTarget {
+    pub fn search_key(self) -> &'static str {
+        match self {
+            Self::Preset(id) => id,
+            Self::SceneUri(uri) => uri,
+        }
+    }
+}
+
+/// All 23 built-in Module Lab & Showcase scenes grouped for the `Labs` menu and Command Palette.
+pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
+    (
+        "Core & Authoring",
+        &[
+            ("Floating Island", LabTarget::Preset("floating_island")),
+            ("Retro Monolith", LabTarget::Preset("retro_monolith")),
+            ("Footprint Showcase", LabTarget::Preset("footprint_showcase")),
+            ("Authoring Showcase", LabTarget::Preset("authoring_showcase")),
+        ],
+    ),
+    (
+        "Rendering & Volumetric",
+        &[
+            (
+                "Painterly Impasto Showcase",
+                LabTarget::SceneUri("res://scenes/painterly_impasto_showcase.ron"),
+            ),
+            (
+                "PBR & Multi-Light Showcase",
+                LabTarget::SceneUri("res://scenes/pbr_lighting_showcase.ron"),
+            ),
+            (
+                "Smolder Volumetric Showcase",
+                LabTarget::SceneUri("res://scenes/smolder_volumetric_showcase.ron"),
+            ),
+            (
+                "Dual-Track Volumetric Showcase",
+                LabTarget::SceneUri("res://scenes/dual_track_volumetric_showcase.ron"),
+            ),
+        ],
+    ),
+    (
+        "World, Terrain & Physics",
+        &[
+            ("MPM 6-Material Playground", LabTarget::Preset("mpm_playground")),
+            ("MPM Stress Lab", LabTarget::Preset("mpm_stress_lab")),
+            ("Terrain Valley", LabTarget::Preset("terrain_valley")),
+            ("Living World (Integrated)", LabTarget::Preset("living_world")),
+            (
+                "Chemistry & Destruct Lab",
+                LabTarget::Preset("chemistry_destruct_lab"),
+            ),
+            ("PCG Biomes Lab", LabTarget::Preset("pcg_biomes_lab")),
+            ("Wind Field Lab", LabTarget::Preset("wind_field_lab")),
+        ],
+    ),
+    (
+        "Motion, VFX & Cinematics",
+        &[
+            ("Anim Showcase", LabTarget::Preset("anim_showcase")),
+            ("Curve & Spline Lab", LabTarget::Preset("curve_spline_lab")),
+            ("VFX & Contact Lab", LabTarget::Preset("vfx_contact_lab")),
+            (
+                "Cinematics Studio Lab",
+                LabTarget::Preset("cinematics_studio_lab"),
+            ),
+        ],
+    ),
+    (
+        "Gameplay, UI, Input & Audio",
+        &[
+            ("GAS Arena", LabTarget::Preset("gas_arena")),
+            ("Gameplay Arena", LabTarget::Preset("gameplay_arena")),
+            ("UI & Input Sandbox", LabTarget::Preset("ui_input_sandbox")),
+            ("Audio Showcase", LabTarget::Preset("audio_showcase")),
+        ],
+    ),
+    (
+        "Infra & Debug",
+        &[("Infra & Debug Lab", LabTarget::Preset("infra_debug_lab"))],
+    ),
+];
+
+/// Actions emitted by the UE5 Top Menu Bar, Main Toolbar, or Command Palette.
+#[derive(Default)]
+pub struct MenuBarActions {
+    pub commands: Vec<(EngineCommand, Option<String>)>,
+    pub quick_save_scene: bool,
+    pub new_empty_scene: bool,
+    pub open_file: Option<PathBuf>,
+    pub import_3d_asset: Option<PathBuf>,
+    pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
+    pub save_ron: Option<PathBuf>,
+    pub save_json: Option<PathBuf>,
+    pub export_png_native: Option<PathBuf>,
+    pub export_png_upscaled: Option<PathBuf>,
+    pub switch_preset: Option<WorkspacePreset>,
+    pub toggle_tab: Option<EditorTab>,
+    pub focus_tab: Option<EditorTab>,
+    pub save_layout: bool,
+    pub reset_layout: bool,
+    pub toggle_content_drawer: bool,
+    pub toggle_log_drawer: bool,
+    pub open_command_palette: bool,
+    pub open_shortcuts_modal: bool,
+    pub duplicate_selected: bool,
+    pub delete_selected: bool,
+    pub rename_selected: bool,
+    pub frame_selected: bool,
+    pub init_export_presets: bool,
+    pub run_build_target: Option<String>,
+    pub reload_scripts: bool,
+    pub regen_luau_stubs: bool,
+    pub set_viewport_tool_tab: Option<ViewportToolTab>,
+    pub set_play_tool: Option<PlayTool>,
+    pub open_scene_uri: Option<String>,
+    pub spawn_prefab_uri: Option<String>,
+    pub open_in_viewer: Option<String>,
+    pub status_message: Option<String>,
+}
+
+/// Draw the UE5-style Top Menu Bar (`File | Edit | Window | Tools | Build & Export | Labs | Help`).
+#[allow(clippy::too_many_arguments)]
+pub fn draw_menu_bar(
+    ui: &mut egui::Ui,
+    host: &EngineHost,
+    dock_state: &DockState<EditorTab>,
+    selected_entity: Option<EntityId>,
+    project_ui: &mut ProjectUiState,
+    export_gltf_mode: &mut GltfExportMode,
+    ipc_endpoint: &str,
+    out: &mut MenuBarActions,
+) {
+    let is_playing = host.mode.is_playing();
+
+    egui::menu::bar(ui, |ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+
+        // ── Brand mark ──
+        icons::draw_inline_icon(ui, 13.0, IconKind::Cube, theme::ACCENT_BLUE);
+        ui.label(
+            egui::RichText::new("SplaX")
+                .strong()
+                .size(12.5)
+                .color(theme::TEXT_PRIMARY),
+        );
+        ui.separator();
+
+        // ── FILE ──
+        ui.menu_button("File", |ui| {
+            ui.set_min_width(220.0);
+            if ui
+                .add_enabled(!is_playing, egui::Button::new("New Empty Scene"))
+                .clicked()
+            {
+                out.new_empty_scene = true;
+                ui.close_menu();
+            }
+            if ui.button("Open Project (splax.project.ron)...").clicked() {
+                ui.close_menu();
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Open SplaX Project Folder")
+                    .pick_folder()
+                {
+                    project_ui.pending_open_project = Some(dir);
+                }
+            }
+            if ui.button("Open Scene / Asset...").clicked() {
+                ui.close_menu();
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "Scenes, 3D & 3DGS Assets",
+                        &[
+                            "ron", "json", "glb", "gltf", "obj", "vox", "spz", "gsz", "ply",
+                            "splat", "bin",
+                        ],
+                    )
+                    .pick_file()
+                {
+                    out.open_file = Some(p);
+                }
+            }
+
+            ui.separator();
+
+            if ui.button("Save Scene   (Ctrl+S)").clicked() {
+                out.quick_save_scene = true;
+                ui.close_menu();
+            }
+            if ui.button("Save Scene As .ron...").clicked() {
+                ui.close_menu();
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("scene.ron")
+                    .add_filter("RON Scene", &["ron"])
+                    .save_file()
+                {
+                    out.save_ron = Some(p);
+                }
+            }
+            if ui.button("Save Scene As .json...").clicked() {
+                ui.close_menu();
+                if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name("scene.json")
+                    .add_filter("JSON Scene", &["json"])
+                    .save_file()
+                {
+                    out.save_json = Some(p);
+                }
+            }
+
+            ui.separator();
+
+            if ui
+                .add_enabled(!is_playing, egui::Button::new("Import 3D / 3DGS Asset..."))
+                .clicked()
+            {
+                ui.close_menu();
+                if let Some(p) = rfd::FileDialog::new()
+                    .add_filter(
+                        "3D & 3DGS Assets",
+                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
+                    )
+                    .pick_file()
+                {
+                    out.import_3d_asset = Some(p);
+                }
+            }
+
+            ui.menu_button("Export 3D / 3DGS", |ui| {
+                ui.set_min_width(250.0);
+                ui.horizontal(|ui| {
+                    ui.small("Default GLB:");
+                    ui.selectable_value(
+                        export_gltf_mode,
+                        GltfExportMode::TriangleMesh,
+                        "Mesh",
+                    );
+                    ui.selectable_value(
+                        export_gltf_mode,
+                        GltfExportMode::GaussianSplat,
+                        "3DGS",
+                    );
+                    ui.selectable_value(
+                        export_gltf_mode,
+                        GltfExportMode::GaussianSplatSpz,
+                        "SPZ",
+                    );
+                });
+                ui.separator();
+                let scene_name = host.state.world.meta.name.clone();
+                let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
+                    ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
+                    ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
+                    ("Niantic SPZ v3 (.spz)", AssetFormat::Spz, None, "spz", "Niantic SPZ (.spz)"),
+                    ("PlayCanvas Compressed PLY (.compressed.ply)", AssetFormat::CompressedPly, None, "compressed.ply", "Compressed PLY (.compressed.ply)"),
+                    ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
+                    ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
+                    ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
+                    ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
+                    ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
+                    ("SplaX / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
+                ];
+                for &(label, fmt, gmode, ext, filter_label) in choices {
+                    if ui.button(label).clicked() {
+                        ui.close_menu();
+                        let primary_ext = ext.rsplit('.').next().unwrap_or(ext);
+                        if let Some(p) = rfd::FileDialog::new()
+                            .set_file_name(format!("{scene_name}.{ext}"))
+                            .add_filter(filter_label, &[primary_ext])
+                            .save_file()
+                        {
+                            out.export_3d_asset = Some((
+                                p,
+                                None,
+                                Some(fmt),
+                                gmode.unwrap_or(*export_gltf_mode),
+                            ));
+                        }
+                    }
+                }
+            });
+
+            ui.menu_button("Export Viewport PNG", |ui| {
+                if ui.button("1:1 Native Virtual PNG...").clicked() {
+                    ui.close_menu();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_file_name("render_native.png")
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                    {
+                        out.export_png_native = Some(p);
+                    }
+                }
+                if ui.button("Upscaled Pixel-Art PNG...").clicked() {
+                    ui.close_menu();
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_file_name("render_upscaled.png")
+                        .add_filter("PNG Image", &["png"])
+                        .save_file()
+                    {
+                        out.export_png_upscaled = Some(p);
+                    }
+                }
+            });
+
+            ui.separator();
+            if ui.button("Project Settings...").clicked() {
+                project_ui.show_settings_modal = true;
+                ui.close_menu();
+            }
+        });
+
+        // ── EDIT ──
+        ui.menu_button("Edit", |ui| {
+            ui.set_min_width(210.0);
+            if ui
+                .add_enabled(host.bus.can_undo(), egui::Button::new("Undo   (Ctrl+Z)"))
+                .clicked()
+            {
+                out.commands.push((EngineCommand::Undo { steps: 1 }, None));
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(host.bus.can_redo(), egui::Button::new("Redo   (Ctrl+Y)"))
+                .clicked()
+            {
+                out.commands.push((EngineCommand::Redo { steps: 1 }, None));
+                ui.close_menu();
+            }
+            ui.separator();
+            let has_sel = selected_entity.is_some();
+            if ui
+                .add_enabled(has_sel && !is_playing, egui::Button::new("Duplicate Selected   (Ctrl+D)"))
+                .clicked()
+            {
+                out.duplicate_selected = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel && !is_playing, egui::Button::new("Rename Selected   (F2)"))
+                .clicked()
+            {
+                out.rename_selected = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel && !is_playing, egui::Button::new("Delete Selected   (Del)"))
+                .clicked()
+            {
+                out.delete_selected = true;
+                ui.close_menu();
+            }
+            if ui
+                .add_enabled(has_sel, egui::Button::new("Focus Selected   (F)"))
+                .clicked()
+            {
+                out.frame_selected = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Project Settings...").clicked() {
+                project_ui.show_settings_modal = true;
+                ui.close_menu();
+            }
+        });
+
+        // ── WINDOW ──
+        ui.menu_button("Window", |ui| {
+            ui.set_min_width(235.0);
+            ui.menu_button("Workspace Presets", |ui| {
+                ui.set_min_width(230.0);
+                for &preset in WorkspacePreset::ALL {
+                    if ui
+                        .button(preset.label())
+                        .on_hover_text(preset.description())
+                        .clicked()
+                    {
+                        out.switch_preset = Some(preset);
+                        ui.close_menu();
+                    }
+                }
+            });
+
+            ui.separator();
+
+            for &group in EditorTab::MENU_GROUPS {
+                ui.label(
+                    egui::RichText::new(group)
+                        .size(10.5)
+                        .strong()
+                        .color(theme::TEXT_MUTED),
+                );
+                for &tab in EditorTab::ALL {
+                    if tab.menu_group() != group || tab == EditorTab::Viewport {
+                        continue;
+                    }
+                    let open = is_tab_open(dock_state, tab);
+                    let mut checked = open;
+                    if ui.checkbox(&mut checked, tab.title()).clicked() {
+                        out.toggle_tab = Some(tab);
+                        ui.close_menu();
+                    }
+                }
+                ui.add_space(2.0);
+            }
+
+            ui.separator();
+            if ui.button("Content Drawer   (Ctrl+Space)").clicked() {
+                out.toggle_content_drawer = true;
+                ui.close_menu();
+            }
+            if ui.button("Output Log Drawer").clicked() {
+                out.toggle_log_drawer = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Save Layout (.splax/studio_layout.ron)").clicked() {
+                out.save_layout = true;
+                ui.close_menu();
+            }
+            if ui.button("Reset to Default UE5 Layout").clicked() {
+                out.reset_layout = true;
+                ui.close_menu();
+            }
+        });
+
+        // ── TOOLS ──
+        ui.menu_button("Tools", |ui| {
+            ui.set_min_width(230.0);
+            if ui.button("Command Palette...   (Ctrl+P)").clicked() {
+                out.open_command_palette = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Regenerate Luau Type Stubs (.d.luau)").clicked() {
+                out.regen_luau_stubs = true;
+                ui.close_menu();
+            }
+            if ui.button("Reload Scripts").clicked() {
+                out.reload_scripts = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            if ui.button("Open Place Actors Panel").clicked() {
+                out.focus_tab = Some(EditorTab::PlaceActors);
+                ui.close_menu();
+            }
+            if ui.button("Open Content Browser Tab").clicked() {
+                out.focus_tab = Some(EditorTab::ContentBrowser);
+                ui.close_menu();
+            }
+        });
+
+        // ── BUILD & EXPORT ──
+        ui.menu_button("Build & Export", |ui| {
+            ui.set_min_width(240.0);
+            if ui.button("Pack Shipping .splaxpak...").clicked() {
+                ui.close_menu();
+                if let Some(out_path) = rfd::FileDialog::new()
+                    .set_title("Pack Shipping .splaxpak")
+                    .add_filter("SplaX Pak", &["splaxpak"])
+                    .set_file_name("game.splaxpak")
+                    .save_file()
+                {
+                    project_ui.pending_pack_out = Some(out_path);
+                }
+            }
+            if ui.button("Initialize export_presets.ron").clicked() {
+                out.init_export_presets = true;
+                ui.close_menu();
+            }
+            ui.separator();
+            ui.label(
+                egui::RichText::new("Quick Export via `splax build`")
+                    .size(10.5)
+                    .color(theme::TEXT_MUTED),
+            );
+            for (label, target) in [
+                ("Export WebGPU (Browser)   --target web", "web"),
+                ("Export Windows Desktop    --target windows", "windows"),
+                ("Export Windows Single-Exe --target windows-single", "windows-single"),
+                ("Export Android (APK/Gradle) --target android", "android"),
+                ("Export iOS (Xcode/Metal)  --target ios", "ios"),
+            ] {
+                if ui.button(label).clicked() {
+                    out.run_build_target = Some(target.to_string());
+                    ui.close_menu();
+                }
+            }
+        });
+
+        // ── LABS (23) ──
+        ui.menu_button("Labs (23)", |ui| {
+            ui.set_min_width(230.0);
+            for (group_name, items) in MODULE_LAB_GROUPS {
+                ui.menu_button(*group_name, |ui| {
+                    ui.set_min_width(230.0);
+                    for &(label, target) in *items {
+                        if ui.button(label).clicked() {
+                            match target {
+                                LabTarget::Preset(id) => {
+                                    out.commands.push((
+                                        EngineCommand::LoadPreset {
+                                            name: id.to_string(),
+                                        },
+                                        None,
+                                    ));
+                                }
+                                LabTarget::SceneUri(uri) => {
+                                    out.open_scene_uri = Some(uri.to_string());
+                                }
+                            }
+                            ui.close_menu();
+                        }
+                    }
+                });
+            }
+        });
+
+        // ── HELP ──
+        ui.menu_button("Help", |ui| {
+            if ui.button("Keyboard Shortcuts...").clicked() {
+                out.open_shortcuts_modal = true;
+                ui.close_menu();
+            }
+        });
+
+        // Right-aligned Project name & IPC endpoint pill
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if !ipc_endpoint.is_empty() {
+                ui.label(
+                    egui::RichText::new(format!("IPC {ipc_endpoint}"))
+                        .size(10.5)
+                        .color(theme::TEXT_MUTED),
+                );
+                ui.separator();
+            }
+            ui.label(
+                egui::RichText::new(&host.project.manifest.name)
+                    .size(11.0)
+                    .color(theme::TEXT_SECONDARY),
+            );
+        });
+    });
+}
+
+/// Draw the UE5-style Main Toolbar directly below the menu bar.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_main_toolbar(
+    ui: &mut egui::Ui,
+    host: &EngineHost,
+    viewport_tool_tab: ViewportToolTab,
+    play_tool: PlayTool,
+    selected_entity: Option<EntityId>,
+    quick_add_search: &mut String,
+    project_ui: &mut ProjectUiState,
+    out: &mut MenuBarActions,
+) {
+    let mode = host.mode;
+    let is_playing = mode.is_playing();
+
+    // Subtle 2px Play/Pause status strip along the top edge of the toolbar
+    let top_rect = ui.available_rect_before_wrap();
+    if mode == (EngineMode::Play { paused: false }) {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(top_rect.min, egui::vec2(top_rect.width(), 2.0)),
+            egui::CornerRadius::ZERO,
+            theme::PLAY_GREEN,
+        );
+    } else if mode == (EngineMode::Play { paused: true }) {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_size(top_rect.min, egui::vec2(top_rect.width(), 2.0)),
+            egui::CornerRadius::ZERO,
+            theme::PAUSE_AMBER,
+        );
+    }
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 5.0;
+
+        // ── Left Group: Save | Editor Mode ▾ | + Add ▾ | Undo / Redo ──
+        if icons::icon_label_button(ui, IconKind::Save, theme::TEXT_PRIMARY, "Save", false)
+            .on_hover_text("Save Current Scene (Ctrl+S)")
+            .clicked()
+        {
+            out.quick_save_scene = true;
+        }
+
+        ui.separator();
+
+        // Editor Mode selector (UE5 Select / Paint / Terrain / Chem / Destruct)
+        let mode_icon = viewport_mode_icon(viewport_tool_tab);
+        icons::draw_inline_icon(ui, 13.0, mode_icon, theme::ACCENT_BLUE);
+        let mut selected_mode = viewport_tool_tab;
+        egui::ComboBox::from_id_salt("ue5_editor_mode_combo")
+            .width(104.0)
+            .selected_text(viewport_tool_tab.label())
+            .show_ui(ui, |ui| {
+                for tab in [
+                    ViewportToolTab::SelectGizmo,
+                    ViewportToolTab::SplatPaint,
+                    ViewportToolTab::TerrainSculpt,
+                    ViewportToolTab::ChemBrush,
+                    ViewportToolTab::DestructTool,
+                ] {
+                    ui.selectable_value(&mut selected_mode, tab, tab.label());
+                }
+            });
+        if selected_mode != viewport_tool_tab {
+            out.set_viewport_tool_tab = Some(selected_mode);
+        }
+
+        // Quick `+ Add` Actor picker (UE5 toolbar quick-create)
+        ui.add_enabled_ui(!is_playing, |ui| {
+            ui.menu_button(
+                egui::RichText::new("+ Add")
+                    .strong()
+                    .color(theme::PLAY_GREEN),
+                |ui| {
+                    let count = host.state.world.entity_count();
+                    draw_quick_add_actor_menu_contents(
+                        ui,
+                        count,
+                        selected_entity,
+                        quick_add_search,
+                        &mut out.commands,
+                    );
+                },
+            );
+        });
+
+        ui.separator();
+
+        // Undo / Redo vector icon buttons
+        ui.add_enabled_ui(host.bus.can_undo(), |ui| {
+            if icons::small_icon_button(ui, IconKind::Undo, theme::TEXT_PRIMARY, 22.0)
+                .on_hover_text("Undo (Ctrl+Z)")
+                .clicked()
+            {
+                out.commands.push((EngineCommand::Undo { steps: 1 }, None));
+            }
+        });
+        ui.add_enabled_ui(host.bus.can_redo(), |ui| {
+            if icons::small_icon_button(ui, IconKind::Redo, theme::TEXT_PRIMARY, 22.0)
+                .on_hover_text("Redo (Ctrl+Y)")
+                .clicked()
+            {
+                out.commands.push((EngineCommand::Redo { steps: 1 }, None));
+            }
+        });
+
+        ui.separator();
+
+        // ── Center Group: Play / Pause / Step / Stop (+ Play Tools) ──
+        let play_active = mode == EngineMode::Play { paused: false };
+        if icons::icon_label_button(
+            ui,
+            IconKind::Play,
+            if play_active {
+                theme::PLAY_GREEN
+            } else {
+                egui::Color32::from_rgb(95, 210, 125)
+            },
+            "Play",
+            play_active,
+        )
+        .on_hover_text("Play in Viewport")
+        .clicked()
+        {
+            out.commands.push((
+                EngineCommand::SetSimControl {
+                    control: SimControl::Play,
+                },
+                None,
+            ));
+        }
+
+        let pause_active = mode == EngineMode::Play { paused: true };
+        if icons::icon_label_button(
+            ui,
+            IconKind::Pause,
+            if pause_active {
+                theme::PAUSE_AMBER
+            } else {
+                theme::TEXT_SECONDARY
+            },
+            "Pause",
+            pause_active,
+        )
+        .on_hover_text("Pause Simulation")
+        .clicked()
+        {
+            out.commands.push((
+                EngineCommand::SetSimControl {
+                    control: SimControl::Pause,
+                },
+                None,
+            ));
+        }
+
+        if icons::icon_label_button(ui, IconKind::Step, theme::TEXT_SECONDARY, "Step", false)
+            .on_hover_text("Step 1 Simulation Frame")
+            .clicked()
+        {
+            out.commands.push((
+                EngineCommand::StepSim {
+                    frames: 1,
+                    dt: None,
+                },
+                None,
+            ));
+        }
+
+        ui.add_enabled_ui(is_playing, |ui| {
+            if icons::icon_label_button(
+                ui,
+                IconKind::Stop,
+                if is_playing {
+                    theme::ERROR_RED
+                } else {
+                    theme::TEXT_MUTED
+                },
+                "Stop",
+                false,
+            )
+            .on_hover_text("Stop & Restore Edit Snapshot")
+            .clicked()
+            {
+                out.commands.push((
+                    EngineCommand::SetSimControl {
+                        control: SimControl::Stop,
+                    },
+                    None,
+                ));
+            }
+        });
+
+        if is_playing {
+            ui.separator();
+            for tool in [
+                PlayTool::OrbitPick,
+                PlayTool::RadialBlast,
+                PlayTool::ThrowElastic,
+                PlayTool::ThrowRigid,
+            ] {
+                let (ic, col) = match tool {
+                    PlayTool::OrbitPick => (IconKind::Select, theme::ACCENT_BLUE),
+                    PlayTool::RadialBlast => (IconKind::Destruct, theme::CAT_VFX),
+                    PlayTool::ThrowElastic => (IconKind::Physics, theme::CAT_PHYSICS),
+                    PlayTool::ThrowRigid => (IconKind::Cube, theme::CAT_MESH),
+                };
+                if icons::icon_label_button(ui, ic, col, tool.label(), play_tool == tool).clicked()
+                {
+                    out.set_play_tool = Some(tool);
+                }
+            }
+        }
+
+        // ── Right Group: Settings + Performance Pill ──
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if icons::icon_label_button(
+                ui,
+                IconKind::Settings,
+                theme::TEXT_SECONDARY,
+                "Settings",
+                project_ui.show_settings_modal,
+            )
+            .on_hover_text("Project & Export Settings")
+            .clicked()
+            {
+                project_ui.show_settings_modal = true;
+            }
+
+            if icons::small_icon_button(ui, IconKind::Search, theme::TEXT_SECONDARY, 22.0)
+                .on_hover_text("Command Palette (Ctrl+P)")
+                .clicked()
+            {
+                out.open_command_palette = true;
+            }
+
+            ui.separator();
+
+            let (vw, vh) = host.renderer.virtual_size();
+            let fps_color = if host.fps_smooth >= 55.0 {
+                theme::PLAY_GREEN
+            } else if host.fps_smooth >= 28.0 {
+                theme::PAUSE_AMBER
+            } else {
+                theme::ERROR_RED
+            };
+            ui.label(
+                egui::RichText::new(format!(
+                    "{} splats · {}x{} ({}x)",
+                    host.pool.splat_count, vw, vh, host.state.settings.pixel_scale
+                ))
+                .size(11.0)
+                .color(theme::TEXT_MUTED),
+            );
+            ui.label(
+                egui::RichText::new(format!(
+                    "{:.0} FPS ({:.1} ms)",
+                    host.fps_smooth, host.frame_ms
+                ))
+                .size(11.0)
+                .strong()
+                .color(fps_color),
+            );
+        });
+    });
+}
+
+fn viewport_mode_icon(tab: ViewportToolTab) -> IconKind {
+    match tab {
+        ViewportToolTab::SelectGizmo => IconKind::Select,
+        ViewportToolTab::SplatPaint => IconKind::Paint,
+        ViewportToolTab::TerrainSculpt => IconKind::Terrain,
+        ViewportToolTab::ChemBrush => IconKind::Chem,
+        ViewportToolTab::DestructTool => IconKind::Destruct,
+    }
+}
+
+/// Spawn `splax build --target <target> --json` on a background thread and stream output to `LogHub`.
+pub fn spawn_background_splax_build(project_root: Option<PathBuf>, target: String) {
+    let hub = engine_debug::global_log_hub();
+    let log_build = |level: engine_debug::LogLevel, msg: String| {
+        hub.push_structured(
+            level,
+            engine_debug::LogCategory::Engine,
+            None,
+            "build",
+            msg,
+            None,
+            None,
+            None,
+        );
+    };
+    log_build(
+        engine_debug::LogLevel::Info,
+        format!("Starting `splax build --target {target}`..."),
+    );
+
+    std::thread::spawn(move || {
+        let splax_exe = locate_splax_cli_binary();
+        let mut cmd = std::process::Command::new(&splax_exe);
+        cmd.arg("build").arg("--target").arg(&target).arg("--json");
+        if let Some(ref root) = project_root {
+            cmd.arg("--project").arg(root);
+        }
+        let push = |level: engine_debug::LogLevel, msg: String| {
+            hub.push_structured(
+                level,
+                engine_debug::LogCategory::Engine,
+                None,
+                "build",
+                msg,
+                None,
+                None,
+                None,
+            );
+        };
+        match cmd.output() {
+            Ok(output) => {
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                for line in stdout.lines().filter(|l| !l.trim().is_empty()) {
+                    push(engine_debug::LogLevel::Info, line.to_string());
+                }
+                for line in stderr.lines().filter(|l| !l.trim().is_empty()) {
+                    push(
+                        if output.status.success() {
+                            engine_debug::LogLevel::Warn
+                        } else {
+                            engine_debug::LogLevel::Error
+                        },
+                        line.to_string(),
+                    );
+                }
+                if output.status.success() {
+                    push(
+                        engine_debug::LogLevel::Info,
+                        format!("Build target `{target}` completed successfully."),
+                    );
+                } else {
+                    push(
+                        engine_debug::LogLevel::Error,
+                        format!(
+                            "Build target `{target}` exited with status {:?}.",
+                            output.status.code()
+                        ),
+                    );
+                }
+            }
+            Err(err) => {
+                push(
+                    engine_debug::LogLevel::Error,
+                    format!(
+                        "Failed to invoke `{}`: {err}. Ensure `splax` CLI is built alongside `splax-studio`.",
+                        splax_exe.display()
+                    ),
+                );
+            }
+        }
+    });
+}
+
+fn locate_splax_cli_binary() -> PathBuf {
+    let exe_name = if cfg!(windows) { "splax.exe" } else { "splax" };
+    if let Ok(cur) = std::env::current_exe() {
+        if let Some(dir) = cur.parent() {
+            let sibling = dir.join(exe_name);
+            if sibling.is_file() {
+                return sibling;
+            }
+        }
+    }
+    PathBuf::from(exe_name)
+}
+
+/// Draw the `Ctrl+P` Command Palette overlay searching Tabs, Presets, Actors, Labs, and Assets.
+pub fn draw_command_palette(
+    ctx: &egui::Context,
+    open: &mut bool,
+    query: &mut String,
+    host: &EngineHost,
+    content_browser: &ContentBrowserState,
+    selected_entity: Option<EntityId>,
+    out: &mut MenuBarActions,
+) {
+    if !*open {
+        return;
+    }
+    if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        *open = false;
+        query.clear();
+        return;
+    }
+
+    let mut close_now = false;
+    egui::Window::new("Command Palette")
+        .title_bar(false)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 72.0))
+        .fixed_size(egui::vec2(460.0, 360.0))
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                icons::draw_inline_icon(ui, 14.0, IconKind::Search, theme::ACCENT_BLUE);
+                let resp = ui.add(
+                    egui::TextEdit::singleline(query)
+                        .hint_text("Type to search Panels, Workspaces, Actors, Labs, or Assets...")
+                        .desired_width(390.0),
+                );
+                resp.request_focus();
+                if ui.small_button("x").on_hover_text("Close (Esc)").clicked() {
+                    close_now = true;
+                }
+            });
+            ui.separator();
+
+            let q = query.trim().to_ascii_lowercase();
+            let is_playing = host.mode.is_playing();
+            let entity_count = host.state.world.entity_count();
+
+            egui::ScrollArea::vertical().max_height(310.0).show(ui, |ui| {
+                let mut shown = 0usize;
+
+                // 1. Workspace Presets
+                for &preset in WorkspacePreset::ALL {
+                    if !q.is_empty() && !preset.label().to_ascii_lowercase().contains(&q) && !"workspace".contains(&q) {
+                        continue;
+                    }
+                    shown += 1;
+                    if ui
+                        .selectable_label(false, format!("[Workspace]  {}", preset.label()))
+                        .clicked()
+                    {
+                        out.switch_preset = Some(preset);
+                        close_now = true;
+                    }
+                }
+
+                // 2. Editor Panels
+                for &tab in EditorTab::ALL {
+                    if !q.is_empty() && !tab.title().to_ascii_lowercase().contains(&q) && !"panel".contains(&q) {
+                        continue;
+                    }
+                    shown += 1;
+                    if ui
+                        .selectable_label(false, format!("[Panel]  {}", tab.title()))
+                        .clicked()
+                    {
+                        out.focus_tab = Some(tab);
+                        close_now = true;
+                    }
+                }
+
+                // 3. Actors (when Edit mode)
+                if !is_playing {
+                    for tpl in actor_catalog() {
+                        if !q.is_empty()
+                            && !tpl.label.to_ascii_lowercase().contains(&q)
+                            && !tpl.id.contains(&q)
+                        {
+                            continue;
+                        }
+                        shown += 1;
+                        if ui
+                            .selectable_label(false, format!("[Spawn Actor]  {}", tpl.label))
+                            .clicked()
+                        {
+                            out.commands.push((
+                                EngineCommand::SpawnEntity {
+                                    blueprint: (tpl.build)(entity_count, selected_entity),
+                                },
+                                None,
+                            ));
+                            close_now = true;
+                        }
+                    }
+                }
+
+                // 4. Module Labs
+                for (_, items) in MODULE_LAB_GROUPS {
+                    for &(label, target) in *items {
+                        if !q.is_empty()
+                            && !label.to_ascii_lowercase().contains(&q)
+                            && !target.search_key().to_ascii_lowercase().contains(&q)
+                        {
+                            continue;
+                        }
+                        shown += 1;
+                        if ui
+                            .selectable_label(false, format!("[Lab]  {}", label))
+                            .clicked()
+                        {
+                            match target {
+                                LabTarget::Preset(id) => {
+                                    out.commands.push((
+                                        EngineCommand::LoadPreset {
+                                            name: id.to_string(),
+                                        },
+                                        None,
+                                    ));
+                                }
+                                LabTarget::SceneUri(uri) => {
+                                    out.open_scene_uri = Some(uri.to_string());
+                                }
+                            }
+                            close_now = true;
+                        }
+                    }
+                }
+
+                // 5. Project Assets (scenes, docs & prefabs)
+                for asset in content_browser.snapshot.files_by_dir.values().flatten() {
+                    let uri = format!("res://{}", asset.rel_path);
+                    if !q.is_empty() && !uri.to_ascii_lowercase().contains(&q) {
+                        continue;
+                    }
+                    match asset.kind {
+                        crate::content_browser::AssetKind::Scene => {
+                            shown += 1;
+                            if ui
+                                .selectable_label(false, format!("[Scene]  {}", uri))
+                                .clicked()
+                            {
+                                out.open_scene_uri = Some(uri);
+                                close_now = true;
+                            }
+                        }
+                        crate::content_browser::AssetKind::Doc => {
+                            shown += 1;
+                            if ui
+                                .selectable_label(false, format!("[Doc]  {}", uri))
+                                .clicked()
+                            {
+                                out.open_in_viewer = Some(asset.rel_path.clone());
+                                close_now = true;
+                            }
+                        }
+                        crate::content_browser::AssetKind::Prefab if !is_playing => {
+                            shown += 1;
+                            if ui
+                                .selectable_label(false, format!("[Prefab]  {}", uri))
+                                .clicked()
+                            {
+                                out.spawn_prefab_uri = Some(uri);
+                                close_now = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if shown > 80 {
+                        break;
+                    }
+                }
+
+                if shown == 0 {
+                    ui.weak("No matching commands, actors, labs, or assets.");
+                }
+            });
+        });
+
+    if close_now {
+        *open = false;
+        query.clear();
+    }
+}
+
+/// Draw the Keyboard Shortcuts reference modal.
+pub fn draw_shortcuts_modal(ctx: &egui::Context, open: &mut bool) {
+    if !*open {
+        return;
+    }
+    egui::Window::new("Keyboard Shortcuts")
+        .open(open)
+        .collapsible(false)
+        .resizable(false)
+        .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+        .show(ctx, |ui| {
+            egui::Grid::new("studio_shortcuts_grid")
+                .striped(true)
+                .spacing([18.0, 6.0])
+                .show(ui, |ui| {
+                    for (key, desc) in [
+                        ("Ctrl + Space", "Toggle UE5 Content Drawer"),
+                        ("Ctrl + P", "Open Command Palette"),
+                        ("Ctrl + S", "Quick Save Scene"),
+                        ("Ctrl + Z / Ctrl + Y", "Undo / Redo"),
+                        ("Ctrl + D", "Duplicate Selected Entity"),
+                        ("F", "Frame / Focus Selected Entity"),
+                        ("F2", "Rename Selected Entity in Outliner"),
+                        ("Delete", "Delete Selected Entity"),
+                        ("G", "Toggle Game View (Hide/Show Gizmos)"),
+                        ("Esc", "Close Active Drawer or Modal"),
+                    ] {
+                        ui.label(
+                            egui::RichText::new(key)
+                                .monospace()
+                                .strong()
+                                .color(theme::ACCENT_BLUE),
+                        );
+                        ui.label(desc);
+                        ui.end_row();
+                    }
+                });
+        });
+}

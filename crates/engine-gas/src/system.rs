@@ -13,7 +13,7 @@ use std::collections::BTreeMap;
 const MIN_VALID_PERIOD: f32 = 1e-3;
 const MAX_PERIODIC_TICKS_PER_CALL: usize = 256;
 
-/// Structured snapshot for CLI (`claw gas inspect`) and Studio Play-mode GAS Live Debugger.
+/// Structured snapshot for CLI (`splax gas inspect`) and Studio Play-mode GAS Live Debugger.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct GasInspectSnapshot {
     pub attributes: BTreeMap<String, (f32, f32)>,

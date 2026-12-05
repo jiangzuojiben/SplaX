@@ -1,22 +1,24 @@
-//! GDExtension-inspired C-ABI Native Extension loader for closed-source CodeClaw games.
+//! GDExtension-inspired C-ABI Native Extension loader for closed-source SplaX games.
 //! Scans `<project_root>/<paths.plugins>/<os>-<arch>/` for shared libraries exporting the
-//! exact 6-symbol C-ABI defined in `native/plugin_capi/codeclaw_plugin_capi.h`:
-//!   - `cc_plugin_abi_version() -> u32`
-//!   - `cc_plugin_describe(*mut CcPluginInfo) -> i32`
-//!   - `cc_plugin_init(*const CcHostApi, *const c_char) -> i32`
-//!   - `cc_plugin_tick(f32, u32)`
-//!   - `cc_plugin_on_event(*const c_char, *const c_char)`
-//!   - `cc_plugin_shutdown()`
+//! exact 6-symbol C-ABI defined in `native/plugin_capi/splax_plugin_capi.h`:
+//!   - `splax_plugin_abi_version() -> u32`
+//!   - `splax_plugin_describe(*mut SplaxPluginInfo) -> i32`
+//!   - `splax_plugin_init(*const SplaxHostApi, *const c_char) -> i32`
+//!   - `splax_plugin_tick(f32, u32)`
+//!   - `splax_plugin_on_event(*const c_char, *const c_char)`
+//!   - `splax_plugin_shutdown()`
 
 use engine_ecs::plugin::NativeExtensionHost;
-use std::ffi::{CStr, CString, c_char};
+#[cfg(feature = "native-plugins")]
+use std::ffi::CStr;
+use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 
-pub const CODECLAW_PLUGIN_ABI_VERSION: u32 = 1;
+pub const SPLAX_PLUGIN_ABI_VERSION: u32 = 1;
 
 #[repr(C)]
-pub struct CcPluginInfo {
+pub struct SplaxPluginInfo {
     pub abi_version: u32,
     pub name: *const c_char,
     pub version: *const c_char,
@@ -24,7 +26,7 @@ pub struct CcPluginInfo {
 }
 
 #[repr(C)]
-pub struct CcHostApi {
+pub struct SplaxHostApi {
     pub abi_version: u32,
     pub log_info: extern "C" fn(*const c_char),
     pub log_warn: extern "C" fn(*const c_char),
@@ -32,9 +34,12 @@ pub struct CcHostApi {
     pub emit_bus_event: extern "C" fn(*const c_char, *const c_char) -> i32,
 }
 
+#[cfg(feature = "native-plugins")]
 type AbiVersionFn = unsafe extern "C" fn() -> u32;
-type DescribeFn = unsafe extern "C" fn(*mut CcPluginInfo) -> i32;
-type InitFn = unsafe extern "C" fn(*const CcHostApi, *const c_char) -> i32;
+#[cfg(feature = "native-plugins")]
+type DescribeFn = unsafe extern "C" fn(*mut SplaxPluginInfo) -> i32;
+#[cfg(feature = "native-plugins")]
+type InitFn = unsafe extern "C" fn(*const SplaxHostApi, *const c_char) -> i32;
 type TickFn = unsafe extern "C" fn(f32, u32);
 type OnEventFn = unsafe extern "C" fn(*const c_char, *const c_char);
 type ShutdownFn = unsafe extern "C" fn();
@@ -44,6 +49,7 @@ fn bus_event_queue() -> &'static Mutex<Vec<(String, String)>> {
     QUEUE.get_or_init(|| Mutex::new(Vec::new()))
 }
 
+#[cfg(feature = "native-plugins")]
 extern "C" fn host_log_info(msg: *const c_char) {
     if !msg.is_null() {
         if let Ok(s) = unsafe { CStr::from_ptr(msg) }.to_str() {
@@ -52,6 +58,7 @@ extern "C" fn host_log_info(msg: *const c_char) {
     }
 }
 
+#[cfg(feature = "native-plugins")]
 extern "C" fn host_log_warn(msg: *const c_char) {
     if !msg.is_null() {
         if let Ok(s) = unsafe { CStr::from_ptr(msg) }.to_str() {
@@ -60,6 +67,7 @@ extern "C" fn host_log_warn(msg: *const c_char) {
     }
 }
 
+#[cfg(feature = "native-plugins")]
 extern "C" fn host_log_error(msg: *const c_char) {
     if !msg.is_null() {
         if let Ok(s) = unsafe { CStr::from_ptr(msg) }.to_str() {
@@ -68,6 +76,7 @@ extern "C" fn host_log_error(msg: *const c_char) {
     }
 }
 
+#[cfg(feature = "native-plugins")]
 extern "C" fn host_emit_bus_event(topic: *const c_char, json_payload: *const c_char) -> i32 {
     if topic.is_null() {
         return -1;
@@ -99,6 +108,7 @@ struct LoadedNativePlugin {
     on_event_fn: Option<OnEventFn>,
     shutdown_fn: Option<ShutdownFn>,
     // Kept alive as long as the function pointers above exist (dropped last!).
+    #[cfg(feature = "native-plugins")]
     _lib: libloading::Library,
 }
 
@@ -157,7 +167,7 @@ impl NativePluginHost {
                 }
                 // Skip known audio middleware DLL (loaded directly by engine-audio)
                 if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
-                    if stem.to_ascii_lowercase().contains("codeclaw_wwise") {
+                    if stem.to_ascii_lowercase().contains("splax_wwise") {
                         continue;
                     }
                 }
@@ -169,35 +179,41 @@ impl NativePluginHost {
         loaded
     }
 
+    #[cfg(not(feature = "native-plugins"))]
+    pub fn load_library(&mut self, _path: &Path, _project_root: &Path) -> Result<String, String> {
+        Err("Native C-ABI plugins are disabled in this target build".to_string())
+    }
+
+    #[cfg(feature = "native-plugins")]
     pub fn load_library(&mut self, path: &Path, project_root: &Path) -> Result<String, String> {
         let lib = unsafe { libloading::Library::new(path) }
             .map_err(|e| format!("Failed to load native plugin '{}': {e}", path.display()))?;
 
-        let abi_fn: libloading::Symbol<AbiVersionFn> = unsafe { lib.get(b"cc_plugin_abi_version") }
+        let abi_fn: libloading::Symbol<AbiVersionFn> = unsafe { lib.get(b"splax_plugin_abi_version") }
             .map_err(|e| {
                 format!(
-                    "Native plugin '{}' missing `cc_plugin_abi_version`: {e}",
+                    "Native plugin '{}' missing `splax_plugin_abi_version`: {e}",
                     path.display()
                 )
             })?;
         let abi = unsafe { abi_fn() };
-        if abi != CODECLAW_PLUGIN_ABI_VERSION {
+        if abi != SPLAX_PLUGIN_ABI_VERSION {
             return Err(format!(
                 "Native plugin '{}' ABI mismatch: expected {}, got {}",
                 path.display(),
-                CODECLAW_PLUGIN_ABI_VERSION,
+                SPLAX_PLUGIN_ABI_VERSION,
                 abi
             ));
         }
 
-        let describe_fn: libloading::Symbol<DescribeFn> = unsafe { lib.get(b"cc_plugin_describe") }
+        let describe_fn: libloading::Symbol<DescribeFn> = unsafe { lib.get(b"splax_plugin_describe") }
             .map_err(|e| {
                 format!(
-                    "Native plugin '{}' missing `cc_plugin_describe`: {e}",
+                    "Native plugin '{}' missing `splax_plugin_describe`: {e}",
                     path.display()
                 )
             })?;
-        let mut info = CcPluginInfo {
+        let mut info = SplaxPluginInfo {
             abi_version: 0,
             name: std::ptr::null(),
             version: std::ptr::null(),
@@ -206,7 +222,7 @@ impl NativePluginHost {
         let rc = unsafe { describe_fn(&mut info) };
         if rc != 0 {
             return Err(format!(
-                "Native plugin '{}' cc_plugin_describe failed with code {rc}",
+                "Native plugin '{}' splax_plugin_describe failed with code {rc}",
                 path.display()
             ));
         }
@@ -237,25 +253,25 @@ impl NativePluginHost {
         };
 
         let init_fn: libloading::Symbol<InitFn> =
-            unsafe { lib.get(b"cc_plugin_init") }.map_err(|e| {
+            unsafe { lib.get(b"splax_plugin_init") }.map_err(|e| {
                 format!(
-                    "Native plugin '{}' missing `cc_plugin_init`: {e}",
+                    "Native plugin '{}' missing `splax_plugin_init`: {e}",
                     path.display()
                 )
             })?;
-        let tick_fn: Option<TickFn> = unsafe { lib.get::<TickFn>(b"cc_plugin_tick") }
+        let tick_fn: Option<TickFn> = unsafe { lib.get::<TickFn>(b"splax_plugin_tick") }
             .ok()
             .map(|s| *s);
-        let on_event_fn: Option<OnEventFn> = unsafe { lib.get::<OnEventFn>(b"cc_plugin_on_event") }
+        let on_event_fn: Option<OnEventFn> = unsafe { lib.get::<OnEventFn>(b"splax_plugin_on_event") }
             .ok()
             .map(|s| *s);
         let shutdown_fn: Option<ShutdownFn> =
-            unsafe { lib.get::<ShutdownFn>(b"cc_plugin_shutdown") }
+            unsafe { lib.get::<ShutdownFn>(b"splax_plugin_shutdown") }
                 .ok()
                 .map(|s| *s);
 
-        static STATIC_HOST_API: CcHostApi = CcHostApi {
-            abi_version: CODECLAW_PLUGIN_ABI_VERSION,
+        static STATIC_HOST_API: SplaxHostApi = SplaxHostApi {
+            abi_version: SPLAX_PLUGIN_ABI_VERSION,
             log_info: host_log_info,
             log_warn: host_log_warn,
             log_error: host_log_error,
@@ -266,7 +282,7 @@ impl NativePluginHost {
         let init_rc = unsafe { init_fn(&STATIC_HOST_API, root_cstr.as_ptr()) };
         if init_rc != 0 {
             return Err(format!(
-                "Native plugin '{name}' cc_plugin_init failed with code {init_rc}"
+                "Native plugin '{name}' splax_plugin_init failed with code {init_rc}"
             ));
         }
 

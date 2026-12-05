@@ -248,11 +248,11 @@ fn load_mtl_file(path: &Path, out: &mut HashMap<String, ObjMaterial>) {
 }
 
 /// Export `splats` as a standard Wavefront `.obj` triangle mesh (with sRGB vertex color extension
-/// `v x y z r g b` supported by Blender, MeshLab, and CodeClaw).
+/// `v x y z r g b` supported by Blender, MeshLab, and SplaX).
 pub fn encode_obj(splats: &[SplatGpu], coord: CoordSystem) -> Vec<u8> {
     let mesh = splats_to_export_mesh(splats, coord);
     let mut s = String::with_capacity(mesh.positions.len() * 48 + mesh.indices.len() * 12);
-    s.push_str("# Exported by CodeClaw Engine\no CodeClawExport\n");
+    s.push_str("# Exported by SplaX Engine\no SplaXExport\n");
     for (p, c) in mesh.positions.iter().zip(mesh.colors_rgba.iter()) {
         let r = linear_to_srgb_u8(c[0]) as f32 / 255.0;
         let g = linear_to_srgb_u8(c[1]) as f32 / 255.0;

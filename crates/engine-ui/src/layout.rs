@@ -1,4 +1,4 @@
-use crate::font::{GLYPH_H, GLYPH_W, glyph_5x7};
+use crate::font::{GLYPH_H, GLYPH_W, UiFontStyle, UiGlyphAtlas, default_ui_atlas, glyph_5x7};
 use crate::{UiAnchor, UiCanvasComp, UiNode, UiNodeKind};
 use bytemuck::{Pod, Zeroable};
 use serde::{Deserialize, Serialize};
@@ -30,6 +30,7 @@ pub struct ComputedUiNode {
     pub text: String,
     pub text_color: [u8; 4],
     pub font_scale: f32,
+    pub font_style: UiFontStyle,
     pub value: f32,
     pub fill_color: [u8; 4],
     pub padding: [f32; 4],
@@ -45,11 +46,13 @@ pub struct UiClickEvent {
     pub event_name: Option<String>,
 }
 
-/// Compact 2D colored quad vertex for the lightweight UI Overlay RenderPass (0 storage buffers!).
+/// Compact 32-byte 2D textured/colored quad vertex for the lightweight UI Overlay RenderPass
+/// (0 storage buffers — samples `R8Unorm` glyph atlas or its solid-white `(0..2, 0..2)` pixel!).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, Pod, Zeroable)]
 pub struct UiQuadVertex {
     pub pos_ndc: [f32; 2],
+    pub uv: [f32; 2],
     pub color: [f32; 4],
 }
 
@@ -159,6 +162,7 @@ fn layout_node_recursive<F>(
         text: node.text.clone(),
         text_color: node.text_color,
         font_scale: (node.font_scale * scale).max(1.0),
+        font_style: node.font_style,
         value: node.value.clamp(0.0, 1.0),
         fill_color: node.fill_color,
         padding: [
@@ -204,13 +208,16 @@ fn rgba8_to_f32(c: [u8; 4]) -> [f32; 4] {
     ]
 }
 
-fn push_quad(
+#[allow(clippy::too_many_arguments)]
+fn push_textured_quad(
     verts: &mut Vec<UiQuadVertex>,
     indices: &mut Vec<u32>,
     x: f32,
     y: f32,
     w: f32,
     h: f32,
+    uv_min: [f32; 2],
+    uv_max: [f32; 2],
     vw: f32,
     vh: f32,
     color: [f32; 4],
@@ -226,30 +233,54 @@ fn push_quad(
     let base = verts.len() as u32;
     verts.push(UiQuadVertex {
         pos_ndc: [x0, y0],
+        uv: [uv_min[0], uv_min[1]],
         color,
     });
     verts.push(UiQuadVertex {
         pos_ndc: [x1, y0],
+        uv: [uv_max[0], uv_min[1]],
         color,
     });
     verts.push(UiQuadVertex {
         pos_ndc: [x1, y1],
+        uv: [uv_max[0], uv_max[1]],
         color,
     });
     verts.push(UiQuadVertex {
         pos_ndc: [x0, y1],
+        uv: [uv_min[0], uv_max[1]],
         color,
     });
     indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
 }
 
-fn push_text_quads(
+#[allow(clippy::too_many_arguments)]
+fn push_solid_quad(
+    verts: &mut Vec<UiQuadVertex>,
+    indices: &mut Vec<u32>,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+    white_uv: [f32; 2],
+    vw: f32,
+    vh: f32,
+    color: [f32; 4],
+) {
+    push_textured_quad(
+        verts, indices, x, y, w, h, white_uv, white_uv, vw, vh, color,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_legacy_5x7_text_quads(
     verts: &mut Vec<UiQuadVertex>,
     indices: &mut Vec<u32>,
     text: &str,
     origin_x: f32,
     origin_y: f32,
     scale: f32,
+    white_uv: [f32; 2],
     vw: f32,
     vh: f32,
     color: [f32; 4],
@@ -258,7 +289,6 @@ fn push_text_quads(
         return;
     }
     let px = scale.round().max(1.0);
-    // Subtle crisp 1px pixel drop shadow for readability over bright splats
     let shadow = [0.05, 0.05, 0.08, (color[3] * 0.85).min(1.0)];
     for (line_idx, line) in text.lines().enumerate() {
         let base_y = origin_y + line_idx as f32 * (GLYPH_H as f32 + 2.0) * px;
@@ -273,8 +303,8 @@ fn push_text_quads(
                     if (mask & (1 << (GLYPH_W - 1 - c))) != 0 {
                         let gx = base_x + c as f32 * px;
                         let gy = base_y + r as f32 * px;
-                        push_quad(verts, indices, gx + px, gy + px, px, px, vw, vh, shadow);
-                        push_quad(verts, indices, gx, gy, px, px, vw, vh, color);
+                        push_solid_quad(verts, indices, gx + px, gy + px, px, px, white_uv, vw, vh, shadow);
+                        push_solid_quad(verts, indices, gx, gy, px, px, white_uv, vw, vh, color);
                     }
                 }
             }
@@ -282,13 +312,84 @@ fn push_text_quads(
     }
 }
 
-/// Build NDC 2D quad vertex & index buffers for a list of laid-out UI nodes.
-pub fn build_ui_quad_batch(
+#[allow(clippy::too_many_arguments)]
+fn push_truetype_text_quads(
+    atlas: &mut UiGlyphAtlas,
+    verts: &mut Vec<UiQuadVertex>,
+    indices: &mut Vec<u32>,
+    text: &str,
+    origin_x: f32,
+    origin_y: f32,
+    font_scale: f32,
+    crisp: bool,
+    vw: f32,
+    vh: f32,
+    color: [f32; 4],
+) {
+    if text.is_empty() || color[3] <= 0.001 {
+        return;
+    }
+    let px_size = UiGlyphAtlas::font_scale_to_px(font_scale);
+    let (ascent, line_h) = atlas.line_metrics(px_size);
+    let shadow_off = (px_size * 0.08).round().max(1.0);
+    let shadow = [0.04, 0.04, 0.07, (color[3] * 0.82).min(1.0)];
+
+    for (line_idx, line) in text.lines().enumerate() {
+        let baseline_y = (origin_y + ascent + line_idx as f32 * line_h).round();
+        let mut pen_x = origin_x;
+        let mut prev_ch: Option<char> = None;
+        for ch in line.chars() {
+            if let Some(prev) = prev_ch {
+                pen_x += atlas.kern_px(prev, ch, px_size);
+            }
+            if let Some(g) = atlas.get_or_rasterize(ch, px_size, crisp) {
+                if g.size_px[0] > 0.0 && g.size_px[1] > 0.0 {
+                    let gx = (pen_x + g.offset_px[0]).round();
+                    let gy = (baseline_y + g.offset_px[1]).round();
+                    // Drop shadow quad
+                    push_textured_quad(
+                        verts,
+                        indices,
+                        gx + shadow_off,
+                        gy + shadow_off,
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv_min,
+                        g.uv_max,
+                        vw,
+                        vh,
+                        shadow,
+                    );
+                    // Foreground glyph quad
+                    push_textured_quad(
+                        verts,
+                        indices,
+                        gx,
+                        gy,
+                        g.size_px[0],
+                        g.size_px[1],
+                        g.uv_min,
+                        g.uv_max,
+                        vw,
+                        vh,
+                        color,
+                    );
+                }
+                pen_x += g.advance_px;
+            }
+            prev_ch = Some(ch);
+        }
+    }
+}
+
+/// Build NDC 2D quad vertex & index buffers using a caller-owned `UiGlyphAtlas`.
+pub fn build_ui_quad_batch_with_atlas(
     nodes: &[ComputedUiNode],
     viewport_w: u32,
     viewport_h: u32,
     hovered_id: Option<&str>,
     pressed_id: Option<&str>,
+    atlas: &mut UiGlyphAtlas,
 ) -> (Vec<UiQuadVertex>, Vec<u32>) {
     let mut verts = Vec::new();
     let mut indices = Vec::new();
@@ -297,6 +398,23 @@ pub fn build_ui_quad_batch(
     if vw <= 0.0 || vh <= 0.0 {
         return (verts, indices);
     }
+
+    // Pre-warm all glyphs before emitting solid/textured quads so any atlas growth
+    // happens before `white_uv` and glyph UVs are baked into the vertex buffer!
+    for node in nodes {
+        if !node.text.is_empty()
+            && node.font_style != UiFontStyle::Legacy5x7
+            && atlas.has_truetype_font()
+        {
+            let px_size = UiGlyphAtlas::font_scale_to_px(node.font_scale);
+            let crisp = node.font_style == UiFontStyle::CrispPixel;
+            for ch in node.text.chars() {
+                let _ = atlas.get_or_rasterize(ch, px_size, crisp);
+            }
+        }
+    }
+
+    let white_uv = atlas.white_uv();
 
     for node in nodes {
         let r = node.rect;
@@ -316,7 +434,7 @@ pub fn build_ui_quad_batch(
                 bg[2] = (bg[2] * 1.25 + 0.06).clamp(0.0, 1.0);
             }
         }
-        push_quad(&mut verts, &mut indices, r.x, r.y, r.w, r.h, vw, vh, bg);
+        push_solid_quad(&mut verts, &mut indices, r.x, r.y, r.w, r.h, white_uv, vw, vh, bg);
 
         // 2. ProgressBar inner fill bar
         if node.kind == UiNodeKind::ProgressBar {
@@ -325,13 +443,14 @@ pub fn build_ui_quad_batch(
             let inner_y = r.y + bw + 1.0;
             let inner_w = ((r.w - (bw + 1.0) * 2.0).max(0.0)) * node.value.clamp(0.0, 1.0);
             let inner_h = (r.h - (bw + 1.0) * 2.0).max(0.0);
-            push_quad(
+            push_solid_quad(
                 &mut verts,
                 &mut indices,
                 inner_x,
                 inner_y,
                 inner_w,
                 inner_h,
+                white_uv,
                 vw,
                 vh,
                 rgba8_to_f32(node.fill_color),
@@ -342,36 +461,40 @@ pub fn build_ui_quad_batch(
         if node.border_width > 0.0 && node.border_color[3] > 0 {
             let bw = node.border_width;
             let bc = rgba8_to_f32(node.border_color);
-            push_quad(&mut verts, &mut indices, r.x, r.y, r.w, bw, vw, vh, bc);
-            push_quad(
+            push_solid_quad(&mut verts, &mut indices, r.x, r.y, r.w, bw, white_uv, vw, vh, bc);
+            push_solid_quad(
                 &mut verts,
                 &mut indices,
                 r.x,
                 r.y + r.h - bw,
                 r.w,
                 bw,
+                white_uv,
                 vw,
                 vh,
                 bc,
             );
-            push_quad(&mut verts, &mut indices, r.x, r.y, bw, r.h, vw, vh, bc);
-            push_quad(
+            push_solid_quad(&mut verts, &mut indices, r.x, r.y, bw, r.h, white_uv, vw, vh, bc);
+            push_solid_quad(
                 &mut verts,
                 &mut indices,
                 r.x + r.w - bw,
                 r.y,
                 bw,
                 r.h,
+                white_uv,
                 vw,
                 vh,
                 bc,
             );
         }
 
-        // 4. Pixel bitmap text
+        // 4. Text (Smiley Sans TrueType atlas by default, or CrispPixel / Legacy5x7)
         if !node.text.is_empty() {
             let tc = rgba8_to_f32(node.text_color);
-            let measured = crate::font::measure_text_px(&node.text, node.font_scale);
+            let use_truetype =
+                node.font_style != UiFontStyle::Legacy5x7 && atlas.has_truetype_font();
+            let measured = atlas.measure_text(&node.text, node.font_scale, node.font_style);
             let (tx, ty) = match node.kind {
                 UiNodeKind::Button | UiNodeKind::WorldAnchor | UiNodeKind::ProgressBar => (
                     (r.x + (r.w - measured[0]) * 0.5).round(),
@@ -382,19 +505,59 @@ pub fn build_ui_quad_batch(
                     (r.y + node.padding[1]).round(),
                 ),
             };
-            push_text_quads(
-                &mut verts,
-                &mut indices,
-                &node.text,
-                tx,
-                ty,
-                node.font_scale,
-                vw,
-                vh,
-                tc,
-            );
+            if use_truetype {
+                push_truetype_text_quads(
+                    atlas,
+                    &mut verts,
+                    &mut indices,
+                    &node.text,
+                    tx,
+                    ty,
+                    node.font_scale,
+                    node.font_style == UiFontStyle::CrispPixel,
+                    vw,
+                    vh,
+                    tc,
+                );
+            } else {
+                push_legacy_5x7_text_quads(
+                    &mut verts,
+                    &mut indices,
+                    &node.text,
+                    tx,
+                    ty,
+                    node.font_scale,
+                    white_uv,
+                    vw,
+                    vh,
+                    tc,
+                );
+            }
         }
     }
 
     (verts, indices)
+}
+
+/// Build NDC 2D quad vertex & index buffers using the unified default `Smiley Sans` glyph atlas.
+pub fn build_ui_quad_batch(
+    nodes: &[ComputedUiNode],
+    viewport_w: u32,
+    viewport_h: u32,
+    hovered_id: Option<&str>,
+    pressed_id: Option<&str>,
+) -> (Vec<UiQuadVertex>, Vec<u32>) {
+    if let Ok(mut atlas) = default_ui_atlas().lock() {
+        build_ui_quad_batch_with_atlas(nodes, viewport_w, viewport_h, hovered_id, pressed_id, &mut atlas)
+    } else {
+        let mut fallback = UiGlyphAtlas::new_empty();
+        build_ui_quad_batch_with_atlas(
+            nodes,
+            viewport_w,
+            viewport_h,
+            hovered_id,
+            pressed_id,
+            &mut fallback,
+        )
+    }
 }

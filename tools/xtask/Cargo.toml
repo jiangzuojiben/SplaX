@@ -1,0 +1,12 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+description = "SplaX engine maintainer build & Export Templates SDK distribution orchestrator"
+
+[dependencies]
+clap.workspace = true
+engine-vfs.workspace = true
+engine-script.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,4 +1,4 @@
-//! CodeClaw Smolder-inspired Volumetric Asset Format, Sparse Brick Compiler,
+//! SplaX Smolder-inspired Volumetric Asset Format, Sparse Brick Compiler,
 //! Procedural Volume Baker, and CPU Ray/Density Query Engine.
 
 pub mod baker;

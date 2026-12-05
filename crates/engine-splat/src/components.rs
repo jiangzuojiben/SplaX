@@ -111,7 +111,7 @@ impl ShadingModel {
     }
 }
 
-/// Per-material palette quantization policy inside `StylizedHdrToPixel` / `Hd2dPbr`.
+/// Per-material palette quantization policy inside `StylizedHdrToPixel`.
 #[repr(u8)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]

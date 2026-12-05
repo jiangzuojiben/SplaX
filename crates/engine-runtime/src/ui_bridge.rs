@@ -160,7 +160,7 @@ pub fn build_world_ui_overlay_batch(
     }
 }
 
-/// Inspect all `UiCanvasComp` trees in `world` (used by `claw ui inspect` and `engine.ui_inspect`).
+/// Inspect all `UiCanvasComp` trees in `world` (used by `splax ui inspect` and `engine.ui_inspect`).
 pub fn inspect_world_ui(world: &GameWorld, entity_filter: Option<EntityId>) -> serde_json::Value {
     let mut canvases = Vec::new();
     for &id in world.entity_ids() {
@@ -192,7 +192,7 @@ pub fn inspect_world_ui(world: &GameWorld, entity_filter: Option<EntityId>) -> s
     })
 }
 
-/// Programmatically trigger a click on a named UI node (used by `claw ui click <node_id>`).
+/// Programmatically trigger a click on a named UI node (used by `splax ui click <node_id>`).
 pub fn find_clickable_ui_node(world: &GameWorld, node_id: &str) -> Result<UiClickEvent, String> {
     for &id in world.entity_ids() {
         if !world.is_effective_active(id) {
@@ -220,7 +220,7 @@ pub fn find_clickable_ui_node(world: &GameWorld, node_id: &str) -> Result<UiClic
     Err(format!("UI node '{node_id}' not found on any active UiCanvasComp"))
 }
 
-/// Programmatically update the text of a named UI node (used by `claw ui set-text`).
+/// Programmatically update the text of a named UI node (used by `splax ui set-text`).
 pub fn set_world_ui_text(world: &mut GameWorld, node_id: &str, text: &str) -> Result<EntityId, String> {
     let ids: Vec<EntityId> = world.entity_ids().to_vec();
     for id in ids {
@@ -236,6 +236,3 @@ pub fn set_world_ui_text(world: &mut GameWorld, node_id: &str, text: &str) -> Re
     }
     Err(format!("UI node '{node_id}' not found on any UiCanvasComp"))
 }
-
-#[allow(dead_code)]
-fn _keep_mat4_import(_: Mat4) {}

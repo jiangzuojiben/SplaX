@@ -1,0 +1,293 @@
+@echo off
+setlocal EnableExtensions EnableDelayedExpansion
+chcp 65001 >nul
+
+REM Always anchor working directory to repository root so `scripts/` and `scenes/` resolve cleanly
+set "ROOT_DIR=%~dp0"
+if "%ROOT_DIR:~-1%"=="\" set "ROOT_DIR=%ROOT_DIR:~0,-1%"
+cd /d "%ROOT_DIR%"
+
+REM Locate Cargo binary
+set "CARGO_BIN=cargo"
+where cargo >nul 2>&1
+if errorlevel 1 (
+    if exist "%USERPROFILE%\.cargo\bin\cargo.exe" (
+        set "CARGO_BIN=%USERPROFILE%\.cargo\bin\cargo.exe"
+    ) else (
+        echo [Error] cargo not found in PATH or "%USERPROFILE%\.cargo\bin\cargo.exe".
+        pause
+        exit /b 1
+    )
+)
+
+set "PROFILE=release"
+set "FORCE_BUILD=0"
+set "OFFLINE_FLAG=--offline"
+
+if "%~1"=="" goto :menu
+
+set "ACTION=%~1"
+shift
+
+if /i "%ACTION%"=="help" goto :usage
+if /i "%ACTION%"=="-h" goto :usage
+if /i "%ACTION%"=="--help" goto :usage
+if /i "%ACTION%"=="build" goto :cmd_build
+if /i "%ACTION%"=="test" goto :cmd_test
+if /i "%ACTION%"=="studio" goto :cmd_studio
+if /i "%ACTION%"=="player" goto :cmd_player
+if /i "%ACTION%"=="cli" goto :cmd_cli
+
+echo [Error] Unknown command: "%ACTION%"
+echo.
+goto :usage
+
+:menu
+echo ============================================================
+echo   SplaX Engine - Unified Build ^& Launch Tool
+echo   Workspace: %ROOT_DIR%
+echo ============================================================
+echo   [1] Launch Studio (Release, auto-build if missing)
+echo   [2] Launch Studio + Living World Showcase (scenes\living_world.ron)
+echo   [3] Launch Player + Living World Showcase (Play Mode)
+echo   [4] Build Workspace (Release)
+echo   [5] Build Workspace (Debug)
+echo   [6] Run Workspace Tests (single-threaded GPU safe)
+echo   [0] Exit
+echo ============================================================
+set "CHOICE="
+set /p "CHOICE=Select an option [1-6, 0]: "
+
+if "%CHOICE%"=="1" (
+    set "SCENE_ARG="
+    goto :launch_studio
+)
+if "%CHOICE%"=="2" (
+    set "SCENE_ARG=scenes\living_world.ron"
+    goto :launch_studio
+)
+if "%CHOICE%"=="3" (
+    set "SCENE_ARG=scenes\living_world.ron"
+    goto :launch_player
+)
+if "%CHOICE%"=="4" (
+    set "PROFILE=release"
+    call :do_build_workspace
+    pause
+    exit /b %ERRORLEVEL%
+)
+if "%CHOICE%"=="5" (
+    set "PROFILE=debug"
+    call :do_build_workspace
+    pause
+    exit /b %ERRORLEVEL%
+)
+if "%CHOICE%"=="6" (
+    echo [Test] Running full workspace test suite...
+    "%CARGO_BIN%" test --workspace %OFFLINE_FLAG% -- --test-threads=1
+    pause
+    exit /b %ERRORLEVEL%
+)
+if "%CHOICE%"=="0" exit /b 0
+
+echo [Warn] Invalid choice: "%CHOICE%"
+pause
+goto :menu
+
+:cmd_build
+set "BUILD_PKG="
+:parse_build_args
+if "%~1"=="" goto :run_cmd_build
+if /i "%~1"=="debug" (
+    set "PROFILE=debug"
+) else if /i "%~1"=="--debug" (
+    set "PROFILE=debug"
+) else if /i "%~1"=="release" (
+    set "PROFILE=release"
+) else if /i "%~1"=="--release" (
+    set "PROFILE=release"
+) else if /i "%~1"=="--online" (
+    set "OFFLINE_FLAG="
+) else (
+    set "BUILD_PKG=%BUILD_PKG% -p %~1"
+)
+shift
+goto :parse_build_args
+
+:run_cmd_build
+if "%BUILD_PKG%"=="" (
+    call :do_build_workspace
+) else (
+    call :do_build_packages "%BUILD_PKG%"
+)
+exit /b %ERRORLEVEL%
+
+:cmd_test
+set "TEST_ARGS="
+:collect_test_args
+if "%~1"=="" goto :run_cmd_test
+set "TEST_ARGS=%TEST_ARGS% %1"
+shift
+goto :collect_test_args
+
+:run_cmd_test
+if "%TEST_ARGS%"=="" (
+    echo [Test] Running full workspace tests...
+    "%CARGO_BIN%" test --workspace %OFFLINE_FLAG% -- --test-threads=1
+) else (
+    echo [Test] Running: cargo test %TEST_ARGS%
+    "%CARGO_BIN%" test %OFFLINE_FLAG% %TEST_ARGS%
+)
+exit /b %ERRORLEVEL%
+
+:cmd_studio
+set "SCENE_ARG="
+:parse_studio_args
+if "%~1"=="" goto :launch_studio
+if /i "%~1"=="--debug" (
+    set "PROFILE=debug"
+) else if /i "%~1"=="--release" (
+    set "PROFILE=release"
+) else if /i "%~1"=="--build" (
+    set "FORCE_BUILD=1"
+) else if /i "%~1"=="--online" (
+    set "OFFLINE_FLAG="
+) else (
+    set "SCENE_ARG=%~1"
+)
+shift
+goto :parse_studio_args
+
+:launch_studio
+set "EXE_PATH=%ROOT_DIR%\target\%PROFILE%\splax-studio.exe"
+if "%FORCE_BUILD%"=="1" (
+    call :do_build_single splax-studio
+    if errorlevel 1 exit /b %ERRORLEVEL%
+) else if not exist "%EXE_PATH%" (
+    echo [Info] "%EXE_PATH%" not found; building splax-studio ^(%PROFILE%^)...
+    call :do_build_single splax-studio
+    if errorlevel 1 exit /b %ERRORLEVEL%
+)
+echo [Launch] Studio (%PROFILE%) from "%ROOT_DIR%"
+if "%SCENE_ARG%"=="" (
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%"
+) else (
+    echo [Scene]  %SCENE_ARG%
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%" "%SCENE_ARG%"
+)
+exit /b 0
+
+:cmd_player
+set "SCENE_ARG="
+:parse_player_args
+if "%~1"=="" goto :launch_player_check
+if /i "%~1"=="--debug" (
+    set "PROFILE=debug"
+) else if /i "%~1"=="--release" (
+    set "PROFILE=release"
+) else if /i "%~1"=="--build" (
+    set "FORCE_BUILD=1"
+) else if /i "%~1"=="--online" (
+    set "OFFLINE_FLAG="
+) else (
+    set "SCENE_ARG=%~1"
+)
+shift
+goto :parse_player_args
+
+:launch_player_check
+if "%SCENE_ARG%"=="" set "SCENE_ARG=scenes\living_world.ron"
+
+:launch_player
+set "EXE_PATH=%ROOT_DIR%\target\%PROFILE%\splax-player.exe"
+if "%FORCE_BUILD%"=="1" (
+    call :do_build_single splax-player
+    if errorlevel 1 exit /b %ERRORLEVEL%
+) else if not exist "%EXE_PATH%" (
+    echo [Info] "%EXE_PATH%" not found; building splax-player ^(%PROFILE%^)...
+    call :do_build_single splax-player
+    if errorlevel 1 exit /b %ERRORLEVEL%
+)
+echo [Launch] Player (%PROFILE%) from "%ROOT_DIR%"
+if "%SCENE_ARG%"=="" (
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%"
+) else (
+    echo [Scene]  %SCENE_ARG%
+    start "" /D "%ROOT_DIR%" "%EXE_PATH%" "%SCENE_ARG%"
+)
+exit /b 0
+
+:cmd_cli
+set "EXE_PATH=%ROOT_DIR%\target\%PROFILE%\splax.exe"
+if not exist "%EXE_PATH%" (
+    echo [Info] "%EXE_PATH%" not found; building splax ^(%PROFILE%^)...
+    call :do_build_single splax
+    if errorlevel 1 exit /b %ERRORLEVEL%
+)
+set "CLI_ARGS="
+:collect_cli_args
+if "%~1"=="" goto :run_cli
+set "CLI_ARGS=%CLI_ARGS% %1"
+shift
+goto :collect_cli_args
+
+:run_cli
+"%EXE_PATH%" %CLI_ARGS%
+exit /b %ERRORLEVEL%
+
+:do_build_workspace
+if /i "%PROFILE%"=="release" (
+    echo [Build] cargo build --release --workspace %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --release --workspace %OFFLINE_FLAG%
+) else (
+    echo [Build] cargo build --workspace %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --workspace %OFFLINE_FLAG%
+)
+exit /b %ERRORLEVEL%
+
+:do_build_single
+set "PKG_NAME=%~1"
+if /i "%PROFILE%"=="release" (
+    echo [Build] cargo build --release -p %PKG_NAME% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --release -p %PKG_NAME% %OFFLINE_FLAG%
+) else (
+    echo [Build] cargo build -p %PKG_NAME% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build -p %PKG_NAME% %OFFLINE_FLAG%
+)
+exit /b %ERRORLEVEL%
+
+:do_build_packages
+set "PKG_FLAGS=%~1"
+if /i "%PROFILE%"=="release" (
+    echo [Build] cargo build --release %PKG_FLAGS% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build --release %PKG_FLAGS% %OFFLINE_FLAG%
+) else (
+    echo [Build] cargo build %PKG_FLAGS% %OFFLINE_FLAG%
+    "%CARGO_BIN%" build %PKG_FLAGS% %OFFLINE_FLAG%
+)
+exit /b %ERRORLEVEL%
+
+:usage
+echo Usage: splax.bat [command] [options]
+echo.
+echo Commands:
+echo   (no args)                   Open interactive build ^& launch menu
+echo   studio [scene.ron] [opts]   Launch splax-studio.exe (auto-builds if missing)
+echo   player [scene.ron] [opts]   Launch splax-player.exe (default: scenes\living_world.ron)
+echo   cli ^<args...^>               Run splax.exe with workspace root as CWD
+echo   build [release^|debug] [pkg] Build workspace or specific crate(s)
+echo   test [args...]              Run workspace tests (default: -- --test-threads=1)
+echo   help                        Show this help message
+echo.
+echo Options for studio / player:
+echo   --build                     Force rebuild before launching
+echo   --debug                     Use debug profile instead of release
+echo   --online                    Allow cargo network access (default is --offline)
+echo.
+echo Examples:
+echo   splax.bat studio
+echo   splax.bat studio scenes\living_world.ron --build
+echo   splax.bat player scenes\living_world.ron
+echo   splax.bat cli pcg biomes
+echo   splax.bat build release
+exit /b 0

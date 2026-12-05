@@ -1,4 +1,4 @@
-//! `engine-input` — Headless L1 Enhanced Input System for CodeClaw.
+//! `engine-input` — Headless L1 Enhanced Input System for SplaX.
 //!
 //! Combines Unreal Engine Enhanced Input (Actions, Mapping Context priority stack with
 //! consumption, Modifier pipeline, 5-state Trigger state machine, ChordedAction, Combo)
@@ -14,6 +14,7 @@ pub mod engine;
 pub mod keys;
 pub mod modifier;
 pub mod replay;
+pub mod touch;
 pub mod trigger;
 pub mod value;
 
@@ -34,6 +35,7 @@ pub use engine::{
 pub use keys::{DeviceKind, GamepadButton, GamepadGlyphStyle, InputKey, KeyCode};
 pub use modifier::{DeadZoneKind, InputModifier, ModifierRuntimeState, SwizzleOrder, apply_modifiers};
 pub use replay::{InputReplayFrame, InputReplayTrack, REPLAY_SCHEMA_VERSION, ReplayController};
+pub use touch::{TouchInputState, TouchPhase, TouchPoint, VirtualStickConfig};
 pub use trigger::{
     ComboStep, InputTrigger, ResolvedActionBrief, TriggerEvalResult, TriggerEvent,
     TriggerRuntimeState,
@@ -463,5 +465,28 @@ mod tests {
         );
         let errs = bad.validate();
         assert!(errs.iter().any(|e| e.contains("Cyclic")));
+    }
+
+    #[test]
+    fn touch_virtual_stick_deadzone_look_and_buttons_feed_raw_state() {
+        let mut touch = TouchInputState::default();
+        let mut raw = RawDeviceState::default();
+
+        // Start left stick touch at (0.2, 0.7) and drag right beyond deadzone
+        touch.on_touch(1, TouchPhase::Started, 0.2, 0.7);
+        touch.on_touch(1, TouchPhase::Moved, 0.34, 0.7);
+        // Right-half drag drives look_delta
+        touch.on_touch(2, TouchPhase::Started, 0.75, 0.5);
+        touch.on_touch(2, TouchPhase::Moved, 0.85, 0.5);
+        touch.set_virtual_button(GamepadButton::South, true);
+
+        touch.apply_to_raw_state(&mut raw);
+        assert!(raw.gamepads[0].connected);
+        assert!(raw.gamepads[0].left_stick[0] > 0.8);
+        assert!(raw.gamepads[0].right_stick[0] > 0.1);
+        assert!(raw.gamepads[0].buttons.contains(&GamepadButton::South));
+
+        touch.on_touch(1, TouchPhase::Ended, 0.34, 0.7);
+        assert_eq!(touch.move_axis, [0.0, 0.0]);
     }
 }

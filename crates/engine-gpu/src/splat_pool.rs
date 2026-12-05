@@ -767,3 +767,218 @@ fn allocate_buffers(
     });
     (rest, live, inst_ids, proj, keys, vals)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::context::GpuContext;
+    use engine_splat::types::{AnimMode, FootprintShape};
+    use glam::Vec3;
+
+    fn make_test_splat(pos: Vec3, rgb: [u8; 3]) -> SplatGpu {
+        SplatGpu::new(
+            pos,
+            0.95,
+            [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+            rgb,
+            0,
+            1,
+            FootprintShape::HardDisc,
+            0,
+            Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        )
+    }
+
+    fn readback_splats(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        src: &wgpu::Buffer,
+        count: usize,
+    ) -> Vec<SplatGpu> {
+        let byte_len = (count * std::mem::size_of::<SplatGpu>()) as u64;
+        let staging = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("test_splat_readback"),
+            size: byte_len.max(64),
+            usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let mut enc = device.create_command_encoder(&Default::default());
+        enc.copy_buffer_to_buffer(src, 0, &staging, 0, byte_len);
+        queue.submit(Some(enc.finish()));
+
+        let slice = staging.slice(..byte_len);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        device.poll(wgpu::Maintain::Wait);
+        let mapped = slice.get_mapped_range();
+        let out: Vec<SplatGpu> = bytemuck::cast_slice(&mapped).to_vec();
+        drop(mapped);
+        staging.unmap();
+        out
+    }
+
+    #[test]
+    fn gpu_splat_pool_upload_growth_and_generation_bump() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        assert_eq!(pool.capacity_padded, POOL_BLOCK_ALIGN);
+        let gen0 = pool.generation;
+
+        // Upload within existing 256 capacity -> no reallocation, generation stays stable
+        let small: Vec<SplatGpu> = (0..32)
+            .map(|i| make_test_splat(Vec3::new(i as f32 * 0.1, 0.5, 0.0), [200, 100, 80]))
+            .collect();
+        let handle_small = pool.upload_rest(&gpu.device, &gpu.queue, &small);
+        assert_eq!(handle_small.count, 32);
+        assert_eq!(pool.splat_count, 32);
+        assert_eq!(pool.base_splat_count, 32);
+        assert_eq!(pool.splat_upload_count(), 1);
+        assert_eq!(pool.generation, gen0);
+
+        // Upload exceeding capacity (300 > 256) -> capacity grows to 512 and generation bumps
+        let large: Vec<SplatGpu> = (0..300)
+            .map(|i| make_test_splat(Vec3::new(i as f32 * 0.05, 1.25, -0.5), [80, 180, 255]))
+            .collect();
+        let handle_large = pool.upload_rest(&gpu.device, &gpu.queue, &large);
+        assert_eq!(handle_large.count, 300);
+        assert_eq!(pool.splat_count, 300);
+        assert_eq!(pool.capacity_padded, 512);
+        assert_eq!(pool.splat_upload_count(), 2);
+        assert!(
+            pool.generation > gen0,
+            "Capacity growth must bump pool generation"
+        );
+        assert_eq!(handle_large.generation, pool.generation);
+
+        let rb = readback_splats(&gpu.device, &gpu.queue, &pool.rest_splats_buf, 300);
+        assert!((rb[0].pos_density[0] - 0.0).abs() < 1e-5);
+        assert!((rb[299].pos_density[0] - 299.0 * 0.05).abs() < 1e-4);
+        assert!((rb[299].pos_density[1] - 1.25).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gpu_splat_pool_live_overlay_append_grow_and_clear() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 200);
+        let base: Vec<SplatGpu> = (0..200)
+            .map(|i| make_test_splat(Vec3::new(i as f32 * 0.02, 0.2, 0.0), [120, 200, 140]))
+            .collect();
+        pool.upload_rest(&gpu.device, &gpu.queue, &base);
+        let gen_before = pool.generation;
+        assert!(!pool.has_vol_media());
+
+        // Append 100 dynamic overlay splats (200 + 100 = 300 > 256 -> triggers GPU grow & preserves base!)
+        let mut overlay_splats: Vec<SplatGpu> = (0..99)
+            .map(|i| make_test_splat(Vec3::new(10.0 + i as f32 * 0.05, 2.0, 0.0), [255, 180, 60]))
+            .collect();
+        overlay_splats.push(SplatGpu::new_volumetric(
+            Vec3::new(2.0, 3.0, -1.0),
+            2.0,
+            [0.05, 0.0, 0.0, 0.05, 0.0, 0.05],
+            [240, 240, 255],
+            0,
+            7,
+            0,
+            0.0,
+            0.5,
+            0.2,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        ));
+        let overlay_inst_idx = pool.base_instance_count;
+        let overlay_ids = vec![overlay_inst_idx; overlay_splats.len()];
+        let overlay_insts = [GpuInstance::identity_live(999)];
+        let overlay_mats = [MaterialGpu::default()];
+
+        pool.update_live_overlay_with_materials(
+            &gpu.device,
+            &gpu.queue,
+            &overlay_splats,
+            &overlay_ids,
+            &overlay_insts,
+            &overlay_mats,
+        );
+
+        assert_eq!(pool.base_splat_count, 200);
+        assert_eq!(pool.splat_count, 300);
+        assert!(pool.capacity_padded >= 512);
+        assert!(pool.generation > gen_before);
+        assert!(pool.has_vol_media());
+        assert!(pool.vol_media_world_bounds().is_some());
+
+        // Verify base live data [0..200] was preserved across grow AND overlay [200..300] landed intact
+        let rb = readback_splats(&gpu.device, &gpu.queue, &pool.live_splats_buf, 300);
+        assert!((rb[10].pos_density[0] - 0.2).abs() < 1e-4);
+        assert!((rb[200].pos_density[0] - 10.0).abs() < 1e-4);
+        assert!(rb[299].is_volumetric_media());
+
+        // Clear overlay tail -> counts & volumetric flags cleanly restore to base state
+        pool.clear_live_overlay();
+        assert_eq!(pool.splat_count, 200);
+        assert_eq!(pool.instance_count, pool.base_instance_count);
+        assert_eq!(pool.material_count, pool.base_material_count);
+        assert!(!pool.has_vol_media());
+    }
+
+    #[test]
+    fn gpu_splat_pool_rest_live_snapshot_rollback_parity() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 32);
+        let rest_splats: Vec<SplatGpu> = (0..16)
+            .map(|i| make_test_splat(Vec3::new(i as f32, 1.0, -2.0), [90, 140, 230]))
+            .collect();
+        pool.upload_rest(&gpu.device, &gpu.queue, &rest_splats);
+        let gen_edit = pool.generation;
+
+        // Toggle into Play (live) mode -> bumps generation
+        pool.set_use_live(true);
+        assert!(pool.use_live);
+        assert!(pool.generation > gen_edit);
+        let gen_play = pool.generation;
+
+        // Mutate live_splats_buf directly without altering rest_splats_buf
+        let mutated: Vec<SplatGpu> = (0..16)
+            .map(|i| make_test_splat(Vec3::new(i as f32 + 50.0, 9.5, 4.0), [255, 60, 60]))
+            .collect();
+        assert!(pool.write_live_splats_slice(&gpu.queue, 0, &mutated));
+
+        let live_after_mut = readback_splats(&gpu.device, &gpu.queue, &pool.live_splats_buf, 16);
+        let rest_after_mut = readback_splats(&gpu.device, &gpu.queue, &pool.rest_splats_buf, 16);
+        assert!((live_after_mut[0].pos_density[0] - 50.0).abs() < 1e-4);
+        assert!((rest_after_mut[0].pos_density[0] - 0.0).abs() < 1e-4);
+
+        // Zero-stall GPU copy_rest_to_live restores live_splats_buf bit-for-bit to rest_splats_buf
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut enc);
+        gpu.queue.submit(Some(enc.finish()));
+
+        let live_after_reset = readback_splats(&gpu.device, &gpu.queue, &pool.live_splats_buf, 16);
+        assert_eq!(
+            bytemuck::cast_slice::<SplatGpu, u8>(&live_after_reset),
+            bytemuck::cast_slice::<SplatGpu, u8>(&rest_after_mut),
+            "copy_rest_to_live must restore live_splats_buf with bit-exact parity"
+        );
+
+        // Toggle back to Edit (rest) mode -> bumps generation again
+        pool.set_use_live(false);
+        assert!(!pool.use_live);
+        assert!(pool.generation > gen_play);
+    }
+}

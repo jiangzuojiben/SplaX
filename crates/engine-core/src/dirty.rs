@@ -122,3 +122,81 @@ impl DirtySet {
         self.physics_dirty = false;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_set_empty_insert_merge_contains_and_clear() {
+        let mut a = DirtySet::default();
+        assert!(a.is_empty());
+        assert!(!a.needs_asset_sync());
+        assert!(!a.needs_instance_sync());
+        assert!(!a.needs_material_sync());
+
+        // Instance mark sets TRANSFORMS | SYNC_INSTANCES without asset rebuild
+        a.mark_instance(10);
+        assert!(!a.is_empty());
+        assert!(a.dirty_instances.contains(&10));
+        assert!(a.flags.contains(DirtyFlags::SYNC_INSTANCES | DirtyFlags::TRANSFORMS));
+        assert!(a.needs_instance_sync());
+        assert!(!a.needs_asset_sync());
+        assert!(!a.needs_material_sync());
+
+        // Material mark sets MATERIALS | SYNC_INSTANCES
+        let mut b = DirtySet::default();
+        b.mark_material(20);
+        assert!(b.dirty_materials.contains(&20));
+        assert!(b.needs_material_sync());
+        assert!(b.needs_instance_sync());
+        assert!(!b.needs_asset_sync());
+
+        // Asset mark triggers full_asset_rebuild + physics_dirty + REBAKE_SDF/UPLOAD_WORLD/REBUILD_MPM
+        let mut c = DirtySet::default();
+        c.mark_asset(30);
+        assert!(c.dirty_assets.contains(&30));
+        assert!(c.full_asset_rebuild);
+        assert!(c.physics_dirty);
+        assert!(c.needs_asset_sync());
+
+        // Merge combines flags, per-entity sets, and boolean triggers
+        a.merge(&b);
+        a.merge(&c);
+        assert!(a.dirty_instances.contains(&10));
+        assert!(a.dirty_materials.contains(&20));
+        assert!(a.dirty_assets.contains(&30));
+        assert!(a.full_asset_rebuild);
+        assert!(a.physics_dirty);
+        assert!(a.needs_asset_sync());
+        assert!(a.needs_instance_sync());
+        assert!(a.needs_material_sync());
+        assert!(a.flags.contains(DirtyFlags::MATERIALS | DirtyFlags::REBAKE_SDF));
+
+        // from_flags derives full_asset_rebuild & physics_dirty accurately
+        let from_upload = DirtySet::from_flags(DirtyFlags::UPLOAD_WORLD);
+        assert!(from_upload.full_asset_rebuild);
+        assert!(!from_upload.physics_dirty);
+        assert!(from_upload.needs_asset_sync());
+
+        let from_mpm = DirtySet::from_flags(DirtyFlags::REBUILD_MPM);
+        assert!(!from_mpm.full_asset_rebuild);
+        assert!(from_mpm.physics_dirty);
+        assert!(from_mpm.needs_asset_sync());
+
+        let mut full = DirtySet::default();
+        full.mark_full_rebuild();
+        assert!(full.full_asset_rebuild && full.physics_dirty);
+        assert!(full.dirty_assets.is_empty());
+
+        // Clear resets everything back to empty
+        a.clear();
+        assert!(a.is_empty());
+        assert_eq!(a.flags, DirtyFlags::NONE);
+        assert!(a.dirty_instances.is_empty());
+        assert!(a.dirty_materials.is_empty());
+        assert!(a.dirty_assets.is_empty());
+        assert!(!a.full_asset_rebuild);
+        assert!(!a.physics_dirty);
+    }
+}

@@ -150,12 +150,12 @@ fn vs_main(
     var j1: vec3<f32>;
     if (is_ortho) {
         j0 = vec3<f32>(fx, 0.0, 0.0);
-        j1 = vec3<f32>(0.0, fy, 0.0);
+        j1 = vec3<f32>(0.0, -fy, 0.0);
     } else {
         let inv_z = 1.0 / depth;
         let inv_z2 = inv_z * inv_z;
         j0 = vec3<f32>(fx * inv_z, 0.0, fx * view_pos.x * inv_z2);
-        j1 = vec3<f32>(0.0, fy * inv_z, fy * view_pos.y * inv_z2);
+        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * view_pos.y * inv_z2);
     }
 
     let a = dot(j0, cov_view * j0) + 0.35;

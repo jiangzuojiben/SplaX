@@ -1,15 +1,16 @@
 use crate::types::AudioTransform3D;
+#[cfg(not(target_arch = "wasm32"))]
 use libloading::{Library, Symbol};
 use std::ffi::{CString, c_char};
 use std::path::{Path, PathBuf};
 
-/// Expected C-ABI contract version shared with `native/wwise_capi/codeclaw_wwise_capi.h`.
-pub const CODECLAW_WWISE_ABI_VERSION: u32 = 1;
+/// Expected C-ABI contract version shared with `native/wwise_capi/splax_wwise_capi.h`.
+pub const SPLAX_WWISE_ABI_VERSION: u32 = 1;
 
-/// C-compatible Wwise callback notification polled from `codeclaw_wwise` each frame.
+/// C-compatible Wwise callback notification polled from `splax_wwise` each frame.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default)]
-pub struct CcWwiseCallbackEvent {
+pub struct SplaxWwiseCallbackEvent {
     /// 1 = EndOfEvent, 2 = Marker, 3 = MusicSyncBeat, 4 = MusicSyncBar
     pub kind: u32,
     pub playing_id: u32,
@@ -20,7 +21,7 @@ pub struct CcWwiseCallbackEvent {
 /// C-compatible Spatial Audio Room descriptor (`AK::SpatialAudio::SetRoom`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-pub struct CcWwiseRoomParams {
+pub struct SplaxWwiseRoomParams {
     pub room_id: u64,
     pub aux_bus_id: u32,
     pub reverb_level: f32,
@@ -33,7 +34,7 @@ pub struct CcWwiseRoomParams {
 /// C-compatible Spatial Audio Portal descriptor (`AK::SpatialAudio::SetPortal`).
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
-pub struct CcWwisePortalParams {
+pub struct SplaxWwisePortalParams {
     pub portal_id: u64,
     pub front_room_id: u64,
     pub back_room_id: u64,
@@ -44,6 +45,7 @@ pub struct CcWwisePortalParams {
     pub enabled: u32,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type FnAbiVersion = unsafe extern "C" fn() -> u32;
 type FnInit = unsafe extern "C" fn(
     base_path_utf8: *const c_char,
@@ -92,9 +94,9 @@ type FnSetObstructionOcclusion = unsafe extern "C" fn(
     obstruction: f32,
     occlusion: f32,
 ) -> i32;
-type FnSetRoom = unsafe extern "C" fn(params: *const CcWwiseRoomParams) -> i32;
+type FnSetRoom = unsafe extern "C" fn(params: *const SplaxWwiseRoomParams) -> i32;
 type FnRemoveRoom = unsafe extern "C" fn(room_id: u64) -> i32;
-type FnSetPortal = unsafe extern "C" fn(params: *const CcWwisePortalParams) -> i32;
+type FnSetPortal = unsafe extern "C" fn(params: *const SplaxWwisePortalParams) -> i32;
 type FnRemovePortal = unsafe extern "C" fn(portal_id: u64) -> i32;
 type FnSetGameObjInRoom = unsafe extern "C" fn(game_obj_id: u64, room_id: u64) -> i32;
 type FnSetGeometry = unsafe extern "C" fn(
@@ -106,7 +108,7 @@ type FnSetGeometry = unsafe extern "C" fn(
     transmission_loss: f32,
 ) -> i32;
 type FnPollCallbacks =
-    unsafe extern "C" fn(out_events: *mut CcWwiseCallbackEvent, max_count: u32) -> u32;
+    unsafe extern "C" fn(out_events: *mut SplaxWwiseCallbackEvent, max_count: u32) -> u32;
 
 struct WwiseVTable {
     init: FnInit,
@@ -136,9 +138,10 @@ struct WwiseVTable {
     poll_callbacks: Option<FnPollCallbacks>,
 }
 
-/// Safe Rust wrapper around the dynamically loaded `codeclaw_wwise` C-ABI shared library.
+/// Safe Rust wrapper around the dynamically loaded `splax_wwise` C-ABI shared library.
 pub struct WwiseDynamicBridge {
     /// Kept alive for the full lifetime of `vtable` function pointers; dropped AFTER `term()`.
+    #[cfg(not(target_arch = "wasm32"))]
     _lib: Library,
     vtable: WwiseVTable,
     pub library_path: PathBuf,
@@ -154,21 +157,21 @@ impl WwiseDynamicBridge {
     pub fn default_library_filename() -> &'static str {
         #[cfg(target_os = "windows")]
         {
-            "codeclaw_wwise.dll"
+            "splax_wwise.dll"
         }
         #[cfg(target_os = "macos")]
         {
-            "libcodeclaw_wwise.dylib"
+            "libsplax_wwise.dylib"
         }
         #[cfg(not(any(target_os = "windows", target_os = "macos")))]
         {
-            "libcodeclaw_wwise.so"
+            "libsplax_wwise.so"
         }
     }
 
-    /// Search `CODECLAW_WWISE_BRIDGE_PATH`, executable directory, and current working directory.
+    /// Search `SPLAX_WWISE_BRIDGE_PATH`, executable directory, and current working directory.
     pub fn discover_library_path() -> Option<PathBuf> {
-        if let Ok(explicit) = std::env::var("CODECLAW_WWISE_BRIDGE_PATH") {
+        if let Ok(explicit) = std::env::var("SPLAX_WWISE_BRIDGE_PATH") {
             let p = PathBuf::from(explicit);
             if p.is_file() {
                 return Some(p);
@@ -190,20 +193,27 @@ impl WwiseDynamicBridge {
         None
     }
 
-    /// Dynamically load and validate the `codeclaw_wwise` shared library via `libloading`.
+    /// Dynamically load and validate the `splax_wwise` shared library via `libloading`.
+    #[cfg(target_arch = "wasm32")]
+    pub fn load(_path: &Path) -> Result<Self, String> {
+        Err("Wwise dynamic C-ABI bridge is unavailable on WebAssembly (use Web Audio native mixer)".to_string())
+    }
+
+    /// Dynamically load and validate the `splax_wwise` shared library via `libloading`.
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn load(path: &Path) -> Result<Self, String> {
         let lib = unsafe { Library::new(path) }
             .map_err(|e| format!("Failed to load Wwise bridge '{}': {e}", path.display()))?;
 
         let abi_ver = unsafe {
             let sym: Symbol<FnAbiVersion> = lib
-                .get(b"cc_wwise_abi_version\0")
-                .map_err(|e| format!("Missing symbol cc_wwise_abi_version: {e}"))?;
+                .get(b"splax_wwise_abi_version\0")
+                .map_err(|e| format!("Missing symbol splax_wwise_abi_version: {e}"))?;
             sym()
         };
-        if abi_ver != CODECLAW_WWISE_ABI_VERSION {
+        if abi_ver != SPLAX_WWISE_ABI_VERSION {
             return Err(format!(
-                "Wwise bridge ABI mismatch: expected v{CODECLAW_WWISE_ABI_VERSION}, got v{abi_ver}"
+                "Wwise bridge ABI mismatch: expected v{SPLAX_WWISE_ABI_VERSION}, got v{abi_ver}"
             ));
         }
 
@@ -224,37 +234,37 @@ impl WwiseDynamicBridge {
         }
 
         let vtable = WwiseVTable {
-            init: load_req!(b"cc_wwise_init\0", FnInit),
-            term: load_req!(b"cc_wwise_term\0", FnTerm),
-            render_audio: load_req!(b"cc_wwise_render_audio\0", FnRenderAudio),
-            set_base_path: load_req!(b"cc_wwise_set_base_path\0", FnSetBasePath),
-            load_bank: load_req!(b"cc_wwise_load_bank\0", FnLoadBank),
-            unload_bank: load_req!(b"cc_wwise_unload_bank\0", FnUnloadBank),
-            register_game_obj: load_req!(b"cc_wwise_register_game_obj\0", FnRegisterGameObj),
-            unregister_game_obj: load_req!(b"cc_wwise_unregister_game_obj\0", FnUnregisterGameObj),
+            init: load_req!(b"splax_wwise_init\0", FnInit),
+            term: load_req!(b"splax_wwise_term\0", FnTerm),
+            render_audio: load_req!(b"splax_wwise_render_audio\0", FnRenderAudio),
+            set_base_path: load_req!(b"splax_wwise_set_base_path\0", FnSetBasePath),
+            load_bank: load_req!(b"splax_wwise_load_bank\0", FnLoadBank),
+            unload_bank: load_req!(b"splax_wwise_unload_bank\0", FnUnloadBank),
+            register_game_obj: load_req!(b"splax_wwise_register_game_obj\0", FnRegisterGameObj),
+            unregister_game_obj: load_req!(b"splax_wwise_unregister_game_obj\0", FnUnregisterGameObj),
             set_default_listeners: load_req!(
-                b"cc_wwise_set_default_listeners\0",
+                b"splax_wwise_set_default_listeners\0",
                 FnSetDefaultListeners
             ),
-            set_position: load_req!(b"cc_wwise_set_position\0", FnSetPosition),
-            post_event: load_req!(b"cc_wwise_post_event\0", FnPostEvent),
-            stop_playing_id: load_req!(b"cc_wwise_stop_playing_id\0", FnStopPlayingId),
-            stop_all: load_req!(b"cc_wwise_stop_all\0", FnStopAll),
-            set_rtpc_value: load_req!(b"cc_wwise_set_rtpc_value\0", FnSetRtpcValue),
-            set_switch: load_req!(b"cc_wwise_set_switch\0", FnSetSwitch),
-            set_state: load_req!(b"cc_wwise_set_state\0", FnSetState),
-            post_trigger: load_req!(b"cc_wwise_post_trigger\0", FnPostTrigger),
+            set_position: load_req!(b"splax_wwise_set_position\0", FnSetPosition),
+            post_event: load_req!(b"splax_wwise_post_event\0", FnPostEvent),
+            stop_playing_id: load_req!(b"splax_wwise_stop_playing_id\0", FnStopPlayingId),
+            stop_all: load_req!(b"splax_wwise_stop_all\0", FnStopAll),
+            set_rtpc_value: load_req!(b"splax_wwise_set_rtpc_value\0", FnSetRtpcValue),
+            set_switch: load_req!(b"splax_wwise_set_switch\0", FnSetSwitch),
+            set_state: load_req!(b"splax_wwise_set_state\0", FnSetState),
+            post_trigger: load_req!(b"splax_wwise_post_trigger\0", FnPostTrigger),
             set_obstruction_occlusion: load_req!(
-                b"cc_wwise_set_obstruction_occlusion\0",
+                b"splax_wwise_set_obstruction_occlusion\0",
                 FnSetObstructionOcclusion
             ),
-            set_room: load_opt!(b"cc_wwise_set_room\0", FnSetRoom),
-            remove_room: load_opt!(b"cc_wwise_remove_room\0", FnRemoveRoom),
-            set_portal: load_opt!(b"cc_wwise_set_portal\0", FnSetPortal),
-            remove_portal: load_opt!(b"cc_wwise_remove_portal\0", FnRemovePortal),
-            set_game_obj_in_room: load_opt!(b"cc_wwise_set_game_obj_in_room\0", FnSetGameObjInRoom),
-            set_geometry: load_opt!(b"cc_wwise_set_geometry\0", FnSetGeometry),
-            poll_callbacks: load_opt!(b"cc_wwise_poll_callbacks\0", FnPollCallbacks),
+            set_room: load_opt!(b"splax_wwise_set_room\0", FnSetRoom),
+            remove_room: load_opt!(b"splax_wwise_remove_room\0", FnRemoveRoom),
+            set_portal: load_opt!(b"splax_wwise_set_portal\0", FnSetPortal),
+            remove_portal: load_opt!(b"splax_wwise_remove_portal\0", FnRemovePortal),
+            set_game_obj_in_room: load_opt!(b"splax_wwise_set_game_obj_in_room\0", FnSetGameObjInRoom),
+            set_geometry: load_opt!(b"splax_wwise_set_geometry\0", FnSetGeometry),
+            poll_callbacks: load_opt!(b"splax_wwise_poll_callbacks\0", FnPollCallbacks),
         };
 
         Ok(Self {
@@ -284,7 +294,7 @@ impl WwiseDynamicBridge {
             )
         };
         if rc != 0 {
-            return Err(format!("cc_wwise_init failed with AKRESULT code {rc}"));
+            return Err(format!("splax_wwise_init failed with AKRESULT code {rc}"));
         }
         self.initialized = true;
         self.profiler_active = enable_profiler;
@@ -297,7 +307,7 @@ impl WwiseDynamicBridge {
         }
         let rc = unsafe { (self.vtable.render_audio)() };
         if rc != 0 {
-            Err(format!("cc_wwise_render_audio failed with code {rc}"))
+            Err(format!("splax_wwise_render_audio failed with code {rc}"))
         } else {
             Ok(())
         }
@@ -307,7 +317,7 @@ impl WwiseDynamicBridge {
         let c_base = CString::new(base_path).map_err(|_| "base_path contains interior NUL")?;
         let rc = unsafe { (self.vtable.set_base_path)(c_base.as_ptr()) };
         if rc != 0 {
-            Err(format!("cc_wwise_set_base_path failed ({rc})"))
+            Err(format!("splax_wwise_set_base_path failed ({rc})"))
         } else {
             Ok(())
         }
@@ -318,7 +328,7 @@ impl WwiseDynamicBridge {
         let mut out_id: u32 = 0;
         let rc = unsafe { (self.vtable.load_bank)(c_name.as_ptr(), &mut out_id) };
         if rc != 0 {
-            Err(format!("cc_wwise_load_bank('{bank_name}') failed ({rc})"))
+            Err(format!("splax_wwise_load_bank('{bank_name}') failed ({rc})"))
         } else {
             Ok(out_id)
         }
@@ -328,7 +338,7 @@ impl WwiseDynamicBridge {
         let c_name = CString::new(bank_name).map_err(|_| "bank_name contains interior NUL")?;
         let rc = unsafe { (self.vtable.unload_bank)(c_name.as_ptr()) };
         if rc != 0 {
-            Err(format!("cc_wwise_unload_bank('{bank_name}') failed ({rc})"))
+            Err(format!("splax_wwise_unload_bank('{bank_name}') failed ({rc})"))
         } else {
             Ok(())
         }
@@ -338,7 +348,7 @@ impl WwiseDynamicBridge {
         let c_name = CString::new(name).unwrap_or_else(|_| CString::new("GameObj").unwrap());
         let rc = unsafe { (self.vtable.register_game_obj)(id, c_name.as_ptr()) };
         if rc != 0 {
-            Err(format!("cc_wwise_register_game_obj({id}) failed ({rc})"))
+            Err(format!("splax_wwise_register_game_obj({id}) failed ({rc})"))
         } else {
             Ok(())
         }
@@ -357,7 +367,7 @@ impl WwiseDynamicBridge {
             (self.vtable.set_default_listeners)(listeners.as_ptr(), listeners.len() as u32)
         };
         if rc != 0 {
-            Err(format!("cc_wwise_set_default_listeners failed ({rc})"))
+            Err(format!("splax_wwise_set_default_listeners failed ({rc})"))
         } else {
             Ok(())
         }
@@ -419,7 +429,7 @@ impl WwiseDynamicBridge {
             (self.vtable.set_rtpc_value)(c_name.as_ptr(), val, game_obj_id, interp_ms.max(0))
         };
         if rc != 0 {
-            Err(format!("cc_wwise_set_rtpc_value('{name}') failed ({rc})"))
+            Err(format!("splax_wwise_set_rtpc_value('{name}') failed ({rc})"))
         } else {
             Ok(())
         }
@@ -430,7 +440,7 @@ impl WwiseDynamicBridge {
         let c_s = CString::new(state).map_err(|_| "switch state contains interior NUL")?;
         let rc = unsafe { (self.vtable.set_switch)(c_g.as_ptr(), c_s.as_ptr(), game_obj_id) };
         if rc != 0 {
-            Err(format!("cc_wwise_set_switch('{group}', '{state}') failed ({rc})"))
+            Err(format!("splax_wwise_set_switch('{group}', '{state}') failed ({rc})"))
         } else {
             Ok(())
         }
@@ -441,7 +451,7 @@ impl WwiseDynamicBridge {
         let c_s = CString::new(state).map_err(|_| "state value contains interior NUL")?;
         let rc = unsafe { (self.vtable.set_state)(c_g.as_ptr(), c_s.as_ptr()) };
         if rc != 0 {
-            Err(format!("cc_wwise_set_state('{group}', '{state}') failed ({rc})"))
+            Err(format!("splax_wwise_set_state('{group}', '{state}') failed ({rc})"))
         } else {
             Ok(())
         }
@@ -451,7 +461,7 @@ impl WwiseDynamicBridge {
         let c_t = CString::new(trigger).map_err(|_| "trigger contains interior NUL")?;
         let rc = unsafe { (self.vtable.post_trigger)(c_t.as_ptr(), game_obj_id) };
         if rc != 0 {
-            Err(format!("cc_wwise_post_trigger('{trigger}') failed ({rc})"))
+            Err(format!("splax_wwise_post_trigger('{trigger}') failed ({rc})"))
         } else {
             Ok(())
         }
@@ -482,7 +492,7 @@ impl WwiseDynamicBridge {
         }
     }
 
-    pub fn set_room(&mut self, params: &CcWwiseRoomParams) {
+    pub fn set_room(&mut self, params: &SplaxWwiseRoomParams) {
         if self.initialized {
             if let Some(f) = self.vtable.set_room {
                 unsafe {
@@ -502,7 +512,7 @@ impl WwiseDynamicBridge {
         }
     }
 
-    pub fn set_portal(&mut self, params: &CcWwisePortalParams) {
+    pub fn set_portal(&mut self, params: &SplaxWwisePortalParams) {
         if self.initialized {
             if let Some(f) = self.vtable.set_portal {
                 unsafe {
@@ -563,14 +573,14 @@ impl WwiseDynamicBridge {
         }
     }
 
-    pub fn poll_callbacks(&mut self) -> Vec<CcWwiseCallbackEvent> {
+    pub fn poll_callbacks(&mut self) -> Vec<SplaxWwiseCallbackEvent> {
         if !self.initialized {
             return Vec::new();
         }
         let Some(f) = self.vtable.poll_callbacks else {
             return Vec::new();
         };
-        let mut buf = vec![CcWwiseCallbackEvent::default(); 32];
+        let mut buf = vec![SplaxWwiseCallbackEvent::default(); 32];
         let count = unsafe { f(buf.as_mut_ptr(), buf.len() as u32) } as usize;
         buf.truncate(count.min(buf.len()));
         buf

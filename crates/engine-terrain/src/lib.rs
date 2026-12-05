@@ -99,7 +99,7 @@ impl Default for TerrainComp {
     }
 }
 
-/// Compact structured inspect snapshot returned by `claw terrain inspect` and Studio UI.
+/// Compact structured inspect snapshot returned by `splax terrain inspect` and Studio UI.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct TerrainInspectSnapshot {
     pub grid_x: u32,
@@ -582,7 +582,7 @@ impl TerrainComp {
         });
     }
 
-    /// Produce a structured summary snapshot for CLI `claw terrain inspect` and Studio UI.
+    /// Produce a structured summary snapshot for CLI `splax terrain inspect` and Studio UI.
     pub fn inspect_snapshot(&self) -> TerrainInspectSnapshot {
         let grid = self.grid_cow();
         let (cx, cz) = grid.chunk_counts();

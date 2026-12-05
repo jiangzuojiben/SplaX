@@ -1,4 +1,4 @@
-//! `claw vfx` & `claw contact` live RPC + offline validation/testing subcommands.
+//! `splax vfx` & `splax contact` live RPC + offline validation/testing subcommands.
 
 use crate::CliErr;
 use crate::rpc_client::RpcClient;
@@ -170,7 +170,7 @@ pub fn run_vfx_offline(action: &VfxAction) -> Result<serde_json::Value, CliErr> 
             Ok(json!({ "saved": out, "name": asset.name }))
         }
         VfxAction::Spawn { .. } => Err(CliErr::validation(
-            "`claw vfx spawn` requires `--attach auto` to target a live Studio/Player session",
+            "`splax vfx spawn` requires `--attach auto` to target a live Studio/Player session",
         )),
     }
 }
@@ -262,7 +262,7 @@ pub fn run_contact_offline(action: &ContactAction) -> Result<serde_json::Value, 
             Ok(json!({ "valid": true, "name": m.name, "rule_count": m.rules.len() }))
         }
         ContactAction::Emit { .. } => Err(CliErr::validation(
-            "`claw contact emit` requires `--attach auto` (use `claw contact test` for offline dry-run)",
+            "`splax contact emit` requires `--attach auto` (use `splax contact test` for offline dry-run)",
         )),
     }
 }

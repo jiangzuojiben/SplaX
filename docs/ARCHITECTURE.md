@@ -1,0 +1,56 @@
+# SplaX Engine Architecture & Decoupling Guide
+
+SplaX is organized as a strict **36-member Cargo workspace** enforcing acyclic layering, headless testability, and hard isolation between core engine systems, Luau scripting, Studio authoring tools, and shipping game players.
+
+---
+
+## 1. Layered Workspace Topology
+
+| Layer | Crates | Hard Dependency Contract |
+| :--- | :--- | :--- |
+| **L0 — Math & Core Types** | `engine-core` | Pure Rust + `glam` / `bytemuck` / `serde` / `schemars`. Zero `wgpu`, `egui`, `mlua`, `ureq`. |
+| **L1 — Headless Subsystems (18)** | `engine-ecs` (Fan-Out = 1: ONLY `engine-core`), `engine-vfs`, `engine-splat`, `engine-volume`, `engine-wind`, `engine-terrain`, `engine-pcg`, `engine-chemistry`, `engine-anim`, `engine-gas`, `engine-destruct`, `engine-gameplay`, `engine-audio`, `engine-ui`, `engine-input`, `engine-debug`, `engine-curve`, `engine-vfx`, `engine-cinematics` | Pure CPU data & simulation. Strictly **0 `wgpu`**, **0 `egui`**, **0 `mlua`**, **0 `engine-script`**, **0 `ureq`**. `engine-curve`, `engine-vfx`, `engine-cinematics`, `engine-debug`, and `engine-input` additionally maintain **0 `engine-ecs`** so they remain embeddable anywhere. |
+| **L2 — Scene, Assets, Command & GPU (7)** | `engine-scene`, `engine-assets`, `engine-command`, `engine-samples`, `engine-gpu`, `engine-physics-mpm`, `engine-render` | Composes L1 components into Schema v1 `SceneDoc`, asset codecs, Undo/Redo `CommandBus`, and WebGPU compute/render pipelines. Strictly **0 `engine-script`**, **0 `mlua`**, **0 `egui`**. |
+| **L2.5 — Optional Scripting Layer (1)** | `engine-script` | Sandboxed Luau VM (`mlua-native` C++20 vendored Luau OR `web-luau-sidecar` browser WASM bridge). Depends ONLY on L0/L1 data crates; **0 `wgpu`**, **0 `egui`**, **0 `engine-gpu`**, **0 `engine-render`**, **0 `engine-runtime`**, **0 `engine-editor`**, **0 `engine-samples`**. |
+| **L3 — Runtime Orchestration (1)** | `engine-runtime` | `EngineHost` (`Edit ↔ Play ↔ Pause ↔ Step ↔ Stop`), subsystem bridges, and optional `native-ipc` / `native-plugins` / `scripting` features. Zero `egui` deps. |
+| **L4 — Editor, CLI & Players (6)** | `engine-editor`, `apps/studio` (`splax-studio`), `apps/cli` (`splax`), `tools/xtask`, `apps/player` (`splax-player`), `apps/player-web` (`splax-player-web`), `apps/player-mobile` (`splax-player-mobile`) | All 3 shipping players (`player`, `player-web`, `player-mobile`) have **0 `egui`**, **0 `engine-editor`**, **0 `engine-samples`**, and **0 `ureq`**. |
+
+---
+
+## 2. Engine Layer vs. Script Logic Layer Decoupling
+
+SplaX enforces **unidirectional, data-only decoupling** between core engine systems and user game logic:
+
+1. **Zero Reverse Coupling**: None of the 27 engine crates beneath `engine-runtime` import `engine-script` or `mlua`.
+2. **Optional Compile-Time Scripting (`feature = "scripting"`)**:
+   - `crates/engine-runtime/Cargo.toml` declares `engine-script = { optional = true }` behind feature `scripting` (enabled by `default`, `mlua-native`, and `web-luau-sidecar`).
+   - Compiling `cargo check -p engine-runtime --no-default-features` routes `crate::script_shim` to a zero-dependency null backend, proving **zero `engine-script` and zero `mlua`** anywhere in the pure-Rust engine dependency graph.
+3. **Deferred Command & Snapshot Protocol**:
+   - `EngineHost` pushes a read-only `ScriptRuntimeSnapshot` (input, camera, viewport, CVar/profiler stats, UI clicks) into `LuauRuntime` once per tick.
+   - Luau scripts emit deferred data mutations (`ScriptStepOutput`: transforms, GAS effects, audio/VFX/wind/camera/sequence/scene actions) which `EngineHost` reconciles deterministically after VM execution with zero ECS borrow conflicts.
+   - Core engine paths (`gameplay.rs` KCC landing contacts, `rpc.rs` / `input_panel.rs` input override persistence) call native `EngineHost` methods (`dispatch_contact_event`, `save_input_overrides`, `reset_input_overrides`) rather than constructing script-layer action enums.
+4. **Automated Architectural Gate**:
+   - `cargo test -p engine-runtime workspace_engine_script_boundary_and_stub_sync_gate` parses workspace `Cargo.toml` manifests on every test run to fail immediately if any red line is violated or if `scripts/types/splax.d.luau` drifts from `generate_luau_type_stubs()`.
+
+---
+
+## 3. Rendering Architecture (7-MRT RenderGraph)
+
+- **Graph Compilation & Surgical Pass Culling** (`engine-render/src/graph/`):
+  - Every frame registers geometry, shadow, Froxel clustering, Hi-Z, Surfel VCT, Hybrid AO, Deferred PBR, GI/SSR, Smolder/Vol3DGS volumetrics, Painterly Impasto, LUT/Exposure/Bloom, and Debug Resolve passes into `RenderGraphBuilder`.
+  - Dead-pass culling automatically eliminates unused branches per `DebugView` (e.g., all 12 G-Buffer/Material views cull all 5 lighting/AO/GI passes; Direct views cull Hi-Z/AO/GI/SSR; AO views cull Froxel/Direct/GI/SSR).
+  - `TransientResourcePool` aliases non-overlapping transient GPU textures and reserves `ExternalTexture::Retained` physical IDs via `reserve_imported_texture()` so cross-frame extracted buffers (picking, retained debug sheets, history) never alias live render targets.
+- **WebGPU Portability Constraints**:
+  - `StyleUniform` is strictly 112 bytes; `LightingUniform` is 16-byte aligned with `debug_flags` / `debug_params`.
+  - Every WGSL shader stays strictly within WebGPU default `maxStorageBuffersPerShaderStage ≤ 8`, enabling identical execution on DX12, Vulkan, Metal, and Chrome/Edge WebGPU.
+
+---
+
+## 4. `Edit ↔ Play ↔ Stop` Zero-Copy Rollback
+
+- **ECS Snapshot**: Entering Play clones `state.world` (`Edit`) into `play_world` (`Play`) in `O(N)`. `stop_play()` drops `play_world` and resets transient physics/VFX/audio/script state cleanly.
+- **GPU Two-Tier Splat Pool (`engine-gpu/src/splat_pool.rs`)**:
+  - `rest_splats_buf` holds immutable Edit-mode rest geometry; `live_splats_buf` receives dynamic MLS-MPM, cloth, skinning, and wind deformations.
+  - `Stop` restores the visual world in `O(1)` by switching `pool.use_live = false` without re-baking SDFs or re-uploading static geometry.
+- **Schema v1 `SceneDoc`**:
+  - All 24 scenes under `scenes/` use canonical `schema_version: 1` `EntityBlueprint { components: BTreeMap<String, Value> }` (plus Ink Studio `SceneScript` `.ron`/`.json` interop). Legacy v0 flat-field RON deserializers have been removed for production cleanliness.

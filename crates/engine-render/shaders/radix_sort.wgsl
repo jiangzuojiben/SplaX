@@ -1,10 +1,10 @@
-// Pure-WGSL 8-bit LSD GPU Radix Sort (256 buckets, 2 passes for 16-bit keys).
+// Pure-WGSL 8-bit LSD GPU Radix Sort (256 buckets, 4 passes for full 32-bit keys).
 // Deterministic, 100% stable across passes, zero subgroup extensions required.
 
 struct SortParams {
     num_elements: u32, // Padded to multiple of 256
     num_blocks: u32,   // num_elements / 256
-    shift: u32,        // 0u for pass 0, 8u for pass 1
+    shift: u32,        // 0u, 8u, 16u, 24u across the 4 LSD passes
     hist_len: u32,     // 256 * num_blocks
 };
 

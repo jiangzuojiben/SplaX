@@ -1,9 +1,11 @@
+pub mod bloom_kernel;
 pub mod graph;
 pub mod lighting;
 pub mod observability;
 pub mod pipeline;
 pub mod postfx;
 pub mod radix_sort;
+pub mod recorder;
 pub mod settings;
 pub mod targets;
 pub mod ui_overlay;

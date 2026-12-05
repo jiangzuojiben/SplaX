@@ -222,6 +222,250 @@ pub fn render_diagnostic_passes(
     Ok(written)
 }
 
+/// Curated 3x3 diagnostic contact sheet presets for `claw render debug-sheet`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum DebugSheetPreset {
+    /// Final, Direct, Direct Diffuse, Direct Specular, Indirect, Shadows, Hybrid AO, False Color EV, Light Complexity
+    Lighting,
+    /// Final, Base Color, Normals, Roughness, Metallic, Material AO, Emissive, Shading Model, PBR Validator
+    Material,
+    /// Final, Direct, Indirect, Sky IBL, Surfel VCT, SSGI, SSR, Hybrid AO, Bent Normals
+    Gi,
+}
+
+impl DebugSheetPreset {
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "lighting" | "light" => Some(Self::Lighting),
+            "material" | "gbuffer" | "mat" => Some(Self::Material),
+            "gi" | "indirect" | "gi_breakdown" => Some(Self::Gi),
+            _ => None,
+        }
+    }
+
+    pub fn views(self) -> [DebugView; 9] {
+        match self {
+            Self::Lighting => [
+                DebugView::Final,
+                DebugView::DirectLighting,
+                DebugView::DirectDiffuse,
+                DebugView::DirectSpecular,
+                DebugView::IndirectLighting,
+                DebugView::Shadows,
+                DebugView::Ao,
+                DebugView::FalseColorExposure,
+                DebugView::LightComplexity,
+            ],
+            Self::Material => [
+                DebugView::Final,
+                DebugView::BaseColor,
+                DebugView::Normals,
+                DebugView::Roughness,
+                DebugView::Metallic,
+                DebugView::MaterialAo,
+                DebugView::Emissive,
+                DebugView::ShadingModel,
+                DebugView::PbrValidator,
+            ],
+            Self::Gi => [
+                DebugView::Final,
+                DebugView::DirectLighting,
+                DebugView::IndirectLighting,
+                DebugView::SkyIbl,
+                DebugView::SurfelVct,
+                DebugView::Ssgi,
+                DebugView::Ssr,
+                DebugView::Ao,
+                DebugView::BentNormals,
+            ],
+        }
+    }
+}
+
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch.to_ascii_uppercase() {
+        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
+        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
+        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
+        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
+        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
+        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
+        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
+        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
+        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
+        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
+        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
+        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
+        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
+        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
+        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
+        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
+        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
+        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
+        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
+        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
+        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
+        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
+        '0' => [0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110],
+        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
+        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
+        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
+        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
+        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
+        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
+        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
+        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
+        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
+        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
+        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b01100, 0b01100],
+        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
+        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
+        _ => [0u8; 7],
+    }
+}
+
+fn stamp_tile_label(
+    rgba: &mut [u8],
+    sheet_w: u32,
+    sheet_h: u32,
+    ox: u32,
+    oy: u32,
+    tile_w: u32,
+    label: &str,
+) {
+    let scale: u32 = if tile_w >= 320 { 2 } else { 1 };
+    let pad_x = 4 * scale;
+    let pad_y = 3 * scale;
+    let char_step = 6 * scale;
+    let text_w = (label.chars().count() as u32) * char_step;
+    let box_w = (text_w + pad_x * 2).min(tile_w.saturating_sub(4));
+    let box_h = 7 * scale + pad_y * 2;
+    let bx = ox + 4;
+    let by = oy + 4;
+
+    // Translucent dark badge background
+    for y in by..(by + box_h).min(sheet_h) {
+        for x in bx..(bx + box_w).min(sheet_w) {
+            let i = ((y * sheet_w + x) * 4) as usize;
+            rgba[i] = (rgba[i] as u16 * 35 / 100) as u8;
+            rgba[i + 1] = (rgba[i + 1] as u16 * 35 / 100) as u8;
+            rgba[i + 2] = (rgba[i + 2] as u16 * 40 / 100) as u8;
+            rgba[i + 3] = 255;
+        }
+    }
+
+    // Crisp white 5x7 glyphs
+    for (ci, ch) in label.chars().enumerate() {
+        let gx = bx + pad_x + (ci as u32) * char_step;
+        if gx + 5 * scale >= bx + box_w {
+            break;
+        }
+        let rows = glyph_5x7(ch);
+        for (ry, bits) in rows.iter().enumerate() {
+            for rx in 0..5u32 {
+                if (bits >> (4 - rx)) & 1 != 0 {
+                    for sy in 0..scale {
+                        for sx in 0..scale {
+                            let px = gx + rx * scale + sx;
+                            let py = by + pad_y + (ry as u32) * scale + sy;
+                            if px < sheet_w && py < sheet_h {
+                                let i = ((py * sheet_w + px) * 4) as usize;
+                                rgba[i] = 244;
+                                rgba[i + 1] = 247;
+                                rgba[i + 2] = 255;
+                                rgba[i + 3] = 255;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Render a 3x3 labeled diagnostic Contact Sheet PNG (9 curated `DebugView`s from a single G-Buffer!).
+#[allow(clippy::too_many_arguments)]
+pub fn render_debug_contact_sheet(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SplatRenderer,
+    pool: &GpuSplatPool,
+    cpu_splats: &[SplatGpu],
+    camera: &OrbitCamera,
+    base_settings: &RenderSettings,
+    preset: DebugSheetPreset,
+    tile_w: u32,
+    tile_h: u32,
+    elapsed_time: f32,
+    out_path: &Path,
+) -> Result<(u32, u32, Vec<String>), String> {
+    let tile_w = tile_w.max(64);
+    let tile_h = tile_h.max(64);
+    let mut base = base_settings.clone();
+    base.debug_view = DebugView::Final;
+    base.debug_config.compare_mode = crate::settings::DebugCompareMode::Single;
+
+    renderer.ensure_virtual_size(device, tile_w, tile_h, base.pixel_scale);
+    let (rw, rh, final_rgba) = renderer.render_frame_to_rgba8(
+        device,
+        queue,
+        pool,
+        cpu_splats,
+        camera,
+        &base,
+        elapsed_time,
+        base.pixel_scale,
+    );
+
+    let cols = 3u32;
+    let rows = 3u32;
+    let gap = 2u32;
+    let sheet_w = rw * cols + gap * (cols - 1);
+    let sheet_h = rh * rows + gap * (rows - 1);
+    let mut sheet = vec![34u8; (sheet_w * sheet_h * 4) as usize];
+    for a in sheet.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+
+    let views = preset.views();
+    let mut view_names = Vec::with_capacity(views.len());
+    for (idx, view) in views.iter().copied().enumerate() {
+        view_names.push(view.short_label().to_string());
+        let (ew, eh, rgba) = if view == DebugView::Final {
+            (rw, rh, final_rgba.clone())
+        } else {
+            renderer.render_retained_debug_rgba8(device, queue, &base, view, base.pixel_scale)
+        };
+        let ox = (idx as u32 % cols) * (rw + gap);
+        let oy = (idx as u32 / cols) * (rh + gap);
+        let copy_w = ew.min(rw);
+        let copy_h = eh.min(rh);
+        for y in 0..copy_h {
+            let src = (y * ew * 4) as usize;
+            let dst = (((oy + y) * sheet_w + ox) * 4) as usize;
+            let len = (copy_w * 4) as usize;
+            sheet[dst..dst + len].copy_from_slice(&rgba[src..src + len]);
+        }
+        stamp_tile_label(
+            &mut sheet,
+            sheet_w,
+            sheet_h,
+            ox,
+            oy,
+            rw,
+            view.short_label(),
+        );
+    }
+
+    save_rgba8_png(out_path, sheet_w, sheet_h, &sheet)?;
+    Ok((sheet_w, sheet_h, view_names))
+}
+
 /// Quantitative pixel regression diff between two PNG images (with optional amplified diff heatmap).
 pub fn diff_png_files(
     baseline: &Path,
@@ -325,4 +569,160 @@ pub fn diff_png_files(
         bbox_changed,
         passed,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_core::palette::builtin_palettes;
+    use engine_gpu::context::GpuContext;
+    use engine_splat::baker::{bake_scene_script, preset_floating_island};
+
+    #[test]
+    fn diff_png_files_identical_passes_and_altered_fails() {
+        let dir = std::env::temp_dir().join(format!(
+            "splax_obs_diff_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (w, h) = (16u32, 16u32);
+        let mut base_px = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                base_px[i] = (x * 16) as u8;
+                base_px[i + 1] = (y * 16) as u8;
+                base_px[i + 2] = 96;
+                base_px[i + 3] = 255;
+            }
+        }
+        let mut altered_px = base_px.clone();
+        for y in 4..12 {
+            for x in 4..12 {
+                let i = ((y * w + x) * 4) as usize;
+                altered_px[i] = 255;
+                altered_px[i + 1] = 0;
+                altered_px[i + 2] = 0;
+            }
+        }
+
+        let base_path = dir.join("base.png");
+        let same_path = dir.join("same.png");
+        let alt_path = dir.join("altered.png");
+        let heatmap_path = dir.join("heatmap.png");
+
+        save_rgba8_png(&base_path, w, h, &base_px).unwrap();
+        save_rgba8_png(&same_path, w, h, &base_px).unwrap();
+        save_rgba8_png(&alt_path, w, h, &altered_px).unwrap();
+
+        let rep_same = diff_png_files(&base_path, &same_path, None, 0.001, 0.1).unwrap();
+        assert!(rep_same.passed, "Identical images must pass diff threshold");
+        assert!(rep_same.rmse < 1e-6, "Identical RMSE must be ~0 (got {})", rep_same.rmse);
+        assert_eq!(rep_same.changed_pixels, 0);
+        assert_eq!(rep_same.max_channel_delta, 0);
+        assert!(rep_same.bbox_changed.is_none());
+        assert!(rep_same.psnr_db >= 99.0);
+
+        let rep_alt =
+            diff_png_files(&base_path, &alt_path, Some(&heatmap_path), 0.01, 1.0).unwrap();
+        assert!(!rep_alt.passed, "Altered image must fail strict threshold");
+        assert!(rep_alt.rmse > 0.05, "Expected significant RMSE (got {})", rep_alt.rmse);
+        assert!(rep_alt.changed_pixels > 0);
+        assert!(rep_alt.max_channel_delta > 100);
+        assert!(rep_alt.bbox_changed.is_some());
+        assert!(heatmap_path.exists(), "Diff heatmap PNG must be written");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gpu_render_turnaround_contact_sheet_and_diagnostic_passes() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let dir = std::env::temp_dir().join(format!(
+            "splax_obs_gpu_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.pixel_scale = 2;
+
+        let world = bake_scene_script(&preset_floating_island(), Some(0.18));
+        let mut pool = GpuSplatPool::new(&gpu.device, world.splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &world.splats);
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.frame_bounds(world.center(), world.radius());
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            128,
+            96,
+            settings.pixel_scale,
+            &palettes[0],
+            &settings,
+        );
+
+        let sheet_path = dir.join("turnaround.png");
+        let (sw, sh) = render_turnaround_contact_sheet(
+            &gpu.device,
+            &gpu.queue,
+            &mut renderer,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            4,
+            2,
+            128,
+            96,
+            0.0,
+            &sheet_path,
+        )
+        .expect("render_turnaround_contact_sheet");
+        assert_eq!((sw, sh), (256, 192));
+        assert!(sheet_path.exists());
+        let sheet_img = image::open(&sheet_path).unwrap().to_rgba8();
+        assert_eq!(sheet_img.dimensions(), (256, 192));
+        let lit_sheet = sheet_img
+            .pixels()
+            .filter(|p| p[0] > 10 || p[1] > 10 || p[2] > 10)
+            .count();
+        assert!(lit_sheet > 100, "Turnaround contact sheet must be non-black");
+
+        let diag_dir = dir.join("diag");
+        let written = render_diagnostic_passes(
+            &gpu.device,
+            &gpu.queue,
+            &mut renderer,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            128,
+            96,
+            0.0,
+            &diag_dir,
+        )
+        .expect("render_diagnostic_passes");
+        assert_eq!(written.len(), 5, "Expected final, normals, depth, kind, quad_debug PNGs");
+        for name in ["final.png", "normals.png", "depth.png", "kind.png", "quad_debug.png"] {
+            let p = diag_dir.join(name);
+            assert!(p.exists(), "Diagnostic pass {} must exist", p.display());
+        }
+        let quad_img = image::open(diag_dir.join("quad_debug.png")).unwrap().to_rgba8();
+        assert_eq!(quad_img.dimensions(), (256, 192));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

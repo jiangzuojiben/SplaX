@@ -78,6 +78,14 @@ struct LiveParticle {
 }
 
 #[derive(Clone, Debug)]
+pub struct LiveLightningBolt {
+    pub segments: Vec<(Vec3, Vec3, f32)>,
+    pub age: f32,
+    pub ttl: f32,
+    pub seed: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct TransientContactMark {
     pub pos: Vec3,
     pub normal: Vec3,
@@ -107,6 +115,7 @@ pub struct VfxSimulator {
     pub max_contact_marks: usize,
     pub instances: Vec<ActiveVfxInstance>,
     particles: Vec<LiveParticle>,
+    pub lightning_bolts: Vec<LiveLightningBolt>,
     pub transient_marks: VecDeque<TransientContactMark>,
     contact_cooldowns: HashMap<(String, String, u8), f32>,
     next_handle: u64,
@@ -126,6 +135,7 @@ impl Default for VfxSimulator {
             max_contact_marks: 512,
             instances: Vec::new(),
             particles: Vec::new(),
+            lightning_bolts: Vec::new(),
             transient_marks: VecDeque::new(),
             contact_cooldowns: HashMap::new(),
             next_handle: 1,
@@ -138,6 +148,7 @@ impl VfxSimulator {
     pub fn reset_runtime(&mut self) {
         self.instances.clear();
         self.particles.clear();
+        self.lightning_bolts.clear();
         self.transient_marks.clear();
         self.contact_cooldowns.clear();
         self.next_handle = 1;
@@ -146,6 +157,140 @@ impl VfxSimulator {
 
     pub fn particle_count(&self) -> usize {
         self.particles.len()
+    }
+
+    pub fn lightning_bolt_count(&self) -> usize {
+        self.lightning_bolts.len()
+    }
+
+    /// Directly inject a physical bouncing voxel debris chunk (e.g. from `BlastResult::blast_debris`
+    /// or `micro_debris`) into the live VFX simulator with world SDF bounce & friction.
+    pub fn spawn_micro_debris(
+        &mut self,
+        world_pos: Vec3,
+        world_vel: Vec3,
+        color: [u8; 3],
+        size: f32,
+    ) {
+        if self.particles.len() >= self.max_particles || !world_pos.is_finite() {
+            return;
+        }
+        let vel = if world_vel.is_finite() {
+            world_vel.clamp(Vec3::splat(-22.0), Vec3::splat(22.0))
+        } else {
+            Vec3::Y * 2.5
+        };
+        let life = self.rng.range(1.6, 2.9);
+        let seed = (self.rng.next_u32() & 0xFF) as u8;
+        let dark = [
+            ((color[0] as f32) * 0.72) as u8,
+            ((color[1] as f32) * 0.72) as u8,
+            ((color[2] as f32) * 0.72) as u8,
+            255,
+        ];
+        let chip_sigma = (size * 0.28).clamp(0.028, 0.068);
+        self.particles.push(LiveParticle {
+            pos: world_pos,
+            vel,
+            age: 0.0,
+            lifetime: life,
+            base_size: chip_sigma,
+            seed,
+            depth: 0,
+            kin: KinematicsDef {
+                lifetime_range: [life, life],
+                speed_range: [0.0, 0.0],
+                gravity_mult: 1.45,
+                drag: 0.25,
+                speed_over_life: engine_curve::Curve1D::constant(1.0),
+                curl_noise_strength: 0.0,
+                collide_world: true,
+                bounce: 0.36,
+                friction: 0.48,
+                kill_on_hit: false,
+                wind_influence: 0.35,
+            },
+            app: AppearanceDef {
+                base_size: chip_sigma,
+                size_over_life: engine_curve::Curve1D::linear(1.0, 0.85),
+                stretch_by_velocity: 0.0,
+                color_over_life: engine_curve::ColorGradient::two_tone(
+                    [color[0], color[1], color[2], 255],
+                    dark,
+                ),
+                alpha_over_life: engine_curve::Curve1D::linear(1.0, 0.92),
+                footprint: FootprintShape::Square,
+                shading: VfxShadingMode::OpaqueLit,
+                emissive_intensity: 0.0,
+                palette_align: PaletteAlignMode::SceneQuantize,
+                outline_group_id: 243,
+            },
+            sub_emitters: Vec::new(),
+        });
+    }
+
+    /// Spawn a stylized 3D jagged lightning bolt (main trunk + side forks) rendered as bright
+    /// cyan-white HDR bloom splat segments between `start` and `end`.
+    pub fn spawn_lightning_bolt(&mut self, start: Vec3, end: Vec3, ttl: f32, thickness: f32) {
+        if !start.is_finite() || !end.is_finite() {
+            return;
+        }
+        let delta = end - start;
+        let dist = delta.length();
+        if dist < 0.08 {
+            return;
+        }
+        if self.lightning_bolts.len() >= 48 {
+            self.lightning_bolts.remove(0);
+        }
+        let dir = delta / dist;
+        let (t1, t2) = tangent_basis(dir);
+        let segs = ((dist * 3.8).ceil() as usize).clamp(6, 16);
+        let jitter = (dist * 0.14).clamp(0.12, 0.65);
+        let thick = thickness.clamp(0.016, 0.065);
+
+        let mut pts = Vec::with_capacity(segs + 1);
+        pts.push(start);
+        for i in 1..segs {
+            let u = i as f32 / segs as f32;
+            let env = (u * std::f32::consts::PI).sin();
+            let base = start.lerp(end, u);
+            let j1 = self.rng.range(-1.0, 1.0) * jitter * env;
+            let j2 = self.rng.range(-1.0, 1.0) * jitter * env;
+            pts.push(base + t1 * j1 + t2 * j2 + Vec3::Y * (env * 0.25));
+        }
+        pts.push(end);
+
+        let mut segments = Vec::with_capacity(segs + 6);
+        for w in pts.windows(2) {
+            segments.push((w[0], w[1], thick));
+        }
+        // Add 2 jagged side forks branching off the main lightning trunk
+        for fork_i in [segs / 3, (segs * 2) / 3] {
+            if let Some(&root) = pts.get(fork_i) {
+                let fdir = (dir * 0.45
+                    + t1 * self.rng.range(-1.0, 1.0)
+                    + t2 * self.rng.range(-1.0, 1.0)
+                    + Vec3::Y * self.rng.range(-0.3, 0.5))
+                .normalize_or_zero();
+                let flen = dist * self.rng.range(0.18, 0.34);
+                let mid = root
+                    + fdir * (flen * 0.5)
+                    + t1 * self.rng.range(-0.18, 0.18)
+                    + t2 * self.rng.range(-0.18, 0.18);
+                let tip = root + fdir * flen;
+                segments.push((root, mid, thick * 0.65));
+                segments.push((mid, tip, thick * 0.48));
+            }
+        }
+
+        let seed = self.rng.next_u32();
+        self.lightning_bolts.push(LiveLightningBolt {
+            segments,
+            age: 0.0,
+            ttl: ttl.clamp(0.08, 1.5),
+            seed,
+        });
     }
 
     pub fn contact_mark_count(&self) -> usize {
@@ -299,9 +444,24 @@ impl VfxSimulator {
 
     /// Step all active VFX instances, particles, sub-emitters, and transient contact marks.
     /// `probe_solid(p)` optionally returns `(signed_dist, outward_normal)` for world particle bounces.
-    pub fn step<F>(&mut self, dt: f32, mut probe_solid: F)
+    pub fn step<F>(&mut self, dt: f32, probe_solid: F)
     where
         F: FnMut(Vec3) -> Option<(f32, Vec3)>,
+    {
+        self.step_with_wind(dt, probe_solid, |_| (Vec3::ZERO, 0.0), 0.0);
+    }
+
+    /// Step all active VFX instances & particles with unified 3D Wind Field coupling.
+    /// `sample_wind(p)` returns `(wind_velocity, turbulence_intensity)`.
+    pub fn step_with_wind<F, W>(
+        &mut self,
+        dt: f32,
+        mut probe_solid: F,
+        mut sample_wind: W,
+        wind_drag: f32,
+    ) where
+        F: FnMut(Vec3) -> Option<(f32, Vec3)>,
+        W: FnMut(Vec3) -> (Vec3, f32),
     {
         let dt = if dt.is_finite() { dt.clamp(0.0, 0.1) } else { 0.0 };
         if dt <= 0.0 {
@@ -449,6 +609,16 @@ impl VfxSimulator {
                 let swirl = Vec3::new(phase.sin(), (phase * 0.7).cos() * 0.4, (phase * 1.3).cos());
                 p.vel += swirl * (p.kin.curl_noise_strength * dt);
             }
+            if wind_drag > 1e-4 && p.kin.wind_influence > 1e-4 {
+                let (w_vel, w_turb) = sample_wind(p.pos);
+                let couple = (p.kin.wind_influence * wind_drag * dt).clamp(0.0, 0.85);
+                p.vel += (w_vel - p.vel) * couple;
+                if w_turb > 1e-3 {
+                    let phase = p.age * 6.8 + p.seed as f32 * 0.27;
+                    let jitter = Vec3::new(phase.sin(), (phase * 0.9).cos() * 0.45, (phase * 1.2).cos());
+                    p.vel += jitter * (w_turb * p.kin.wind_influence * 0.35 * dt);
+                }
+            }
             let speed_scale = p.kin.speed_over_life.eval(age_t).clamp(0.0, 4.0);
             p.pos += p.vel * (speed_scale * dt);
 
@@ -496,7 +666,13 @@ impl VfxSimulator {
             }
         }
 
-        // 4. Age & expire Tier-2 transient contact marks
+        // 4. Age & expire 3D lightning bolts
+        for b in &mut self.lightning_bolts {
+            b.age += dt;
+        }
+        self.lightning_bolts.retain(|b| b.age < b.ttl);
+
+        // 5. Age & expire Tier-2 transient contact marks
         for m in &mut self.transient_marks {
             m.age += dt;
         }
@@ -510,7 +686,7 @@ impl VfxSimulator {
     }
 
     /// Build overlay splats + dedicated Track A / Track B `MaterialGpu` templates for particles,
-    /// transient contact marks, and caller-provided ribbon trails.
+    /// 3D lightning bolts, transient contact marks, ribbon trails, and optional stylized Wind Streaks.
     pub fn build_overlay_splats(
         &self,
         palette: Option<&PalettePreset>,
@@ -519,22 +695,54 @@ impl VfxSimulator {
         ribbons: &[&crate::ribbon::RibbonTrailComp],
         sim_time: f32,
     ) -> VfxOverlayOutput {
+        self.build_overlay_splats_with_wind(
+            palette,
+            base_material_count,
+            base_instance_count,
+            ribbons,
+            &[],
+            [224, 244, 255],
+            sim_time,
+        )
+    }
+
+    /// Build overlay splats including stylized Ghost-of-Tsushima Wind Streak streamlines.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_overlay_splats_with_wind(
+        &self,
+        palette: Option<&PalettePreset>,
+        base_material_count: u16,
+        base_instance_count: u32,
+        ribbons: &[&crate::ribbon::RibbonTrailComp],
+        wind_streaks: &[engine_wind::WindStreakLine],
+        streak_color: [u8; 3],
+        sim_time: f32,
+    ) -> VfxOverlayOutput {
         let mut out = VfxOverlayOutput::default();
         let has_ribbons = ribbons
             .iter()
             .any(|r| r.enabled && r.runtime.samples.len() >= 2);
-        if self.particles.is_empty() && self.transient_marks.is_empty() && !has_ribbons {
+        let has_streaks = wind_streaks.iter().any(|s| s.points.len() >= 2 && s.alpha() > 0.04);
+        if self.particles.is_empty()
+            && self.lightning_bolts.is_empty()
+            && self.transient_marks.is_empty()
+            && !has_ribbons
+            && !has_streaks
+        {
             return out;
         }
 
-        // Reserve 3 lightweight overlay MaterialGpu slots:
-        // [0] = Track A OpaqueUnlit (bright pixel particles / opaque pixel slashes)
-        // [1] = Track A OpaqueLit   (dust / wood splinters / transient contact marks)
-        // [2] = Track B VolumetricGlow (translucent glowing sparks / embers / energy slashes)
+        // Reserve 6 lightweight overlay MaterialGpu slots for crisp Stylized + HDR Bloom separation:
+        // [0] = Track A OpaqueUnlit    (neutral crisp unlit pixels)
+        // [1] = Track A OpaqueLit      (rubble debris / dust / wood splinters / smoke / steam / contact marks)
+        // [2] = Track B VolumetricGlow (translucent glowing wisps)
+        // [3] = Track A FireHot        (golden-orange HDR bloom for flames / blasts / embers)
+        // [4] = Track A ElecHot        (high-voltage cyan-white HDR bloom for 3D lightning & sparks)
+        // [5] = Track A FrostHot       (shimmering icy-cyan HDR bloom for frost crystals & shatter)
         let mat_unlit = MaterialComp {
             shading_model: ShadingModel::Unlit,
-            emissive_color: [1.0, 1.0, 1.0],
-            emissive_intensity: 1.35,
+            emissive_color: [0.35, 0.35, 0.35],
+            emissive_intensity: 0.45,
             roughness: 0.9,
             ..Default::default()
         }
@@ -556,11 +764,45 @@ impl VfxSimulator {
             ..Default::default()
         }
         .to_gpu(false);
+        let mat_fire_hot = MaterialComp {
+            shading_model: ShadingModel::Unlit,
+            emissive_color: [1.0, 0.46, 0.08],
+            emissive_intensity: 2.75,
+            roughness: 0.9,
+            ..Default::default()
+        }
+        .to_gpu(false);
+        let mat_elec_hot = MaterialComp {
+            shading_model: ShadingModel::Unlit,
+            emissive_color: [0.24, 0.90, 1.0],
+            emissive_intensity: 3.6,
+            roughness: 0.9,
+            ..Default::default()
+        }
+        .to_gpu(false);
+        let mat_frost_hot = MaterialComp {
+            shading_model: ShadingModel::Unlit,
+            emissive_color: [0.48, 0.92, 1.0],
+            emissive_intensity: 1.55,
+            roughness: 0.9,
+            ..Default::default()
+        }
+        .to_gpu(false);
 
         let slot_unlit = base_material_count;
         let slot_lit = base_material_count.saturating_add(1);
         let slot_vol = base_material_count.saturating_add(2);
-        out.materials = vec![mat_unlit, mat_lit, mat_vol];
+        let slot_fire_hot = base_material_count.saturating_add(3);
+        let slot_elec_hot = base_material_count.saturating_add(4);
+        let slot_frost_hot = base_material_count.saturating_add(5);
+        out.materials = vec![
+            mat_unlit,
+            mat_lit,
+            mat_vol,
+            mat_fire_hot,
+            mat_elec_hot,
+            mat_frost_hot,
+        ];
 
         // One shared identity GpuInstance with per-splat material slot flag enabled
         let inst_id = base_instance_count;
@@ -581,7 +823,19 @@ impl VfxSimulator {
             let rgb = snap_rgb_if_needed([rgba[0], rgba[1], rgba[2]], p.app.palette_align, palette);
             let is_vol = p.app.shading == VfxShadingMode::VolumetricGlow;
             let mat_slot = match p.app.shading {
-                VfxShadingMode::OpaqueUnlit => slot_unlit,
+                VfxShadingMode::OpaqueUnlit => {
+                    if p.app.emissive_intensity >= 1.8 {
+                        if rgb[0] > rgb[2].saturating_add(35) {
+                            slot_fire_hot
+                        } else if p.app.emissive_intensity >= 2.6 {
+                            slot_elec_hot
+                        } else {
+                            slot_frost_hot
+                        }
+                    } else {
+                        slot_unlit
+                    }
+                }
                 VfxShadingMode::OpaqueLit => slot_lit,
                 VfxShadingMode::VolumetricGlow => slot_vol,
             };
@@ -622,6 +876,58 @@ impl VfxSimulator {
             sp.cov1_kind[3] = pack_kind_footprint_mat(kind_id, p.app.footprint, p.seed, mat_slot);
             out.splats.push(sp);
             out.inst_ids.push(inst_id);
+        }
+
+        // 1b. Procedural 3D Jagged Lightning Bolts (crisp cyan-white HDR bloom segments)
+        for bolt in &self.lightning_bolts {
+            let life_t = (bolt.age / bolt.ttl).clamp(0.0, 1.0);
+            let fade = (1.0 - life_t * life_t).clamp(0.0, 1.0);
+            if fade < 0.08 {
+                continue;
+            }
+            // High-frequency crackle flicker
+            let flicker = 0.78 + 0.22 * ((sim_time * 62.0 + (bolt.seed & 0xFF) as f32).sin());
+            let mut brng = FastRng::new(bolt.seed ^ ((sim_time * 30.0) as u32).wrapping_mul(1664525));
+            for (seg_idx, &(a, b, thick)) in bolt.segments.iter().enumerate() {
+                let delta = b - a;
+                let len = delta.length();
+                if len < 1e-4 {
+                    continue;
+                }
+                let dir = delta / len;
+                let (t1, t2) = tangent_basis(dir);
+                let jitter = (t1 * brng.range(-1.0, 1.0) + t2 * brng.range(-1.0, 1.0)) * (thick * 0.35);
+                let mid = (a + b) * 0.5 + jitter;
+                let r_along = (len * 0.22).clamp(thick, 0.36);
+                let r_perp = (thick * (0.75 + 0.35 * fade) * flicker).clamp(0.014, 0.055);
+                let cov = covariance_from_basis(dir, t1, t2, r_along, r_perp, r_perp);
+                let rgb = if (seg_idx & 1) == 0 {
+                    [236, 252, 255]
+                } else {
+                    [110, 236, 255]
+                };
+                let seed = ((bolt.seed.wrapping_add(seg_idx as u32 * 29)) & 0xFF) as u8;
+                let kind_id = 250u16;
+                let mut sp = SplatGpu::new(
+                    mid,
+                    (0.98 * fade).clamp(0.15, 1.0),
+                    cov,
+                    rgb,
+                    0,
+                    kind_id,
+                    FootprintShape::HardDisc,
+                    seed,
+                    t2,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                sp.cov1_kind[3] =
+                    pack_kind_footprint_mat(kind_id, FootprintShape::HardDisc, seed, slot_elec_hot);
+                out.splats.push(sp);
+                out.inst_ids.push(inst_id);
+            }
         }
 
         // 2. Dual-Track Ribbon Trails
@@ -682,6 +988,60 @@ impl VfxSimulator {
                 );
                 sp.cov1_kind[3] =
                     pack_kind_footprint_mat(kind_id, FootprintShape::HardDisc, seed, slot_lit);
+                out.splats.push(sp);
+                out.inst_ids.push(inst_id);
+            }
+        }
+
+        // 5. Ghost-of-Tsushima Stylized Wind Streak Ribbons (slender translucent glowing streamlines)
+        let streak_rgb =
+            snap_rgb_if_needed(streak_color, PaletteAlignMode::SceneQuantize, palette);
+        for (si, line) in wind_streaks.iter().enumerate() {
+            let line_alpha = line.alpha();
+            if line.points.len() < 2 || line_alpha < 0.04 {
+                continue;
+            }
+            let n_segs = line.points.len() - 1;
+            for seg in 0..n_segs {
+                let a = line.points[seg];
+                let b = line.points[seg + 1];
+                let delta = b - a;
+                let len = delta.length();
+                if len < 0.015 {
+                    continue;
+                }
+                let dir = delta / len;
+                let (t1, t2) = tangent_basis(dir);
+                let u = (seg as f32 + 0.5) / (n_segs as f32);
+                // Taper gracefully at tail & tip
+                let taper = (u * std::f32::consts::PI).sin().clamp(0.18, 1.0);
+                let w_r = (line.width * taper).clamp(0.014, 0.09);
+                let along = (len * 0.62).clamp(w_r * 1.4, 0.55);
+                let mid = (a + b) * 0.5;
+                let cov = covariance_from_basis(dir, t1, t2, along, w_r, w_r * 0.7);
+                let seed = ((si * 37 + seg * 13) & 0xFF) as u8;
+                let mut sp = SplatGpu::new_volumetric(
+                    mid,
+                    (0.75 * line_alpha * taper).clamp(0.05, 1.4),
+                    cov,
+                    streak_rgb,
+                    0,
+                    SPLAT_KIND_VOLUMETRIC_MEDIA,
+                    seed,
+                    0.0,
+                    0.0,
+                    0.0,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                sp.cov1_kind[3] = pack_kind_footprint_mat(
+                    SPLAT_KIND_VOLUMETRIC_MEDIA,
+                    FootprintShape::SoftGaussian,
+                    seed,
+                    slot_vol,
+                );
                 out.splats.push(sp);
                 out.inst_ids.push(inst_id);
             }

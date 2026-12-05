@@ -9,7 +9,7 @@ use crate::types::{
     AudioTransform3D, DEFAULT_MIX_RATE, MAX_TELEMETRY_EVENTS, PlayingId, safe_f32,
 };
 use crate::wwise::{
-    CcWwisePortalParams, CcWwiseRoomParams, WwiseDynamicBridge, WwiseManifest, wwise_fnv1_hash,
+    SplaxWwisePortalParams, SplaxWwiseRoomParams, WwiseDynamicBridge, WwiseManifest, wwise_fnv1_hash,
 };
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
@@ -68,7 +68,7 @@ fn pattern_matches_event(pattern: &str, event: &str) -> bool {
 pub enum AudioDriverMode {
     /// Open real OS hardware via `cpal` (falls back to `NullAudioDriver` if unavailable).
     HardwareOrNull,
-    /// Deterministic offline capture driver recording stereo PCM for `claw audio bounce` & tests.
+    /// Deterministic offline capture driver recording stereo PCM for `splax audio bounce` & tests.
     CaptureOffline,
     /// Silent deterministic null driver.
     Null,
@@ -160,6 +160,11 @@ impl AudioEngine {
         engine
     }
 
+    /// Resume audio output after browser autoplay unlock (first user gesture) or mobile focus resume.
+    pub fn resume_hardware(&mut self) -> Result<(), String> {
+        self.driver.resume()
+    }
+
     /// Replace active data-driven RTPC modulation rules (typically populated from `ProjectManifest`).
     pub fn set_rtpc_bindings(&mut self, bindings: Vec<RtpcBindingRule>) {
         self.rtpc_bindings = bindings;
@@ -215,7 +220,7 @@ impl AudioEngine {
     }
 
     /// Re-evaluate active backend (`Auto` / `Native` / `Wwise` / `Null`).
-    /// When `Wwise` or `Auto` is chosen and `codeclaw_wwise` shared library is present, initializes native Wwise SDK;
+    /// When `Wwise` or `Auto` is chosen and `splax_wwise` shared library is present, initializes native Wwise SDK;
     /// otherwise seamlessly falls back to `NativeWwiseEmulation` (never panics, never blocks offline workflows).
     pub fn select_backend(
         &mut self,
@@ -433,7 +438,7 @@ impl AudioEngine {
         self.active_rooms.insert(room_id);
         if let Some(w) = self.wwise.as_mut() {
             let (_, fwd, up) = transform.to_wwise_lh();
-            w.set_room(&CcWwiseRoomParams {
+            w.set_room(&SplaxWwiseRoomParams {
                 room_id,
                 aux_bus_id: wwise_fnv1_hash(aux_bus),
                 reverb_level: safe_f32(reverb_level, 0.5).clamp(0.0, 1.0),
@@ -458,7 +463,7 @@ impl AudioEngine {
         self.active_portals.insert(portal_id);
         if let Some(w) = self.wwise.as_mut() {
             let (_, fwd, up) = transform.to_wwise_lh();
-            w.set_portal(&CcWwisePortalParams {
+            w.set_portal(&SplaxWwisePortalParams {
                 portal_id,
                 front_room_id,
                 back_room_id,

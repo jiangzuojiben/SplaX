@@ -4,7 +4,7 @@
 
 struct VolSplatUniform {
     // x = global density scale, y = resolved blend mode (1=Sorted, 2=Stoch1SPP, 3=Stoch4SPP),
-    // z = frame_seed, w = is_hd2d (0.0 or 1.0)
+    // z = frame_seed, w = reserved (0.0)
     params: vec4<f32>,
     // x = cpu_opaque_count, y = cpu_vol_count, z = use_cpu_counts (0/1), w = debug_view
     counts: vec4<u32>,

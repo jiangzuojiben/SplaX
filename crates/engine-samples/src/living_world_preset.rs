@@ -39,13 +39,13 @@ pub fn living_world_preset_world() -> GameWorld {
 
     engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
-        name: "CodeClaw — Living World Showcase".to_string(),
+        name: "SplaX — Living World Showcase".to_string(),
         default_res: 0.12,
         default_palette: Some("Endesga-32".to_string()),
         background: [0.16, 0.25, 0.42],
     });
 
-    // 1. PcgWorldComp controller (enables `claw pcg inspect` and Luau `ctx.pcg.get_seed()`)
+    // 1. PcgWorldComp controller (enables `splax pcg inspect` and Luau `ctx.pcg.get_seed()`)
     spawn_sample(&mut world, SampleBlueprint {
         name: "PcgController".into(),
         tags: vec!["pcg".into(), "living_world".into()],
@@ -705,9 +705,9 @@ pub fn living_world_preset_world() -> GameWorld {
             ..Default::default()
         },
         particle_volume: Some(ParticleVolumeComp {
-            half_extents: [0.62, 0.28, 0.62],
-            count: 240,
-            radius: 0.095,
+            half_extents: [0.56, 0.22, 0.56],
+            count: 260,
+            radius: 0.068,
             seed: 2026,
         }),
         material: Some(PixelMaterialComp {

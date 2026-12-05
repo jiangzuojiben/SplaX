@@ -259,7 +259,7 @@ impl ContactMatrixAsset {
     pub fn default_gameplay_matrix() -> Self {
         let ramp = Curve1D::linear(0.35, 1.0);
         Self {
-            name: "DefaultCodeClawContacts".into(),
+            name: "DefaultSplaXContacts".into(),
             rules: vec![
                 // 1. Metal x Stone Slash/Impact -> Golden Sparks + Scratch Mark + Surface Audio + Crisp Rumble
                 ContactRule {

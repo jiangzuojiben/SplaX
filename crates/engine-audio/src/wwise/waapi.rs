@@ -1,5 +1,5 @@
 /// Lightweight HTTP JSON-RPC client for Audiokinetic Wwise Authoring API (WAAPI, default `http://127.0.0.1:8080/waapi`).
-/// Uses workspace's optional `ureq` behind the `waapi` Cargo feature so shipping `claw-player` binaries stay lean (zero HTTP client).
+/// Uses workspace's optional `ureq` behind the `waapi` Cargo feature so shipping `splax-player` binaries stay lean (zero HTTP client).
 pub struct WaapiClient {
     pub endpoint: String,
     pub timeout_ms: u64,

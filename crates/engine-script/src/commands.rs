@@ -155,6 +155,17 @@ pub enum ScriptCommand {
         ramp_id: Option<u8>,
         duration: f32,
     },
+    SetMaterialEmissive {
+        entity: EntityId,
+        intensity: Option<f32>,
+        color: Option<[f32; 3]>,
+    },
+    SetLight {
+        entity: EntityId,
+        intensity: Option<f32>,
+        color: Option<[f32; 3]>,
+        enabled: Option<bool>,
+    },
     SpawnBlueprint {
         blueprint: EntityBlueprint,
         ttl: Option<f32>,
@@ -462,8 +473,30 @@ pub enum ScriptCommand {
     },
     /// Deferred VFX / Contact Matrix action emitted by Luau `ctx.vfx.*` or `ctx.contact.*`.
     VfxAction(ScriptVfxAction),
+    /// Deferred Unified 3D Wind Field action emitted by Luau `ctx.wind.*`.
+    WindAction(ScriptWindAction),
     /// Deferred Level Sequencer action emitted by Luau `ctx.sequence.*`.
     SequenceAction(ScriptSequenceAction),
+}
+
+/// Deferred Wind Field action executed by `EngineHost` (`wind_bridge`).
+#[derive(Clone, Debug)]
+pub enum ScriptWindAction {
+    SetGlobal {
+        direction: [f32; 3],
+        speed: f32,
+    },
+    SetGuidingTarget {
+        target: Option<[f32; 3]>,
+        weight: f32,
+    },
+    AddImpulse {
+        pos: [f32; 3],
+        dir: [f32; 3],
+        strength: f32,
+        radius: f32,
+        ttl: f32,
+    },
 }
 
 /// Deferred VFX / Ribbon / Contact action executed by `EngineHost::vfx`.
@@ -625,6 +658,7 @@ pub struct ScriptStepOutput {
     pub input_actions: Vec<ScriptInputAction>,
     pub debug_actions: Vec<ScriptDebugAction>,
     pub vfx_actions: Vec<ScriptVfxAction>,
+    pub wind_actions: Vec<ScriptWindAction>,
     pub camera_actions: Vec<ScriptCameraAction>,
     pub sequence_actions: Vec<ScriptSequenceAction>,
     pub scene_actions: Vec<ScriptSceneAction>,
@@ -651,6 +685,7 @@ impl ScriptStepOutput {
         self.input_actions.extend(other.input_actions);
         self.debug_actions.extend(other.debug_actions);
         self.vfx_actions.extend(other.vfx_actions);
+        self.wind_actions.extend(other.wind_actions);
         self.camera_actions.extend(other.camera_actions);
         self.sequence_actions.extend(other.sequence_actions);
         self.scene_actions.extend(other.scene_actions);

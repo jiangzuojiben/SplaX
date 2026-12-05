@@ -824,7 +824,7 @@ pub fn preset_mpm_playground() -> GameWorld {
         ..Default::default()
     });
 
-    // 11. First-Class Main Game Camera entity (adopted by claw-player & previewable in claw-studio!)
+    // 11. First-Class Main Game Camera entity (adopted by splax-player & previewable in splax-studio!)
     spawn_sample(&mut world, SampleBlueprint {
         name: "MainCamera".into(),
         tags: vec!["camera".into(), "main".into()],
@@ -2320,7 +2320,7 @@ pub fn preset_terrain_valley() -> GameWorld {
 
     engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
-        name: "CodeClaw — Terrain Valley Showcase".to_string(),
+        name: "SplaX — Terrain Valley Showcase".to_string(),
         default_res: 0.12,
         default_palette: Some("Endesga-32".to_string()),
         background: [0.16, 0.24, 0.38],

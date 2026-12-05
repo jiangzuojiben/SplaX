@@ -1,6 +1,7 @@
+use engine_core::time::Instant;
 use engine_splat::scene_script::SceneScript;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, SystemTime};
+use std::time::{Duration, SystemTime};
 
 /// Lightweight polling hot-reload watcher for JSON/RON scene scripts.
 pub struct SceneHotReloader {
@@ -79,5 +80,112 @@ impl SceneHotReloader {
 impl Default for SceneHotReloader {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_script_with_mtime(path: &std::path::Path, content: &str, mtime: SystemTime) {
+        std::fs::write(path, content).expect("write test scene script");
+        let file = std::fs::OpenOptions::new()
+            .write(true)
+            .open(path)
+            .expect("open test scene script for mtime update");
+        file.set_modified(mtime).expect("set_modified");
+    }
+
+    #[test]
+    fn scene_hot_reloader_idle_when_unchanged_and_detects_modifications() {
+        let path = std::env::temp_dir().join(format!(
+            "splax_hot_reload_test_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let base_time = SystemTime::now();
+        let v1 = r#"{ "name": "InitialScene", "solids": [], "emitters": [] }"#;
+        write_script_with_mtime(&path, v1, base_time);
+
+        let mut reloader = SceneHotReloader::new();
+        assert_eq!(reloader.last_status, "Idle");
+        assert!(reloader.enabled);
+        // Zero poll interval for deterministic fast unit testing
+        reloader.poll_interval = Duration::from_millis(0);
+
+        reloader.watch(path.clone());
+        assert!(reloader.last_status.starts_with("Watching "));
+        assert!(
+            reloader.poll_changed_path().is_none(),
+            "Unchanged file must remain idle"
+        );
+        assert!(
+            reloader.poll().is_none(),
+            "Unchanged file must not emit reload result"
+        );
+
+        // Modify content + advance modification timestamp
+        let v2 = r#"{ "name": "UpdatedScene", "solids": [], "emitters": [] }"#;
+        write_script_with_mtime(&path, v2, base_time + Duration::from_secs(2));
+
+        let reloaded = reloader
+            .poll()
+            .expect("Modified scene file must trigger reload")
+            .expect("Valid JSON scene script must parse");
+        assert_eq!(reloaded.name, "UpdatedScene");
+        assert!(reloader.last_status.contains("UpdatedScene"));
+
+        // Subsequent poll without new changes must stay idle
+        assert!(
+            reloader.poll_changed_path().is_none(),
+            "Reloader must stay idle after consuming update"
+        );
+
+        // Malformed content triggers Err and updates last_status
+        write_script_with_mtime(&path, "{ invalid json", base_time + Duration::from_secs(4));
+        let err = reloader
+            .poll()
+            .expect("Modified malformed file must trigger poll")
+            .expect_err("Malformed JSON must return Err");
+        assert!(!err.is_empty());
+        assert_eq!(reloader.last_status, err);
+
+        // Disabled reloader ignores further modifications
+        reloader.enabled = false;
+        write_script_with_mtime(&path, v1, base_time + Duration::from_secs(6));
+        assert!(reloader.poll_changed_path().is_none());
+
+        // Clear resets state to Idle
+        reloader.clear();
+        assert!(reloader.path.is_none());
+        assert_eq!(reloader.last_status, "Idle");
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn scene_hot_reloader_respects_poll_interval_throttle() {
+        let path = std::env::temp_dir().join(format!(
+            "splax_hot_reload_throttle_{}.json",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+
+        let base_time = SystemTime::now();
+        let v1 = r#"{ "name": "ThrottleScene", "solids": [], "emitters": [] }"#;
+        write_script_with_mtime(&path, v1, base_time);
+
+        let mut reloader = SceneHotReloader::new();
+        reloader.poll_interval = Duration::from_secs(60);
+        reloader.watch(path.clone());
+
+        write_script_with_mtime(&path, v1, base_time + Duration::from_secs(2));
+        assert!(
+            reloader.poll_changed_path().is_none(),
+            "Poll before poll_interval elapses must be throttled"
+        );
+
+        let _ = std::fs::remove_file(&path);
     }
 }

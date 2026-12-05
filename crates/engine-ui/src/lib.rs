@@ -1,13 +1,17 @@
 //! Pure-Rust Headless Pixel-Art Retained UI (`engine-ui`, L0 crate — zero wgpu/egui/mlua deps).
-//! Renders identically in `claw-player`, `claw-studio` Play Viewport, and headless `claw render shot`!
+//! Renders identically in `splax-player`, `splax-studio` Play Viewport, and headless `splax render shot`!
 
 pub mod font;
 pub mod layout;
 
-pub use font::{GLYPH_H, GLYPH_W, glyph_5x7, measure_text_px};
+pub use font::{
+    CachedGlyph, DEFAULT_FONT_LICENSE, DEFAULT_FONT_NAME, GLYPH_H, GLYPH_W, UiFontStyle,
+    UiGlyphAtlas, default_font_bytes, default_ui_atlas, glyph_5x7, measure_text_px,
+    measure_text_px_legacy_5x7,
+};
 pub use layout::{
-    ComputedUiNode, UiClickEvent, UiQuadVertex, UiRect, build_ui_quad_batch, compute_ui_layout,
-    hit_test_ui,
+    ComputedUiNode, UiClickEvent, UiQuadVertex, UiRect, build_ui_quad_batch,
+    build_ui_quad_batch_with_atlas, compute_ui_layout, hit_test_ui,
 };
 
 use schemars::JsonSchema;
@@ -78,6 +82,9 @@ pub struct UiNode {
     pub text_color: [u8; 4],
     #[serde(default = "default_font_scale")]
     pub font_scale: f32,
+    /// Font rasterization mode (`smooth` Smiley Sans default, `crisp_pixel`, or `legacy5x7`).
+    #[serde(default)]
+    pub font_style: UiFontStyle,
     /// Normalized fill `[0.0, 1.0]` for `ProgressBar`.
     #[serde(default = "default_one")]
     pub value: f32,
@@ -144,6 +151,7 @@ impl Default for UiNode {
             text: String::new(),
             text_color: default_text_color(),
             font_scale: default_font_scale(),
+            font_style: UiFontStyle::default(),
             value: 1.0,
             fill_color: default_fill_color(),
             image_uri: None,
@@ -171,6 +179,7 @@ impl UiNode {
             text: String::new(),
             text_color: default_text_color(),
             font_scale: 2.0,
+            font_style: UiFontStyle::default(),
             value: 1.0,
             fill_color: default_fill_color(),
             image_uri: None,
@@ -382,7 +391,7 @@ impl UiCanvasComp {
         self.root.remove_child_recursive(id)
     }
 
-    /// Flat inspection snapshot for CLI (`claw ui inspect`) and Luau (`ctx.ui.inspect()`).
+    /// Flat inspection snapshot for CLI (`splax ui inspect`) and Luau (`ctx.ui.inspect()`).
     pub fn inspect_summary(&self) -> serde_json::Value {
         fn collect(node: &UiNode, out: &mut Vec<serde_json::Value>) {
             out.push(serde_json::json!({
@@ -492,5 +501,46 @@ mod tests {
         let tag = visible.iter().find(|n| n.id == "boss_tag").unwrap();
         assert!((tag.rect.x - 260.0).abs() < 1e-3);
         assert!((tag.rect.y - 108.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn smiley_sans_default_atlas_rasterizes_cjk_latin_smooth_crisp_and_legacy5x7() {
+        assert!(!default_font_bytes().is_empty(), "Smiley Sans TTF must be embedded by default");
+        let mut atlas = UiGlyphAtlas::new_default();
+        assert!(atlas.has_truetype_font());
+        let initial_gen = atlas.generation();
+
+        // Reserved (0..2, 0..2) solid white block must be 255
+        assert_eq!(atlas.pixels()[0], 255);
+        assert_eq!(atlas.pixels()[1], 255);
+
+        // Rasterize mixed Chinese + Latin string in both Smooth and CrispPixel styles
+        let mut canvas = UiCanvasComp::default();
+        let mut lbl_cjk = UiNode::label("cjk", "得意黑 SCORE: 25 英雄!", UiAnchor::TopLeft, [8.0, 8.0]);
+        lbl_cjk.font_style = UiFontStyle::Smooth;
+        let mut lbl_crisp = UiNode::label("crisp", "硬边像素 100%", UiAnchor::TopLeft, [8.0, 40.0]);
+        lbl_crisp.font_style = UiFontStyle::CrispPixel;
+        let mut lbl_legacy = UiNode::label("legacy", "LEGACY 5X7", UiAnchor::TopLeft, [8.0, 72.0]);
+        lbl_legacy.font_style = UiFontStyle::Legacy5x7;
+        canvas.root.children.push(lbl_cjk);
+        canvas.root.children.push(lbl_crisp);
+        canvas.root.children.push(lbl_legacy);
+
+        let laid = compute_ui_layout(&canvas, 640, 360, |_, _| None);
+        let (verts, indices) = build_ui_quad_batch_with_atlas(&laid, 640, 360, None, None, &mut atlas);
+        assert!(!verts.is_empty());
+        assert_eq!(indices.len() % 6, 0);
+        assert!(
+            atlas.generation() > initial_gen,
+            "Rasterizing CJK & Latin glyphs must bump atlas generation"
+        );
+        // Verify Chinese glyph '得' produced actual non-zero coverage pixels inside the R8Unorm atlas
+        let g_cjk = atlas.get_or_rasterize('得', 18.0, false).expect("CJK glyph '得'");
+        assert!(g_cjk.size_px[0] > 4.0 && g_cjk.size_px[1] > 4.0);
+        let non_white_cov = atlas.pixels()[4 * atlas.width() as usize..]
+            .iter()
+            .filter(|&&b| b > 0)
+            .count();
+        assert!(non_white_cov > 100, "Expected rasterized Smiley Sans coverage pixels, got {non_white_cov}");
     }
 }

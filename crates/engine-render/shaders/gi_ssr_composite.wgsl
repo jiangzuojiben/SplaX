@@ -41,6 +41,8 @@ struct LightingUniform {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
+    debug_flags: vec4<u32>,  // x=show_flags, y=override_flags, z=compare_mode, w=quad_preset
+    debug_params: vec4<f32>, // x=split_x, y=override_rough, z=override_metal, w=ev_bias
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -252,39 +254,72 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let direct_s = textureLoad(direct_hdr, px, 0);
     let debug_mode = style.counts_debug.z;
 
+    let is_indirect_subview = (debug_mode == 9u || debug_mode == 10u
+        || (debug_mode >= 23u && debug_mode <= 27u));
     if (alb_a.a < 0.08) {
-        if (debug_mode == 9u || debug_mode == 10u) {
+        if (is_indirect_subview) {
             return vec4<f32>(0.0, 0.0, 0.0, 0.0);
         }
         return vec4<f32>(direct_s.rgb, 0.0);
     }
 
+    let show_mask = light_u.debug_flags.x;
+    let ovr_mask = light_u.debug_flags.y;
+    let show_sky = (show_mask & 4u) != 0u;
+    let show_vct = (show_mask & 8u) != 0u;
+    let show_ssgi = (show_mask & 16u) != 0u;
+    let show_ssr = (show_mask & 32u) != 0u;
+    let show_ao = (show_mask & 64u) != 0u;
+    let show_emissive = (show_mask & 128u) != 0u;
+
+    let is_clay = debug_mode == 17u;
+    let is_lighting_only = debug_mode == 29u;
+    let is_detail_lighting = debug_mode == 30u;
+    let force_neutral_albedo = is_detail_lighting || ((ovr_mask & 1u) != 0u);
+
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
-    let shading_model = pbr_u.a & 0xFu;
+    let raw_shading_model = pbr_u.a & 0xFu;
+    let shading_model = select(raw_shading_model, SHADING_DEFAULT_LIT, is_clay || is_lighting_only || is_detail_lighting);
 
     let mat_len = arrayLength(&materials);
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
     let mat = materials[mat_id];
-    let emissive = mat.emissive_sss.xyz;
+    let raw_emissive = select(vec3<f32>(0.0), mat.emissive_sss.xyz, show_emissive);
+    let emissive = select(raw_emissive, raw_emissive * 0.35, is_clay);
 
-    if (shading_model == SHADING_UNLIT) {
-        if (debug_mode == 9u || debug_mode == 10u) {
+    if (!is_clay && !is_lighting_only && !is_detail_lighting && shading_model == SHADING_UNLIT) {
+        if (is_indirect_subview) {
             return vec4<f32>(0.0, 0.0, 0.0, alb_a.a);
         }
         return vec4<f32>(direct_s.rgb, alb_a.a);
     }
 
-    let albedo = alb_a.rgb / max(alb_a.a, 0.12);
+    let raw_albedo = alb_a.rgb / max(alb_a.a, 0.12);
+    var albedo = raw_albedo;
+    if (is_clay) {
+        albedo = vec3<f32>(0.55, 0.55, 0.55);
+    } else if (is_lighting_only) {
+        albedo = vec3<f32>(0.50, 0.50, 0.50);
+    } else if (force_neutral_albedo) {
+        albedo = vec3<f32>(0.18, 0.18, 0.18);
+    }
+
     let n = decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy);
     let depth = textureLoad(gbuf_depth, px, 0).r;
-    let rough = f32(pbr_u.r) / 255.0;
-    let metal = f32(pbr_u.g) / 255.0;
+    var rough = select(f32(pbr_u.r) / 255.0, 0.72, is_clay || is_lighting_only);
+    var metal = select(f32(pbr_u.g) / 255.0, 0.0, is_clay || is_lighting_only);
+    if ((ovr_mask & 2u) != 0u) {
+        rough = light_u.debug_params.y;
+    }
+    if ((ovr_mask & 4u) != 0u) {
+        metal = light_u.debug_params.z;
+    }
     let mat_ao = f32(pbr_u.b) / 255.0;
 
     let ao_bent = textureLoad(ao_bent_tex, px, 0);
-    let combined_ao = clamp(mat_ao * ao_bent.w, 0.05, 1.0);
-    let bent_n = select(n, normalize(ao_bent.xyz), dot(ao_bent.xyz, ao_bent.xyz) > 1e-4);
+    let combined_ao = select(1.0, clamp(mat_ao * ao_bent.w, 0.05, 1.0), show_ao);
+    let bent_n = select(n, normalize(ao_bent.xyz), show_ao && dot(ao_bent.xyz, ao_bent.xyz) > 1e-4);
 
     let px_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_pos = reconstruct_world_pos_gi(px_uv, depth);
@@ -297,14 +332,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ambient = style.bg_ambient.w;
 
     // ─── Tier 1: Sky L2 SH Diffuse + Roughness-Blurred Sky Specular IBL ────────
-    let sky_diff = eval_sky_sh_diffuse(bent_n) * (light_u.gi_weights.w * ambient * 1.15);
-    let sky_spec = eval_sky_specular(r_vec, surf.roughness) * (ambient * 1.15);
+    let sky_diff = select(vec3<f32>(0.0), eval_sky_sh_diffuse(bent_n) * (light_u.gi_weights.w * ambient * 1.15), show_sky);
+    let sky_spec = select(vec3<f32>(0.0), eval_sky_specular(r_vec, surf.roughness) * (ambient * 1.15), show_sky);
 
     var indirect_diff = sky_diff;
     var indirect_spec = sky_spec;
+    var vct_only_col = vec3<f32>(0.0);
+    var ssgi_only_col = vec3<f32>(0.0);
+    var ssr_only_col = vec3<f32>(0.0);
 
     // ─── Tier 2 (D2): 3DGS Surfel-Injected 5-Cone Deterministic Voxel Cone Tracing ──
-    if (gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
+    if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
         let onb = build_onb_gi(n);
         let voxel_sz = max(light_u.surfel_bounds.w, 1.0) / 32.0;
         let cone_origin = world_pos + n * (voxel_sz * 0.95);
@@ -323,13 +361,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
         let vct_diff = (c0.rgb * 0.28 + (c1.rgb + c2.rgb + c3.rgb + c4.rgb) * 0.18) * light_u.gi_weights.x;
         let vct_occ = clamp(c0.a * 0.28 + (c1.a + c2.a + c3.a + c4.a) * 0.18, 0.0, 1.0);
-        // Replace occluded sky fraction with VCT bounce radiance (physically energy conserving!)
         indirect_diff = sky_diff * (1.0 - vct_occ * 0.65) + vct_diff;
 
         // Glossy VCT Specular Cone
         let spec_aperture = clamp(mix(0.08, 0.65, surf.roughness * surf.roughness), 0.08, 0.65);
         let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, spec_aperture, 6);
-        indirect_spec = mix(sky_spec, vct_spec_c.rgb * light_u.gi_weights.x, clamp(vct_spec_c.a, 0.0, 0.92));
+        let vct_spec = vct_spec_c.rgb * light_u.gi_weights.x;
+        indirect_spec = mix(sky_spec, vct_spec, clamp(vct_spec_c.a, 0.0, 0.92));
+        vct_only_col = vct_diff + vct_spec * clamp(vct_spec_c.a, 0.0, 0.92) * 0.35;
     }
 
     // ─── Tier 3: Virtual Hi-Z SSGI + Hi-Z SSR (Fallback: SSR -> VCT Spec -> Sky IBL) ──
@@ -338,7 +377,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let onb = build_onb_gi(n);
 
         // SSGI: 4 deterministic blue-noise cosine-weighted hemisphere rays (short-range color bleed)
-        if (light_u.gi_weights.y > 0.001) {
+        if (show_ssgi && light_u.gi_weights.y > 0.001) {
             var ssgi_sum = vec3<f32>(0.0);
             var ssgi_w = 0.0;
             let ssgi_max_dist = clamp(light_u.surfel_bounds.w * 0.22, 1.2, 4.5);
@@ -352,16 +391,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let ssgi_rad = (ssgi_sum * 0.25) * light_u.gi_weights.y;
             let ssgi_conf = clamp(ssgi_w * 0.25, 0.0, 0.65);
             indirect_diff = mix(indirect_diff, indirect_diff * 0.6 + ssgi_rad, ssgi_conf);
+            ssgi_only_col = ssgi_rad;
         }
 
         // SSR: Virtual Hi-Z reflection raymarch for smooth/metallic/clearcoat surfaces
         let eff_rough = select(surf.roughness, min(surf.roughness, surf.clear_coat_roughness), surf.shading_model == SHADING_CLEAR_COAT);
-        if (light_u.gi_weights.z > 0.001 && eff_rough < 0.72) {
+        if (show_ssr && light_u.gi_weights.z > 0.001 && eff_rough < 0.72) {
             let ssr_max_dist = clamp(light_u.surfel_bounds.w * 0.45, 2.5, 10.0);
             let ssr_hit = trace_virtual_hiz_ray(world_pos + n * 0.03, r_vec, ssr_max_dist, 12, bn, dims, px);
             let rough_fade = clamp(1.0 - (eff_rough / 0.72), 0.0, 1.0);
             let ssr_blend = clamp(ssr_hit.a * rough_fade * light_u.gi_weights.z, 0.0, 0.95);
             indirect_spec = mix(indirect_spec, ssr_hit.rgb, ssr_blend);
+            ssr_only_col = ssr_hit.rgb * ssr_blend;
         }
     }
 
@@ -386,9 +427,28 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (debug_mode == 10u) {
         return vec4<f32>(max(indirect_spec * spec_occ, vec3<f32>(0.0)), alb_a.a);
     }
+    if (debug_mode == 23u) {
+        return vec4<f32>(max(final_ind_diff + final_ind_spec, vec3<f32>(0.0)), alb_a.a);
+    }
+    if (debug_mode == 24u) {
+        return vec4<f32>(max(sky_diff * ao_mb + sky_spec * env_brdf * spec_occ, vec3<f32>(0.0)), alb_a.a);
+    }
+    if (debug_mode == 25u) {
+        return vec4<f32>(max(vct_only_col, vec3<f32>(0.0)), alb_a.a);
+    }
+    if (debug_mode == 26u) {
+        return vec4<f32>(max(ssgi_only_col, vec3<f32>(0.0)), alb_a.a);
+    }
+    if (debug_mode == 27u) {
+        return vec4<f32>(max(ssr_only_col, vec3<f32>(0.0)), alb_a.a);
+    }
 
     let direct_only = max(direct_s.rgb - emissive, vec3<f32>(0.0));
     let pbr_lit = direct_only + final_ind_diff + final_ind_spec;
-    let final_hdr = mix(albedo, pbr_lit, style.sun_relight.w) + emissive;
+    if (is_lighting_only || is_detail_lighting) {
+        return vec4<f32>(max(pbr_lit, vec3<f32>(0.0)), alb_a.a);
+    }
+    let relight_w = select(style.sun_relight.w, 1.0, is_clay);
+    let final_hdr = mix(albedo, pbr_lit, relight_w) + emissive;
     return vec4<f32>(max(final_hdr, vec3<f32>(0.0)), alb_a.a);
 }

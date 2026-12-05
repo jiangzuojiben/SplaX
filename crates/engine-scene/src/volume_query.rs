@@ -170,3 +170,176 @@ pub fn raycast_volumes_transmittance_cpu(
 
     ((-total_tau).exp().clamp(0.0, 1.0), total_tau, hit_entity)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_ecs::components::Transform;
+    use engine_ecs::world::{EntityBlueprint, SceneMeta};
+
+    fn procedural_volume(shape: VolumeProceduralShape, density_scale: f32) -> VolumeComp {
+        VolumeComp {
+            source: VolumeSourceKind::Procedural {
+                shape,
+                fbm_octaves: 3,
+                fbm_scale: 3.5,
+                scroll_vel: [0.0, -0.45, 0.0],
+                edge_softness: 0.15,
+            },
+            density_scale,
+            absorption_scale: 1.0,
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn eval_volume_local_density_covers_all_procedural_shapes_and_bounds() {
+        let sphere = procedural_volume(VolumeProceduralShape::Sphere, 1.0);
+        assert!(eval_volume_local_density_cpu(&sphere, Vec3::ZERO) > 0.99);
+        assert_eq!(eval_volume_local_density_cpu(&sphere, Vec3::new(0.49, 0.49, 0.0)), 0.0);
+        assert_eq!(eval_volume_local_density_cpu(&sphere, Vec3::new(0.51, 0.0, 0.0)), 0.0);
+
+        let box_vol = procedural_volume(VolumeProceduralShape::Box, 1.0);
+        assert!(eval_volume_local_density_cpu(&box_vol, Vec3::ZERO) > 0.99);
+        // Corner inside [-0.45, 0.45]^3 is positive for Box, whereas outside sphere radius 0.46
+        let corner = Vec3::new(0.35, 0.35, 0.35);
+        assert!(eval_volume_local_density_cpu(&box_vol, corner) > 0.2);
+        assert_eq!(eval_volume_local_density_cpu(&sphere, corner), 0.0);
+
+        let cyl = procedural_volume(VolumeProceduralShape::Cylinder, 1.0);
+        assert!(eval_volume_local_density_cpu(&cyl, Vec3::ZERO) > 0.99);
+        assert!(eval_volume_local_density_cpu(&cyl, Vec3::new(0.0, 0.40, 0.0)) > 0.2);
+        assert_eq!(eval_volume_local_density_cpu(&cyl, Vec3::new(0.47, 0.0, 0.0)), 0.0);
+
+        let plume = procedural_volume(VolumeProceduralShape::Plume, 1.0);
+        // Rising plume is wide near the bottom (y = -0.45) and narrows sharply near the top (y = +0.45)
+        let d_base = eval_volume_local_density_cpu(&plume, Vec3::new(0.30, -0.45, 0.0));
+        let d_top = eval_volume_local_density_cpu(&plume, Vec3::new(0.30, 0.45, 0.0));
+        assert!(d_base > 0.5, "plume base at r=0.30 should be dense (got {d_base})");
+        assert_eq!(d_top, 0.0, "plume top at r=0.30 should narrow to zero");
+    }
+
+    #[test]
+    fn sample_world_volume_density_and_multi_volume_beer_lambert_transmittance() {
+        crate::plugins::ensure_builtin_components_registered();
+
+        // Single-volume worlds vs combined two-volume world to verify multiplicative Beer-Lambert T1 * T2
+        let mut w1 = GameWorld::new(SceneMeta::default());
+        let v1_comp = procedural_volume(VolumeProceduralShape::Sphere, 1.2);
+        let v1_tr = Transform {
+            pos: [-1.5, 0.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            ..Default::default()
+        };
+        w1.spawn_blueprint(
+            EntityBlueprint {
+                name: "SmokeA".into(),
+                transform: v1_tr,
+                ..Default::default()
+            }
+            .with_comp("volume", &v1_comp),
+        );
+
+        let mut w2 = GameWorld::new(SceneMeta::default());
+        let v2_comp = procedural_volume(VolumeProceduralShape::Box, 3.0);
+        let v2_tr = Transform {
+            pos: [1.5, 0.0, 0.0],
+            scale: [2.0, 2.0, 2.0],
+            ..Default::default()
+        };
+        w2.spawn_blueprint(
+            EntityBlueprint {
+                name: "SmokeB".into(),
+                transform: v2_tr,
+                ..Default::default()
+            }
+            .with_comp("volume", &v2_comp),
+        );
+
+        let mut w_both = GameWorld::new(SceneMeta::default());
+        let id1 = w_both.spawn_blueprint(
+            EntityBlueprint {
+                name: "SmokeA".into(),
+                transform: v1_tr,
+                ..Default::default()
+            }
+            .with_comp("volume", &v1_comp),
+        );
+        let id2 = w_both.spawn_blueprint(
+            EntityBlueprint {
+                name: "SmokeB".into(),
+                transform: v2_tr,
+                ..Default::default()
+            }
+            .with_comp("volume", &v2_comp),
+        );
+        // Disabled volume & inactive volume along the same ray must contribute zero optical depth
+        let mut disabled_comp = procedural_volume(VolumeProceduralShape::Box, 8.0);
+        disabled_comp.enabled = false;
+        w_both.spawn_blueprint(
+            EntityBlueprint {
+                name: "DisabledSmoke".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    scale: [2.0, 2.0, 2.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("volume", &disabled_comp),
+        );
+        w_both.spawn_blueprint(
+            EntityBlueprint {
+                name: "InactiveSmoke".into(),
+                active: false,
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    scale: [2.0, 2.0, 2.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("volume", &procedural_volume(VolumeProceduralShape::Box, 8.0)),
+        );
+
+        // World density sampling honors active & enabled flags
+        assert!((sample_world_volume_density(&w_both, Vec3::new(-1.5, 0.0, 0.0)) - 1.2).abs() < 0.02);
+        assert!((sample_world_volume_density(&w_both, Vec3::new(1.5, 0.0, 0.0)) - 3.0).abs() < 0.02);
+        assert_eq!(sample_world_volume_density(&w_both, Vec3::ZERO), 0.0);
+
+        let from = Vec3::new(-4.0, 0.0, 0.0);
+        let to = Vec3::new(4.0, 0.0, 0.0);
+
+        let (t1, tau1, _) = raycast_world_volume_transmittance(&w1, from, to);
+        let (t2, tau2, _) = raycast_world_volume_transmittance(&w2, from, to);
+        let (t_both, tau_both, hit_both) = raycast_world_volume_transmittance(&w_both, from, to);
+
+        assert!(t1 > 0.0 && t1 < 1.0 && tau1 > 0.5);
+        assert!(t2 > 0.0 && t2 < t1 && tau2 > tau1);
+        assert!(
+            (tau_both - (tau1 + tau2)).abs() < 1e-4,
+            "optical depths must add: tau_both={tau_both} vs {}",
+            tau1 + tau2
+        );
+        assert!(
+            (t_both - t1 * t2).abs() < 1e-4,
+            "Beer-Lambert transmittances must multiply: t_both={t_both} vs {}",
+            t1 * t2
+        );
+        assert!(
+            (t_both - (-tau_both).exp()).abs() < 1e-4,
+            "transmittance must equal exp(-tau)"
+        );
+        assert_eq!(hit_both, Some(id2), "densest hit must be SmokeB (#{})", id2.0);
+        assert_ne!(hit_both, Some(id1));
+
+        // Ray missing all volumes and zero-length ray return clear transmittance = 1.0
+        let (t_miss, tau_miss, hit_miss) =
+            raycast_world_volume_transmittance(&w_both, Vec3::new(-4.0, 5.0, 0.0), Vec3::new(4.0, 5.0, 0.0));
+        assert_eq!((t_miss, tau_miss, hit_miss), (1.0, 0.0, None));
+        let (t_zero, tau_zero, hit_zero) =
+            raycast_world_volume_transmittance(&w_both, Vec3::ZERO, Vec3::ZERO);
+        assert_eq!((t_zero, tau_zero, hit_zero), (1.0, 0.0, None));
+    }
+}

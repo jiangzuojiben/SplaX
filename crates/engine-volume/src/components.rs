@@ -183,7 +183,7 @@ pub struct VolumeComp {
     /// Linear RGB volumetric self-emission tint (toxic glow, magic mist).
     #[serde(default)]
     pub emissive_color: [f32; 3],
-    /// Self-emission intensity multiplier (drives Phase 4 Karis HDR Bloom).
+    /// Self-emission intensity multiplier (drives Phase 4 FFT Convolution HDR Bloom).
     #[serde(default)]
     pub emissive_intensity: f32,
     /// Peak physical blackbody temperature in Kelvin (e.g. `2600.0` for campfire, `4200.0` for explosion).

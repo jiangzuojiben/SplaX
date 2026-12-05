@@ -484,7 +484,7 @@ struct ActiveBlend {
 #[derive(Clone, Debug, Default)]
 pub struct CameraBrainRuntime {
     pub active_vcam: Option<u64>,
-    /// Optional forced override set by `Sequencer` `CameraCutTrack` or `ctx.camera.blend_to` / CLI `claw cam blend`.
+    /// Optional forced override set by `Sequencer` `CameraCutTrack` or `ctx.camera.blend_to` / CLI `splax cam blend`.
     pub forced_vcam: Option<u64>,
     pub current_pose: Option<ResolvedCameraPose>,
     blend: Option<ActiveBlend>,

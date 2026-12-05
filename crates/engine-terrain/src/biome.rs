@@ -105,7 +105,7 @@ impl Default for BiomeLayer {
     }
 }
 
-/// Canonical 6-biome Endesga-32 inspired palette matching CodeClaw's pixel-art look:
+/// Canonical 6-biome Endesga-32 inspired palette matching SplaX's pixel-art look:
 /// `0 = Grass`, `1 = DirtPath`, `2 = RockCliff`, `3 = SandShore`, `4 = SnowPeak`, `5 = RiverBed`.
 pub fn default_biomes() -> Vec<BiomeLayer> {
     vec![

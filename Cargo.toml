@@ -8,6 +8,7 @@ members = [
     "crates/engine-vfs",
     "crates/engine-splat",
     "crates/engine-volume",
+    "crates/engine-wind",
     "crates/engine-terrain",
     "crates/engine-pcg",
     "crates/engine-chemistry",
@@ -32,14 +33,17 @@ members = [
     "crates/engine-editor",
     "apps/studio",
     "apps/player",
+    "apps/player-web",
+    "apps/player-mobile",
     "apps/cli",
+    "tools/xtask",
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.1.0"
 edition = "2024"
-authors = ["CodeClaw Contributors"]
-description = "CodeClaw — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"
+authors = ["SplaX Contributors"]
+description = "SplaX — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"
 
 [workspace.dependencies]
 # Core & Math
@@ -54,6 +58,13 @@ flate2 = "1.1"
 base64 = "0.22"
 log = "0.4"
 env_logger = "0.11"
+web-time = "1.1"
+
+# WebAssembly & Browser bindings (WebGPU / Web Audio / IndexedDB / Luau Sidecar)
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+js-sys = "0.3"
+web-sys = "0.3"
 
 # ECS & Concurrency
 hecs = "0.10"
@@ -67,12 +78,14 @@ libloading = "0.8"
 # Graphics, Windowing & UI
 wgpu = "24"
 winit = "0.30"
+ab_glyph = "0.2"
 egui = "0.31"
 egui-wgpu = "0.31"
 egui-winit = "0.31"
+egui_commonmark = { version = "0.20", default-features = false, features = ["pulldown_cmark"] }
 egui_dock = { version = "0.16", features = ["serde"] }
 pollster = "0.4"
-image = { version = "0.25", default-features = false, features = ["png"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "hdr", "exr"] }
 rfd = "0.15"
 
 # Agent CLI & Localhost JSON-RPC IPC (lean, zero async runtime / zero TLS)
@@ -91,6 +104,7 @@ engine-cinematics = { path = "crates/engine-cinematics" }
 engine-vfs = { path = "crates/engine-vfs" }
 engine-splat = { path = "crates/engine-splat" }
 engine-volume = { path = "crates/engine-volume" }
+engine-wind = { path = "crates/engine-wind" }
 engine-terrain = { path = "crates/engine-terrain" }
 engine-pcg = { path = "crates/engine-pcg" }
 engine-chemistry = { path = "crates/engine-chemistry" }
@@ -117,3 +131,21 @@ engine-editor = { path = "crates/engine-editor" }
 [profile.release]
 opt-level = 3
 lto = "thin"
+
+# Shipping native/mobile export templates (full LTO, stripped symbols, minimal binary footprint)
+[profile.shipping]
+inherits = "release"
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"
+
+# WebGPU WASM export template (optimize aggressively for download size)
+[profile.wasm-shipping]
+inherits = "release"
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+strip = "symbols"
+panic = "abort"

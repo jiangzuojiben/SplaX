@@ -1,0 +1,33 @@
+plugins {
+    id("com.android.application") version "8.7.0"
+}
+
+android {
+    namespace = "{{APP_ID}}"
+    compileSdk = {{TARGET_SDK}}
+
+    defaultConfig {
+        applicationId = "{{APP_ID}}"
+        minSdk = {{MIN_SDK}}
+        targetSdk = {{TARGET_SDK}}
+        versionCode = 1
+        versionName = "{{VERSION}}"
+        ndk {
+            abiFilters += listOf("arm64-v8a")
+        }
+    }
+
+    buildFeatures {
+        prefab = true
+    }
+
+    packaging {
+        jniLibs {
+            useLegacyPackaging = false
+        }
+    }
+}
+
+dependencies {
+    implementation("androidx.games:games-activity:3.0.5")
+}

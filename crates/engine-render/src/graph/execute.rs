@@ -122,6 +122,17 @@ pub(crate) fn execute_graph<'a>(
     pool.begin_frame();
     bind_cache.begin_frame(pool.frame_index());
 
+    // 0. Reserve any pooled textures re-imported via `ExternalTexture::Retained` before acquiring transients
+    for node in &builder.textures {
+        if let TextureNode::Imported {
+            external: ExternalTexture::Retained { retained, .. },
+            ..
+        } = node
+        {
+            pool.reserve_imported_texture(retained.id);
+        }
+    }
+
     // 1. Resolve/allocate physical transient textures & buffers for surviving passes only
     let mut resolved_textures: Vec<ResolvedTexture<'a>> =
         Vec::with_capacity(builder.textures.len());

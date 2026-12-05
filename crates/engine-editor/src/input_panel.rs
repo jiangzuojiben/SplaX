@@ -98,8 +98,8 @@ pub fn draw_input_panel(
                 let track = host.enhanced_input.stop_recording();
                 let frames = track.frames.len();
                 if let Some(path) = rfd::FileDialog::new()
-                    .add_filter("CodeClaw Replay", &["clawreplay", "json"])
-                    .set_file_name("session.clawreplay")
+                    .add_filter("SplaX Replay", &["splaxreplay", "json"])
+                    .set_file_name("session.splaxreplay")
                     .save_file()
                 {
                     match track.to_json_pretty().and_then(|j| {
@@ -133,7 +133,7 @@ pub fn draw_input_panel(
             );
         } else if ui.small_button("▶ Replay…").clicked() {
             if let Some(path) = rfd::FileDialog::new()
-                .add_filter("CodeClaw Replay", &["clawreplay", "json"])
+                .add_filter("SplaX Replay", &["splaxreplay", "json"])
                 .pick_file()
             {
                 match std::fs::read_to_string(&path)
@@ -465,15 +465,11 @@ fn draw_asset_editor_tab(
             }
         }
         if ui.small_button("💾 Save User Overrides").clicked() {
-            host.apply_script_input_actions(&[engine_script::ScriptInputAction::SaveOverrides {
-                player_index: p_idx,
-            }]);
+            host.save_input_overrides(p_idx);
             state.status_line = "Saved user://input_overrides.ron".into();
         }
         if ui.small_button("↺ Reset Overrides").clicked() {
-            host.apply_script_input_actions(&[engine_script::ScriptInputAction::ResetOverrides {
-                player_index: p_idx,
-            }]);
+            host.reset_input_overrides(p_idx);
             state.status_line = "Reset user overrides".into();
         }
     });

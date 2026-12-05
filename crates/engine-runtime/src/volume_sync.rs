@@ -6,6 +6,7 @@ use engine_assets::asset_server::AssetServer;
 use engine_ecs::components::{ForceFieldComp, ForceFieldKind, GlobalTransform};
 use engine_ecs::world::GameWorld;
 use engine_volume::{VolumeComp, VolumeSourceKind};
+use engine_wind::{WindFieldComp, WindMotorComp, WindMotorKind};
 use engine_render::volume::{
     SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_DYNAMIC_SIM, VOL_SOURCE_PROCEDURAL,
     VOL_SOURCE_SPARSE_BRICK,
@@ -258,6 +259,60 @@ pub fn collect_scene_volumes(
             strength: ff.strength,
             kind,
         });
+    }
+
+    // Also couple unified WindFieldComp global breeze & WindMotorComp forces into GPU FluidSim plumes!
+    for &id in world.entity_ids() {
+        if !world.is_effective_active(id) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(id) else {
+            continue;
+        };
+        if let Ok(wf) = world.ecs.get::<&WindFieldComp>(e) {
+            if wf.enabled && wf.global_speed > 0.05 {
+                let d = Vec3::from(wf.global_direction).normalize_or_zero();
+                let dir = if d.length_squared() > 1e-4 { d } else { Vec3::X };
+                forces.push(SceneVolumeForce {
+                    position: [0.0, 0.0, 0.0],
+                    radius: 100.0, // >= 50 triggers uniform global wind in volume_fluid_sim.wgsl
+                    direction: dir.to_array(),
+                    strength: wf.global_speed * 0.65,
+                    kind: 0,
+                });
+            }
+        }
+        if let Ok(wm) = world.ecs.get::<&WindMotorComp>(e) {
+            if wm.enabled && wm.strength.abs() > 1e-4 {
+                let model = world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|g| g.0)
+                    .unwrap_or(Mat4::IDENTITY);
+                let pos = model.w_axis.truncate();
+                let wdir = model.transform_vector3(Vec3::from(wm.direction));
+                let dir = if wdir.length_squared() > 1e-4 {
+                    wdir.normalize()
+                } else {
+                    Vec3::Y
+                };
+                let kind = match wm.kind {
+                    WindMotorKind::Directional
+                    | WindMotorKind::ThermalUpdraft
+                    | WindMotorKind::SplineFlow
+                    | WindMotorKind::Wake => 0u32,
+                    WindMotorKind::Omni => 1u32,
+                    WindMotorKind::Vortex => 2u32,
+                };
+                forces.push(SceneVolumeForce {
+                    position: pos.to_array(),
+                    radius: wm.shape.bounding_radius().max(0.5),
+                    direction: dir.to_array(),
+                    strength: wm.strength * 0.75,
+                    kind,
+                });
+            }
+        }
     }
 
     SceneVolumeInput {

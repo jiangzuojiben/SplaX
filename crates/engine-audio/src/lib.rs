@@ -37,7 +37,7 @@ pub use types::{
     db_to_linear, linear_to_db,
 };
 pub use wwise::{
-    CODECLAW_WWISE_ABI_VERSION, CcWwiseCallbackEvent, CcWwisePortalParams, CcWwiseRoomParams,
+    SPLAX_WWISE_ABI_VERSION, SplaxWwiseCallbackEvent, SplaxWwisePortalParams, SplaxWwiseRoomParams,
     WaapiClient, WwiseBankInfo, WwiseDynamicBridge, WwiseEventInfo, WwiseManifest, wwise_fnv1_hash,
 };
 
@@ -370,7 +370,7 @@ mod tests {
         assert_eq!(wwise_fnv1_hash("INIT"), 1_355_168_291);
         assert_eq!(wwise_fnv1_hash(""), 0);
 
-        // Right-Handed Y-Up (CodeClaw: fwd = -Z) -> Left-Handed Y-Up (Wwise: fwd = +Z)
+        // Right-Handed Y-Up (SplaX: fwd = -Z) -> Left-Handed Y-Up (Wwise: fwd = +Z)
         let tr = AudioTransform3D {
             pos: [2.5, 1.0, -3.5],
             forward: [0.0, 0.0, -1.0],

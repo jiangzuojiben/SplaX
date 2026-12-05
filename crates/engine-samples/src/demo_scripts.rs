@@ -1,7 +1,7 @@
 use engine_vfs::{AudioCueRoute, RtpcBindingDef};
 
 /// Embedded demo Luau scripts strictly for the optional `gameplay_arena` / `audio_showcase` samples.
-/// NEVER injected into standalone closed-source user projects or shipping `claw-player`!
+/// NEVER injected into standalone closed-source user projects or shipping `splax-player`!
 pub const HEAL_SHRINE_LUAU: &str = r#"
 local M = {}
 
@@ -99,6 +99,14 @@ pub fn sample_builtin_scripts() -> &'static [(&'static str, &'static str)] {
         ("behaviors/heal_shrine", HEAL_SHRINE_LUAU),
         ("behaviors/fire_trap", FIRE_TRAP_LUAU),
         ("behaviors/gate_sensor", GATE_SENSOR_LUAU),
+        (
+            crate::ui_input_preset::UI_SANDBOX_HUD_MODULE,
+            crate::ui_input_preset::UI_SANDBOX_HUD_LUAU,
+        ),
+        (
+            "behaviors/infra_debug_probe",
+            crate::infra_debug_preset::INFRA_DEBUG_PROBE_LUAU,
+        ),
     ]
 }
 

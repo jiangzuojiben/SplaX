@@ -167,7 +167,7 @@ fn build_listener_hero_anim() -> (SkeletonComp, AnimPlayerComp) {
 pub fn preset_audio_showcase() -> GameWorld {
     engine_scene::plugins::ensure_builtin_components_registered();
     let mut world = GameWorld::new(SceneMeta {
-        name: "CodeClaw Audio & Wwise Spatial Acoustic Showcase".to_string(),
+        name: "SplaX Audio & Wwise Spatial Acoustic Showcase".to_string(),
         default_res: 0.11,
         default_palette: Some("Endesga-32".to_string()),
         background: [0.06, 0.08, 0.15],

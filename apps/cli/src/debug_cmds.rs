@@ -1,13 +1,13 @@
-//! Coding-Agent-Native `claw log` and `claw debug` CLI command implementations.
+//! Coding-Agent-Native `splax log` and `splax debug` CLI command implementations.
 //! Supports 100% isomorphic Live (`--attach auto`) and Offline (`--file <path|latest>` `.jsonl`) analysis.
 
 use crate::rpc_client::RpcClient;
 use crate::{CliErr, parse_cli_vec3, resolve_cli_abs_path};
 use clap::Subcommand;
 use engine_debug::{
-    CollapsedLogRecord, LogAssertResult, LogAssertSpec, LogCategory, LogLevel, LogQuery,
-    LogQueryResult, LogRecord, build_log_summary, evaluate_log_assert, execute_log_query,
-    extract_log_context, load_jsonl_records,
+    LogAssertResult, LogAssertSpec, LogCategory, LogLevel, LogQuery, LogQueryResult, LogRecord,
+    build_log_summary, evaluate_log_assert, execute_log_query, extract_log_context,
+    load_jsonl_records,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -23,7 +23,7 @@ pub enum LogAction {
         since_mark: Option<String>,
         #[arg(long, default_value_t = 10)]
         top_k: usize,
-        /// Analyze offline `.jsonl` log file (`latest` auto-locates project's `user://logs/codeclaw.jsonl`)
+        /// Analyze offline `.jsonl` log file (`latest` auto-locates project's `user://logs/splax.jsonl`)
         #[arg(long)]
         file: Option<String>,
     },
@@ -54,7 +54,7 @@ pub enum LogAction {
         /// Output format: `json` (default) | `compact` (ultra-low-token lines) | `jsonl`
         #[arg(long, default_value = "json")]
         format: String,
-        /// Analyze offline `.jsonl` log file (`latest` auto-locates project's `user://logs/codeclaw.jsonl`)
+        /// Analyze offline `.jsonl` log file (`latest` auto-locates project's `user://logs/splax.jsonl`)
         #[arg(long)]
         file: Option<String>,
     },
@@ -190,12 +190,12 @@ pub enum DebugAction {
     },
 }
 
-/// Locate a `.jsonl` log file: `"latest"` resolves the current project's `user://logs/codeclaw.jsonl`.
+/// Locate a `.jsonl` log file: `"latest"` resolves the current project's `user://logs/splax.jsonl`.
 pub fn resolve_log_file_path(spec: &str, project_hint: Option<&Path>) -> Result<PathBuf, CliErr> {
     if spec.eq_ignore_ascii_case("latest") {
         let project = engine_vfs::ProjectContext::discover(project_hint)
             .map_err(|e| CliErr::not_found(format!("Cannot discover project for latest log: {e}")))?;
-        let p = project.vfs.user_data_root().join("logs").join("codeclaw.jsonl");
+        let p = project.vfs.user_data_root().join("logs").join("splax.jsonl");
         if !p.exists() {
             return Err(CliErr::not_found(format!(
                 "No log file found at '{}'",
@@ -410,7 +410,7 @@ fn run_log_offline_from_file(
             }
             Ok(serde_json::to_value(res).unwrap_or_default())
         }
-        _ => Err(CliErr::validation("This `claw log` subcommand requires `--attach auto`")),
+        _ => Err(CliErr::validation("This `splax log` subcommand requires `--attach auto`")),
     }
 }
 
@@ -648,7 +648,7 @@ pub fn run_log_offline(
         return run_log_offline_from_file(action, f, project_hint);
     }
     Err(CliErr::validation(
-        "`claw log` requires either `--attach auto` (live) or `--file <path|latest>` (offline `.jsonl`)",
+        "`splax log` requires either `--attach auto` (live) or `--file <path|latest>` (offline `.jsonl`)",
     ))
 }
 
@@ -891,10 +891,7 @@ pub fn run_debug_offline(
             Ok(bundle)
         }
         _ => Err(CliErr::validation(
-            "This `claw debug` subcommand requires `--attach auto` (offline subcommands: `cvar list/get`, `trace-export`, `bundle`)",
+            "This `splax debug` subcommand requires `--attach auto` (offline subcommands: `cvar list/get`, `trace-export`, `bundle`)",
         )),
     }
 }
-
-#[allow(dead_code)]
-fn _keep_collapsed_import(_: Option<CollapsedLogRecord>) {}

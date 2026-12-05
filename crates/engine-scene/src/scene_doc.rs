@@ -44,8 +44,7 @@ fn default_engine_version() -> String {
 }
 
 /// Rich engine scene document (`.ron` / `.json`, Schema v1) representing a decoupled orthogonal
-/// ECS `GameWorld`, while remaining 100% backward-compatible with legacy unversioned `SceneDoc`
-/// and Ink-Studio-style `SceneScript` files.
+/// ECS `GameWorld`, with optional Ink-Studio `SceneScript` interop import.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct SceneDoc {
     #[serde(default = "default_scene_schema_version")]
@@ -60,186 +59,6 @@ pub struct SceneDoc {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
     pub entities: Vec<EntityBlueprint>,
-}
-
-/// Backward-compatible RON deserializer for legacy v0 `.ron` scenes whose entities used
-/// flat typed optional fields (`sdf: Some(...)`, `material: Some(...)`, etc.) prior to L1 ECS inversion.
-#[derive(Deserialize)]
-struct LegacyV0SceneDoc {
-    #[serde(default)]
-    schema_version: u32,
-    #[serde(default = "default_engine_version")]
-    engine_version: String,
-    meta: SceneMeta,
-    #[serde(default)]
-    render_settings: Option<RenderSettings>,
-    #[serde(default)]
-    editor_camera: Option<OrbitCamera>,
-    #[serde(default)]
-    volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
-    entities: Vec<LegacyV0EntityBlueprint>,
-}
-
-#[derive(Deserialize)]
-struct LegacyV0EntityBlueprint {
-    #[serde(default)]
-    id: Option<EntityId>,
-    #[serde(default)]
-    name: String,
-    #[serde(default = "default_true_v0")]
-    active: bool,
-    #[serde(default)]
-    tags: Vec<String>,
-    #[serde(default)]
-    transform: Transform,
-    #[serde(default)]
-    parent: Option<EntityId>,
-    #[serde(default)]
-    splat_asset: Option<SplatAssetRefComp>,
-    #[serde(default)]
-    csg_group: Option<CsgGroupComp>,
-    #[serde(default)]
-    sdf: Option<ProceduralSdfComp>,
-    #[serde(default)]
-    particle_volume: Option<ParticleVolumeComp>,
-    #[serde(default)]
-    cloth: Option<ClothSheetComp>,
-    #[serde(default)]
-    material: Option<PixelMaterialComp>,
-    #[serde(default)]
-    anim: Option<ProceduralAnimComp>,
-    #[serde(default)]
-    mpm_body: Option<engine_ecs::components::MpmBodyComp>,
-    #[serde(default)]
-    force_field: Option<engine_ecs::components::ForceFieldComp>,
-    #[serde(default)]
-    directional_light: Option<DirectionalLightComp>,
-    #[serde(default)]
-    point_light: Option<PointLightComp>,
-    #[serde(default)]
-    spot_light: Option<SpotLightComp>,
-    #[serde(default)]
-    rect_light: Option<RectLightComp>,
-    #[serde(default)]
-    sky_light: Option<SkyLightComp>,
-    #[serde(default)]
-    camera: Option<CameraComp>,
-    #[serde(default)]
-    ability_system: Option<engine_gas::AbilitySystemComp>,
-    #[serde(default)]
-    script: Option<engine_ecs::components::ScriptComp>,
-    #[serde(default)]
-    skeleton: Option<SkeletonComp>,
-    #[serde(default)]
-    anim_player: Option<engine_anim::AnimPlayerComp>,
-    #[serde(default)]
-    bone_socket: Option<engine_anim::BoneSocketComp>,
-    #[serde(default)]
-    terrain: Option<TerrainComp>,
-    #[serde(default)]
-    pcg_world: Option<engine_pcg::PcgWorldComp>,
-    #[serde(default)]
-    environment_field: Option<EnvironmentFieldComp>,
-    #[serde(default)]
-    destructible_voxel: Option<DestructibleVoxelComp>,
-    #[serde(default)]
-    splat_paint_layer: Option<SplatPaintLayerComp>,
-    #[serde(default)]
-    sprite_extrude: Option<SpriteExtrudeComp>,
-    #[serde(default)]
-    character_controller: Option<engine_gameplay::CharacterControllerComp>,
-    #[serde(default)]
-    trigger_volume: Option<engine_gameplay::TriggerVolumeComp>,
-    #[serde(default)]
-    nav_grid: Option<engine_gameplay::NavGridComp>,
-    #[serde(default)]
-    nav_agent: Option<engine_gameplay::NavAgentComp>,
-    #[serde(default)]
-    audio_listener: Option<engine_audio::AudioListenerComp>,
-    #[serde(default)]
-    audio_source: Option<engine_audio::AudioSourceComp>,
-    #[serde(default)]
-    audio_room: Option<engine_audio::AudioRoomComp>,
-    #[serde(default)]
-    audio_bank: Option<engine_audio::AudioBankComp>,
-    #[serde(default)]
-    volume: Option<engine_volume::VolumeComp>,
-}
-
-fn default_true_v0() -> bool {
-    true
-}
-
-impl LegacyV0SceneDoc {
-    fn into_scene_doc(self) -> SceneDoc {
-        let entities = self
-            .entities
-            .into_iter()
-            .map(|e| {
-                let mut bp = EntityBlueprint {
-                    id: e.id,
-                    name: e.name,
-                    active: e.active,
-                    tags: e.tags,
-                    transform: e.transform,
-                    parent: e.parent,
-                    components: std::collections::BTreeMap::new(),
-                };
-                macro_rules! put {
-                    ($k:literal, $v:expr) => {
-                        if let Some(ref c) = $v {
-                            bp.set_comp($k, c);
-                        }
-                    };
-                }
-                put!("splat_asset", e.splat_asset);
-                put!("csg_group", e.csg_group);
-                put!("sdf", e.sdf);
-                put!("particle_volume", e.particle_volume);
-                put!("cloth", e.cloth);
-                put!("material", e.material);
-                put!("anim", e.anim);
-                put!("mpm_body", e.mpm_body);
-                put!("force_field", e.force_field);
-                put!("directional_light", e.directional_light);
-                put!("point_light", e.point_light);
-                put!("spot_light", e.spot_light);
-                put!("rect_light", e.rect_light);
-                put!("sky_light", e.sky_light);
-                put!("camera", e.camera);
-                put!("ability_system", e.ability_system);
-                put!("script", e.script);
-                put!("skeleton", e.skeleton);
-                put!("anim_player", e.anim_player);
-                put!("bone_socket", e.bone_socket);
-                put!("terrain", e.terrain);
-                put!("pcg_world", e.pcg_world);
-                put!("environment_field", e.environment_field);
-                put!("destructible_voxel", e.destructible_voxel);
-                put!("splat_paint_layer", e.splat_paint_layer);
-                put!("sprite_extrude", e.sprite_extrude);
-                put!("character_controller", e.character_controller);
-                put!("trigger_volume", e.trigger_volume);
-                put!("nav_grid", e.nav_grid);
-                put!("nav_agent", e.nav_agent);
-                put!("audio_listener", e.audio_listener);
-                put!("audio_source", e.audio_source);
-                put!("audio_room", e.audio_room);
-                put!("audio_bank", e.audio_bank);
-                put!("volume", e.volume);
-                bp
-            })
-            .collect();
-        SceneDoc {
-            schema_version: self.schema_version,
-            engine_version: self.engine_version,
-            meta: self.meta,
-            render_settings: self.render_settings,
-            editor_camera: self.editor_camera,
-            volumetric_fog: self.volumetric_fog,
-            entities,
-        }
-    }
 }
 
 impl SceneDoc {
@@ -341,11 +160,6 @@ impl SceneDoc {
                 doc.migrate_in_place();
                 return Ok(doc);
             }
-            if let Ok(legacy) = ron::from_str::<LegacyV0SceneDoc>(text) {
-                let mut doc = legacy.into_scene_doc();
-                doc.migrate_in_place();
-                return Ok(doc);
-            }
             let script = ron::from_str::<SceneScript>(text)
                 .map_err(|e| format!("RON parse error in {label}: {e}"))?;
             return Ok(Self::from_scene_script(&script));
@@ -367,11 +181,6 @@ impl SceneDoc {
             doc.migrate_in_place();
             return Ok(doc);
         }
-        if let Ok(legacy) = ron::from_str::<LegacyV0SceneDoc>(text) {
-            let mut doc = legacy.into_scene_doc();
-            doc.migrate_in_place();
-            return Ok(doc);
-        }
         if let Ok(script) = ron::from_str::<SceneScript>(text) {
             return Ok(Self::from_scene_script(&script));
         }
@@ -381,7 +190,7 @@ impl SceneDoc {
         Err(format!("Unable to parse {label} as SceneDoc or SceneScript"))
     }
 
-    /// Load a `SceneDoc` (or legacy `SceneScript`) via an abstract `Vfs` (supports `DirVfs` & `ClawPakVfs`).
+    /// Load a `SceneDoc` (or legacy `SceneScript`) via an abstract `Vfs` (supports `DirVfs` & `SplaxPakVfs`).
     pub fn load_from_vfs(vfs: &dyn Vfs, uri: &str) -> Result<Self, String> {
         let text = vfs.read_res_string(uri)?;
         let ext = Path::new(uri)
@@ -1246,6 +1055,78 @@ pub struct ChemistrySurfaceBinding {
     pub reactivity: u32,
 }
 
+/// Per-entity GPU `WindFoliage` binding produced during scene/MPM assembly for entities with
+/// `WindResponderComp` or `ProceduralAnimComp { mode: AnimMode::WindSway }`.
+#[derive(Clone, Debug)]
+pub struct WindFoliageBinding {
+    pub entity_id: EntityId,
+    pub splat_offset: u32,
+    pub splat_count: u32,
+    pub model: Mat4,
+    pub pivot_y_local: f32,
+    pub height_extent: f32,
+    pub stiffness: f32,
+    pub damping: f32,
+    pub bend_scale: f32,
+    pub flutter_scale: f32,
+    pub height_exp: f32,
+    pub preserve_length: bool,
+}
+
+/// Extract a `WindFoliageBinding` if `id` carries an enabled `WindResponderComp` or legacy `WindSway`.
+pub fn extract_wind_foliage_binding(
+    world: &GameWorld,
+    id: EntityId,
+    splat_offset: u32,
+    splat_count: u32,
+    model: Mat4,
+    bounds_min: Vec3,
+    bounds_max: Vec3,
+) -> Option<WindFoliageBinding> {
+    if splat_count == 0 {
+        return None;
+    }
+    let e = world.hecs_entity(id)?;
+    let resp = if let Ok(wr) = world.ecs.get::<&engine_wind::WindResponderComp>(e) {
+        if !wr.enabled {
+            return None;
+        }
+        let mut r = (*wr).clone();
+        r.sanitize();
+        r
+    } else if let Ok(pa) = world.ecs.get::<&ProceduralAnimComp>(e) {
+        if pa.mode == AnimMode::WindSway {
+            engine_wind::WindResponderComp::default()
+        } else {
+            return None;
+        }
+    } else {
+        return None;
+    };
+
+    let pivot_y = if resp.auto_pivot_bottom {
+        bounds_min.y + resp.pivot_y_offset
+    } else {
+        resp.pivot_y_offset
+    };
+    let height_extent = (bounds_max.y - pivot_y).max(0.25);
+
+    Some(WindFoliageBinding {
+        entity_id: id,
+        splat_offset,
+        splat_count,
+        model,
+        pivot_y_local: pivot_y,
+        height_extent,
+        stiffness: resp.stiffness,
+        damping: resp.damping,
+        bend_scale: resp.bend_scale,
+        flutter_scale: resp.flutter_scale,
+        height_exp: resp.height_exponent,
+        preserve_length: resp.preserve_length,
+    })
+}
+
 /// Brick-level cached resolution output for a `DestructibleVoxelComp` entity.
 #[derive(Clone, Debug)]
 pub struct ResolvedDestructBricks {
@@ -1625,6 +1506,7 @@ pub struct AssembledScene {
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
+    pub wind_foliage_bindings: Vec<WindFoliageBinding>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
 }
@@ -1893,6 +1775,7 @@ pub fn assemble_scene_instances(
     let mut skinned_bindings = Vec::new();
     let mut terrain_trail_bindings = Vec::new();
     let mut chemistry_surface_bindings = Vec::new();
+    let mut wind_foliage_bindings = Vec::new();
 
     for &id in world.entity_ids() {
         // 0. Chunked TerrainComp entity (incremental per-chunk AssetServer cache!)
@@ -2010,13 +1893,25 @@ pub fn assemble_scene_instances(
             continue;
         }
 
-        let (mat_base, per_splat_mat) = emit_entity_materials(
-            world,
-            id,
-            &mut materials,
-            Some(&mut entity_to_material),
-            true,
-        );
+        let has_active_paint = world
+            .hecs_entity(id)
+            .and_then(|e| world.ecs.get::<&SplatPaintLayerComp>(e).ok().map(|l| l.has_active_paint()))
+            .unwrap_or(false);
+
+        let (mat_base, per_splat_mat) = if !asset.materials.is_empty() && !has_active_paint {
+            let base = materials.len() as u32;
+            materials.extend_from_slice(&asset.materials);
+            entity_to_material.insert(id, base);
+            (base, true)
+        } else {
+            emit_entity_materials(
+                world,
+                id,
+                &mut materials,
+                Some(&mut entity_to_material),
+                true,
+            )
+        };
 
         let Some(inst) = build_entity_gpu_instance_with_mat(world, id, mat_base, per_splat_mat) else {
             continue;
@@ -2031,12 +1926,34 @@ pub fn assemble_scene_instances(
         splat_instance_ids.resize(local_splats.len(), inst_idx);
 
         // Bake 4-bone Linear Blend Skinning weights for continuous GPU-skinned sculptures
+        // (prefers exact imported glTF JOINTS_0/WEIGHTS_0 when present, falling back to procedural rig weights)
         if let Some(e) = world.hecs_entity(id) {
             if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
                 if sk.skinned && !sk.rig.bones.is_empty() {
-                    let local_pts: Vec<Vec3> =
-                        asset.splats.iter().map(|s| s.position()).collect();
-                    let weights = sk.rig.compute_skin_weights_batch(&local_pts);
+                    let max_bone = (sk.rig.bones.len() - 1).min(u16::MAX as usize) as u16;
+                    let weights = if asset.skin_weights.len() == asset.splats.len()
+                        && !asset.skin_weights.is_empty()
+                    {
+                        asset
+                            .skin_weights
+                            .iter()
+                            .map(|&(j, w)| {
+                                (
+                                    [
+                                        j[0].min(max_bone),
+                                        j[1].min(max_bone),
+                                        j[2].min(max_bone),
+                                        j[3].min(max_bone),
+                                    ],
+                                    w,
+                                )
+                            })
+                            .collect()
+                    } else {
+                        let local_pts: Vec<Vec3> =
+                            asset.splats.iter().map(|s| s.position()).collect();
+                        sk.rig.compute_skin_weights_batch(&local_pts)
+                    };
                     skinned_bindings.push(SkinnedSplatBinding {
                         entity_id: id,
                         splat_offset,
@@ -2046,6 +1963,18 @@ pub fn assemble_scene_instances(
                     });
                 }
             }
+        }
+
+        if let Some(wb) = extract_wind_foliage_binding(
+            world,
+            id,
+            splat_offset,
+            asset.splats.len() as u32,
+            Mat4::from_cols_array_2d(&inst.model),
+            asset.bounds_min,
+            asset.bounds_max,
+        ) {
+            wind_foliage_bindings.push(wb);
         }
     }
 
@@ -2063,6 +1992,7 @@ pub fn assemble_scene_instances(
         skinned_bindings,
         terrain_trail_bindings,
         chemistry_surface_bindings,
+        wind_foliage_bindings,
         bounds_min,
         bounds_max,
     }
@@ -2402,7 +2332,7 @@ pub fn camera_transform_and_comp_from_orbit(
 
 /// Derive effective `RenderSettings` by overlaying any active enabled `DirectionalLightComp`
 /// (direction, relight intensity, ambient, and sRGB tint color) onto `base`.
-/// Shared by `EngineHost` (Studio/Player/IPC) and offline `claw` CLI for exact visual parity!
+/// Shared by `EngineHost` (Studio/Player/IPC) and offline `splax` CLI for exact visual parity!
 pub fn resolve_effective_render_settings(world: &GameWorld, base: &RenderSettings) -> RenderSettings {
     let mut settings = base.clone();
     if let Some((sun_dir, light)) = resolve_active_directional_light(world) {
@@ -3031,5 +2961,192 @@ mod tests {
         let hit = raycast_world_sdf(&world, Vec3::new(0.0, 10.0, 0.0), Vec3::NEG_Y, 20.0);
         assert!(hit.hit);
         assert_eq!(hit.entity_id, Some(tid));
+    }
+
+    #[test]
+    fn assemble_scene_instances_uses_imported_gltf_materials_and_skin_weights() {
+        use engine_anim::{BoneDef, SkeletonComp, SkeletonRig};
+        use engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+
+        crate::plugins::ensure_builtin_components_registered();
+
+        // Build a minimal 1-triangle GLB with explicit PBR emissive material + JOINTS_0/WEIGHTS_0
+        let pos: [[f32; 3]; 3] = [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]];
+        let joints: [[u8; 4]; 3] = [[0, 1, 0, 0], [0, 1, 0, 0], [0, 1, 0, 0]];
+        let weights: [[f32; 4]; 3] = [
+            [0.25, 0.75, 0.0, 0.0],
+            [0.10, 0.90, 0.0, 0.0],
+            [0.05, 0.95, 0.0, 0.0],
+        ];
+        let indices: [u16; 3] = [0, 1, 2];
+
+        let mut bin = Vec::new();
+        let pad4 = |b: &mut Vec<u8>| {
+            while !b.len().is_multiple_of(4) {
+                b.push(0);
+            }
+        };
+        let push = |b: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            let off = b.len();
+            b.extend_from_slice(bytes);
+            let len = bytes.len();
+            pad4(b);
+            (off, len)
+        };
+        let mut pos_bytes = Vec::new();
+        for p in &pos {
+            for f in p {
+                pos_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut joints_bytes = Vec::new();
+        for j in &joints {
+            joints_bytes.extend_from_slice(j);
+        }
+        let mut weights_bytes = Vec::new();
+        for w in &weights {
+            for f in w {
+                weights_bytes.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let mut idx_bytes = Vec::new();
+        for i in &indices {
+            idx_bytes.extend_from_slice(&i.to_le_bytes());
+        }
+        let (o0, l0) = push(&mut bin, &pos_bytes);
+        let (o1, l1) = push(&mut bin, &joints_bytes);
+        let (o2, l2) = push(&mut bin, &weights_bytes);
+        let (o3, l3) = push(&mut bin, &idx_bytes);
+
+        let root = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": o0, "byteLength": l0 },
+                { "buffer": 0, "byteOffset": o1, "byteLength": l1 },
+                { "buffer": 0, "byteOffset": o2, "byteLength": l2 },
+                { "buffer": 0, "byteOffset": o3, "byteLength": l3 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5121, "count": 3, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "materials": [{
+                "pbrMetallicRoughness": {
+                    "baseColorFactor": [0.8, 0.8, 0.8, 1.0],
+                    "metallicFactor": 0.9,
+                    "roughnessFactor": 0.2
+                },
+                "emissiveFactor": [0.0, 1.0, 0.4],
+                "extensions": { "KHR_materials_emissive_strength": { "emissiveStrength": 3.0 } }
+            }],
+            "meshes": [{
+                "primitives": [{
+                    "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 },
+                    "indices": 3,
+                    "material": 0
+                }]
+            }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let mut json_bytes = serde_json::to_vec(&root).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(0x20);
+        }
+        let total = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let tmp_glb = std::env::temp_dir().join(format!(
+            "splax_scene_gltf_skin_{}.glb",
+            std::process::id()
+        ));
+        std::fs::write(&tmp_glb, &glb).unwrap();
+
+        let mut world = GameWorld::new(SceneMeta::default());
+        let rig = SkeletonRig {
+            bones: vec![
+                BoneDef {
+                    name: "Root".into(),
+                    rest_pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                BoneDef {
+                    name: "Arm".into(),
+                    parent: Some(0),
+                    rest_pos: [10.0, 0.0, 0.0], // Far away so procedural weights would favor bone 0, proving imported weights win!
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let eid = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "SkinnedMech".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    source_uri: Some(tmp_glb.to_string_lossy().into_owned()),
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "skeleton",
+                &SkeletonComp {
+                    rig,
+                    skinned: true,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let mut assets = AssetServer::new();
+        let assembled = assemble_scene_instances(&world, &mut assets, None);
+        let _ = std::fs::remove_file(&tmp_glb);
+
+        let inst_idx = *assembled.entity_to_instance.get(&eid).unwrap() as usize;
+        let inst = assembled.instances[inst_idx];
+        assert_ne!(
+            inst.entity_id_flags[2] & INSTANCE_FLAG_PER_SPLAT_MAT,
+            0,
+            "Multi-material glTF instance must auto-enable INSTANCE_FLAG_PER_SPLAT_MAT"
+        );
+        let mat_base = inst.material_id() as usize;
+        assert!(
+            assembled.materials.len() >= mat_base + 2,
+            "Imported glTF material table must be appended to scene materials"
+        );
+        assert!(
+            (assembled.materials[mat_base + 1].emissive_sss[1] - 3.0).abs() < 1e-2,
+            "Imported glTF emissive strength must carry through to scene GPU materials"
+        );
+
+        assert_eq!(assembled.skinned_bindings.len(), 1);
+        let sb = &assembled.skinned_bindings[0];
+        assert_eq!(sb.entity_id, eid);
+        assert!(!sb.weights.is_empty());
+        // All vertices heavily weighted bone 1 (0.75..0.95) despite bone 1 being at x=10;
+        // verify imported JOINTS_0/WEIGHTS_0 took precedence over procedural distance skinning!
+        for &(j, w) in &sb.weights {
+            let b1_w: f32 = (0..4).filter(|&k| j[k] == 1).map(|k| w[k]).sum();
+            assert!(
+                b1_w > 0.7,
+                "Expected imported glTF bone 1 weight > 0.7, got joints={j:?} weights={w:?}"
+            );
+        }
     }
 }

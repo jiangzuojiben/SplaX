@@ -1,13 +1,14 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, PostProcessSettings, RenderSettings,
+    ColorManagementSettings, PainterlySettings, PostProcessSettings, RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 pub const COLOR_LUT_DIM: u32 = 32;
 pub const HISTOGRAM_BINS: u32 = 64;
-pub const BLOOM_MIPS: u32 = 4;
+/// Default fraction of the FFT grid width/height covered by a `bloom_radius = 1.0` kernel.
+pub const BLOOM_KERNEL_BASE_COVERAGE: f32 = 0.75;
 
 /// 384-byte GPU uniform driving the dirty-cached UE 5.9 `32^3` 3D Grading + Tonemap LUT compute pass.
 #[repr(C)]
@@ -132,28 +133,123 @@ impl ExposureUniform {
     }
 }
 
-/// 16-byte GPU uniform for Dual-Filter Karis Bloom prefilter / downsample / upsample.
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
-pub struct BloomUniform {
-    /// `[threshold, soft_knee, radius, mip_level_f32]`
-    pub params: [f32; 4],
+/// Aspect-ratio-preserving active ROI inside the square `N x N` FFT grid with anti-wrap padding.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct BloomRoi {
+    pub fft_n: u32,
+    pub roi_w: u32,
+    pub roi_h: u32,
+    pub pad_x: u32,
+    pub pad_y: u32,
 }
 
-impl BloomUniform {
-    pub fn from_settings(post: &PostProcessSettings) -> Self {
-        Self {
-            params: [
-                post.bloom_threshold.clamp(0.0, 16.0),
-                post.bloom_soft_knee.clamp(0.01, 1.0),
-                post.bloom_radius.clamp(0.25, 3.0),
-                0.0,
-            ],
-        }
+/// Compute the largest aspect-ratio-preserving active viewport box inside `[N/8 .. 7N/8]`
+/// so FFT convolution is 100% isotropic (circular kernels never stretch on 16:9 screens)
+/// and guarantees at least `N/4` total zero-padding gutter against circular wrap-around.
+pub fn compute_bloom_roi(virtual_w: u32, virtual_h: u32, fft_n: u32) -> BloomRoi {
+    let n = fft_n.max(64);
+    let min_pad = (n / 8).max(4);
+    let max_active = n.saturating_sub(min_pad * 2).max(16);
+    let vw = virtual_w.max(1) as f64;
+    let vh = virtual_h.max(1) as f64;
+
+    let (roi_w, roi_h) = if vw >= vh {
+        let w = max_active;
+        let h = ((w as f64) * vh / vw)
+            .round()
+            .clamp(8.0, max_active as f64) as u32;
+        (w, h)
+    } else {
+        let h = max_active;
+        let w = ((h as f64) * vw / vh)
+            .round()
+            .clamp(8.0, max_active as f64) as u32;
+        (w, h)
+    };
+
+    let pad_x = (n - roi_w) / 2;
+    let pad_y = (n - roi_h) / 2;
+    BloomRoi {
+        fft_n: n,
+        roi_w,
+        roi_h,
+        pad_x,
+        pad_y,
     }
 }
 
-/// 64-byte GPU uniform for `pixel_stylize` & `final_composite` (2-Mode Pixel/HD-2D + LensFX + OETF).
+/// 80-byte GPU uniform driving the UE5-style FFT Convolution Bloom kernel bake & 3-dispatch convolution.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct ConvolutionBloomUniform {
+    /// `[threshold, soft_knee, kernel_scale, scatter_dispersion]`
+    pub params_a: [f32; 4],
+    /// `[pre_filter_min, pre_filter_max, pre_filter_mult, firefly_clamp]`
+    pub params_b: [f32; 4],
+    /// `[center_u, center_v, inv_n2, kernel_base_coverage]`
+    pub kernel_uv: [f32; 4],
+    /// `[fft_n, roi_w, roi_h, pad_x | (pad_y << 16)]`
+    pub dims_a: [u32; 4],
+    /// `[kernel_src_w, kernel_src_h, 0, 0]`
+    pub dims_b: [u32; 4],
+}
+
+impl ConvolutionBloomUniform {
+    pub fn from_settings(
+        post: &PostProcessSettings,
+        virtual_w: u32,
+        virtual_h: u32,
+        kernel_src_w: u32,
+        kernel_src_h: u32,
+    ) -> (Self, BloomRoi) {
+        let fft_n = post.bloom_fft_size.dim();
+        let roi = compute_bloom_roi(virtual_w, virtual_h, fft_n);
+        let pre_min = post.bloom_pre_filter_min.clamp(0.0, 64.0);
+        let pre_max = post.bloom_pre_filter_max.clamp(0.0, 128.0);
+        let pre_mult = post.bloom_pre_filter_mult.clamp(1.0, 16.0);
+        let uniform = Self {
+            params_a: [
+                post.bloom_threshold.clamp(0.0, 16.0),
+                post.bloom_soft_knee.clamp(0.01, 1.0),
+                post.bloom_radius.clamp(0.1, 4.0),
+                post.bloom_scatter_dispersion.clamp(0.25, 4.0),
+            ],
+            params_b: [pre_min, pre_max, pre_mult, 64.0],
+            kernel_uv: [
+                post.bloom_convolution_center[0].clamp(0.05, 0.95),
+                post.bloom_convolution_center[1].clamp(0.05, 0.95),
+                1.0 / ((fft_n as f32) * (fft_n as f32)),
+                BLOOM_KERNEL_BASE_COVERAGE,
+            ],
+            dims_a: [
+                fft_n,
+                roi.roi_w,
+                roi.roi_h,
+                (roi.pad_x & 0xFFFF) | ((roi.pad_y & 0xFFFF) << 16),
+            ],
+            dims_b: [kernel_src_w.max(1), kernel_src_h.max(1), 0, 0],
+        };
+        (uniform, roi)
+    }
+
+    /// Dirty-cache signature for the GPU frequency-domain kernel spectrum.
+    /// Changes ONLY when kernel asset pixels, FFT resolution, kernel scale, center UV, or dispersion change.
+    pub fn kernel_bake_signature(&self, kernel_src_sig: u64) -> u64 {
+        let mut h = DefaultHasher::new();
+        kernel_src_sig.hash(&mut h);
+        self.dims_a[0].hash(&mut h); // fft_n
+        self.dims_b[0].hash(&mut h); // kernel_src_w
+        self.dims_b[1].hash(&mut h); // kernel_src_h
+        self.params_a[2].to_bits().hash(&mut h); // kernel_scale
+        self.params_a[3].to_bits().hash(&mut h); // scatter_dispersion
+        self.kernel_uv[0].to_bits().hash(&mut h); // center_u
+        self.kernel_uv[1].to_bits().hash(&mut h); // center_v
+        self.kernel_uv[3].to_bits().hash(&mut h); // kernel_base_coverage
+        h.finish()
+    }
+}
+
+/// 64-byte GPU uniform for `final_composite` (Pixel / Painterly + LensFX + OETF).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct FinalCompositeUniform {
@@ -163,7 +259,7 @@ pub struct FinalCompositeUniform {
     pub params_b: [f32; 4],
     /// `[virtual_w, virtual_h, output_w, output_h]`
     pub dims: [f32; 4],
-    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=Hd2dPbr), bloom_space, bloom_active, smooth_vol_active]`
+    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), bloom_space, bloom_active, 0]`
     pub flags: [u32; 4],
 }
 
@@ -177,7 +273,6 @@ impl FinalCompositeUniform {
         output_h: u32,
         output_format: wgpu::TextureFormat,
         bloom_active: bool,
-        smooth_vol_active: bool,
         frame_index: u64,
     ) -> Self {
         let apply_oetf = if output_format.is_srgb() { 0.0 } else { 1.0 };
@@ -208,7 +303,121 @@ impl FinalCompositeUniform {
                 settings.pipeline_mode as u32,
                 settings.post.bloom_space as u32,
                 if bloom_active { 1 } else { 0 },
-                if smooth_vol_active { 1 } else { 0 },
+                0,
+            ],
+        }
+    }
+}
+
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    let x = c.clamp(0.0, 1.0);
+    if x <= 0.04045 {
+        x / 12.92
+    } else {
+        ((x + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+/// 160-byte GPU uniform driving all 4 passes of the 3DGS-Native Painterly Impasto pipeline.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct PainterlyUniform {
+    /// `[brush_size, brush_length, brush_thinness, brush_roundness]`
+    pub brush_a: [f32; 4],
+    /// `[brush_bend, brush_softness, bristle_density, grain_strength]`
+    pub brush_b: [f32; 4],
+    /// `[streak_length, edge_paint_load, paint_opacity, saturation_boost]`
+    pub brush_c: [f32; 4],
+    /// `[hue_variation, value_variation, flow_align_strength, depth_influence]`
+    pub flow_a: [f32; 4],
+    /// `[detail_influence, min_size_mult, max_size_mult, depth_adaptive_enabled]`
+    pub flow_b: [f32; 4],
+    /// `[relief_strength, impasto_specular, paper_strength, paper_scale]`
+    pub impasto_a: [f32; 4],
+    /// `[light_offset_x, light_offset_y, light_height, frame_margin_px]`
+    pub impasto_b: [f32; 4],
+    /// `[ink_r_lin, ink_g_lin, ink_b_lin, ink_outline_opacity]`
+    pub ink_a: [f32; 4],
+    /// `[ink_outline_thickness, ink_outline_handmade, flags_f32, 0.0]`
+    pub ink_b: [f32; 4],
+    /// `[frame_r_lin, frame_g_lin, frame_b_lin, 0.0]`
+    pub frame_col: [f32; 4],
+}
+
+impl PainterlyUniform {
+    pub fn from_settings(p: &PainterlySettings) -> Self {
+        let mut flags = 0u32;
+        if p.ink_outline_enabled {
+            flags |= 1 << 0;
+        }
+        if p.ink_over_paint {
+            flags |= 1 << 1;
+        }
+        if p.frame_enabled {
+            flags |= 1 << 2;
+        }
+        let min_m = p.min_size_mult.clamp(0.25, 1.5);
+        let max_m = p.max_size_mult.clamp(min_m, 3.0);
+        Self {
+            brush_a: [
+                p.brush_size.clamp(0.4, 3.5),
+                p.brush_length.clamp(0.4, 3.0),
+                p.brush_thinness.clamp(0.35, 3.0),
+                p.brush_roundness.clamp(0.0, 1.0),
+            ],
+            brush_b: [
+                p.brush_bend.clamp(0.0, 0.9),
+                p.brush_softness.clamp(0.015, 0.5),
+                p.bristle_density.clamp(4.0, 80.0),
+                p.grain_strength.clamp(0.0, 2.5),
+            ],
+            brush_c: [
+                p.streak_length.clamp(0.2, 4.0),
+                p.edge_paint_load.clamp(0.0, 1.2),
+                p.paint_opacity.clamp(0.1, 1.0),
+                p.saturation_boost.clamp(0.5, 2.0),
+            ],
+            flow_a: [
+                p.hue_variation.clamp(0.0, 0.25),
+                p.value_variation.clamp(0.0, 0.35),
+                p.flow_align_strength.clamp(0.0, 1.0),
+                p.depth_influence.clamp(0.0, 1.0),
+            ],
+            flow_b: [
+                p.detail_influence.clamp(0.0, 1.0),
+                min_m,
+                max_m,
+                if p.depth_adaptive_enabled { 1.0 } else { 0.0 },
+            ],
+            impasto_a: [
+                p.relief_strength.clamp(0.0, 2.0),
+                p.impasto_specular.clamp(0.0, 1.0),
+                p.paper_strength.clamp(0.0, 1.0),
+                p.paper_scale.clamp(0.25, 4.0),
+            ],
+            impasto_b: [
+                p.light_offset_xy[0].clamp(-3.0, 3.0),
+                p.light_offset_xy[1].clamp(-3.0, 3.0),
+                p.light_height.clamp(0.1, 3.0),
+                p.frame_margin_px.clamp(0.0, 240.0),
+            ],
+            ink_a: [
+                srgb_to_linear_f32(p.ink_outline_color_srgb[0]),
+                srgb_to_linear_f32(p.ink_outline_color_srgb[1]),
+                srgb_to_linear_f32(p.ink_outline_color_srgb[2]),
+                p.ink_outline_opacity.clamp(0.0, 1.0),
+            ],
+            ink_b: [
+                p.ink_outline_thickness.clamp(0.15, 4.0),
+                p.ink_outline_handmade.clamp(0.0, 1.0),
+                flags as f32,
+                0.0,
+            ],
+            frame_col: [
+                srgb_to_linear_f32(p.frame_color_srgb[0]),
+                srgb_to_linear_f32(p.frame_color_srgb[1]),
+                srgb_to_linear_f32(p.frame_color_srgb[2]),
+                0.0,
             ],
         }
     }
@@ -223,8 +432,47 @@ mod tests {
     fn postfx_uniforms_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<CombineLutUniform>(), 384);
         assert_eq!(std::mem::size_of::<ExposureUniform>(), 48);
-        assert_eq!(std::mem::size_of::<BloomUniform>(), 16);
+        assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 64);
+        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 160);
+    }
+
+    #[test]
+    fn convolution_bloom_roi_and_kernel_signature_behave_deterministically() {
+        // 16:9 landscape at 512 FFT -> isotropic ROI with >= 64px border padding
+        let roi = compute_bloom_roi(1280, 720, 512);
+        assert_eq!(roi.roi_w, 384);
+        assert_eq!(roi.roi_h, 216);
+        assert_eq!(roi.pad_x, 64);
+        assert_eq!(roi.pad_y, 148);
+        assert!(roi.pad_x + roi.roi_w <= 512);
+        assert!(roi.pad_y + roi.roi_h <= 512);
+
+        // Portrait viewport
+        let roi_p = compute_bloom_roi(540, 960, 256);
+        assert_eq!(roi_p.roi_h, 192);
+        assert_eq!(roi_p.roi_w, 108);
+        assert!(roi_p.pad_x >= 32 && roi_p.pad_y >= 32);
+
+        // Dirty-cache signature ignores threshold/intensity but catches kernel scale/center/dispersion/FFT size
+        let mut post = PostProcessSettings::default();
+        let (u0, _) = ConvolutionBloomUniform::from_settings(&post, 320, 200, 256, 256);
+        let sig0 = u0.kernel_bake_signature(42);
+
+        post.bloom_threshold = 2.0;
+        post.bloom_intensity = 0.8;
+        let (u1, _) = ConvolutionBloomUniform::from_settings(&post, 320, 200, 256, 256);
+        assert_eq!(sig0, u1.kernel_bake_signature(42));
+
+        post.bloom_radius = 1.5;
+        let (u2, _) = ConvolutionBloomUniform::from_settings(&post, 320, 200, 256, 256);
+        assert_ne!(sig0, u2.kernel_bake_signature(42));
+
+        assert_ne!(
+            u2.kernel_bake_signature(42),
+            u2.kernel_bake_signature(43),
+            "kernel asset change must invalidate cached spectrum"
+        );
     }
 
     #[test]
@@ -254,7 +502,6 @@ mod tests {
             600,
             wgpu::TextureFormat::Bgra8UnormSrgb,
             true,
-            false,
             0,
         );
         let u_unorm = FinalCompositeUniform::from_settings(
@@ -265,7 +512,6 @@ mod tests {
             600,
             wgpu::TextureFormat::Bgra8Unorm,
             true,
-            false,
             0,
         );
         assert_eq!(u_srgb.params_b[1], 0.0);

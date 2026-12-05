@@ -1,4 +1,4 @@
-//! `claw spline` live RPC + offline scene subcommands for parametric 3D splines.
+//! `splax spline` live RPC + offline scene subcommands for parametric 3D splines.
 
 use crate::rpc_client::RpcClient;
 use crate::{CliErr, load_offline_state};

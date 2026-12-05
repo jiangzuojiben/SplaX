@@ -272,13 +272,13 @@ impl OrbitCamera {
         let cov_view = w * sigma * w.transpose();
 
         let (j0, j1) = if is_ortho {
-            (Vec3::new(fx, 0.0, 0.0), Vec3::new(0.0, fy, 0.0))
+            (Vec3::new(fx, 0.0, 0.0), Vec3::new(0.0, -fy, 0.0))
         } else {
             let inv_z = 1.0 / depth;
             let inv_z2 = inv_z * inv_z;
             (
                 Vec3::new(fx * inv_z, 0.0, fx * t.x * inv_z2),
-                Vec3::new(0.0, fy * inv_z, fy * t.y * inv_z2),
+                Vec3::new(0.0, -fy * inv_z, -fy * t.y * inv_z2),
             )
         };
 

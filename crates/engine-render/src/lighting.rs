@@ -90,6 +90,10 @@ pub struct LightingUniform {
     pub sky_horizon: [f32; 4],
     /// `[ground_lin.rgb, frame_index]`
     pub sky_ground: [f32; 4],
+    /// `[show_flags_mask, override_flags, compare_mode, quad_preset]`
+    pub debug_flags: [u32; 4],
+    /// `[split_x, override_roughness, override_metallic, ev_bias]`
+    pub debug_params: [f32; 4],
 }
 
 impl Default for LightingUniform {
@@ -469,6 +473,8 @@ pub fn prepare_frame_lighting(
     let c0_split = (camera.distance + c0_radius * 0.75).max(camera.near + 2.0);
     let c1_split = (camera.distance + c1_radius * 1.25).max(c0_split + 4.0);
 
+    let (debug_flags, debug_params) = settings.debug_config.to_uniform_pair();
+
     let uniform = LightingUniform {
         dir_shadow_vp: [vp0.to_cols_array_2d(), vp1.to_cols_array_2d()],
         dir_shadow_splits: [c0_split, c1_split, texel0, texel1],
@@ -498,7 +504,11 @@ pub fn prepare_frame_lighting(
             settings.lighting.sky_intensity.clamp(0.0, 3.0),
         ],
         gi_flags: [
-            if settings.lighting.ao_enabled { 1 } else { 0 },
+            if settings.lighting.ao_enabled && settings.debug_config.show_flags.hybrid_ao {
+                1
+            } else {
+                0
+            },
             settings.lighting.gi_tier as u32,
             local_light_count,
             active_shadow_slots,
@@ -509,6 +519,8 @@ pub fn prepare_frame_lighting(
         sky_zenith: zenith_lin,
         sky_horizon: horizon_lin,
         sky_ground: ground_lin,
+        debug_flags,
+        debug_params,
     };
 
     let mut hasher = DefaultHasher::new();

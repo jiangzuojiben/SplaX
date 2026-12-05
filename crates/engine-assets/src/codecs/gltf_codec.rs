@@ -11,9 +11,10 @@ use crate::codecs::{
     splat_from_gaussian, splat_to_gaussian,
 };
 use base64::Engine as _;
-use engine_splat::types::{FootprintShape, SplatGpu, WorldBuffer};
+use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu, WorldBuffer};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde_json::{Value, json};
+use std::collections::HashMap;
 use std::path::Path;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
@@ -159,8 +160,9 @@ fn decode_gltf_document(
         .cloned()
         .unwrap_or_default();
 
-    // Pre-decode any PNG textures referenced by materials
-    let textures = load_gltf_png_textures(root, &buffers, &buffer_views, opts.base_dir.as_deref());
+    // Pre-decode all raster textures referenced by materials (PNG, JPEG, WebP, BMP)
+    let textures = load_gltf_textures(root, &buffers, &buffer_views, opts.base_dir.as_deref());
+    let mut mat_table = GltfMaterialTable::new();
 
     // Traverse scene graph to collect `(mesh_index, world_transform)` pairs
     let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
@@ -216,7 +218,7 @@ fn decode_gltf_document(
             {
                 if let Some(bv_idx) = spz_ext.get("bufferView").and_then(|v| v.as_u64()) {
                     let slice = get_buffer_view_slice(&buffers, &buffer_views, bv_idx as usize)?;
-                    let wb = decode_spz(&name_str, slice, CoordSystem::CodeClawYUp)?;
+                    let wb = decode_spz(&name_str, slice, CoordSystem::SplaxYUp)?;
                     if direct_splats.len().saturating_add(wb.splats.len()) > MAX_IMPORT_SPLATS {
                         return Err(format!(
                             "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
@@ -271,6 +273,7 @@ fn decode_gltf_document(
                     &accessors,
                     &materials,
                     &textures,
+                    &mut mat_table,
                     world_m,
                 )? {
                     mesh_primitives.push(mp);
@@ -294,15 +297,27 @@ fn decode_gltf_document(
         }
     }
 
+    let mut skin_weights: Vec<([u16; 4], [f32; 4])> = Vec::new();
     if !mesh_primitives.is_empty() {
         let sampled = bake_mesh_primitives_to_splats(&name_str, &mesh_primitives, opts)?;
+        if !sampled.skin_weights.is_empty() {
+            if !direct_splats.is_empty() {
+                skin_weights.resize(direct_splats.len(), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+            }
+            skin_weights.extend(sampled.skin_weights);
+        }
         direct_splats.extend(sampled.splats);
     }
 
     if direct_splats.is_empty() {
         return Err("glTF/GLB contained no importable Gaussian splats or triangle meshes".to_string());
     }
-    Ok(WorldBuffer::from_splats(name_str, direct_splats))
+    let mut wb = WorldBuffer::from_splats(name_str, direct_splats);
+    if mat_table.has_explicit_materials {
+        wb.materials = mat_table.materials;
+    }
+    wb.skin_weights = skin_weights;
+    Ok(wb)
 }
 
 fn traverse_gltf_node(
@@ -387,7 +402,183 @@ fn parse_gltf_node_matrix(node: &Value) -> Mat4 {
     Mat4::from_scale_rotation_translation(s, r, t)
 }
 
-fn load_gltf_png_textures(
+struct GltfMaterialTable {
+    materials: Vec<MaterialGpu>,
+    /// glTF material index -> (base_slot, optional_emissive_slot)
+    index_map: HashMap<usize, (u16, Option<u16>)>,
+    has_explicit_materials: bool,
+}
+
+impl GltfMaterialTable {
+    fn new() -> Self {
+        let default_mat = MaterialGpu::from_params(
+            [255, 255, 255],
+            1.0,
+            0.0,
+            0.72,
+            0.5,
+            1.0,
+            [0.0, 0.0, 0.0],
+            0.0,
+            1, // DefaultLit
+            0.0,
+            0.1,
+            [255, 180, 140],
+            0.5,
+            FootprintShape::HardDisc,
+            0,
+            1,
+            0,
+            false,
+            false,
+            false,
+        );
+        Self {
+            materials: vec![default_mat],
+            index_map: HashMap::new(),
+            has_explicit_materials: false,
+        }
+    }
+
+    fn resolve_or_insert(
+        &mut self,
+        mat_idx: usize,
+        mat: &Value,
+        has_emissive_texture: bool,
+    ) -> (u16, Option<u16>) {
+        if let Some(&slots) = self.index_map.get(&mat_idx) {
+            return slots;
+        }
+        let pbr = mat.get("pbrMetallicRoughness");
+        let metallic = pbr
+            .and_then(|p| p.get("metallicFactor"))
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let roughness = pbr
+            .and_then(|p| p.get("roughnessFactor"))
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(0.04, 1.0))
+            .unwrap_or(0.72);
+
+        let emissive_factor = mat
+            .get("emissiveFactor")
+            .and_then(|v| v.as_array())
+            .filter(|a| a.len() == 3)
+            .map(|a| {
+                [
+                    (a[0].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                    (a[1].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                    (a[2].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                ]
+            })
+            .unwrap_or([0.0, 0.0, 0.0]);
+        let emissive_strength = mat
+            .get("extensions")
+            .and_then(|e| e.get("KHR_materials_emissive_strength"))
+            .and_then(|e| e.get("emissiveStrength"))
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).max(0.0))
+            .unwrap_or(1.0);
+
+        let is_unlit = mat
+            .get("extensions")
+            .and_then(|e| e.get("KHR_materials_unlit"))
+            .is_some();
+        let double_sided = mat
+            .get("doubleSided")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let alpha_mode = mat
+            .get("alphaMode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("OPAQUE");
+        let shading_model: u8 = if is_unlit {
+            0 // Unlit
+        } else if double_sided && alpha_mode == "MASK" {
+            3 // TwoSidedFoliage
+        } else {
+            1 // DefaultLit
+        };
+
+        let em_peak = emissive_factor[0].max(emissive_factor[1]).max(emissive_factor[2]);
+        let base_emissive = if has_emissive_texture {
+            ([0.0, 0.0, 0.0], 0.0)
+        } else if em_peak > 1e-4 {
+            (emissive_factor, emissive_strength)
+        } else {
+            ([0.0, 0.0, 0.0], 0.0)
+        };
+
+        // Cap at 11-bit local_mat_slot max (2047)
+        if self.materials.len() >= 2047 {
+            return (0, None);
+        }
+        let base_slot = self.materials.len() as u16;
+        self.materials.push(MaterialGpu::from_params(
+            [255, 255, 255],
+            1.0,
+            metallic,
+            roughness,
+            0.5,
+            1.0,
+            base_emissive.0,
+            base_emissive.1,
+            shading_model,
+            0.0,
+            0.1,
+            [255, 180, 140],
+            0.5,
+            FootprintShape::HardDisc,
+            0,
+            1,
+            0,
+            false,
+            false,
+            false,
+        ));
+        self.has_explicit_materials = true;
+
+        let em_slot = if has_emissive_texture && self.materials.len() < 2047 {
+            let em_rgb = if em_peak > 1e-4 {
+                emissive_factor
+            } else {
+                [1.0, 1.0, 1.0]
+            };
+            let slot = self.materials.len() as u16;
+            self.materials.push(MaterialGpu::from_params(
+                [255, 255, 255],
+                1.0,
+                metallic,
+                roughness,
+                0.5,
+                1.0,
+                em_rgb,
+                emissive_strength.max(1.0),
+                shading_model,
+                0.0,
+                0.1,
+                [255, 180, 140],
+                0.5,
+                FootprintShape::HardDisc,
+                0,
+                1,
+                0,
+                false,
+                false,
+                false,
+            ));
+            Some(slot)
+        } else {
+            None
+        };
+
+        self.index_map.insert(mat_idx, (base_slot, em_slot));
+        (base_slot, em_slot)
+    }
+}
+
+fn load_gltf_textures(
     root: &Value,
     buffers: &[Vec<u8>],
     buffer_views: &[Value],
@@ -412,7 +603,7 @@ fn load_gltf_png_textures(
             } else {
                 None
             };
-            raw_bytes.and_then(|b| TextureImage::from_png_bytes(&b).ok())
+            raw_bytes.and_then(|b| TextureImage::from_image_bytes(&b).ok())
         })
         .collect();
 
@@ -716,6 +907,89 @@ fn decode_gltf_gaussian_primitive(
     Ok(out)
 }
 
+fn read_accessor_u16_vecs<const N: usize>(
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    acc_idx: usize,
+) -> Result<Vec<[u16; N]>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF accessor[{acc_idx}] out of bounds"))?;
+    let count = acc
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing count")? as usize;
+    if count > MAX_IMPORT_SPLATS {
+        return Err(format!(
+            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_IMPORT_SPLATS}"
+        ));
+    }
+    let comp_type = acc
+        .get("componentType")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing componentType")? as u32;
+    let acc_type = acc
+        .get("type")
+        .and_then(|v| v.as_str())
+        .ok_or("glTF accessor missing type")?;
+    let comps = match acc_type {
+        "SCALAR" => 1usize,
+        "VEC2" => 2,
+        "VEC3" => 3,
+        "VEC4" => 4,
+        other => return Err(format!("Unsupported glTF accessor type '{other}'")),
+    };
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF accessor missing bufferView")? as usize;
+    let bv = buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView[{bv_idx}] out of bounds"))?;
+    let slice = get_buffer_view_slice(buffers, buffer_views, bv_idx)?;
+    let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let elem_sz = match comp_type {
+        5121 => 1usize,
+        5123 => 2usize,
+        5125 => 4usize,
+        other => return Err(format!("Unsupported glTF joint componentType {other}")),
+    };
+    let tight_stride = comps * elem_sz;
+    let stride = bv
+        .get("byteStride")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as usize)
+        .unwrap_or(tight_stride)
+        .max(tight_stride);
+    if count > 0 {
+        let last_off = (count - 1)
+            .checked_mul(stride)
+            .and_then(|o| acc_off.checked_add(o))
+            .and_then(|o| o.checked_add(tight_stride))
+            .ok_or("glTF accessor byte range overflow")?;
+        if last_off > slice.len() {
+            return Err("glTF accessor payload truncated".to_string());
+        }
+    }
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = acc_off + i * stride;
+        let mut item = [0u16; N];
+        for c in 0..N.min(comps) {
+            let off = base + c * elem_sz;
+            item[c] = match comp_type {
+                5121 => slice[off] as u16,
+                5123 => u16::from_le_bytes(slice[off..off + 2].try_into().unwrap()),
+                5125 => u32::from_le_bytes(slice[off..off + 4].try_into().unwrap()).min(u16::MAX as u32) as u16,
+                _ => 0,
+            };
+        }
+        out.push(item);
+    }
+    Ok(out)
+}
+
 fn decode_gltf_triangle_primitive(
     prim: &Value,
     buffers: &[Vec<u8>],
@@ -723,6 +997,7 @@ fn decode_gltf_triangle_primitive(
     accessors: &[Value],
     materials: &[Value],
     textures: &[Option<TextureImage>],
+    mat_table: &mut GltfMaterialTable,
     world_m: Mat4,
 ) -> Result<Option<MeshPrimitive>, String> {
     let Some(attrs) = prim.get("attributes").and_then(|v| v.as_object()) else {
@@ -736,13 +1011,11 @@ fn decode_gltf_triangle_primitive(
         return Ok(None);
     }
 
-    let n_mat = {
-        let a = glam::Mat3::from_mat4(world_m);
-        if a.determinant().abs() > 1e-6 {
-            a.inverse().transpose()
-        } else {
-            a
-        }
+    let a_mat = glam::Mat3::from_mat4(world_m);
+    let n_mat = if a_mat.determinant().abs() > 1e-6 {
+        a_mat.inverse().transpose()
+    } else {
+        a_mat
     };
     let positions: Vec<Vec3> = raw_pos
         .iter()
@@ -755,6 +1028,20 @@ fn decode_gltf_triangle_primitive(
         .map(|ns| {
             ns.iter()
                 .map(|n| (n_mat * Vec3::from(*n)).normalize_or_zero())
+                .collect()
+        })
+        .unwrap_or_default();
+    let tangents: Vec<[f32; 4]> = attrs
+        .get("TANGENT")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
+        .map(|ts| {
+            ts.iter()
+                .map(|t| {
+                    let v = (a_mat * Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
+                    let sign = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                    [v.x, v.y, v.z, sign]
+                })
                 .collect()
         })
         .unwrap_or_default();
@@ -785,6 +1072,16 @@ fn decode_gltf_triangle_primitive(
             Some(cs)
         })
         .unwrap_or_default();
+    let joints: Vec<[u16; 4]> = attrs
+        .get("JOINTS_0")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_u16_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
+        .unwrap_or_default();
+    let weights: Vec<[f32; 4]> = attrs
+        .get("WEIGHTS_0")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
+        .unwrap_or_default();
 
     let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
         read_accessor_indices(buffers, buffer_views, accessors, idx_acc as usize)?
@@ -794,6 +1091,11 @@ fn decode_gltf_triangle_primitive(
 
     let mut base_color = [1.0f32; 4];
     let mut texture: Option<TextureImage> = None;
+    let mut normal_texture: Option<TextureImage> = None;
+    let mut normal_scale = 1.0f32;
+    let mut emissive_texture: Option<TextureImage> = None;
+    let mut material_slot: u16 = 0;
+    let mut emissive_material_slot: Option<u16> = None;
     if let Some(mat_idx) = prim.get("material").and_then(|v| v.as_u64()) {
         if let Some(mat) = materials.get(mat_idx as usize) {
             if let Some(pbr) = mat.get("pbrMetallicRoughness") {
@@ -817,17 +1119,49 @@ fn decode_gltf_triangle_primitive(
                     }
                 }
             }
+            if let Some(ntex) = mat.get("normalTexture") {
+                if let Some(tex_idx) = ntex.get("index").and_then(|v| v.as_u64()) {
+                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
+                        normal_texture = Some(img.clone());
+                    }
+                }
+                if let Some(sc) = ntex.get("scale").and_then(|v| v.as_f64()) {
+                    normal_scale = (sc as f32).clamp(0.0, 4.0);
+                }
+            }
+            if let Some(etex) = mat.get("emissiveTexture") {
+                if let Some(tex_idx) = etex.get("index").and_then(|v| v.as_u64()) {
+                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
+                        emissive_texture = Some(img.clone());
+                    }
+                }
+            }
+            let (slot, em_slot) = mat_table.resolve_or_insert(
+                mat_idx as usize,
+                mat,
+                emissive_texture.is_some(),
+            );
+            material_slot = slot;
+            emissive_material_slot = em_slot;
         }
     }
 
     Ok(Some(MeshPrimitive {
         positions,
         normals,
+        tangents,
         uvs,
         colors,
+        joints,
+        weights,
         indices,
         base_color,
         texture,
+        normal_texture,
+        normal_scale,
+        emissive_texture,
+        material_slot,
+        emissive_material_slot,
     }))
 }
 
@@ -845,7 +1179,7 @@ fn build_gltf_json_and_bin(
 
     match opts.gltf_mode {
         GltfExportMode::TriangleMesh => {
-            let mesh = splats_to_export_mesh(splats, CoordSystem::CodeClawYUp);
+            let mesh = splats_to_export_mesh(splats, CoordSystem::SplaxYUp);
             let pos_off = 0usize;
             let pos_bytes: &[u8] = bytemuck::cast_slice(&mesh.positions);
             bin.extend_from_slice(pos_bytes);
@@ -867,12 +1201,12 @@ fn build_gltf_json_and_bin(
             pad4(&mut bin);
 
             let root = json!({
-                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "asset": { "version": "2.0", "generator": "SplaX Engine" },
                 "scene": 0,
                 "scenes": [{ "nodes": [0] }],
-                "nodes": [{ "mesh": 0, "name": "CodeClawExport" }],
+                "nodes": [{ "mesh": 0, "name": "SplaXExport" }],
                 "materials": [{
-                    "name": "CodeClawVertexColorPBR",
+                    "name": "SplaXVertexColorPBR",
                     "pbrMetallicRoughness": {
                         "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
                         "metallicFactor": 0.05,
@@ -881,7 +1215,7 @@ fn build_gltf_json_and_bin(
                     "doubleSided": true
                 }],
                 "meshes": [{
-                    "name": "CodeClawMesh",
+                    "name": "SplaXMesh",
                     "primitives": [{
                         "mode": 4,
                         "material": 0,
@@ -924,7 +1258,7 @@ fn build_gltf_json_and_bin(
             let mut bmax = Vec3::splat(f32::NEG_INFINITY);
 
             for s in splats {
-                let (pos, sc, q, rgb, op) = splat_to_gaussian(s, CoordSystem::CodeClawYUp);
+                let (pos, sc, q, rgb, op) = splat_to_gaussian(s, CoordSystem::SplaxYUp);
                 bmin = bmin.min(pos);
                 bmax = bmax.max(pos);
                 positions.push(pos.to_array());
@@ -961,11 +1295,11 @@ fn build_gltf_json_and_bin(
             let (sh_off, sh_len) = push_slice(&mut bin, bytemuck::cast_slice(&sh0));
 
             let root = json!({
-                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "asset": { "version": "2.0", "generator": "SplaX Engine" },
                 "extensionsUsed": ["KHR_gaussian_splatting"],
                 "scene": 0,
                 "scenes": [{ "nodes": [0] }],
-                "nodes": [{ "mesh": 0, "name": "CodeClawGaussianSplats" }],
+                "nodes": [{ "mesh": 0, "name": "SplaXGaussianSplats" }],
                 "meshes": [{
                     "name": "GaussianSplatField",
                     "primitives": [{
@@ -1018,7 +1352,7 @@ fn build_gltf_json_and_bin(
                 splats,
                 opts.spz_version.clamp(2, 3),
                 opts.spz_fractional_bits,
-                CoordSystem::CodeClawYUp,
+                CoordSystem::SplaxYUp,
                 opts.morton_sort,
             )?;
             let spz_len = spz_bytes.len();
@@ -1027,7 +1361,7 @@ fn build_gltf_json_and_bin(
 
             let (bmin, bmax) = engine_splat::types::compute_bounds(splats);
             let root = json!({
-                "asset": { "version": "2.0", "generator": "CodeClaw Engine" },
+                "asset": { "version": "2.0", "generator": "SplaX Engine" },
                 "extensionsUsed": [
                     "KHR_gaussian_splatting",
                     "KHR_gaussian_splatting_compression_spz"
@@ -1037,7 +1371,7 @@ fn build_gltf_json_and_bin(
                 ],
                 "scene": 0,
                 "scenes": [{ "nodes": [0] }],
-                "nodes": [{ "mesh": 0, "name": "CodeClawSpzSplats" }],
+                "nodes": [{ "mesh": 0, "name": "SplaXSpzSplats" }],
                 "meshes": [{
                     "name": "GaussianSplatSpzField",
                     "primitives": [{

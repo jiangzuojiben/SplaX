@@ -1,7 +1,7 @@
 use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
-use engine_splat::types::{SplatGpu, compute_bounds};
+use engine_splat::types::{MaterialGpu, SplatGpu, compute_bounds};
 use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
 use glam::Vec3;
 use std::collections::HashMap;
@@ -17,6 +17,10 @@ pub struct SplatAsset {
     pub name: String,
     pub source_uri: Option<String>,
     pub splats: Vec<SplatGpu>,
+    /// Optional per-asset PBR material table (indexed by per-splat `local_mat_slot`).
+    pub materials: Vec<MaterialGpu>,
+    /// Optional per-splat 4-bone skinning weights imported from glTF/GLB (`JOINTS_0`/`WEIGHTS_0`).
+    pub skin_weights: Vec<([u16; 4], [f32; 4])>,
     /// Optional per-splat sidecar metadata (e.g. TerrainTrail reaction codes cached per chunk).
     pub extra_meta: Vec<u8>,
     pub bounds_min: Vec3,
@@ -35,7 +39,7 @@ impl SplatAsset {
     }
 }
 
-/// Central asset cache & loader for CodeClaw Engine.
+/// Central asset cache & loader for SplaX Engine.
 /// Deduplicates external files by `(path URI, import options hash)` and procedural bakes by
 /// content hash so moving/rotating/hiding entities or reloading identical assets incurs ZERO CPU re-baking.
 #[derive(Default)]
@@ -162,6 +166,8 @@ impl AssetServer {
                 name: name.into(),
                 source_uri,
                 splats,
+                materials: Vec::new(),
+                skin_weights: Vec::new(),
                 extra_meta: Vec::new(),
                 bounds_min,
                 bounds_max,
@@ -211,6 +217,8 @@ impl AssetServer {
                 name: wb.name,
                 source_uri: Some(uri),
                 splats: wb.splats,
+                materials: wb.materials,
+                skin_weights: wb.skin_weights,
                 extra_meta: Vec::new(),
                 bounds_min,
                 bounds_max,
@@ -312,6 +320,8 @@ impl AssetServer {
                 name: name.into(),
                 source_uri: None,
                 splats,
+                materials: Vec::new(),
+                skin_weights: Vec::new(),
                 extra_meta,
                 bounds_min,
                 bounds_max,

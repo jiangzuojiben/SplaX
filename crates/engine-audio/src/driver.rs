@@ -7,6 +7,10 @@ pub trait AudioDriver: Send {
     fn mix_rate(&self) -> u32;
     fn is_hardware(&self) -> bool;
     fn device_name(&self) -> &str;
+    /// Resume playback after browser autoplay unlock (first user gesture) or mobile focus resume.
+    fn resume(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Pulls exact `frame_count` stereo frames in offline/capture modes (no-op for live cpal thread).
     fn step_offline(&mut self, _frame_count: usize) {}
     /// Returns captured stereo PCM frames when running under `CaptureAudioDriver`.
@@ -60,7 +64,7 @@ impl AudioDriver for NullAudioDriver {
     }
 }
 
-/// Deterministic offline audio driver recording mixed stereo frames for tests & `claw audio bounce`.
+/// Deterministic offline audio driver recording mixed stereo frames for tests & `splax audio bounce`.
 pub struct CaptureAudioDriver {
     mix_rate: u32,
     mixer: MixCallback,
@@ -263,6 +267,12 @@ impl AudioDriver for CpalAudioDriver {
 
     fn device_name(&self) -> &str {
         &self.device_name
+    }
+
+    fn resume(&mut self) -> Result<(), String> {
+        self._stream
+            .play()
+            .map_err(|e| format!("Failed to resume cpal audio stream: {e}"))
     }
 }
 

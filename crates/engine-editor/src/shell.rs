@@ -1,80 +1,86 @@
+use crate::asset_preview::{
+    ActiveAudition, AssetPreviewActions, AssetPreviewCache, draw_asset_preview,
+};
 use crate::audio_panel::{AudioMixerUiState, draw_audio_mixer_panel};
+use crate::content_browser::{
+    ContentBrowserActions, ContentBrowserState, draw_content_browser, save_entity_as_prefab,
+};
 use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
+use crate::gizmos::{GizmoSystem, GizmoVisibility};
+use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
-use crate::gizmos::GizmoSystem;
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
+pub use crate::layout::{EditorTab, WorkspacePreset};
+use crate::layout::{
+    build_preset_dock, focus_or_open_tab, layout_file_path, load_layout_ron, save_layout_ron,
+    toggle_tab,
+};
 use crate::living_world_tools::{
     ChemBrushState, DestructInteractionOut, DestructToolMode, DestructToolState, ViewportToolTab,
     draw_chem_brush_toolbar, draw_destruct_tool_toolbar, find_active_chemistry_entity,
     has_active_destructible_entity, interact_and_draw_chem_brush, interact_and_draw_destruct_tool,
+};
+use crate::menubar::{
+    MenuBarActions, draw_command_palette, draw_main_toolbar, draw_menu_bar, draw_shortcuts_modal,
+    spawn_background_splax_build,
+};
+use crate::outliner::{
+    OutlinerUiState, draw_place_actors_panel, draw_world_outliner, make_attach_script_patch,
 };
 use crate::paint_tool::{
     SplatPaintInteractionOut, SplatPaintSubTool, SplatPaintToolState, draw_splat_paint_toolbar,
     interact_and_draw_splat_paint,
 };
 use crate::project_panel::{
-    ProjectUiState, apply_project_actions, draw_content_browser_panel,
-    draw_project_settings_modal, draw_project_toolbar_menu,
+    ProjectUiState, apply_project_actions, draw_project_settings_modal,
+};
+use crate::render_debug_panel::{
+    draw_render_debugger_panel, draw_viewport_debug_overlays, draw_viewport_view_mode_menu,
+    handle_view_mode_shortcuts,
 };
 use crate::sequencer_panel::{SequencerUiState, draw_sequencer_panel};
 use crate::terrain_tools::{
     TerrainBrushMode, TerrainBrushUiState, draw_terrain_brush_toolbar,
     interact_and_draw_terrain_brush,
 };
+use crate::theme;
 use crate::timeline::{TimelineUiState, draw_timeline_panel};
 use crate::viewport::EditorViewport;
-use egui_dock::{DockArea, DockState, NodeIndex, Style, TabViewer};
+use egui_dock::{DockArea, DockState, TabViewer};
 use engine_assets::codecs::{
     AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode,
 };
-use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::{EnvironmentFieldComp, render_heatmap_rgba8};
 use engine_command::command::{
     CameraPreset, CommandSource, EngineCommand, RenderSettingsPatch, SimControl,
 };
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{
-    BloomSpace, ExposureMode, FootprintShape, GiTier, ShadowFilterMode, StylizationPipelineMode,
-    TonemapperKind, WorkingColorSpace,
+    BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, DEFAULT_BLOOM_KERNEL_ASSET, ExposureMode,
+    FootprintShape, GiTier, ShadowFilterMode, StylizationPipelineMode, TonemapperKind,
+    WorkingColorSpace,
 };
-use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, PointLightComp, RectLightComp,
-    SkyLightComp, SpotLightComp, Transform,
+    DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind, Transform,
 };
-use engine_volume::VolumeComp;
-use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
-use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
-use engine_render::settings::{DebugView, DitherMode, SortMode};
-use engine_runtime::host::{EngineHost, EngineMode};
+use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_render::settings::{DitherMode, SortMode};
+use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::{SceneDoc, resolve_picked_entity};
+use engine_script::{
+    EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,
+    RelatedAssetLink, generate_luau_type_stubs, generate_luaurc_json,
+};
 use engine_splat::paint::{PaintDab, PaintStrokeStyle};
 use engine_splat::sdf::{CsgOp, SdfShape};
-use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
+use engine_vfs::export::{EXPORT_PRESETS_FILENAME, ExportPresetsFile};
 use glam::Mat4;
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
-
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-pub enum EditorTab {
-    Viewport,
-    Hierarchy,
-    Inspector,
-    StyleAndPalette,
-    WorldSettings,
-    ConsoleAndHistory,
-    Profiler,
-    Timeline,
-    Sequencer,
-    AudioMixer,
-    InputDebugger,
-    ContentBrowser,
-}
+use std::path::{Path, PathBuf};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum PlayTool {
@@ -87,10 +93,10 @@ pub enum PlayTool {
 impl PlayTool {
     pub fn label(self) -> &'static str {
         match self {
-            PlayTool::OrbitPick => "🎯 Pick",
-            PlayTool::RadialBlast => "💥 Blast",
-            PlayTool::ThrowElastic => "🟣 Throw Jelly",
-            PlayTool::ThrowRigid => "📦 Throw Crate",
+            PlayTool::OrbitPick => "Pick",
+            PlayTool::RadialBlast => "Blast",
+            PlayTool::ThrowElastic => "Throw Jelly",
+            PlayTool::ThrowRigid => "Throw Crate",
         }
     }
 }
@@ -106,11 +112,20 @@ pub struct EditorFrameOutput {
     pub status_message_override: Option<String>,
     pub save_ron: Option<PathBuf>,
     pub save_json: Option<PathBuf>,
+    pub quick_save_scene: bool,
+    pub save_prefab: Option<(EntityId, PathBuf)>,
+    pub spawn_prefab_at: Option<(String, [f32; 3])>,
+    pub init_export_presets: bool,
+    pub run_build_target: Option<String>,
+    pub reload_scripts: bool,
+    pub regen_luau_stubs: bool,
     pub export_png_native: Option<PathBuf>,
     pub export_png_upscaled: Option<PathBuf>,
     pub export_chem_heatmap: Option<PathBuf>,
     pub viewport_hovered: bool,
     pub focus_tab: Option<EditorTab>,
+    pub open_in_viewer: Option<String>,
+    pub preview_actions: AssetPreviewActions,
     pub clear_edit_anim_preview: bool,
     pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
     pub cancel_paint_preview: bool,
@@ -127,6 +142,14 @@ pub struct EditorShell {
     pub chem_brush: ChemBrushState,
     pub destruct_tool: DestructToolState,
     pub inspector_ui: InspectorUiState,
+    pub outliner_ui: OutlinerUiState,
+    pub content_browser: ContentBrowserState,
+    pub asset_preview: AssetPreviewCache,
+    pub editor_scripts: EditorScriptHost,
+    last_notified_scene_uri: String,
+    related_assets_cache: HashMap<String, Vec<RelatedAssetLink>>,
+    pub viewer_tabs: Vec<String>,
+    pub active_viewer_tab: usize,
     pub timeline_ui: TimelineUiState,
     pub sequencer_ui: SequencerUiState,
     pub audio_mixer_ui: AudioMixerUiState,
@@ -137,39 +160,18 @@ pub struct EditorShell {
     pub checkpoint_name: String,
     pub ipc_endpoint: String,
     pub export_gltf_mode: GltfExportMode,
+    pub content_drawer_open: bool,
+    pub log_drawer_open: bool,
+    pub command_palette_open: bool,
+    pub command_palette_query: String,
+    pub show_shortcuts_modal: bool,
+    pub saved_gizmo_visibility: Option<GizmoVisibility>,
 }
 
 impl EditorShell {
     pub fn new(ipc_endpoint: impl Into<String>) -> Self {
-        let mut dock_state = DockState::new(vec![EditorTab::Viewport]);
-        let surface = dock_state.main_surface_mut();
-        let [_center, _right] = surface.split_right(
-            NodeIndex::root(),
-            0.74,
-            vec![
-                EditorTab::Inspector,
-                EditorTab::StyleAndPalette,
-                EditorTab::WorldSettings,
-            ],
-        );
-        let [center_left, _left] =
-            surface.split_left(NodeIndex::root(), 0.22, vec![EditorTab::Hierarchy]);
-        let [_, _bottom] = surface.split_below(
-            center_left,
-            0.75,
-            vec![
-                EditorTab::ConsoleAndHistory,
-                EditorTab::Profiler,
-                EditorTab::Timeline,
-                EditorTab::Sequencer,
-                EditorTab::AudioMixer,
-                EditorTab::InputDebugger,
-                EditorTab::ContentBrowser,
-            ],
-        );
-
         Self {
-            dock_state,
+            dock_state: build_preset_dock(WorkspacePreset::DefaultUe5),
             selected_entity: None,
             play_tool: PlayTool::OrbitPick,
             viewport_tool_tab: ViewportToolTab::SelectGizmo,
@@ -179,6 +181,14 @@ impl EditorShell {
             chem_brush: ChemBrushState::default(),
             destruct_tool: DestructToolState::default(),
             inspector_ui: InspectorUiState::default(),
+            outliner_ui: OutlinerUiState::default(),
+            content_browser: ContentBrowserState::default(),
+            asset_preview: AssetPreviewCache::default(),
+            editor_scripts: EditorScriptHost::new(),
+            last_notified_scene_uri: String::new(),
+            related_assets_cache: HashMap::new(),
+            viewer_tabs: Vec::new(),
+            active_viewer_tab: 0,
             timeline_ui: TimelineUiState::default(),
             sequencer_ui: SequencerUiState::default(),
             audio_mixer_ui: AudioMixerUiState::default(),
@@ -189,6 +199,301 @@ impl EditorShell {
             checkpoint_name: "checkpoint_1".to_string(),
             ipc_endpoint: ipc_endpoint.into(),
             export_gltf_mode: GltfExportMode::TriangleMesh,
+            content_drawer_open: false,
+            log_drawer_open: false,
+            command_palette_open: false,
+            command_palette_query: String::new(),
+            show_shortcuts_modal: false,
+            saved_gizmo_visibility: None,
+        }
+    }
+
+    pub fn open_asset_in_viewer(&mut self, rel_path: String) {
+        self.open_asset_in_viewer_with_focus(rel_path, true);
+    }
+
+    pub fn open_asset_in_viewer_with_focus(&mut self, rel_path: String, focus: bool) {
+        if let Some(pos) = self.viewer_tabs.iter().position(|p| p == &rel_path) {
+            self.active_viewer_tab = pos;
+        } else {
+            self.viewer_tabs.push(rel_path);
+            self.active_viewer_tab = self.viewer_tabs.len().saturating_sub(1);
+        }
+        if focus {
+            self.content_drawer_open = false;
+            focus_or_open_tab(&mut self.dock_state, EditorTab::AssetViewer);
+        }
+    }
+
+    pub fn replace_asset_in_viewer(&mut self, old_rel: &str, new_rel: String, focus: bool) {
+        if old_rel == new_rel {
+            if focus {
+                self.open_asset_in_viewer_with_focus(new_rel, true);
+            }
+            return;
+        }
+        if let Some(existing_new_idx) = self.viewer_tabs.iter().position(|p| p == &new_rel) {
+            if let Some(old_idx) = self.viewer_tabs.iter().position(|p| p == old_rel) {
+                self.viewer_tabs.remove(old_idx);
+                let adjusted = if old_idx < existing_new_idx {
+                    existing_new_idx.saturating_sub(1)
+                } else {
+                    existing_new_idx
+                };
+                self.active_viewer_tab = adjusted.min(self.viewer_tabs.len().saturating_sub(1));
+            } else {
+                self.active_viewer_tab = existing_new_idx;
+            }
+        } else if let Some(old_idx) = self.viewer_tabs.iter().position(|p| p == old_rel) {
+            self.viewer_tabs[old_idx] = new_rel;
+            if self.active_viewer_tab == old_idx {
+                self.active_viewer_tab = old_idx;
+            }
+        } else {
+            self.viewer_tabs.push(new_rel);
+            self.active_viewer_tab = self.viewer_tabs.len().saturating_sub(1);
+        }
+        if focus {
+            self.content_drawer_open = false;
+            focus_or_open_tab(&mut self.dock_state, EditorTab::AssetViewer);
+        }
+    }
+
+    fn viewer_snapshot(&self, host: &EngineHost) -> EditorViewerSnapshot {
+        let active_viewer_asset = self.viewer_tabs.get(self.active_viewer_tab).cloned();
+        EditorViewerSnapshot {
+            current_scene_uri: host.current_scene_uri.clone(),
+            open_viewer_assets: self.viewer_tabs.clone(),
+            active_viewer_asset,
+            is_viewer_open: crate::layout::is_tab_open(&self.dock_state, EditorTab::AssetViewer),
+        }
+    }
+
+    fn sync_editor_scene_hooks(&mut self, host: &EngineHost) {
+        let cur = host.current_scene_uri.clone();
+        if cur.is_empty() || cur == self.last_notified_scene_uri {
+            return;
+        }
+        self.last_notified_scene_uri = cur.clone();
+        self.related_assets_cache.clear();
+        let snap = self.viewer_snapshot(host);
+        let actions = self
+            .editor_scripts
+            .dispatch_scene_loaded(host.project.vfs.as_ref(), &snap, &cur);
+        for act in actions {
+            match act {
+                EditorScriptAction::OpenAsset { rel_path, focus } => {
+                    self.open_asset_in_viewer_with_focus(rel_path, focus);
+                }
+                EditorScriptAction::ReplaceViewerAsset {
+                    old_rel,
+                    new_rel,
+                    focus,
+                } => {
+                    self.replace_asset_in_viewer(&old_rel, new_rel, focus);
+                }
+                EditorScriptAction::LoadScene { uri } => {
+                    self.project_ui.pending_load_scene_uri = Some(uri);
+                }
+                EditorScriptAction::Log { source, message } => {
+                    engine_debug::global_log_hub().push_structured(
+                        engine_debug::LogLevel::Info,
+                        engine_debug::LogCategory::Script,
+                        None,
+                        source,
+                        message,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
+        }
+    }
+
+    fn cached_related_assets(&mut self, host: &EngineHost, key: &str) -> Vec<RelatedAssetLink> {
+        if key.is_empty() {
+            return Vec::new();
+        }
+        if let Some(hit) = self.related_assets_cache.get(key) {
+            return hit.clone();
+        }
+        let snap = self.viewer_snapshot(host);
+        let links = self
+            .editor_scripts
+            .query_related_assets(host.project.vfs.as_ref(), &snap, key);
+        self.related_assets_cache
+            .insert(key.to_string(), links.clone());
+        links
+    }
+
+    /// Restore `.splax/studio_layout.ron` if present in `project_root`.
+    pub fn load_project_layout(&mut self, project_root: Option<&Path>) {
+        if let Some(path) = layout_file_path(project_root) {
+            if let Some(loaded) = load_layout_ron(&path) {
+                self.dock_state = loaded;
+            }
+        }
+    }
+
+    /// Persist the current dock layout to `.splax/studio_layout.ron`.
+    pub fn save_project_layout(&self, project_root: Option<&Path>) -> Result<(), String> {
+        let Some(path) = layout_file_path(project_root) else {
+            return Err("Read-only project (.splaxpak): cannot save studio_layout.ron".into());
+        };
+        save_layout_ron(&self.dock_state, &path)
+    }
+
+    fn switch_viewport_tool_tab(&mut self, tab: ViewportToolTab, out: &mut EditorFrameOutput) {
+        let was_painting = self.viewport_tool_tab == ViewportToolTab::SplatPaint;
+        self.viewport_tool_tab = tab;
+        if was_painting && tab != ViewportToolTab::SplatPaint && self.splat_paint.is_dragging() {
+            self.splat_paint.end_stroke();
+            out.cancel_paint_preview = true;
+        }
+        match tab {
+            ViewportToolTab::SelectGizmo | ViewportToolTab::SplatPaint => {
+                self.terrain_brush.mode = TerrainBrushMode::Off;
+                self.terrain_brush.end_stroke();
+                self.chem_brush.active = false;
+                self.chem_brush.end_stroke();
+                self.destruct_tool.mode = DestructToolMode::Off;
+            }
+            ViewportToolTab::TerrainSculpt => {
+                self.chem_brush.active = false;
+                self.chem_brush.end_stroke();
+                self.destruct_tool.mode = DestructToolMode::Off;
+            }
+            ViewportToolTab::ChemBrush => {
+                self.terrain_brush.mode = TerrainBrushMode::Off;
+                self.terrain_brush.end_stroke();
+                self.destruct_tool.mode = DestructToolMode::Off;
+            }
+            ViewportToolTab::DestructTool => {
+                self.terrain_brush.mode = TerrainBrushMode::Off;
+                self.terrain_brush.end_stroke();
+                self.chem_brush.active = false;
+                self.chem_brush.end_stroke();
+            }
+        }
+    }
+
+    fn duplicate_selected_entity(&self, host: &EngineHost, out: &mut EditorFrameOutput) {
+        let Some(sel_id) = self.selected_entity else {
+            return;
+        };
+        let Some(bp) = host.state.world.export_blueprint(sel_id) else {
+            return;
+        };
+        let mut dup = bp.clone();
+        dup.id = None;
+        dup.name = format!("{}_Copy", bp.name);
+        dup.transform.pos[0] += 0.35;
+        if let Some(mut m) = dup.get_comp::<PixelMaterialComp>("material") {
+            m.outline_group_id = (host.state.world.entity_count() as u16 + 15).min(60000);
+            dup.set_comp("material", &m);
+        }
+        out.commands
+            .push((EngineCommand::SpawnEntity { blueprint: dup }, None));
+    }
+
+    fn toggle_game_view(&mut self) {
+        if let Some(prev) = self.saved_gizmo_visibility.take() {
+            self.gizmos.visibility = prev;
+        } else {
+            self.saved_gizmo_visibility = Some(self.gizmos.visibility);
+            self.gizmos.visibility = GizmoVisibility::Off;
+        }
+    }
+
+    fn handle_global_shortcuts(
+        &mut self,
+        ctx: &egui::Context,
+        host: &EngineHost,
+        out: &mut EditorFrameOutput,
+    ) {
+        let wants_kb = ctx.wants_keyboard_input();
+        let is_playing = host.mode.is_playing();
+
+        // Ctrl+Space (UE5 Content Drawer) and Ctrl+P (Command Palette) work cleanly unless typing in a text field
+        let (ctrl_space, ctrl_p, ctrl_s, ctrl_z, ctrl_y, ctrl_d, key_f, key_f2, key_del, key_g, key_esc) =
+            ctx.input(|i| {
+                let ctrl = i.modifiers.ctrl || i.modifiers.command;
+                (
+                    ctrl && i.key_pressed(egui::Key::Space),
+                    ctrl && i.key_pressed(egui::Key::P),
+                    ctrl && i.key_pressed(egui::Key::S),
+                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                    (ctrl && i.key_pressed(egui::Key::Y))
+                        || (ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+                    ctrl && i.key_pressed(egui::Key::D),
+                    !ctrl && i.key_pressed(egui::Key::F),
+                    i.key_pressed(egui::Key::F2),
+                    i.key_pressed(egui::Key::Delete),
+                    !ctrl && i.key_pressed(egui::Key::G),
+                    i.key_pressed(egui::Key::Escape),
+                )
+            });
+
+        if key_esc && !wants_kb {
+            if self.command_palette_open {
+                self.command_palette_open = false;
+                self.command_palette_query.clear();
+            } else if self.content_drawer_open {
+                self.content_drawer_open = false;
+            } else if self.log_drawer_open {
+                self.log_drawer_open = false;
+            }
+        }
+
+        if wants_kb {
+            return;
+        }
+
+        if ctrl_space {
+            self.content_drawer_open = !self.content_drawer_open;
+            if self.content_drawer_open {
+                self.log_drawer_open = false;
+            }
+        }
+        if ctrl_p {
+            self.command_palette_open = !self.command_palette_open;
+            self.command_palette_query.clear();
+        }
+        if ctrl_s {
+            out.quick_save_scene = true;
+        }
+
+        if !is_playing {
+            if ctrl_z && host.bus.can_undo() {
+                out.commands.push((EngineCommand::Undo { steps: 1 }, None));
+            }
+            if ctrl_y && host.bus.can_redo() {
+                out.commands.push((EngineCommand::Redo { steps: 1 }, None));
+            }
+            if ctrl_d {
+                self.duplicate_selected_entity(host, out);
+            }
+            if key_f {
+                out.commands.push((EngineCommand::FrameCamera, None));
+            }
+            if key_f2 {
+                if let Some(sel_id) = self.selected_entity {
+                    if let Some(bp) = host.state.world.export_blueprint(sel_id) {
+                        self.outliner_ui.renaming = Some((sel_id, bp.name));
+                        out.focus_tab = Some(EditorTab::Hierarchy);
+                    }
+                }
+            }
+            if key_del {
+                if let Some(sel_id) = self.selected_entity.take() {
+                    out.commands
+                        .push((EngineCommand::DeleteEntity { id: sel_id }, None));
+                }
+            }
+            if key_g {
+                self.toggle_game_view();
+            }
         }
     }
 
@@ -199,13 +504,36 @@ impl EditorShell {
         viewport: &EditorViewport,
     ) -> EditorFrameOutput {
         let mut out = EditorFrameOutput::default();
+        self.asset_preview.begin_frame();
+        self.sync_editor_scene_hooks(host);
+
+        // Pre-query script-provided related asset links (cached per path -> zero Luau overhead on steady frames)
+        let status_related_links = self.cached_related_assets(host, &host.current_scene_uri);
+        let content_selected_related = self
+            .content_browser
+            .selected_rel
+            .clone()
+            .map(|sel| self.cached_related_assets(host, &sel))
+            .unwrap_or_default();
+        let active_viewer_related = self
+            .viewer_tabs
+            .get(self.active_viewer_tab)
+            .cloned()
+            .map(|rel| self.cached_related_assets(host, &rel))
+            .unwrap_or_default();
+
+        // Global UE5 Editor shortcuts (before input forwarding so Ctrl+Space / Ctrl+P stay responsive)
+        self.handle_global_shortcuts(ctx, host, &mut out);
 
         // Forward Play-mode (or active Rebind-listening) keyboard input to `host.input`
         let listening_rebind = matches!(
             host.enhanced_input.rebind_state,
             engine_input::RebindListenState::Listening { .. }
         );
-        if (host.mode.is_playing() || listening_rebind) && !ctx.wants_keyboard_input() {
+        if (host.mode.is_playing() || listening_rebind)
+            && !ctx.wants_keyboard_input()
+            && !self.command_palette_open
+        {
             sync_egui_keys_to_input(ctx, &mut host.input);
             if listening_rebind && !host.mode.is_playing() {
                 host.enhanced_input.sync_from_legacy(&host.input);
@@ -217,127 +545,162 @@ impl EditorShell {
             host.input.clear_all();
         }
 
-        // Top Unity/Unreal-style Play/Pause/Step/Stop + Undo/Redo Toolbar
-        egui::TopBottomPanel::top("editor_toolbar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.strong("CodeClaw Engine");
-                ui.separator();
-                draw_project_toolbar_menu(ui, host, &mut self.project_ui);
-                ui.separator();
+        // ── 1. UE5 Top Menu Bar ──
+        let mut menu_actions = MenuBarActions::default();
+        egui::TopBottomPanel::top("ue5_menu_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                draw_menu_bar(
+                    ui,
+                    host,
+                    &self.dock_state,
+                    self.selected_entity,
+                    &mut self.project_ui,
+                    &mut self.export_gltf_mode,
+                    &self.ipc_endpoint,
+                    &mut menu_actions,
+                );
+            });
 
-                let mode = host.mode;
-                let mode_color = match mode {
-                    EngineMode::Edit => egui::Color32::from_rgb(100, 180, 255),
-                    EngineMode::Play { paused: false } => egui::Color32::from_rgb(90, 230, 120),
-                    EngineMode::Play { paused: true } => egui::Color32::from_rgb(255, 200, 80),
-                };
-                ui.colored_label(mode_color, format!("[{}]", mode.label()));
-                ui.separator();
+        // ── 2. UE5 Main Toolbar ──
+        egui::TopBottomPanel::top("ue5_main_toolbar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_WINDOW)
+                    .inner_margin(egui::Margin::symmetric(8, 5))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                draw_main_toolbar(
+                    ui,
+                    host,
+                    self.viewport_tool_tab,
+                    self.play_tool,
+                    self.selected_entity,
+                    &mut self.outliner_ui.quick_add_search,
+                    &mut self.project_ui,
+                    &mut menu_actions,
+                );
+            });
 
-                if ui
-                    .selectable_label(mode == EngineMode::Play { paused: false }, "▶ Play")
-                    .clicked()
-                {
-                    out.commands.push((
-                        EngineCommand::SetSimControl {
-                            control: SimControl::Play,
-                        },
-                        None,
-                    ));
-                }
-                if ui
-                    .selectable_label(mode == EngineMode::Play { paused: true }, "⏸ Pause")
-                    .clicked()
-                {
-                    out.commands.push((
-                        EngineCommand::SetSimControl {
-                            control: SimControl::Pause,
-                        },
-                        None,
-                    ));
-                }
-                if ui.button("⏭ Step").clicked() {
-                    out.commands.push((
-                        EngineCommand::StepSim {
-                            frames: 1,
-                            dt: None,
-                        },
-                        None,
-                    ));
-                }
-                if ui
-                    .add_enabled(mode.is_playing(), egui::Button::new("⏹ Stop"))
-                    .clicked()
-                {
-                    out.commands.push((
-                        EngineCommand::SetSimControl {
-                            control: SimControl::Stop,
-                        },
-                        None,
-                    ));
-                }
+        // ── 3. UE5 Bottom Status Bar (Content Drawer + Output Log triggers) ──
+        let log_error_count = engine_debug::global_log_hub()
+            .snapshot_all()
+            .into_iter()
+            .filter(|e| matches!(e.level, engine_debug::LogLevel::Error))
+            .count();
 
-                ui.separator();
-                if ui
-                    .add_enabled(host.bus.can_undo(), egui::Button::new("↩ Undo"))
-                    .clicked()
-                {
-                    out.commands.push((EngineCommand::Undo { steps: 1 }, None));
-                }
-                if ui
-                    .add_enabled(host.bus.can_redo(), egui::Button::new("↪ Redo"))
-                    .clicked()
-                {
-                    out.commands.push((EngineCommand::Redo { steps: 1 }, None));
-                }
+        let status_bar_resp = egui::TopBottomPanel::bottom("ue5_status_bar")
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::BG_VOID)
+                    .inner_margin(egui::Margin::symmetric(8, 3))
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER_SUBTLE)),
+            )
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
 
-                if mode.is_playing() {
-                    ui.separator();
-                    for tool in [
-                        PlayTool::OrbitPick,
-                        PlayTool::RadialBlast,
-                        PlayTool::ThrowElastic,
-                        PlayTool::ThrowRigid,
-                    ] {
-                        if ui
-                            .selectable_label(self.play_tool == tool, tool.label())
-                            .clicked()
-                        {
-                            self.play_tool = tool;
+                    if icons::icon_label_button(
+                        ui,
+                        IconKind::FolderOpen,
+                        if self.content_drawer_open {
+                            theme::ACCENT_BLUE
+                        } else {
+                            egui::Color32::from_rgb(222, 180, 92)
+                        },
+                        "Content Drawer",
+                        self.content_drawer_open,
+                    )
+                    .on_hover_text("Toggle UE5 Content Drawer (Ctrl+Space)")
+                    .clicked()
+                    {
+                        self.content_drawer_open = !self.content_drawer_open;
+                        if self.content_drawer_open {
+                            self.log_drawer_open = false;
                         }
                     }
-                }
 
-                ui.separator();
-                let (vw, vh) = host.renderer.virtual_size();
-                ui.label(format!(
-                    "{:.1} FPS ({:.1} ms) | Splats: {} | Virt: {}x{} ({}x)",
-                    host.fps_smooth,
-                    host.frame_ms,
-                    host.pool.splat_count,
-                    vw,
-                    vh,
-                    host.state.settings.pixel_scale
-                ));
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if !self.ipc_endpoint.is_empty() {
-                        ui.small(format!("IPC: {}", self.ipc_endpoint));
+                    let log_label = if log_error_count > 0 {
+                        format!("Output Log ({log_error_count})")
+                    } else {
+                        "Output Log".to_string()
+                    };
+                    if icons::icon_label_button(
+                        ui,
+                        IconKind::Log,
+                        if log_error_count > 0 {
+                            theme::ERROR_RED
+                        } else if self.log_drawer_open {
+                            theme::ACCENT_BLUE
+                        } else {
+                            theme::TEXT_SECONDARY
+                        },
+                        &log_label,
+                        self.log_drawer_open,
+                    )
+                    .on_hover_text("Toggle Floating Output Log Drawer")
+                    .clicked()
+                    {
+                        self.log_drawer_open = !self.log_drawer_open;
+                        if self.log_drawer_open {
+                            self.content_drawer_open = false;
+                        }
                     }
+
+                    ui.separator();
+
+                    ui.label(
+                        egui::RichText::new(format!("Scene: {}", host.state.world.meta.name))
+                            .size(11.0)
+                            .color(theme::TEXT_SECONDARY),
+                    );
+                    for link in &status_related_links {
+                        let target_kind = crate::content_browser::classify_asset_path(&link.path);
+                        let (icon, color) = match link.action {
+                            RelatedAssetAction::LoadScene => (IconKind::Scene, theme::CAT_SCENE),
+                            RelatedAssetAction::View => (target_kind.icon(), target_kind.color()),
+                        };
+                        if icons::icon_label_button(ui, icon, color, &link.label, false)
+                            .on_hover_text(format!("res://{}", link.path))
+                            .clicked()
+                        {
+                            match link.action {
+                                RelatedAssetAction::LoadScene => {
+                                    self.project_ui.pending_load_scene_uri =
+                                        Some(format!("res://{}", link.path));
+                                }
+                                RelatedAssetAction::View => {
+                                    out.open_in_viewer = Some(link.path.clone());
+                                }
+                            }
+                        }
+                    }
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(&host.status_message)
+                            .size(11.0)
+                            .color(theme::TEXT_MUTED),
+                    );
+
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let tab_count = self.dock_state.iter_all_tabs().count();
+                        ui.label(
+                            egui::RichText::new(format!("Ctrl+Space Drawer · Ctrl+P Search · {tab_count} panels"))
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                        );
+                    });
                 });
             });
-        });
+        let status_bar_height = status_bar_resp.response.rect.height();
 
-        // Bottom Status Bar
-        egui::TopBottomPanel::bottom("editor_status").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(format!("Scene: {}", host.state.world.meta.name));
-                ui.separator();
-                ui.label(&host.status_message);
-            });
-        });
-
-        // Docked Multi-Pane Workspace
+        // ── 4. Docked Multi-Pane Workspace (UE5 Dark Slate style) ──
         let mut viewer = StudioTabViewer {
             host,
             viewport,
@@ -345,11 +708,19 @@ impl EditorShell {
             play_tool: self.play_tool,
             viewport_tool_tab: &mut self.viewport_tool_tab,
             gizmos: &mut self.gizmos,
+            saved_gizmo_visibility: &mut self.saved_gizmo_visibility,
             splat_paint: &mut self.splat_paint,
             terrain_brush: &mut self.terrain_brush,
             chem_brush: &mut self.chem_brush,
             destruct_tool: &mut self.destruct_tool,
             inspector_ui: &mut self.inspector_ui,
+            outliner_ui: &mut self.outliner_ui,
+            content_browser: &mut self.content_browser,
+            asset_preview: &mut self.asset_preview,
+            related_for_content_selected: &content_selected_related,
+            related_for_active_viewer: &active_viewer_related,
+            viewer_tabs: &mut self.viewer_tabs,
+            active_viewer_tab: &mut self.active_viewer_tab,
             timeline_ui: &mut self.timeline_ui,
             sequencer_ui: &mut self.sequencer_ui,
             audio_mixer_ui: &mut self.audio_mixer_ui,
@@ -358,13 +729,293 @@ impl EditorShell {
             project_ui: &mut self.project_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
-            export_gltf_mode: &mut self.export_gltf_mode,
             out: &mut out,
         };
         DockArea::new(&mut self.dock_state)
-            .style(Style::from_egui(ctx.style().as_ref()))
+            .style(theme::ue5_dock_style(ctx.style().as_ref()))
             .show(ctx, &mut viewer);
+
+        // ── 5. Floating UE5 Content Drawer (`Ctrl+Space`) ──
+        let screen_rect = ctx.screen_rect();
+        if self.content_drawer_open {
+            let drawer_h = (screen_rect.height() * 0.40).clamp(260.0, 440.0);
+            let mut drawer_actions = ContentBrowserActions::default();
+            let area_resp = egui::Area::new(egui::Id::new("ue5_content_drawer_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(
+                    egui::Align2::LEFT_BOTTOM,
+                    egui::vec2(4.0, -(status_bar_height + 2.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_PANEL)
+                        .stroke(egui::Stroke::new(1.5, theme::ACCENT_BLUE))
+                        .corner_radius(egui::CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .inner_margin(egui::Margin::same(8))
+                        .shadow(egui::Shadow {
+                            offset: [0, -4],
+                            blur: 14,
+                            spread: 2,
+                            color: egui::Color32::from_black_alpha(150),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
+                            ui.set_max_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
+                            drawer_actions = draw_content_browser(
+                                ui,
+                                host,
+                                self.selected_entity,
+                                &mut self.content_browser,
+                                &mut self.asset_preview,
+                                &content_selected_related,
+                                true,
+                            );
+                        });
+                });
+
+            apply_content_browser_actions(
+                drawer_actions,
+                &mut self.dock_state,
+                &mut self.content_drawer_open,
+                &mut self.project_ui,
+                &mut out,
+            );
+
+            // Auto-close Content Drawer if user clicks outside while NOT dragging an asset
+            if self.content_browser.dragged_asset_uri.is_none()
+                && ctx.input(|i| i.pointer.primary_clicked())
+            {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let over_drawer = area_resp.response.rect.contains(pos);
+                    let over_status = status_bar_resp.response.rect.contains(pos);
+                    if !over_drawer
+                        && !over_status
+                        && !ctx.memory(|m| m.any_popup_open())
+                    {
+                        self.content_drawer_open = false;
+                    }
+                }
+            }
+        }
+
+        // ── 6. Floating UE5 Output Log Drawer ──
+        if self.log_drawer_open {
+            let drawer_h = (screen_rect.height() * 0.34).clamp(220.0, 380.0);
+            let mut dock_log = false;
+            let mut close_log = false;
+            egui::Area::new(egui::Id::new("ue5_log_drawer_overlay"))
+                .order(egui::Order::Foreground)
+                .anchor(
+                    egui::Align2::LEFT_BOTTOM,
+                    egui::vec2(4.0, -(status_bar_height + 2.0)),
+                )
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(theme::BG_PANEL)
+                        .stroke(egui::Stroke::new(1.5, theme::BORDER_STRONG))
+                        .corner_radius(egui::CornerRadius {
+                            nw: 6,
+                            ne: 6,
+                            sw: 0,
+                            se: 0,
+                        })
+                        .inner_margin(egui::Margin::same(8))
+                        .shadow(egui::Shadow {
+                            offset: [0, -4],
+                            blur: 14,
+                            spread: 2,
+                            color: egui::Color32::from_black_alpha(150),
+                        })
+                        .show(ui, |ui| {
+                            ui.set_min_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
+                            ui.set_max_size(egui::vec2((screen_rect.width() - 24.0).max(320.0), drawer_h));
+                            ui.horizontal(|ui| {
+                                icons::draw_inline_icon(ui, 13.0, IconKind::Log, theme::ACCENT_BLUE);
+                                ui.strong("Output Log");
+                                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                    if ui.small_button("Close").clicked() {
+                                        close_log = true;
+                                    }
+                                    if icons::icon_label_button(
+                                        ui,
+                                        IconKind::Pin,
+                                        theme::ACCENT_BLUE,
+                                        "Dock in Layout",
+                                        false,
+                                    )
+                                    .clicked()
+                                    {
+                                        dock_log = true;
+                                    }
+                                });
+                            });
+                            ui.separator();
+                            draw_enhanced_console_panel(
+                                ui,
+                                host,
+                                &mut self.debug_panel_ui,
+                                &mut self.checkpoint_name,
+                                &mut out.commands,
+                            );
+                        });
+                });
+            if dock_log {
+                self.log_drawer_open = false;
+                focus_or_open_tab(&mut self.dock_state, EditorTab::ConsoleAndHistory);
+            } else if close_log {
+                self.log_drawer_open = false;
+            }
+        }
+
+        // ── 7. Command Palette, Shortcuts & Project Settings Modals ──
+        draw_command_palette(
+            ctx,
+            &mut self.command_palette_open,
+            &mut self.command_palette_query,
+            host,
+            &self.content_browser,
+            self.selected_entity,
+            &mut menu_actions,
+        );
+        draw_shortcuts_modal(ctx, &mut self.show_shortcuts_modal);
         draw_project_settings_modal(ctx, host, &mut self.project_ui);
+
+        // ── 8. Apply MenuBar / Toolbar / Command Palette Actions ──
+        handle_view_mode_shortcuts(ctx, &host.state.settings, &mut out.commands);
+        out.commands.extend(menu_actions.commands);
+        if menu_actions.quick_save_scene {
+            out.quick_save_scene = true;
+        }
+        if menu_actions.new_empty_scene {
+            out.commands.push((
+                EngineCommand::LoadSceneDoc {
+                    doc: SceneDoc::from_world(&GameWorld::new(engine_ecs::world::SceneMeta::default())),
+                    reframe: true,
+                },
+                None,
+            ));
+        }
+        if let Some(p) = menu_actions.open_file {
+            out.open_file = Some(p);
+        }
+        if let Some(p) = menu_actions.import_3d_asset {
+            out.import_3d_asset = Some(p);
+        }
+        if let Some(e) = menu_actions.export_3d_asset {
+            out.export_3d_asset = Some(e);
+        }
+        if let Some(p) = menu_actions.save_ron {
+            out.save_ron = Some(p);
+        }
+        if let Some(p) = menu_actions.save_json {
+            out.save_json = Some(p);
+        }
+        if let Some(p) = menu_actions.export_png_native {
+            out.export_png_native = Some(p);
+        }
+        if let Some(p) = menu_actions.export_png_upscaled {
+            out.export_png_upscaled = Some(p);
+        }
+        if let Some(preset) = menu_actions.switch_preset {
+            self.dock_state = build_preset_dock(preset);
+            out.status_message_override = Some(format!("Switched workspace to '{}'", preset.label()));
+        }
+        if let Some(tab) = menu_actions.toggle_tab {
+            toggle_tab(&mut self.dock_state, tab);
+        }
+        if let Some(tab) = menu_actions.focus_tab {
+            focus_or_open_tab(&mut self.dock_state, tab);
+        }
+        if menu_actions.save_layout {
+            match self.save_project_layout(host.project.vfs.project_root()) {
+                Ok(()) => {
+                    out.status_message_override = Some("Saved layout to .splax/studio_layout.ron".into());
+                }
+                Err(e) => {
+                    out.status_message_override = Some(e);
+                }
+            }
+        }
+        if menu_actions.reset_layout {
+            self.dock_state = build_preset_dock(WorkspacePreset::DefaultUe5);
+            out.status_message_override = Some("Reset workspace to Default UE5 Layout".into());
+        }
+        if menu_actions.toggle_content_drawer {
+            self.content_drawer_open = !self.content_drawer_open;
+            if self.content_drawer_open {
+                self.log_drawer_open = false;
+            }
+        }
+        if menu_actions.toggle_log_drawer {
+            self.log_drawer_open = !self.log_drawer_open;
+            if self.log_drawer_open {
+                self.content_drawer_open = false;
+            }
+        }
+        if menu_actions.open_command_palette {
+            self.command_palette_open = true;
+            self.command_palette_query.clear();
+        }
+        if menu_actions.open_shortcuts_modal {
+            self.show_shortcuts_modal = true;
+        }
+        if menu_actions.duplicate_selected {
+            self.duplicate_selected_entity(host, &mut out);
+        }
+        if menu_actions.delete_selected {
+            if let Some(sel_id) = self.selected_entity.take() {
+                out.commands
+                    .push((EngineCommand::DeleteEntity { id: sel_id }, None));
+            }
+        }
+        if menu_actions.rename_selected {
+            if let Some(sel_id) = self.selected_entity {
+                if let Some(bp) = host.state.world.export_blueprint(sel_id) {
+                    self.outliner_ui.renaming = Some((sel_id, bp.name));
+                    focus_or_open_tab(&mut self.dock_state, EditorTab::Hierarchy);
+                }
+            }
+        }
+        if menu_actions.frame_selected {
+            out.commands.push((EngineCommand::FrameCamera, None));
+        }
+        if menu_actions.init_export_presets {
+            out.init_export_presets = true;
+        }
+        if let Some(target) = menu_actions.run_build_target {
+            out.run_build_target = Some(target);
+            self.log_drawer_open = true;
+            self.content_drawer_open = false;
+        }
+        if menu_actions.reload_scripts {
+            out.reload_scripts = true;
+        }
+        if menu_actions.regen_luau_stubs {
+            out.regen_luau_stubs = true;
+        }
+        if let Some(tab) = menu_actions.set_viewport_tool_tab {
+            self.switch_viewport_tool_tab(tab, &mut out);
+        }
+        if let Some(pt) = menu_actions.set_play_tool {
+            self.play_tool = pt;
+        }
+        if let Some(uri) = menu_actions.open_scene_uri {
+            self.project_ui.pending_load_scene_uri = Some(uri);
+        }
+        if let Some(uri) = menu_actions.spawn_prefab_uri {
+            self.project_ui.pending_instantiate_prefab_uri = Some(uri);
+        }
+        if let Some(rel) = menu_actions.open_in_viewer {
+            out.open_in_viewer = Some(rel);
+        }
+        if let Some(msg) = menu_actions.status_message {
+            out.status_message_override = Some(msg);
+        }
 
         if let Some((path, entity_id, fmt_opt, mode_opt)) =
             self.inspector_ui.pending_export_asset.take()
@@ -380,10 +1031,18 @@ impl EditorShell {
             out.status_message_override = Some(msg);
         }
 
+        if let Some(rel_path) = out.open_in_viewer.take() {
+            self.open_asset_in_viewer(rel_path);
+        }
         if let Some(tab) = out.focus_tab.take() {
-            if let Some(loc) = self.dock_state.find_tab(&tab) {
-                self.dock_state.set_active_tab(loc);
-            }
+            focus_or_open_tab(&mut self.dock_state, tab);
+        }
+
+        // Clear Content Browser drag payload at end of frame once pointer is released
+        if self.content_browser.dragged_asset_uri.is_some()
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.content_browser.dragged_asset_uri = None;
         }
 
         out
@@ -664,8 +1323,425 @@ impl EditorShell {
                 Err(e) => host.status_message = e,
             }
         }
+        if out.quick_save_scene {
+            let scene_name = host
+                .state
+                .world
+                .meta
+                .name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() || c == '_' || c == '-' { c } else { '_' })
+                .collect::<String>();
+            let safe_name = if scene_name.is_empty() {
+                "scene".to_string()
+            } else {
+                scene_name.to_ascii_lowercase()
+            };
+            if let Some(root) = host.project.vfs.project_root() {
+                let scenes_dir = root.join(&host.project.manifest.paths.scenes);
+                let _ = std::fs::create_dir_all(&scenes_dir);
+                let save_path = scenes_dir.join(format!("{safe_name}.ron"));
+                let doc = SceneDoc::from_world(&host.state.world);
+                match doc.save_ron(&save_path) {
+                    Ok(()) => {
+                        host.reloader.watch(save_path.clone());
+                        self.content_browser.dirty_rescan = true;
+                        host.status_message = format!("Saved scene -> {}", save_path.display());
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            } else if let Some(p) = rfd::FileDialog::new()
+                .set_file_name(format!("{safe_name}.ron"))
+                .add_filter("RON Scene", &["ron"])
+                .save_file()
+            {
+                let doc = SceneDoc::from_world(&host.state.world);
+                match doc.save_ron(&p) {
+                    Ok(()) => {
+                        host.reloader.watch(p.clone());
+                        host.status_message = format!("Saved & watching {}", p.display());
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+        }
+        if let Some((eid, out_path)) = out.save_prefab {
+            if let Some(bp) = host.state.world.export_blueprint(eid) {
+                match save_entity_as_prefab(&bp, &out_path) {
+                    Ok(()) => {
+                        self.content_browser.dirty_rescan = true;
+                        host.status_message = format!(
+                            "Saved Prefab '{}' -> {}",
+                            bp.name,
+                            out_path.display()
+                        );
+                    }
+                    Err(e) => host.status_message = e,
+                }
+            }
+        }
+        if let Some((uri, drop_pos)) = out.spawn_prefab_at {
+            match host
+                .project
+                .vfs
+                .read_res_string(&uri)
+                .and_then(|s| ron::from_str::<EntityBlueprint>(&s).map_err(|e| e.to_string()))
+            {
+                Ok(mut bp) => {
+                    bp.id = None;
+                    bp.transform.pos = drop_pos;
+                    match host.execute_command(
+                        device,
+                        queue,
+                        CommandSource::Ui,
+                        EngineCommand::SpawnEntity { blueprint: bp },
+                        None,
+                    ) {
+                        Ok(rec) => {
+                            if let Some(ent) = rec.affected_entity {
+                                self.selected_entity = Some(ent);
+                            }
+                            host.status_message = format!("Dropped Prefab {uri}: {}", rec.message);
+                        }
+                        Err(e) => host.status_message = format!("Drop Prefab {uri} failed: {e}"),
+                    }
+                }
+                Err(e) => host.status_message = format!("Failed loading Prefab {uri}: {e}"),
+            }
+        }
+        if out.init_export_presets {
+            if let Some(root) = host.project.vfs.project_root() {
+                let target_path = root.join(EXPORT_PRESETS_FILENAME);
+                let doc = ExportPresetsFile::default();
+                match doc.save_ron(&target_path) {
+                    Ok(()) => {
+                        self.content_browser.dirty_rescan = true;
+                        host.status_message =
+                            format!("Initialized {}", target_path.display());
+                    }
+                    Err(e) => host.status_message = format!("Failed writing export_presets.ron: {e}"),
+                }
+            } else {
+                host.status_message =
+                    "Cannot initialize export_presets.ron in a read-only .splaxpak project".into();
+            }
+        }
+        if let Some(target) = out.run_build_target {
+            let root = host.project.vfs.project_root().map(Path::to_path_buf);
+            spawn_background_splax_build(root, target.clone());
+            host.status_message =
+                format!("Started `splax build --target {target}` (see Output Log)...");
+        }
+        if out.reload_scripts {
+            self.editor_scripts.reload(host.project.vfs.as_ref());
+            self.related_assets_cache.clear();
+            match host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::ScriptReload { module: None },
+                None,
+            ) {
+                Ok(rec) => host.status_message = rec.message,
+                Err(e) => host.status_message = format!("Script reload failed: {e}"),
+            }
+        }
+        if out.regen_luau_stubs {
+            if let Some(root) = host.project.vfs.project_root() {
+                let types_dir = root.join(".splax").join("types");
+                let res = std::fs::create_dir_all(&types_dir)
+                    .and_then(|_| {
+                        std::fs::write(
+                            types_dir.join("splax.d.luau"),
+                            generate_luau_type_stubs(),
+                        )
+                    })
+                    .and_then(|_| {
+                        std::fs::write(
+                            root.join(".luaurc"),
+                            generate_luaurc_json(
+                                &host.project.manifest.paths.scripts,
+                                &host.project.manifest.scripts.require_aliases,
+                            ),
+                        )
+                    });
+                match res {
+                    Ok(()) => {
+                        self.content_browser.dirty_rescan = true;
+                        host.status_message =
+                            "Regenerated .splax/types/splax.d.luau & .luaurc".into();
+                    }
+                    Err(e) => host.status_message = format!("Failed writing Luau stubs: {e}"),
+                }
+            } else {
+                host.status_message =
+                    "Cannot write Luau stubs into a read-only .splaxpak project".into();
+            }
+        }
+
+        // ── Asset Preview & Viewer Actions (Audition, Light In-Place Save, One-Click Spawns) ──
+        let pa = out.preview_actions;
+        if pa.stop_audio {
+            if let Some(prev) = self.asset_preview.active_audition.take() {
+                host.audio.stop_playing_id(prev.playing_id, 40);
+            }
+        }
+        if let Some((rel_path, looping, volume_db, duration_sec)) = pa.play_audio {
+            if let Some(prev) = self.asset_preview.active_audition.take() {
+                host.audio.stop_playing_id(prev.playing_id, 20);
+            }
+            let uri = format!("res://{rel_path}");
+            let req = engine_audio::PlayVoiceRequest {
+                entity_id: None,
+                label: format!("Preview:{rel_path}"),
+                source: engine_audio::AudioStreamSource::File { uri: uri.clone() },
+                bus: "Master".into(),
+                volume_db,
+                pitch_scale: 1.0,
+                looping,
+                spatial: engine_audio::VoiceSpatialParams::default(),
+            };
+            match host.audio.play_native(req) {
+                Ok(pid) => {
+                    self.asset_preview.active_audition = Some(ActiveAudition {
+                        rel_path: rel_path.clone(),
+                        playing_id: pid,
+                        started_at: engine_core::time::Instant::now(),
+                        duration_sec,
+                        looping,
+                    });
+                    host.status_message = format!("Auditioning {uri}");
+                }
+                Err(e) => {
+                    host.status_message = format!("Audio preview failed for {uri}: {e}");
+                }
+            }
+        }
+        if let Some((rel_path, content)) = pa.save_text_file {
+            if let Some(root) = host.project.vfs.project_root() {
+                let target = root.join(&rel_path);
+                match std::fs::write(&target, &content) {
+                    Ok(()) => {
+                        self.asset_preview.invalidate(&rel_path);
+                        self.content_browser.dirty_rescan = true;
+                        if rel_path.starts_with("scripts/editor/") {
+                            self.editor_scripts.reload(host.project.vfs.as_ref());
+                            self.related_assets_cache.clear();
+                        }
+                        host.status_message = format!("Saved res://{rel_path}");
+                    }
+                    Err(e) => {
+                        host.status_message = format!("Failed saving res://{rel_path}: {e}");
+                    }
+                }
+            } else {
+                host.status_message = "Cannot save in read-only .splaxpak project".into();
+            }
+        }
+        if let Some(rel_path) = pa.open_in_viewer {
+            self.open_asset_in_viewer(rel_path);
+        }
+        if let Some(uri) = pa.open_scene_uri {
+            self.project_ui.pending_load_scene_uri = Some(uri);
+        }
+        if let Some(uri) = pa.spawn_prefab_uri {
+            self.project_ui.pending_instantiate_prefab_uri = Some(uri);
+        }
+        if let Some(path) = pa.import_3d_path {
+            let import_opts = AssetImportOptions::default();
+            if let Ok((eid, name, count, fmt)) = host.import_asset_into_scene(
+                device,
+                queue,
+                CommandSource::Ui,
+                &path,
+                None,
+                false,
+                &import_opts,
+                Transform::default(),
+            ) {
+                self.selected_entity = Some(eid);
+                host.status_message = format!("Imported {} '{}' ({} splats)", fmt.label(), name, count);
+            }
+        }
+        if let Some(uri) = pa.spawn_sprite_uri {
+            let stem = uri
+                .rsplit('/')
+                .next()
+                .unwrap_or("Sprite")
+                .split('.')
+                .next()
+                .unwrap_or("Sprite");
+            let bp = EntityBlueprint {
+                name: format!("Sprite_{stem}"),
+                tags: vec!["sprite".into()],
+                transform: Transform {
+                    pos: [0.0, 0.8, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "sprite_extrude",
+                &engine_splat::sprite_extrude::SpriteExtrudeComp {
+                    source_uri: Some(uri.clone()),
+                    ..Default::default()
+                },
+            );
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    self.selected_entity = Some(eid);
+                }
+                host.status_message = format!("Spawned 2.5D Sprite from {uri}");
+            }
+        }
+        if let Some(uri) = pa.spawn_audio_uri {
+            let stem = uri
+                .rsplit('/')
+                .next()
+                .unwrap_or("Sound")
+                .split('.')
+                .next()
+                .unwrap_or("Sound");
+            let bp = EntityBlueprint {
+                name: format!("Audio_{stem}"),
+                tags: vec!["audio".into()],
+                ..Default::default()
+            }
+            .with_comp(
+                "audio_source",
+                &engine_audio::AudioSourceComp {
+                    stream: engine_audio::AudioStreamSource::File { uri: uri.clone() },
+                    ..Default::default()
+                },
+            );
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    self.selected_entity = Some(eid);
+                }
+                host.status_message = format!("Spawned AudioSource for {uri}");
+            }
+        }
+        if let Some(uri) = pa.spawn_vfx_uri {
+            let stem = uri
+                .rsplit('/')
+                .next()
+                .unwrap_or("Vfx")
+                .split('.')
+                .next()
+                .unwrap_or("Vfx");
+            let bp = EntityBlueprint {
+                name: format!("VFX_{stem}"),
+                tags: vec!["vfx".into()],
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "vfx_emitter",
+                &engine_vfx::VfxEmitterComp {
+                    recipe_uri: uri.clone(),
+                    ..Default::default()
+                },
+            );
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    self.selected_entity = Some(eid);
+                }
+                host.status_message = format!("Spawned VFX Emitter for {uri}");
+            }
+        }
+        if let Some(uri) = pa.spawn_sequencer_uri {
+            let stem = uri
+                .rsplit('/')
+                .next()
+                .unwrap_or("Seq")
+                .split('.')
+                .next()
+                .unwrap_or("Seq");
+            let bp = EntityBlueprint {
+                name: format!("Sequencer_{stem}"),
+                tags: vec!["sequencer".into()],
+                ..Default::default()
+            }
+            .with_comp(
+                "sequencer",
+                &engine_cinematics::SequencerComp {
+                    sequence_uri: uri.clone(),
+                    ..Default::default()
+                },
+            );
+            if let Ok(rec) = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: bp },
+                None,
+            ) {
+                if let Some(eid) = rec.affected_entity {
+                    self.selected_entity = Some(eid);
+                }
+                host.status_message = format!("Spawned Sequencer for {uri}");
+            }
+        }
+        if let Some(uri) = pa.attach_script_uri {
+            if let Some(eid) = self.selected_entity {
+                let scripts_dir = host.project.manifest.paths.scripts.clone();
+                let _ = host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::PatchEntity {
+                        id: eid,
+                        patch: make_attach_script_patch(&uri, &scripts_dir),
+                    },
+                    None,
+                );
+                host.status_message = format!("Attached {uri} to Entity #{}", eid.0);
+            }
+        }
+        if pa.reload_scripts {
+            let _ = host.execute_command(
+                device,
+                queue,
+                CommandSource::Ui,
+                EngineCommand::ScriptReload { module: None },
+                None,
+            );
+        }
+        if pa.focus_sequencer {
+            focus_or_open_tab(&mut self.dock_state, EditorTab::Sequencer);
+        }
+        if pa.focus_input_panel {
+            focus_or_open_tab(&mut self.dock_state, EditorTab::InputDebugger);
+        }
+        if let Some(msg) = pa.status_message {
+            host.status_message = msg;
+        }
+
         if apply_project_actions(device, queue, host, &mut self.project_ui) {
             self.reset_scene_state();
+            self.content_browser.dirty_rescan = true;
+            self.asset_preview.invalidate_all();
         }
         if self.sequencer_ui.pending_reset_preview {
             self.sequencer_ui.pending_reset_preview = false;
@@ -689,6 +1765,44 @@ impl EditorShell {
     }
 }
 
+fn apply_content_browser_actions(
+    actions: ContentBrowserActions,
+    dock_state: &mut DockState<EditorTab>,
+    content_drawer_open: &mut bool,
+    project_ui: &mut ProjectUiState,
+    out: &mut EditorFrameOutput,
+) {
+    if let Some(uri) = actions.load_scene_uri {
+        project_ui.pending_load_scene_uri = Some(uri);
+        *content_drawer_open = false;
+    }
+    if let Some(uri) = actions.spawn_prefab_uri {
+        project_ui.pending_instantiate_prefab_uri = Some(uri);
+        *content_drawer_open = false;
+    }
+    if let Some(path) = actions.import_3d_path {
+        out.import_3d_asset = Some(path);
+        *content_drawer_open = false;
+    }
+    if let Some(uri) = actions.check_script_uri {
+        project_ui.pending_check_script_uri = Some(uri);
+    }
+    if let Some(pair) = actions.save_selected_as_prefab {
+        out.save_prefab = Some(pair);
+    }
+    if let Some(rel) = actions.open_in_viewer {
+        out.open_in_viewer = Some(rel);
+    }
+    out.preview_actions.merge(actions.preview_actions);
+    if actions.dock_in_layout {
+        *content_drawer_open = false;
+        focus_or_open_tab(dock_state, EditorTab::ContentBrowser);
+    }
+    if let Some(msg) = actions.status_message {
+        out.status_message_override = Some(msg);
+    }
+}
+
 struct StudioTabViewer<'a> {
     host: &'a mut EngineHost,
     viewport: &'a EditorViewport,
@@ -696,11 +1810,19 @@ struct StudioTabViewer<'a> {
     play_tool: PlayTool,
     viewport_tool_tab: &'a mut ViewportToolTab,
     gizmos: &'a mut GizmoSystem,
+    saved_gizmo_visibility: &'a mut Option<GizmoVisibility>,
     splat_paint: &'a mut SplatPaintToolState,
     terrain_brush: &'a mut TerrainBrushUiState,
     chem_brush: &'a mut ChemBrushState,
     destruct_tool: &'a mut DestructToolState,
     inspector_ui: &'a mut InspectorUiState,
+    outliner_ui: &'a mut OutlinerUiState,
+    content_browser: &'a mut ContentBrowserState,
+    asset_preview: &'a mut AssetPreviewCache,
+    related_for_content_selected: &'a [RelatedAssetLink],
+    related_for_active_viewer: &'a [RelatedAssetLink],
+    viewer_tabs: &'a mut Vec<String>,
+    active_viewer_tab: &'a mut usize,
     timeline_ui: &'a mut TimelineUiState,
     sequencer_ui: &'a mut SequencerUiState,
     audio_mixer_ui: &'a mut AudioMixerUiState,
@@ -709,7 +1831,6 @@ struct StudioTabViewer<'a> {
     project_ui: &'a mut ProjectUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
-    export_gltf_mode: &'a mut GltfExportMode,
     out: &'a mut EditorFrameOutput,
 }
 
@@ -717,32 +1838,29 @@ impl TabViewer for StudioTabViewer<'_> {
     type Tab = EditorTab;
 
     fn title(&mut self, tab: &mut Self::Tab) -> egui::WidgetText {
-        match tab {
-            EditorTab::Viewport => "Viewport".into(),
-            EditorTab::Hierarchy => "Hierarchy".into(),
-            EditorTab::Inspector => "Inspector".into(),
-            EditorTab::StyleAndPalette => "Style & Palette".into(),
-            EditorTab::WorldSettings => "World Settings".into(),
-            EditorTab::ConsoleAndHistory => "Console & History".into(),
-            EditorTab::Profiler => "📊 Profiler".into(),
-            EditorTab::Timeline => "Timeline".into(),
-            EditorTab::Sequencer => "🎬 Sequencer".into(),
-            EditorTab::AudioMixer => "🔊 Audio".into(),
-            EditorTab::InputDebugger => "🎮 Input".into(),
-            EditorTab::ContentBrowser => "📁 Content".into(),
-        }
+        tab.title().into()
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, tab: &mut Self::Tab) {
         match tab {
             EditorTab::Viewport => self.ui_viewport(ui),
+            EditorTab::AssetViewer => self.ui_asset_viewer(ui),
             EditorTab::Hierarchy => self.ui_hierarchy(ui),
+            EditorTab::PlaceActors => self.ui_place_actors(ui),
             EditorTab::Inspector => self.ui_inspector(ui),
             EditorTab::StyleAndPalette => self.ui_style(ui),
             EditorTab::WorldSettings => self.ui_world_settings(ui),
             EditorTab::ConsoleAndHistory => self.ui_console(ui),
             EditorTab::Profiler => {
                 draw_profiler_debug_panel(ui, self.host, self.debug_panel_ui);
+            }
+            EditorTab::RenderDebugger => {
+                draw_render_debugger_panel(
+                    ui,
+                    &self.host.state.settings,
+                    self.host.renderer.last_graph_stats(),
+                    &mut self.out.commands,
+                );
             }
             EditorTab::Timeline => self.ui_timeline(ui),
             EditorTab::Sequencer => {
@@ -759,14 +1877,12 @@ impl TabViewer for StudioTabViewer<'_> {
             EditorTab::InputDebugger => {
                 draw_input_panel(ui, self.host, self.input_panel_ui);
             }
-            EditorTab::ContentBrowser => {
-                draw_content_browser_panel(ui, self.host, self.project_ui);
-            }
+            EditorTab::ContentBrowser => self.ui_content_browser(ui),
         }
     }
 
-    fn closeable(&mut self, _tab: &mut Self::Tab) -> bool {
-        false
+    fn closeable(&mut self, tab: &mut Self::Tab) -> bool {
+        tab.closeable()
     }
 }
 
@@ -827,8 +1943,8 @@ impl StudioTabViewer<'_> {
                 ));
             }
             if ui
-                .add_enabled(free_cam_enabled, egui::Button::new("⌖ Frame"))
-                .on_hover_text("Frame the Editor Viewport free camera to scene bounds")
+                .add_enabled(free_cam_enabled, egui::Button::new("Frame"))
+                .on_hover_text("Frame the Editor Viewport free camera to scene bounds (F)")
                 .clicked()
             {
                 self.out.commands.push((EngineCommand::FrameCamera, None));
@@ -840,30 +1956,36 @@ impl StudioTabViewer<'_> {
                 (Some(cid), Some(name)) => {
                     format!("Preview scene Camera entity #{} '{}' in Viewport", cid.0, name)
                 }
-                _ => "No active CameraComp entity in scene (click '+ Camera' in Hierarchy)".to_string(),
+                _ => "No active CameraComp entity in scene (add Camera via + Add)".to_string(),
             };
-            if ui
-                .add_enabled(
-                    has_game_cam,
-                    egui::SelectableLabel::new(previewing_game_cam, "📷 Game Cam"),
+            ui.add_enabled_ui(has_game_cam, |ui| {
+                if icons::icon_label_button(
+                    ui,
+                    IconKind::Camera,
+                    if previewing_game_cam {
+                        theme::ACCENT_BLUE
+                    } else {
+                        theme::TEXT_SECONDARY
+                    },
+                    "Game Cam",
+                    previewing_game_cam,
                 )
                 .on_hover_text(game_cam_tip)
                 .clicked()
-            {
-                self.host.preview_game_camera = !self.host.preview_game_camera;
-            }
+                {
+                    self.host.preview_game_camera = !self.host.preview_game_camera;
+                }
+            });
             if previewing_game_cam {
                 if let Some(cid) = active_cam_id {
                     let badge = format!(
-                        "🔒 #{} {}",
+                        "#{} {}",
                         cid.0,
                         active_cam_name.as_deref().unwrap_or("Camera")
                     );
                     if ui
-                        .small_button(
-                            egui::RichText::new(badge).color(egui::Color32::from_rgb(255, 210, 95)),
-                        )
-                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Inspector.")
+                        .small_button(egui::RichText::new(badge).color(theme::PAUSE_AMBER))
+                        .on_hover_text("Viewport orbit locked to Game Camera. Click to select Camera in Details.")
                         .clicked()
                     {
                         *self.selected_entity = Some(cid);
@@ -879,82 +2001,41 @@ impl StudioTabViewer<'_> {
                 .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
                 .clicked()
             {
+                *self.saved_gizmo_visibility = None;
                 self.gizmos.visibility = self.gizmos.visibility.next();
             }
 
-            let mut dv = self.host.state.settings.debug_view;
-            let mut dv_changed = false;
-            egui::ComboBox::from_id_salt("viewport_debug_view_combo")
-                .width(128.0)
-                .selected_text(dv.label())
-                .show_ui(ui, |ui| {
-                    for mode in DebugView::ALL {
-                        dv_changed |= ui.selectable_value(&mut dv, mode, mode.label()).changed();
-                    }
-                });
-            if dv_changed {
-                self.out.commands.push((
-                    EngineCommand::SetRenderSettings {
-                        patch: RenderSettingsPatch {
-                            debug_view: Some(dv),
-                            ..Default::default()
-                        },
-                    },
-                    None,
-                ));
+            let game_view_on = self.saved_gizmo_visibility.is_some();
+            if icons::icon_label_button(
+                ui,
+                if game_view_on {
+                    IconKind::EyeOff
+                } else {
+                    IconKind::Eye
+                },
+                if game_view_on {
+                    theme::ACCENT_BLUE
+                } else {
+                    theme::TEXT_SECONDARY
+                },
+                "Game View",
+                game_view_on,
+            )
+            .on_hover_text("Toggle Game View — Hide/Show all Viewport Gizmos (G)")
+            .clicked()
+            {
+                if let Some(prev) = self.saved_gizmo_visibility.take() {
+                    self.gizmos.visibility = prev;
+                } else {
+                    *self.saved_gizmo_visibility = Some(self.gizmos.visibility);
+                    self.gizmos.visibility = GizmoVisibility::Off;
+                }
             }
 
             ui.separator();
-            for tab in [
-                ViewportToolTab::SelectGizmo,
-                ViewportToolTab::SplatPaint,
-                ViewportToolTab::TerrainSculpt,
-                ViewportToolTab::ChemBrush,
-                ViewportToolTab::DestructTool,
-            ] {
-                if ui
-                    .selectable_label(*self.viewport_tool_tab == tab, tab.label())
-                    .clicked()
-                {
-                    let was_painting = *self.viewport_tool_tab == ViewportToolTab::SplatPaint;
-                    *self.viewport_tool_tab = tab;
-                    if was_painting && tab != ViewportToolTab::SplatPaint && self.splat_paint.is_dragging() {
-                        self.splat_paint.end_stroke();
-                        self.out.cancel_paint_preview = true;
-                    }
-                    match tab {
-                        ViewportToolTab::SelectGizmo => {
-                            self.terrain_brush.mode = TerrainBrushMode::Off;
-                            self.terrain_brush.end_stroke();
-                            self.chem_brush.active = false;
-                            self.chem_brush.end_stroke();
-                            self.destruct_tool.mode = DestructToolMode::Off;
-                        }
-                        ViewportToolTab::SplatPaint => {
-                            self.terrain_brush.mode = TerrainBrushMode::Off;
-                            self.terrain_brush.end_stroke();
-                            self.chem_brush.active = false;
-                            self.chem_brush.end_stroke();
-                            self.destruct_tool.mode = DestructToolMode::Off;
-                        }
-                        ViewportToolTab::TerrainSculpt => {
-                            self.chem_brush.active = false;
-                            self.chem_brush.end_stroke();
-                            self.destruct_tool.mode = DestructToolMode::Off;
-                        }
-                        ViewportToolTab::ChemBrush => {
-                            self.terrain_brush.mode = TerrainBrushMode::Off;
-                            self.terrain_brush.end_stroke();
-                            self.destruct_tool.mode = DestructToolMode::Off;
-                        }
-                        ViewportToolTab::DestructTool => {
-                            self.terrain_brush.mode = TerrainBrushMode::Off;
-                            self.terrain_brush.end_stroke();
-                            self.chem_brush.active = false;
-                            self.chem_brush.end_stroke();
-                        }
-                    }
-                }
+
+            if draw_viewport_view_mode_menu(ui, &self.host.state.settings, &mut self.out.commands) {
+                self.out.focus_tab = Some(EditorTab::RenderDebugger);
             }
         });
         // Show contextual Viewport Tool Bar (Splat Paint / Terrain Brush / Chem Brush / Destruct Tool)
@@ -1089,7 +2170,7 @@ impl StudioTabViewer<'_> {
             preview_bones,
             &mut self.out.commands,
         );
-        // Studio-only 3D Debug Draw overlay (2B: never drawn on claw-player or offline render PNGs)
+        // Studio-only 3D Debug Draw overlay (2B: never drawn on splax-player or offline render PNGs)
         self.gizmos.draw_debug_draw_queue(
             ui,
             resp.rect,
@@ -1097,6 +2178,18 @@ impl StudioTabViewer<'_> {
             self.host.renderer.virtual_size(),
             &self.host.debug_draw,
         );
+
+        let mut open_render_debugger = false;
+        let debug_overlay_consumed = draw_viewport_debug_overlays(
+            ui,
+            resp.rect,
+            &self.host.state.settings,
+            &mut self.out.commands,
+            &mut open_render_debugger,
+        );
+        if open_render_debugger {
+            self.out.focus_tab = Some(EditorTab::RenderDebugger);
+        }
 
         let splat_paint_res = if splat_paint_active {
             interact_and_draw_splat_paint(
@@ -1178,7 +2271,8 @@ impl StudioTabViewer<'_> {
 
         // Drag consumption suppresses LMB orbit only for active drag-sculpt/paint tools & gizmos.
         // DestructTool & Decal/Eyedropper act on click only so LMB drag continues orbiting smoothly!
-        let drag_consumed = gizmo_res.consumed_pointer
+        let drag_consumed = debug_overlay_consumed
+            || gizmo_res.consumed_pointer
             || splat_paint_res.consumed_drag
             || (splat_paint_active && self.splat_paint.sub_tool == SplatPaintSubTool::Brush)
             || brush_consumed
@@ -1308,924 +2402,267 @@ transform: Transform {
                 }
             }
         }
+
+        // ── Drag-and-Drop from Content Browser / Drawer into 3D Viewport ──
+        if !self.host.mode.is_playing() {
+            if let Some(drag_uri) = self.content_browser.dragged_asset_uri.clone() {
+                let kind = crate::content_browser::classify_asset_path(&drag_uri);
+                let droppable = matches!(
+                    kind,
+                    crate::content_browser::AssetKind::Prefab
+                        | crate::content_browser::AssetKind::Mesh3D
+                        | crate::content_browser::AssetKind::Scene
+                );
+                let rect = resp.rect;
+                if droppable && ui.rect_contains_pointer(rect) {
+                    ui.painter().rect_stroke(
+                        rect.shrink(3.0),
+                        egui::CornerRadius::same(4),
+                        egui::Stroke::new(2.0, kind.color()),
+                        egui::StrokeKind::Inside,
+                    );
+                    let drop_hint = match kind {
+                        crate::content_browser::AssetKind::Prefab => format!("Drop to Spawn Prefab: {drag_uri}"),
+                        crate::content_browser::AssetKind::Mesh3D => format!("Drop to Import 3D Asset: {drag_uri}"),
+                        crate::content_browser::AssetKind::Scene => format!("Drop to Open Scene: {drag_uri}"),
+                        _ => String::new(),
+                    };
+                    if !drop_hint.is_empty() {
+                        ui.painter().text(
+                            egui::pos2(rect.center().x, rect.top() + 22.0),
+                            egui::Align2::CENTER_CENTER,
+                            drop_hint,
+                            egui::FontId::proportional(12.0),
+                            theme::TEXT_PRIMARY,
+                        );
+                    }
+                    if ui.input(|i| i.pointer.any_released()) {
+                        match kind {
+                            crate::content_browser::AssetKind::Prefab => {
+                                let mut drop_pos = [0.0f32, 0.5, 0.0];
+                                if let Some(pos) = ui.input(|i| i.pointer.interact_pos()) {
+                                    let u = ((pos.x - rect.left()) / rect.width().max(1.0)).clamp(0.0, 1.0);
+                                    let v = ((pos.y - rect.top()) / rect.height().max(1.0)).clamp(0.0, 1.0);
+                                    let aspect = rect.width() / rect.height().max(1.0);
+                                    let (ro, rd) = self.host.state.camera.screen_uv_ray(u, v, aspect);
+                                    if rd.y.abs() > 1e-4 {
+                                        let t = (-ro.y / rd.y).clamp(0.5, 25.0);
+                                        let hit = ro + rd * t;
+                                        drop_pos = [hit.x, hit.y.max(0.0), hit.z];
+                                    }
+                                }
+                                self.out.spawn_prefab_at = Some((drag_uri, drop_pos));
+                            }
+                            crate::content_browser::AssetKind::Mesh3D => {
+                                if let Some(root) = self.host.project.vfs.project_root() {
+                                    let rel = drag_uri.strip_prefix("res://").unwrap_or(&drag_uri);
+                                    self.out.import_3d_asset = Some(root.join(rel));
+                                }
+                            }
+                            crate::content_browser::AssetKind::Scene => {
+                                self.project_ui.pending_load_scene_uri = Some(drag_uri);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fn ui_hierarchy(&mut self, ui: &mut egui::Ui) {
-        let is_playing = self.host.mode.is_playing();
-        ui.add_enabled_ui(!is_playing, |ui| {
-            ui.horizontal_wrapped(|ui| {
-            if ui.button("+ Empty").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: format!("Node_{id_hint}"),
-                            parent: *self.selected_entity,
-                            ..Default::default()
-                        },
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Terrain").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("Terrain_{id_hint}"),
-tags: vec!["terrain".into(), "ground".into()],
-..Default::default() }.with_comp("terrain", &(TerrainComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Sphere").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 10;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("ElasticSphere_{id_hint}"),
-tags: vec!["sdf".into(), "mpm".into()],
-transform: Transform {
-                                pos: [0.0, 2.6, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
-                                shape: SdfShape::Sphere { radius: 0.42 },
-                                op: CsgOp::Union,
-                                modifiers: Vec::new(),
-                                res_override: None,
-                                splat_scale: 0.88,
-                                anisotropy: 0.25,
-                                jitter: 0.25,
-                            })).with_comp("material", &(PixelMaterialComp {
-                                color: [255, 110, 150],
-                                ramp_id: 5,
-                                footprint: FootprintShape::HardDisc,
-                                opacity: 0.98,
-                                color_noise: 0.08,
-                                outline_group_id: id_hint,
-                                ..Default::default()
-                            })).with_comp("mpm_body", &(MpmBodyComp {
-                                material: MpmMaterialKind::Elastic,
-                                ..Default::default()
-                            })),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Rigid Crate").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 10;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("RigidCrate_{id_hint}"),
-tags: vec!["sdf".into(), "rigid".into()],
-transform: Transform {
-                                pos: [0.4, 2.8, 0.2],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("sdf", &(ProceduralSdfComp {
-                                shape: SdfShape::RoundBox {
-                                    half_extents: [0.35, 0.35, 0.35],
-                                    radius: 0.04,
-                                },
-                                op: CsgOp::Union,
-                                modifiers: Vec::new(),
-                                res_override: None,
-                                splat_scale: 0.88,
-                                anisotropy: 0.22,
-                                jitter: 0.2,
-                            })).with_comp("material", &(PixelMaterialComp {
-                                color: [184, 111, 80],
-                                ramp_id: 4,
-                                footprint: FootprintShape::Square,
-                                opacity: 0.98,
-                                color_noise: 0.08,
-                                outline_group_id: id_hint,
-                                ..Default::default()
-                            })).with_comp("mpm_body", &(MpmBodyComp {
-                                material: MpmMaterialKind::DynamicRigid,
-                                ..Default::default()
-                            })),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Cloth Flag").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "ClothBanner".into(),
-tags: vec!["cloth".into()],
-transform: Transform {
-                                pos: [0.0, 2.4, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("cloth", &(ClothSheetComp {
-                                cols: 14,
-                                rows: 10,
-                                spacing: 0.10,
-                                pin_mode: ClothPinMode::LeftEdge,
-                                stretch_stiffness: 0.88,
-                                bend_stiffness: 0.25,
-                                tear_stretch_ratio: 2.4,
-                            })).with_comp("material", &(PixelMaterialComp {
-                                color: [228, 59, 68],
-                                ramp_id: 7,
-                                footprint: FootprintShape::Square,
-                                opacity: 0.98,
-                                outline_group_id: 30,
-                                ..Default::default()
-                            })).with_comp("mpm_body", &(MpmBodyComp {
-                                material: MpmMaterialKind::Cloth,
-                                fill_interior: false,
-                                ..Default::default()
-                            })),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Wind").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "WindField".into(),
-tags: vec!["field".into()],
-..Default::default() }.with_comp("force_field", &(ForceFieldComp {
-                                kind: ForceFieldKind::Wind,
-                                strength: 8.0,
-                                radius: 12.0,
-                                direction: [1.0, 0.1, 0.2],
-                                enabled: true,
-                            })),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Sun").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "DirectionalLight".into(),
-tags: vec!["light".into()],
-transform: Transform {
-                                pos: [2.5, 3.5, 2.0],
-                                rot_deg: [-42.0, 35.0, 0.0],
-                                scale: [1.0; 3],
-                            },
-..Default::default() }.with_comp("directional_light", &(DirectionalLightComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Point").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "PointLight".into(),
-tags: vec!["light".into(), "point".into()],
-transform: Transform {
-                                pos: [0.0, 2.2, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("point_light", &(PointLightComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Spot").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "SpotLight".into(),
-tags: vec!["light".into(), "spot".into()],
-transform: Transform {
-                                pos: [-1.8, 3.2, 1.8],
-                                rot_deg: [-55.0, -35.0, 0.0],
-                                scale: [1.0; 3],
-                            },
-..Default::default() }.with_comp("spot_light", &(SpotLightComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Rect").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "RectLight".into(),
-tags: vec!["light".into(), "rect".into()],
-transform: Transform {
-                                pos: [0.0, 2.8, 2.0],
-                                rot_deg: [-35.0, 0.0, 0.0],
-                                scale: [1.0; 3],
-                            },
-..Default::default() }.with_comp("rect_light", &(RectLightComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Sky").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "SkyLight".into(),
-tags: vec!["light".into(), "sky".into()],
-..Default::default() }.with_comp("sky_light", &(SkyLightComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Smoke").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "SmokePlume".into(),
-                            tags: vec!["volume".into(), "smoke".into()],
-                            transform: Transform {
-                                pos: [0.0, 1.4, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [2.4, 2.8, 2.4],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp("volume", &VolumeComp::smoke_preset()),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Fire").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "Fireball".into(),
-                            tags: vec!["volume".into(), "fire".into()],
-                            transform: Transform {
-                                pos: [0.0, 1.2, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [2.0, 2.2, 2.0],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp("volume", &VolumeComp::fire_preset()),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Cloud").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "CumulusCloud".into(),
-                            tags: vec!["volume".into(), "cloud".into()],
-                            transform: Transform {
-                                pos: [0.0, 2.6, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [3.2, 1.8, 2.4],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp("volume", &VolumeComp::cloud_preset()),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Fluid Sim").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "FluidSmokeSim".into(),
-                            tags: vec!["volume".into(), "fluid".into()],
-                            transform: Transform {
-                                pos: [0.0, 1.6, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [3.0, 3.0, 2.6],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp("volume", &VolumeComp::fluid_sim_preset()),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Gaussian Cloud").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "GaussianCumulusCloud".into(),
-                            tags: vec!["volume".into(), "gaussian_cloud".into()],
-                            transform: Transform {
-                                pos: [0.0, 2.8, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [2.8, 1.5, 2.2],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp(
-                            "splat_asset",
-                            &engine_ecs::components::SplatAssetRefComp {
-                                asset: engine_core::render_settings::AssetId(0),
-                                source_uri: Some(
-                                    "gaussian://cvol_fit:cumulus_cloud?count=280&seed=42".into(),
-                                ),
-                                ..Default::default()
-                            },
-                        )
-                        .with_comp(
-                            "material",
-                            &PixelMaterialComp {
-                                color: [246, 249, 255],
-                                shading_model: engine_splat::ShadingModel::VolumetricMedia,
-                                vol_density: 2.8,
-                                vol_absorption: 0.75,
-                                vol_phase_g_fwd: 0.72,
-                                vol_phase_g_back: -0.22,
-                                vol_phase_lobe_blend: 0.78,
-                                vol_multi_scatter: 0.72,
-                                vol_cast_shadow: true,
-                                vol_receive_shadows: true,
-                                ..Default::default()
-                            },
-                        ),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ MPM Smoke").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint {
-                            name: "MpmSmokePlume".into(),
-                            tags: vec!["volume".into(), "mpm_smoke".into()],
-                            transform: Transform {
-                                pos: [0.0, 0.75, 0.0],
-                                rot_deg: [0.0; 3],
-                                scale: [1.0; 3],
-                            },
-                            ..Default::default()
-                        }
-                        .with_comp(
-                            "particle_volume",
-                            &engine_ecs::components::ParticleVolumeComp {
-                                half_extents: [0.55, 0.45, 0.55],
-                                count: 240,
-                                radius: 0.17,
-                                seed: 1337,
-                            },
-                        )
-                        .with_comp(
-                            "material",
-                            &PixelMaterialComp {
-                                color: [216, 222, 232],
-                                shading_model: engine_splat::ShadingModel::VolumetricMedia,
-                                vol_density: 2.4,
-                                vol_absorption: 1.05,
-                                vol_phase_g_fwd: 0.58,
-                                vol_phase_g_back: -0.18,
-                                vol_phase_lobe_blend: 0.72,
-                                vol_multi_scatter: 0.55,
-                                vol_blackbody_temp_k: 2800.0,
-                                vol_blackbody_intensity: 1.2,
-                                vol_cast_shadow: true,
-                                vol_receive_shadows: true,
-                                ..Default::default()
-                            },
-                        )
-                        .with_comp(
-                            "mpm_body",
-                            &MpmBodyComp {
-                                material: MpmMaterialKind::Smoke,
-                                density: 0.65,
-                                fill_interior: false,
-                                initial_velocity: [0.0, 0.85, 0.0],
-                                ..Default::default()
-                            },
-                        ),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Camera").clicked() {
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: "GameCamera".into(),
-tags: vec!["camera".into()],
-transform: Transform {
-                                pos: [5.5, 4.5, 5.5],
-                                rot_deg: [-32.0, 45.0, 0.0],
-                                scale: [1.0; 3],
-                            },
-..Default::default() }.with_comp("camera", &(CameraComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Watchtower").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 20;
-                let mut vox = DestructibleVoxelComp::new(
-                    VoxelRecipe::Watchtower {
-                        width: 10,
-                        height: 16,
-                        depth: 10,
-                    },
-                    0.20,
-                );
-                vox.outline_group_id = id_hint;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("Watchtower_{id_hint}"),
-tags: vec!["destructible".into(), "watchtower".into()],
-transform: Transform {
-                                pos: [0.0, 0.0, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("destructible_voxel", &(vox)),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ WoodenBridge").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 20;
-                let mut vox = DestructibleVoxelComp::new(
-                    VoxelRecipe::WoodenBridge {
-                        length: 18,
-                        width: 4,
-                        thickness: 2,
-                        pillar_height: 4,
-                    },
-                    0.20,
-                );
-                vox.outline_group_id = id_hint;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("WoodenBridge_{id_hint}"),
-tags: vec!["destructible".into(), "bridge".into()],
-transform: Transform {
-                                pos: [0.0, 0.0, 2.2],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("destructible_voxel", &(vox)),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ OilBarrel").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 20;
-                let mut vox = DestructibleVoxelComp::new(
-                    VoxelRecipe::OilBarrel {
-                        radius_vox: 2,
-                        height: 6,
-                    },
-                    0.18,
-                );
-                vox.outline_group_id = id_hint;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("OilBarrel_{id_hint}"),
-tags: vec!["destructible".into(), "explosive".into()],
-transform: Transform {
-                                pos: [1.5, 0.0, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("destructible_voxel", &(vox)),
-                    },
-                    None,
-                ));
-            }
-            if ui.button("+ Chemistry Field").clicked() {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("ChemistryField_{id_hint}"),
-tags: vec!["chemistry".into(), "environment".into()],
-..Default::default() }.with_comp("environment_field", &(EnvironmentFieldComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Sprite 2D")
-                .on_hover_text("Spawn a 2D Pixel Art Sprite Extrusion (Inflated 16x16 Sword)")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 20;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("PixelSprite_{id_hint}"),
-tags: vec!["sprite".into(), "pixel_art".into()],
-transform: Transform {
-                                pos: [0.0, 0.04, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("sprite_extrude", &(SpriteExtrudeComp {
-                                source_uri: None,
-                                builtin_sprite: BuiltInSprite::Sword,
-                                profile: SpriteExtrudeProfile::Inflated {
-                                    max_depth_layers: 6,
-                                    roundness: 0.85,
-                                },
-                                outline_group_id: id_hint,
-                                ..Default::default()
-                            })),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Character")
-                .on_hover_text("Spawn a Kinematic Character Controller (KCC) capsule entity")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("Character_{id_hint}"),
-tags: vec!["player".into(), "character".into()],
-transform: Transform {
-                                pos: [0.0, 0.2, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("character_controller", &(CharacterControllerComp::default(),)),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Trigger")
-                .on_hover_text("Spawn a pure Luau-callback spatial TriggerVolumeComp sensor")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("TriggerZone_{id_hint}"),
-tags: vec!["trigger".into()],
-transform: Transform {
-                                pos: [0.0, 0.5, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("trigger_volume", &(TriggerVolumeComp::default(),)),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ NavGrid")
-                .on_hover_text("Spawn a 2.5D layered dynamic NavGridComp pathfinding volume")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("NavGrid_{id_hint}"),
-tags: vec!["nav".into(), "navgrid".into()],
-..Default::default() }.with_comp("nav_grid", &(NavGridComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Audio Source")
-                .on_hover_text("Spawn a 3D Godot/Wwise AudioSourceComp emitter")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("AudioSource_{id_hint}"),
-tags: vec!["audio".into(), "source".into()],
-transform: Transform {
-                                pos: [0.0, 1.0, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("audio_source", &(AudioSourceComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Audio Listener")
-                .on_hover_text("Spawn a 3D AudioListenerComp (Godot AudioListener3D / Wwise AkListener)")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("AudioListener_{id_hint}"),
-tags: vec!["audio".into(), "listener".into()],
-transform: Transform {
-                                pos: [0.0, 1.6, 3.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("audio_listener", &(AudioListenerComp::default(),)),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Audio Room")
-                .on_hover_text("Spawn an acoustic Reverb Zone + optional Spatial Portal (AkRoom/AkPortal)")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("AudioRoom_{id_hint}"),
-tags: vec!["audio".into(), "room".into()],
-transform: Transform {
-                                pos: [0.0, 1.5, 0.0],
-                                ..Default::default()
-                            },
-..Default::default() }.with_comp("audio_room", &(AudioRoomComp::default())),
-                    },
-                    None,
-                ));
-            }
-            if ui
-                .button("+ Audio Bank")
-                .on_hover_text("Spawn a scene AudioBankComp (Godot BusLayout + Wwise SoundBanks)")
-                .clicked()
-            {
-                let id_hint = self.host.state.world.entity_count() as u16 + 1;
-                self.out.commands.push((
-                    EngineCommand::SpawnEntity {
-                        blueprint: EntityBlueprint { name: format!("AudioBank_{id_hint}"),
-tags: vec!["audio".into(), "bank".into()],
-..Default::default() }.with_comp("audio_bank", &(AudioBankComp::default())),
-                    },
-                    None,
-                ));
-            }
-            });
-        });
-
-        ui.separator();
-        ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Open Asset...")
-                .on_hover_text("Open a scene (.ron/.json) or any 3D/3DGS asset (.glb/.gltf/.obj/.vox/.spz/.compressed.ply/.ply/.splat/.bin)")
-                .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "Scenes, 3D & 3DGS Assets",
-                        &[
-                            "ron", "json", "glb", "gltf", "obj", "vox", "spz", "gsz", "ply",
-                            "splat", "bin",
-                        ],
-                    )
-                    .pick_file()
-                {
-                    self.out.open_file = Some(p);
-                }
-            }
-            if ui
-                .add_enabled(!self.host.mode.is_playing(), egui::Button::new("Import 3D..."))
-                .on_hover_text("Import a 3D or compressed 3DGS file as a new entity in the current scene (Undo/Redo-safe)")
-                .clicked()
-            {
-                if let Some(p) = rfd::FileDialog::new()
-                    .add_filter(
-                        "3D & 3DGS Assets",
-                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
-                    )
-                    .pick_file()
-                {
-                    self.out.import_3d_asset = Some(p);
-                }
-            }
-            ui.menu_button("Export 3D ▾", |ui| {
-                let scene_name = self.host.state.world.meta.name.clone();
-                let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
-                    ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
-                    ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
-                    ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
-                    ("Niantic SPZ v3 (.spz)", AssetFormat::Spz, None, "spz", "Niantic SPZ (.spz)"),
-                    ("PlayCanvas Compressed PLY (.compressed.ply)", AssetFormat::CompressedPly, None, "compressed.ply", "Compressed PLY (.compressed.ply)"),
-                    ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
-                    ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
-                    ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
-                    ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
-                    ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
-                    ("CodeClaw / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
-                ];
-                for &(label, fmt, gmode, ext, filter_label) in choices {
-                    if ui.button(label).clicked() {
-                        ui.close_menu();
-                        let primary_ext = ext.rsplit('.').next().unwrap_or(ext);
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_file_name(format!("{scene_name}.{ext}"))
-                            .add_filter(filter_label, &[primary_ext])
-                            .save_file()
-                        {
-                            self.out.export_3d_asset = Some((
-                                p,
-                                None,
-                                Some(fmt),
-                                gmode.unwrap_or(*self.export_gltf_mode),
-                            ));
-                        }
-                    }
-                }
-            });
-            egui::ComboBox::from_id_salt("studio_export_glb_mode")
-                .width(96.0)
-                .selected_text(match *self.export_gltf_mode {
-                    GltfExportMode::TriangleMesh => "GLB: Mesh",
-                    GltfExportMode::GaussianSplat => "GLB: 3DGS",
-                    GltfExportMode::GaussianSplatSpz => "GLB: SPZ",
-                })
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(
-                        self.export_gltf_mode,
-                        GltfExportMode::TriangleMesh,
-                        "GLB: Triangle Mesh (Universal)",
-                    );
-                    ui.selectable_value(
-                        self.export_gltf_mode,
-                        GltfExportMode::GaussianSplat,
-                        "GLB: KHR_gaussian_splatting",
-                    );
-                    ui.selectable_value(
-                        self.export_gltf_mode,
-                        GltfExportMode::GaussianSplatSpz,
-                        "GLB: KHR_gs + SPZ v3",
-                    );
-                });
-            if ui.button("Save .ron").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name("scene.ron")
-                    .add_filter("RON Scene", &["ron"])
-                    .save_file()
-                {
-                    self.out.save_ron = Some(p);
-                }
-            }
-            if ui.button("Save .json").clicked() {
-                if let Some(p) = rfd::FileDialog::new()
-                    .set_file_name("scene.json")
-                    .add_filter("JSON Scene", &["json"])
-                    .save_file()
-                {
-                    self.out.save_json = Some(p);
-                }
-            }
-        });
-
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Presets:");
-            for (label, id) in [
-                ("Island", "floating_island"),
-                ("Monolith", "retro_monolith"),
-                ("Footprints", "footprint_showcase"),
-                ("MPM 6-Mat", "mpm_playground"),
-                ("GAS Arena", "gas_arena"),
-                ("Anim Showcase", "anim_showcase"),
-                ("Terrain Valley", "terrain_valley"),
-                ("+ Living World", "living_world"),
-                ("🎨 Authoring", "authoring_showcase"),
-                ("🎮 Gameplay", "gameplay_arena"),
-                ("🔊 Audio", "audio_showcase"),
-            ] {
-                if ui.small_button(label).clicked() {
-                    self.out.commands.push((
-                        EngineCommand::LoadPreset {
-                            name: id.to_string(),
-                        },
-                        None,
-                    ));
-                }
-            }
-        });
-
-        ui.separator();
-        let entities = self.host.active_world().list_entities(None);
-        let mut by_id: HashMap<EntityId, EntitySummary> = HashMap::with_capacity(entities.len());
-        let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
-        let mut roots: Vec<EntityId> = Vec::new();
-        for ent in entities {
-            let id = ent.id;
-            let parent = ent.parent;
-            by_id.insert(id, ent);
-            if let Some(pid) = parent {
-                children_map.entry(pid).or_default().push(id);
-            } else {
-                roots.push(id);
-            }
+        let dragged = self.content_browser.dragged_asset_uri.as_deref();
+        let actions = draw_world_outliner(
+            ui,
+            self.host,
+            self.selected_entity,
+            self.collapsed_nodes,
+            self.outliner_ui,
+            dragged,
+            &mut self.out.commands,
+        );
+        if actions.focus_selected {
+            self.out.commands.push((EngineCommand::FrameCamera, None));
         }
-        // Fallback: any node whose parent ID is missing becomes a root
-        for (&id, ent) in &by_id {
-            if let Some(pid) = ent.parent {
-                if !by_id.contains_key(&pid) {
-                    roots.push(id);
+        if let Some((eid, uri)) = actions.attach_script_uri {
+            let scripts_dir = self.host.project.manifest.paths.scripts.clone();
+            self.out.commands.push((
+                EngineCommand::PatchEntity {
+                    id: eid,
+                    patch: make_attach_script_patch(&uri, &scripts_dir),
+                },
+                None,
+            ));
+        }
+        if let Some(eid) = actions.save_prefab_entity {
+            if let Some(bp) = self.host.state.world.export_blueprint(eid) {
+                let default_name = format!("{}.prefab.ron", bp.name.to_ascii_lowercase().replace(' ', "_"));
+                if let Some(root) = self.host.project.vfs.project_root() {
+                    let out_dir = root.join(&self.host.project.manifest.paths.prefabs);
+                    self.out.save_prefab = Some((eid, out_dir.join(default_name)));
+                } else if let Some(p) = rfd::FileDialog::new()
+                    .set_file_name(&default_name)
+                    .add_filter("SplaX Prefab", &["ron"])
+                    .save_file()
+                {
+                    self.out.save_prefab = Some((eid, p));
                 }
             }
         }
-
-        let mut visited: HashSet<EntityId> = HashSet::new();
-        egui::ScrollArea::vertical()
-            .id_salt("hierarchy_tree_scroll")
-            .show(ui, |ui| {
-                for root_id in roots {
-                    self.draw_hierarchy_node(ui, root_id, 0, &by_id, &children_map, &mut visited);
-                }
-            });
     }
 
-    fn draw_hierarchy_node(
-        &mut self,
-        ui: &mut egui::Ui,
-        id: EntityId,
-        depth: usize,
-        by_id: &HashMap<EntityId, EntitySummary>,
-        children_map: &HashMap<EntityId, Vec<EntityId>>,
-        visited: &mut HashSet<EntityId>,
-    ) {
-        if depth > 32 || !visited.insert(id) {
+    fn ui_place_actors(&mut self, ui: &mut egui::Ui) {
+        draw_place_actors_panel(
+            ui,
+            self.host,
+            *self.selected_entity,
+            self.outliner_ui,
+            &mut self.out.commands,
+        );
+    }
+
+    fn ui_content_browser(&mut self, ui: &mut egui::Ui) {
+        let actions = draw_content_browser(
+            ui,
+            self.host,
+            *self.selected_entity,
+            self.content_browser,
+            self.asset_preview,
+            self.related_for_content_selected,
+            false,
+        );
+        if let Some(uri) = actions.load_scene_uri {
+            self.project_ui.pending_load_scene_uri = Some(uri);
+        }
+        if let Some(uri) = actions.spawn_prefab_uri {
+            self.project_ui.pending_instantiate_prefab_uri = Some(uri);
+        }
+        if let Some(path) = actions.import_3d_path {
+            self.out.import_3d_asset = Some(path);
+        }
+        if let Some(uri) = actions.check_script_uri {
+            self.project_ui.pending_check_script_uri = Some(uri);
+        }
+        if let Some(pair) = actions.save_selected_as_prefab {
+            self.out.save_prefab = Some(pair);
+        }
+        if let Some(rel) = actions.open_in_viewer {
+            self.out.open_in_viewer = Some(rel);
+        }
+        self.out.preview_actions.merge(actions.preview_actions);
+        if let Some(msg) = actions.status_message {
+            self.out.status_message_override = Some(msg);
+        }
+    }
+
+    fn ui_asset_viewer(&mut self, ui: &mut egui::Ui) {
+        if self.viewer_tabs.is_empty() {
+            ui.vertical_centered(|ui| {
+                ui.add_space(48.0);
+                icons::draw_inline_icon(ui, 32.0, IconKind::Preview, theme::TEXT_MUTED);
+                ui.add_space(8.0);
+                ui.label(
+                    egui::RichText::new("No asset open in Asset Viewer")
+                        .strong()
+                        .color(theme::TEXT_SECONDARY),
+                );
+                ui.weak("Double-click any asset in Content Browser or Content Drawer (Ctrl+Space) to inspect it here.");
+            });
             return;
         }
-        let Some(ent) = by_id.get(&id) else {
-            return;
-        };
-        let has_children = children_map
-            .get(&id)
-            .map(|v| !v.is_empty())
-            .unwrap_or(false);
-        let collapsed = self.collapsed_nodes.contains(&id);
 
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            if depth > 0 {
-                ui.add_space((depth as f32) * 14.0);
-            }
-
-            if has_children {
-                let arrow = if collapsed { "▸" } else { "▾" };
-                if ui.small_button(arrow).clicked() {
-                    if collapsed {
-                        self.collapsed_nodes.remove(&id);
-                    } else {
-                        self.collapsed_nodes.insert(id);
+        // Sub-tab bar for multiple open assets
+        let mut close_idx: Option<usize> = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("asset_viewer_tab_strip")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    for (idx, rel) in self.viewer_tabs.iter().enumerate() {
+                        let active = idx == *self.active_viewer_tab;
+                        let kind = crate::content_browser::classify_asset_path(rel);
+                        let name = rel.rsplit('/').next().unwrap_or(rel);
+                        egui::Frame::new()
+                            .fill(if active { theme::BG_CARD } else { theme::BG_WINDOW })
+                            .stroke(egui::Stroke::new(
+                                1.0,
+                                if active { theme::ACCENT_BLUE } else { theme::BORDER_SUBTLE },
+                            ))
+                            .corner_radius(egui::CornerRadius::same(3))
+                            .inner_margin(egui::Margin::symmetric(6, 3))
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    icons::draw_inline_icon(ui, 12.0, kind.icon(), kind.color());
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new(name)
+                                                    .size(11.5)
+                                                    .color(if active {
+                                                        egui::Color32::WHITE
+                                                    } else {
+                                                        theme::TEXT_SECONDARY
+                                                    }),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text(format!("res://{rel}"))
+                                        .clicked()
+                                    {
+                                        *self.active_viewer_tab = idx;
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("x")
+                                                    .size(10.5)
+                                                    .color(theme::TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .clicked()
+                                    {
+                                        close_idx = Some(idx);
+                                    }
+                                });
+                            });
                     }
-                }
-            } else {
-                ui.add_space(16.0);
-            }
-
-            // Inline Active toggle checkbox (Unity-style: disabled during Play to protect Edit snapshot)
-            let is_playing = self.host.mode.is_playing();
-            let mut active = ent.active;
-            let cb_resp = ui.add_enabled(
-                !is_playing,
-                egui::Checkbox::without_text(&mut active),
-            );
-            if !is_playing
-                && cb_resp
-                    .on_hover_text(if ent.active_in_hierarchy {
-                        "Active (click to disable node)"
-                    } else if ent.active {
-                        "Self active, but disabled by inactive parent"
-                    } else {
-                        "Inactive (click to enable node)"
-                    })
-                    .changed()
-            {
-                self.out.commands.push((
-                    EngineCommand::PatchEntity {
-                        id,
-                        patch: EntityPatch {
-                            active: Some(active),
-                            ..Default::default()
-                        },
-                    },
-                    None,
-                ));
-            }
-
-            let selected = *self.selected_entity == Some(id);
-            let mut text = egui::RichText::new(format!("#{} {}", id.0, ent.name));
-            if !ent.active_in_hierarchy {
-                text = text
-                    .italics()
-                    .color(egui::Color32::from_rgb(125, 130, 145));
-            }
-            if ui.selectable_label(selected, text).clicked() {
-                *self.selected_entity = Some(id);
-            }
-
-            // Compact component badges on the right
-            let badges = component_badges(&ent.components);
-            if !badges.is_empty() {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.small(
-                        egui::RichText::new(badges).color(if ent.active_in_hierarchy {
-                            egui::Color32::from_rgb(140, 185, 225)
-                        } else {
-                            egui::Color32::from_rgb(100, 105, 118)
-                        }),
-                    );
                 });
-            }
-        });
+            });
 
-        if has_children && !collapsed {
-            if let Some(kids) = children_map.get(&id) {
-                for &kid in kids {
-                    self.draw_hierarchy_node(ui, kid, depth + 1, by_id, children_map, visited);
-                }
+        if let Some(idx) = close_idx {
+            self.viewer_tabs.remove(idx);
+            if *self.active_viewer_tab >= self.viewer_tabs.len() {
+                *self.active_viewer_tab = self.viewer_tabs.len().saturating_sub(1);
+            }
+            if self.viewer_tabs.is_empty() {
+                return;
             }
         }
+
+        ui.separator();
+
+        let active_rel = self.viewer_tabs[*self.active_viewer_tab].clone();
+        let size_bytes = self
+            .content_browser
+            .snapshot
+            .all_files()
+            .into_iter()
+            .find(|e| e.rel_path == active_rel)
+            .map(|e| e.size_bytes)
+            .unwrap_or(0);
+        let pa = draw_asset_preview(
+            ui,
+            self.host,
+            *self.selected_entity,
+            &active_rel,
+            size_bytes,
+            self.asset_preview,
+            self.related_for_active_viewer,
+            false,
+        );
+        self.out.preview_actions.merge(pa);
     }
 
     fn ui_inspector(&mut self, ui: &mut egui::Ui) {
@@ -2233,6 +2670,7 @@ tags: vec!["audio".into(), "bank".into()],
         let is_playing = self.host.mode.is_playing();
         let editor_cam = self.host.state.camera.clone();
         let mut preview_cam = self.host.preview_game_camera;
+        let dragged = self.content_browser.dragged_asset_uri.as_deref();
         draw_entity_inspector(
             ui,
             self.host.active_world(),
@@ -2242,6 +2680,7 @@ tags: vec!["audio".into(), "bank".into()],
             active_primary_cam_id,
             is_playing,
             self.inspector_ui,
+            dragged,
             &mut self.out.commands,
         );
         self.host.preview_game_camera = preview_cam;
@@ -2506,9 +2945,10 @@ transform: Transform {
                         }
                         ui.horizontal_wrapped(|ui| {
                             for (label, id) in [
-                                ("Stylized PBR Pixel", "stylized_pbr_pixel"),
-                                ("HD-2D PBR", "hd2d_pbr"),
-                                ("True-Color 3DGS PBR", "true_color_pbr"),
+                                ("Pixel Art", "stylized_pbr_pixel"),
+                                ("Oil Painting", "painterly_oil"),
+                                ("Thick Impasto", "painterly_impasto"),
+                                ("Watercolor", "painterly_watercolor"),
                             ] {
                                 if ui.small_button(label).clicked() {
                                     self.out.commands.push((
@@ -2524,6 +2964,159 @@ transform: Transform {
                             }
                         });
                     });
+
+                if s.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
+                    egui::CollapsingHeader::new("Painterly Impasto (3DGS Brushstrokes)")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut p = s.painterly.clone();
+                            let mut changed = false;
+
+                            ui.strong("Brush Geometry");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_size, 0.5..=3.0).text("Brush Size"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_length, 0.5..=2.5).text("Length"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_thinness, 0.5..=2.5).text("Thinness"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_roundness, 0.0..=1.0).text("Roundness"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_bend, 0.0..=0.8).text("Curve Bend"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.brush_softness, 0.02..=0.45).text("Softness"))
+                                .changed();
+
+                            ui.separator();
+                            ui.strong("Bristles & Pigment");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.bristle_density, 4.0..=64.0).text("Bristle Density"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.grain_strength, 0.0..=2.0).text("Grain Strength"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.streak_length, 0.2..=4.0).text("Streak Length"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.edge_paint_load, 0.0..=1.0).text("Edge Paint Load"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.paint_opacity, 0.15..=1.0).text("Paint Opacity"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.hue_variation, 0.0..=0.15).text("Hue Variation"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.value_variation, 0.0..=0.25).text("Value / Temp Shift"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.saturation_boost, 0.6..=1.8).text("Saturation"))
+                                .changed();
+
+                            ui.separator();
+                            ui.strong("Orientation Flow & Adaptive Sizing");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.flow_align_strength, 0.0..=1.0).text("Tensor Flow Align"))
+                                .changed();
+                            changed |= ui
+                                .checkbox(&mut p.depth_adaptive_enabled, "Depth & Detail Adaptive Brush")
+                                .changed();
+                            if p.depth_adaptive_enabled {
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.depth_influence, 0.0..=1.0).text("Depth Influence"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.detail_influence, 0.0..=1.0).text("Detail Influence"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.min_size_mult, 0.3..=1.0).text("Min Size Mult"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.max_size_mult, 1.0..=2.8).text("Max Size Mult"))
+                                    .changed();
+                            }
+
+                            ui.separator();
+                            ui.strong("Impasto Relief & Paper");
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.relief_strength, 0.0..=1.5).text("Impasto Relief"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.impasto_specular, 0.0..=0.8).text("Ridge Specular"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.paper_strength, 0.0..=1.0).text("Paper Texture"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.paper_scale, 0.25..=4.0).text("Paper Scale"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.light_offset_xy[0], -2.0..=2.0).text("Light Offset X"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.light_offset_xy[1], -2.0..=2.0).text("Light Offset Y"))
+                                .changed();
+                            changed |= ui
+                                .add(egui::Slider::new(&mut p.light_height, 0.1..=2.5).text("Light Height"))
+                                .changed();
+
+                            ui.separator();
+                            ui.strong("Handmade Ink Outlines & Frame");
+                            changed |= ui
+                                .checkbox(&mut p.ink_outline_enabled, "Handmade Ink Outlines")
+                                .changed();
+                            if p.ink_outline_enabled {
+                                ui.horizontal(|ui| {
+                                    ui.label("Ink Color");
+                                    changed |= ui
+                                        .color_edit_button_rgb(&mut p.ink_outline_color_srgb)
+                                        .changed();
+                                    changed |= ui.checkbox(&mut p.ink_over_paint, "Over Paint").changed();
+                                });
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.ink_outline_opacity, 0.0..=1.0).text("Ink Opacity"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.ink_outline_thickness, 0.15..=3.0).text("Ink Thickness"))
+                                    .changed();
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.ink_outline_handmade, 0.0..=1.0).text("Handmade Wobble"))
+                                    .changed();
+                            }
+                            changed |= ui
+                                .checkbox(&mut p.frame_enabled, "Deckled Gallery Frame")
+                                .changed();
+                            if p.frame_enabled {
+                                ui.horizontal(|ui| {
+                                    ui.label("Paper Color");
+                                    changed |= ui
+                                        .color_edit_button_rgb(&mut p.frame_color_srgb)
+                                        .changed();
+                                });
+                                changed |= ui
+                                    .add(egui::Slider::new(&mut p.frame_margin_px, 0.0..=200.0).text("Margin (px)"))
+                                    .changed();
+                            }
+
+                            if changed {
+                                self.out.commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            painterly: Some(p),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    Some("style:painterly".into()),
+                                ));
+                            }
+                        });
+                }
 
                 egui::CollapsingHeader::new("Shadows, Hybrid AO & Multi-Tier GI")
                     .default_open(false)
@@ -2681,8 +3274,19 @@ transform: Transform {
                             )
                             .changed();
                         ui.separator();
-                        changed |= ui.checkbox(&mut p.bloom_enabled, "Karis Dual-Filter Bloom").changed();
+                        changed |= ui
+                            .checkbox(&mut p.bloom_enabled, "FFT Convolution Bloom")
+                            .changed();
                         if p.bloom_enabled {
+                            egui::ComboBox::from_label("FFT Resolution")
+                                .selected_text(p.bloom_fft_size.label())
+                                .show_ui(ui, |ui| {
+                                    for sz in BloomFftSize::ALL {
+                                        changed |= ui
+                                            .selectable_value(&mut p.bloom_fft_size, sz, sz.label())
+                                            .changed();
+                                    }
+                                });
                             egui::ComboBox::from_label("Bloom Space")
                                 .selected_text(p.bloom_space.label())
                                 .show_ui(ui, |ui| {
@@ -2692,10 +3296,62 @@ transform: Transform {
                                             .changed();
                                     }
                                 });
+                            let cur_kernel_label = BUILTIN_BLOOM_KERNELS
+                                .iter()
+                                .find(|(_, uri)| *uri == p.bloom_kernel_asset.as_str())
+                                .map(|(lbl, _)| (*lbl).to_string())
+                                .unwrap_or_else(|| {
+                                    Path::new(&p.bloom_kernel_asset)
+                                        .file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("Custom Kernel")
+                                        .to_string()
+                                });
+                            egui::ComboBox::from_label("Kernel Asset")
+                                .selected_text(&cur_kernel_label)
+                                .show_ui(ui, |ui| {
+                                    for &(lbl, uri) in BUILTIN_BLOOM_KERNELS {
+                                        if ui
+                                            .selectable_label(p.bloom_kernel_asset == uri, lbl)
+                                            .clicked()
+                                        {
+                                            p.bloom_kernel_asset = uri.to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                });
+                            ui.horizontal(|ui| {
+                                if ui.button("Browse Fab .exr/.hdr...").clicked() {
+                                    if let Some(path) = rfd::FileDialog::new()
+                                        .set_title("Select Convolution Bloom Kernel Texture")
+                                        .add_filter(
+                                            "HDR / EXR Bloom Kernel",
+                                            &["exr", "hdr", "png", "webp", "bmp", "jpg"],
+                                        )
+                                        .pick_file()
+                                    {
+                                        p.bloom_kernel_asset =
+                                            path.to_string_lossy().replace('\\', "/");
+                                        changed = true;
+                                    }
+                                }
+                                if p.bloom_kernel_asset != DEFAULT_BLOOM_KERNEL_ASSET
+                                    && ui.button("Reset").clicked()
+                                {
+                                    p.bloom_kernel_asset = DEFAULT_BLOOM_KERNEL_ASSET.to_string();
+                                    changed = true;
+                                }
+                            });
                             changed |= ui
                                 .add(
-                                    egui::Slider::new(&mut p.bloom_threshold, 0.2..=4.0)
+                                    egui::Slider::new(&mut p.bloom_threshold, 0.0..=4.0)
                                         .text("Threshold"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.bloom_soft_knee, 0.05..=1.0)
+                                        .text("Soft Knee"),
                                 )
                                 .changed();
                             changed |= ui
@@ -2705,8 +3361,67 @@ transform: Transform {
                                 )
                                 .changed();
                             changed |= ui
-                                .add(egui::Slider::new(&mut p.bloom_radius, 0.3..=2.5).text("Radius"))
+                                .add(
+                                    egui::Slider::new(&mut p.bloom_radius, 0.2..=3.0)
+                                        .text("Kernel Scale"),
+                                )
                                 .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.bloom_scatter_dispersion, 0.35..=2.5)
+                                        .text("Scatter Dispersion"),
+                                )
+                                .changed();
+                            ui.horizontal(|ui| {
+                                ui.label("Center UV:");
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut p.bloom_convolution_center[0])
+                                            .speed(0.002)
+                                            .range(0.05..=0.95)
+                                            .prefix("U: "),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut p.bloom_convolution_center[1])
+                                            .speed(0.002)
+                                            .range(0.05..=0.95)
+                                            .prefix("V: "),
+                                    )
+                                    .changed();
+                            });
+                            egui::CollapsingHeader::new("Pre-Filter Highlight Boost")
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut p.bloom_pre_filter_min,
+                                                0.0..=16.0,
+                                            )
+                                            .text("Boost Min"),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut p.bloom_pre_filter_max,
+                                                0.0..=32.0,
+                                            )
+                                            .text("Boost Max"),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(
+                                                &mut p.bloom_pre_filter_mult,
+                                                1.0..=8.0,
+                                            )
+                                            .text("Boost Mult"),
+                                        )
+                                        .changed();
+                                });
                         }
                         ui.separator();
                         changed |= ui
@@ -3100,105 +3815,19 @@ fn sync_egui_keys_to_input(ctx: &egui::Context, input: &mut engine_core::input::
     });
 }
 
-fn component_badges(comps: &[String]) -> String {
-    let mut out = String::new();
-    for c in comps {
-        if c == "SplatAsset" {
-            out.push_str("📦 ");
-        } else if c == "CsgGroup" {
-            out.push_str("🧩 ");
-        } else if c == "ProceduralSdf" {
-            out.push_str("◆ ");
-        } else if c == "ParticleVolume" {
-            out.push_str("✦ ");
-        } else if c.starts_with("MpmBody") {
-            out.push_str("⚛ ");
-        } else if c == "ClothSheet" {
-            out.push_str("⚑ ");
-        } else if c == "ForceField" {
-            out.push_str("〰 ");
-        } else if c == "DirectionalLight" {
-            out.push_str("☀ ");
-        } else if c == "Camera" {
-            out.push_str("📷 ");
-        } else if c == "AbilitySystem" {
-            out.push_str("⚡ ");
-        } else if c == "Script" {
-            out.push_str("📜 ");
-        } else if c == "Skeleton" {
-            out.push_str("🦴 ");
-        } else if c == "AnimPlayer" {
-            out.push_str("🎬 ");
-        } else if c == "BoneSocket" {
-            out.push_str("📌 ");
-        } else if c == "Terrain" {
-            out.push_str("🏔 ");
-        } else if c == "PcgWorld" {
-            out.push_str("PCG ");
-        } else if c == "EnvironmentField" {
-            out.push_str("CHEM ");
-        } else if c == "DestructibleVoxel" {
-            out.push_str("VOX ");
-        } else if c == "SplatPaintLayer" {
-            out.push_str("🎨 ");
-        } else if c == "SpriteExtrude" {
-            out.push_str("🖼 ");
-        } else if c == "CharacterController" {
-            out.push_str("🏃 ");
-        } else if c == "TriggerVolume" {
-            out.push_str("🎯 ");
-        } else if c == "NavGrid" {
-            out.push_str("🧭 ");
-        } else if c == "NavAgent" {
-            out.push_str("🤖 ");
-        } else if c == "AudioListener" {
-            out.push_str("👂 ");
-        } else if c == "AudioSource" {
-            out.push_str("🔊 ");
-        } else if c == "AudioRoom" {
-            out.push_str("🏛 ");
-        } else if c == "AudioBank" {
-            out.push_str("🎚 ");
-        }
-    }
-    out.trim_end().to_string()
-}
-
 #[cfg(test)]
 mod tests {
-    use super::component_badges;
+    use crate::outliner::make_attach_script_patch;
 
     #[test]
-    fn hierarchy_component_badges_include_living_world_tags() {
-        let comps = vec![
-            "Transform".to_string(),
-            "PcgWorld".to_string(),
-            "EnvironmentField".to_string(),
-            "DestructibleVoxel".to_string(),
-            "SplatPaintLayer".to_string(),
-            "SpriteExtrude".to_string(),
-            "CharacterController".to_string(),
-            "TriggerVolume".to_string(),
-            "NavGrid".to_string(),
-            "NavAgent".to_string(),
-            "AudioListener".to_string(),
-            "AudioSource".to_string(),
-            "AudioRoom".to_string(),
-            "AudioBank".to_string(),
-        ];
-        let badges = component_badges(&comps);
-        assert!(badges.contains("PCG"));
-        assert!(badges.contains("CHEM"));
-        assert!(badges.contains("VOX"));
-        assert!(badges.contains("🎨"));
-        assert!(badges.contains("🖼"));
-        assert!(badges.contains("🏃"));
-        assert!(badges.contains("🎯"));
-        assert!(badges.contains("🧭"));
-        assert!(badges.contains("🤖"));
-        assert!(badges.contains("👂"));
-        assert!(badges.contains("🔊"));
-        assert!(badges.contains("🏛"));
-        assert!(badges.contains("🎚"));
+    fn outliner_attach_script_patch_normalizes_res_uri() {
+        let patch = make_attach_script_patch("res://scripts/behaviors/patrol.luau", "scripts");
+        let val = patch
+            .components
+            .get("script")
+            .and_then(|v| v.as_ref())
+            .expect("script component patch must be present");
+        assert_eq!(val["script_path"], "behaviors/patrol");
+        assert_eq!(val["enabled"], true);
     }
 }

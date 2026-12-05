@@ -345,7 +345,7 @@ fn audio_showcase_3source_occlusion_portal_opening_voxel_blast_and_stop_rollback
     assert_eq!(bad_viz.unwrap_err().0, -32602);
 
     // Bounce in Play mode WITHOUT event (must still capture looping SacredFountain audio cleanly!)
-    let tmp_wav = std::env::temp_dir().join("codeclaw_audio_test_bounce.wav");
+    let tmp_wav = std::env::temp_dir().join("splax_audio_test_bounce.wav");
     let _ = std::fs::remove_file(&tmp_wav);
     let bounce = host
         .handle_rpc(
@@ -468,7 +468,7 @@ fn audio_showcase_3source_occlusion_portal_opening_voxel_blast_and_stop_rollback
 #[test]
 #[ignore]
 fn audio_capture_visual_and_spectrum_showcase_pngs() {
-    let out_dir = std::env::var("CODECLAW_SHOWCASE_OUT_DIR")
+    let out_dir = std::env::var("SPLAX_SHOWCASE_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     let _ = std::fs::create_dir_all(&out_dir);
@@ -494,7 +494,7 @@ fn audio_capture_visual_and_spectrum_showcase_pngs() {
             None,
         )
         .expect("load preset");
-        host.state.settings.apply_hd2d_pbr_preset();
+        host.state.settings.apply_painterly_oil_preset();
         host.state.settings.pixel_scale = 2;
         host.preview_game_camera = true;
         host.adopt_primary_camera();

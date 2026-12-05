@@ -22,7 +22,7 @@ fn vfx_e2e_recipes_dual_track_ribbon_contact_matrix_and_rollback() {
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "codeclaw_vfx_contacts_e2e_{}",
+        "splax_vfx_contacts_e2e_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -304,7 +304,7 @@ return M
     let mut manifest = ProjectManifest::default();
     manifest.name = "VfxContactTest".into();
     manifest.startup_scene = "res://scenes/vfx_showcase.ron".into();
-    manifest.save_ron(&tmp_dir.join("claw.project.ron")).unwrap();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     // 4. Boot EngineHost with project VFS
     let project = ProjectContext::open_dir(&tmp_dir).unwrap();
@@ -399,7 +399,7 @@ return M
         .count();
     assert!(non_dark > 20_000, "expected rich rendered VFX frame, got {non_dark} lit pixels");
 
-    if let Ok(out_png) = std::env::var("CODECLAW_CAPTURE_VFX_PNG") {
+    if let Ok(out_png) = std::env::var("SPLAX_CAPTURE_VFX_PNG") {
         let p = PathBuf::from(out_png);
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);

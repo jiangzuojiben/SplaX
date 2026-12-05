@@ -1,7 +1,7 @@
 // Output-Resolution Final Tonemap & PostFX Composite Pass
 // - Exact Nearest-Neighbor sampling of `stylized_virtual` (razor-sharp pixel grid at any pixel_scale!)
-// - Dual-mode Bloom composite: PixelGrid-snapped OR smooth FullRes HD-2D optical Bloom
-// - In `Hd2dPbr` mode: adds HDR Bloom then maps through UE 5.9 32^3 3D Grading + Tonemap LUT!
+// - Dual-mode Bloom composite: PixelGrid-snapped OR smooth FullRes optical Bloom
+// - In `PainterlyImpasto` mode (1): adds HDR Bloom then maps through 32^3 3D Grading + Tonemap LUT!
 // - Lens PostFX: Chromatic Aberration, Unsharp Mask Sharpen, Vignette, Blue-Noise Film Grain
 // - Display Encoding: Automatic sRGB OETF on non-sRGB swapchains + 8-bit Triangular-PDF Dither Fix
 
@@ -9,7 +9,7 @@ struct FinalCompositeUniform {
     params_a: vec4<f32>, // x = bloom_intensity, y = vignette_intensity, z = chromatic_aberration, w = sharpen_strength
     params_b: vec4<f32>, // x = film_grain, y = apply_srgb_oetf, z = dither_8bit, w = frame_seed
     dims: vec4<f32>,     // xy = virtual_w, virtual_h; zw = output_w, output_h
-    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=Hd2dPbr), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = smooth_vol_active
+    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = 0
 };
 
 @group(0) @binding(0) var<uniform> comp_u: FinalCompositeUniform;
@@ -18,7 +18,6 @@ struct FinalCompositeUniform {
 @group(0) @binding(3) var color_lut_3d: texture_3d<f32>;
 @group(0) @binding(4) var linear_sampler: sampler;
 @group(0) @binding(5) var blue_noise_tex: texture_2d<f32>;
-@group(0) @binding(6) var smooth_vol_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -104,7 +103,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         base_col = max(base_col + (base_col - blur) * sharpen, vec3<f32>(0.0));
     }
 
-    // 3. Bloom Composite (`PixelGrid` snapped vs `FullRes` smooth HD-2D optical Bloom)
+    // 3. Bloom Composite (`PixelGrid` snapped vs `FullRes` smooth optical Bloom)
     var bloom_col = vec3<f32>(0.0);
     if (comp_u.flags.z != 0u && comp_u.params_a.x > 1e-4) {
         var b_uv = in.uv;
@@ -115,27 +114,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         bloom_col = textureSampleLevel(bloom_tex, linear_sampler, b_uv, 0.0).rgb * comp_u.params_a.x;
     }
 
-    // 3B. Optional SmoothHdr Smolder Volume Overlay (HD-2D smooth smoke/fire bilinearly composited!)
-    var smooth_vol = vec4<f32>(0.0, 0.0, 0.0, 1.0);
-    if (comp_u.flags.w != 0u) {
-        smooth_vol = textureSampleLevel(smooth_vol_tex, linear_sampler, in.uv, 0.0);
-    }
-
     // 4. Pipeline Mode Tonemapping:
-    //    - `Hd2dPbr` (1): composite SmoothHdr volumes + HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
-    //    - `StylizedHdrToPixel` (0): `stylized_virtual` is already LUT-mapped + quantized SDR;
-    //      any per-volume `SmoothHdr` override gets LUT-mapped cleanly and composited via transmittance!
+    //    - `PainterlyImpasto` (1): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
+    //    - `StylizedHdrToPixel` (0): `stylized_virtual` is already LUT-mapped + quantized SDR.
     var lin_sdr: vec3<f32>;
     if (comp_u.flags.x == 1u) {
-        let hdr_with_vol = max(base_col * smooth_vol.a + smooth_vol.rgb + bloom_col, vec3<f32>(0.0));
-        lin_sdr = sample_color_lut_3d(hdr_with_vol);
+        let hdr_with_bloom = max(base_col + bloom_col, vec3<f32>(0.0));
+        lin_sdr = sample_color_lut_3d(hdr_with_bloom);
     } else {
-        var col = base_col;
-        if (comp_u.flags.w != 0u && (smooth_vol.a < 0.999 || dot(smooth_vol.rgb, vec3<f32>(1.0)) > 1e-4)) {
-            let vol_sdr = sample_color_lut_3d(max(smooth_vol.rgb, vec3<f32>(0.0)));
-            col = col * smooth_vol.a + vol_sdr;
-        }
-        lin_sdr = clamp(col + bloom_col, vec3<f32>(0.0), vec3<f32>(1.0));
+        lin_sdr = clamp(base_col + bloom_col, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // 5. Lens Vignette

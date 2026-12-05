@@ -33,7 +33,7 @@ fn agent_native_log_hub_luau_sdk_openrpc_and_offline_jsonl_parity() {
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "codeclaw_debug_framework_e2e_{}",
+        "splax_debug_framework_e2e_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -50,7 +50,7 @@ fn agent_native_log_hub_luau_sdk_openrpc_and_offline_jsonl_parity() {
         allow_cheats_in_shipping: false,
         ..ProjectDebugConfig::default()
     };
-    manifest.save_ron(&tmp_dir.join("claw.project.ron")).unwrap();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     // Write Luau script exercising ctx.log, ctx.log_debug, ctx.debug.log (structured fields + code),
     // ctx.debug.assert, ctx.debug.draw_*, ctx.debug.cvar_set, and ctx.debug.profile_begin/end.
@@ -117,7 +117,7 @@ return M
     let log_file = engine_debug::global_log_hub()
         .file_sink_path()
         .expect("file sink should be enabled");
-    assert!(log_file.exists(), "rotating codeclaw.jsonl should exist at {}", log_file.display());
+    assert!(log_file.exists(), "rotating splax.jsonl should exist at {}", log_file.display());
 
     // 1. Place a named cursor bookmark via OpenRPC
     let mark_resp = rpc(
@@ -338,18 +338,18 @@ return M
     assert!(bundle_resp["cvars"].is_object());
 
     // 9. Verify offline JSONL file sink parity (`A1`)
-    let file_records = load_jsonl_records(&log_file).expect("read codeclaw.jsonl");
+    let file_records = load_jsonl_records(&log_file).expect("read splax.jsonl");
     assert!(
         file_records
             .iter()
             .any(|r| r.code.as_deref() == Some("SESSION_START")),
-        "codeclaw.jsonl must contain SESSION_START"
+        "splax.jsonl must contain SESSION_START"
     );
     assert!(
         file_records
             .iter()
             .any(|r| r.code.as_deref() == Some("GAS_LOW_STAMINA")),
-        "codeclaw.jsonl must contain structured Luau GAS_LOW_STAMINA record"
+        "splax.jsonl must contain structured Luau GAS_LOW_STAMINA record"
     );
     let empty_marks = BTreeMap::new();
     let latest_file_seq = file_records.last().map(|r| r.seq).unwrap_or(0);

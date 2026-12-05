@@ -121,7 +121,7 @@ impl AudioBuffer {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum AudioBackendKind {
-    /// Prefer native Wwise dynamic bridge if `codeclaw_wwise` shared library is available;
+    /// Prefer native Wwise dynamic bridge if `splax_wwise` shared library is available;
     /// otherwise seamlessly fall back to Godot-style `Native` AudioServer with Wwise semantic emulation.
     #[default]
     Auto,
@@ -312,7 +312,7 @@ impl AttenuationModel {
     }
 }
 
-/// 3D spatial pose & velocity in CodeClaw's Right-Handed Y-Up world space.
+/// 3D spatial pose & velocity in SplaX's Right-Handed Y-Up world space.
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct AudioTransform3D {
     pub pos: [f32; 3],
@@ -383,7 +383,7 @@ impl AudioTransform3D {
         }
     }
 
-    /// Convert from CodeClaw Right-Handed Y-Up (`+X right, +Y up, -Z forward`) to
+    /// Convert from SplaX Right-Handed Y-Up (`+X right, +Y up, -Z forward`) to
     /// Audiokinetic Wwise Left-Handed Y-Up (`+X right, +Y up, +Z forward`).
     pub fn to_wwise_lh(self) -> ([f32; 3], [f32; 3], [f32; 3]) {
         let s = self.sanitized();

@@ -1,3 +1,4 @@
+mod build_cmds;
 mod debug_cmds;
 mod project_cmds;
 mod rpc_client;
@@ -5,6 +6,7 @@ mod sdk_cmds;
 mod cinematics_cmds;
 mod spline_cmds;
 mod vfx_cmds;
+mod wind_cmds;
 
 use clap::{Parser, Subcommand, ValueEnum};
 use engine_anim::{AnimParamValue, AnimPlayerComp, SkeletonComp};
@@ -16,7 +18,7 @@ use engine_assets::codecs::{
 use engine_assets::loader::save_ink_raw_buffer;
 use engine_audio::{
     AudioBackendKind, AudioBankComp, AudioBusLayout, AudioDriverMode, AudioEngine,
-    AudioSourceComp, CODECLAW_WWISE_ABI_VERSION, VoiceSpatialParams, WaapiClient,
+    AudioSourceComp, SPLAX_WWISE_ABI_VERSION, VoiceSpatialParams, WaapiClient,
     WwiseDynamicBridge, WwiseManifest, linear_to_db, measure_energy,
     render_waveform_spectrum_rgba8, write_wav_file, wwise_fnv1_hash,
 };
@@ -60,7 +62,8 @@ use engine_gpu::context::GpuContext;
 use engine_gpu::splat_pool::GpuSplatPool;
 use engine_physics_mpm::solver::MpmSolver;
 use engine_render::observability::{
-    diff_png_files, render_diagnostic_passes, render_turnaround_contact_sheet,
+    diff_png_files, render_debug_contact_sheet, render_diagnostic_passes,
+    render_turnaround_contact_sheet, DebugSheetPreset,
 };
 use engine_render::pipeline::SplatRenderer;
 use engine_render::settings::{DebugView, DitherMode};
@@ -156,8 +159,8 @@ struct CliErrorBody {
 
 #[derive(Parser)]
 #[command(
-    name = "claw",
-    about = "CodeClaw — Agent-Native Dual-Mode Pixel Gaussian Splat Engine CLI"
+    name = "splax",
+    about = "SplaX — Agent-Native Dual-Mode Pixel Gaussian Splat Engine CLI"
 )]
 struct Cli {
     /// Emit structured JSON envelope on stdout (logs strictly on stderr)
@@ -188,11 +191,11 @@ struct Cli {
     #[arg(long, global = true)]
     out: Option<PathBuf>,
 
-    /// Explicit CodeClaw game project root directory containing `claw.project.ron`
+    /// Explicit SplaX game project root directory containing `splax.project.ron`
     #[arg(long, global = true)]
     project: Option<PathBuf>,
 
-    /// Live IPC HTTP request timeout in milliseconds (overrides `CODECLAW_IPC_TIMEOUT_MS`, default 30000)
+    /// Live IPC HTTP request timeout in milliseconds (overrides `SPLAX_IPC_TIMEOUT_MS`, default 30000)
     #[arg(long, global = true)]
     timeout_ms: Option<u64>,
 
@@ -297,6 +300,11 @@ enum Commands {
         #[command(subcommand)]
         action: ChemAction,
     },
+    /// Unified 3D Wind Field (God of War Motors, Gusts, Guiding Wind & Foliage): inspect, sample, inject impulses
+    Wind {
+        #[command(subcommand)]
+        action: wind_cmds::WindAction,
+    },
     /// Voxel-backed structural destruction: inspect integrity, carve spheres, detonate blasts & reset damage
     Destruct {
         #[command(subcommand)]
@@ -332,7 +340,7 @@ enum Commands {
         #[command(subcommand)]
         action: AudioAction,
     },
-    /// Scaffold a standalone closed-source CodeClaw game project (`claw.project.ron`, scenes, Luau scripts, `.d.luau`)
+    /// Scaffold a standalone closed-source SplaX game project (`splax.project.ron`, scenes, Luau scripts, `.d.luau`)
     Init {
         /// Project display name
         name: String,
@@ -345,15 +353,53 @@ enum Commands {
     },
     /// Diagnose project manifest, startup scene, Luau script syntax, and asset references
     Doctor,
-    /// Pack a game project into a shipping `.clawpak` archive (verified with SHA-256)
+    /// Pack a game project into a shipping `.splaxpak` archive (verified with SHA-256)
     Pack {
-        /// Output `.clawpak` file path
-        #[arg(long, default_value = "dist/game.clawpak")]
+        /// Output `.splaxpak` file path
+        #[arg(long, default_value = "dist/game.splaxpak")]
         out: PathBuf,
     },
-    /// Launch `claw-player` on a game project or `.clawpak` archive
+    /// Build & package a game project for Desktop, WebGPU (WASM), or Mobile using Export Templates
+    Build {
+        /// Target export platform (`windows`, `linux`, `macos`, `web`, `android`, `ios`)
+        #[arg(long, value_enum)]
+        target: build_cmds::BuildTargetArg,
+        /// Optional named preset inside `export_presets.ron`
+        #[arg(long)]
+        preset_name: Option<String>,
+        /// Output directory (defaults to `<project>/dist/<target>`)
+        #[arg(long)]
+        out_dir: Option<PathBuf>,
+        /// Explicit Export Templates root directory (overrides `SPLAX_TEMPLATES_DIR`)
+        #[arg(long)]
+        templates_dir: Option<PathBuf>,
+        /// Dev export (keeps cheat CVars / web telemetry enabled)
+        #[arg(long)]
+        dev: bool,
+        /// Embed `.splaxpak` directly into the Desktop executable trailer (`SPLXTRL1`)
+        #[arg(long)]
+        embed_pak: bool,
+    },
+    /// Serve a WebGPU export directory locally over HTTP (with proper WASM/gzip/COOP-COEP headers)
+    Serve {
+        /// Directory containing `index.html`, `splax_player_web_bg.wasm`, and `game.splaxpak`
+        dir: PathBuf,
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Send Cross-Origin-Opener-Policy & Cross-Origin-Embedder-Policy headers
+        #[arg(long)]
+        coop_coep: bool,
+    },
+    /// Inspect, verify, or initialize Export Templates and `export_presets.ron`
+    Templates {
+        #[command(subcommand)]
+        action: build_cmds::TemplatesAction,
+    },
+    /// Launch `splax-player` on a game project or `.splaxpak` archive
     Run {
-        /// Shipping `.clawpak` archive to boot
+        /// Shipping `.splaxpak` archive to boot
         #[arg(long)]
         pak: Option<PathBuf>,
         /// Optional startup scene URI override (e.g. `res://scenes/main.ron`)
@@ -363,7 +409,7 @@ enum Commands {
         #[arg(long)]
         dev_ipc: bool,
     },
-    /// Launch `claw-studio` editor on a game project
+    /// Launch `splax-studio` editor on a game project
     Studio {
         /// Optional startup scene path or URI
         #[arg(long)]
@@ -468,7 +514,7 @@ enum InputAction {
         #[arg(long)]
         y: Option<f32>,
     },
-    /// Trigger a named action from `claw.project.ron` `input_actions` (e.g. `jump`, `attack`)
+    /// Trigger a named action from `splax.project.ron` `input_actions` (e.g. `jump`, `attack`)
     Action {
         name: String,
         #[arg(long, default_value_t = 1)]
@@ -1429,7 +1475,7 @@ enum ScriptAction {
         #[arg(long)]
         args: Option<String>,
     },
-    /// Generate `.codeclaw/types/codeclaw.d.luau` and `.luaurc` Luau type stubs for the project
+    /// Generate `.splax/types/splax.d.luau` and `.luaurc` Luau type stubs for the project
     Types,
     /// Hot-reload Luau scripts (all or a specific module) on a live instance
     Reload {
@@ -1760,6 +1806,31 @@ enum CliPass {
     VolumeDensity,
     VolSplatTransmittance,
     VolSplatOverdraw,
+    Clay,
+    DirectLighting,
+    DirectDiffuse,
+    DirectSpecular,
+    ShadowCascades,
+    LightComplexity,
+    IndirectLighting,
+    SkyIbl,
+    SurfelVct,
+    Ssgi,
+    Ssr,
+    BentNormals,
+    LightingOnly,
+    DetailLighting,
+    BaseColor,
+    Roughness,
+    Metallic,
+    MaterialAo,
+    Emissive,
+    ShadingModel,
+    PbrValidator,
+    PreTonemapHdr,
+    Bloom,
+    FalseColorExposure,
+    NanInfDetector,
 }
 
 impl From<CliPass> for DebugView {
@@ -1782,6 +1853,48 @@ impl From<CliPass> for DebugView {
             CliPass::VolumeDensity => DebugView::VolumeDensity,
             CliPass::VolSplatTransmittance => DebugView::VolSplatTransmittance,
             CliPass::VolSplatOverdraw => DebugView::VolSplatOverdraw,
+            CliPass::Clay => DebugView::Clay,
+            CliPass::DirectLighting => DebugView::DirectLighting,
+            CliPass::DirectDiffuse => DebugView::DirectDiffuse,
+            CliPass::DirectSpecular => DebugView::DirectSpecular,
+            CliPass::ShadowCascades => DebugView::ShadowCascades,
+            CliPass::LightComplexity => DebugView::LightComplexity,
+            CliPass::IndirectLighting => DebugView::IndirectLighting,
+            CliPass::SkyIbl => DebugView::SkyIbl,
+            CliPass::SurfelVct => DebugView::SurfelVct,
+            CliPass::Ssgi => DebugView::Ssgi,
+            CliPass::Ssr => DebugView::Ssr,
+            CliPass::BentNormals => DebugView::BentNormals,
+            CliPass::LightingOnly => DebugView::LightingOnly,
+            CliPass::DetailLighting => DebugView::DetailLighting,
+            CliPass::BaseColor => DebugView::BaseColor,
+            CliPass::Roughness => DebugView::Roughness,
+            CliPass::Metallic => DebugView::Metallic,
+            CliPass::MaterialAo => DebugView::MaterialAo,
+            CliPass::Emissive => DebugView::Emissive,
+            CliPass::ShadingModel => DebugView::ShadingModel,
+            CliPass::PbrValidator => DebugView::PbrValidator,
+            CliPass::PreTonemapHdr => DebugView::PreTonemapHdr,
+            CliPass::Bloom => DebugView::Bloom,
+            CliPass::FalseColorExposure => DebugView::FalseColorExposure,
+            CliPass::NanInfDetector => DebugView::NanInfDetector,
+        }
+    }
+}
+
+#[derive(Copy, Clone, ValueEnum)]
+enum CliSheetPreset {
+    Lighting,
+    Material,
+    Gi,
+}
+
+impl From<CliSheetPreset> for DebugSheetPreset {
+    fn from(p: CliSheetPreset) -> Self {
+        match p {
+            CliSheetPreset::Lighting => DebugSheetPreset::Lighting,
+            CliSheetPreset::Material => DebugSheetPreset::Material,
+            CliSheetPreset::Gi => DebugSheetPreset::Gi,
         }
     }
 }
@@ -1805,7 +1918,7 @@ enum RenderAction {
         palette: Option<String>,
         #[arg(long)]
         dither: Option<String>,
-        /// Optional render style preset: stylized | hd2d | true_color
+        /// Optional render style preset: pixel | oil | impasto | watercolor
         #[arg(long)]
         style_preset: Option<String>,
         /// Optional Track B Volumetric Gaussian blend mode: auto | sorted | stoch1 | stoch4
@@ -1840,6 +1953,24 @@ enum RenderAction {
         #[arg(long, default_value_t = 0.0)]
         time: f32,
     },
+    /// Render a 3x3 labeled diagnostic Contact Sheet PNG (lighting | material | gi)
+    DebugSheet {
+        #[arg(long, default_value = "debug_sheet.png")]
+        out: PathBuf,
+        #[arg(long, value_enum, default_value_t = CliSheetPreset::Lighting)]
+        sheet_preset: CliSheetPreset,
+        #[arg(long, default_value_t = 420)]
+        tile_width: u32,
+        #[arg(long, default_value_t = 264)]
+        tile_height: u32,
+        #[arg(long, default_value_t = 2)]
+        scale: u32,
+        #[arg(long, default_value_t = 0.0)]
+        time: f32,
+        /// Optional render style preset: pixel | oil | impasto | watercolor
+        #[arg(long)]
+        style_preset: Option<String>,
+    },
     Diff {
         baseline: PathBuf,
         candidate: PathBuf,
@@ -1852,6 +1983,109 @@ enum RenderAction {
     },
     /// Report RenderGraph pass culling and TransientResourcePool aliasing statistics
     Stats,
+    /// Record live screen sessions or deterministic clips (GIF, APNG, PNG frames, or MP4/WebM via ffmpeg)
+    Record {
+        #[command(subcommand)]
+        action: Box<RecordAction>,
+    },
+}
+
+#[derive(Subcommand)]
+enum RecordAction {
+    /// Start asynchronous real-time screen recording on a live Studio/Player instance (`--attach auto`)
+    Start {
+        /// Output path: `.gif`/`.apng` (built-in), `.mp4`/`.webm`/`.mov`/`.mkv` (ffmpeg), or directory (PNG frames)
+        #[arg(long, default_value = "recording.gif")]
+        out: PathBuf,
+        /// Explicit format override: frames | gif | apng | mp4 | webm | mov | mkv
+        #[arg(long)]
+        format: Option<String>,
+        /// Target capture frame rate (FPS, 1..=120)
+        #[arg(long, default_value_t = 20.0)]
+        fps: f32,
+        /// Optional pixel upscale factor (1..=8)
+        #[arg(long)]
+        scale: Option<u32>,
+        /// Optional debug view pass override during capture
+        #[arg(long, value_enum)]
+        pass: Option<CliPass>,
+        /// Safety cap on captured frames before auto-finalizing (0 = unlimited)
+        #[arg(long, default_value_t = 1800)]
+        max_frames: u32,
+        /// Optional auto-stop duration limit in seconds
+        #[arg(long)]
+        max_duration: Option<f32>,
+        /// Also retain individual PNG frames + `recording_manifest.json` alongside GIF/APNG/video
+        #[arg(long, default_value_t = false)]
+        keep_frames: bool,
+        /// Optional multi-frame Contact Sheet PNG with N columns
+        #[arg(long)]
+        sheet_cols: Option<u32>,
+        /// Optional explicit path to `ffmpeg` executable (overrides `SPLAX_FFMPEG` / `PATH`)
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+    },
+    /// Stop active live screen recording and finalize output (`--attach auto`)
+    Stop,
+    /// Query active live screen recording progress or last completed output (`--attach auto`)
+    Status,
+    /// Deterministically capture a fixed-length clip (works both offline headless and live `--attach auto`)
+    Clip {
+        /// Output path: `.gif`/`.apng` (built-in), `.mp4`/`.webm`/`.mov`/`.mkv` (ffmpeg), or directory (PNG frames)
+        #[arg(long, default_value = "clip.gif")]
+        out: PathBuf,
+        /// Explicit format override: frames | gif | apng | mp4 | webm | mov | mkv
+        #[arg(long)]
+        format: Option<String>,
+        /// Capture frame rate (FPS, 1..=120)
+        #[arg(long, default_value_t = 20.0)]
+        fps: f32,
+        /// Exact number of frames to capture (overrides `--duration` when provided)
+        #[arg(long)]
+        frames: Option<u32>,
+        /// Clip duration in seconds (default 2.0s when `--frames` is omitted)
+        #[arg(long)]
+        duration: Option<f32>,
+        /// Output/virtual viewport width (offline default: 640; live default: current viewport)
+        #[arg(long)]
+        width: Option<u32>,
+        /// Output/virtual viewport height (offline default: 360; live default: current viewport)
+        #[arg(long)]
+        height: Option<u32>,
+        /// Pixel upscale factor (1..=8; offline default: 2)
+        #[arg(long)]
+        scale: Option<u32>,
+        /// Optional debug view pass to record
+        #[arg(long, value_enum)]
+        pass: Option<CliPass>,
+        /// Enter Play mode automatically during capture (steps scripts/animation/physics/VFX/sequencer)
+        #[arg(long, default_value_t = false)]
+        play: bool,
+        /// Warmup frames before frame 1 for GI / exposure convergence
+        #[arg(long, default_value_t = 2)]
+        warmup: u32,
+        /// Optional smooth camera yaw orbit in degrees across the clip (e.g. 360 for a turntable clip)
+        #[arg(long, default_value_t = 0.0, allow_hyphen_values = true)]
+        orbit_deg: f32,
+        /// Also retain individual PNG frames + `recording_manifest.json` alongside GIF/APNG/video
+        #[arg(long, default_value_t = false)]
+        keep_frames: bool,
+        /// Optional multi-frame Contact Sheet PNG with N columns
+        #[arg(long)]
+        sheet_cols: Option<u32>,
+        /// Optional synchronized offline-mixed stereo WAV audio sidecar (also auto-muxed into ffmpeg video)
+        #[arg(long)]
+        audio_wav: Option<PathBuf>,
+        /// Optional palette name (offline mode)
+        #[arg(long)]
+        palette: Option<String>,
+        /// Optional render style preset: pixel | oil | impasto | watercolor (offline mode)
+        #[arg(long)]
+        style_preset: Option<String>,
+        /// Optional explicit path to `ffmpeg` executable (overrides `SPLAX_FFMPEG` / `PATH`)
+        #[arg(long)]
+        ffmpeg: Option<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2058,7 +2292,7 @@ fn save_if_requested(cli: &Cli, state: &EngineState) -> Result<Option<String>, C
         "ron" => doc.save_ron(path).map_err(CliErr::internal)?,
         _ => {
             return Err(CliErr::validation(format!(
-                "Refusing to overwrite non-scene file '{}' with SceneDoc (expected .ron or .json; pass --out scene.ron or use `claw asset export`)",
+                "Refusing to overwrite non-scene file '{}' with SceneDoc (expected .ron or .json; pass --out scene.ron or use `splax asset export`)",
                 path.display()
             )));
         }
@@ -2101,6 +2335,19 @@ fn build_style_patch(
 }
 
 fn main() {
+    // Windows default 1 MB main-thread stack can overflow in unoptimized debug builds
+    // when clap builds 40+ nested subcommand trees; run on an 8 MB stack thread.
+    let code = std::thread::Builder::new()
+        .name("splax-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("Failed to spawn splax-main thread")
+        .join()
+        .unwrap_or(exit_code::INTERNAL);
+    std::process::exit(code);
+}
+
+fn run_cli() -> i32 {
     let _ = engine_debug::init_global_logger(
         engine_debug::LogLevel::Warn,
         true,
@@ -2115,7 +2362,7 @@ fn main() {
             use clap::error::ErrorKind;
             if matches!(e.kind(), ErrorKind::DisplayHelp | ErrorKind::DisplayVersion) {
                 let _ = e.print();
-                std::process::exit(exit_code::OK);
+                return exit_code::OK;
             }
             if raw_wants_json {
                 let env: CliEnvelope<serde_json::Value> = CliEnvelope {
@@ -2129,10 +2376,10 @@ fn main() {
                     }),
                 };
                 println!("{}", serde_json::to_string_pretty(&env).unwrap());
-                std::process::exit(exit_code::VALIDATION);
+                return exit_code::VALIDATION;
             }
             let _ = e.print();
-            std::process::exit(exit_code::VALIDATION);
+            return exit_code::VALIDATION;
         }
     };
 
@@ -2172,7 +2419,7 @@ fn main() {
             } else {
                 println!("{}", serde_json::to_string_pretty(&val).unwrap());
             }
-            std::process::exit(exit_code::OK);
+            exit_code::OK
         }
         Err(err) => {
             if cli.json {
@@ -2190,7 +2437,7 @@ fn main() {
             } else {
                 eprintln!("[{}] {}", err.tag, err.message);
             }
-            std::process::exit(err.code);
+            err.code
         }
     }
 }
@@ -2238,6 +2485,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Debug { action } => debug_cmds::run_debug_live(&rpc, action),
         Commands::Spline { action } => spline_cmds::run_spline_live(&rpc, action),
         Commands::Vfx { action } => vfx_cmds::run_vfx_live(&rpc, action),
+        Commands::Wind { action } => wind_cmds::run_wind_live(&rpc, action),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
@@ -2587,7 +2835,107 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             RenderAction::Stats => rpc
                 .call("engine.render_stats", serde_json::Value::Null)
                 .map_err(CliErr::from_rpc),
+            RenderAction::DebugSheet { .. } => dispatch_offline(cli),
             RenderAction::Diff { .. } => dispatch_offline(cli),
+            RenderAction::Record { action } => match action.as_ref() {
+                RecordAction::Start {
+                    out,
+                    format,
+                    fps,
+                    scale,
+                    pass,
+                    max_frames,
+                    max_duration,
+                    keep_frames,
+                    sheet_cols,
+                    ffmpeg,
+                } => {
+                    let abs_out = resolve_cli_abs_path(out)?;
+                    let parsed_fmt = parse_optional_recording_format(format.as_deref())?;
+                    let pass_dv: Option<DebugView> = pass.map(Into::into);
+                    let abs_ffmpeg = ffmpeg
+                        .as_deref()
+                        .map(resolve_cli_abs_path)
+                        .transpose()?;
+                    let req = engine_runtime::recorder::LiveRecordStartOptions {
+                        out: abs_out,
+                        format: parsed_fmt,
+                        fps: *fps,
+                        scale: *scale,
+                        pass: pass_dv,
+                        max_frames: *max_frames,
+                        max_duration: *max_duration,
+                        keep_frames: *keep_frames,
+                        sheet_cols: *sheet_cols,
+                        ffmpeg_bin: abs_ffmpeg,
+                    };
+                    rpc.call(
+                        "engine.render_record_start",
+                        serde_json::to_value(req).unwrap(),
+                    )
+                    .map_err(CliErr::from_rpc)
+                }
+                RecordAction::Stop => rpc
+                    .call("engine.render_record_stop", serde_json::Value::Null)
+                    .map_err(CliErr::from_rpc),
+                RecordAction::Status => rpc
+                    .call("engine.render_record_status", serde_json::Value::Null)
+                    .map_err(CliErr::from_rpc),
+                RecordAction::Clip {
+                    out,
+                    format,
+                    fps,
+                    frames,
+                    duration,
+                    width,
+                    height,
+                    scale,
+                    pass,
+                    play,
+                    warmup,
+                    orbit_deg,
+                    keep_frames,
+                    sheet_cols,
+                    audio_wav,
+                    ffmpeg,
+                    ..
+                } => {
+                    let abs_out = resolve_cli_abs_path(out)?;
+                    let parsed_fmt = parse_optional_recording_format(format.as_deref())?;
+                    let pass_dv: Option<DebugView> = pass.map(Into::into);
+                    let abs_wav = audio_wav
+                        .as_deref()
+                        .map(resolve_cli_abs_path)
+                        .transpose()?;
+                    let abs_ffmpeg = ffmpeg
+                        .as_deref()
+                        .map(resolve_cli_abs_path)
+                        .transpose()?;
+                    let req = engine_runtime::recorder::ClipRecordOptions {
+                        out: abs_out,
+                        format: parsed_fmt,
+                        fps: *fps,
+                        frames: *frames,
+                        duration: *duration,
+                        width: *width,
+                        height: *height,
+                        scale: *scale,
+                        pass: pass_dv,
+                        play: *play,
+                        warmup: *warmup,
+                        orbit_deg: *orbit_deg,
+                        keep_frames: *keep_frames,
+                        sheet_cols: *sheet_cols,
+                        audio_wav: abs_wav,
+                        ffmpeg_bin: abs_ffmpeg,
+                    };
+                    rpc.call(
+                        "engine.render_record_clip",
+                        serde_json::to_value(req).unwrap(),
+                    )
+                    .map_err(CliErr::from_rpc)
+                }
+            },
         },
         Commands::Gas { action } => match action {
             GasAction::Inspect { entity_id } => query(EngineQuery::GasInspect {
@@ -2791,7 +3139,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 }
             }
             AnimAction::ExportSheet { .. } => Err(CliErr::validation(
-                "claw anim export-sheet runs in offline headless GPU mode; pass --scene or --preset without --attach",
+                "splax anim export-sheet runs in offline headless GPU mode; pass --scene or --preset without --attach",
             )),
         },
         Commands::Terrain { action } => match action {
@@ -3728,6 +4076,9 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Init { .. }
         | Commands::Doctor
         | Commands::Pack { .. }
+        | Commands::Build { .. }
+        | Commands::Serve { .. }
+        | Commands::Templates { .. }
         | Commands::Run { .. }
         | Commands::Studio { .. }
         | Commands::Save { .. } => dispatch_offline(cli),
@@ -3996,6 +4347,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             spline_cmds::run_spline_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
         }
         Commands::Vfx { action } => vfx_cmds::run_vfx_offline(action),
+        Commands::Wind { action } => {
+            wind_cmds::run_wind_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
         Commands::Cam { action } => {
             cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
@@ -4229,7 +4583,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         "path": path.display().to_string(),
                         "name": wb.name,
                         "format": ext,
-                        "format_label": format!("CodeClaw SceneDoc (.{ext})"),
+                        "format_label": format!("SplaX SceneDoc (.{ext})"),
                         "file_bytes": file_bytes,
                         "splat_count": wb.splats.len(),
                         "raw_64b_bytes": raw_64b,
@@ -4600,6 +4954,130 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             Ok(val)
         }
 
+        Commands::Render {
+            action: RenderAction::Record { action },
+        } => match action.as_ref() {
+            RecordAction::Start { .. } | RecordAction::Stop | RecordAction::Status => {
+                Err(CliErr::validation(
+                    "`splax render record start/stop/status` operates on a live Studio/Player session via `--attach auto` (for offline headless recording, use `splax render record clip`)",
+                ))
+            }
+            RecordAction::Clip {
+                out,
+                format,
+                fps,
+                frames,
+                duration,
+                width,
+                height,
+                scale,
+                pass,
+                play,
+                warmup,
+                orbit_deg,
+                keep_frames,
+                sheet_cols,
+                audio_wav,
+                palette,
+                style_preset,
+                ffmpeg,
+            } => {
+                let parsed_fmt = parse_optional_recording_format(format.as_deref())?;
+                let eff_fmt = parsed_fmt.unwrap_or_else(|| {
+                    engine_render::recorder::RecordingFormat::infer_from_path(out)
+                });
+                engine_render::recorder::preflight_format(eff_fmt, ffmpeg.as_deref())
+                    .map_err(CliErr::validation)?;
+
+                let w = width.unwrap_or(640).clamp(64, 3840);
+                let h = height.unwrap_or(360).clamp(64, 2160);
+                let sc = scale.unwrap_or(2).clamp(1, 8);
+                let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+                let mut host = if let Some(ref proj_dir) = cli.project {
+                    let proj = engine_vfs::ProjectContext::discover(Some(proj_dir))
+                        .map_err(CliErr::validation)?;
+                    engine_runtime::host::EngineHost::new_with_project(
+                        &gpu.device,
+                        &gpu.queue,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                        w,
+                        h,
+                        proj,
+                        None,
+                    )
+                } else {
+                    engine_runtime::host::EngineHost::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                        w,
+                        h,
+                        None,
+                    )
+                };
+
+                if cli.scene.is_some() || cli.preset.is_some() || cli.project.is_none() {
+                    let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                    host.state = state;
+                    host.state.dirty.full_asset_rebuild = true;
+                    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+                    host.adopt_primary_camera();
+                }
+                if let Some(pal) = palette {
+                    host.execute_command(
+                        &gpu.device,
+                        &gpu.queue,
+                        CommandSource::Cli,
+                        EngineCommand::SelectPalette { name: pal.clone() },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                }
+                if style_preset.is_some() {
+                    host.execute_command(
+                        &gpu.device,
+                        &gpu.queue,
+                        CommandSource::Cli,
+                        EngineCommand::SetRenderSettings {
+                            patch: RenderSettingsPatch {
+                                style_preset: style_preset.clone(),
+                                pixel_scale: Some(sc),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                    )
+                    .map_err(CliErr::validation)?;
+                } else {
+                    host.state.settings.pixel_scale = sc;
+                }
+                host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+                let opts = engine_runtime::recorder::ClipRecordOptions {
+                    out: out.clone(),
+                    format: parsed_fmt,
+                    fps: *fps,
+                    frames: *frames,
+                    duration: *duration,
+                    width: Some(w),
+                    height: Some(h),
+                    scale: Some(sc),
+                    pass: pass.map(Into::into),
+                    play: *play,
+                    warmup: *warmup,
+                    orbit_deg: *orbit_deg,
+                    keep_frames: *keep_frames,
+                    sheet_cols: *sheet_cols,
+                    audio_wav: audio_wav.clone(),
+                    ffmpeg_bin: ffmpeg.clone(),
+                };
+                let manifest = host
+                    .record_clip_deterministic(&gpu.device, &gpu.queue, &opts)
+                    .map_err(CliErr::internal)?;
+                Ok(serde_json::to_value(manifest).unwrap_or_default())
+            }
+        },
+
         Commands::Runtime { action } => match action {
             RuntimeAction::Metrics => {
                 let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
@@ -4608,7 +5086,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .map_err(CliErr::internal)
             }
             _ => Err(CliErr::validation(
-                "Interactive play/pause/stop/step requires --attach auto (or use `claw physics step` in Phase 4)",
+                "Interactive play/pause/stop/step requires --attach auto (or use `splax physics step` in Phase 4)",
             )),
         },
 
@@ -4635,7 +5113,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .or(cli.out.as_deref())
                         .ok_or_else(|| {
                             CliErr::validation(
-                                "Offline `claw scene new` requires `--out <scene.ron|scene.json>`",
+                                "Offline `splax scene new` requires `--out <scene.ron|scene.json>`",
                             )
                         })?;
                     sdk_cmds::run_scene_new_offline(name, target_path).map_err(CliErr::internal)
@@ -5485,6 +5963,71 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .map_err(CliErr::internal)?;
                     Ok(serde_json::json!({ "files": files }))
                 }
+                RenderAction::DebugSheet {
+                    out,
+                    sheet_preset,
+                    tile_width,
+                    tile_height,
+                    scale,
+                    time,
+                    style_preset,
+                } => {
+                    if let Some(sp) = style_preset {
+                        let patch = RenderSettingsPatch {
+                            style_preset: Some(sp.clone()),
+                            ..Default::default()
+                        };
+                        let _ = patch.apply_to(&mut state.settings);
+                    }
+                    let sc = (*scale).clamp(1, 8);
+                    state.settings.pixel_scale = sc;
+                    let eff_settings =
+                        resolve_effective_render_settings(&state.world, &state.settings);
+                    let mut renderer = SplatRenderer::new(
+                        &gpu.device,
+                        &gpu.queue,
+                        wgpu::TextureFormat::Rgba8UnormSrgb,
+                        (*tile_width).max(64),
+                        (*tile_height).max(64),
+                        sc,
+                        state.active_palette(),
+                        &eff_settings,
+                    );
+                    renderer.set_scene_lighting(collect_scene_lighting_input(
+                        &state.world,
+                        bounds_min,
+                        bounds_max,
+                        &eff_settings,
+                    ));
+                    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+                        &state.world,
+                        &mut assets,
+                        *time,
+                        eff_settings.volume.use_mip1,
+                    ));
+                    let sheet_preset: DebugSheetPreset = (*sheet_preset).into();
+                    let (sw, sh, views) = render_debug_contact_sheet(
+                        &gpu.device,
+                        &gpu.queue,
+                        &mut renderer,
+                        &pool,
+                        &render_splats,
+                        &state.camera,
+                        &eff_settings,
+                        sheet_preset,
+                        *tile_width,
+                        *tile_height,
+                        *time,
+                        out,
+                    )
+                    .map_err(CliErr::internal)?;
+                    Ok(serde_json::json!({
+                        "output": out.display().to_string(),
+                        "width": sw,
+                        "height": sh,
+                        "views": views,
+                    }))
+                }
                 RenderAction::Stats => {
                     let eff_settings =
                         resolve_effective_render_settings(&state.world, &state.settings);
@@ -5536,7 +6079,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         "buffers_aliased": ps.buffers_aliased_this_frame,
                     }))
                 }
-                RenderAction::Diff { .. } => unreachable!(),
+                RenderAction::Diff { .. } | RenderAction::Record { .. } => unreachable!(),
             }
         }
         Commands::Physics { action } => {
@@ -5950,7 +6493,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     }))
                 }
                 GasAction::Cancel { .. } | GasAction::Tag { .. } => Err(CliErr::validation(
-                    "Live GAS tag/cancel mutations require `--attach auto` (or use `claw gas inspect` / `activate` / `apply-effect` / `event` offline)",
+                    "Live GAS tag/cancel mutations require `--attach auto` (or use `splax gas inspect` / `activate` / `apply-effect` / `event` offline)",
                 )),
             }
         }
@@ -6704,7 +7247,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
             }
             TerrainAction::Trail { .. } => Err(CliErr::validation(
-                "claw terrain trail injects live Play-mode GPU contacts; pass --attach auto",
+                "splax terrain trail injects live Play-mode GPU contacts; pass --attach auto",
             )),
             TerrainAction::Query { entity_id, at } => {
                 let [x, z] = parse_xz_pair(at)?;
@@ -8162,6 +8705,32 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Pack { out } => {
             project_cmds::run_pack(cli.project.as_deref(), out).map_err(CliErr::internal)
         }
+        Commands::Build {
+            target,
+            preset_name,
+            out_dir,
+            templates_dir,
+            dev,
+            embed_pak,
+        } => build_cmds::run_build(
+            cli.project.as_deref(),
+            *target,
+            preset_name.as_deref(),
+            out_dir.as_deref(),
+            templates_dir.as_deref(),
+            *dev,
+            *embed_pak,
+        )
+        .map_err(CliErr::internal),
+        Commands::Serve {
+            dir,
+            host,
+            port,
+            coop_coep,
+        } => build_cmds::run_serve(dir, host, *port, *coop_coep).map_err(CliErr::internal),
+        Commands::Templates { action } => {
+            build_cmds::run_templates(cli.project.as_deref(), action).map_err(CliErr::internal)
+        }
         Commands::Run {
             pak,
             scene_uri,
@@ -8248,7 +8817,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 Ok(eng.inspect_json(*player))
             }
             _ => Err(CliErr::validation(
-                "Live `claw input` injection/replay subcommands require `--attach auto` on a running Studio or Player instance (offline subcommands: `validate`, `init-asset`, `inspect`)",
+                "Live `splax input` injection/replay subcommands require `--attach auto` on a running Studio or Player instance (offline subcommands: `validate`, `init-asset`, `inspect`)",
             )),
         },
         Commands::Prefab { action } => match action {
@@ -9436,6 +10005,21 @@ fn parse_dither(s: &str) -> Option<DitherMode> {
     }
 }
 
+fn parse_optional_recording_format(
+    fmt: Option<&str>,
+) -> Result<Option<engine_render::recorder::RecordingFormat>, CliErr> {
+    match fmt {
+        None => Ok(None),
+        Some(s) => engine_render::recorder::RecordingFormat::parse_str(s)
+            .map(Some)
+            .ok_or_else(|| {
+                CliErr::validation(format!(
+                    "Unknown recording format '{s}'. Valid: frames, gif, apng, mp4, webm, mov, mkv"
+                ))
+            }),
+    }
+}
+
 fn load_cli_pcg_recipe(recipe_path: Option<&Path>, seed: Option<u32>) -> Result<PcgWorldRecipe, CliErr> {
     let mut recipe = if let Some(path) = recipe_path {
         if !path.exists() {
@@ -9758,7 +10342,7 @@ mod tests {
     #[test]
     fn clap_parses_pcg_subcommands() {
         let c1 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "compile",
             "--seed",
@@ -9790,7 +10374,7 @@ mod tests {
         }
 
         let c2 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "inspect",
             "--scene",
@@ -9807,7 +10391,7 @@ mod tests {
             _ => panic!("expected PcgAction::Inspect"),
         }
 
-        let c3 = Cli::try_parse_from(["claw", "pcg", "biomes"]).expect("parse pcg biomes");
+        let c3 = Cli::try_parse_from(["splax", "pcg", "biomes"]).expect("parse pcg biomes");
         assert!(matches!(
             c3.command,
             Commands::Pcg {
@@ -9816,7 +10400,7 @@ mod tests {
         ));
 
         let c4 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "export-recipe",
             "--out",
@@ -9839,7 +10423,7 @@ mod tests {
     #[test]
     fn clap_parses_chem_subcommands() {
         let c1 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "inspect",
             "--preset",
@@ -9857,7 +10441,7 @@ mod tests {
         }
 
         let c2 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "sample",
             "--x",
@@ -9880,7 +10464,7 @@ mod tests {
         }
 
         let c3 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "inject",
             "--element",
@@ -9926,7 +10510,7 @@ mod tests {
         }
 
         let c4 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "step",
             "--steps",
@@ -9953,7 +10537,7 @@ mod tests {
         }
 
         let c5 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "export-heatmap",
             "--out",
@@ -9987,7 +10571,7 @@ mod tests {
 
     #[test]
     fn clap_parses_destruct_subcommands() {
-        let c1 = Cli::try_parse_from(["claw", "destruct", "inspect", "--entity", "11"])
+        let c1 = Cli::try_parse_from(["splax", "destruct", "inspect", "--entity", "11"])
             .expect("parse destruct inspect");
         match c1.command {
             Commands::Destruct {
@@ -9997,7 +10581,7 @@ mod tests {
         }
 
         let c2 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "carve",
             "--entity",
@@ -10037,7 +10621,7 @@ mod tests {
         }
 
         let c3 = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "blast",
             "--x",
@@ -10079,7 +10663,7 @@ mod tests {
             _ => panic!("expected DestructAction::Blast"),
         }
 
-        let c4 = Cli::try_parse_from(["claw", "destruct", "reset", "--entity", "11"])
+        let c4 = Cli::try_parse_from(["splax", "destruct", "reset", "--entity", "11"])
             .expect("parse destruct reset");
         match c4.command {
             Commands::Destruct {
@@ -10136,7 +10720,7 @@ mod tests {
     #[test]
     fn offline_pcg_chem_destruct_end_to_end_pipeline() {
         let tmp = std::env::temp_dir().join(format!(
-            "claw_wave3_cli_test_{}",
+            "splax_wave3_cli_test_{}",
             std::process::id()
         ));
         let _ = std::fs::create_dir_all(&tmp);
@@ -10151,7 +10735,7 @@ mod tests {
 
         // 2. pcg export-recipe -> pcg compile --recipe --seed --out
         let export_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "export-recipe",
             "--out",
@@ -10165,7 +10749,7 @@ mod tests {
         assert!(recipe_path.exists());
 
         let compile_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "compile",
             "--seed",
@@ -10183,7 +10767,7 @@ mod tests {
 
         // 3. pcg inspect on compiled scene
         let pcg_inspect_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "pcg",
             "inspect",
             "--scene",
@@ -10195,7 +10779,7 @@ mod tests {
 
         // 4. chem inject -> chem step -> chem sample -> chem export-heatmap
         let inject_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "inject",
             "--scene",
@@ -10217,7 +10801,7 @@ mod tests {
         assert!(inject_res["sample"]["cell"]["temperature"].as_f64().unwrap() > 100.0);
 
         let step_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "step",
             "--scene",
@@ -10233,7 +10817,7 @@ mod tests {
         assert_eq!(step_res["steps"].as_u64(), Some(5));
 
         let heat_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "chem",
             "export-heatmap",
             "--scene",
@@ -10274,7 +10858,7 @@ mod tests {
 
         let id_str = destruct_id.0.to_string();
         let dinsp_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "inspect",
             "--scene",
@@ -10288,7 +10872,7 @@ mod tests {
         assert!(initial_solids > 0);
 
         let carve_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "carve",
             "--scene",
@@ -10315,7 +10899,7 @@ mod tests {
         assert!(carved_solids < initial_solids);
 
         let reset_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "reset",
             "--scene",
@@ -10333,7 +10917,7 @@ mod tests {
 
         // Offline `destruct blast` must reject missing / non-destructible `--entity` with exit code 3 (`not_found`)
         let bad_blast_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "destruct",
             "blast",
             "--scene",
@@ -10357,7 +10941,7 @@ mod tests {
 
     #[test]
     fn cli_asset_export_convert_stats_and_import_pipeline() {
-        let tmp = std::env::temp_dir().join("codeclaw_cli_asset_suite_test");
+        let tmp = std::env::temp_dir().join("splax_cli_asset_suite_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
 
@@ -10370,7 +10954,7 @@ mod tests {
 
         // 1. Export floating_island preset to .spz
         let exp_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "export",
             "--preset",
@@ -10385,7 +10969,7 @@ mod tests {
 
         // 2. Stats on .spz
         let stats_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "stats",
             spz_path.to_str().unwrap(),
@@ -10403,7 +10987,7 @@ mod tests {
             (&vox_path, "mesh"),
         ] {
             let conv_cli = Cli::try_parse_from([
-                "claw",
+                "splax",
                 "asset",
                 "convert",
                 spz_path.to_str().unwrap(),
@@ -10420,7 +11004,7 @@ mod tests {
 
         // 4. Import .vox with --as-destructible into a RON scene
         let imp_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "import",
             vox_path.to_str().unwrap(),
@@ -10441,7 +11025,7 @@ mod tests {
 
         // 5. Direct --scene <file.spz> / <file.glb> scene inspect works seamlessly!
         let inspect_spz = Cli::try_parse_from([
-            "claw",
+            "splax",
             "scene",
             "inspect",
             "--scene",
@@ -10453,7 +11037,7 @@ mod tests {
 
         // 6. Export with missing --entity must fail with exit code 3 (not_found)
         let bad_exp = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "export",
             "--preset",
@@ -10467,9 +11051,9 @@ mod tests {
         let err = dispatch_offline(&bad_exp).expect_err("missing entity must fail");
         assert_eq!(err.code, 3);
 
-        // 7. `claw asset stats` must work on modern SceneDoc `.ron` files
+        // 7. `splax asset stats` must work on modern SceneDoc `.ron` files
         let stats_ron_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "stats",
             scene_ron.to_str().unwrap(),
@@ -10483,7 +11067,7 @@ mod tests {
         // 8. `--in-place` on a binary `.spz` scene MUST be rejected (exit code 2) instead of corrupting it
         let spz_bytes_before = std::fs::read(&spz_path).unwrap();
         let corrupt_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "import",
             vox_path.to_str().unwrap(),
@@ -10500,7 +11084,7 @@ mod tests {
         let vox_ent_id = imp_out["entity_id"].as_u64().unwrap().to_string();
         let lossless_vox = tmp.join("lossless_tower.vox");
         let lossless_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "export",
             "--scene",
@@ -10515,7 +11099,7 @@ mod tests {
         assert_eq!(lossless_out["splat_count"], imp_out["splat_count"]);
 
         let imp_glb_cli = Cli::try_parse_from([
-            "claw",
+            "splax",
             "asset",
             "import",
             glb_path.to_str().unwrap(),
@@ -10532,11 +11116,11 @@ mod tests {
 
         // 10. Invalid numeric / enum flag guards return exit code 2 (validation)
         for bad_args in [
-            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", spz_path.to_str().unwrap(), "--spz-version", "9"],
-            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", glb_path.to_str().unwrap(), "--gltf-mode", "bad"],
-            vec!["claw", "asset", "export", "--preset", "floating_island", "--out", vox_path.to_str().unwrap(), "--vox-voxel-size", "0"],
-            vec!["claw", "asset", "stats", spz_path.to_str().unwrap(), "--max-splats", "0"],
-            vec!["claw", "asset", "import", glb_path.to_str().unwrap(), "--preset", "retro_monolith", "--scale", "0"],
+            vec!["splax", "asset", "export", "--preset", "floating_island", "--out", spz_path.to_str().unwrap(), "--spz-version", "9"],
+            vec!["splax", "asset", "export", "--preset", "floating_island", "--out", glb_path.to_str().unwrap(), "--gltf-mode", "bad"],
+            vec!["splax", "asset", "export", "--preset", "floating_island", "--out", vox_path.to_str().unwrap(), "--vox-voxel-size", "0"],
+            vec!["splax", "asset", "stats", spz_path.to_str().unwrap(), "--max-splats", "0"],
+            vec!["splax", "asset", "import", glb_path.to_str().unwrap(), "--preset", "retro_monolith", "--scale", "0"],
         ] {
             let cli_bad = Cli::try_parse_from(bad_args).unwrap();
             let e = dispatch_offline(&cli_bad).expect_err("invalid flag must fail");
@@ -10548,14 +11132,14 @@ mod tests {
 
     #[test]
     fn cli_paint_sdf_modifier_and_sprite_extrude_offline_roundtrip_and_validation() {
-        let tmp = std::env::temp_dir().join("codeclaw_cli_authoring_test");
+        let tmp = std::env::temp_dir().join("splax_cli_authoring_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let scene_path = tmp.join("work.ron");
 
         // 1. Save authoring_showcase -> work.ron
         let cli_save = Cli::try_parse_from([
-            "claw",
+            "splax",
             "scene",
             "preset",
             "authoring_showcase",
@@ -10567,7 +11151,7 @@ mod tests {
 
         // 2. Add SDF Twist modifier to entity #2 (PaintedRuneMonolith)
         let cli_mod = Cli::try_parse_from([
-            "claw",
+            "splax",
             "sdf",
             "add-modifier",
             "2",
@@ -10587,7 +11171,7 @@ mod tests {
 
         // 3. Paint stroke + decal + coat + clear on entity #2
         let cli_stroke = Cli::try_parse_from([
-            "claw",
+            "splax",
             "paint",
             "stroke",
             "2",
@@ -10605,7 +11189,7 @@ mod tests {
         dispatch_offline(&cli_stroke).expect("paint stroke");
 
         let cli_decal = Cli::try_parse_from([
-            "claw",
+            "splax",
             "paint",
             "decal",
             "2",
@@ -10623,7 +11207,7 @@ mod tests {
         dispatch_offline(&cli_decal).expect("paint decal");
 
         let cli_coat = Cli::try_parse_from([
-            "claw",
+            "splax",
             "paint",
             "coat",
             "2",
@@ -10642,7 +11226,7 @@ mod tests {
 
         // 4. Sprite extrude + convert to destructible
         let cli_sprite = Cli::try_parse_from([
-            "claw",
+            "splax",
             "sprite",
             "extrude",
             "--builtin",
@@ -10663,7 +11247,7 @@ mod tests {
         assert!(sp_out["splat_count"].as_u64().unwrap() > 100);
 
         let cli_to_dest = Cli::try_parse_from([
-            "claw",
+            "splax",
             "sprite",
             "to-destructible",
             &sp_id.to_string(),
@@ -10678,59 +11262,59 @@ mod tests {
         // 5. Validation (exit code 2) & NotFound (exit code 3) checks
         for (bad_args, expected_code) in [
             (
-                vec!["claw", "paint", "decal", "2", "--pos", "0,0,0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "decal", "2", "--pos", "0,0,0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "paint", "stroke", "2", "--pos", "0,0,0", "--radius", "0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "stroke", "2", "--pos", "0,0,0", "--radius", "0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sdf", "add-modifier", "2", "--kind", "unknown_mod", "--preset", "authoring_showcase"],
+                vec!["splax", "sdf", "add-modifier", "2", "--kind", "unknown_mod", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sprite", "extrude", "--builtin", "invalid_sprite", "--preset", "authoring_showcase"],
+                vec!["splax", "sprite", "extrude", "--builtin", "invalid_sprite", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "paint", "stroke", "99999", "--pos", "0,0,0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "stroke", "99999", "--pos", "0,0,0", "--preset", "authoring_showcase"],
                 3,
             ),
             (
-                vec!["claw", "sprite", "to-destructible", "99999", "--preset", "authoring_showcase"],
+                vec!["splax", "sprite", "to-destructible", "99999", "--preset", "authoring_showcase"],
                 3,
             ),
             (
-                vec!["claw", "sprite", "extrude", "--builtin", "sword", "--depth", "0", "--preset", "authoring_showcase"],
+                vec!["splax", "sprite", "extrude", "--builtin", "sword", "--depth", "0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sprite", "extrude", "--builtin", "sword", "--scale", "0,1,1", "--preset", "authoring_showcase"],
+                vec!["splax", "sprite", "extrude", "--builtin", "sword", "--scale", "0,1,1", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sdf", "add-modifier", "1", "--kind", "repeat", "--spacing", "0,1,1", "--preset", "authoring_showcase"],
+                vec!["splax", "sdf", "add-modifier", "1", "--kind", "repeat", "--spacing", "0,1,1", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sdf", "add-modifier", "1", "--kind", "repeat", "--count", "0", "--preset", "authoring_showcase"],
+                vec!["splax", "sdf", "add-modifier", "1", "--kind", "repeat", "--count", "0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "sdf", "add-modifier", "1", "--kind", "noise", "--octaves", "0", "--preset", "authoring_showcase"],
+                vec!["splax", "sdf", "add-modifier", "1", "--kind", "noise", "--octaves", "0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "paint", "decal", "1", "--pos", "0,0,0", "--stamp", "star", "--right", "0,0,0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "decal", "1", "--pos", "0,0,0", "--stamp", "star", "--right", "0,0,0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "paint", "coat", "1", "--axis", "0,0,0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "coat", "1", "--axis", "0,0,0", "--preset", "authoring_showcase"],
                 2,
             ),
             (
-                vec!["claw", "paint", "coat", "1", "--min-y", "5.0", "--max-y", "1.0", "--preset", "authoring_showcase"],
+                vec!["splax", "paint", "coat", "1", "--min-y", "5.0", "--max-y", "1.0", "--preset", "authoring_showcase"],
                 2,
             ),
         ] {
@@ -10745,14 +11329,14 @@ mod tests {
     #[test]
     fn cli_gameplay_nav_char_trigger_offline_and_validation() {
         // 1. Trigger list on gameplay_arena
-        let cli_trig = Cli::try_parse_from(["claw", "trigger", "list", "--preset", "gameplay_arena"])
+        let cli_trig = Cli::try_parse_from(["splax", "trigger", "list", "--preset", "gameplay_arena"])
             .expect("parse trigger list");
         let trig_res = dispatch_offline(&cli_trig).expect("trigger list");
         let trigs = trig_res.as_array().expect("trigger array");
         assert_eq!(trigs.len(), 3, "gameplay_arena must list 3 TriggerVolumeComp zones");
 
         // 2. Nav bake & path across WoodenBridge
-        let cli_bake = Cli::try_parse_from(["claw", "nav", "bake", "--preset", "gameplay_arena"])
+        let cli_bake = Cli::try_parse_from(["splax", "nav", "bake", "--preset", "gameplay_arena"])
             .expect("parse nav bake");
         let bake_res = dispatch_offline(&cli_bake).expect("nav bake");
         assert!(
@@ -10763,7 +11347,7 @@ mod tests {
         );
 
         let cli_path = Cli::try_parse_from([
-            "claw",
+            "splax",
             "nav",
             "path",
             "--from",
@@ -10779,7 +11363,7 @@ mod tests {
         assert!(path_res["waypoints"].as_array().unwrap().len() >= 2);
 
         // 3. Find PlayerKnight & PatrolGuard IDs via scene inspect
-        let cli_list = Cli::try_parse_from(["claw", "scene", "inspect", "--preset", "gameplay_arena"])
+        let cli_list = Cli::try_parse_from(["splax", "scene", "inspect", "--preset", "gameplay_arena"])
             .expect("parse scene inspect");
         let ents = dispatch_offline(&cli_list).expect("scene inspect");
         let player_id = ents["entities"]
@@ -10801,7 +11385,7 @@ mod tests {
 
         // 4. Char inspect, move (offline headless KCC step!), & teleport
         let cli_move = Cli::try_parse_from([
-            "claw",
+            "splax",
             "char",
             "move",
             &player_id.to_string(),
@@ -10822,7 +11406,7 @@ mod tests {
         );
 
         let cli_goal = Cli::try_parse_from([
-            "claw",
+            "splax",
             "nav",
             "set-goal",
             &guard_id.to_string(),
@@ -10837,7 +11421,7 @@ mod tests {
         dispatch_offline(&cli_goal).expect("nav set-goal");
 
         let cli_tp = Cli::try_parse_from([
-            "claw",
+            "splax",
             "char",
             "teleport",
             &player_id.to_string(),
@@ -10851,7 +11435,7 @@ mod tests {
 
         let trig_id = trigs[0]["entity"].as_u64().unwrap();
         let cli_trig_one = Cli::try_parse_from([
-            "claw",
+            "splax",
             "trigger",
             "inspect",
             "--entity",
@@ -10867,43 +11451,43 @@ mod tests {
         let too_many_wps = (0..260).map(|i| format!("{i},0,0")).collect::<Vec<_>>().join(";");
         for (bad_args, expected_code) in [
             (
-                vec!["claw", "nav", "path", "--from", "NaN,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "path", "--from", "NaN,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
                 2,
             ),
             (
-                vec!["claw", "nav", "set-goal", &guard_id.to_string(), "--mode", "bogus", "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "set-goal", &guard_id.to_string(), "--mode", "bogus", "--preset", "gameplay_arena"],
                 2,
             ),
             (
-                vec!["claw", "nav", "set-goal", &guard_id.to_string(), "--mode", "patrol", "--waypoints", &too_many_wps, "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "set-goal", &guard_id.to_string(), "--mode", "patrol", "--waypoints", &too_many_wps, "--preset", "gameplay_arena"],
                 2,
             ),
             (
-                vec!["claw", "char", "move", &player_id.to_string(), "--dx", "NaN", "--preset", "gameplay_arena"],
+                vec!["splax", "char", "move", &player_id.to_string(), "--dx", "NaN", "--preset", "gameplay_arena"],
                 2,
             ),
             (
-                vec!["claw", "char", "move", &player_id.to_string(), "--dx", "1.0", "--step-frames", "99999", "--preset", "gameplay_arena"],
+                vec!["splax", "char", "move", &player_id.to_string(), "--dx", "1.0", "--step-frames", "99999", "--preset", "gameplay_arena"],
                 2,
             ),
             (
-                vec!["claw", "char", "inspect", "999999", "--preset", "gameplay_arena"],
+                vec!["splax", "char", "inspect", "999999", "--preset", "gameplay_arena"],
                 3,
             ),
             (
-                vec!["claw", "trigger", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                vec!["splax", "trigger", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
                 3,
             ),
             (
-                vec!["claw", "nav", "bake", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "bake", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
                 3,
             ),
             (
-                vec!["claw", "nav", "path", "--entity", &player_id.to_string(), "--from", "0,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "path", "--entity", &player_id.to_string(), "--from", "0,0,0", "--to", "1,0,0", "--preset", "gameplay_arena"],
                 3,
             ),
             (
-                vec!["claw", "nav", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
+                vec!["splax", "nav", "inspect", "--entity", &player_id.to_string(), "--preset", "gameplay_arena"],
                 3,
             ),
         ] {
@@ -10916,28 +11500,28 @@ mod tests {
     #[test]
     fn cli_audio_offline_bounce_wwise_and_validation() {
         let tmp = std::env::temp_dir().join(format!(
-            "codeclaw_cli_audio_test_{}",
+            "splax_cli_audio_test_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).expect("create tmp dir");
 
         // 1. Status & Buses on audio_showcase preset (flat top-level snapshot matching Live mode!)
-        let cli_status = Cli::try_parse_from(["claw", "audio", "status", "--preset", "audio_showcase"])
+        let cli_status = Cli::try_parse_from(["splax", "audio", "status", "--preset", "audio_showcase"])
             .expect("parse audio status");
         let st = dispatch_offline(&cli_status).expect("audio status");
         assert_eq!(st["mix_rate"], 48_000);
         assert!(st["buses"].as_array().unwrap().len() >= 6);
         assert!(st["scene"].is_object());
 
-        let cli_buses = Cli::try_parse_from(["claw", "audio", "buses", "--preset", "audio_showcase"])
+        let cli_buses = Cli::try_parse_from(["splax", "audio", "buses", "--preset", "audio_showcase"])
             .expect("parse audio buses");
         let buses = dispatch_offline(&cli_buses).expect("audio buses");
         assert!(buses["buses"].as_array().unwrap().iter().any(|b| b["name"] == "SFX"));
 
         // 2. BusSet + Play + RTPC + Switch + State + Bank + Backend
         let cli_bset = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "bus-set",
             "SFX",
@@ -10953,7 +11537,7 @@ mod tests {
         assert!((bset_out["bus"]["volume_db"].as_f64().unwrap() - (-6.5)).abs() < 1e-4);
 
         let cli_play = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "play",
             "Play_Bell_Toll",
@@ -10973,7 +11557,7 @@ mod tests {
         );
 
         let cli_rtpc = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "rtpc",
             "FireIntensity",
@@ -10985,7 +11569,7 @@ mod tests {
         dispatch_offline(&cli_rtpc).expect("audio rtpc");
 
         let cli_state = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "state",
             "MusicState",
@@ -10998,7 +11582,7 @@ mod tests {
         assert_eq!(st_out["global_states"]["MusicState"], "Combat");
 
         let cli_bank = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "bank",
             "inspect",
@@ -11010,7 +11594,7 @@ mod tests {
         assert!(!bk_out["loaded_banks"].as_array().unwrap().is_empty());
 
         let cli_backend = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "backend",
             "native",
@@ -11025,7 +11609,7 @@ mod tests {
         let wav_path = tmp.join("bounce.wav");
         let viz_path = tmp.join("bounce_viz.png");
         let cli_bounce = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "bounce",
             "--out",
@@ -11056,9 +11640,9 @@ mod tests {
         assert!(bounce_out["rms_db"].as_f64().unwrap() > -50.0);
 
         // 4. Wwise info & SoundBanksInfo.json manifest parser
-        let cli_winfo = Cli::try_parse_from(["claw", "audio", "wwise", "info"]).expect("wwise info");
+        let cli_winfo = Cli::try_parse_from(["splax", "audio", "wwise", "info"]).expect("wwise info");
         let winfo = dispatch_offline(&cli_winfo).expect("wwise info");
-        assert_eq!(winfo["abi_version"], CODECLAW_WWISE_ABI_VERSION);
+        assert_eq!(winfo["abi_version"], SPLAX_WWISE_ABI_VERSION);
 
         let manifest_path = tmp.join("SoundBanksInfo.json");
         std::fs::write(
@@ -11081,7 +11665,7 @@ mod tests {
         )
         .expect("write SoundBanksInfo.json");
         let cli_parse = Cli::try_parse_from([
-            "claw",
+            "splax",
             "audio",
             "wwise",
             "parse-manifest",
@@ -11095,51 +11679,51 @@ mod tests {
         let missing_manifest = tmp.join("does_not_exist.json");
         for (bad_args, expected_code) in [
             (
-                vec!["claw", "audio", "bus-set", "SFX", "--volume-db", "NaN", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "bus-set", "SFX", "--volume-db", "NaN", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "bus-set", "SFX", "--volume-db", "99.0", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "bus-set", "SFX", "--volume-db", "99.0", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "bus-set", "NoSuchBus", "--volume-db", "-3.0", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "bus-set", "NoSuchBus", "--volume-db", "-3.0", "--preset", "audio_showcase"],
                 3,
             ),
             (
-                vec!["claw", "audio", "play", "   ", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "play", "   ", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "play", "Play_Bell_Toll", "--entity", "999999", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "play", "Play_Bell_Toll", "--entity", "999999", "--preset", "audio_showcase"],
                 3,
             ),
             (
-                vec!["claw", "audio", "rtpc", "PlayerSpeed", "NaN", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "rtpc", "PlayerSpeed", "NaN", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "switch", "Surface", "Stone", "--entity", "999999", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "switch", "Surface", "Stone", "--entity", "999999", "--preset", "audio_showcase"],
                 3,
             ),
             (
-                vec!["claw", "audio", "backend", "bogus_backend", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "backend", "bogus_backend", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "0", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "0", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "9999", "--preset", "audio_showcase"],
+                vec!["splax", "audio", "bounce", "--out", wav_path.to_str().unwrap(), "--frames", "9999", "--preset", "audio_showcase"],
                 2,
             ),
             (
-                vec!["claw", "audio", "wwise", "parse-manifest", missing_manifest.to_str().unwrap()],
+                vec!["splax", "audio", "wwise", "parse-manifest", missing_manifest.to_str().unwrap()],
                 3,
             ),
             (
-                vec!["claw", "audio", "wwise", "waapi", "--args-json", "[1,2,3]"],
+                vec!["splax", "audio", "wwise", "waapi", "--args-json", "[1,2,3]"],
                 2,
             ),
         ] {
@@ -11154,16 +11738,16 @@ mod tests {
     #[test]
     fn phase3_cli_project_sdk_openrpc_and_schema_end_to_end() {
         let tmp = std::env::temp_dir().join(format!(
-            "codeclaw_phase3_cli_e2e_{}",
+            "splax_phase3_cli_e2e_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         let proj_dir = tmp.join("NeonArena");
-        let pak_path = tmp.join("dist").join("neon.clawpak");
+        let pak_path = tmp.join("dist").join("neon.splaxpak");
 
-        // 1. `claw init`
+        // 1. `splax init`
         let cli_init = Cli::try_parse_from([
-            "claw",
+            "splax",
             "init",
             "NeonArena",
             "--dir",
@@ -11172,70 +11756,70 @@ mod tests {
             "action-rpg",
         ])
         .unwrap();
-        let init_out = dispatch_offline(&cli_init).expect("claw init must succeed");
+        let init_out = dispatch_offline(&cli_init).expect("splax init must succeed");
         assert_eq!(init_out["project"], "NeonArena");
-        assert!(proj_dir.join("claw.project.ron").exists());
-        assert!(proj_dir.join(".codeclaw/types/codeclaw.d.luau").exists());
+        assert!(proj_dir.join("splax.project.ron").exists());
+        assert!(proj_dir.join(".splax/types/splax.d.luau").exists());
 
-        // 2. `claw doctor`
+        // 2. `splax doctor`
         let cli_doc = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "doctor",
         ])
         .unwrap();
-        let doc_out = dispatch_offline(&cli_doc).expect("claw doctor must succeed");
+        let doc_out = dispatch_offline(&cli_doc).expect("splax doctor must succeed");
         assert_eq!(doc_out["healthy"], true, "doctor output: {doc_out}");
 
-        // 3. `claw script types`, `claw script check`, `claw script test`
+        // 3. `splax script types`, `splax script check`, `splax script test`
         let cli_types = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "script",
             "types",
         ])
         .unwrap();
-        dispatch_offline(&cli_types).expect("claw script types");
+        dispatch_offline(&cli_types).expect("splax script types");
 
         let cli_check = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "script",
             "check",
         ])
         .unwrap();
-        let chk_out = dispatch_offline(&cli_check).expect("claw script check");
+        let chk_out = dispatch_offline(&cli_check).expect("splax script check");
         assert!(chk_out["checked_count"].as_u64().unwrap_or(0) >= 2);
 
         let cli_test = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "script",
             "test",
         ])
         .unwrap();
-        let test_out = dispatch_offline(&cli_test).expect("claw script test");
+        let test_out = dispatch_offline(&cli_test).expect("splax script test");
         assert_eq!(test_out["failed_count"], 0);
 
-        // 4. `claw ui inspect`, `click`, `set-text` on starter scene
+        // 4. `splax ui inspect`, `click`, `set-text` on starter scene
         let main_scene = proj_dir.join("scenes/main.ron");
         let cli_ui_insp = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--scene",
             main_scene.to_str().unwrap(),
             "ui",
             "inspect",
         ])
         .unwrap();
-        let ui_out = dispatch_offline(&cli_ui_insp).expect("claw ui inspect");
+        let ui_out = dispatch_offline(&cli_ui_insp).expect("splax ui inspect");
         assert!(ui_out["canvas_count"].as_u64().unwrap_or(0) >= 1);
 
         let cli_ui_click = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--scene",
             main_scene.to_str().unwrap(),
             "ui",
@@ -11243,12 +11827,12 @@ mod tests {
             "boost_btn",
         ])
         .unwrap();
-        let click_out = dispatch_offline(&cli_ui_click).expect("claw ui click boost_btn");
+        let click_out = dispatch_offline(&cli_ui_click).expect("splax ui click boost_btn");
         assert_eq!(click_out["clicked"], "boost_btn");
 
         let updated_scene = tmp.join("main_updated.ron");
         let cli_ui_txt = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--scene",
             main_scene.to_str().unwrap(),
             "--out",
@@ -11259,25 +11843,25 @@ mod tests {
             "SCORE: 999",
         ])
         .unwrap();
-        let txt_out = dispatch_offline(&cli_ui_txt).expect("claw ui set-text");
+        let txt_out = dispatch_offline(&cli_ui_txt).expect("splax ui set-text");
         assert_eq!(txt_out["updated"]["text"], "SCORE: 999");
         assert!(updated_scene.exists());
 
-        // 5. `claw prefab inspect`
+        // 5. `splax prefab inspect`
         let coin_prefab = proj_dir.join("prefabs/coin.prefab.ron");
         let cli_prefab = Cli::try_parse_from([
-            "claw",
+            "splax",
             "prefab",
             "inspect",
             coin_prefab.to_str().unwrap(),
         ])
         .unwrap();
-        let pf_out = dispatch_offline(&cli_prefab).expect("claw prefab inspect");
+        let pf_out = dispatch_offline(&cli_prefab).expect("splax prefab inspect");
         assert_eq!(pf_out["name"], "GoldCoin");
 
-        // 6. `claw pack` -> open strictly via `ProjectContext::open_pak`
+        // 6. `splax pack` -> open strictly via `ProjectContext::open_pak`
         let cli_pack = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "pack",
@@ -11285,30 +11869,30 @@ mod tests {
             pak_path.to_str().unwrap(),
         ])
         .unwrap();
-        let pack_out = dispatch_offline(&cli_pack).expect("claw pack");
+        let pack_out = dispatch_offline(&cli_pack).expect("splax pack");
         assert!(pack_out["file_count"].as_u64().unwrap_or(0) >= 4);
         assert!(pak_path.exists());
         let pak_ctx = engine_vfs::ProjectContext::open_pak(&pak_path).expect("open_pak must succeed");
         assert_eq!(pak_ctx.manifest.name, "NeonArena");
         assert!(pak_ctx.vfs.exists_res("res://scenes/main.ron"));
 
-        // 7. `claw rpc discover` (OpenRPC 1.3.2) & `claw schema dump` validation (Exit Code 2 on unknown)
-        let cli_rpc = Cli::try_parse_from(["claw", "rpc", "discover"]).unwrap();
-        let rpc_doc = dispatch_offline(&cli_rpc).expect("claw rpc discover");
+        // 7. `splax rpc discover` (OpenRPC 1.3.2) & `splax schema dump` validation (Exit Code 2 on unknown)
+        let cli_rpc = Cli::try_parse_from(["splax", "rpc", "discover"]).unwrap();
+        let rpc_doc = dispatch_offline(&cli_rpc).expect("splax rpc discover");
         assert_eq!(rpc_doc["openrpc"], "1.3.2");
         assert!(rpc_doc["methods"].as_array().map(|a| a.len()).unwrap_or(0) >= 20);
 
-        let cli_schema_openrpc = Cli::try_parse_from(["claw", "schema", "dump", "--target", "openrpc"]).unwrap();
+        let cli_schema_openrpc = Cli::try_parse_from(["splax", "schema", "dump", "--target", "openrpc"]).unwrap();
         let schema_orpc = dispatch_offline(&cli_schema_openrpc).expect("schema dump openrpc");
         assert_eq!(schema_orpc["openrpc"], "1.3.2");
 
-        let cli_schema_bad = Cli::try_parse_from(["claw", "schema", "dump", "--target", "not_a_real_schema"]).unwrap();
+        let cli_schema_bad = Cli::try_parse_from(["splax", "schema", "dump", "--target", "not_a_real_schema"]).unwrap();
         let bad_err = dispatch_offline(&cli_schema_bad).expect_err("unknown schema must fail");
         assert_eq!(bad_err.code, exit_code::VALIDATION);
 
-        // 8. `claw camera set --patch` & `claw style set --patch`
+        // 8. `splax camera set --patch` & `splax style set --patch`
         let cli_cam = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--json",
             "--scene",
             main_scene.to_str().unwrap(),
@@ -11322,7 +11906,7 @@ mod tests {
         assert!((cam_out["camera"]["distance"].as_f64().unwrap() - 9.5).abs() < 1e-4);
 
         let cli_style = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--json",
             "--scene",
             main_scene.to_str().unwrap(),
@@ -11336,9 +11920,9 @@ mod tests {
         assert_eq!(style_out["settings"]["pixel_scale"], 4);
         assert_eq!(style_out["settings"]["outline_enabled"], false);
 
-        // 9. `claw save clear` safety guard (missing --key/--all -> Exit Code 2)
+        // 9. `splax save clear` safety guard (missing --key/--all -> Exit Code 2)
         let cli_save_bad = Cli::try_parse_from([
-            "claw",
+            "splax",
             "--project",
             proj_dir.to_str().unwrap(),
             "save",
@@ -11365,14 +11949,14 @@ mod tests {
             Err(_) => return,
         };
 
-        // 1. Create a brand-new external closed-source game project COMPLETELY OUTSIDE `d:\Dev\CodeClaw`
+        // 1. Create a brand-new external closed-source game project COMPLETELY OUTSIDE `d:\Dev\SplaX`
         let tmp = std::env::temp_dir().join(format!(
-            "codeclaw_ext_closed_source_game_{}",
+            "splax_ext_closed_source_game_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
         let ext_dir = tmp.join("NeonDungeon");
-        let pak_path = tmp.join("dist").join("neon_dungeon.clawpak");
+        let pak_path = tmp.join("dist").join("neon_dungeon.splaxpak");
 
         let init_out =
             project_cmds::run_init("NeonDungeon", Some(&ext_dir), InitTemplate::ActionRpg)
@@ -11605,14 +12189,14 @@ return T
         )
         .expect("write rules_test.luau");
 
-        // 3. Validate external project with `claw doctor` & `claw script test`
+        // 3. Validate external project with `splax doctor` & `splax script test`
         let doc = project_cmds::run_doctor(Some(&ext_dir)).expect("doctor external game");
         assert_eq!(doc["healthy"], true, "doctor: {doc}");
         let test_res = sdk_cmds::run_script_test_offline(Some(&ext_dir)).expect("script test");
         assert_eq!(test_res["failed_count"], 0);
         assert!(test_res["passed_count"].as_u64().unwrap_or(0) >= 1);
 
-        let shot_dir = std::env::var("CODECLAW_PHASE4_SHOT_DIR")
+        let shot_dir = std::env::var("SPLAX_PHASE4_SHOT_DIR")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from);
@@ -11630,8 +12214,8 @@ return T
             .unwrap_or_else(|| tmp.join("sdk_scene_transition_autoload.png"));
         let shot4_path = shot_dir
             .as_ref()
-            .map(|d| d.join("sdk_clawpak_shipping_render.png"))
-            .unwrap_or_else(|| tmp.join("sdk_clawpak_shipping_render.png"));
+            .map(|d| d.join("sdk_splaxpak_shipping_render.png"))
+            .unwrap_or_else(|| tmp.join("sdk_splaxpak_shipping_render.png"));
 
         // 4. Boot clean closed-source `EngineHost::new_with_project` on external DirVfs (NO engine-samples!)
         let proj = engine_vfs::ProjectContext::discover(Some(&ext_dir)).expect("discover ext");
@@ -11737,11 +12321,11 @@ return T
         .expect("render shot 3");
         assert!(shot3_path.exists());
 
-        // 7. Pack into `.clawpak`, DELETE loose directory, boot strictly from `ProjectContext::open_pak`!
+        // 7. Pack into `.splaxpak`, DELETE loose directory, boot strictly from `ProjectContext::open_pak`!
         let pack_out = project_cmds::run_pack(Some(&ext_dir), &pak_path).expect("run_pack");
         assert!(pack_out["file_count"].as_u64().unwrap_or(0) >= 6);
         let _ = std::fs::remove_dir_all(&ext_dir);
-        assert!(!ext_dir.exists(), "Loose external directory must be gone before shipping .clawpak test");
+        assert!(!ext_dir.exists(), "Loose external directory must be gone before shipping .splaxpak test");
 
         let pak_proj = engine_vfs::ProjectContext::open_pak(&pak_path).expect("open_pak");
         let mut pak_host = EngineHost::new_with_project(
@@ -11760,7 +12344,7 @@ return T
             pak_host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 800, 480);
         }
 
-        // Shot 4: Shipping `.clawpak` render (must match Shot 1 pixel-identically!)
+        // Shot 4: Shipping `.splaxpak` render (must match Shot 1 pixel-identically!)
         pak_host
             .handle_rpc(
                 &gpu.device,
@@ -11775,7 +12359,7 @@ return T
             .expect("diff shot1 vs shot4");
         assert!(
             diff.rmse < 0.01,
-            "Loose DirVfs (shot1) and packed ClawPakVfs (shot4) must match! rmse={}",
+            "Loose DirVfs (shot1) and packed SplaxPakVfs (shot4) must match! rmse={}",
             diff.rmse
         );
         let diff_spawn = diff_png_files(&shot1_path, &shot2_path, None, 1.0, 100.0)
@@ -11865,7 +12449,7 @@ fn build_wwise_info_json(live_inspect: Option<serde_json::Value>) -> serde_json:
     let expected_lib = WwiseDynamicBridge::default_library_filename();
     let discovered = WwiseDynamicBridge::discover_library_path().map(|p| p.display().to_string());
     serde_json::json!({
-        "abi_version": CODECLAW_WWISE_ABI_VERSION,
+        "abi_version": SPLAX_WWISE_ABI_VERSION,
         "expected_library": expected_lib,
         "discovered_library_path": discovered,
         "bridge_source_dir": "native/wwise_capi",

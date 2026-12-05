@@ -1,4 +1,4 @@
-//! Studio Project Workflow UI: Content Browser dock tab & Project Settings / Pack `.clawpak` modal.
+//! Studio Project Workflow UI: Content Browser dock tab & Project Settings / Pack `.splaxpak` modal.
 
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_ecs::world::EntityBlueprint;
@@ -6,7 +6,7 @@ use engine_runtime::host::EngineHost;
 use engine_scene::scene_doc::SceneDoc;
 use engine_script::{generate_luau_type_stubs, generate_luaurc_json};
 use engine_vfs::{
-    PROJECT_MANIFEST_FILENAME, ProjectContext, pack_directory_to_clawpak,
+    PROJECT_MANIFEST_FILENAME, ProjectContext, pack_directory_to_splaxpak,
 };
 use std::path::PathBuf;
 
@@ -82,10 +82,10 @@ pub fn draw_project_toolbar_menu(
         }
         ui.separator();
 
-        if ui.button("📂 Open Project (claw.project.ron)...").clicked() {
+        if ui.button("📂 Open Project (splax.project.ron)...").clicked() {
             ui.close_menu();
             if let Some(dir) = rfd::FileDialog::new()
-                .set_title("Open CodeClaw Project Folder")
+                .set_title("Open SplaX Project Folder")
                 .pick_folder()
             {
                 state.pending_open_project = Some(dir);
@@ -97,12 +97,12 @@ pub fn draw_project_toolbar_menu(
             state.show_settings_modal = true;
         }
 
-        if ui.button("📦 Pack Game (.clawpak)...").clicked() {
+        if ui.button("📦 Pack Game (.splaxpak)...").clicked() {
             ui.close_menu();
             if let Some(out) = rfd::FileDialog::new()
-                .set_title("Pack Shipping .clawpak")
-                .add_filter("CodeClaw Pak", &["clawpak"])
-                .set_file_name("game.clawpak")
+                .set_title("Pack Shipping .splaxpak")
+                .add_filter("SplaX Pak", &["splaxpak"])
+                .set_file_name("game.splaxpak")
                 .save_file()
             {
                 state.pending_pack_out = Some(out);
@@ -112,11 +112,11 @@ pub fn draw_project_toolbar_menu(
         if ui.button("📘 Regenerate Luau Type Stubs (.d.luau)").clicked() {
             ui.close_menu();
             if let Some(root) = host.project.vfs.project_root() {
-                let types_dir = root.join(".codeclaw").join("types");
+                let types_dir = root.join(".splax").join("types");
                 let res = std::fs::create_dir_all(&types_dir)
                     .and_then(|_| {
                         std::fs::write(
-                            types_dir.join("codeclaw.d.luau"),
+                            types_dir.join("splax.d.luau"),
                             generate_luau_type_stubs(),
                         )
                     })
@@ -132,7 +132,7 @@ pub fn draw_project_toolbar_menu(
                 match res {
                     Ok(()) => {
                         host.status_message =
-                            "Regenerated .codeclaw/types/codeclaw.d.luau & .luaurc".into();
+                            "Regenerated .splax/types/splax.d.luau & .luaurc".into();
                     }
                     Err(e) => {
                         host.status_message = format!("Failed to write Luau stubs: {e}");
@@ -140,7 +140,7 @@ pub fn draw_project_toolbar_menu(
                 }
             } else {
                 host.status_message =
-                    "Cannot write Luau stubs into a read-only .clawpak project".into();
+                    "Cannot write Luau stubs into a read-only .splaxpak project".into();
             }
         }
     });
@@ -218,7 +218,7 @@ pub fn draw_content_browser_panel(
     });
 }
 
-/// Draw the Project Settings modal window (`claw.project.ron` editor).
+/// Draw the Project Settings modal window (`splax.project.ron` editor).
 pub fn draw_project_settings_modal(
     ctx: &egui::Context,
     host: &mut EngineHost,
@@ -228,7 +228,7 @@ pub fn draw_project_settings_modal(
         return;
     }
     let mut open = state.show_settings_modal;
-    egui::Window::new("⚙ Project Settings (claw.project.ron)")
+    egui::Window::new("⚙ Project Settings (splax.project.ron)")
         .open(&mut open)
         .resizable(true)
         .default_width(440.0)
@@ -293,7 +293,7 @@ pub fn draw_project_settings_modal(
 
             ui.separator();
             ui.horizontal(|ui| {
-                if ui.button("💾 Save claw.project.ron").clicked() {
+                if ui.button("💾 Save splax.project.ron").clicked() {
                     if let Some(root) = host.project.vfs.project_root() {
                         let path = root.join(PROJECT_MANIFEST_FILENAME);
                         match host.project.manifest.save_ron(&path) {
@@ -307,7 +307,7 @@ pub fn draw_project_settings_modal(
                             }
                         }
                     } else {
-                        host.status_message = "Read-only .clawpak project cannot save manifest".into();
+                        host.status_message = "Read-only .splaxpak project cannot save manifest".into();
                     }
                 }
                 if ui.button("Close").clicked() {
@@ -363,7 +363,7 @@ pub fn apply_project_actions(
 
     if let Some(out_pak) = state.pending_pack_out.take() {
         if let Some(root) = host.project.vfs.project_root() {
-            match pack_directory_to_clawpak(root, &out_pak) {
+            match pack_directory_to_splaxpak(root, &out_pak) {
                 Ok(rep) => {
                     host.status_message = format!(
                         "Packed {} files ({} bytes) -> {}",
@@ -375,7 +375,7 @@ pub fn apply_project_actions(
                 }
             }
         } else {
-            host.status_message = "Cannot pack a read-only .clawpak project".into();
+            host.status_message = "Cannot pack a read-only .splaxpak project".into();
         }
     }
 

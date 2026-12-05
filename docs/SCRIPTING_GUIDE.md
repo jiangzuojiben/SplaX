@@ -1,0 +1,90 @@
+# SplaX Luau Scripting & SDK Guide
+
+SplaX separates all game-specific behavior into sandboxed **Luau** scripts (`res://scripts/**/*.luau`) executing over a strict deferred-command bridge (`engine-script`). Core engine systems never depend on scripts, and the exact same Luau modules run across **Desktop/Mobile (`mlua-native`)** and **WebGPU browsers (`web-luau-sidecar`)**.
+
+---
+
+## 1. Script Architecture & Lifecycles
+
+Scripts live under `scripts/` (accessed via `res://scripts/...`) and return a module table `M`:
+
+```lua
+--!strict
+local M = {}
+
+function M.on_ready(ctx)
+    ctx.log("Entity #" .. tostring(ctx.owner) .. " initialized")
+end
+
+function M.on_physics_tick(ctx, dt)
+    -- Fixed-timestep gameplay logic (60 Hz default)
+end
+
+function M.on_frame(ctx, dt)
+    -- Variable render-frame hook (visual polish / camera / HUD)
+end
+
+function M.on_trigger_enter(ctx, other_id, trigger_id) end
+function M.on_trigger_stay(ctx, other_id, trigger_id, dt) end
+function M.on_trigger_exit(ctx, other_id, trigger_id) end
+function M.on_ui_click(ctx, node_id) end
+function M.on_destroy(ctx) end
+
+return M
+```
+
+### Supported Script Roles
+1. **Entity Behaviors (`ScriptComp`)**: Attached to entities via `script_path` (e.g. `"behaviors/patrol"`) with typed `params` map.
+2. **Global Autoloads**: Configured in `splax.project.ron` under `autoloads`; persist across `ctx.scene.load(uri)` transitions while receiving `on_scene_changing` / `on_scene_loaded`.
+3. **Gameplay Abilities (`AbilityDef.script_module`)**: Coroutine-capable Luau modules with `ctx.commit_ability()` and async `ctx.task.*` (wait delay, montage event, wait gameplay event).
+4. **Gameplay Cue Handlers**: Registered cue modules reacting to `on_active` / `while_active` / `executed` / `removed` cues.
+5. **Editor Hooks (`scripts/editor/*.luau`)**: Studio-only authoring helpers executed in `EditorScriptHost` (e.g., [scene_doc_sync.luau](../scripts/editor/scene_doc_sync.luau) keeps `Asset Viewer` synced to the active `Labs` scene guide).
+
+---
+
+## 2. Luau SDK API Surface (`ctx.*`)
+
+The complete strict type definition file lives at [scripts/types/splax.d.luau](../scripts/types/splax.d.luau) and is automatically kept in sync with `engine_script::generate_luau_type_stubs()`.
+
+| Namespace | Key Capabilities |
+| :--- | :--- |
+| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, custom data, spatial queries (`raycast`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
+| `ctx.input` | Enhanced Input `action_state(name)`, `is_action_triggered(name)`, `action_axis2d(name)`, `add_context` / `remove_context`, `begin_rebind` / `save_overrides` / `reset_overrides`, `play_rumble`, plus raw key/mouse polling |
+| `ctx.gas` | `apply_effect`, `activate_ability`, `cancel_abilities_with_tags`, `get_attribute`, `has_tag`, `send_event`, `cue` |
+| `ctx.physics` | MLS-MPM radial/directional impulses (`apply_impulse`, `apply_fluid_impulse`) |
+| `ctx.anim` | `set_float`, `set_bool`, `set_trigger`, `play_montage`, `set_ik_target` |
+| `ctx.terrain` / `ctx.chem` / `ctx.destruct` | Terrain height sampling, craters, trails; 5-element chemistry injection (`fire`, `water`, `oil`, `frost`, `electricity`); voxel integrity queries & demolition blasts |
+| `ctx.vfx` / `ctx.wind` / `ctx.paint` | Spawn/stop VFX recipes, toggle ribbon trails, emit material contact events; wind global velocity/guiding/impulses; runtime splat decal stamping |
+| `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly; Level Sequencer `play`, `pause`, `stop`, `seek` |
+| `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
+| `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
+| `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |
+
+---
+
+## 3. Native `mlua` vs. WebGPU WASM Sidecar & Script-Free Builds
+
+| Target / Build Mode | Cargo Feature | Script Engine |
+| :--- | :--- | :--- |
+| Desktop Studio / Player / CLI | `engine-runtime` default (`scripting`, `mlua-native`) | Vendored C++20 Luau VM (`mlua 0.10`) with memory & instruction-count sandbox |
+| Android / iOS Mobile Player | `mlua-native` | Vendored C++20 Luau VM compiled via NDK / Xcode C++ |
+| WebGPU Browser Player (`wasm32`) | `web-luau-sidecar` | Browser `luau_vm.wasm` sidecar via `templates/web_shell/luau_bridge.js` JSON snapshot bridge |
+| Pure Script-Free Rust Runtime | `engine-runtime --no-default-features` | Zero `engine-script`, zero `mlua` in Cargo dependency graph (`crate::script_shim` null backend) |
+
+---
+
+## 4. LSP Setup & Verification Workflow
+
+```powershell
+# 1. Regenerate `.splax/types/splax.d.luau` and `.luaurc` for luau-lsp / VS Code
+splax script types
+
+# 2. Syntax-check all `.luau` scripts in a project
+splax script check
+
+# 3. Execute headless `*_test.luau` unit tests in the sandboxed VM
+splax script test
+
+# 4. Hot-reload scripts on a live Studio / Player instance
+splax --attach auto script reload
+```

@@ -3,7 +3,7 @@ name = "engine-cinematics"
 version.workspace = true
 edition.workspace = true
 authors.workspace = true
-description = "Headless Cinemachine-style Virtual Camera Stack & Multi-Track Nested Level Sequencer for CodeClaw"
+description = "Headless Cinemachine-style Virtual Camera Stack & Multi-Track Nested Level Sequencer for SplaX"
 
 [dependencies]
 engine-core.workspace = true

@@ -3,7 +3,7 @@ use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
     ColorManagementSettings, DebugView, DitherMode, FootprintShape, LightingSettings,
-    PostProcessSettings, RenderSettings, SortMode, StylizationPipelineMode,
+    PainterlySettings, PostProcessSettings, RenderSettings, SortMode, StylizationPipelineMode,
 };
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
@@ -97,7 +97,7 @@ impl CameraPatch {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettingsPatch {
-    /// Optional 1-click preset applied before individual overrides (`"stylized_pbr_pixel"`, `"hd2d_pbr"`, `"true_color_pbr"`).
+    /// Optional 1-click preset applied before individual overrides (`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`).
     pub style_preset: Option<String>,
     pub pipeline_mode: Option<StylizationPipelineMode>,
     pub pixel_scale: Option<u32>,
@@ -127,23 +127,31 @@ pub struct RenderSettingsPatch {
     pub post: Option<PostProcessSettings>,
     pub volume: Option<engine_core::render_settings::VolumeSettings>,
     pub volumetric_fog: Option<engine_core::render_settings::VolumetricFogSettings>,
+    #[serde(default)]
+    pub painterly: Option<PainterlySettings>,
+    #[serde(default)]
+    pub debug_config: Option<engine_core::render_settings::RenderDebugConfig>,
 }
 
 impl RenderSettingsPatch {
     pub fn apply_to(&self, s: &mut RenderSettings) -> DirtyFlags {
         let mut dirty = DirtyFlags::NONE;
         if let Some(ref preset) = self.style_preset {
-            match preset.as_str() {
-                "stylized_pbr_pixel" | "stylized" => {
+            match preset.trim().to_ascii_lowercase().as_str() {
+                "stylized_pbr_pixel" | "stylized" | "pixel" => {
                     s.apply_stylized_pbr_pixel_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
                 }
-                "hd2d_pbr" | "hd2d" => {
-                    s.apply_hd2d_pbr_preset();
+                "painterly" | "painterly_oil" | "oil" => {
+                    s.apply_painterly_oil_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
                 }
-                "true_color_pbr" | "true_color" => {
-                    s.apply_true_color_pbr_preset();
+                "painterly_impasto" | "impasto" => {
+                    s.apply_painterly_impasto_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
+                "painterly_watercolor" | "watercolor" => {
+                    s.apply_painterly_watercolor_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
                 }
                 _ => {}
@@ -236,6 +244,12 @@ impl RenderSettingsPatch {
         if let Some(ref v) = self.volumetric_fog {
             s.volumetric_fog = v.clone();
             dirty.insert(DirtyFlags::VOLUMES);
+        }
+        if let Some(ref v) = self.painterly {
+            s.painterly = v.clone();
+        }
+        if let Some(ref v) = self.debug_config {
+            s.debug_config = v.clone();
         }
         dirty
     }

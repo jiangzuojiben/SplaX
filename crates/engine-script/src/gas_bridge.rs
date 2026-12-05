@@ -28,63 +28,7 @@ use mlua::{Function, Lua, LuaSerdeExt, Result as LuaResult, Table, Value};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-/// Per-player read-only snapshot of Enhanced Input states pushed into `LuauRuntime` each tick.
-#[derive(Clone, Debug, Default)]
-pub struct PlayerInputSnapshot {
-    pub player_index: u8,
-    pub active_scheme: String,
-    pub active_contexts: Vec<engine_input::ActiveContextEntry>,
-    pub actions: BTreeMap<String, engine_input::ActionRuntimeState>,
-    pub prompts: HashMap<String, String>,
-}
-
-/// Complete tick snapshot of `EnhancedInputEngine` exposed to Luau `ctx.input.*`, `on_action`, and GAS.
-#[derive(Clone, Debug, Default)]
-pub struct EnhancedInputSnapshot {
-    pub players: Vec<PlayerInputSnapshot>,
-    pub frame_events: Vec<engine_input::ActionEvent>,
-    pub rebind_state: engine_input::RebindListenState,
-}
-
-impl EnhancedInputSnapshot {
-    pub fn from_engine(eng: &engine_input::EnhancedInputEngine) -> Self {
-        let players = eng
-            .players
-            .iter()
-            .map(|p| {
-                let mut prompts = HashMap::new();
-                for act in eng.asset.actions.keys() {
-                    prompts.insert(act.clone(), p.binding_display(&eng.asset, act));
-                }
-                PlayerInputSnapshot {
-                    player_index: p.player_index,
-                    active_scheme: p.active_scheme.clone(),
-                    active_contexts: p.active_contexts.clone(),
-                    actions: p.actions.clone(),
-                    prompts,
-                }
-            })
-            .collect();
-        Self {
-            players,
-            frame_events: eng.frame_events.clone(),
-            rebind_state: eng.rebind_state.clone(),
-        }
-    }
-
-    pub fn player(&self, idx: u8) -> Option<&PlayerInputSnapshot> {
-        self.players.get(idx as usize).or_else(|| self.players.first())
-    }
-
-    pub fn player_mut(&mut self, idx: u8) -> Option<&mut PlayerInputSnapshot> {
-        let len = self.players.len();
-        if len == 0 {
-            return None;
-        }
-        let i = (idx as usize).min(len - 1);
-        Some(&mut self.players[i])
-    }
-}
+pub use crate::snapshot::{EnhancedInputSnapshot, PlayerInputSnapshot};
 
 /// Per-step read/write bridge stored temporarily in `Lua::app_data` during Luau callbacks & coroutine resumes.
 /// Keeps `ctx` 100% safe across multi-frame `coroutine.yield()` boundaries with zero `unsafe` and zero dangling borrows.
@@ -115,6 +59,8 @@ pub struct FrameBridge {
     pub audio_bus_peaks_db: HashMap<String, f32>,
     pub pcg_seed: Option<u32>,
     pub volumes: Vec<(EntityId, Mat4, VolumeComp)>,
+    pub wind_field: Option<engine_wind::WindFieldComp>,
+    pub wind_motors: Vec<engine_wind::WindMotorInstance>,
     pub splines: HashMap<EntityId, (Mat4, engine_curve::SplineComp)>,
     pub sequencer_states: HashMap<EntityId, (bool, f32)>,
     pub keys_pressed: HashSet<String>,
@@ -129,7 +75,7 @@ pub struct FrameBridge {
     pub enhanced_input: EnhancedInputSnapshot,
     pub cvar_snapshot: HashMap<String, String>,
     pub profiler_stats: engine_debug::ProfilerStats,
-    pub active_profile_scopes: Vec<(String, std::time::Instant)>,
+    pub active_profile_scopes: Vec<(String, engine_core::time::Instant)>,
     pub camera_eye: [f32; 3],
     pub camera_target: [f32; 3],
     pub camera_fov_deg: f32,
@@ -183,6 +129,8 @@ impl FrameBridge {
         let mut ui_canvases = HashMap::new();
         let mut pcg_seed = None;
         let mut volumes = Vec::new();
+        let mut wind_field: Option<engine_wind::WindFieldComp> = None;
+        let mut wind_motors: Vec<engine_wind::WindMotorInstance> = Vec::new();
         let mut splines = HashMap::new();
         let mut sequencer_states = HashMap::new();
 
@@ -284,6 +232,22 @@ impl FrameBridge {
                         volumes.push((id, model, (*vc).clone()));
                     }
                 }
+                if wind_field.is_none() {
+                    if let Ok(wf) = world.ecs.get::<&engine_wind::WindFieldComp>(e) {
+                        if wf.enabled {
+                            wind_field = Some(wf.sanitized());
+                        }
+                    }
+                }
+                if let Ok(wm) = world.ecs.get::<&engine_wind::WindMotorComp>(e) {
+                    if wm.enabled {
+                        wind_motors.push(engine_wind::WindMotorInstance::from_component(
+                            &wm,
+                            model,
+                            glam::Vec3::ZERO,
+                        ));
+                    }
+                }
                 if let Ok(sp) = world.ecs.get::<&engine_curve::SplineComp>(e) {
                     splines.insert(id, (model, (*sp).clone()));
                 }
@@ -320,6 +284,8 @@ impl FrameBridge {
             audio_bus_peaks_db: HashMap::new(),
             pcg_seed,
             volumes,
+            wind_field,
+            wind_motors,
             splines,
             sequencer_states,
             keys_pressed: keys_pressed.clone(),
@@ -877,6 +843,73 @@ pub fn build_script_context(
                             ramp_id: ramp,
                             duration: dur,
                         });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    world_api.set(
+        "set_emissive",
+        lua.create_function(
+            |lua, (eid, intensity, color_val): (u64, Option<f32>, Option<Value>)| {
+                let norm_color = match color_val {
+                    Some(Value::Nil) | None => None,
+                    Some(v) => {
+                        let raw = parse_vec3(&v)?;
+                        let peak = raw[0].max(raw[1]).max(raw[2]);
+                        let scale = if peak > 1.5 { 1.0 / 255.0 } else { 1.0 };
+                        Some([
+                            (raw[0] * scale).max(0.0),
+                            (raw[1] * scale).max(0.0),
+                            (raw[2] * scale).max(0.0),
+                        ])
+                    }
+                };
+                let clean_i = intensity.map(|v| finite_f32(v, 0.0).max(0.0));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut()
+                        .commands
+                        .push(ScriptCommand::SetMaterialEmissive {
+                            entity: EntityId(eid),
+                            intensity: clean_i,
+                            color: norm_color,
+                        });
+                }
+                Ok(())
+            },
+        )?,
+    )?;
+    world_api.set(
+        "set_light",
+        lua.create_function(
+            |lua,
+             (eid, intensity, color_val, enabled): (
+                u64,
+                Option<f32>,
+                Option<Value>,
+                Option<bool>,
+            )| {
+                let norm_color = match color_val {
+                    Some(Value::Nil) | None => None,
+                    Some(v) => {
+                        let raw = parse_vec3(&v)?;
+                        let peak = raw[0].max(raw[1]).max(raw[2]);
+                        let scale = if peak > 1.5 { 1.0 / 255.0 } else { 1.0 };
+                        Some([
+                            (raw[0] * scale).clamp(0.0, 1.0),
+                            (raw[1] * scale).clamp(0.0, 1.0),
+                            (raw[2] * scale).clamp(0.0, 1.0),
+                        ])
+                    }
+                };
+                let clean_i = intensity.map(|v| finite_f32(v, 0.0).max(0.0));
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::SetLight {
+                        entity: EntityId(eid),
+                        intensity: clean_i,
+                        color: norm_color,
+                        enabled,
+                    });
                 }
                 Ok(())
             },

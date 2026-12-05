@@ -128,7 +128,7 @@ pub fn resolve_world_surface_material(
 }
 
 impl EngineHost {
-    /// Load `.contacts.ron` and preload `.vfx.ron` recipes declared in `claw.project.ron`.
+    /// Load `.contacts.ron` and preload `.vfx.ron` recipes declared in `splax.project.ron`.
     pub fn load_project_vfx_assets(&mut self) {
         self.vfx.max_particles = self.project.manifest.vfx.max_particles.clamp(256, 32_768) as usize;
         self.vfx.max_contact_marks =
@@ -301,8 +301,8 @@ impl EngineHost {
         Some(plan)
     }
 
-    pub fn apply_script_vfx_actions(&mut self, actions: &[engine_script::ScriptVfxAction]) {
-        use engine_script::ScriptVfxAction;
+    pub fn apply_script_vfx_actions(&mut self, actions: &[crate::script_shim::ScriptVfxAction]) {
+        use crate::script_shim::ScriptVfxAction;
         for act in actions {
             match act {
                 ScriptVfxAction::Spawn {
@@ -343,6 +343,36 @@ impl EngineHost {
         }
     }
 
+    /// Real-time frame stage (`Animation -> Sequencer/CameraBrain -> VfxRuntime -> Physics -> Render`)
+    /// executed by `EngineSchedule::run_gpu_frame_stages` so Studio & Player advance VFX particles,
+    /// lightning bolts, micro-debris, and Level Sequencers identically to headless `flush_pending_gpu_state`!
+    pub(crate) fn run_cinematics_and_vfx_stage(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+    ) {
+        if !self.mode.is_playing() {
+            self.pending_vfx_ticks = 0;
+            return;
+        }
+        let ticks = self.pending_vfx_ticks;
+        self.pending_vfx_ticks = 0;
+        let dt = self.pending_sim_dt;
+        if ticks > 0 {
+            for _ in 0..ticks {
+                self.step_sequencers_and_camera_brain(device, queue, dt);
+                self.step_vfx_and_upload_overlay(device, queue, dt);
+            }
+        } else if !self.vfx.instances.is_empty()
+            || self.vfx.particle_count() > 0
+            || self.vfx.lightning_bolt_count() > 0
+            || self.vfx.contact_mark_count() > 0
+        {
+            // Keep live overlay synced even on paused/render-only frames after RPC spawns
+            self.upload_unified_play_overlay(device, queue);
+        }
+    }
+
     /// Step all `VfxEmitterComp`s, `RibbonTrailComp`s (using post-animation `GlobalTransform`),
     /// and `VfxSimulator`, then upload the combined overlay into `GpuSplatPool`.
     pub fn step_vfx_and_upload_overlay(
@@ -352,6 +382,7 @@ impl EngineHost {
         dt: f32,
     ) {
         let sim_time = self.clock.sim_time as f32;
+        self.step_living_fx_runtime(dt);
 
         // 1. Sync entity-attached VfxEmitterComp & record RibbonTrailComp world samples
         if let Some(pw) = self.play_world.take() {
@@ -413,18 +444,32 @@ impl EngineHost {
                 }
             }
 
-            // 2. Step VfxSimulator with deterministic world SDF collision probe
+            // 2. Step VfxSimulator with deterministic world SDF collision probe + Unified 3D Wind Field!
             let world_ref = &pw;
-            self.vfx.step(dt, |p| {
-                let res = eval_world_sdf(world_ref, p);
-                if res.distance < 0.25 {
-                    let n = Vec3::from(res.normal).normalize_or_zero();
-                    let n = if n.length_squared() > 1e-5 { n } else { Vec3::Y };
-                    Some((res.distance, n))
-                } else {
-                    None
-                }
-            });
+            let wind_drag = if self.wind_state.config.enabled {
+                self.wind_state.config.vfx_drag_strength
+            } else {
+                0.0
+            };
+            let wind_ref = &self.wind_state;
+            self.vfx.step_with_wind(
+                dt,
+                |p| {
+                    let res = eval_world_sdf(world_ref, p);
+                    if res.distance < 0.25 {
+                        let n = Vec3::from(res.normal).normalize_or_zero();
+                        let n = if n.length_squared() > 1e-5 { n } else { Vec3::Y };
+                        Some((res.distance, n))
+                    } else {
+                        None
+                    }
+                },
+                |p| {
+                    let s = wind_ref.sample_world(p);
+                    (s.vel_vec3(), s.turbulence)
+                },
+                wind_drag,
+            );
 
             self.play_world = Some(pw);
         }
@@ -496,13 +541,15 @@ impl EngineHost {
             }
         }
 
-        // Append VFX particles, Ribbon Trails, and Tier-2 Transient Contact Marks
+        // Append VFX particles, Ribbon Trails, Tier-2 Transient Contact Marks & Stylized Wind Streaks
         let vfx_inst_base = base_i + overlay_instances.len() as u32;
-        let vfx_out = self.vfx.build_overlay_splats(
+        let vfx_out = self.vfx.build_overlay_splats_with_wind(
             active_pal.as_ref(),
             base_m,
             vfx_inst_base,
             &ribbon_refs,
+            &self.wind_streaks.lines,
+            self.wind_state.config.streak_color,
             sim_time,
         );
         overlay_world_cpu.extend_from_slice(&vfx_out.splats);

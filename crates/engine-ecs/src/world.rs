@@ -1029,4 +1029,369 @@ mod tests {
         hooks.emit(&EngineLifecycleEvent::EnterPlay);
         assert_eq!(hits.load(Ordering::Relaxed), 1);
     }
+
+    #[test]
+    fn cyclic_parent_chain_is_safe_and_patch_rejects_cycles() {
+        let reg = Arc::new(ComponentRegistry::with_core_components());
+        let mut world = GameWorld::with_registry(SceneMeta::default(), reg);
+
+        // Spawn a 3-node cycle (1 -> 2 -> 3 -> 1) and a self-parent (4 -> 4) via spawn_batch
+        world.spawn_batch(vec![
+            EntityBlueprint {
+                id: Some(EntityId(1)),
+                name: "CycleA".into(),
+                parent: Some(EntityId(3)),
+                transform: Transform {
+                    pos: [1.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            EntityBlueprint {
+                id: Some(EntityId(2)),
+                name: "CycleB".into(),
+                parent: Some(EntityId(1)),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            EntityBlueprint {
+                id: Some(EntityId(3)),
+                name: "CycleC".into(),
+                parent: Some(EntityId(2)),
+                transform: Transform {
+                    pos: [0.0, 0.0, 1.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            EntityBlueprint {
+                id: Some(EntityId(4)),
+                name: "SelfCycle".into(),
+                parent: Some(EntityId(4)),
+                transform: Transform {
+                    pos: [2.0, 3.0, 4.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        ]);
+
+        // rebuild_children_and_transforms must terminate cleanly with finite GlobalTransforms
+        for id in [EntityId(1), EntityId(2), EntityId(3), EntityId(4)] {
+            let gt = world.get_comp::<GlobalTransform>(id).unwrap().0;
+            assert!(gt.is_finite(), "Entity #{} GlobalTransform must be finite", id.0);
+        }
+        // Self-parent is ignored in parent_map so SelfCycle preserves its own local transform
+        let self_pos = world
+            .get_comp::<GlobalTransform>(EntityId(4))
+            .unwrap()
+            .0
+            .w_axis
+            .truncate();
+        assert!((self_pos - glam::Vec3::new(2.0, 3.0, 4.0)).length() < 1e-4);
+
+        // Acyclic chain: patch_entity must reject self-cycle and descendant-cycle
+        let root = world.spawn_blueprint(EntityBlueprint {
+            name: "Root".into(),
+            ..Default::default()
+        });
+        let child = world.spawn_blueprint(EntityBlueprint {
+            name: "Child".into(),
+            parent: Some(root),
+            ..Default::default()
+        });
+        let grand = world.spawn_blueprint(EntityBlueprint {
+            name: "Grand".into(),
+            parent: Some(child),
+            ..Default::default()
+        });
+
+        assert!(
+            world
+                .patch_entity(
+                    root,
+                    EntityPatch {
+                        parent: Some(Some(root)),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+            "self-parenting must be rejected"
+        );
+        assert!(
+            world
+                .patch_entity(
+                    root,
+                    EntityPatch {
+                        parent: Some(Some(grand)),
+                        ..Default::default()
+                    },
+                )
+                .is_err(),
+            "parenting root under descendant must be rejected"
+        );
+    }
+
+    #[test]
+    fn deep_effective_active_cascade_and_reactivation() {
+        let reg = Arc::new(ComponentRegistry::with_core_components());
+        let mut world = GameWorld::with_registry(SceneMeta::default(), reg);
+
+        let l0 = world.spawn_blueprint(EntityBlueprint {
+            name: "L0".into(),
+            active: true,
+            ..Default::default()
+        });
+        let l1 = world.spawn_blueprint(EntityBlueprint {
+            name: "L1".into(),
+            active: true,
+            parent: Some(l0),
+            ..Default::default()
+        });
+        let l2 = world.spawn_blueprint(EntityBlueprint {
+            name: "L2".into(),
+            active: false,
+            parent: Some(l1),
+            ..Default::default()
+        });
+        let l3 = world.spawn_blueprint(EntityBlueprint {
+            name: "L3".into(),
+            active: true,
+            parent: Some(l2),
+            ..Default::default()
+        });
+        let l4 = world.spawn_blueprint(EntityBlueprint {
+            name: "L4".into(),
+            active: true,
+            parent: Some(l3),
+            ..Default::default()
+        });
+
+        assert!(world.is_effective_active(l0));
+        assert!(world.is_effective_active(l1));
+        assert!(!world.is_effective_active(l2));
+        assert!(!world.is_effective_active(l3));
+        assert!(!world.is_effective_active(l4));
+        assert!(world.is_self_active(l4));
+
+        // Re-activating L2 cascades EffectiveActive = true down to L3 & L4
+        world
+            .patch_entity(
+                l2,
+                EntityPatch {
+                    active: Some(true),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert!(world.is_effective_active(l2));
+        assert!(world.is_effective_active(l3));
+        assert!(world.is_effective_active(l4));
+    }
+
+    #[test]
+    fn entity_patch_partial_set_remove_resources_and_hook_registry() {
+        let reg = Arc::new(ComponentRegistry::with_core_components());
+        let mut world = GameWorld::with_registry(SceneMeta::default(), reg);
+
+        assert!(EntityPatch::default().is_empty());
+
+        let id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Actor".into(),
+                tags: vec!["initial".into()],
+                ..Default::default()
+            }
+            .with_comp("camera", &CameraComp::default())
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    layer_bits: 0x2,
+                    mask_bits: 0xFF,
+                    solid: true,
+                    trigger_only: false,
+                    affects_nav: true,
+                },
+            ),
+        );
+
+        let mut cd = CustomDataComp::default();
+        cd.values
+            .insert("quest_stage".into(), serde_json::json!(3));
+        let patch = EntityPatch {
+            name: Some("RenamedActor".into()),
+            tags: Some(vec!["updated".into()]),
+            transform: Some(Transform {
+                pos: [3.0, 1.0, -2.0],
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+        .with_set("custom_data", &cd)
+        .with_remove("camera");
+
+        assert!(!patch.is_empty());
+        assert!(patch.has_component_key("custom_data"));
+        assert!(patch.has_component_key("camera"));
+        assert_eq!(patch.get_set_comp::<CustomDataComp>("custom_data"), Some(cd.clone()));
+        assert!(matches!(patch.get_patch::<CameraComp>("camera"), Some(None)));
+
+        let before = world.patch_entity(id, patch).unwrap();
+        assert_eq!(before.name, "Actor");
+        assert!(world.get_comp::<CameraComp>(id).is_none());
+        assert_eq!(*world.get_comp::<CustomDataComp>(id).unwrap(), cd);
+        // Untouched component remains intact
+        assert_eq!(world.get_comp::<ColliderLayerComp>(id).unwrap().layer_bits, 0x2);
+
+        // Unknown component key returns Err
+        assert!(
+            world
+                .patch_entity(
+                    id,
+                    EntityPatch::default().with_set("nonexistent_comp", &serde_json::json!({})),
+                )
+                .is_err()
+        );
+
+        // Resources insert/get/get_mut/contains/remove lifecycle
+        let mut res = Resources::new();
+        assert!(res.is_empty());
+        assert_eq!(res.insert(10u32), None);
+        assert!(res.contains::<u32>());
+        assert_eq!(res.len(), 1);
+        *res.get_mut::<u32>().unwrap() = 25;
+        assert_eq!(res.get::<u32>(), Some(&25));
+        assert_eq!(res.insert(99u32), Some(25));
+        assert_eq!(res.remove::<u32>(), Some(99));
+        assert!(!res.contains::<u32>());
+        assert!(res.is_empty());
+
+        // EngineHookRegistry multi-subscriber dispatch
+        let mut hooks = EngineHookRegistry::new();
+        let count_a = Arc::new(AtomicUsize::new(0));
+        let count_b = Arc::new(AtomicUsize::new(0));
+        let a_cl = Arc::clone(&count_a);
+        let b_cl = Arc::clone(&count_b);
+        hooks.subscribe(
+            "sub_a",
+            Arc::new(move |ev| {
+                if matches!(ev, EngineLifecycleEvent::SceneLoaded { .. }) {
+                    a_cl.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        hooks.subscribe(
+            "sub_b",
+            Arc::new(move |ev| {
+                if matches!(ev, EngineLifecycleEvent::CustomTopic { .. }) {
+                    b_cl.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+        );
+        assert_eq!(hooks.hook_count(), 2);
+        hooks.emit(&EngineLifecycleEvent::SceneLoaded {
+            name: "infra_lab".into(),
+        });
+        hooks.emit(&EngineLifecycleEvent::CustomTopic {
+            topic: "ping".into(),
+            payload_json: "{}".into(),
+        });
+        assert_eq!(count_a.load(Ordering::Relaxed), 1);
+        assert_eq!(count_b.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn extensibility_components_and_render_settings_ron_json_roundtrip() {
+        let mut custom = CustomDataComp::default();
+        custom.values.insert("hp_bonus".into(), serde_json::json!(25));
+        custom
+            .values
+            .insert("faction".into(), serde_json::json!("vanguard"));
+
+        let mut prefab = PrefabRefComp {
+            source_uri: "res://prefabs/guard.prefab.ron".into(),
+            overrides: BTreeMap::new(),
+        };
+        prefab
+            .overrides
+            .insert("name".into(), serde_json::json!("Captain"));
+
+        let layer = ColliderLayerComp {
+            layer_bits: 0x0000_0008,
+            mask_bits: 0x0000_00FF,
+            solid: false,
+            trigger_only: true,
+            affects_nav: false,
+        };
+
+        // Standalone RON & JSON roundtrip
+        let custom_json = serde_json::to_string(&custom).unwrap();
+        assert_eq!(serde_json::from_str::<CustomDataComp>(&custom_json).unwrap(), custom);
+        let custom_ron = ron::ser::to_string_pretty(&custom, Default::default()).unwrap();
+        assert_eq!(ron::from_str::<CustomDataComp>(&custom_ron).unwrap(), custom);
+
+        let prefab_json = serde_json::to_string(&prefab).unwrap();
+        assert_eq!(serde_json::from_str::<PrefabRefComp>(&prefab_json).unwrap(), prefab);
+        let prefab_ron = ron::ser::to_string_pretty(&prefab, Default::default()).unwrap();
+        assert_eq!(ron::from_str::<PrefabRefComp>(&prefab_ron).unwrap(), prefab);
+
+        let layer_json = serde_json::to_string(&layer).unwrap();
+        assert_eq!(serde_json::from_str::<ColliderLayerComp>(&layer_json).unwrap(), layer);
+        let layer_ron = ron::ser::to_string_pretty(&layer, Default::default()).unwrap();
+        assert_eq!(ron::from_str::<ColliderLayerComp>(&layer_ron).unwrap(), layer);
+
+        // Embedded inside EntityBlueprint & GameWorld export
+        let reg = Arc::new(ComponentRegistry::with_core_components());
+        let mut world = GameWorld::with_registry(SceneMeta::default(), reg);
+        let id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ExtEntity".into(),
+                ..Default::default()
+            }
+            .with_comp("custom_data", &custom)
+            .with_comp("prefab_ref", &prefab)
+            .with_comp("collider_layer", &layer),
+        );
+        let exported = world.export_blueprint(id).unwrap();
+        let bp_ron = ron::ser::to_string_pretty(&exported, Default::default()).unwrap();
+        let bp_back: EntityBlueprint = ron::from_str(&bp_ron).unwrap();
+        assert_eq!(bp_back.get_comp::<CustomDataComp>("custom_data"), Some(custom));
+        assert_eq!(bp_back.get_comp::<PrefabRefComp>("prefab_ref"), Some(prefab));
+        assert_eq!(bp_back.get_comp::<ColliderLayerComp>("collider_layer"), Some(layer));
+
+        // RenderSettings RON & JSON roundtrip across all 4 style presets
+        let mut presets = [
+            engine_core::render_settings::RenderSettings::default(),
+            engine_core::render_settings::RenderSettings::default(),
+            engine_core::render_settings::RenderSettings::default(),
+            engine_core::render_settings::RenderSettings::default(),
+        ];
+        presets[0].apply_stylized_pbr_pixel_preset();
+        presets[1].apply_painterly_oil_preset();
+        presets[2].apply_painterly_impasto_preset();
+        presets[3].apply_painterly_watercolor_preset();
+        for rs in &presets {
+            let j = serde_json::to_string(rs).unwrap();
+            let j_back: engine_core::render_settings::RenderSettings =
+                serde_json::from_str(&j).unwrap();
+            assert_eq!(j_back.pipeline_mode, rs.pipeline_mode);
+            assert_eq!(j_back.pixel_scale, rs.pixel_scale);
+            assert_eq!(j_back.dither_mode, rs.dither_mode);
+            assert_eq!(j_back.color, rs.color);
+            assert_eq!(j_back.post, rs.post);
+            assert_eq!(j_back.painterly, rs.painterly);
+
+            let r = ron::ser::to_string_pretty(rs, Default::default()).unwrap();
+            let r_back: engine_core::render_settings::RenderSettings =
+                ron::from_str(&r).unwrap();
+            assert_eq!(r_back.pipeline_mode, rs.pipeline_mode);
+            assert_eq!(r_back.pixel_scale, rs.pixel_scale);
+            assert_eq!(r_back.lighting, rs.lighting);
+            assert_eq!(r_back.volume, rs.volume);
+            assert_eq!(r_back.painterly, rs.painterly);
+        }
+    }
 }

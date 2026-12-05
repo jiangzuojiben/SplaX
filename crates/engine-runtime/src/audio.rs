@@ -9,7 +9,7 @@ use engine_ecs::world::GameWorld;
 use engine_gameplay::GameplayCollisionWorld;
 use engine_gas::GameplayCueEvent;
 use engine_scene::collision::build_gameplay_collision_world;
-use engine_script::{LuauRuntime, ScriptAudioAction};
+use crate::script_shim::{LuauRuntime, ScriptAudioAction};
 use engine_terrain::TerrainComp;
 use engine_vfs::{AudioCueRoute, ProjectAudioConfig};
 use glam::{Mat4, Vec3};

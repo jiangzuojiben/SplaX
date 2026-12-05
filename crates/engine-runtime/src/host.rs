@@ -58,6 +58,8 @@ use engine_gpu::terrain_trails::{
     GpuTerrainTrails, MAX_GPU_TRAIL_TERRAINS, TrailContactGpu, TrailSplatMetaGpu,
     TrailTerrainTransformGpu,
 };
+use engine_gpu::wind_field::{GpuWindField, WindMotorGpu, WindObstacleGpu};
+use engine_gpu::wind_foliage::GpuWindFoliage;
 use engine_pcg::PcgWorldComp;
 use engine_physics_mpm::builder::{SdfColliderGpu, extract_mpm_terrain_field};
 use engine_physics_mpm::solver::MpmSolver;
@@ -78,7 +80,7 @@ use engine_scene::scene_doc::{
 use engine_scene::spatial::{
     RaycastHit, query_splats_aabb_instanced, raycast_world_with_assets,
 };
-use engine_script::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
+use crate::script_shim::{LuauRuntime, ScriptLogLevel, ScriptStepOutput};
 use engine_splat::paint::{
     BuiltInStamp, MAX_PAINT_PALETTE, PaintBlendMode, PaintDab, PaintOp, PaintStrokeStyle,
     SplatPaintLayerComp, apply_single_dab_incremental_with_offset,
@@ -119,7 +121,7 @@ impl EngineMode {
     }
 }
 
-/// Core runtime host shared identically by `claw-studio` (Editor), `claw-player` (Standalone),
+/// Core runtime host shared identically by `splax-studio` (Editor), `splax-player` (Standalone),
 /// and headless integration tests. Zero dependency on `winit` or `egui`.
 pub struct EngineHost {
     pub project: ProjectContext,
@@ -143,6 +145,17 @@ pub struct EngineHost {
     /// Dedicated GPU `ChemistrySurface` Compute Pass (`burn`/`char_ash`/`frost`/`charge`)
     /// sampling `Rgba32Float` chemistry field texture (3/8 storage buffers, 0 impact on project_splats/mpm!).
     pub chemistry_surface: GpuChemistrySurface,
+    /// Unified CPU 3D Wind Field mirror & sampler (God of War Motors + Ghost of Tsushima Gusts/Guiding + BotW Updrafts).
+    pub wind_state: engine_wind::WindFieldState,
+    /// Stylized Ghost-of-Tsushima wind-streak streamline tracker rendered via VFX overlay.
+    pub wind_streaks: engine_wind::WindStreakTracker,
+    /// Real-time GPU 3D Eulerian Wind Field solver (`32x16x32` `Rgba16Float` ping-pong volume, 2/8 storage buffers).
+    pub gpu_wind: GpuWindField,
+    /// Dedicated GPU God-of-War Spring-Damper foliage sway pre-pass (`5/8` storage buffers, 0 impact on project_splats!).
+    pub gpu_wind_foliage: GpuWindFoliage,
+    pub(crate) cached_wind_motors_gpu: Vec<WindMotorGpu>,
+    pub(crate) cached_wind_obstacles_gpu: Vec<WindObstacleGpu>,
+    pub(crate) prev_wind_motor_pos: HashMap<EntityId, Vec3>,
     pub mpm: MpmSolver,
     pub mpm_meta: Option<MpmSceneMeta>,
     pub renderer: SplatRenderer,
@@ -155,6 +168,10 @@ pub struct EngineHost {
     pub input: InputState,
     /// Unreal/Unity-inspired Enhanced Input engine (IMCs, Modifiers, Triggers, XInput Gamepads, Rebinding, Replay).
     pub enhanced_input: engine_input::EnhancedInputEngine,
+    /// Portable multi-touch & virtual twin-stick controller (Web Mobile / Android / iOS).
+    pub touch_input: engine_input::TouchInputState,
+    /// Active platform metrics (display scale, safe-area insets, GPU quality tier).
+    pub platform_metrics: engine_core::platform::PlatformMetrics,
     /// Typed Console Variables (`r.*`, `log.*`, `debug.*`, `time.scale`, `sim.*`) with shipping cheat gate.
     pub debug_cvars: engine_debug::CVarRegistry,
     /// Immediate & TTL 3D Debug Draw queue (rendered inside Studio viewport per 2B).
@@ -164,6 +181,8 @@ pub struct EngineHost {
     /// Data-driven `.vfx.ron` particle simulator, Dual-Track Ribbon Trails & `.contacts.ron` matrix.
     pub vfx: engine_vfx::VfxSimulator,
     pub vfx_stats: crate::vfx_bridge::VfxDispatchStats,
+    /// Live Destruction & Elemental Chemistry transient lights, Smolder smoke/steam volumes, and ground impacts.
+    pub living_fx: crate::living_fx_bridge::LivingFxRuntime,
     /// Cinemachine-style Virtual Camera Stack Brain runtime.
     pub camera_brain: engine_cinematics::CameraBrainRuntime,
     /// Recorded Level Sequencer impulse events (for manifest & inspection).
@@ -171,6 +190,8 @@ pub struct EngineHost {
     /// Transient Edit-mode Sequencer scrub preview camera & render settings (never mutates Edit world/Undo).
     pub edit_seq_preview_camera: Option<OrbitCamera>,
     pub edit_seq_preview_settings: Option<RenderSettings>,
+    /// Live async & deterministic clip screen recorder state (`splax render record`).
+    pub screen_recorder: crate::recorder::ScreenRecorder,
     pub frame_counter: u64,
     next_rpc_corr_id: u64,
     /// Explicit 8-stage frame & reconciliation scheduler.
@@ -198,9 +219,10 @@ pub struct EngineHost {
     pending_sim_ticks: u32,
     pending_script_ticks: u32,
     pending_anim_ticks: u32,
+    pub(crate) pending_vfx_ticks: u32,
     pending_anim_init_pose: bool,
     pub(crate) pending_mpm_rest_instance_restore: bool,
-    pending_sim_dt: f32,
+    pub(crate) pending_sim_dt: f32,
     pub(crate) play_world_visuals_dirty: bool,
     play_world_structure_dirty: bool,
     pub(crate) edit_anim_preview_active: bool,
@@ -220,7 +242,7 @@ pub struct EngineHost {
     char_move_holds: HashMap<EntityId, CharMoveHold>,
     /// Current logical scene URI (e.g. `"res://scenes/main.ron"`), exposed to Luau `ctx.scene.current()`.
     pub current_scene_uri: String,
-    /// UI button node IDs clicked since the previous script tick (mouse or `claw ui click`).
+    /// UI button node IDs clicked since the previous script tick (mouse or `splax ui click`).
     pub pending_clicked_ui_nodes: Vec<String>,
     /// Active camera shake `(amplitude, remaining_sec, total_duration_sec, frequency_hz)`.
     camera_shake: Option<(f32, f32, f32, f32)>,
@@ -230,6 +252,8 @@ pub struct EngineHost {
     saved_edit_settings: Option<RenderSettings>,
     saved_edit_camera: Option<OrbitCamera>,
     last_viewport_size: (u32, u32),
+    /// Last loaded FFT Convolution Bloom kernel URI/path synced into `self.renderer`.
+    loaded_bloom_kernel_uri: String,
 }
 
 fn load_project_input_engine(project: &ProjectContext) -> engine_input::EnhancedInputEngine {
@@ -285,27 +309,7 @@ fn load_project_input_engine(project: &ProjectContext) -> engine_input::Enhanced
 }
 
 fn parse_debug_view_token(s: &str) -> Option<engine_core::render_settings::DebugView> {
-    use engine_core::render_settings::DebugView;
-    Some(match s.trim().to_ascii_lowercase().as_str() {
-        "final" => DebugView::Final,
-        "raw" | "raw_splats" => DebugView::RawSplats,
-        "normals" => DebugView::Normals,
-        "depth" => DebugView::Depth,
-        "kind" | "kind_id" => DebugView::KindId,
-        "mpm_vel" | "mpm_velocity" => DebugView::MpmVelocity,
-        "mpm_stress" => DebugView::MpmStress,
-        "shadows" => DebugView::Shadows,
-        "ao" => DebugView::Ao,
-        "gi" | "indirect_gi" => DebugView::IndirectGi,
-        "reflections" => DebugView::Reflections,
-        "volume_segments" => DebugView::VolumeSegments,
-        "volume_shadows" => DebugView::VolumeShadows,
-        "volume_groups" => DebugView::VolumeAdaptiveGroups,
-        "volume_density" => DebugView::VolumeDensity,
-        "vol_splat_transmittance" => DebugView::VolSplatTransmittance,
-        "vol_splat_overdraw" => DebugView::VolSplatOverdraw,
-        _ => return None,
-    })
+    engine_core::render_settings::DebugView::from_name(s)
 }
 
 fn load_project_debug_cvars(project: &ProjectContext) -> engine_debug::CVarRegistry {
@@ -351,7 +355,7 @@ impl EngineHost {
         )
     }
 
-    /// Construct an `EngineHost` bound to an explicit `ProjectContext` (Dev `DirVfs` or Shipping `ClawPakVfs`).
+    /// Construct an `EngineHost` bound to an explicit `ProjectContext` (Dev `DirVfs` or Shipping `SplaxPakVfs`).
     pub fn new_with_project(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -463,6 +467,8 @@ impl EngineHost {
         let skinner = GpuSplatSkinner::new(device);
         let terrain_trails = GpuTerrainTrails::new(device);
         let chemistry_surface = GpuChemistrySurface::new(device);
+        let gpu_wind = GpuWindField::new(device);
+        let gpu_wind_foliage = GpuWindFoliage::new(device);
         let mpm = MpmSolver::new(device);
         let vw = width.max(64);
         let vh = height.max(64);
@@ -500,10 +506,34 @@ impl EngineHost {
             scripts.register_cue_handler_module(cue_mod);
         }
         let current_scene_uri = initial_scene
-            .map(|p| p.to_string_lossy().into_owned())
+            .map(|p| {
+                if let Some(root) = project.vfs.project_root() {
+                    if let Ok(stripped) = p.strip_prefix(root) {
+                        let joined = stripped
+                            .components()
+                            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                            .collect::<Vec<_>>()
+                            .join("/");
+                        return format!("res://{joined}");
+                    }
+                    if let (Ok(c_root), Ok(c_path)) =
+                        (std::fs::canonicalize(root), std::fs::canonicalize(p))
+                    {
+                        if let Ok(stripped) = c_path.strip_prefix(&c_root) {
+                            let joined = stripped
+                                .components()
+                                .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                                .collect::<Vec<_>>()
+                                .join("/");
+                            return format!("res://{joined}");
+                        }
+                    }
+                }
+                p.to_string_lossy().replace('\\', "/")
+            })
             .unwrap_or_else(|| project.manifest.startup_scene.clone());
 
-        let driver_mode = match std::env::var("CODECLAW_AUDIO_DRIVER")
+        let driver_mode = match std::env::var("SPLAX_AUDIO_DRIVER")
             .unwrap_or_default()
             .to_ascii_lowercase()
             .as_str()
@@ -539,6 +569,13 @@ impl EngineHost {
             skinner,
             terrain_trails,
             chemistry_surface,
+            wind_state: engine_wind::WindFieldState::new(),
+            wind_streaks: engine_wind::WindStreakTracker::new(),
+            gpu_wind,
+            gpu_wind_foliage,
+            cached_wind_motors_gpu: Vec::new(),
+            cached_wind_obstacles_gpu: Vec::new(),
+            prev_wind_motor_pos: HashMap::new(),
             mpm,
             mpm_meta: None,
             renderer,
@@ -547,15 +584,19 @@ impl EngineHost {
             audio,
             input: InputState::new(),
             enhanced_input,
+            touch_input: engine_input::TouchInputState::default(),
+            platform_metrics: engine_core::platform::PlatformMetrics::default(),
             debug_cvars,
             debug_draw: engine_debug::DebugDrawQueue::default(),
             profiler: engine_debug::FrameProfiler::default(),
             vfx: engine_vfx::VfxSimulator::default(),
             vfx_stats: crate::vfx_bridge::VfxDispatchStats::default(),
+            living_fx: crate::living_fx_bridge::LivingFxRuntime::default(),
             camera_brain: engine_cinematics::CameraBrainRuntime::default(),
             cinematics_events: Vec::new(),
             edit_seq_preview_camera: None,
             edit_seq_preview_settings: None,
+            screen_recorder: crate::recorder::ScreenRecorder::default(),
             frame_counter: 0,
             next_rpc_corr_id: 1,
             schedule: EngineSchedule::new(),
@@ -575,6 +616,7 @@ impl EngineHost {
             pending_sim_ticks: 0,
             pending_script_ticks: 0,
             pending_anim_ticks: 0,
+            pending_vfx_ticks: 0,
             pending_anim_init_pose: false,
             pending_mpm_rest_instance_restore: false,
             pending_sim_dt: 1.0 / 60.0,
@@ -594,6 +636,7 @@ impl EngineHost {
             saved_edit_settings: None,
             saved_edit_camera: None,
             last_viewport_size: (vw, vh),
+            loaded_bloom_kernel_uri: String::new(),
         };
         host.load_project_vfx_assets();
         // Execute initial sync stages ONCE — zero double-baking!
@@ -601,8 +644,38 @@ impl EngineHost {
         host
     }
 
+    /// Update live platform metrics (scale factor, mobile notch safe area, quality tier).
+    pub fn set_platform_metrics(&mut self, metrics: engine_core::platform::PlatformMetrics) {
+        self.platform_metrics = metrics;
+    }
+
+    /// Unlock/resume hardware audio playback (required after browser autoplay user gesture or mobile resume).
+    pub fn resume_audio(&mut self) {
+        if let Err(err) = self.audio.resume_hardware() {
+            log::debug!("Audio resume deferred: {err}");
+        }
+    }
+
+    /// Feed a normalized touch event (`[0..1, 0..1]`) into the virtual stick / look controller.
+    pub fn on_touch(
+        &mut self,
+        id: u64,
+        phase: engine_input::TouchPhase,
+        x_norm: f32,
+        y_norm: f32,
+    ) {
+        self.touch_input.on_touch(id, phase, x_norm, y_norm);
+        self.touch_input.apply_to_raw_state(&mut self.enhanced_input.raw);
+    }
+
+    /// Press or release a virtual HUD gamepad button (Web Mobile / Android / iOS overlays).
+    pub fn set_virtual_button(&mut self, button: engine_input::GamepadButton, pressed: bool) {
+        self.touch_input.set_virtual_button(button, pressed);
+        self.touch_input.apply_to_raw_state(&mut self.enhanced_input.raw);
+    }
+
     /// Install an optional sample preset pack (called ONLY by Studio / CLI / tests — NEVER by
-    /// shipping `claw-player`!). Registers preset loader, inline demo scripts, cue handlers,
+    /// shipping `splax-player`!). Registers preset loader, inline demo scripts, cue handlers,
     /// sample audio events, and data-driven sample cue routing.
     pub fn install_sample_pack(
         &mut self,
@@ -1119,6 +1192,8 @@ impl EngineHost {
             self.upload_terrain_trail_bindings(device, &trail_bindings);
             let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
+            let wind_bindings = meta.wind_foliage_bindings.clone();
+            self.upload_wind_foliage_bindings(device, &wind_bindings);
             self.mpm_meta = Some(meta);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
@@ -1143,6 +1218,7 @@ impl EngineHost {
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
+            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
             self.state.set_scene_metrics(
                 assembled.bounds_min,
                 assembled.bounds_max,
@@ -1463,6 +1539,7 @@ impl EngineHost {
                             .unwrap_or(Mat4::IDENTITY);
                         self.terrain_trails.update_terrain_transform(eid.0, model);
                         self.chemistry_surface.update_entity_model(eid.0, model);
+                        self.gpu_wind_foliage.update_entity_model(eid.0, model);
                     }
                 }
             }
@@ -1609,7 +1686,7 @@ impl EngineHost {
         resolve_primary_camera(self.active_world(), &self.state.camera)
     }
 
-    /// Copy the active primary `CameraComp` entity's viewpoint into `state.camera` (used by `claw-player` on startup).
+    /// Copy the active primary `CameraComp` entity's viewpoint into `state.camera` (used by `splax-player` on startup).
     pub fn adopt_primary_camera(&mut self) -> bool {
         if let Some((cam, _)) = self.active_primary_camera() {
             self.state.camera = cam;
@@ -1677,6 +1754,7 @@ impl EngineHost {
         self.play_world = Some(pw);
         self.start_auto_play_sequencers();
         self.scripts.reset_for_play();
+        self.living_fx.reset();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
         self.play_world_visuals_dirty = had_edit_preview;
@@ -1691,6 +1769,12 @@ impl EngineHost {
         self.vfx.reset_runtime();
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.mark_dirty();
+        self.wind_state.reset();
+        self.wind_streaks.reset();
+        self.gpu_wind.reset();
+        self.prev_wind_motor_pos.clear();
+        self.cached_wind_motors_gpu.clear();
+        self.cached_wind_obstacles_gpu.clear();
         self.mpm.clear_kinematic_colliders();
         self.clock.reset();
         self.pool.set_use_live(true);
@@ -1699,6 +1783,7 @@ impl EngineHost {
         self.pending_sim_ticks = 0;
         self.pending_script_ticks = 0;
         self.pending_anim_ticks = 0;
+        self.pending_vfx_ticks = 0;
         self.pending_anim_init_pose = true;
         self.mode = EngineMode::Play { paused: false };
         self.status_message =
@@ -1730,6 +1815,7 @@ impl EngineHost {
         self.audio.reset_play_session();
         self.script_playing_id_map.clear();
         self.scripts.reset_for_play();
+        self.living_fx.reset();
         self.input.clear_all();
         self.enhanced_input.raw.clear_all();
         self.enhanced_input.reset_play_state();
@@ -1739,6 +1825,7 @@ impl EngineHost {
             .set("time.scale", engine_debug::CVarValue::Float(1.0));
         self.pending_clicked_ui_nodes.clear();
         self.camera_shake = None;
+        self.living_fx.reset();
         self.camera_brain.reset();
         self.cinematics_events.clear();
         self.edit_seq_preview_camera = None;
@@ -1775,6 +1862,13 @@ impl EngineHost {
         self.vfx.reset_runtime();
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.deactivate_and_restore();
+        self.wind_state.reset();
+        self.wind_streaks.reset();
+        self.gpu_wind.reset();
+        self.gpu_wind_foliage.deactivate_and_restore();
+        self.prev_wind_motor_pos.clear();
+        self.cached_wind_motors_gpu.clear();
+        self.cached_wind_obstacles_gpu.clear();
         self.mpm.clear_kinematic_colliders();
         self.pool.clear_live_overlay();
         self.pool_splats_cpu
@@ -1788,6 +1882,7 @@ impl EngineHost {
         self.pending_sim_ticks = 0;
         self.pending_script_ticks = 0;
         self.pending_anim_ticks = 0;
+        self.pending_vfx_ticks = 0;
         self.pending_anim_init_pose = false;
         self.clock.reset();
         self.mode = EngineMode::Edit;
@@ -1803,12 +1898,50 @@ impl EngineHost {
         self.pending_step_dt = dt;
     }
 
+    fn resolve_scene_uri_for_path(&self, path: &Path) -> String {
+        if let Some(root) = self.project.vfs.project_root() {
+            if let Ok(stripped) = path.strip_prefix(root) {
+                let joined = stripped
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                return format!("res://{joined}");
+            }
+            if let (Ok(c_root), Ok(c_path)) =
+                (std::fs::canonicalize(root), std::fs::canonicalize(path))
+            {
+                if let Ok(stripped) = c_path.strip_prefix(&c_root) {
+                    let joined = stripped
+                        .components()
+                        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/");
+                    return format!("res://{joined}");
+                }
+            }
+        }
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    fn resolve_scene_uri_for_preset(&self, name: &str) -> String {
+        let stem = name.trim().to_ascii_lowercase().replace('-', "_");
+        for ext in ["ron", "json"] {
+            let candidate = format!("res://scenes/{stem}.{ext}");
+            if self.project.vfs.exists_res(&candidate) {
+                return candidate;
+            }
+        }
+        format!("preset://{stem}")
+    }
+
     pub fn load_file(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, path: &Path) -> Result<(), String> {
         if self.mode.is_playing() {
             self.stop_play();
         }
         let st = load_scene_into_state(path, &mut self.reloader)?;
         self.state = st;
+        self.current_scene_uri = self.resolve_scene_uri_for_path(path);
         let _ = self.run_sync_schedule(device, queue, None);
         self.status_message = format!(
             "Loaded '{}' ({} splats, {} MPM particles)",
@@ -2081,9 +2214,16 @@ impl EngineHost {
         {
             self.sync_world_to_gpu(device, queue);
         }
+        let preset_name_for_uri = match &cmd {
+            EngineCommand::LoadPreset { name } => Some(name.clone()),
+            _ => None,
+        };
         let (mut receipt, dirty) = self
             .bus
             .execute(&mut self.state, source, cmd, coalesce_key)?;
+        if let Some(preset_name) = preset_name_for_uri {
+            self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
+        }
         let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
         if let Some(msg) = hook_msg {
             receipt.message = msg.clone();
@@ -2119,9 +2259,16 @@ impl EngineHost {
         {
             self.sync_world_to_gpu(device, queue);
         }
+        let last_preset_name = cmds.iter().rev().find_map(|c| match c {
+            EngineCommand::LoadPreset { name } => Some(name.clone()),
+            _ => None,
+        });
         let (mut receipt, dirty) = self
             .bus
             .execute_batch(&mut self.state, source, label, cmds)?;
+        if let Some(preset_name) = last_preset_name {
+            self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
+        }
         let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
         if let Some(msg) = hook_msg {
             receipt.message = msg.clone();
@@ -2222,6 +2369,7 @@ impl EngineHost {
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(fixed_ticks);
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(fixed_ticks);
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(fixed_ticks);
+        self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
 
         // Godot-style per-render-frame `on_frame(ctx, self, dt)` hook when actively playing
@@ -2256,6 +2404,7 @@ impl EngineHost {
         self.pending_sim_ticks = self.pending_sim_ticks.saturating_add(n);
         self.pending_script_ticks = self.pending_script_ticks.saturating_add(n);
         self.pending_anim_ticks = self.pending_anim_ticks.saturating_add(n);
+        self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(n);
         self.pending_sim_dt = step_dt.unwrap_or(self.clock.fixed_dt);
         n
     }
@@ -2292,12 +2441,12 @@ impl EngineHost {
                 }
                 sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                 self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
-                let t_in = std::time::Instant::now();
+                let t_in = engine_core::time::Instant::now();
                 self.advance_enhanced_input_tick(tick_dt);
                 self.profiler
                     .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
                 self.push_script_runtime_snapshot(&eff_cam);
-                let t_sc = std::time::Instant::now();
+                let t_sc = engine_core::time::Instant::now();
                 let out = self.scripts.step_tick(
                     &mut pw,
                     tick_dt,
@@ -2322,7 +2471,8 @@ impl EngineHost {
                 }
 
                 // Standard Gameplay Tick (2.5D NavGrid + NavAgent RVO + 3-source KCC + Anim sync + Luau TriggerVolumes)
-                let t_gp = std::time::Instant::now();
+                let t_gp = engine_core::time::Instant::now();
+                let mut landing_contacts = Vec::new();
                 step_play_gameplay_tick(
                     &mut pw,
                     &mut self.scripts,
@@ -2335,6 +2485,7 @@ impl EngineHost {
                     tick_dt,
                     step_time,
                     &mut merged_out,
+                    &mut landing_contacts,
                 );
                 self.profiler
                     .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
@@ -2377,6 +2528,13 @@ impl EngineHost {
                 // Consume edge triggers AFTER both Script/GAS and Gameplay KCC jump have observed them!
                 self.input.clear_edge_triggers();
                 self.enhanced_input.clear_edge_triggers();
+                if !landing_contacts.is_empty() {
+                    self.play_world = Some(pw);
+                    for ev in landing_contacts {
+                        let _ = self.dispatch_contact_event(ev);
+                    }
+                    pw = self.play_world.take().expect("play_world restored");
+                }
             }
             self.play_world = Some(pw);
         }
@@ -2515,8 +2673,8 @@ impl EngineHost {
         }
         if let Some(scene_act) = out.scene_actions.last().cloned() {
             let target_uri = match scene_act {
-                engine_script::ScriptSceneAction::Load { uri } => uri,
-                engine_script::ScriptSceneAction::Reload => self.current_scene_uri.clone(),
+                crate::script_shim::ScriptSceneAction::Load { uri } => uri,
+                crate::script_shim::ScriptSceneAction::Reload => self.current_scene_uri.clone(),
             };
             if !target_uri.trim().is_empty() {
                 if let Err(err) = self.transition_play_scene(device, queue, &target_uri) {
@@ -2538,7 +2696,7 @@ impl EngineHost {
             .map(|e| (e.name, e.value.as_string()))
             .collect();
         self.scripts
-            .set_runtime_snapshot(engine_script::ScriptRuntimeSnapshot {
+            .set_runtime_snapshot(crate::script_shim::ScriptRuntimeSnapshot {
                 keys_just_released: self.input.just_released.clone(),
                 mouse_pos: self.input.mouse_pos,
                 mouse_delta: self.input.mouse_delta,
@@ -2546,7 +2704,7 @@ impl EngineHost {
                 mouse_pressed: self.input.mouse_pressed,
                 mouse_just_pressed: self.input.mouse_just_pressed,
                 input_actions: self.project.manifest.input_actions.clone(),
-                enhanced_input: engine_script::EnhancedInputSnapshot::from_engine(
+                enhanced_input: crate::script_shim::EnhancedInputSnapshot::from_engine(
                     &self.enhanced_input,
                 ),
                 cvar_snapshot,
@@ -2618,11 +2776,37 @@ impl EngineHost {
         }
     }
 
+    /// Persist a player's Enhanced Input binding overrides to `user://input_overrides*.ron`.
+    pub fn save_input_overrides(&self, player_index: u8) {
+        if let Ok(text) = self
+            .enhanced_input
+            .player(player_index)
+            .overrides
+            .to_ron_pretty()
+        {
+            let key = if player_index == 0 {
+                "input_overrides.ron".to_string()
+            } else {
+                format!("input_overrides_p{player_index}.ron")
+            };
+            let _ = self.project.vfs.write_user_bytes(&key, text.as_bytes());
+        }
+    }
+
+    /// Clear a player's Enhanced Input binding overrides and persist the reset file.
+    pub fn reset_input_overrides(&mut self, player_index: u8) {
+        self.enhanced_input
+            .player_mut(player_index)
+            .overrides
+            .clear();
+        self.save_input_overrides(player_index);
+    }
+
     pub fn apply_script_input_actions(
         &mut self,
-        actions: &[engine_script::ScriptInputAction],
+        actions: &[crate::script_shim::ScriptInputAction],
     ) {
-        use engine_script::ScriptInputAction;
+        use crate::script_shim::ScriptInputAction;
         for act in actions {
             match act {
                 ScriptInputAction::AddContext {
@@ -2672,38 +2856,10 @@ impl EngineHost {
                     self.enhanced_input.cancel_rebind();
                 }
                 ScriptInputAction::SaveOverrides { player_index } => {
-                    if let Ok(text) = self
-                        .enhanced_input
-                        .player(*player_index)
-                        .overrides
-                        .to_ron_pretty()
-                    {
-                        let key = if *player_index == 0 {
-                            "input_overrides.ron".to_string()
-                        } else {
-                            format!("input_overrides_p{player_index}.ron")
-                        };
-                        let _ = self.project.vfs.write_user_bytes(&key, text.as_bytes());
-                    }
+                    self.save_input_overrides(*player_index);
                 }
                 ScriptInputAction::ResetOverrides { player_index } => {
-                    self.enhanced_input
-                        .player_mut(*player_index)
-                        .overrides
-                        .clear();
-                    let key = if *player_index == 0 {
-                        "input_overrides.ron".to_string()
-                    } else {
-                        format!("input_overrides_p{player_index}.ron")
-                    };
-                    if let Ok(text) = self
-                        .enhanced_input
-                        .player(*player_index)
-                        .overrides
-                        .to_ron_pretty()
-                    {
-                        let _ = self.project.vfs.write_user_bytes(&key, text.as_bytes());
-                    }
+                    self.reset_input_overrides(*player_index);
                 }
                 ScriptInputAction::PlayRumble {
                     player_index,
@@ -2725,12 +2881,12 @@ impl EngineHost {
         }
     }
 
-    /// Enable rotating JSONL log file under `user://logs/codeclaw.jsonl` (called by Studio & Player per A1).
+    /// Enable rotating JSONL log file under `user://logs/splax.jsonl` (called by Studio & Player per A1).
     pub fn enable_project_log_file(&self, role: &str) {
         if !self.project.manifest.debug.log_to_file {
             return;
         }
-        let log_path = self.project.vfs.user_data_root().join("logs").join("codeclaw.jsonl");
+        let log_path = self.project.vfs.user_data_root().join("logs").join("splax.jsonl");
         let max_bytes = (self.project.manifest.debug.max_log_file_mb.max(1) as u64) * 1024 * 1024;
         let meta = serde_json::json!({
             "role": role,
@@ -2782,14 +2938,17 @@ impl EngineHost {
                 "r.style_preset" => {
                     if let Some(s) = self.debug_cvars.get_string("r.style_preset") {
                         match s.trim().to_ascii_lowercase().as_str() {
-                            "stylized" | "stylized_pbr_pixel" => {
+                            "stylized" | "stylized_pbr_pixel" | "pixel" => {
                                 self.state.settings.apply_stylized_pbr_pixel_preset();
                             }
-                            "hd2d" | "hd2d_pbr" => {
-                                self.state.settings.apply_hd2d_pbr_preset();
+                            "painterly" | "painterly_oil" | "oil" => {
+                                self.state.settings.apply_painterly_oil_preset();
                             }
-                            "true_color" | "true_color_pbr" => {
-                                self.state.settings.apply_true_color_pbr_preset();
+                            "painterly_impasto" | "impasto" => {
+                                self.state.settings.apply_painterly_impasto_preset();
+                            }
+                            "painterly_watercolor" | "watercolor" => {
+                                self.state.settings.apply_painterly_watercolor_preset();
                             }
                             _ => {}
                         }
@@ -2812,8 +2971,8 @@ impl EngineHost {
         }
     }
 
-    pub fn apply_script_debug_actions(&mut self, actions: &[engine_script::ScriptDebugAction]) {
-        use engine_script::ScriptDebugAction;
+    pub fn apply_script_debug_actions(&mut self, actions: &[crate::script_shim::ScriptDebugAction]) {
+        use crate::script_shim::ScriptDebugAction;
         for act in actions {
             match act {
                 ScriptDebugAction::Draw {
@@ -2850,7 +3009,7 @@ impl EngineHost {
         }
     }
 
-    /// Build a compact, token-efficient unified diagnostic JSON bundle for Coding Agents (`claw debug bundle`).
+    /// Build a compact, token-efficient unified diagnostic JSON bundle for Coding Agents (`splax debug bundle`).
     pub fn build_debug_bundle_json(
         &self,
         since_seq: Option<u64>,
@@ -2893,8 +3052,8 @@ impl EngineHost {
         })
     }
 
-    fn apply_script_camera_actions(&mut self, actions: &[engine_script::ScriptCameraAction]) {
-        use engine_script::ScriptCameraAction;
+    fn apply_script_camera_actions(&mut self, actions: &[crate::script_shim::ScriptCameraAction]) {
+        use crate::script_shim::ScriptCameraAction;
         for act in actions {
             match act {
                 ScriptCameraAction::SetPose {
@@ -3407,6 +3566,7 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
+            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
@@ -3455,6 +3615,26 @@ impl EngineHost {
                         .unwrap_or(true);
                     if changed {
                         self.pool.update_single_instance(queue, inst_idx, new_inst);
+                    }
+                }
+                // O(1) GPU material table hot-sync (e.g. Sequencer / Luau live emissive pulses)
+                if let Some(inst_cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    let mat_slot = inst_cur.material_id();
+                    let is_per_splat = (inst_cur.entity_id_flags[2]
+                        & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                        != 0;
+                    if mat_slot > 0 && !is_per_splat {
+                        if let Some(new_mat) = build_entity_material_gpu(pw, eid) {
+                            if self
+                                .pool
+                                .materials_cpu
+                                .get(mat_slot as usize)
+                                .map(|cur| *cur != new_mat)
+                                .unwrap_or(false)
+                            {
+                                self.pool.update_material_slot(queue, mat_slot, new_mat);
+                            }
+                        }
                     }
                 }
             }
@@ -3893,7 +4073,9 @@ impl EngineHost {
 
         let need_live_pass = self.skinner.has_skinned_splats()
             || self.terrain_trails.has_terrain_splats()
-            || self.chemistry_surface.needs_pass();
+            || self.chemistry_surface.needs_pass()
+            || self.wind_state.config.enabled
+            || self.gpu_wind_foliage.needs_pass();
         if need_live_pass {
             if self.pending_rest_to_live_copy {
                 // If PhysicsStage is about to submit multi-tick sub-encoders before `encoder`,
@@ -3912,6 +4094,7 @@ impl EngineHost {
                 self.terrain_trails.mark_dirty();
                 self.chemistry_surface.mark_dirty();
             }
+            let wind_ran = self.encode_wind_gpu_step(device, queue, encoder, tick_dt);
             let skinned = if self.skinner.has_skinned_splats() {
                 self.skinner
                     .encode_skin_pass(device, queue, encoder, &self.pool)
@@ -3931,7 +4114,8 @@ impl EngineHost {
             } else {
                 false
             };
-            return ran_cpu || skinned || trails_ran || chem_ran;
+            let foliage_ran = self.encode_wind_foliage_pass(device, queue, encoder, tick_dt);
+            return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran;
         }
         ran_cpu
     }
@@ -4222,6 +4406,7 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
+            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
@@ -4431,8 +4616,15 @@ impl EngineHost {
         radius: f32,
         power: f32,
     ) -> (usize, usize, usize) {
-        let (total_removed, islands_spawned, total_secondary, any_mpm_voxel_modified, fire_ignitions) =
-            self.apply_destruct_blasts_cpu(pw, vec![(world_center, radius, power, target_entity)]);
+        let (
+            total_removed,
+            islands_spawned,
+            total_secondary,
+            any_mpm_voxel_modified,
+            fire_ignitions,
+            fx_batch,
+        ) = self.apply_destruct_blasts_cpu(pw, vec![(world_center, radius, power, target_entity)]);
+        self.emit_destruct_fx_batch(pw, &fx_batch);
 
         // Secondary explosive detonations ignite the persistent chemistry field as well!
         if !fire_ignitions.is_empty() {
@@ -4462,7 +4654,7 @@ impl EngineHost {
             }
             self.mpm.queue_impulse(
                 world_center.to_array(),
-                [0.0, (power * 0.45).clamp(0.8, 5.0), 0.0],
+                [0.0, (power * 0.22).clamp(0.45, 2.2), 0.0],
                 radius.max(0.75),
             );
             // Incrementally rebuild local 2.5D NavGrid spans around the blast so AI reroutes immediately!
@@ -4687,7 +4879,14 @@ impl EngineHost {
         &self,
         pw: &mut GameWorld,
         seeds: Vec<(Vec3, f32, f32, Option<EntityId>)>,
-    ) -> (usize, usize, usize, bool, Vec<([f32; 2], f32)>) {
+    ) -> (
+        usize,
+        usize,
+        usize,
+        bool,
+        Vec<([f32; 2], f32)>,
+        crate::living_fx_bridge::DestructFxBatch,
+    ) {
         use std::collections::VecDeque;
 
         const MAX_CHAIN_EPICENTERS: usize = 16;
@@ -4712,6 +4911,7 @@ impl EngineHost {
             engine_destruct::DebrisIsland,
         )> = Vec::new();
         let mut fire_ignitions: Vec<([f32; 2], f32)> = Vec::new();
+        let mut fx_batch = crate::living_fx_bridge::DestructFxBatch::default();
 
         while let Some((center, rad, pwr, explicit_target)) = queue_blasts.pop_front() {
             let candidates: Vec<EntityId> = match explicit_target {
@@ -4778,12 +4978,31 @@ impl EngineHost {
                 if is_mpm_ent {
                     any_mpm_voxel_modified = true;
                 }
+                let has_sec = !res.secondary_explosions.is_empty();
+                fx_batch
+                    .blast_sites
+                    .push((center, rad, res.primary_material, has_sec));
+                crate::living_fx_bridge::push_local_debris_to_batch(
+                    &mut fx_batch,
+                    global,
+                    &res.blast_debris,
+                );
+                crate::living_fx_bridge::push_local_debris_to_batch(
+                    &mut fx_batch,
+                    global,
+                    &res.micro_debris,
+                );
+                let island_color = res
+                    .primary_material
+                    .map(|m| m.props().color)
+                    .unwrap_or([164, 152, 138]);
                 for sec_local in &res.secondary_explosions {
                     let sec_world = global.transform_point3(Vec3::from(*sec_local));
                     if !sec_world.is_finite() {
                         continue;
                     }
                     total_secondary += 1;
+                    fx_batch.secondary_sites.push(sec_world);
                     fire_ignitions.push(([sec_world.x, sec_world.z], (rad * 1.15).clamp(1.2, 4.0)));
                     let far_enough = processed_epicenters
                         .iter()
@@ -4794,6 +5013,14 @@ impl EngineHost {
                     }
                 }
                 for island in res.detached_islands {
+                    let iw = global * Mat4::from_translation(island.local_offset);
+                    let wpos = iw.w_axis.truncate();
+                    let wvel = global
+                        .transform_vector3(island.linear_vel)
+                        .clamp(Vec3::splat(-14.0), Vec3::splat(14.0));
+                    fx_batch
+                        .falling_islands
+                        .push((wpos, wvel, island.voxel_count, island_color));
                     pending_islands.push((
                         parent_name.clone(),
                         global,
@@ -4813,6 +5040,7 @@ impl EngineHost {
             total_secondary,
             any_mpm_voxel_modified,
             fire_ignitions,
+            fx_batch,
         )
     }
 
@@ -5009,6 +5237,9 @@ impl EngineHost {
             let world_vel = parent_global
                 .transform_vector3(island.linear_vel)
                 .clamp(Vec3::splat(-14.0), Vec3::splat(14.0));
+            let world_ang_vel = parent_global
+                .transform_vector3(island.angular_vel)
+                .clamp(Vec3::splat(-6.0), Vec3::splat(6.0));
             let dv = DestructibleVoxelComp::from_fragment_volume(
                 island.volume,
                 splat_scale,
@@ -5023,6 +5254,7 @@ impl EngineHost {
                 friction_angle_deg: 40.0,
                 fill_interior: false,
                 initial_velocity: world_vel.to_array(),
+                initial_angular_velocity: world_ang_vel.to_array(),
                 ..MpmBodyComp::default()
             };
             let bp = EntityBlueprint {
@@ -5096,6 +5328,8 @@ impl EngineHost {
             self.upload_terrain_trail_bindings(device, &trail_bindings);
             let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
+            let wind_bindings = meta.wind_foliage_bindings.clone();
+            self.upload_wind_foliage_bindings(device, &wind_bindings);
             self.mpm_meta = Some(meta);
             self.pool_splats_cpu = wb.splats;
             self.sync_play_mpm_live_overlay(device, queue, pw);
@@ -5122,6 +5356,7 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
+            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
@@ -5149,9 +5384,15 @@ impl EngineHost {
         dt: f32,
         sim_time: f32,
     ) -> bool {
+        // 0. Step Unified 3D Wind Field CPU mirror + Wind Streaks + Chemistry/Audio coupling BEFORE Chemistry!
+        let cam_target = self.state.camera.target;
+        let cam_eye = self.state.camera.eye_position();
+        let focus_pos = crate::wind_bridge::resolve_wind_focus_pos(pw, cam_target);
+        let wind_active = self.step_wind_cpu_for_world(pw, focus_pos, cam_eye, dt);
+
         let Some(cid) = find_active_chemistry_entity(pw) else {
             self.chemistry_surface.deactivate_and_restore();
-            return false;
+            return wind_active;
         };
         let Some(ce) = pw.hecs_entity(cid) else {
             return false;
@@ -5218,6 +5459,16 @@ impl EngineHost {
                 );
                 updrafts_emitted += 1;
             }
+        }
+
+        // 2b. Drive 3D elemental VFX, jagged lightning bolts, steam clouds, flickering firelights & Smolder smoke plumes!
+        let grid_snapshot = pw
+            .ecs
+            .get::<&EnvironmentFieldComp>(ce)
+            .ok()
+            .and_then(|ef| ef.runtime_grid.clone());
+        if let Some(ref grid_snap) = grid_snapshot {
+            self.emit_chemistry_visual_fx(pw, grid_snap, &events, dt);
         }
 
         // 3. Synchronize elemental exposure GAS status tags on active AbilitySystemComp entities
@@ -5507,8 +5758,9 @@ impl EngineHost {
                     .take(4)
                     .map(|p| (p, 2.2, 6.0, None))
                     .collect();
-                let (sec_rem, sec_isl, _, sec_mpm_mod, fire_ignitions) =
+                let (sec_rem, sec_isl, _, sec_mpm_mod, fire_ignitions, sec_fx_batch) =
                     self.apply_destruct_blasts_cpu(pw, seeds);
+                self.emit_destruct_fx_batch(pw, &sec_fx_batch);
                 if sec_rem > 0 {
                     any_voxel_changed = true;
                 }
@@ -5903,6 +6155,27 @@ impl EngineHost {
                     }
                 }
             }
+
+            // O(1) GPU material table hot-sync (e.g. Sequencer / Luau live emissive pulses)
+            if let Some(inst_cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                let mat_slot = inst_cur.material_id();
+                let is_per_splat =
+                    (inst_cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                        != 0;
+                if mat_slot > 0 && !is_per_splat {
+                    if let Some(new_mat) = build_entity_material_gpu(pw, eid) {
+                        if self
+                            .pool
+                            .materials_cpu
+                            .get(mat_slot as usize)
+                            .map(|cur| *cur != new_mat)
+                            .unwrap_or(false)
+                        {
+                            self.pool.update_material_slot(queue, mat_slot, new_mat);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -5980,7 +6253,7 @@ impl EngineHost {
     }
 
     /// Deterministically scrub an entity's animation pose at exact timestamp `time` (supports both
-    /// non-destructive Edit-mode Timeline / CLI `claw anim sample` AND live Play mode), refreshing
+    /// non-destructive Edit-mode Timeline / CLI `splax anim sample` AND live Play mode), refreshing
     /// bound limbs and GPU-skinned splats immediately without corrupting authoritative Edit state!
     pub fn scrub_entity_animation(
         &mut self,
@@ -6163,6 +6436,7 @@ impl EngineHost {
             self.pending_script_ticks = 0;
             self.pending_anim_ticks = 0;
             self.pending_sim_ticks = 0;
+            self.pending_vfx_ticks = 0;
 
             let mut any_script = false;
             let mut any_anim = false;
@@ -6177,12 +6451,12 @@ impl EngineHost {
                         sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                         let mut out = ScriptStepOutput::default();
                         self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut out);
-                        let t_in = std::time::Instant::now();
+                        let t_in = engine_core::time::Instant::now();
                         self.advance_enhanced_input_tick(tick_dt);
                         self.profiler
                             .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
                         self.push_script_runtime_snapshot(&eff_cam);
-                        let t_sc = std::time::Instant::now();
+                        let t_sc = engine_core::time::Instant::now();
                         let tick_out = self.scripts.step_tick(
                             &mut pw,
                             tick_dt,
@@ -6205,7 +6479,12 @@ impl EngineHost {
                             let vacts = std::mem::take(&mut out.vfx_actions);
                             self.apply_script_vfx_actions(&vacts);
                         }
-                        let t_gp = std::time::Instant::now();
+                        if !out.wind_actions.is_empty() {
+                            let wacts = std::mem::take(&mut out.wind_actions);
+                            self.apply_script_wind_actions(&wacts);
+                        }
+                        let t_gp = engine_core::time::Instant::now();
+                        let mut landing_contacts = Vec::new();
                         step_play_gameplay_tick(
                             &mut pw,
                             &mut self.scripts,
@@ -6218,6 +6497,7 @@ impl EngineHost {
                             tick_dt,
                             step_time,
                             &mut out,
+                            &mut landing_contacts,
                         );
                         self.profiler
                             .record_scope_us("Gameplay", "gameplay", t_gp.elapsed().as_micros() as u64);
@@ -6257,9 +6537,16 @@ impl EngineHost {
                         self.input.clear_edge_triggers();
                         self.enhanced_input.clear_edge_triggers();
                         self.play_world = Some(pw);
+                        for ev in landing_contacts {
+                            let _ = self.dispatch_contact_event(ev);
+                        }
                         if !out.vfx_actions.is_empty() {
                             let vacts = std::mem::take(&mut out.vfx_actions);
                             self.apply_script_vfx_actions(&vacts);
+                        }
+                        if !out.wind_actions.is_empty() {
+                            let wacts = std::mem::take(&mut out.wind_actions);
+                            self.apply_script_wind_actions(&wacts);
                         }
                         self.apply_play_world_script_output(device, queue, &out);
                         any_script = true;
@@ -6289,6 +6576,7 @@ impl EngineHost {
                             self.terrain_trails.mark_dirty();
                             self.chemistry_surface.mark_dirty();
                         }
+                        self.encode_wind_gpu_step(device, queue, &mut enc, tick_dt);
                         self.mpm.encode_step(
                             device,
                             queue,
@@ -6302,6 +6590,14 @@ impl EngineHost {
                         queue.submit(Some(enc.finish()));
                         any_phys = true;
                         live_copied_needs_mpm_sync = false;
+                    } else if self.mode.is_playing() && self.wind_state.config.enabled {
+                        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                            label: Some("wind_lockstep_tick"),
+                        });
+                        self.encode_wind_gpu_step(device, queue, &mut enc, tick_dt);
+                        self.encode_wind_foliage_pass(device, queue, &mut enc, tick_dt);
+                        queue.submit(Some(enc.finish()));
+                        any_anim = true;
                     }
                 }
             }
@@ -6310,6 +6606,7 @@ impl EngineHost {
                 || self.skinner.has_skinned_splats()
                 || self.terrain_trails.has_terrain_splats()
                 || self.chemistry_surface.needs_pass()
+                || self.gpu_wind_foliage.needs_pass()
                 || live_copied_needs_mpm_sync
             {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -6355,6 +6652,9 @@ impl EngineHost {
                     );
                     any_anim = true;
                 }
+                if self.encode_wind_foliage_pass(device, queue, &mut enc, tick_dt) {
+                    any_anim = true;
+                }
                 queue.submit(Some(enc.finish()));
             }
             if any_script {
@@ -6373,7 +6673,9 @@ impl EngineHost {
                 || self.skinner.has_skinned_splats()
                 || self.terrain_trails.has_terrain_splats()
                 || self.chemistry_surface.needs_pass()
+                || self.gpu_wind_foliage.needs_pass()
             {
+                #[cfg(not(target_arch = "wasm32"))]
                 device.poll(wgpu::Maintain::Wait);
             }
             return;
@@ -6400,10 +6702,14 @@ impl EngineHost {
                     self.mode.is_playing() && self.mpm.particle_count() > 0;
             }
         }
-        if self.mode.is_playing() && single_tick_ran {
+        if self.mode.is_playing() && (single_tick_ran || self.pending_vfx_ticks > 0) {
+            let vticks = self.pending_vfx_ticks.max(1);
+            self.pending_vfx_ticks = 0;
             let dt = self.pending_sim_dt;
-            self.step_sequencers_and_camera_brain(device, queue, dt);
-            self.step_vfx_and_upload_overlay(device, queue, dt);
+            for _ in 0..vticks {
+                self.step_sequencers_and_camera_brain(device, queue, dt);
+                self.step_vfx_and_upload_overlay(device, queue, dt);
+            }
         }
         if self.pending_rest_to_live_copy {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -6421,6 +6727,7 @@ impl EngineHost {
                 .encode_pass(device, queue, &mut enc, &self.pool);
             self.chemistry_surface
                 .encode_pass(device, queue, &mut enc, &self.pool, trails_ran);
+            self.encode_wind_foliage_pass(device, queue, &mut enc, self.pending_sim_dt);
             queue.submit(Some(enc.finish()));
             live_copied_needs_mpm_sync = self.mode.is_playing() && self.mpm.particle_count() > 0;
         }
@@ -6448,6 +6755,7 @@ impl EngineHost {
                 self.schedule.metrics.physics_runs =
                     self.schedule.metrics.physics_runs.saturating_add(1);
             }
+            #[cfg(not(target_arch = "wasm32"))]
             device.poll(wgpu::Maintain::Wait);
         } else {
             self.pending_sim_ticks = 0;
@@ -6487,6 +6795,7 @@ impl EngineHost {
                         self.pool.copy_rest_to_live(&mut sub_enc);
                         self.pending_rest_to_live_copy = false;
                     }
+                    self.encode_wind_gpu_step(device, queue, &mut sub_enc, tick_dt);
                     self.mpm.encode_step(
                         device,
                         queue,
@@ -6533,14 +6842,17 @@ impl EngineHost {
         } else {
             (self.state.baked_world.bounds_min, self.state.baked_world.bounds_max)
         };
-        let input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
-        self.renderer.set_scene_lighting(input);
+        let mut input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
         let elapsed = if self.mode.is_playing() {
             self.clock.sim_time as f32
         } else {
             self.elapsed_anim
         };
-        let vol_input = if let Some(ref pw) = self.play_world {
+        if self.mode.is_playing() {
+            self.living_fx.append_lights(&mut input, elapsed);
+        }
+        self.renderer.set_scene_lighting(input);
+        let mut vol_input = if let Some(ref pw) = self.play_world {
             crate::volume_sync::collect_scene_volumes(
                 pw,
                 &mut self.state.assets,
@@ -6555,7 +6867,72 @@ impl EngineHost {
                 eff_settings.volume.use_mip1,
             )
         };
+        if self.mode.is_playing() {
+            self.living_fx.append_volumes(&mut vol_input);
+        }
         self.renderer.set_scene_volumes(vol_input);
+    }
+
+    /// Synchronize the configured Fab/UE5 `.exr`/`.hdr`/`.png` FFT Convolution Bloom kernel asset
+    /// into `self.renderer` whenever `settings.post.bloom_kernel_asset` changes.
+    pub fn sync_bloom_kernel(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: &RenderSettings,
+    ) {
+        let raw_uri = settings.post.bloom_kernel_asset.trim();
+        let target_uri = if raw_uri.is_empty() {
+            engine_core::render_settings::DEFAULT_BLOOM_KERNEL_ASSET
+        } else {
+            raw_uri
+        };
+        if target_uri == self.loaded_bloom_kernel_uri {
+            return;
+        }
+
+        let decoded = self
+            .project
+            .vfs
+            .read_res_bytes(target_uri)
+            .and_then(|bytes| {
+                engine_render::bloom_kernel::decode_bloom_kernel_bytes(&bytes, target_uri)
+            })
+            .or_else(|vfs_err| {
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    let p = Path::new(target_uri);
+                    if p.is_file() {
+                        return engine_render::bloom_kernel::load_bloom_kernel_from_path(p);
+                    }
+                    if let Some(rel) = target_uri.strip_prefix("res://") {
+                        let rel_path = Path::new(rel);
+                        if rel_path.is_file() {
+                            return engine_render::bloom_kernel::load_bloom_kernel_from_path(
+                                rel_path,
+                            );
+                        }
+                    }
+                }
+                if let Some(kind) =
+                    engine_render::bloom_kernel::BuiltinKernelKind::from_uri(target_uri)
+                {
+                    return Ok(engine_render::bloom_kernel::resolve_builtin_kernel(kind));
+                }
+                Err(vfs_err)
+            });
+
+        let kernel = match decoded {
+            Ok(k) => k,
+            Err(err) => {
+                log::warn!(
+                    "Failed to load bloom kernel '{target_uri}': {err}; falling back to default optical_airy.exr"
+                );
+                engine_render::bloom_kernel::default_embedded_kernel()
+            }
+        };
+        self.renderer.set_bloom_kernel(device, queue, &kernel);
+        self.loaded_bloom_kernel_uri = target_uri.to_string();
     }
 
     /// Stage 6 (`RenderStage`): encode full RenderGraph WebGPU Pixel Gaussian Splat + UE5.9 PBR + GI pipeline.
@@ -6569,6 +6946,7 @@ impl EngineHost {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
         self.sync_scene_lighting(&eff_settings);
+        self.sync_bloom_kernel(device, queue, &eff_settings);
         let (vw, vh) = self.last_viewport_size;
         self.sync_ui_overlay_to_renderer(&eff_cam, vw.max(64), vh.max(64));
         self.renderer.encode_frame(
@@ -6592,7 +6970,7 @@ impl EngineHost {
         encoder: &mut wgpu::CommandEncoder,
         output_view: &wgpu::TextureView,
     ) {
-        let t_r = std::time::Instant::now();
+        let t_r = engine_core::time::Instant::now();
         let mut sched = std::mem::take(&mut self.schedule);
         sched.run_gpu_frame_stages(self, device, queue, encoder, output_view);
         self.schedule = sched;
@@ -6641,6 +7019,10 @@ impl EngineHost {
                     "engine.render_shot",
                     "engine.render_turn",
                     "engine.render_passes",
+                    "engine.render_record_start",
+                    "engine.render_record_stop",
+                    "engine.render_record_status",
+                    "engine.render_record_clip",
                     "engine.physics_stats",
                     "engine.terrain_export_heightmap",
                     "engine.chem_export_heatmap",
@@ -6668,7 +7050,7 @@ impl EngineHost {
                 methods.extend_from_slice(crate::rpc::PHASE3_RPC_METHODS);
                 let orpc = crate::rpc::openrpc_document();
                 Ok(serde_json::json!({
-                    "protocol": "codeclaw-jsonrpc-2.0",
+                    "protocol": "splax-jsonrpc-2.0",
                     "version": 1,
                     "openrpc": orpc["openrpc"],
                     "info": orpc["info"],
@@ -7232,6 +7614,30 @@ impl EngineHost {
                 )
                 .map_err(|e| (-32000, e))?;
                 Ok(serde_json::json!({ "files": files }))
+            }
+            "engine.render_record_start" => {
+                let req: crate::recorder::LiveRecordStartOptions = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid render_record_start params: {e}")))?;
+                let status = self
+                    .start_screen_recording(req)
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(status).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.render_record_stop" => {
+                let manifest = self.stop_screen_recording().map_err(|e| (-32000, e))?;
+                serde_json::to_value(manifest).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.render_record_status" => {
+                let status = self.screen_recording_status();
+                serde_json::to_value(status).map_err(|e| (-32603, e.to_string()))
+            }
+            "engine.render_record_clip" => {
+                let req: crate::recorder::ClipRecordOptions = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid render_record_clip params: {e}")))?;
+                let manifest = self
+                    .record_clip_deterministic(device, queue, &req)
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(manifest).map_err(|e| (-32603, e.to_string()))
             }
             "engine.terrain_export_heightmap" => {
                 self.flush_pending_gpu_state(device, queue);
@@ -10421,10 +10827,10 @@ transform: Transform {
 
         host.enter_play();
 
-        let tmp_base = std::env::temp_dir().join("codeclaw_mpm_vfx_base.png");
-        let tmp_vfx = std::env::var("CODECLAW_DUMP_VFX_PNG")
+        let tmp_base = std::env::temp_dir().join("splax_mpm_vfx_base.png");
+        let tmp_vfx = std::env::var("SPLAX_DUMP_VFX_PNG")
             .map(PathBuf::from)
-            .unwrap_or_else(|_| std::env::temp_dir().join("codeclaw_mpm_vfx_burst.png"));
+            .unwrap_or_else(|_| std::env::temp_dir().join("splax_mpm_vfx_burst.png"));
         host.handle_rpc(
             &gpu.device,
             &gpu.queue,
@@ -10513,7 +10919,7 @@ transform: Transform {
             diff.changed_pixels
         );
         let _ = std::fs::remove_file(&tmp_base);
-        if std::env::var("CODECLAW_DUMP_VFX_PNG").is_err() {
+        if std::env::var("SPLAX_DUMP_VFX_PNG").is_err() {
             let _ = std::fs::remove_file(&tmp_vfx);
         }
 
@@ -10720,7 +11126,7 @@ transform: Transform::default(),
     }
 
     #[test]
-    fn phase5_pbr_hd2d_showcase_ron_loads_renders_all_presets_and_lights() {
+    fn phase5_pbr_lighting_showcase_ron_loads_renders_all_presets_and_lights() {
         use engine_command::command::RenderSettingsPatch;
         use engine_core::render_settings::{StylizationPipelineMode, TonemapperKind};
 
@@ -10734,7 +11140,7 @@ transform: Transform::default(),
             .join("..")
             .join("..")
             .join("scenes")
-            .join("pbr_hd2d_showcase.ron");
+            .join("pbr_lighting_showcase.ron");
         assert!(
             scene_path.exists(),
             "Showcase scene must exist at {}",
@@ -10768,7 +11174,7 @@ transform: Transform::default(),
         );
         assert!(lighting.sky.procedural_atmosphere && lighting.sky.enabled);
 
-        // Apply all 3 one-click style presets via CommandBus & render every mode cleanly
+        // Apply all 4 one-click style presets via CommandBus & render every mode cleanly
         for (preset, expected_mode, expected_tm) in [
             (
                 "stylized_pbr_pixel",
@@ -10776,14 +11182,19 @@ transform: Transform::default(),
                 TonemapperKind::PbrNeutral,
             ),
             (
-                "hd2d_pbr",
-                StylizationPipelineMode::Hd2dPbr,
-                TonemapperKind::AcesFilmic,
+                "painterly_oil",
+                StylizationPipelineMode::PainterlyImpasto,
+                TonemapperKind::AgX,
             ),
             (
-                "true_color_pbr",
-                StylizationPipelineMode::Hd2dPbr,
-                TonemapperKind::AcesFilmic,
+                "painterly_impasto",
+                StylizationPipelineMode::PainterlyImpasto,
+                TonemapperKind::AgX,
+            ),
+            (
+                "painterly_watercolor",
+                StylizationPipelineMode::PainterlyImpasto,
+                TonemapperKind::PbrNeutral,
             ),
         ] {
             host.execute_command(
@@ -10819,7 +11230,7 @@ transform: Transform::default(),
             assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
         }
 
-        // Undo reverts `true_color_pbr` back to `hd2d_pbr` (`pixel_scale = 2`)
+        // Undo reverts `painterly_watercolor` back to `painterly_impasto` (`AgX`)
         host.execute_command(
             &gpu.device,
             &gpu.queue,
@@ -10828,7 +11239,7 @@ transform: Transform::default(),
             None,
         )
         .unwrap();
-        assert_eq!(host.state.settings.pixel_scale, 2);
+        assert_eq!(host.state.settings.color.tonemapper, TonemapperKind::AgX);
 
         // Step 4 live MPM physics ticks & confirm 0 NaNs + live render succeeds
         host.enter_play();
@@ -10838,6 +11249,72 @@ transform: Transform::default(),
         let stats = host.mpm.readback_stats(&gpu.device, &gpu.queue);
         assert_eq!(stats.nan_count, 0);
         host.stop_play();
+    }
+
+    #[test]
+    fn painterly_impasto_showcase_renders_all_presets() {
+        use engine_command::command::RenderSettingsPatch;
+        use engine_core::render_settings::StylizationPipelineMode;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        engine_scene::plugins::ensure_builtin_components_registered();
+
+        let scene_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("scenes")
+            .join("painterly_impasto_showcase.ron");
+        assert!(scene_path.exists(), "missing {}", scene_path.display());
+
+        let mut host = EngineHost::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            480,
+            300,
+            Some(&scene_path),
+        );
+        assert_eq!(host.state.world.entity_count(), 12);
+        assert_eq!(host.state.settings.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+
+        let mut frames = Vec::new();
+        for preset in ["oil", "impasto", "watercolor", "pixel"] {
+            host.execute_command(
+                &gpu.device,
+                &gpu.queue,
+                CommandSource::Rpc,
+                EngineCommand::SetRenderSettings {
+                    patch: RenderSettingsPatch {
+                        style_preset: Some(preset.to_string()),
+                        ..Default::default()
+                    },
+                },
+                None,
+            )
+            .unwrap();
+            host.run_sync_schedule(&gpu.device, &gpu.queue, None).unwrap();
+            let eff_cam = host.effective_camera();
+            let eff_settings = host.effective_render_settings();
+            host.sync_scene_lighting(&eff_settings);
+            let (w, h, rgba) = host.renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &host.pool,
+                &host.pool_splats_cpu,
+                &eff_cam,
+                &eff_settings,
+                0.0,
+                1,
+            );
+            assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
+            frames.push(rgba);
+        }
+        assert_ne!(frames[0], frames[1], "Oil and Impasto must visibly differ");
+        assert_ne!(frames[0], frames[2], "Oil and Watercolor must visibly differ");
+        assert_ne!(frames[0], frames[3], "Oil and Pixel must visibly differ");
     }
 
     #[test]
@@ -12981,7 +13458,7 @@ transform: Transform {
         assert_eq!(mpm_stats.nan_count, 0, "Zero NaNs in falling voxel rigid debris");
 
         // 5. Export live chemistry heatmap PNG via RPC
-        let heatmap_path = std::env::temp_dir().join("codeclaw_wave2_chem_heatmap_test.png");
+        let heatmap_path = std::env::temp_dir().join("splax_wave2_chem_heatmap_test.png");
         let _ = std::fs::remove_file(&heatmap_path);
         let heat_res = host
             .handle_rpc(
@@ -13209,7 +13686,7 @@ transform: Transform {
         assert!(methods.iter().any(|m| m == "engine.asset_export"));
         assert!(methods.iter().any(|m| m == "engine.asset_import"));
 
-        let dir = std::env::temp_dir().join("codeclaw_phase2_rpc_interop");
+        let dir = std::env::temp_dir().join("splax_phase2_rpc_interop");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -13363,7 +13840,7 @@ transform: Transform {
             .unwrap();
         let src_id = receipt.affected_entity.unwrap();
 
-        let dir = std::env::temp_dir().join("codeclaw_phase2_vox_destruct");
+        let dir = std::env::temp_dir().join("splax_phase2_vox_destruct");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let vox_path = dir.join("crate.vox");
@@ -13522,7 +13999,7 @@ transform: Transform {
         );
 
         // Verify RON roundtrip preserves SplatPaintLayerComp, SpriteExtrudeComp, and SDF modifiers
-        let ron_path = std::env::temp_dir().join("codeclaw_authoring_showcase_rt.ron");
+        let ron_path = std::env::temp_dir().join("splax_authoring_showcase_rt.ron");
         let doc = SceneDoc::from_world(&host.state.world);
         doc.save_ron(&ron_path).expect("RON serialize authoring_showcase");
         let parsed = SceneDoc::load_from_path(&ron_path).expect("RON parse authoring_showcase");
@@ -13748,7 +14225,7 @@ transform: Transform {
         );
 
         // 4. Export painted entity to .spz preserves gold RGB!
-        let dir = std::env::temp_dir().join("codeclaw_phase2_paint_export");
+        let dir = std::env::temp_dir().join("splax_phase2_paint_export");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let spz_path = dir.join("painted.spz");
@@ -14307,15 +14784,15 @@ transform: Transform {
     }
 
     #[test]
-    fn phase1_clawpak_vfs_roundtrips_scene_doc_v1_and_luau_script() {
-        use engine_vfs::{ClawPakVfs, Vfs, pack_directory_to_clawpak};
+    fn phase1_splaxpak_vfs_roundtrips_scene_doc_v1_and_luau_script() {
+        use engine_vfs::{SplaxPakVfs, Vfs, pack_directory_to_splaxpak};
 
-        let dir = std::env::temp_dir().join("codeclaw_phase1_pak_test");
+        let dir = std::env::temp_dir().join("splax_phase1_pak_test");
         let _ = std::fs::remove_dir_all(&dir);
         let src_dir = dir.join("proj");
         std::fs::create_dir_all(src_dir.join("scenes")).unwrap();
         std::fs::create_dir_all(src_dir.join("scripts")).unwrap();
-        let pak_path = dir.join("game.clawpak");
+        let pak_path = dir.join("game.splaxpak");
 
         let mut world = engine_ecs::world::GameWorld::default();
         world.spawn_blueprint(engine_ecs::world::EntityBlueprint {
@@ -14329,12 +14806,12 @@ transform: Transform {
             "return { answer = 42 }",
         )
         .unwrap();
-        pack_directory_to_clawpak(&src_dir, &pak_path).unwrap();
+        pack_directory_to_splaxpak(&src_dir, &pak_path).unwrap();
 
-        let pak = ClawPakVfs::open(&pak_path, dir.join("saves")).unwrap();
+        let pak = SplaxPakVfs::open(&pak_path, dir.join("saves")).unwrap();
         let loaded =
             engine_scene::scene_doc::SceneDoc::load_from_vfs(&pak, "res://scenes/main.ron")
-                .expect("SceneDoc::load_from_vfs from ClawPakVfs");
+                .expect("SceneDoc::load_from_vfs from SplaxPakVfs");
         assert_eq!(
             loaded.schema_version,
             engine_scene::scene_doc::SCENE_SCHEMA_VERSION
@@ -14349,7 +14826,7 @@ transform: Transform {
     }
 
     #[test]
-    fn phase1_legacy_v0_ron_scenes_load_cleanly() {
+    fn phase1_all_v1_ron_scenes_load_cleanly() {
         let scenes_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("..")
@@ -14360,7 +14837,7 @@ transform: Transform {
                 let p = ent.path();
                 if p.extension().and_then(|s| s.to_str()) == Some("ron") {
                     let doc = engine_scene::scene_doc::SceneDoc::load_from_path(&p)
-                        .unwrap_or_else(|e| panic!("Legacy scene {} failed: {e}", p.display()));
+                        .unwrap_or_else(|e| panic!("RON scene {} failed: {e}", p.display()));
                     assert_eq!(
                         doc.schema_version,
                         engine_scene::scene_doc::SCENE_SCHEMA_VERSION
@@ -14374,7 +14851,7 @@ transform: Transform {
                 }
             }
         }
-        assert!(checked >= 5, "Expected at least 5 legacy RON scenes verified");
+        assert!(checked >= 23, "Expected at least 23 canonical v1 RON scenes verified, got {checked}");
     }
 
     #[test]
@@ -14393,7 +14870,7 @@ transform: Transform {
         };
         engine_scene::plugins::ensure_builtin_components_registered();
 
-        let tmp = std::env::temp_dir().join("codeclaw_phase2_runtime_e2e");
+        let tmp = std::env::temp_dir().join("splax_phase2_runtime_e2e");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("scenes")).unwrap();
         std::fs::create_dir_all(tmp.join("scripts/autoloads")).unwrap();
@@ -14403,7 +14880,7 @@ transform: Transform {
         manifest.name = "Phase2UiTest".into();
         manifest.startup_scene = "res://scenes/level1.ron".into();
         manifest.scripts.autoloads = vec!["autoloads/state_keeper".into()];
-        manifest.save_ron(&tmp.join("claw.project.ron")).unwrap();
+        manifest.save_ron(&tmp.join("splax.project.ron")).unwrap();
 
         std::fs::write(
             tmp.join("scripts/autoloads/state_keeper.luau"),

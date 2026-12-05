@@ -14,8 +14,81 @@ struct SortParams {
     hist_len: u32,
 }
 
-/// Fast O(N) 12-bit CPU Counting Sort (back-to-front), respecting GPU instance transforms,
-/// Active flags, and Track A/B partitioning:
+/// Encode positive linear camera depth into a 31-bit back-to-front sortable key matching
+/// `project_splats.wgsl::encode_back_to_front_depth_key` bit-for-bit (exact IEEE-754 f32 order).
+#[inline]
+pub fn encode_back_to_front_depth_key_31(depth: f32) -> u32 {
+    let depth_bits = depth.max(1e-6).to_bits();
+    (!depth_bits & 0x7FFF_FFFF).min(0x7FFF_FFFE)
+}
+
+/// Stable O(N) 3-pass LSD radix sort for 31-bit keys (`11 + 11 + 9` bits, 8KB L1-resident histogram).
+fn radix_sort_31bit_pairs(pairs: &mut Vec<(u32, u32)>, scratch: &mut Vec<(u32, u32)>) {
+    let n = pairs.len();
+    if n <= 1 {
+        return;
+    }
+    scratch.resize(n, (0, 0));
+
+    // Pass 0: bits 0..11 (2048 buckets) -> pairs into scratch
+    let mut counts = [0u32; 2048];
+    for &(k, _) in pairs.iter() {
+        counts[(k & 0x7FF) as usize] += 1;
+    }
+    let mut sum = 0u32;
+    for c in counts.iter_mut() {
+        let v = *c;
+        *c = sum;
+        sum += v;
+    }
+    for &(k, idx) in pairs.iter() {
+        let b = (k & 0x7FF) as usize;
+        let dst = counts[b] as usize;
+        scratch[dst] = (k, idx);
+        counts[b] += 1;
+    }
+
+    // Pass 1: bits 11..22 (2048 buckets) -> scratch into pairs
+    counts.fill(0);
+    for &(k, _) in scratch.iter() {
+        counts[((k >> 11) & 0x7FF) as usize] += 1;
+    }
+    sum = 0;
+    for c in counts.iter_mut() {
+        let v = *c;
+        *c = sum;
+        sum += v;
+    }
+    for &(k, idx) in scratch.iter() {
+        let b = ((k >> 11) & 0x7FF) as usize;
+        let dst = counts[b] as usize;
+        pairs[dst] = (k, idx);
+        counts[b] += 1;
+    }
+
+    // Pass 2: bits 22..31 (512 buckets) -> pairs into scratch, then swap back
+    let mut hi_counts = [0u32; 512];
+    for &(k, _) in pairs.iter() {
+        hi_counts[((k >> 22) & 0x1FF) as usize] += 1;
+    }
+    sum = 0;
+    for c in hi_counts.iter_mut() {
+        let v = *c;
+        *c = sum;
+        sum += v;
+    }
+    for &(k, idx) in pairs.iter() {
+        let b = ((k >> 22) & 0x1FF) as usize;
+        let dst = hi_counts[b] as usize;
+        scratch[dst] = (k, idx);
+        hi_counts[b] += 1;
+    }
+
+    std::mem::swap(pairs, scratch);
+}
+
+/// Fast O(N) stable 31-bit float-exact CPU Radix Sort (back-to-front), respecting GPU instance
+/// transforms, Active flags, and Track A/B partitioning (matches GPU 32-bit Radix Sort bit-for-bit):
 /// - `[0 .. opaque_count)`: visible opaque surface splats sorted back-to-front
 /// - `[opaque_count .. opaque_count + vol_count)`: visible `VolumetricMedia` splats sorted back-to-front
 /// Returns `(opaque_count, vol_count)`.
@@ -30,16 +103,13 @@ pub fn cpu_counting_sort_back_to_front(
     virt_h: u32,
     out_indices: &mut Vec<u32>,
 ) -> (u32, u32) {
-    const BUCKETS: usize = 4096;
     let u = camera.build_uniform(virt_w, virt_h, 0.0);
     let view = Mat4::from_cols_array_2d(&u.view);
     let near = camera.near;
-    let inv_range = 1.0 / (camera.far - camera.near).max(1e-4);
+    let far = camera.far;
 
-    let mut counts_op = [0u32; BUCKETS];
-    let mut counts_vol = [0u32; BUCKETS];
-    let mut keys_op = Vec::with_capacity(splats.len());
-    let mut keys_vol = Vec::new();
+    let mut keys_op: Vec<(u32, u32)> = Vec::with_capacity(splats.len());
+    let mut keys_vol: Vec<(u32, u32)> = Vec::new();
 
     for (idx, s) in splats.iter().enumerate() {
         if s.pos_density[3] <= 0.001 {
@@ -67,51 +137,32 @@ pub fn cpu_counting_sort_back_to_front(
         }
         let p = view * world_p;
         let depth = -p.z;
-        if depth <= near || depth >= camera.far {
+        if !(depth > near && depth < far) {
             continue;
         }
-        let norm = ((depth - near) * inv_range).clamp(0.0, 1.0);
-        let bucket = ((1.0 - norm) * (BUCKETS - 1) as f32) as usize;
+        let key = encode_back_to_front_depth_key_31(depth);
         if is_vol {
-            counts_vol[bucket] += 1;
-            keys_vol.push((bucket as u16, idx as u32));
+            keys_vol.push((key, idx as u32));
         } else {
-            counts_op[bucket] += 1;
-            keys_op.push((bucket as u16, idx as u32));
+            keys_op.push((key, idx as u32));
         }
     }
+
+    let mut scratch: Vec<(u32, u32)> = Vec::new();
+    radix_sort_31bit_pairs(&mut keys_op, &mut scratch);
+    radix_sort_31bit_pairs(&mut keys_vol, &mut scratch);
 
     let op_count = keys_op.len();
     let vol_count = keys_vol.len();
-    out_indices.resize(op_count + vol_count, 0);
-
-    let mut offsets = [0u32; BUCKETS];
-    let mut sum = 0u32;
-    for b in 0..BUCKETS {
-        offsets[b] = sum;
-        sum += counts_op[b];
-    }
-    for (bucket, idx) in keys_op {
-        let dst = offsets[bucket as usize] as usize;
-        out_indices[dst] = idx;
-        offsets[bucket as usize] += 1;
-    }
-
-    let mut vsum = op_count as u32;
-    for b in 0..BUCKETS {
-        offsets[b] = vsum;
-        vsum += counts_vol[b];
-    }
-    for (bucket, idx) in keys_vol {
-        let dst = offsets[bucket as usize] as usize;
-        out_indices[dst] = idx;
-        offsets[bucket as usize] += 1;
-    }
+    out_indices.clear();
+    out_indices.reserve(op_count + vol_count);
+    out_indices.extend(keys_op.iter().map(|&(_, idx)| idx));
+    out_indices.extend(keys_vol.iter().map(|&(_, idx)| idx));
 
     (op_count as u32, vol_count as u32)
 }
 
-/// Full-GPU 2-pass 8-bit LSD Radix Sort (16-bit depth keys, 256 buckets, 100% stable).
+/// Full-GPU 4-pass 8-bit LSD Radix Sort (32-bit exact float depth keys + partition bit, 256 buckets, 100% stable).
 pub struct GpuRadixSorter {
     bgl: wgpu::BindGroupLayout,
     histogram_pipeline: wgpu::ComputePipeline,
@@ -119,14 +170,12 @@ pub struct GpuRadixSorter {
     scan_spine_pipeline: wgpu::ComputePipeline,
     add_spine_pipeline: wgpu::ComputePipeline,
     scatter_pipeline: wgpu::ComputePipeline,
-    params_pass0_buf: wgpu::Buffer,
-    params_pass1_buf: wgpu::Buffer,
+    params_pass_bufs: [wgpu::Buffer; 4],
     keys_b_buf: wgpu::Buffer,
     vals_b_buf: wgpu::Buffer,
     block_hist_buf: wgpu::Buffer,
     block_sums_buf: wgpu::Buffer,
-    bg_pass0: Option<wgpu::BindGroup>,
-    bg_pass1: Option<wgpu::BindGroup>,
+    bg_passes: Option<[wgpu::BindGroup; 4]>,
     capacity_padded: u32,
 }
 
@@ -212,14 +261,17 @@ impl GpuRadixSorter {
             scan_spine_pipeline,
             add_spine_pipeline,
             scatter_pipeline,
-            params_pass0_buf: make_uniform("radix_params_0"),
-            params_pass1_buf: make_uniform("radix_params_1"),
+            params_pass_bufs: [
+                make_uniform("radix_params_0"),
+                make_uniform("radix_params_1"),
+                make_uniform("radix_params_2"),
+                make_uniform("radix_params_3"),
+            ],
             keys_b_buf: make_scratch("radix_keys_b", 1024),
             vals_b_buf: make_scratch("radix_vals_b", 1024),
             block_hist_buf: make_scratch("radix_block_hist", 256 * 4),
             block_sums_buf: make_scratch("radix_block_sums", 256),
-            bg_pass0: None,
-            bg_pass1: None,
+            bg_passes: None,
             capacity_padded: 0,
         }
     }
@@ -236,7 +288,7 @@ impl GpuRadixSorter {
         let hist_len = 256 * num_blocks;
         let num_chunks = hist_len.div_ceil(RADIX_BLOCK_SIZE);
 
-        if padded_n > self.capacity_padded || self.bg_pass0.is_none() {
+        if padded_n > self.capacity_padded || self.bg_passes.is_none() {
             let elem_bytes = (padded_n as u64) * 4;
             let hist_bytes = (hist_len as u64) * 4;
             let sums_bytes = (num_chunks.max(1) as u64) * 4;
@@ -268,59 +320,57 @@ impl GpuRadixSorter {
             self.capacity_padded = padded_n;
         }
 
-        let p0 = SortParams {
-            num_elements: padded_n,
-            num_blocks,
-            shift: 0,
-            hist_len,
-        };
-        let p1 = SortParams {
-            num_elements: padded_n,
-            num_blocks,
-            shift: 8,
-            hist_len,
-        };
-        queue.write_buffer(&self.params_pass0_buf, 0, bytemuck::bytes_of(&p0));
-        queue.write_buffer(&self.params_pass1_buf, 0, bytemuck::bytes_of(&p1));
+        const SHIFTS: [u32; 4] = [0, 8, 16, 24];
+        const BG_LABELS: [&str; 4] = [
+            "radix_bg_pass0",
+            "radix_bg_pass1",
+            "radix_bg_pass2",
+            "radix_bg_pass3",
+        ];
 
-        self.bg_pass0 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_bg_pass0"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params_pass0_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.vals_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
-            ],
-        }));
+        for (i, &shift) in SHIFTS.iter().enumerate() {
+            let p = SortParams {
+                num_elements: padded_n,
+                num_blocks,
+                shift,
+                hist_len,
+            };
+            queue.write_buffer(&self.params_pass_bufs[i], 0, bytemuck::bytes_of(&p));
+        }
 
-        self.bg_pass1 = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_bg_pass1"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params_pass1_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: self.keys_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: self.vals_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: keys_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: vals_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
-            ],
-        }));
+        // Ping-pong: pass 0 (A->B), pass 1 (B->A), pass 2 (A->B), pass 3 (B->A) -> final output in A!
+        let bgs = std::array::from_fn(|i| {
+            let (k_in, v_in, k_out, v_out) = if i % 2 == 0 {
+                (keys_a, vals_a, &self.keys_b_buf, &self.vals_b_buf)
+            } else {
+                (&self.keys_b_buf, &self.vals_b_buf, keys_a, vals_a)
+            };
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some(BG_LABELS[i]),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params_pass_bufs[i].as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: k_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: v_in.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: k_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: v_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
+                ],
+            })
+        });
+        self.bg_passes = Some(bgs);
     }
 
     pub fn encode_sort(&self, encoder: &mut wgpu::CommandEncoder, padded_n: u32) {
-        let (Some(bg0), Some(bg1)) = (&self.bg_pass0, &self.bg_pass1) else {
+        let Some(ref bgs) = self.bg_passes else {
             return;
         };
         let num_blocks = (padded_n / RADIX_BLOCK_SIZE).max(1);
         let hist_len = 256 * num_blocks;
         let num_chunks = hist_len.div_ceil(RADIX_BLOCK_SIZE);
 
-        for bg in [bg0, bg1] {
+        for bg in bgs.iter() {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("radix_sort_pass"),
                 timestamp_writes: None,
@@ -364,6 +414,42 @@ mod tests {
     use wgpu::util::DeviceExt;
 
     #[test]
+    fn encode_back_to_front_depth_key_is_strictly_monotonic_at_sub_millimeter_steps() {
+        // Previously 15-bit linear over [0.1, 120.0] had step size ~0.00366, collapsing these depths!
+        let depths = [15.0000f32, 15.0001, 15.0002, 15.0005, 15.0010, 120.0, 5000.0];
+        for w in depths.windows(2) {
+            let k_near = encode_back_to_front_depth_key_31(w[0]);
+            let k_far = encode_back_to_front_depth_key_31(w[1]);
+            assert!(
+                k_far < k_near,
+                "farther depth {} (key {:#x}) must sort before closer depth {} (key {:#x})",
+                w[1],
+                k_far,
+                w[0],
+                k_near
+            );
+            assert!(k_near <= 0x7FFF_FFFE);
+            assert!(k_far <= 0x7FFF_FFFE);
+        }
+    }
+
+    #[test]
+    fn cpu_radix_sort_resolves_fine_depth_differences_and_preserves_stability() {
+        let mut pairs = vec![
+            (encode_back_to_front_depth_key_31(15.0001), 0u32),
+            (encode_back_to_front_depth_key_31(15.0003), 1u32),
+            (encode_back_to_front_depth_key_31(15.0002), 2u32),
+            (encode_back_to_front_depth_key_31(15.0002), 3u32),
+            (encode_back_to_front_depth_key_31(15.0000), 4u32),
+        ];
+        let mut scratch = Vec::new();
+        radix_sort_31bit_pairs(&mut pairs, &mut scratch);
+        let order: Vec<u32> = pairs.iter().map(|&(_, idx)| idx).collect();
+        // Back-to-front: 15.0003 (1), 15.0002 (2 then 3 stably), 15.0001 (0), 15.0000 (4)
+        assert_eq!(order, vec![1, 2, 3, 0, 4]);
+    }
+
+    #[test]
     fn gpu_radix_sort_sorts_65536_random_pairs() {
         let gpu = match engine_gpu::context::GpuContext::new_headless() {
             Ok(g) => g,
@@ -378,7 +464,9 @@ mod tests {
             x ^= x << 13;
             x ^= x >> 17;
             x ^= x << 5;
-            keys.push(x & 0xFFFF);
+            // Exercise full 32-bit key space including partition bit 31 and 0xFFFF_FFFF sentinel
+            let key = if i % 257 == 0 { 0xFFFF_FFFF } else { x };
+            keys.push(key);
             vals.push(i as u32);
         }
 
@@ -426,6 +514,10 @@ mod tests {
         for i in 0..n {
             if i > 0 {
                 assert!(ok[i - 1] <= ok[i]);
+                if ok[i - 1] == ok[i] {
+                    // Verify LSD radix sort stability!
+                    assert!(ov[i - 1] < ov[i]);
+                }
             }
             assert_eq!(keys[ov[i] as usize], ok[i]);
         }

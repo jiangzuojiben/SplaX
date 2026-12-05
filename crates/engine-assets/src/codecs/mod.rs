@@ -88,7 +88,7 @@ impl AssetFormat {
             AssetFormat::CompressedPly => "PlayCanvas Compressed PLY",
             AssetFormat::Spz => "Niantic SPZ",
             AssetFormat::DotSplat => "Antimatter15 .splat",
-            AssetFormat::InkRaw => "CodeClaw/Ink 64B Raw",
+            AssetFormat::InkRaw => "SplaX/Ink 64B Raw",
             AssetFormat::Glb => "glTF 2.0 Binary (.glb)",
             AssetFormat::Gltf => "glTF 2.0 (.gltf)",
             AssetFormat::Obj => "Wavefront OBJ",
@@ -101,11 +101,11 @@ impl AssetFormat {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CoordSystem {
-    /// Automatic per-format default: `OpenCvYDown` for PLY/.splat/SPZ, `CodeClawYUp` for glTF/OBJ/VOX.
+    /// Automatic per-format default: `OpenCvYDown` for PLY/.splat/SPZ, `SplaxYUp` for glTF/OBJ/VOX.
     #[default]
     Auto,
-    /// Right-handed Y-up, -Z forward (CodeClaw / glTF / OBJ).
-    CodeClawYUp,
+    /// Right-handed Y-up, -Z forward (SplaX / glTF / OBJ).
+    SplaxYUp,
     /// Right-handed Y-down, +Z forward (COLMAP / 3DGS PLY / Scaniverse SPZ).
     OpenCvYDown,
 }
@@ -121,7 +121,7 @@ impl CoordSystem {
                 | AssetFormat::Gltf
                 | AssetFormat::Obj
                 | AssetFormat::Vox
-                | AssetFormat::InkRaw => CoordSystem::CodeClawYUp,
+                | AssetFormat::InkRaw => CoordSystem::SplaxYUp,
             },
             other => other,
         }
@@ -151,7 +151,7 @@ pub struct AssetImportOptions {
     /// Upper cap on splats generated when sampling dense meshes (default 50,000).
     #[serde(default = "default_max_mesh_splats")]
     pub max_splats: u32,
-    /// When true, applies CodeClaw/Ink stylized pixel-art disc footprint (`HardDisc`) on sampled meshes.
+    /// When true, applies SplaX/Ink stylized pixel-art disc footprint (`HardDisc`) on sampled meshes.
     #[serde(default = "default_true")]
     pub stylize_pixel: bool,
     /// Coordinate convention override (`Auto` picks the spec default for each format).
@@ -212,7 +212,7 @@ impl AssetImportOptions {
             &mut h,
             match s.coord_system {
                 CoordSystem::Auto => 0,
-                CoordSystem::CodeClawYUp => 1,
+                CoordSystem::SplaxYUp => 1,
                 CoordSystem::OpenCvYDown => 2,
             },
         );
@@ -265,7 +265,7 @@ impl Default for AssetExportOptions {
     }
 }
 
-/// Structured inspection summary returned by `inspect_asset_file` & `claw asset stats`.
+/// Structured inspection summary returned by `inspect_asset_file` & `splax asset stats`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AssetFileStats {
     pub path: String,
@@ -280,12 +280,12 @@ pub struct AssetFileStats {
     pub bounds_max: [f32; 3],
 }
 
-/// Exact coordinate involution between CodeClaw Y-up and OpenCV Y-down (+Z forward).
+/// Exact coordinate involution between SplaX Y-up and OpenCV Y-down (+Z forward).
 #[inline]
 pub fn convert_pos(p: Vec3, coord: CoordSystem) -> Vec3 {
     match coord {
         CoordSystem::OpenCvYDown => Vec3::new(p.x, -p.y, -p.z),
-        CoordSystem::CodeClawYUp | CoordSystem::Auto => p,
+        CoordSystem::SplaxYUp | CoordSystem::Auto => p,
     }
 }
 
@@ -306,7 +306,7 @@ pub fn convert_quat(q: Quat, coord: CoordSystem) -> Quat {
     let qn = safe_normalize_quat(q);
     let out = match coord {
         CoordSystem::OpenCvYDown => safe_normalize_quat(Quat::from_xyzw(qn.x, -qn.y, -qn.z, qn.w)),
-        CoordSystem::CodeClawYUp | CoordSystem::Auto => qn,
+        CoordSystem::SplaxYUp | CoordSystem::Auto => qn,
     };
     if out.w < 0.0 { -out } else { out }
 }
@@ -326,7 +326,7 @@ pub fn shortest_axis_normal(quat: Quat, scale: Vec3) -> Vec3 {
     if n.length_squared() > 1e-4 { n } else { Vec3::Y }
 }
 
-/// Construct a sanitized `SplatGpu` from canonical 3DGS attributes in CodeClaw Y-up space.
+/// Construct a sanitized `SplatGpu` from canonical 3DGS attributes in SplaX Y-up space.
 #[inline]
 pub fn splat_from_gaussian(
     pos: Vec3,
@@ -907,7 +907,7 @@ end_header\n\
 
     #[test]
     fn obj_mtl_png_texture_and_export_roundtrip() {
-        let dir = std::env::temp_dir().join("codeclaw_obj_mtl_test");
+        let dir = std::env::temp_dir().join("splax_obj_mtl_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -1057,7 +1057,7 @@ f 1/1 2/2 3/3 4/4\n",
 
     #[test]
     fn asset_server_caches_by_uri_and_import_options() {
-        let dir = std::env::temp_dir().join("codeclaw_asset_opts_cache_test");
+        let dir = std::env::temp_dir().join("splax_asset_opts_cache_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let obj_path = dir.join("tri.obj");
@@ -1247,6 +1247,7 @@ end_header\n".to_vec();
             indices: vec![0, 1, 2, 3, 4, 5],
             base_color: [0.8, 0.4, 0.2, 1.0],
             texture: None,
+            ..Default::default()
         };
         let wb_mesh = mesh_to_splats::bake_mesh_primitives_to_splats(
             "nan_mesh",
@@ -1262,5 +1263,250 @@ end_header\n".to_vec();
             assert!(s.pos_density[0].is_finite() && s.pos_density[1].is_finite() && s.pos_density[2].is_finite());
             assert!(s.cov0_color[0].is_finite());
         }
+    }
+
+    #[test]
+    fn gltf_jpeg_pbr_emissive_normal_and_skinning_import() {
+        use engine_splat::types::{unpack_local_mat_slot, unpack_normal_anim};
+        use std::io::Cursor;
+
+        // 1. Encode a 4x4 JPEG baseColor texture (solid orange-ish)
+        let mut jpeg_img = image::RgbImage::new(4, 4);
+        for p in jpeg_img.pixels_mut() {
+            *p = image::Rgb([220, 120, 40]);
+        }
+        let mut jpeg_bytes = Vec::new();
+        image::DynamicImage::ImageRgb8(jpeg_img)
+            .write_to(&mut Cursor::new(&mut jpeg_bytes), image::ImageFormat::Jpeg)
+            .unwrap();
+
+        // 2. Encode a 4x4 PNG tangent-space normal map tilted strongly toward +X
+        let mut nrm_img = image::RgbaImage::new(4, 4);
+        for p in nrm_img.pixels_mut() {
+            *p = image::Rgba([230, 128, 175, 255]);
+        }
+        let mut nrm_png = Vec::new();
+        image::DynamicImage::ImageRgba8(nrm_img)
+            .write_to(&mut Cursor::new(&mut nrm_png), image::ImageFormat::Png)
+            .unwrap();
+
+        // 3. Encode a 4x4 PNG emissive mask (left half black, right half bright green)
+        let mut em_img = image::RgbaImage::new(4, 4);
+        for (x, _y, p) in em_img.enumerate_pixels_mut() {
+            *p = if x >= 2 {
+                image::Rgba([0, 255, 120, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            };
+        }
+        let mut em_png = Vec::new();
+        image::DynamicImage::ImageRgba8(em_img)
+            .write_to(&mut Cursor::new(&mut em_png), image::ImageFormat::Png)
+            .unwrap();
+
+        // Build BIN chunk with:
+        // - prim0 quad (4 verts, 6 indices): JPEG + normalTexture + emissiveTexture + JOINTS_0 + WEIGHTS_0
+        // - prim1 triangle (3 verts, 3 indices): unlit emissive material
+        let mut bin = Vec::<u8>::new();
+        let pad4 = |b: &mut Vec<u8>| {
+            while !b.len().is_multiple_of(4) {
+                b.push(0);
+            }
+        };
+
+        let pos0: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [1.0, 1.0, 0.0],
+            [0.0, 1.0, 0.0],
+        ];
+        let nrm0: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4];
+        let uv0: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let joints0: [[u8; 4]; 4] = [[0, 1, 0, 0], [1, 0, 0, 0], [1, 2, 0, 0], [0, 2, 0, 0]];
+        let weights0: [[f32; 4]; 4] = [
+            [0.8, 0.2, 0.0, 0.0],
+            [0.7, 0.3, 0.0, 0.0],
+            [0.6, 0.4, 0.0, 0.0],
+            [0.5, 0.5, 0.0, 0.0],
+        ];
+        let idx0: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let pos1: [[f32; 3]; 3] = [[2.0, 0.0, 0.0], [3.0, 0.0, 0.0], [2.5, 1.0, 0.0]];
+        let idx1: [u16; 3] = [0, 1, 2];
+
+        let push_slice = |b: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            let off = b.len();
+            b.extend_from_slice(bytes);
+            let len = bytes.len();
+            pad4(b);
+            (off, len)
+        };
+
+        let (bv_pos0, len_pos0) = push_slice(&mut bin, bytemuck::cast_slice(&pos0));
+        let (bv_nrm0, len_nrm0) = push_slice(&mut bin, bytemuck::cast_slice(&nrm0));
+        let (bv_uv0, len_uv0) = push_slice(&mut bin, bytemuck::cast_slice(&uv0));
+        let (bv_j0, len_j0) = push_slice(&mut bin, bytemuck::cast_slice(&joints0));
+        let (bv_w0, len_w0) = push_slice(&mut bin, bytemuck::cast_slice(&weights0));
+        let (bv_idx0, len_idx0) = push_slice(&mut bin, bytemuck::cast_slice(&idx0));
+        let (bv_pos1, len_pos1) = push_slice(&mut bin, bytemuck::cast_slice(&pos1));
+        let (bv_idx1, len_idx1) = push_slice(&mut bin, bytemuck::cast_slice(&idx1));
+        let (bv_jpeg, len_jpeg) = push_slice(&mut bin, &jpeg_bytes);
+        let (bv_nrm_png, len_nrm_png) = push_slice(&mut bin, &nrm_png);
+        let (bv_em_png, len_em_png) = push_slice(&mut bin, &em_png);
+
+        let root = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": bv_pos0, "byteLength": len_pos0 },
+                { "buffer": 0, "byteOffset": bv_nrm0, "byteLength": len_nrm0 },
+                { "buffer": 0, "byteOffset": bv_uv0, "byteLength": len_uv0 },
+                { "buffer": 0, "byteOffset": bv_j0, "byteLength": len_j0 },
+                { "buffer": 0, "byteOffset": bv_w0, "byteLength": len_w0 },
+                { "buffer": 0, "byteOffset": bv_idx0, "byteLength": len_idx0 },
+                { "buffer": 0, "byteOffset": bv_pos1, "byteLength": len_pos1 },
+                { "buffer": 0, "byteOffset": bv_idx1, "byteLength": len_idx1 },
+                { "buffer": 0, "byteOffset": bv_jpeg, "byteLength": len_jpeg },
+                { "buffer": 0, "byteOffset": bv_nrm_png, "byteLength": len_nrm_png },
+                { "buffer": 0, "byteOffset": bv_em_png, "byteLength": len_em_png }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5121, "count": 4, "type": "VEC4" },
+                { "bufferView": 4, "componentType": 5126, "count": 4, "type": "VEC4" },
+                { "bufferView": 5, "componentType": 5123, "count": 6, "type": "SCALAR" },
+                { "bufferView": 6, "componentType": 5126, "count": 3, "type": "VEC3" },
+                { "bufferView": 7, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ],
+            "images": [
+                { "bufferView": 8, "mimeType": "image/jpeg" },
+                { "bufferView": 9, "mimeType": "image/png" },
+                { "bufferView": 10, "mimeType": "image/png" }
+            ],
+            "textures": [
+                { "source": 0 },
+                { "source": 1 },
+                { "source": 2 }
+            ],
+            "materials": [
+                {
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 0 },
+                        "metallicFactor": 0.85,
+                        "roughnessFactor": 0.25
+                    },
+                    "normalTexture": { "index": 1, "scale": 1.0 },
+                    "emissiveTexture": { "index": 2 },
+                    "emissiveFactor": [0.1, 1.0, 0.4],
+                    "extensions": {
+                        "KHR_materials_emissive_strength": { "emissiveStrength": 3.5 }
+                    }
+                },
+                {
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.1, 0.9, 0.8, 1.0]
+                    },
+                    "emissiveFactor": [0.0, 1.0, 0.5],
+                    "extensions": {
+                        "KHR_materials_unlit": {},
+                        "KHR_materials_emissive_strength": { "emissiveStrength": 4.0 }
+                    }
+                }
+            ],
+            "meshes": [{
+                "primitives": [
+                    {
+                        "attributes": {
+                            "POSITION": 0,
+                            "NORMAL": 1,
+                            "TEXCOORD_0": 2,
+                            "JOINTS_0": 3,
+                            "WEIGHTS_0": 4
+                        },
+                        "indices": 5,
+                        "material": 0
+                    },
+                    {
+                        "attributes": { "POSITION": 6 },
+                        "indices": 7,
+                        "material": 1
+                    }
+                ]
+            }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+
+        let mut json_bytes = serde_json::to_vec(&root).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(0x20);
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let wb = gltf_codec::decode_glb(
+            "mech_patch_test.glb",
+            &glb,
+            &AssetImportOptions {
+                res: Some(0.1),
+                ..AssetImportOptions::default()
+            },
+        )
+        .expect("decode_glb with JPEG + normalMap + emissiveTexture + skinning");
+
+        assert!(wb.splats.len() > 40);
+        assert_eq!(wb.skin_weights.len(), wb.splats.len());
+        // Slot 0 = default, Slot 1 = mat0 base, Slot 2 = mat0 emissive, Slot 3 = mat1 unlit emissive
+        assert_eq!(wb.materials.len(), 4);
+        assert!((wb.materials[1].pbr_params[0] - 0.85).abs() < 1e-3);
+        assert!((wb.materials[1].pbr_params[1] - 0.25).abs() < 1e-3);
+        assert_eq!(wb.materials[1].emissive_sss[1], 0.0);
+        assert!((wb.materials[2].emissive_sss[1] - 3.5).abs() < 1e-2);
+        assert_eq!((wb.materials[3].packed_ext[0] >> 24) & 0xF, 0, "mat1 must be Unlit");
+        assert!((wb.materials[3].emissive_sss[1] - 4.0).abs() < 1e-2);
+
+        let mut saw_slot1 = false;
+        let mut saw_slot2 = false;
+        let mut saw_slot3 = false;
+        let mut saw_tilted_normal = false;
+        let mut saw_blended_skin = false;
+        for (idx, sp) in wb.splats.iter().enumerate() {
+            let slot = unpack_local_mat_slot(sp.cov1_kind[3]);
+            match slot {
+                1 => saw_slot1 = true,
+                2 => saw_slot2 = true,
+                3 => saw_slot3 = true,
+                _ => {}
+            }
+            if slot == 1 || slot == 2 {
+                let (n, _) = unpack_normal_anim(sp.anim_extra[3]);
+                if n.x > 0.2 {
+                    saw_tilted_normal = true;
+                }
+            }
+            let (j, w) = wb.skin_weights[idx];
+            let sum: f32 = w.iter().sum();
+            assert!((sum - 1.0).abs() < 1e-3, "skin weights must sum to 1.0, got {sum}");
+            if w[0] > 0.05 && w[1] > 0.05 && j[0] != j[1] {
+                saw_blended_skin = true;
+            }
+        }
+        assert!(saw_slot1, "expected base non-emissive splats on slot 1");
+        assert!(saw_slot2, "expected emissive-mask splats routed to slot 2");
+        assert!(saw_slot3, "expected second material splats routed to slot 3");
+        assert!(saw_tilted_normal, "normalTexture must perturb sampled splat normals toward +X");
+        assert!(saw_blended_skin, "JOINTS_0/WEIGHTS_0 must produce multi-bone blended splat skin weights");
     }
 }

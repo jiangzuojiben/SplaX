@@ -1,13 +1,16 @@
 use crate::commands::{ScriptCommand, ScriptLogEntry, ScriptLogLevel, ScriptStepOutput};
 use crate::gas_bridge::{FrameBridge, build_script_context};
 use crate::reloader::ScriptHotReloader;
+pub use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
 use crate::tasks::{
     RunningAbilityTask, TASK_API_BOOTSTRAP_LUAU, TaskWaitCondition, parse_wait_condition,
 };
 use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
 use engine_chemistry::EnvironmentFieldComp;
+use engine_core::time::{Duration, Instant};
 use engine_ecs::components::{
-    Active, CustomDataComp, EntityId, ScriptComp, ScriptValue, Tags, Transform,
+    Active, CustomDataComp, DirectionalLightComp, EntityId, PointLightComp, RectLightComp,
+    ScriptComp, ScriptValue, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, GameWorld};
 use engine_gameplay::{
@@ -22,66 +25,19 @@ use engine_splat::PixelMaterialComp;
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp};
 use engine_terrain::TerrainComp;
 use engine_ui::UiCanvasComp;
-use engine_vfs::{InputActionMap, Vfs};
+use engine_vfs::Vfs;
 use mlua::{Function, Lua, LuaSerdeExt, RegistryKey, Table, Thread, ThreadStatus, Value, VmState};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 const DEFAULT_INTERRUPT_LIMIT: u64 = 250_000;
 const DEFAULT_MEMORY_LIMIT_BYTES: usize = 64 * 1024 * 1024;
 const HOT_RELOAD_POLL_INTERVAL: Duration = Duration::from_millis(250);
 const MAX_CONSOLE_LOGS: usize = 256;
 const MAX_COMMAND_FLUSH_DEPTH: usize = 6;
-
-/// Live per-frame input, camera, viewport, UI-click & scene snapshot pushed by `EngineHost`
-/// into `LuauRuntime` so `ctx.input.*`, `ctx.camera.*`, `ctx.ui.was_clicked`, and `ctx.scene.current`
-/// stay synchronized without changing legacy `step_tick(...)` signatures.
-#[derive(Clone, Debug)]
-pub struct ScriptRuntimeSnapshot {
-    pub keys_just_released: HashSet<String>,
-    pub mouse_pos: [f32; 2],
-    pub mouse_delta: [f32; 2],
-    pub mouse_wheel: f32,
-    pub mouse_pressed: [bool; 3],
-    pub mouse_just_pressed: [bool; 3],
-    pub input_actions: InputActionMap,
-    pub enhanced_input: crate::gas_bridge::EnhancedInputSnapshot,
-    pub cvar_snapshot: HashMap<String, String>,
-    pub profiler_stats: engine_debug::ProfilerStats,
-    pub camera_eye: [f32; 3],
-    pub camera_target: [f32; 3],
-    pub camera_fov_deg: f32,
-    pub viewport_size: [u32; 2],
-    pub clicked_ui_nodes: Vec<String>,
-    pub current_scene_uri: String,
-}
-
-impl Default for ScriptRuntimeSnapshot {
-    fn default() -> Self {
-        Self {
-            keys_just_released: HashSet::new(),
-            mouse_pos: [0.0, 0.0],
-            mouse_delta: [0.0, 0.0],
-            mouse_wheel: 0.0,
-            mouse_pressed: [false; 3],
-            mouse_just_pressed: [false; 3],
-            input_actions: InputActionMap::default(),
-            enhanced_input: crate::gas_bridge::EnhancedInputSnapshot::default(),
-            cvar_snapshot: HashMap::new(),
-            profiler_stats: engine_debug::ProfilerStats::default(),
-            camera_eye: [0.0, 2.0, 6.0],
-            camera_target: [0.0, 0.0, 0.0],
-            camera_fov_deg: 45.0,
-            viewport_size: [640, 360],
-            clicked_ui_nodes: Vec::new(),
-            current_scene_uri: String::new(),
-        }
-    }
-}
 
 struct ActiveTimer {
     id: u64,
@@ -189,7 +145,7 @@ impl LuauRuntime {
         // Bootstrap pure-Luau coroutine yield bridge before sandboxing
         let task_factory: Function = lua
             .load(TASK_API_BOOTSTRAP_LUAU)
-            .set_name("@claw_task_bootstrap")
+            .set_name("@splax_task_bootstrap")
             .eval()
             .map_err(|e| format!("Failed to bootstrap Luau task API: {e}"))?;
         let task_factory_key = lua
@@ -254,6 +210,10 @@ impl LuauRuntime {
     }
 
     /// Re-root both entry-module lookup AND sandboxed `require()` onto a new scripts directory.
+    pub fn backend_kind(&self) -> ScriptBackendKind {
+        ScriptBackendKind::MluaNative
+    }
+
     pub fn set_scripts_root(&mut self, new_root: PathBuf) {
         self.scripts_root = new_root.clone();
         self.reloader = ScriptHotReloader::new(&new_root);
@@ -263,7 +223,7 @@ impl LuauRuntime {
         self.clear_module_caches();
     }
 
-    /// Bind a `Vfs` (Dev `DirVfs` or Shipping `ClawPakVfs`) so both entry scripts and `require()`
+    /// Bind a `Vfs` (Dev `DirVfs` or Shipping `SplaxPakVfs`) so both entry scripts and `require()`
     /// load transparently from project archives without hitting raw filesystem paths.
     pub fn set_vfs(&mut self, vfs: Option<Arc<dyn Vfs>>, scripts_dir_rel: impl Into<String>) {
         let rel = scripts_dir_rel.into().trim_matches('/').to_string();
@@ -316,7 +276,7 @@ impl LuauRuntime {
         self.runtime_snapshot = snapshot;
     }
 
-    /// Configure Godot-style Project Autoload Singletons (from `claw.project.ron` `scripts.autoloads`).
+    /// Configure Godot-style Project Autoload Singletons (from `splax.project.ron` `scripts.autoloads`).
     pub fn set_autoload_modules(&mut self, modules: &[String]) {
         self.autoload_modules.clear();
         for m in modules {
@@ -440,7 +400,7 @@ impl LuauRuntime {
         }
     }
 
-    /// Compile-check a Luau source string without executing it (used by `claw script check`).
+    /// Compile-check a Luau source string without executing it (used by `splax script check`).
     pub fn check_syntax(&self, source: &str, chunk_name: &str) -> Result<(), String> {
         self.reset_interrupt_budget();
         self.lua
@@ -571,7 +531,7 @@ impl LuauRuntime {
     }
 
     /// Poll `scripts_root` for modified `.luau` files and hot-reload them automatically (throttled
-    /// to 250ms and completely disabled in shipping `.clawpak` mode).
+    /// to 250ms and completely disabled in shipping `.splaxpak` mode).
     pub fn poll_hot_reload(&mut self) -> Vec<String> {
         if !self.hot_reload_enabled {
             return Vec::new();
@@ -584,7 +544,7 @@ impl LuauRuntime {
         self.poll_hot_reload_now()
     }
 
-    /// Force an immediate unthrottled hot-reload scan (used by explicit `claw script reload` & tests).
+    /// Force an immediate unthrottled hot-reload scan (used by explicit `splax script reload` & tests).
     pub fn poll_hot_reload_now(&mut self) -> Vec<String> {
         if !self.hot_reload_enabled {
             return Vec::new();
@@ -956,7 +916,7 @@ impl LuauRuntime {
         }
         self.tick_vfx_timers(world, dt, &mut out);
 
-        // 0b. Ensure & tick Project Autoload Singletons (`claw.project.ron` `scripts.autoloads`)
+        // 0b. Ensure & tick Project Autoload Singletons (`splax.project.ron` `scripts.autoloads`)
         self.step_autoloads(world, dt, sim_time, keys_pressed, keys_just_pressed, &mut out);
 
         // 0c. Advance general `ctx.timer` timers (`after` / `every`)
@@ -2378,6 +2338,84 @@ impl LuauRuntime {
                         }
                     }
                 }
+                ScriptCommand::SetMaterialEmissive {
+                    entity,
+                    intensity,
+                    color,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        if let Ok(mut mat) = world.ecs.get::<&mut PixelMaterialComp>(e) {
+                            if let Some(i) = intensity {
+                                mat.emissive_intensity = i.max(0.0);
+                            }
+                            if let Some(c) = color {
+                                mat.emissive_color = [c[0].max(0.0), c[1].max(0.0), c[2].max(0.0)];
+                            }
+                            out.dirty_instances.push(entity);
+                        }
+                    }
+                }
+                ScriptCommand::SetLight {
+                    entity,
+                    intensity,
+                    color,
+                    enabled,
+                } => {
+                    if let Some(e) = world.hecs_entity(entity) {
+                        let mut touched = false;
+                        if let Ok(mut dl) = world.ecs.get::<&mut DirectionalLightComp>(e) {
+                            if let Some(i) = intensity {
+                                dl.intensity = i.max(0.0);
+                            }
+                            if let Some(c) = color {
+                                dl.color = c;
+                            }
+                            if let Some(en) = enabled {
+                                dl.enabled = en;
+                            }
+                            touched = true;
+                        }
+                        if let Ok(mut pl) = world.ecs.get::<&mut PointLightComp>(e) {
+                            if let Some(i) = intensity {
+                                pl.intensity = i.max(0.0);
+                            }
+                            if let Some(c) = color {
+                                pl.color = c;
+                            }
+                            if let Some(en) = enabled {
+                                pl.enabled = en;
+                            }
+                            touched = true;
+                        }
+                        if let Ok(mut sl) = world.ecs.get::<&mut SpotLightComp>(e) {
+                            if let Some(i) = intensity {
+                                sl.intensity = i.max(0.0);
+                            }
+                            if let Some(c) = color {
+                                sl.color = c;
+                            }
+                            if let Some(en) = enabled {
+                                sl.enabled = en;
+                            }
+                            touched = true;
+                        }
+                        if let Ok(mut rl) = world.ecs.get::<&mut RectLightComp>(e) {
+                            if let Some(i) = intensity {
+                                rl.intensity = i.max(0.0);
+                            }
+                            if let Some(c) = color {
+                                rl.color = c;
+                            }
+                            if let Some(en) = enabled {
+                                rl.enabled = en;
+                            }
+                            touched = true;
+                        }
+                        if touched {
+                            out.dirty_instances.push(entity);
+                        }
+                    }
+                }
                 ScriptCommand::SpawnBlueprint { blueprint, ttl } => {
                     let has_vol = blueprint.has_comp("volume");
                     let spawned = world.spawn_blueprint(blueprint);
@@ -3441,6 +3479,9 @@ impl LuauRuntime {
                 }
                 ScriptCommand::VfxAction(act) => {
                     out.vfx_actions.push(act);
+                }
+                ScriptCommand::WindAction(act) => {
+                    out.wind_actions.push(act);
                 }
                 ScriptCommand::SequenceAction(act) => {
                     out.sequence_actions.push(act);
@@ -4606,49 +4647,7 @@ fn resolve_require_module_name(raw: &str, caller: Option<(&str, bool)>) -> Resul
     normalize_module_name(raw)
 }
 
-/// Normalize & validate a Luau module name, rejecting null bytes, path traversal (`..`),
-/// absolute paths, or Windows drive prefixes, with case-insensitive `.luau`/`.lua` stripping.
-pub fn normalize_module_name(raw: &str) -> Result<String, String> {
-    if raw.contains('\0') {
-        return Err("Null byte forbidden in script module path".to_string());
-    }
-    let trimmed = raw.trim().replace('\\', "/");
-    let lower = trimmed.to_ascii_lowercase();
-    let stripped = if lower.ends_with(".luau") {
-        &trimmed[..trimmed.len() - 5]
-    } else if lower.ends_with(".lua") {
-        &trimmed[..trimmed.len() - 4]
-    } else {
-        &trimmed
-    };
-    if stripped.is_empty() {
-        return Err("Empty Luau module path".to_string());
-    }
-    let path = Path::new(stripped);
-    if path.is_absolute() {
-        return Err(format!("Absolute script paths are forbidden: '{raw}'"));
-    }
-    let mut parts = Vec::new();
-    for comp in path.components() {
-        match comp {
-            Component::Normal(os) => {
-                let s = os.to_string_lossy();
-                if s.contains(':') {
-                    return Err(format!("Invalid script module segment: '{raw}'"));
-                }
-                parts.push(s.into_owned());
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
-                return Err(format!("Path traversal forbidden in script module: '{raw}'"));
-            }
-        }
-    }
-    if parts.is_empty() {
-        return Err(format!("Invalid script module path: '{raw}'"));
-    }
-    Ok(parts.join("/"))
-}
+// `normalize_module_name` is defined in `crate::snapshot` and re-exported at top of this module.
 
 fn read_script_from_vfs(vfs: &dyn Vfs, scripts_dir_rel: &str, norm_name: &str) -> Option<String> {
     read_script_from_vfs_with_kind(vfs, scripts_dir_rel, norm_name).map(|(s, _)| s)

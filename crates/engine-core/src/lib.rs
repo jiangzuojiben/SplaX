@@ -4,4 +4,6 @@ pub mod dirty;
 pub mod input;
 pub mod lighting;
 pub mod palette;
+pub mod platform;
 pub mod render_settings;
+pub mod time;

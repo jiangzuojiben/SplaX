@@ -28,7 +28,7 @@ impl Lcg {
     }
 }
 
-/// Summary statistics returned by `fit_cvol_to_gaussians` & `claw volume fit-gaussians`.
+/// Summary statistics returned by `fit_cvol_to_gaussians` & `splax volume fit-gaussians`.
 #[derive(Clone, Debug)]
 pub struct GaussianFitReport {
     pub splats: Vec<SplatGpu>,

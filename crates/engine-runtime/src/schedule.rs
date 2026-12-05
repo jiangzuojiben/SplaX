@@ -6,7 +6,7 @@ use engine_command::command::SimControl;
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use serde::{Deserialize, Serialize};
 
-/// The 8 explicit, strictly ordered stages of CodeClaw Engine's frame & sync pipeline:
+/// The 8 explicit, strictly ordered stages of SplaX Engine's frame & sync pipeline:
 /// `Command -> ScriptAndGas -> Animation -> Hierarchy -> AssetSync -> InstanceSync -> Physics -> Render`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ScheduleStage {
@@ -441,6 +441,10 @@ impl EngineSchedule {
         if anim_ran {
             self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
         }
+
+        // Stage 3b: Cinematics & VFX Runtime — advance Sequencers, CameraBrain, VfxSimulator,
+        // bouncing micro-debris, 3D lightning bolts, and upload unified GPU Live Overlay!
+        host.run_cinematics_and_vfx_stage(device, queue);
 
         // Stage 7: PhysicsStage — unified WGSL MLS-MPM / Rigid / Cloth substeps
         let stepped = host.encode_physics_stage(device, queue, encoder);

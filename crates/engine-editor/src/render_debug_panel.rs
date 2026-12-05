@@ -1,0 +1,751 @@
+//! UE5-style Hierarchical `View Mode` Menu, Unity/UE5 `Render Debugger` Panel & Viewport Debug Overlays.
+
+use crate::theme;
+use engine_command::command::{EngineCommand, RenderSettingsPatch};
+use engine_core::render_settings::{
+    DebugCompareMode, DebugQuadPreset, DebugView, DebugViewCategory, RenderDebugConfig,
+    RenderSettings, RenderShowFlags,
+};
+use engine_render::graph::GraphStats;
+use std::collections::HashSet;
+
+type CommandVec = Vec<(EngineCommand, Option<String>)>;
+
+fn push_debug_view_cmd(commands_out: &mut CommandVec, view: DebugView) {
+    commands_out.push((
+        EngineCommand::SetRenderSettings {
+            patch: RenderSettingsPatch {
+                debug_view: Some(view),
+                ..Default::default()
+            },
+        },
+        None,
+    ));
+}
+
+fn push_debug_config_cmd(commands_out: &mut CommandVec, cfg: RenderDebugConfig) {
+    commands_out.push((
+        EngineCommand::SetRenderSettings {
+            patch: RenderSettingsPatch {
+                debug_config: Some(cfg),
+                ..Default::default()
+            },
+        },
+        None,
+    ));
+}
+
+/// Handle UE5-inspired View Mode hotkeys (`Alt+1..6`) when no text box owns keyboard focus.
+pub fn handle_view_mode_shortcuts(
+    ctx: &egui::Context,
+    settings: &RenderSettings,
+    commands_out: &mut CommandVec,
+) {
+    if ctx.wants_keyboard_input() {
+        return;
+    }
+    let picked = ctx.input(|i| {
+        if !i.modifiers.alt || i.modifiers.ctrl || i.modifiers.command {
+            return None;
+        }
+        if i.key_pressed(egui::Key::Num1) {
+            Some(DebugView::Final)
+        } else if i.key_pressed(egui::Key::Num2) {
+            Some(DebugView::BaseColor)
+        } else if i.key_pressed(egui::Key::Num3) {
+            Some(DebugView::DirectLighting)
+        } else if i.key_pressed(egui::Key::Num4) {
+            Some(DebugView::IndirectLighting)
+        } else if i.key_pressed(egui::Key::Num5) {
+            Some(DebugView::LightingOnly)
+        } else if i.key_pressed(egui::Key::Num6) {
+            Some(DebugView::Normals)
+        } else {
+            None
+        }
+    });
+    if let Some(view) = picked {
+        if settings.debug_view != view {
+            push_debug_view_cmd(commands_out, view);
+        }
+    }
+}
+
+/// UE5-style categorized `View Mode ▾` dropdown button for the Viewport Header Bar.
+/// Returns `true` if the user clicked "Open Render Debugger...".
+pub fn draw_viewport_view_mode_menu(
+    ui: &mut egui::Ui,
+    settings: &RenderSettings,
+    commands_out: &mut CommandVec,
+) -> bool {
+    let mut open_debugger = false;
+    let dv = settings.debug_view;
+    let cmp = settings.debug_config.compare_mode;
+    let btn_label = match cmp {
+        DebugCompareMode::Single => format!("View: {} ▾", dv.short_label()),
+        DebugCompareMode::SplitScreen => format!("Split: Final | {} ▾", dv.short_label()),
+        DebugCompareMode::QuadOverview => {
+            format!("2×2: {} ▾", settings.debug_config.quad_preset.label())
+        }
+    };
+
+    let active_non_default =
+        dv != DebugView::Final || cmp != DebugCompareMode::Single || !settings.debug_config.is_default_clean();
+    let text_color = if active_non_default {
+        theme::ACCENT_BLUE
+    } else {
+        theme::TEXT_PRIMARY
+    };
+
+    ui.menu_button(egui::RichText::new(btn_label).color(text_color).size(11.5), |ui| {
+        ui.set_min_width(210.0);
+
+        // Quick Compare Mode bar at top of View Mode menu
+        ui.label(
+            egui::RichText::new("COMPARE MODE")
+                .size(9.5)
+                .strong()
+                .color(theme::TEXT_MUTED),
+        );
+        ui.horizontal(|ui| {
+            let mut cfg = settings.debug_config.clone();
+            let mut cfg_changed = false;
+            if ui
+                .selectable_label(cfg.compare_mode == DebugCompareMode::Single, "Single")
+                .clicked()
+            {
+                cfg.compare_mode = DebugCompareMode::Single;
+                cfg_changed = true;
+            }
+            if ui
+                .selectable_label(
+                    cfg.compare_mode == DebugCompareMode::SplitScreen,
+                    "Split A/B",
+                )
+                .on_hover_text("Left: Final Composite | Right: Selected Debug View")
+                .clicked()
+            {
+                cfg.compare_mode = DebugCompareMode::SplitScreen;
+                if dv == DebugView::Final {
+                    push_debug_view_cmd(commands_out, DebugView::DirectLighting);
+                }
+                cfg_changed = true;
+            }
+            if ui
+                .selectable_label(cfg.compare_mode == DebugCompareMode::QuadOverview, "2×2 Quad")
+                .on_hover_text("Single-frame 4-quadrant diagnostic overview")
+                .clicked()
+            {
+                cfg.compare_mode = DebugCompareMode::QuadOverview;
+                cfg_changed = true;
+            }
+            if cfg_changed {
+                push_debug_config_cmd(commands_out, cfg);
+            }
+        });
+
+        if cmp == DebugCompareMode::QuadOverview {
+            ui.horizontal(|ui| {
+                for &preset in DebugQuadPreset::ALL {
+                    if ui
+                        .selectable_label(
+                            settings.debug_config.quad_preset == preset,
+                            preset.label(),
+                        )
+                        .clicked()
+                    {
+                        let mut cfg = settings.debug_config.clone();
+                        cfg.quad_preset = preset;
+                        push_debug_config_cmd(commands_out, cfg);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+
+        ui.separator();
+
+        // 6 Categorized Submenus (UE5 View Mode hierarchy)
+        for &cat in DebugViewCategory::ALL {
+            let cat_active = dv.category() == cat;
+            let cat_text = if cat_active {
+                egui::RichText::new(format!("• {}", cat.label())).color(theme::ACCENT_BLUE)
+            } else {
+                egui::RichText::new(cat.label())
+            };
+            ui.menu_button(cat_text, |ui| {
+                ui.set_min_width(210.0);
+                for mode in DebugView::ALL {
+                    if mode.category() != cat {
+                        continue;
+                    }
+                    let selected = mode == dv;
+                    let shortcut = match mode {
+                        DebugView::Final => "Alt+1",
+                        DebugView::BaseColor => "Alt+2",
+                        DebugView::DirectLighting => "Alt+3",
+                        DebugView::IndirectLighting => "Alt+4",
+                        DebugView::LightingOnly => "Alt+5",
+                        DebugView::Normals => "Alt+6",
+                        _ => "",
+                    };
+                    let row = ui.add(
+                        egui::Button::new(mode.label())
+                            .selected(selected)
+                            .shortcut_text(shortcut),
+                    );
+                    if row.clicked() {
+                        push_debug_view_cmd(commands_out, mode);
+                        ui.close_menu();
+                    }
+                }
+            });
+        }
+
+        ui.separator();
+        if ui
+            .button("Open Render Debugger...")
+            .on_hover_text("Lighting Show Flags, Material Overrides, Split/Quad & EV Controls")
+            .clicked()
+        {
+            open_debugger = true;
+            ui.close_menu();
+        }
+        if active_non_default && ui.button("Reset to Final Lit").clicked() {
+            push_debug_view_cmd(commands_out, DebugView::Final);
+            push_debug_config_cmd(commands_out, RenderDebugConfig::default());
+            ui.close_menu();
+        }
+    });
+
+    open_debugger
+}
+
+/// Dockable Unity/UE5-style `Render Debugger` panel (`EditorTab::RenderDebugger`).
+pub fn draw_render_debugger_panel(
+    ui: &mut egui::Ui,
+    settings: &RenderSettings,
+    graph_stats: &GraphStats,
+    commands_out: &mut CommandVec,
+) {
+    let mut cfg = settings.debug_config.clone();
+    let mut cfg_changed = false;
+
+    // Top Summary Header
+    ui.horizontal_wrapped(|ui| {
+        ui.strong("Render Debugger");
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!("View: {}", settings.debug_view.label()))
+                .color(theme::ACCENT_BLUE)
+                .size(11.5),
+        );
+        ui.separator();
+        ui.label(
+            egui::RichText::new(format!(
+                "RG: {} live / {} culled",
+                graph_stats.live_passes, graph_stats.culled_passes
+            ))
+            .color(theme::TEXT_SECONDARY)
+            .size(11.0),
+        );
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .small_button("Reset All")
+                .on_hover_text("Restore Final Lit view, all Show Flags ON, and clear Material Overrides")
+                .clicked()
+            {
+                push_debug_view_cmd(commands_out, DebugView::Final);
+                push_debug_config_cmd(commands_out, RenderDebugConfig::default());
+            }
+        });
+    });
+    ui.separator();
+
+    egui::ScrollArea::vertical()
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            // 1. Compare Mode (Single / Split-Screen / 2x2 Quad Overview)
+            egui::CollapsingHeader::new("Compare Mode (Split-Screen & 2×2 Quad)")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        for (mode, label) in [
+                            (DebugCompareMode::Single, "Single"),
+                            (DebugCompareMode::SplitScreen, "Split-Screen (A/B)"),
+                            (DebugCompareMode::QuadOverview, "2×2 Quad Overview"),
+                        ] {
+                            if ui.selectable_label(cfg.compare_mode == mode, label).clicked() {
+                                cfg.compare_mode = mode;
+                                if mode == DebugCompareMode::SplitScreen
+                                    && settings.debug_view == DebugView::Final
+                                {
+                                    push_debug_view_cmd(commands_out, DebugView::DirectLighting);
+                                }
+                                cfg_changed = true;
+                            }
+                        }
+                    });
+                    if cfg.compare_mode == DebugCompareMode::SplitScreen {
+                        ui.horizontal(|ui| {
+                            ui.label("Split X:");
+                            cfg_changed |= ui
+                                .add(egui::Slider::new(&mut cfg.split_x, 0.05..=0.95).fixed_decimals(2))
+                                .changed();
+                            if ui.small_button("50%").clicked() {
+                                cfg.split_x = 0.5;
+                                cfg_changed = true;
+                            }
+                        });
+                    } else if cfg.compare_mode == DebugCompareMode::QuadOverview {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label("Preset:");
+                            for &preset in DebugQuadPreset::ALL {
+                                if ui
+                                    .selectable_label(cfg.quad_preset == preset, preset.label())
+                                    .clicked()
+                                {
+                                    cfg.quad_preset = preset;
+                                    cfg_changed = true;
+                                }
+                            }
+                        });
+                        let labels = cfg.quad_preset.quadrant_labels();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "TL: {}  |  TR: {}  |  BL: {}  |  BR: {}",
+                                labels[0], labels[1], labels[2], labels[3]
+                            ))
+                            .size(10.5)
+                            .color(theme::TEXT_SECONDARY),
+                        );
+                    }
+                });
+
+            ui.add_space(4.0);
+
+            // 2. Lighting Show Flags (10 real-time GPU toggles)
+            egui::CollapsingHeader::new("Lighting Show Flags")
+                .default_open(true)
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        if ui.small_button("All On").clicked() {
+                            cfg.show_flags = RenderShowFlags::default();
+                            cfg_changed = true;
+                        }
+                        if ui
+                            .small_button("Direct Only")
+                            .on_hover_text("Keep Sun + Local Lights; disable Sky IBL, VCT, SSGI, SSR")
+                            .clicked()
+                        {
+                            cfg.show_flags = RenderShowFlags {
+                                direct_sun: true,
+                                local_lights: true,
+                                sky_ibl: false,
+                                surfel_vct: false,
+                                ssgi: false,
+                                ssr: false,
+                                hybrid_ao: true,
+                                emissive: false,
+                                bloom: cfg.show_flags.bloom,
+                                volumetrics: cfg.show_flags.volumetrics,
+                            };
+                            cfg_changed = true;
+                        }
+                        if ui
+                            .small_button("Indirect Only")
+                            .on_hover_text("Disable Sun + Local Lights; keep Sky IBL, VCT, SSGI, SSR")
+                            .clicked()
+                        {
+                            cfg.show_flags = RenderShowFlags {
+                                direct_sun: false,
+                                local_lights: false,
+                                sky_ibl: true,
+                                surfel_vct: true,
+                                ssgi: true,
+                                ssr: true,
+                                hybrid_ao: true,
+                                emissive: false,
+                                bloom: cfg.show_flags.bloom,
+                                volumetrics: cfg.show_flags.volumetrics,
+                            };
+                            cfg_changed = true;
+                        }
+                    });
+                    ui.add_space(2.0);
+                    egui::Grid::new("render_debugger_show_flags_grid")
+                        .num_columns(2)
+                        .spacing([14.0, 4.0])
+                        .show(ui, |ui| {
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.direct_sun, "Direct Sun")
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.local_lights, "Local Lights")
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.sky_ibl, "Sky IBL (SH+Spec)")
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.surfel_vct, "Surfel VCT GI")
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.ssgi, "Screen-Space GI")
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.ssr, "Hi-Z SSR")
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.hybrid_ao, "Hybrid AO")
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.emissive, "Emissive")
+                                .changed();
+                            ui.end_row();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.bloom, "Bloom")
+                                .changed();
+                            cfg_changed |= ui
+                                .checkbox(&mut cfg.show_flags.volumetrics, "Volumetrics")
+                                .changed();
+                            ui.end_row();
+                        });
+                });
+
+            ui.add_space(4.0);
+
+            // 3. Material Overrides & Exposure Meter
+            egui::CollapsingHeader::new("Material Overrides & Exposure")
+                .default_open(true)
+                .show(ui, |ui| {
+                    cfg_changed |= ui
+                        .checkbox(
+                            &mut cfg.override_neutral_albedo,
+                            "Neutral Albedo (0.18 Mid-Grey)",
+                        )
+                        .on_hover_text("Overrides all surface base colors to neutral 18% reflectance")
+                        .changed();
+
+                    ui.horizontal(|ui| {
+                        let mut ro_on = cfg.override_roughness.is_some();
+                        if ui.checkbox(&mut ro_on, "Force Roughness").changed() {
+                            cfg.override_roughness = if ro_on { Some(0.5) } else { None };
+                            cfg_changed = true;
+                        }
+                        if let Some(ref mut r) = cfg.override_roughness {
+                            cfg_changed |= ui
+                                .add(egui::Slider::new(r, 0.04..=1.0).fixed_decimals(2))
+                                .changed();
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        let mut mo_on = cfg.override_metallic.is_some();
+                        if ui.checkbox(&mut mo_on, "Force Metallic").changed() {
+                            cfg.override_metallic = if mo_on { Some(1.0) } else { None };
+                            cfg_changed = true;
+                        }
+                        if let Some(ref mut m) = cfg.override_metallic {
+                            cfg_changed |= ui
+                                .add(egui::Slider::new(m, 0.0..=1.0).fixed_decimals(2))
+                                .changed();
+                        }
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("False Color EV Bias:");
+                        cfg_changed |= ui
+                            .add(egui::Slider::new(&mut cfg.ev_bias, -4.0..=4.0).suffix(" EV"))
+                            .changed();
+                    });
+                });
+
+            ui.add_space(4.0);
+
+            // 4. Categorized 42-View Quick Selector
+            egui::CollapsingHeader::new("View Modes (42 Diagnostic Views)")
+                .default_open(true)
+                .show(ui, |ui| {
+                    for &cat in DebugViewCategory::ALL {
+                        let default_open = matches!(
+                            cat,
+                            DebugViewCategory::DirectLighting
+                                | DebugViewCategory::IndirectGi
+                                | DebugViewCategory::GBufferMaterial
+                        );
+                        egui::CollapsingHeader::new(cat.label())
+                            .id_salt(("render_debugger_cat", cat as u8))
+                            .default_open(default_open)
+                            .show(ui, |ui| {
+                                ui.horizontal_wrapped(|ui| {
+                                    for mode in DebugView::ALL {
+                                        if mode.category() != cat {
+                                            continue;
+                                        }
+                                        let sel = settings.debug_view == mode;
+                                        if ui
+                                            .selectable_label(sel, mode.short_label())
+                                            .on_hover_text(mode.label())
+                                            .clicked()
+                                        {
+                                            push_debug_view_cmd(commands_out, mode);
+                                        }
+                                    }
+                                });
+                            });
+                    }
+                });
+
+            // 5. RenderGraph Pass Culling Inspector
+            if !graph_stats.live_pass_names.is_empty() || !graph_stats.culled_pass_names.is_empty() {
+                ui.add_space(4.0);
+                egui::CollapsingHeader::new("Active & Culled RenderGraph Passes")
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Live ({}): {}",
+                                graph_stats.live_passes,
+                                graph_stats.live_pass_names.join(", ")
+                            ))
+                            .size(10.5)
+                            .color(theme::TEXT_PRIMARY),
+                        );
+                        if !graph_stats.culled_pass_names.is_empty() {
+                            let unique_culled: Vec<&str> = {
+                                let mut seen = HashSet::new();
+                                graph_stats
+                                    .culled_pass_names
+                                    .iter()
+                                    .copied()
+                                    .filter(|n| seen.insert(*n))
+                                    .collect()
+                            };
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Auto-Culled ({}): {}",
+                                    graph_stats.culled_passes,
+                                    unique_culled.join(", ")
+                                ))
+                                .size(10.5)
+                                .color(theme::TEXT_MUTED),
+                            );
+                        }
+                    });
+            }
+        });
+
+    if cfg_changed {
+        push_debug_config_cmd(commands_out, cfg);
+    }
+}
+
+/// Interactive Viewport Debug Overlays:
+/// - Draggable Split-Screen A/B vertical divider + side badges
+/// - 2×2 Quad Overview quadrant corner badges
+/// - Dynamic color-ramp legends (False Color EV, CSM Cascades, Light Complexity, PBR Validator, etc.)
+/// - Non-default Debug Override warning pill with 1-click Reset
+///
+/// Returns `true` if the user interacted with / dragged an overlay control (e.g. Split divider),
+/// so camera orbit/entity picking can cleanly yield focus.
+pub fn draw_viewport_debug_overlays(
+    ui: &mut egui::Ui,
+    viewport_rect: egui::Rect,
+    settings: &RenderSettings,
+    commands_out: &mut CommandVec,
+    open_debugger_out: &mut bool,
+) -> bool {
+    let mut consumed = false;
+    let painter = ui.painter_at(viewport_rect);
+    let cmp = settings.debug_config.compare_mode;
+    let dv = settings.debug_view;
+
+    let draw_pill = |pos: egui::Pos2, text: &str, text_col: egui::Color32| {
+        let galley = painter.layout_no_wrap(
+            text.to_string(),
+            egui::FontId::proportional(11.0),
+            text_col,
+        );
+        let pad = egui::vec2(6.0, 3.0);
+        let rect = egui::Rect::from_min_size(pos, galley.size() + pad * 2.0);
+        painter.rect_filled(rect, 3.0, egui::Color32::from_rgba_unmultiplied(14, 16, 22, 210));
+        painter.rect_stroke(
+            rect,
+            3.0,
+            egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(90, 102, 128, 160)),
+            egui::StrokeKind::Inside,
+        );
+        painter.galley(pos + pad, galley, text_col);
+    };
+
+    // 1. Split-Screen A/B interactive draggable vertical divider + labels
+    if cmp == DebugCompareMode::SplitScreen && dv != DebugView::Final {
+        let split_x = settings.debug_config.split_x.clamp(0.05, 0.95);
+        let div_x = viewport_rect.left() + split_x * viewport_rect.width();
+        let handle_rect = egui::Rect::from_min_max(
+            egui::pos2(div_x - 8.0, viewport_rect.top()),
+            egui::pos2(div_x + 8.0, viewport_rect.bottom()),
+        );
+        let id = ui.id().with("viewport_split_screen_divider");
+        let resp = ui.interact(handle_rect, id, egui::Sense::drag());
+        if resp.hovered() || resp.dragged() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        if resp.dragged() {
+            consumed = true;
+            if let Some(ptr) = ui.ctx().pointer_interact_pos() {
+                let new_x = ((ptr.x - viewport_rect.left()) / viewport_rect.width().max(1.0))
+                    .clamp(0.05, 0.95);
+                let mut cfg = settings.debug_config.clone();
+                cfg.split_x = new_x;
+                push_debug_config_cmd(commands_out, cfg);
+            }
+        }
+        // Circular grip knob at vertical center of divider
+        let center = egui::pos2(div_x, viewport_rect.center().y);
+        let knob_col = if resp.dragged() || resp.hovered() {
+            theme::ACCENT_BLUE
+        } else {
+            egui::Color32::from_rgb(235, 240, 250)
+        };
+        painter.circle_filled(center, 11.0, egui::Color32::from_rgba_unmultiplied(16, 18, 26, 225));
+        painter.circle_stroke(center, 11.0, egui::Stroke::new(1.5, knob_col));
+        let arrows = painter.layout_no_wrap(
+            "◀ ▶".to_string(),
+            egui::FontId::proportional(9.5),
+            knob_col,
+        );
+        painter.galley(center - arrows.size() * 0.5, arrows, knob_col);
+
+        // Left / Right side badges
+        draw_pill(
+            viewport_rect.left_top() + egui::vec2(8.0, 8.0),
+            "Final Lit",
+            egui::Color32::from_rgb(235, 240, 250),
+        );
+        let right_label = dv.short_label();
+        let right_galley = painter.layout_no_wrap(
+            right_label.to_string(),
+            egui::FontId::proportional(11.0),
+            theme::ACCENT_BLUE,
+        );
+        let rx = (viewport_rect.right() - right_galley.size().x - 20.0).max(div_x + 8.0);
+        draw_pill(
+            egui::pos2(rx, viewport_rect.top() + 8.0),
+            right_label,
+            theme::ACCENT_BLUE,
+        );
+    }
+
+    // 2. 2×2 Quad Overview quadrant corner badges
+    if cmp == DebugCompareMode::QuadOverview {
+        let labels = settings.debug_config.quad_preset.quadrant_labels();
+        let mid_x = viewport_rect.center().x;
+        let mid_y = viewport_rect.center().y;
+        let origins = [
+            viewport_rect.left_top() + egui::vec2(8.0, 8.0),
+            egui::pos2(mid_x + 8.0, viewport_rect.top() + 8.0),
+            egui::pos2(viewport_rect.left() + 8.0, mid_y + 8.0),
+            egui::pos2(mid_x + 8.0, mid_y + 8.0),
+        ];
+        for (i, &pos) in origins.iter().enumerate() {
+            draw_pill(pos, labels[i], egui::Color32::from_rgb(235, 242, 255));
+        }
+    }
+
+    // 3. Dynamic Color-Ramp Legend (bottom-left) for heatmap / validator / EV modes
+    let legend = dv.legend();
+    if cmp != DebugCompareMode::QuadOverview && !legend.is_empty() {
+        let row_h = 15.0;
+        let pad = 7.0;
+        let title_h = 16.0;
+        let box_w = 178.0;
+        let box_h = pad * 2.0 + title_h + (legend.len() as f32) * row_h;
+        let rect = egui::Rect::from_min_size(
+            egui::pos2(viewport_rect.left() + 8.0, viewport_rect.bottom() - box_h - 8.0),
+            egui::vec2(box_w, box_h),
+        );
+        if viewport_rect.contains_rect(rect) {
+            painter.rect_filled(rect, 4.0, egui::Color32::from_rgba_unmultiplied(14, 16, 22, 215));
+            painter.rect_stroke(
+                rect,
+                4.0,
+                egui::Stroke::new(1.0, egui::Color32::from_rgba_unmultiplied(80, 92, 118, 160)),
+                egui::StrokeKind::Inside,
+            );
+            let title = painter.layout_no_wrap(
+                dv.short_label().to_string(),
+                egui::FontId::proportional(11.0),
+                theme::ACCENT_BLUE,
+            );
+            painter.galley(rect.left_top() + egui::vec2(pad, pad), title, theme::ACCENT_BLUE);
+
+            for (idx, entry) in legend.iter().enumerate() {
+                let y = rect.top() + pad + title_h + (idx as f32) * row_h;
+                let swatch = egui::Rect::from_min_size(
+                    egui::pos2(rect.left() + pad, y + 2.0),
+                    egui::vec2(10.0, 10.0),
+                );
+                let col = egui::Color32::from_rgb(entry.rgb[0], entry.rgb[1], entry.rgb[2]);
+                painter.rect_filled(swatch, 2.0, col);
+                painter.rect_stroke(
+                    swatch,
+                    2.0,
+                    egui::Stroke::new(0.8, egui::Color32::from_gray(200)),
+                    egui::StrokeKind::Inside,
+                );
+                let g = painter.layout_no_wrap(
+                    entry.label.to_string(),
+                    egui::FontId::proportional(10.5),
+                    egui::Color32::from_rgb(225, 230, 240),
+                );
+                painter.galley(egui::pos2(rect.left() + pad + 15.0, y), g, egui::Color32::WHITE);
+            }
+        }
+    }
+
+    // 4. Active Debug Overrides warning pill (bottom-right) so user never forgets disabled Show Flags
+    if !settings.debug_config.is_default_clean() {
+        let pill_rect = egui::Rect::from_min_size(
+            egui::pos2(viewport_rect.right() - 196.0, viewport_rect.bottom() - 28.0),
+            egui::vec2(188.0, 22.0),
+        );
+        if viewport_rect.contains_rect(pill_rect) {
+            let mut child_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(pill_rect)
+                    .layout(egui::Layout::right_to_left(egui::Align::Center)),
+            );
+            egui::Frame::NONE
+                .fill(egui::Color32::from_rgba_unmultiplied(64, 42, 12, 225))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(235, 175, 58)))
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(&mut child_ui, |ui| {
+                    if ui.small_button("Reset").clicked() {
+                        push_debug_config_cmd(commands_out, RenderDebugConfig::default());
+                        consumed = true;
+                    }
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new("Debug Overrides Active")
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(255, 212, 118)),
+                            )
+                            .frame(false),
+                        )
+                        .clicked()
+                    {
+                        *open_debugger_out = true;
+                        consumed = true;
+                    }
+                });
+        }
+    }
+
+    consumed
+}

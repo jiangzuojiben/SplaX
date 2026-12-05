@@ -89,14 +89,19 @@ fn default_true() -> bool {
     true
 }
 
-/// Lighting & render-style keyframe (sun / point / spot light or scene exposure / bloom / fog).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+/// Lighting, emissive material & render-style keyframe (sun / point / spot / rect light,
+/// entity emissive intensity/color, or scene exposure / bloom / fog).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct LightingStyleKey {
     pub time: f32,
     #[serde(default)]
     pub light_intensity: Option<f32>,
     #[serde(default)]
     pub light_color: Option<[f32; 3]>,
+    #[serde(default)]
+    pub emissive_intensity: Option<f32>,
+    #[serde(default)]
+    pub emissive_color: Option<[f32; 3]>,
     #[serde(default)]
     pub exposure_ev: Option<f32>,
     #[serde(default)]
@@ -554,6 +559,8 @@ impl SequenceAsset {
                             time: 0.0,
                             light_intensity: Some(2.4),
                             light_color: Some([1.0, 0.94, 0.86]),
+                            emissive_intensity: None,
+                            emissive_color: None,
                             exposure_ev: Some(0.0),
                             bloom_intensity: Some(0.18),
                             fog_density: None,
@@ -565,6 +572,8 @@ impl SequenceAsset {
                             time: 2.2,
                             light_intensity: Some(3.1),
                             light_color: Some([1.0, 0.68, 0.48]),
+                            emissive_intensity: None,
+                            emissive_color: None,
                             exposure_ev: Some(0.25),
                             bloom_intensity: Some(0.42),
                             fog_density: None,

@@ -31,12 +31,14 @@ pub struct EvaluatedSkeletalAnim {
     pub looping: bool,
 }
 
-/// Evaluated Lighting & RenderSettings state at time `t`.
+/// Evaluated Lighting, Emissive & RenderSettings state at time `t`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EvaluatedLightingStyle {
     pub binding: Option<TrackBinding>,
     pub light_intensity: Option<f32>,
     pub light_color: Option<[f32; 3]>,
+    pub emissive_intensity: Option<f32>,
+    pub emissive_color: Option<[f32; 3]>,
     pub exposure_ev: Option<f32>,
     pub bloom_intensity: Option<f32>,
     pub fog_density: Option<f32>,
@@ -474,6 +476,8 @@ fn eval_lighting_keys(
             binding,
             light_intensity: k.light_intensity,
             light_color: k.light_color,
+            emissive_intensity: k.emissive_intensity,
+            emissive_color: k.emissive_color,
             exposure_ev: k.exposure_ev,
             bloom_intensity: k.bloom_intensity,
             fog_density: k.fog_density,
@@ -487,6 +491,8 @@ fn eval_lighting_keys(
             binding,
             light_intensity: last.light_intensity,
             light_color: last.light_color,
+            emissive_intensity: last.emissive_intensity,
+            emissive_color: last.emissive_color,
             exposure_ev: last.exposure_ev,
             bloom_intensity: last.bloom_intensity,
             fog_density: last.fog_density,
@@ -503,6 +509,8 @@ fn eval_lighting_keys(
                 binding,
                 light_intensity: lerp_opt_f32(a.light_intensity, b.light_intensity, u),
                 light_color: lerp_opt_vec3(a.light_color, b.light_color, u),
+                emissive_intensity: lerp_opt_f32(a.emissive_intensity, b.emissive_intensity, u),
+                emissive_color: lerp_opt_vec3(a.emissive_color, b.emissive_color, u),
                 exposure_ev: lerp_opt_f32(a.exposure_ev, b.exposure_ev, u),
                 bloom_intensity: lerp_opt_f32(a.bloom_intensity, b.bloom_intensity, u),
                 fog_density: lerp_opt_f32(a.fog_density, b.fog_density, u),

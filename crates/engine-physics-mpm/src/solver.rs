@@ -3,11 +3,23 @@ use crate::builder::{
 };
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::GpuSplatPool;
+use engine_gpu::wind_field::GpuWindField;
 use serde::{Deserialize, Serialize};
 use wgpu::util::DeviceExt;
 
 const GRID_RES: u32 = 64;
 const GRID_TOTAL: u32 = GRID_RES * GRID_RES * GRID_RES;
+
+/// Parameters binding a live `GpuWindField` 3D velocity texture into `MpmSolver`.
+#[derive(Copy, Clone, Debug)]
+pub struct MpmWindParams {
+    pub origin_min: [f32; 3],
+    pub voxel_size: f32,
+    pub grid_dims: [u32; 3],
+    pub drag_strength: f32,
+    pub global_direction: [f32; 3],
+    pub global_speed: f32,
+}
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -22,6 +34,9 @@ struct MpmUniform {
     terrain_bounds: [f32; 4],
     terrain_dims_params: [f32; 4],
     terrain_water_flow: [f32; 4],
+    wind_origin_voxel: [f32; 4],
+    wind_dims_drag: [f32; 4],
+    wind_global_dir_spd: [f32; 4],
     fields: [ForceFieldGpu; MAX_FORCE_FIELDS],
     colliders: [SdfColliderGpu; MAX_COLLIDERS],
 }
@@ -125,6 +140,15 @@ pub struct MpmSolver {
     terrain_dims_params: [f32; 4],
     terrain_water_flow: [f32; 4],
 
+    // Zero-storage-buffer 3D Wind Field texture & sampler (`Rgba16Float`)
+    _fallback_wind_tex: wgpu::Texture,
+    fallback_wind_view: wgpu::TextureView,
+    wind_sampler: wgpu::Sampler,
+    wind_origin_voxel: [f32; 4],
+    wind_dims_drag: [f32; 4],
+    wind_global_dir_spd: [f32; 4],
+    bound_wind_gen: u64,
+
     // Pipelines & layouts
     sim_bgl: wgpu::BindGroupLayout,
     clear_pipe: wgpu::ComputePipeline,
@@ -186,6 +210,8 @@ impl MpmSolver {
                 s_entry(8, false),
                 t2d_entry(9),
                 t2d_entry(10),
+                t3d_entry(11),
+                sampler_entry(12),
             ],
         });
         let sim_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -298,6 +324,18 @@ impl MpmSolver {
             create_rgba32f_tex(device, "mpm_terrain_height_tex", 1, 1);
         let (terrain_flow_tex, terrain_flow_view) =
             create_rgba32f_tex(device, "mpm_terrain_flow_tex", 1, 1);
+        let (fallback_wind_tex, fallback_wind_view) =
+            create_fallback_wind_3d_tex(device);
+        let wind_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("mpm_wind_linear_sampler"),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::FilterMode::Nearest,
+            ..Default::default()
+        });
 
         Self {
             gravity: [0.0, -9.8, 0.0],
@@ -343,6 +381,13 @@ impl MpmSolver {
             terrain_bounds: [0.0, 0.0, 1.0, 1.0],
             terrain_dims_params: [1.0, 1.0, 0.35, 0.0],
             terrain_water_flow: [0.0, 0.0, 0.0, 0.0],
+            _fallback_wind_tex: fallback_wind_tex,
+            fallback_wind_view,
+            wind_sampler,
+            wind_origin_voxel: [-12.0, -3.0, -12.0, 0.75],
+            wind_dims_drag: [32.0, 16.0, 32.0, 0.0],
+            wind_global_dir_spd: [1.0, 0.0, 0.0, 0.0],
+            bound_wind_gen: 0,
             sim_bgl,
             clear_pipe,
             p2g_pipe,
@@ -615,7 +660,58 @@ impl MpmSolver {
         }
     }
 
+    /// Bind an active `GpuWindField` 3D velocity texture into `MpmSolver` (zero storage buffer impact).
+    pub fn bind_wind_field(
+        &mut self,
+        device: &wgpu::Device,
+        wind: &GpuWindField,
+        params: MpmWindParams,
+    ) {
+        self.wind_origin_voxel = [
+            params.origin_min[0],
+            params.origin_min[1],
+            params.origin_min[2],
+            params.voxel_size.max(0.1),
+        ];
+        self.wind_dims_drag = [
+            params.grid_dims[0] as f32,
+            params.grid_dims[1] as f32,
+            params.grid_dims[2] as f32,
+            params.drag_strength.clamp(0.0, 15.0),
+        ];
+        self.wind_global_dir_spd = [
+            params.global_direction[0],
+            params.global_direction[1],
+            params.global_direction[2],
+            params.global_speed,
+        ];
+        let wgen = wind.view_generation();
+        if self.bound_wind_gen != wgen || self.sim_bg.is_none() {
+            self.rebuild_sim_bg_with_wind(device, Some(wind.current_vel_view()));
+            self.bound_wind_gen = wgen;
+        }
+    }
+
+    /// Disable 3D wind coupling and revert binding to the 1x1x1 fallback zero texture.
+    pub fn clear_wind_field(&mut self, device: &wgpu::Device) {
+        self.wind_dims_drag[3] = 0.0;
+        if self.bound_wind_gen != 0 {
+            self.bound_wind_gen = 0;
+            self.rebuild_sim_bg_with_wind(device, None);
+        }
+    }
+
     fn rebuild_sim_bg(&mut self, device: &wgpu::Device) {
+        self.bound_wind_gen = 0;
+        self.rebuild_sim_bg_with_wind(device, None);
+    }
+
+    fn rebuild_sim_bg_with_wind(
+        &mut self,
+        device: &wgpu::Device,
+        wind_view: Option<&wgpu::TextureView>,
+    ) {
+        let wv = wind_view.unwrap_or(&self.fallback_wind_view);
         self.sim_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("mpm_sim_bg"),
             layout: &self.sim_bgl,
@@ -631,6 +727,8 @@ impl MpmSolver {
                 wgpu::BindGroupEntry { binding: 8, resource: self.grid_vel_buf.as_entire_binding() },
                 wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(&self.terrain_height_view) },
                 wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(&self.terrain_flow_view) },
+                wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(wv) },
+                wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::Sampler(&self.wind_sampler) },
             ],
         }));
     }
@@ -743,6 +841,9 @@ impl MpmSolver {
             terrain_bounds: self.terrain_bounds,
             terrain_dims_params: self.terrain_dims_params,
             terrain_water_flow: self.terrain_water_flow,
+            wind_origin_voxel: self.wind_origin_voxel,
+            wind_dims_drag: self.wind_dims_drag,
+            wind_global_dir_spd: self.wind_global_dir_spd,
             fields: self.force_fields,
             colliders: self.colliders,
         };
@@ -850,7 +951,7 @@ impl MpmSolver {
         }
     }
 
-    /// Read back particle telemetry for CLI `claw physics stats` and automated numerical tests.
+    /// Read back particle telemetry for CLI `splax physics stats` and automated numerical tests.
     pub fn readback_stats(&self, device: &wgpu::Device, queue: &wgpu::Queue) -> MpmStats {
         if self.num_particles == 0 {
             return MpmStats {
@@ -973,6 +1074,47 @@ fn t2d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
         },
         count: None,
     }
+}
+
+fn t3d_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D3,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+        count: None,
+    }
+}
+
+fn create_fallback_wind_3d_tex(device: &wgpu::Device) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("mpm_fallback_wind_3d_tex"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D3,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
 }
 
 fn create_rgba32f_tex(
@@ -1120,5 +1262,333 @@ mod tests {
         let stats = solver.readback_stats(&gpu.device, &gpu.queue);
         assert_eq!(stats.nan_count, 0);
         assert!(stats.max_speed > 0.5, "Impulse + gravity should impart velocity");
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_synthetic_particle(
+        splats: &mut Vec<SplatGpu>,
+        payload: &mut MpmSimPayload,
+        pos: [f32; 3],
+        vel: [f32; 3],
+        mat_kind: u32,
+        body_id: u32,
+        is_pinned: bool,
+        mass: f32,
+        mu: f32,
+        lambda: f32,
+        vol0: f32,
+        yield_c: f32,
+        yield_s: f32,
+        sin_phi: f32,
+        rigid_offset: Option<[f32; 3]>,
+    ) {
+        let splat_idx = splats.len() as u32;
+        splats.push(SplatGpu::new(
+            Vec3::from(pos),
+            1.0,
+            [0.01, 0.0, 0.0, 0.01, 0.0, 0.01],
+            [180, 210, 240],
+            0,
+            1,
+            FootprintShape::HardDisc,
+            0,
+            Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        ));
+        let flags = 1u32 | if is_pinned { 2u32 } else { 0u32 };
+        let meta_bits = (mat_kind & 0xF) | ((body_id & 0xFFF) << 4) | ((flags & 0xFF) << 16);
+        payload.pos_mass.push([pos[0], pos[1], pos[2], mass]);
+        payload.vel_jp.push([vel[0], vel[1], vel[2], 1.0]);
+        payload.deform_f.push([1.0, 0.0, 0.0, mu]);
+        payload.deform_f.push([0.0, 1.0, 0.0, lambda]);
+        payload.deform_f.push([0.0, 0.0, 1.0, vol0]);
+        payload.affine_c.push([0.0, 0.0, 0.0, yield_c]);
+        payload.affine_c.push([0.0, 0.0, 0.0, yield_s]);
+        payload.affine_c.push([0.0, 0.0, 0.0, sin_phi]);
+        payload.rest_cov.push([0.01, 0.0, 0.0, 0.01]);
+        payload.rest_cov.push([
+            0.0,
+            0.01,
+            f32::from_bits(splat_idx),
+            f32::from_bits(meta_bits),
+        ]);
+        payload.rot_norm.push([0.0, 0.0, 0.0, 1.0]);
+        payload.rot_norm.push([0.0, 1.0, 0.0, 1.0]);
+        let ro = match rigid_offset {
+            Some(off) => [off[0], off[1], off[2], f32::from_bits(body_id)],
+            None => [0.0, 0.0, 0.0, f32::from_bits(0xFFFF_FFFF)],
+        };
+        payload.rigid_rest_offset.push(ro);
+    }
+
+    #[test]
+    fn gpu_mpm_fluid_sand_snow_materials_step_zero_nans_and_displace() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut splats = Vec::new();
+        let mut payload = MpmSimPayload {
+            domain_min: [-4.0, -1.0, -4.0],
+            domain_size: 8.0,
+            floor_y: 0.0,
+            ..Default::default()
+        };
+
+        // Isolated 3x3x3 blocks for Fluid (1), Sand (2), and Snow (3)
+        let bays = [
+            (1u32, -1.6f32, 240.0f32, 520.0f32), // Fluid
+            (2u32, 0.0f32, 560.0f32, 560.0f32),  // Sand
+            (3u32, 1.6f32, 490.0f32, 390.0f32),  // Snow
+        ];
+        let mut initial_min_y = f32::INFINITY;
+        for &(mat_kind, cx, mu, lam) in &bays {
+            for iz in -1..=1 {
+                for iy in 0..=2 {
+                    for ix in -1..=1 {
+                        let p = [
+                            cx + ix as f32 * 0.14,
+                            1.5 + iy as f32 * 0.14,
+                            iz as f32 * 0.14,
+                        ];
+                        initial_min_y = initial_min_y.min(p[1]);
+                        push_synthetic_particle(
+                            &mut splats,
+                            &mut payload,
+                            p,
+                            [0.0; 3],
+                            mat_kind,
+                            0,
+                            false,
+                            0.25,
+                            mu,
+                            lam,
+                            0.0025,
+                            0.025,
+                            0.0075,
+                            35.0f32.to_radians().sin(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 256);
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+        let mut solver = MpmSolver::new(&gpu.device);
+        solver.upload_payload(&gpu.device, &gpu.queue, payload, &pool);
+        assert_eq!(solver.particle_count(), 81);
+
+        pool.set_use_live(true);
+        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut init_enc);
+        gpu.queue.submit(Some(init_enc.finish()));
+
+        for frame in 0..12 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            solver.encode_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                1,
+                1.0 / 60.0,
+                frame as f32 / 60.0,
+                0,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        let stats = solver.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(stats.nan_count, 0, "Fluid/Sand/Snow step must produce 0 NaNs");
+        assert_eq!(stats.particle_count, 81);
+        assert!(
+            stats.max_speed > 0.25 && stats.avg_speed > 0.1,
+            "Gravity + material stress must impart non-zero velocity (stats={stats:?})"
+        );
+        assert!(
+            stats.min_y < initial_min_y - 0.05,
+            "Fluid/Sand/Snow blocks must displace downward under gravity (initial={initial_min_y:.3}, min_y={:.3})",
+            stats.min_y
+        );
+    }
+
+    #[test]
+    fn gpu_mpm_dynamic_rigid_cloth_and_vortex_force_field() {
+        use crate::builder::{ClothSheetGpu, RigidBodyGpu};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut splats = Vec::new();
+        let mut payload = MpmSimPayload {
+            domain_min: [-4.0, -1.0, -4.0],
+            domain_size: 8.0,
+            floor_y: 0.0,
+            ..Default::default()
+        };
+
+        // 1. DynamicRigid 3x3x3 crate (body_id = 0, mat_kind = 4)
+        let rigid_com = Vec3::new(-1.2, 1.5, 0.0);
+        let p_mass = 0.28f32;
+        let rigid_start = payload.pos_mass.len() as u32;
+        let mut rigid_count = 0u32;
+        for iz in -1..=1 {
+            for iy in -1..=1 {
+                for ix in -1..=1 {
+                    let off = Vec3::new(ix as f32 * 0.14, iy as f32 * 0.14, iz as f32 * 0.14);
+                    let p = rigid_com + off;
+                    push_synthetic_particle(
+                        &mut splats,
+                        &mut payload,
+                        p.to_array(),
+                        [0.0; 3],
+                        4, // DynamicRigid
+                        0,
+                        false,
+                        p_mass,
+                        600.0,
+                        600.0,
+                        0.0025,
+                        0.025,
+                        0.0075,
+                        0.5,
+                        Some(off.to_array()),
+                    );
+                    rigid_count += 1;
+                }
+            }
+        }
+        payload.rigid_bodies.push(RigidBodyGpu {
+            com_mass: [
+                rigid_com.x,
+                rigid_com.y,
+                rigid_com.z,
+                p_mass * rigid_count as f32,
+            ],
+            vel_is_kinematic: [0.0, 0.0, 0.0, 0.0],
+            quat: [0.0, 0.0, 0.0, 1.0],
+            osc_amp_freq: [0.0; 4],
+            rest_com_pad: [rigid_com.x, rigid_com.y, rigid_com.z, 0.0],
+            kin_vel_pad: [0.0; 4],
+            range: [rigid_start, rigid_count, 0, 0],
+        });
+
+        // 2. Pinned 6x5 Cloth sheet (sheet_id = 0, mat_kind = 6) under Vortex ForceField
+        let cloth_start = payload.pos_mass.len() as u32;
+        let cols = 6u32;
+        let rows = 5u32;
+        let spacing = 0.12f32;
+        let cloth_origin = Vec3::new(1.0, 1.9, 0.0);
+        for r in 0..rows {
+            for c in 0..cols {
+                let p = cloth_origin
+                    + Vec3::new(
+                        (c as f32 - (cols - 1) as f32 * 0.5) * spacing,
+                        -(r as f32) * spacing,
+                        0.0,
+                    );
+                push_synthetic_particle(
+                    &mut splats,
+                    &mut payload,
+                    p.to_array(),
+                    [0.0; 3],
+                    6, // Cloth
+                    0,
+                    r == 0, // Pin TopEdge
+                    0.12,
+                    200.0,
+                    200.0,
+                    0.001,
+                    0.025,
+                    0.0075,
+                    0.5,
+                    None,
+                );
+            }
+        }
+        payload.cloth_sheets.push(ClothSheetGpu {
+            particle_start: cloth_start,
+            cols,
+            rows,
+            pin_mode: 1, // TopEdge
+            params: [spacing, 0.85, 0.25, 1.8],
+        });
+
+        // 3. Vortex ForceField (kind = 1) swirling the cloth and rigid body
+        payload.force_fields.push(ForceFieldGpu {
+            pos_radius: [0.6, 1.5, 0.0, 3.8],
+            dir_strength: [0.0, 1.0, 0.0, 20.0],
+            kind_enabled: [1, 1, 0, 0],
+        });
+
+        let initial_min_y = payload
+            .pos_mass
+            .iter()
+            .map(|p| p[1])
+            .fold(f32::INFINITY, f32::min);
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 256);
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+        let mut solver = MpmSolver::new(&gpu.device);
+        solver.upload_payload(&gpu.device, &gpu.queue, payload, &pool);
+        assert_eq!(solver.rigid_body_count(), 1);
+        assert_eq!(solver.cloth_sheet_count(), 1);
+        assert_eq!(solver.force_field_count(), 1);
+
+        pool.set_use_live(true);
+        let mut init_enc = gpu.device.create_command_encoder(&Default::default());
+        pool.copy_rest_to_live(&mut init_enc);
+        gpu.queue.submit(Some(init_enc.finish()));
+
+        for frame in 0..12 {
+            let mut enc = gpu.device.create_command_encoder(&Default::default());
+            solver.encode_step(
+                &gpu.device,
+                &gpu.queue,
+                &mut enc,
+                &pool,
+                1,
+                1.0 / 60.0,
+                frame as f32 / 60.0,
+                0,
+            );
+            gpu.queue.submit(Some(enc.finish()));
+        }
+        gpu.device.poll(wgpu::Maintain::Wait);
+
+        let stats = solver.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(
+            stats.nan_count, 0,
+            "DynamicRigid + Cloth + Vortex step must produce 0 NaNs"
+        );
+        assert!(
+            stats.avg_speed > 0.05 && stats.max_speed > 0.2,
+            "DynamicRigid + Cloth + Vortex must exhibit non-zero motion (stats={stats:?})"
+        );
+        assert!(
+            stats.min_y < initial_min_y - 0.05,
+            "DynamicRigid + Cloth must displace downward (initial={initial_min_y:.3}, min_y={:.3})",
+            stats.min_y
+        );
+
+        // Verify reset_to_rest restores velocities & rest state cleanly
+        solver.reset_to_rest(&gpu.queue);
+        gpu.device.poll(wgpu::Maintain::Wait);
+        let rest_stats = solver.readback_stats(&gpu.device, &gpu.queue);
+        assert_eq!(rest_stats.nan_count, 0);
+        assert!(
+            rest_stats.avg_speed < 1e-4,
+            "reset_to_rest must zero velocities (avg_speed={})",
+            rest_stats.avg_speed
+        );
     }
 }

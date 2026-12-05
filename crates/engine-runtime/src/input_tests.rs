@@ -17,14 +17,14 @@ use engine_vfs::{ProjectContext, ProjectManifest};
 use std::path::PathBuf;
 
 /// Full end-to-end Enhanced Input System integration test:
-/// 1. Loads a standalone `.input.ron` project via `ProjectContext` + `claw.project.ron` (`input_asset`).
+/// 1. Loads a standalone `.input.ron` project via `ProjectContext` + `splax.project.ron` (`input_asset`).
 /// 2. Drives `HoldAndRelease` charge bar via KBM + verifies `SCHEME: KEYBOARDMOUSE` & `[SPACE]` prompts.
 /// 3. Switches dynamically to Virtual Gamepad (`SCHEME: GAMEPAD`, `[A]` prompt), drives KCC analog stick,
 ///    activates GAS `Ability.ChargeBurst` via `AbilityDef.input_action` + `input_trigger`, triggers `Combo` + Rumble.
 /// 4. Pushes `IMC_Menu` (Priority 100) via Luau `ctx.input.add_context`, verifying Space triggers `ui_confirm`
 ///    while consuming & blocking lower-priority `jump`.
 /// 5. Records & replays deterministically via `engine.input_replay` OpenRPC + `engine.input_inspect` / `rebind`.
-/// 6. Optionally saves 3 800x480 verification PNGs when `CODECLAW_CAPTURE_INPUT_PNGS` is set.
+/// 6. Optionally saves 3 800x480 verification PNGs when `SPLAX_CAPTURE_INPUT_PNGS` is set.
 #[test]
 fn enhanced_input_e2e_charge_gas_gamepad_imc_stack_and_replay() {
     engine_scene::plugins::ensure_builtin_components_registered();
@@ -34,7 +34,7 @@ fn enhanced_input_e2e_charge_gas_gamepad_imc_stack_and_replay() {
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "codeclaw_enhanced_input_e2e_{}",
+        "splax_enhanced_input_e2e_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -382,7 +382,7 @@ return M
     manifest.name = "EnhancedInputShowcase".into();
     manifest.startup_scene = "res://scenes/main.ron".into();
     manifest.input_asset = Some("res://input/default.input.ron".into());
-    manifest.save_ron(&tmp_dir.join("claw.project.ron")).unwrap();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     let project = ProjectContext::open_dir(&tmp_dir).unwrap();
     let mut host = EngineHost::new_with_project(
@@ -400,7 +400,7 @@ return M
     host.enter_play();
     host.pause_play();
 
-    let capture_dir = std::env::var("CODECLAW_CAPTURE_INPUT_PNGS")
+    let capture_dir = std::env::var("SPLAX_CAPTURE_INPUT_PNGS")
         .ok()
         .map(PathBuf::from);
     let render_shot = |host: &mut EngineHost, filename: &str| {
@@ -575,7 +575,7 @@ return M
         .unwrap();
     assert_eq!(insp["action_count"].as_u64().unwrap(), 11);
 
-    let replay_path = tmp_dir.join("test_session.clawreplay");
+    let replay_path = tmp_dir.join("test_session.splaxreplay");
     let _ = host
         .handle_rpc_extension(
             &gpu.device,

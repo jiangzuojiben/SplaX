@@ -1,10 +1,10 @@
 [package]
-name = "claw-player"
+name = "splax-player"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "claw-player"
+name = "splax-player"
 path = "src/main.rs"
 
 [dependencies]

@@ -1,9 +1,16 @@
-use crossbeam_channel::{Receiver, Sender, bounded};
+#[cfg(feature = "native-ipc")]
+use crossbeam_channel::bounded;
+use crossbeam_channel::{Receiver, Sender};
 use serde::{Deserialize, Serialize};
+#[cfg(feature = "native-ipc")]
 use std::path::PathBuf;
+#[cfg(feature = "native-ipc")]
 use std::sync::Arc;
+#[cfg(feature = "native-ipc")]
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(feature = "native-ipc")]
 use std::thread::JoinHandle;
+#[cfg(feature = "native-ipc")]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// On-disk discovery descriptor written by every running Studio or Player instance.
@@ -31,6 +38,7 @@ pub struct PendingRpc {
 /// Embedded localhost HTTP JSON-RPC 2.0 server (`127.0.0.1:0` + Bearer token).
 /// Marshals all incoming Agent/CLI requests onto the main engine thread via `crossbeam_channel`
 /// so ECS, `CommandBus`, and `wgpu` stay strictly single-writer and lock-free.
+#[cfg(feature = "native-ipc")]
 pub struct IpcServer {
     pub descriptor: InstanceDescriptor,
     pub rx: Receiver<PendingRpc>,
@@ -40,6 +48,33 @@ pub struct IpcServer {
     thread: Option<JoinHandle<()>>,
 }
 
+#[cfg(not(feature = "native-ipc"))]
+pub struct IpcServer {
+    pub descriptor: InstanceDescriptor,
+    pub rx: Receiver<PendingRpc>,
+}
+
+#[cfg(not(feature = "native-ipc"))]
+impl IpcServer {
+    pub fn start(
+        _app_kind: impl Into<String>,
+        _scene_name: impl Into<String>,
+        _wake_fn: std::sync::Arc<dyn Fn() + Send + Sync>,
+        _write_discovery_file: bool,
+    ) -> Result<Self, String> {
+        Err("Localhost IPC server is disabled in this target build".to_string())
+    }
+
+    pub fn update_scene_name(&mut self, scene_name: impl Into<String>) {
+        self.descriptor.scene = scene_name.into();
+    }
+
+    pub fn set_project_root(&mut self, root: Option<String>) {
+        self.descriptor.project_root = root;
+    }
+}
+
+#[cfg(feature = "native-ipc")]
 impl IpcServer {
     pub fn start(
         app_kind: impl Into<String>,
@@ -96,7 +131,7 @@ impl IpcServer {
 
         let server_bg = server.clone();
         let thread = std::thread::Builder::new()
-            .name("codeclaw-ipc".to_string())
+            .name("splax-ipc".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     let req = match server_bg.recv_timeout(Duration::from_millis(80)) {
@@ -110,7 +145,7 @@ impl IpcServer {
             .map_err(|e| format!("Failed to spawn IPC thread: {e}"))?;
 
         log::info!(
-            "CodeClaw IPC listening on {} (pid={})",
+            "SplaX IPC listening on {} (pid={})",
             descriptor.endpoint,
             pid
         );
@@ -147,6 +182,7 @@ impl IpcServer {
     }
 }
 
+#[cfg(feature = "native-ipc")]
 impl Drop for IpcServer {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
@@ -163,6 +199,7 @@ impl Drop for IpcServer {
     }
 }
 
+#[cfg(feature = "native-ipc")]
 fn handle_http_request(
     mut req: tiny_http::Request,
     expected_auth: &str,
@@ -285,21 +322,30 @@ fn handle_http_request(
     );
 }
 
+#[cfg(feature = "native-ipc")]
 fn json_header() -> tiny_http::Header {
     tiny_http::Header::from_bytes(&b"Content-Type"[..], &b"application/json"[..]).unwrap()
 }
 
+#[cfg(feature = "native-ipc")]
 pub fn instances_dir() -> PathBuf {
     if let Ok(local) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(local).join("codeclaw").join("instances")
+        PathBuf::from(local).join("splax").join("instances")
     } else if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
-        PathBuf::from(xdg).join("codeclaw").join("instances")
+        PathBuf::from(xdg).join("splax").join("instances")
     } else {
-        std::env::temp_dir().join("codeclaw-instances")
+        std::env::temp_dir().join("splax-instances")
     }
 }
 
-/// Discover live running CodeClaw Studio/Player instances, automatically pruning stale descriptors.
+/// Discover live running SplaX Studio/Player instances, automatically pruning stale descriptors.
+#[cfg(not(feature = "native-ipc"))]
+pub fn discover_instances() -> Vec<InstanceDescriptor> {
+    Vec::new()
+}
+
+/// Discover live running SplaX Studio/Player instances, automatically pruning stale descriptors.
+#[cfg(feature = "native-ipc")]
 pub fn discover_instances() -> Vec<InstanceDescriptor> {
     let dir = instances_dir();
     let Ok(entries) = std::fs::read_dir(&dir) else {
@@ -327,6 +373,7 @@ pub fn discover_instances() -> Vec<InstanceDescriptor> {
     alive
 }
 
+#[cfg(feature = "native-ipc")]
 fn probe_instance_alive(rpc_endpoint: &str) -> bool {
     // Fast TCP connect check against 127.0.0.1:port (<2ms)
     let Some(rest) = rpc_endpoint.strip_prefix("http://") else {
@@ -339,6 +386,7 @@ fn probe_instance_alive(rpc_endpoint: &str) -> bool {
     std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok()
 }
 
+#[cfg(feature = "native-ipc")]
 fn generate_bearer_token(pid: u32, secs: u64, port: u16) -> String {
     use std::collections::hash_map::RandomState;
     use std::hash::{BuildHasher, Hasher};

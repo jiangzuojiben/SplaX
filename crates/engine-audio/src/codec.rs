@@ -204,7 +204,7 @@ pub fn resample_hermite(src: &[AudioFrame], src_rate: u32, dst_rate: u32) -> Vec
     out
 }
 
-/// Pure Rust RIFF WAVE 16-bit PCM stereo encoder (for `claw audio bounce` & offline verification).
+/// Pure Rust RIFF WAVE 16-bit PCM stereo encoder (for `splax audio bounce` & offline verification).
 pub fn encode_wav_pcm16(frames: &[AudioFrame], sample_rate: u32) -> Vec<u8> {
     let sr = if sample_rate >= 8_000 {
         sample_rate

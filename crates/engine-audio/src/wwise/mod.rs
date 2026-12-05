@@ -4,7 +4,7 @@ pub mod manifest;
 pub mod waapi;
 
 pub use capi::{
-    CODECLAW_WWISE_ABI_VERSION, CcWwiseCallbackEvent, CcWwisePortalParams, CcWwiseRoomParams,
+    SPLAX_WWISE_ABI_VERSION, SplaxWwiseCallbackEvent, SplaxWwisePortalParams, SplaxWwiseRoomParams,
     WwiseDynamicBridge,
 };
 pub use fnv::wwise_fnv1_hash;

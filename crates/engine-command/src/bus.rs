@@ -4176,4 +4176,368 @@ mod tests {
         assert_eq!(q["sources"].as_u64(), Some(1));
         assert_eq!(q["rooms"].as_u64(), Some(1));
     }
+
+    #[test]
+    fn spline_splat_paint_nav_char_teleport_and_select_palette_undo_redo() {
+        use engine_curve::{ControlPoint, CurveKind, Spline3D, SplineComp};
+        use engine_splat::paint::{PaintDab, PaintMaterialPreset, PaintOp, PaintStrokeStyle};
+        use engine_splat::sdf::{CsgOp, SdfShape};
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::new();
+
+        // 1. SplineAddPoint & SplineMovePoint Undo/Redo
+        let base_spline = Spline3D::from_points(
+            CurveKind::CatmullRom,
+            false,
+            [[0.0, 0.0, 0.0], [2.0, 0.0, 0.0]],
+        );
+        let (r_sp, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "TestSpline".into(),
+                        ..Default::default()
+                    }
+                    .with_comp("spline", &SplineComp::from_spline(base_spline)),
+                },
+                None,
+            )
+            .unwrap();
+        let spline_id = r_sp.affected_entity.unwrap();
+
+        let (_, dirty_add) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SplineAddPoint {
+                    entity: spline_id,
+                    point: ControlPoint::at([4.0, 1.0, 0.0]),
+                    index: None,
+                },
+                None,
+            )
+            .unwrap();
+        assert!(dirty_add.contains(DirtyFlags::REBAKE_SDF));
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplineComp>(spline_id)
+                .unwrap()
+                .spline
+                .points
+                .len(),
+            3
+        );
+
+        let (_, dirty_move) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SplineMovePoint {
+                    entity: spline_id,
+                    index: 2,
+                    pos: [5.0, 2.5, -1.0],
+                    handle_in: None,
+                    handle_out: None,
+                    radius: Some(0.4),
+                    width: None,
+                    bank_deg: Some(15.0),
+                },
+                None,
+            )
+            .unwrap();
+        assert!(dirty_move.contains(DirtyFlags::REBAKE_SDF));
+        {
+            let sp = state.world.get_comp::<SplineComp>(spline_id).unwrap();
+            assert_eq!(sp.spline.points[2].pos, [5.0, 2.5, -1.0]);
+            assert!((sp.spline.points[2].radius - 0.4).abs() < 1e-5);
+            assert!((sp.spline.points[2].bank_deg - 15.0).abs() < 1e-5);
+        }
+
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplineComp>(spline_id)
+                .unwrap()
+                .spline
+                .points[2]
+                .pos,
+            [4.0, 1.0, 0.0]
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplineComp>(spline_id)
+                .unwrap()
+                .spline
+                .points
+                .len(),
+            2
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 2 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplineComp>(spline_id)
+                .unwrap()
+                .spline
+                .points[2]
+                .pos,
+            [5.0, 2.5, -1.0]
+        );
+
+        // 2. SplatPaintSetPalette / SplatPaintStroke / SplatPaintClear Undo/Redo
+        let (r_sdf, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "PaintTarget".into(),
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "sdf",
+                        &ProceduralSdfComp {
+                            shape: SdfShape::Sphere { radius: 0.6 },
+                            op: CsgOp::Union,
+                            ..Default::default()
+                        },
+                    ),
+                },
+                None,
+            )
+            .unwrap();
+        let paint_id = r_sdf.affected_entity.unwrap();
+
+        let custom_palette = PaintMaterialPreset::default_palette()
+            .into_iter()
+            .take(2)
+            .collect::<Vec<_>>();
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SplatPaintSetPalette {
+                entity: paint_id,
+                palette: custom_palette,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .palette
+                .len(),
+            2
+        );
+
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SplatPaintStroke {
+                entity: paint_id,
+                op: PaintOp::Stroke {
+                    dabs: vec![PaintDab {
+                        pos: [0.0, 0.5, 0.0],
+                        normal: [0.0, 1.0, 0.0],
+                        radius: 0.35,
+                    }],
+                    style: PaintStrokeStyle::default(),
+                },
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .ops
+                .len(),
+            1
+        );
+
+        bus.execute(
+            &mut state,
+            CommandSource::Ui,
+            EngineCommand::SplatPaintClear { entity: paint_id },
+            None,
+        )
+        .unwrap();
+        assert!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .ops
+                .is_empty()
+        );
+
+        // Undo Clear -> stroke returns; Redo Clear -> cleared; Undo x2 -> stroke removed; Redo -> stroke back
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .ops
+                .len(),
+            1
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .ops
+                .is_empty()
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 2 }, None)
+            .unwrap();
+        assert!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .ops
+                .is_empty()
+        );
+        assert_eq!(
+            state
+                .world
+                .get_comp::<SplatPaintLayerComp>(paint_id)
+                .unwrap()
+                .palette
+                .len(),
+            2
+        );
+
+        // 3. NavSetGoal (edit_persistent: true) Undo/Redo
+        let (r_nav, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "PatrolBot".into(),
+                        ..Default::default()
+                    }
+                    .with_comp("nav_agent", &NavAgentComp::default()),
+                },
+                None,
+            )
+            .unwrap();
+        let nav_id = r_nav.affected_entity.unwrap();
+        let goal = NavGoal::Point {
+            pos: [3.5, 0.0, -2.5],
+        };
+        bus.execute(
+            &mut state,
+            CommandSource::Cli,
+            EngineCommand::NavSetGoal {
+                entity: nav_id,
+                goal: goal.clone(),
+                edit_persistent: true,
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(state.world.get_comp::<NavAgentComp>(nav_id).unwrap().goal, goal);
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state.world.get_comp::<NavAgentComp>(nav_id).unwrap().goal,
+            NavGoal::Idle
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(state.world.get_comp::<NavAgentComp>(nav_id).unwrap().goal, goal);
+
+        // 4. CharTeleport (edit_persistent: true) Undo/Redo
+        let (r_char, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "HeroChar".into(),
+                        transform: Transform {
+                            pos: [1.0, 0.0, 1.0],
+                            ..Default::default()
+                        },
+                        ..Default::default()
+                    }
+                    .with_comp("character_controller", &CharacterControllerComp::default()),
+                },
+                None,
+            )
+            .unwrap();
+        let char_id = r_char.affected_entity.unwrap();
+        let (_, dirty_tp) = bus
+            .execute(
+                &mut state,
+                CommandSource::Cli,
+                EngineCommand::CharTeleport {
+                    entity: char_id,
+                    pos: [6.0, 1.25, -4.0],
+                    edit_persistent: true,
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty_tp, DirtyFlags::TRANSFORMS | DirtyFlags::SYNC_INSTANCES);
+        assert_eq!(
+            state.world.get_comp::<Transform>(char_id).unwrap().pos,
+            [6.0, 1.25, -4.0]
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state.world.get_comp::<Transform>(char_id).unwrap().pos,
+            [1.0, 0.0, 1.0]
+        );
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(
+            state.world.get_comp::<Transform>(char_id).unwrap().pos,
+            [6.0, 1.25, -4.0]
+        );
+
+        // 5. SelectPalette Undo/Redo
+        let initial_pal = state.active_palette().name.clone();
+        assert_ne!(initial_pal, "PICO-8");
+        let (_, dirty_pal) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SelectPalette {
+                    name: "PICO-8".into(),
+                },
+                None,
+            )
+            .unwrap();
+        assert_eq!(dirty_pal, DirtyFlags::UPDATE_PALETTE);
+        assert_eq!(state.active_palette().name, "PICO-8");
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Undo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(state.active_palette().name, initial_pal);
+        bus.execute(&mut state, CommandSource::Ui, EngineCommand::Redo { steps: 1 }, None)
+            .unwrap();
+        assert_eq!(state.active_palette().name, "PICO-8");
+    }
 }

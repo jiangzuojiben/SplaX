@@ -68,7 +68,7 @@ pub fn extract_world_quat(m: Mat4) -> Quat {
     sanitize_quat(Quat::from_mat3(&glam::Mat3::from_cols(x_o, y_o, z_o)))
 }
 
-/// Convert CodeClaw canonical Euler degrees `[pitch_x, yaw_y, roll_z]` (`EulerRot::YXZ`) to `Quat`.
+/// Convert SplaX canonical Euler degrees `[pitch_x, yaw_y, roll_z]` (`EulerRot::YXZ`) to `Quat`.
 #[inline]
 pub fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
     let rx = if rot_deg[0].is_finite() { rot_deg[0] } else { 0.0 };
@@ -82,7 +82,7 @@ pub fn euler_deg_to_quat(rot_deg: [f32; 3]) -> Quat {
     ))
 }
 
-/// Convert `Quat` back to CodeClaw canonical Euler degrees `[pitch_x, yaw_y, roll_z]` (`EulerRot::YXZ`).
+/// Convert `Quat` back to SplaX canonical Euler degrees `[pitch_x, yaw_y, roll_z]` (`EulerRot::YXZ`).
 #[inline]
 pub fn quat_to_euler_deg(q: Quat) -> [f32; 3] {
     let qn = sanitize_quat(q);

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(codeclaw_wwise LANGUAGES CXX)
+project(splax_wwise LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -37,17 +37,17 @@ else()
     )
 endif()
 
-add_library(codeclaw_wwise SHARED
-    codeclaw_wwise_capi.cpp
+add_library(splax_wwise SHARED
+    splax_wwise_capi.cpp
     ${WWISE_IO_SRC}
 )
 
-target_include_directories(codeclaw_wwise PRIVATE
+target_include_directories(splax_wwise PRIVATE
     "${WWISESDK}/include"
     ${WWISE_IO_INC}
 )
 
-target_link_directories(codeclaw_wwise PRIVATE
+target_link_directories(splax_wwise PRIVATE
     "${WWISESDK}/${WWISE_PLATFORM_DIR}/${WWISE_CONFIG}/lib"
 )
 
@@ -62,10 +62,10 @@ set(WWISE_CORE_LIBS
 if(NOT WWISE_CONFIG STREQUAL "Release")
     list(APPEND WWISE_CORE_LIBS CommunicationCentral)
 else()
-    target_compile_definitions(codeclaw_wwise PRIVATE AK_OPTIMIZED)
+    target_compile_definitions(splax_wwise PRIVATE AK_OPTIMIZED)
 endif()
 
-target_link_libraries(codeclaw_wwise PRIVATE ${WWISE_CORE_LIBS})
+target_link_libraries(splax_wwise PRIVATE ${WWISE_CORE_LIBS})
 if(WIN32)
-    target_link_libraries(codeclaw_wwise PRIVATE ws2_32 dxguid dsound mmdevapi ole32)
+    target_link_libraries(splax_wwise PRIVATE ws2_32 dxguid dsound mmdevapi ole32)
 endif()

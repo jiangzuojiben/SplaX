@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
-pub const PROJECT_MANIFEST_FILENAME: &str = "claw.project.ron";
+pub const PROJECT_MANIFEST_FILENAME: &str = "splax.project.ron";
 pub const PROJECT_MANIFEST_SCHEMA_VERSION: u32 = 1;
 pub const ENGINE_VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
@@ -15,7 +15,7 @@ fn default_engine_version() -> String {
     format!("^{ENGINE_VERSION_STR}")
 }
 fn default_project_name() -> String {
-    "UntitledCodeClawGame".to_string()
+    "UntitledSplaXGame".to_string()
 }
 fn default_startup_scene() -> String {
     "res://scenes/main.ron".to_string()
@@ -36,7 +36,7 @@ fn default_audio_backend() -> String {
     "auto".to_string()
 }
 
-/// Standalone `claw-player` window configuration loaded from `claw.project.ron`.
+/// Standalone `splax-player` window configuration loaded from `splax.project.ron`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct WindowConfig {
     #[serde(default = "default_project_name")]
@@ -331,7 +331,7 @@ impl Default for GameplayConventions {
     }
 }
 
-/// Shipping runtime policy for `claw-player`.
+/// Shipping runtime policy for `splax-player`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ShippingConfig {
     /// Disable localhost IPC in shipping builds unless explicitly enabled (`--dev-ipc` overrides).
@@ -340,7 +340,7 @@ pub struct ShippingConfig {
     /// Disable filesystem hot-reload polling in shipping builds.
     #[serde(default)]
     pub hot_reload: bool,
-    /// Disable editor free-orbit mouse camera hijack in `claw-player` (default `false` -> use game `CameraComp`!).
+    /// Disable editor free-orbit mouse camera hijack in `splax-player` (default `false` -> use game `CameraComp`!).
     #[serde(default)]
     pub free_orbit_camera: bool,
 }
@@ -362,19 +362,19 @@ fn default_max_log_mb() -> u32 {
     4
 }
 
-/// Unified logging, rotating JSONL file sink & shipping debug/cheat gate configuration (`claw.project.ron`).
+/// Unified logging, rotating JSONL file sink & shipping debug/cheat gate configuration (`splax.project.ron`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectDebugConfig {
     /// Minimum log level (`"trace"` | `"debug"` | `"info"` | `"warn"` | `"error"`).
     #[serde(default = "default_log_level")]
     pub log_level: String,
-    /// Enable automatic rotating JSONL log file (`user://logs/codeclaw.jsonl`) in Studio & Player.
+    /// Enable automatic rotating JSONL log file (`user://logs/splax.jsonl`) in Studio & Player.
     #[serde(default = "default_true")]
     pub log_to_file: bool,
     /// Max size per rotated `.jsonl` log file in MiB (default 4 MiB × 3 files).
     #[serde(default = "default_max_log_mb")]
     pub max_log_file_mb: u32,
-    /// Allow `cheat`-flagged CVars (e.g. `time.scale`) in shipping `.clawpak` builds (default `false`).
+    /// Allow `cheat`-flagged CVars (e.g. `time.scale`) in shipping `.splaxpak` builds (default `false`).
     #[serde(default)]
     pub allow_cheats_in_shipping: bool,
 }
@@ -390,7 +390,7 @@ impl Default for ProjectDebugConfig {
     }
 }
 
-/// Assetized VFX recipes & Contact Response Matrix configuration (`claw.project.ron`).
+/// Assetized VFX recipes & Contact Response Matrix configuration (`splax.project.ron`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectVfxConfig {
     /// Optional VFS path to `.contacts.ron` matrix (defaults to built-in gameplay matrix when `None`).
@@ -423,7 +423,7 @@ impl Default for ProjectVfxConfig {
     }
 }
 
-/// Canonical external game project manifest (`claw.project.ron`).
+/// Canonical external game project manifest (`splax.project.ron`).
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ProjectManifest {
     #[serde(default = "default_schema_version")]
@@ -517,7 +517,7 @@ impl ProjectManifest {
             .separate_tuple_members(true)
             .enumerate_arrays(false);
         let text = ron::ser::to_string_pretty(self, pretty)
-            .map_err(|e| format!("Failed to serialize claw.project.ron: {e}"))?;
+            .map_err(|e| format!("Failed to serialize splax.project.ron: {e}"))?;
         std::fs::write(path, text)
             .map_err(|e| format!("Failed to write '{}': {e}", path.display()))
     }

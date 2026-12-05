@@ -548,7 +548,7 @@ impl InputConfigAsset {
         }
     }
 
-    /// Zero-breaking-change upgrade bridge from legacy `claw.project.ron` `InputActionMap`
+    /// Zero-breaking-change upgrade bridge from legacy `splax.project.ron` `InputActionMap`
     /// (`BTreeMap<String, Vec<String>>`) into a full `InputConfigAsset` (including synthesized `"move"` 2D composite!).
     pub fn from_legacy_action_map(legacy: &BTreeMap<String, Vec<String>>) -> Self {
         let mut asset = Self::standard_gameplay_preset();
@@ -556,7 +556,7 @@ impl InputConfigAsset {
             return asset;
         }
         let mut ctx = InputMappingContext {
-            description: "Synthesized from legacy claw.project.ron input_actions".into(),
+            description: "Synthesized from legacy splax.project.ron input_actions".into(),
             default_priority: 0,
             active_by_default: true,
             mappings: Vec::new(),

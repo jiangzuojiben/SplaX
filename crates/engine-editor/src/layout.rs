@@ -1,0 +1,410 @@
+//! UE5-style Tab Registry, Workspace Layout Presets, Window Menu Toggle & `.splax/studio_layout.ron` Persistence.
+
+use egui_dock::{DockState, NodeIndex, Split};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const STUDIO_LAYOUT_REL_PATH: &str = ".splax/studio_layout.ron";
+
+/// Dockable Studio tabs (serializable for `.splax/studio_layout.ron` persistence).
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum EditorTab {
+    Viewport,
+    #[serde(alias = "Outliner")]
+    Hierarchy,
+    #[serde(alias = "Details")]
+    Inspector,
+    PlaceActors,
+    StyleAndPalette,
+    WorldSettings,
+    ConsoleAndHistory,
+    Profiler,
+    RenderDebugger,
+    Timeline,
+    Sequencer,
+    AudioMixer,
+    InputDebugger,
+    ContentBrowser,
+    AssetViewer,
+}
+
+impl EditorTab {
+    pub const ALL: &'static [EditorTab] = &[
+        EditorTab::Viewport,
+        EditorTab::AssetViewer,
+        EditorTab::Hierarchy,
+        EditorTab::Inspector,
+        EditorTab::PlaceActors,
+        EditorTab::ContentBrowser,
+        EditorTab::StyleAndPalette,
+        EditorTab::WorldSettings,
+        EditorTab::ConsoleAndHistory,
+        EditorTab::Profiler,
+        EditorTab::RenderDebugger,
+        EditorTab::Timeline,
+        EditorTab::Sequencer,
+        EditorTab::AudioMixer,
+        EditorTab::InputDebugger,
+    ];
+
+    pub const MENU_GROUPS: &'static [&'static str] = &[
+        "Core Level Editor",
+        "Scene & Lookdev",
+        "Cinematics & Animation",
+        "Audio & Input",
+        "Developer & Diagnostics",
+    ];
+
+    /// Clean, emoji-free UE5 tab title (icons are drawn as crisp vectors in the tab bar / window menu).
+    pub fn title(self) -> &'static str {
+        match self {
+            EditorTab::Viewport => "Viewport",
+            EditorTab::AssetViewer => "Asset Viewer",
+            EditorTab::Hierarchy => "Outliner",
+            EditorTab::Inspector => "Details",
+            EditorTab::PlaceActors => "Place Actors",
+            EditorTab::StyleAndPalette => "Style & Palette",
+            EditorTab::WorldSettings => "World Settings",
+            EditorTab::ConsoleAndHistory => "Output Log",
+            EditorTab::Profiler => "Profiler",
+            EditorTab::RenderDebugger => "Render Debugger",
+            EditorTab::Timeline => "Anim Timeline",
+            EditorTab::Sequencer => "Sequencer",
+            EditorTab::AudioMixer => "Audio Mixer",
+            EditorTab::InputDebugger => "Enhanced Input",
+            EditorTab::ContentBrowser => "Content Browser",
+        }
+    }
+
+    pub fn closeable(self) -> bool {
+        self != EditorTab::Viewport
+    }
+
+    pub fn menu_group(self) -> &'static str {
+        match self {
+            EditorTab::Viewport
+            | EditorTab::AssetViewer
+            | EditorTab::Hierarchy
+            | EditorTab::Inspector
+            | EditorTab::PlaceActors
+            | EditorTab::ContentBrowser => "Core Level Editor",
+            EditorTab::WorldSettings | EditorTab::StyleAndPalette => "Scene & Lookdev",
+            EditorTab::Sequencer | EditorTab::Timeline => "Cinematics & Animation",
+            EditorTab::AudioMixer | EditorTab::InputDebugger => "Audio & Input",
+            EditorTab::ConsoleAndHistory | EditorTab::Profiler | EditorTab::RenderDebugger => {
+                "Developer & Diagnostics"
+            }
+        }
+    }
+}
+
+/// Built-in UE5-inspired Studio workspace layout presets.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum WorkspacePreset {
+    /// Default UE5 Level Editor: full-height Viewport (~73%) + Top-Right Outliner + Bottom-Right Details/World/Style.
+    /// Content Browser & Output Log open smoothly via Status Bar drawers (or `Ctrl+Space`).
+    DefaultUe5,
+    /// Classic 3-column layout: Left Outliner + Center Viewport + Right Details + Bottom Content/Output Log.
+    ClassicThreeColumn,
+    /// Cinematics & VFX layout: Viewport + Bottom Sequencer & Anim Timeline + Right Outliner & Details.
+    CinematicsAndVfx,
+    /// Painting, Lookdev & Terrain layout: Left Place Actors + Center Viewport + Right Style & Palette / Details.
+    PaintingAndTerrain,
+    /// Scripting & Debug layout: Viewport + Bottom Output Log / Profiler / Enhanced Input / Content Browser.
+    ScriptingAndDebug,
+    /// Audio & Mixing layout: Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details.
+    AudioAndMixing,
+}
+
+impl WorkspacePreset {
+    pub const ALL: &'static [WorkspacePreset] = &[
+        WorkspacePreset::DefaultUe5,
+        WorkspacePreset::ClassicThreeColumn,
+        WorkspacePreset::CinematicsAndVfx,
+        WorkspacePreset::PaintingAndTerrain,
+        WorkspacePreset::ScriptingAndDebug,
+        WorkspacePreset::AudioAndMixing,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            WorkspacePreset::DefaultUe5 => "UE5 Default (Level Edit)",
+            WorkspacePreset::ClassicThreeColumn => "Classic 3-Column",
+            WorkspacePreset::CinematicsAndVfx => "Cinematics & VFX",
+            WorkspacePreset::PaintingAndTerrain => "Painting & Terrain",
+            WorkspacePreset::ScriptingAndDebug => "Scripting & Debug",
+            WorkspacePreset::AudioAndMixing => "Audio & Mixing",
+        }
+    }
+
+    pub fn description(self) -> &'static str {
+        match self {
+            WorkspacePreset::DefaultUe5 => "Maximized Viewport + Top-Right Outliner + Bottom-Right Details (Drawers for Content & Log)",
+            WorkspacePreset::ClassicThreeColumn => "Left Outliner + Center Viewport + Right Details + Bottom Output Log & Content",
+            WorkspacePreset::CinematicsAndVfx => "Viewport + Bottom Sequencer & Timeline + Right Outliner & Details",
+            WorkspacePreset::PaintingAndTerrain => "Viewport + Right Style & Palette / Details / World Settings + Left Place Actors",
+            WorkspacePreset::ScriptingAndDebug => "Viewport + Right Outliner & Details + Bottom Output Log, Profiler & Input",
+            WorkspacePreset::AudioAndMixing => "Viewport + Bottom Audio Mixer & Output Log + Right Outliner & Details",
+        }
+    }
+}
+
+/// Construct a clean `DockState<EditorTab>` for the requested `WorkspacePreset`.
+pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
+    let mut dock = DockState::new(vec![EditorTab::Viewport]);
+    let s = dock.main_surface_mut();
+    match preset {
+        WorkspacePreset::DefaultUe5 => {
+            // Pure UE5 1A+2A: 73% Viewport, Right column split 38% Outliner / 62% Details+World+Style
+            let [_vp, right] = s.split_right(NodeIndex::root(), 0.73, vec![EditorTab::Hierarchy]);
+            let [_, _details] = s.split_below(
+                right,
+                0.38,
+                vec![
+                    EditorTab::Inspector,
+                    EditorTab::WorldSettings,
+                    EditorTab::StyleAndPalette,
+                ],
+            );
+        }
+        WorkspacePreset::ClassicThreeColumn => {
+            let [_center, _right] = s.split_right(
+                NodeIndex::root(),
+                0.76,
+                vec![
+                    EditorTab::Inspector,
+                    EditorTab::WorldSettings,
+                    EditorTab::StyleAndPalette,
+                ],
+            );
+            let [center_left, _left] =
+                s.split_left(NodeIndex::root(), 0.21, vec![EditorTab::Hierarchy]);
+            let [_, _bottom] = s.split_below(
+                center_left,
+                0.74,
+                vec![EditorTab::ContentBrowser, EditorTab::ConsoleAndHistory],
+            );
+        }
+        WorkspacePreset::CinematicsAndVfx => {
+            let [vp, right] = s.split_right(NodeIndex::root(), 0.74, vec![EditorTab::Hierarchy]);
+            let [_, _details] = s.split_below(
+                right,
+                0.38,
+                vec![EditorTab::Inspector, EditorTab::WorldSettings],
+            );
+            let [_, _bottom] = s.split_below(
+                vp,
+                0.66,
+                vec![
+                    EditorTab::Sequencer,
+                    EditorTab::Timeline,
+                    EditorTab::ConsoleAndHistory,
+                ],
+            );
+        }
+        WorkspacePreset::PaintingAndTerrain => {
+            let [center, right] = s.split_right(
+                NodeIndex::root(),
+                0.74,
+                vec![
+                    EditorTab::StyleAndPalette,
+                    EditorTab::Inspector,
+                    EditorTab::WorldSettings,
+                ],
+            );
+            let [_, _out] = s.split_above(right, 0.36, vec![EditorTab::Hierarchy]);
+            let [_, _left] = s.split_left(center, 0.20, vec![EditorTab::PlaceActors]);
+        }
+        WorkspacePreset::ScriptingAndDebug => {
+            let [vp, right] = s.split_right(NodeIndex::root(), 0.75, vec![EditorTab::Hierarchy]);
+            let [_, _details] = s.split_below(
+                right,
+                0.36,
+                vec![EditorTab::Inspector, EditorTab::RenderDebugger],
+            );
+            let [_, _bottom] = s.split_below(
+                vp,
+                0.66,
+                vec![
+                    EditorTab::ConsoleAndHistory,
+                    EditorTab::Profiler,
+                    EditorTab::InputDebugger,
+                    EditorTab::ContentBrowser,
+                ],
+            );
+        }
+        WorkspacePreset::AudioAndMixing => {
+            let [vp, right] = s.split_right(NodeIndex::root(), 0.75, vec![EditorTab::Hierarchy]);
+            let [_, _details] = s.split_below(right, 0.36, vec![EditorTab::Inspector]);
+            let [_, _bottom] = s.split_below(
+                vp,
+                0.64,
+                vec![EditorTab::AudioMixer, EditorTab::ConsoleAndHistory],
+            );
+        }
+    }
+    dock
+}
+
+pub fn is_tab_open(dock: &DockState<EditorTab>, tab: EditorTab) -> bool {
+    dock.find_tab(&tab).is_some()
+}
+
+/// Focus an existing tab or smartly dock it into its canonical UE5 region if currently closed.
+pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
+    if let Some(loc) = dock.find_tab(&tab) {
+        dock.set_active_tab(loc);
+        return;
+    }
+
+    // Prefer grouping into a sibling tab's existing leaf node when available
+    let preferred_siblings: &[EditorTab] = match tab {
+        EditorTab::Inspector
+        | EditorTab::WorldSettings
+        | EditorTab::StyleAndPalette
+        | EditorTab::RenderDebugger => &[
+            EditorTab::Inspector,
+            EditorTab::WorldSettings,
+            EditorTab::StyleAndPalette,
+            EditorTab::RenderDebugger,
+        ],
+        EditorTab::Hierarchy => &[EditorTab::PlaceActors],
+        EditorTab::PlaceActors => &[EditorTab::Hierarchy],
+        EditorTab::ContentBrowser
+        | EditorTab::ConsoleAndHistory
+        | EditorTab::Profiler
+        | EditorTab::Timeline
+        | EditorTab::Sequencer
+        | EditorTab::AudioMixer
+        | EditorTab::InputDebugger => &[
+            EditorTab::ConsoleAndHistory,
+            EditorTab::ContentBrowser,
+            EditorTab::Sequencer,
+            EditorTab::Timeline,
+            EditorTab::Profiler,
+            EditorTab::AudioMixer,
+            EditorTab::InputDebugger,
+        ],
+        EditorTab::AssetViewer => &[EditorTab::Viewport],
+        EditorTab::Viewport => &[],
+    };
+
+    for &sib in preferred_siblings {
+        if let Some((surf, node, _)) = dock.find_tab(&sib) {
+            dock.set_focused_node_and_surface((surf, node));
+            dock.push_to_focused_leaf(tab);
+            return;
+        }
+    }
+
+    // Otherwise split cleanly from Viewport (or root)
+    let anchor = dock
+        .find_tab(&EditorTab::Viewport)
+        .map(|(_, node, _)| node)
+        .unwrap_or(NodeIndex::root());
+
+    let surface = dock.main_surface_mut();
+    match tab {
+        EditorTab::PlaceActors => {
+            surface.split_left(anchor, 0.22, vec![tab]);
+        }
+        EditorTab::Hierarchy
+        | EditorTab::Inspector
+        | EditorTab::WorldSettings
+        | EditorTab::StyleAndPalette
+        | EditorTab::RenderDebugger => {
+            surface.split_right(anchor, 0.74, vec![tab]);
+        }
+        EditorTab::Viewport => {
+            surface.push_to_first_leaf(tab);
+        }
+        _ => {
+            let _ = surface.split(anchor, Split::Below, 0.70, egui_dock::Node::leaf(tab));
+        }
+    }
+    if let Some(loc) = dock.find_tab(&tab) {
+        dock.set_active_tab(loc);
+    }
+}
+
+/// Toggle a non-Viewport tab open or closed from the `Window` menu.
+pub fn toggle_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
+    if tab == EditorTab::Viewport {
+        focus_or_open_tab(dock, tab);
+        return;
+    }
+    if let Some(loc) = dock.find_tab(&tab) {
+        dock.remove_tab(loc);
+    } else {
+        focus_or_open_tab(dock, tab);
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct PersistedLayout {
+    schema_version: u32,
+    dock_state: DockState<EditorTab>,
+}
+
+pub fn layout_file_path(project_root: Option<&Path>) -> Option<PathBuf> {
+    project_root.map(|r| r.join(STUDIO_LAYOUT_REL_PATH))
+}
+
+pub fn save_layout_ron(dock: &DockState<EditorTab>, path: &Path) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed creating layout dir '{}': {e}", parent.display()))?;
+        }
+    }
+    let payload = PersistedLayout {
+        schema_version: 1,
+        dock_state: dock.clone(),
+    };
+    let text = ron::ser::to_string_pretty(&payload, ron::ser::PrettyConfig::default())
+        .map_err(|e| format!("Failed serializing studio layout: {e}"))?;
+    std::fs::write(path, text)
+        .map_err(|e| format!("Failed writing studio layout '{}': {e}", path.display()))
+}
+
+pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let parsed: PersistedLayout = ron::from_str(&text).ok()?;
+    if parsed.dock_state.find_tab(&EditorTab::Viewport).is_none() {
+        return None;
+    }
+    Some(parsed.dock_state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_workspace_presets_contain_viewport_and_roundtrip_ron() {
+        let tmp = std::env::temp_dir().join(format!("splax_layout_test_{}.ron", std::process::id()));
+        for &preset in WorkspacePreset::ALL {
+            let mut dock = build_preset_dock(preset);
+            assert!(
+                is_tab_open(&dock, EditorTab::Viewport),
+                "Preset {preset:?} must include Viewport"
+            );
+            // Toggle Sequencer open & closed cleanly
+            let was_open = is_tab_open(&dock, EditorTab::Sequencer);
+            toggle_tab(&mut dock, EditorTab::Sequencer);
+            assert_eq!(is_tab_open(&dock, EditorTab::Sequencer), !was_open);
+            focus_or_open_tab(&mut dock, EditorTab::ContentBrowser);
+            assert!(is_tab_open(&dock, EditorTab::ContentBrowser));
+        }
+
+        let default_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        assert!(is_tab_open(&default_dock, EditorTab::Hierarchy));
+        assert!(is_tab_open(&default_dock, EditorTab::Inspector));
+        assert!(!is_tab_open(&default_dock, EditorTab::ContentBrowser));
+        save_layout_ron(&default_dock, &tmp).expect("save_layout_ron");
+        let loaded = load_layout_ron(&tmp).expect("load_layout_ron");
+        assert!(is_tab_open(&loaded, EditorTab::Viewport));
+        assert!(is_tab_open(&loaded, EditorTab::Hierarchy));
+        let _ = std::fs::remove_file(&tmp);
+    }
+}

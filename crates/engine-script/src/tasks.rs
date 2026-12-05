@@ -26,45 +26,45 @@ pub struct RunningAbilityTask {
 /// Pure-Luau bootstrap helper injected into the sandboxed VM so `ctx.task.wait_*()` calls
 /// `coroutine.yield(...)` natively inside Luau (avoiding Lua C-call yield boundaries!).
 pub const TASK_API_BOOTSTRAP_LUAU: &str = r#"
-local function __claw_make_task_api()
+local function __splax_make_task_api()
     return {
         wait_delay = function(seconds)
-            return coroutine.yield({ __claw_wait = "delay", seconds = seconds or 0 })
+            return coroutine.yield({ __splax_wait = "delay", seconds = seconds or 0 })
         end,
         wait_next_tick = function()
-            return coroutine.yield({ __claw_wait = "next_tick" })
+            return coroutine.yield({ __splax_wait = "next_tick" })
         end,
         wait_event = function(tag)
-            return coroutine.yield({ __claw_wait = "event", tag = tostring(tag or "") })
+            return coroutine.yield({ __splax_wait = "event", tag = tostring(tag or "") })
         end,
         wait_anim_notify = function(tag)
-            return coroutine.yield({ __claw_wait = "event", tag = tostring(tag or "") })
+            return coroutine.yield({ __splax_wait = "event", tag = tostring(tag or "") })
         end,
         wait_tag_added = function(target_id, tag)
             return coroutine.yield({
-                __claw_wait = "tag_added",
+                __splax_wait = "tag_added",
                 target = tonumber(target_id) or 0,
                 tag = tostring(tag or ""),
             })
         end,
         wait_tag_removed = function(target_id, tag)
             return coroutine.yield({
-                __claw_wait = "tag_removed",
+                __splax_wait = "tag_removed",
                 target = tonumber(target_id) or 0,
                 tag = tostring(tag or ""),
             })
         end,
     }
 end
-return __claw_make_task_api
+return __splax_make_task_api
 "#;
 
-/// Parse the table yielded by `__claw_make_task_api()` back into a Rust `TaskWaitCondition`.
+/// Parse the table yielded by `__splax_make_task_api()` back into a Rust `TaskWaitCondition`.
 pub fn parse_wait_condition(val: &Value, default_owner: EntityId) -> Option<TaskWaitCondition> {
     let Value::Table(tbl) = val else {
         return None;
     };
-    let kind: String = tbl.get("__claw_wait").ok()?;
+    let kind: String = tbl.get("__splax_wait").ok()?;
     match kind.as_str() {
         "delay" => {
             let sec: f32 = tbl.get("seconds").unwrap_or(0.0);

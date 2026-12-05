@@ -50,7 +50,32 @@ mod tests {
         assert!(sim.particle_count() >= 10, "sparks should emit and remain alive");
         let overlay = sim.build_overlay_splats(None, 4, 4, &[], 0.16);
         assert!(!overlay.splats.is_empty());
-        assert_eq!(overlay.materials.len(), 3);
+        assert_eq!(overlay.materials.len(), 6);
+    }
+
+    #[test]
+    fn micro_debris_and_lightning_bolt_emit_overlay_splats() {
+        let mut sim = VfxSimulator::default();
+        sim.spawn_micro_debris(
+            Vec3::new(1.0, 2.0, 0.0),
+            Vec3::new(2.0, 4.0, -1.0),
+            [180, 110, 64],
+            0.18,
+        );
+        sim.spawn_lightning_bolt(
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::new(3.0, 0.5, 2.0),
+            0.4,
+            0.12,
+        );
+        assert_eq!(sim.particle_count(), 1);
+        assert_eq!(sim.lightning_bolt_count(), 1);
+        let overlay = sim.build_overlay_splats(None, 4, 4, &[], 0.1);
+        assert!(overlay.splats.len() >= 8, "bolt segments + debris chunk must emit splats");
+        for _ in 0..6 {
+            sim.step(0.1, |_| None);
+        }
+        assert_eq!(sim.lightning_bolt_count(), 0, "expired bolt must be pruned");
     }
 
     #[test]

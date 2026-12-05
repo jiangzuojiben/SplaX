@@ -15,7 +15,7 @@ use engine_ecs::world::EntityBlueprint;
 use engine_scene::scene_doc::SceneDoc;
 use std::path::PathBuf;
 
-/// Build a canonical OpenRPC 1.3.2 discovery document aligned 1-to-1 with all CodeClaw JSON-RPC 2.0 methods.
+/// Build a canonical OpenRPC 1.3.2 discovery document aligned 1-to-1 with all SplaX JSON-RPC 2.0 methods.
 pub fn openrpc_document() -> serde_json::Value {
     let method_specs = [
         ("rpc.discover", "Legacy + OpenRPC 1.3 method discovery", "object"),
@@ -26,6 +26,10 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.render_shot", "Render single PNG frame with optional pass & scale", "object"),
         ("engine.render_turn", "Render turntable contact sheet PNG", "object"),
         ("engine.render_passes", "Render diagnostic G-Buffer & lighting pass PNGs", "object"),
+        ("engine.render_record_start", "Start live asynchronous screen recording (GIF / APNG / PNG frames / FFmpeg video)", "object"),
+        ("engine.render_record_stop", "Stop active live screen recording and encode output", "object"),
+        ("engine.render_record_status", "Inspect active live screen recording progress or last result", "object"),
+        ("engine.render_record_clip", "Capture a deterministic fixed-length clip (GIF / APNG / PNG frames / FFmpeg video + optional WAV)", "object"),
         ("engine.render_stats", "Inspect RenderGraph, TransientPool & BindCache metrics", "object"),
         ("engine.physics_stats", "Inspect live MPM physics solver particle/grid telemetry", "object"),
         ("engine.terrain_export_heightmap", "Export terrain heightmap PNG from a live TerrainComp", "object"),
@@ -55,7 +59,7 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.input_context", "Add, remove, clear, or list active InputMappingContexts for a player", "object"),
         ("engine.input_gamepad", "Inject virtual gamepad buttons/sticks/triggers or play dual-motor rumble", "object"),
         ("engine.input_rebind", "Programmatically rebind, listen, save, or reset input overrides", "object"),
-        ("engine.input_replay", "Start/stop deterministic input recording or playback (.clawreplay)", "object"),
+        ("engine.input_replay", "Start/stop deterministic input recording or playback (.splaxreplay)", "object"),
         ("engine.log_summary", "Fetch ultra-compact Coding-Agent log triage digest (counts + top deduplicated errors/warnings)", "object"),
         ("engine.log_query", "Query unified LogHub with incremental seq/mark cursors, category/level/corr_id filters, collapse & byte budget", "object"),
         ("engine.log_context", "Fetch causal log neighborhood before/after a target seq ID", "object"),
@@ -75,6 +79,9 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.vfx_reload", "Reload project .contacts.ron matrix and preloaded .vfx.ron recipes from VFS", "object"),
         ("engine.contact_emit", "Emit a physical material ContactEvent through the Contact Response Matrix (VFX + Mark + Audio + Rumble)", "object"),
         ("engine.contact_inspect", "Inspect the active ContactMatrixAsset rules and multi-modal dispatch statistics", "object"),
+        ("engine.wind_inspect", "Inspect active 3D Wind Field configuration, motors, gusts, foliage splats, and GPU dispatch stats", "object"),
+        ("engine.wind_sample", "Sample instantaneous 3D wind velocity, turbulence, and gust factor at a world position", "object"),
+        ("engine.wind_impulse", "Inject a transient decaying wind impulse into the unified 3D Wind Field", "object"),
         ("engine.cam_list", "List all VirtualCameraComp and fallback CameraComp entities sorted by priority", "object"),
         ("engine.cam_set_active", "Cut immediately to a virtual camera entity", "object"),
         ("engine.cam_blend", "Smoothly blend the CameraBrain to a target virtual camera with easing", "object"),
@@ -124,9 +131,9 @@ pub fn openrpc_document() -> serde_json::Value {
     serde_json::json!({
         "openrpc": "1.3.2",
         "info": {
-            "title": "CodeClaw Engine JSON-RPC API",
+            "title": "SplaX Engine JSON-RPC API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Closed-source CodeClaw Engine live & offline JSON-RPC 2.0 / OpenRPC 1.3.2 interface"
+            "description": "Closed-source SplaX Engine live & offline JSON-RPC 2.0 / OpenRPC 1.3.2 interface"
         },
         "methods": methods,
     })
@@ -161,6 +168,9 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.vfx_reload",
     "engine.contact_emit",
     "engine.contact_inspect",
+    "engine.wind_inspect",
+    "engine.wind_sample",
+    "engine.wind_impulse",
     "engine.cam_list",
     "engine.cam_set_active",
     "engine.cam_blend",
@@ -569,11 +579,11 @@ impl EngineHost {
                         Ok(serde_json::json!({ "op": "cancel" }))
                     }
                     "save" => {
-                        self.apply_script_input_actions(&[engine_script::ScriptInputAction::SaveOverrides { player_index: player_idx }]);
+                        self.save_input_overrides(player_idx);
                         Ok(serde_json::json!({ "op": "save", "player": player_idx }))
                     }
                     "reset" => {
-                        self.apply_script_input_actions(&[engine_script::ScriptInputAction::ResetOverrides { player_index: player_idx }]);
+                        self.reset_input_overrides(player_idx);
                         Ok(serde_json::json!({ "op": "reset", "player": player_idx }))
                     }
                     other => Err((-32602, format!("Unknown engine.input_rebind op '{other}'"))),
@@ -1101,6 +1111,58 @@ impl EngineHost {
                 "stats": self.vfx_stats,
             })),
 
+            "engine.wind_inspect" => {
+                let stats = self.inspect_wind_stats();
+                Ok(serde_json::to_value(&stats).unwrap_or_default())
+            }
+
+            "engine.wind_sample" => {
+                let pos = params
+                    .get("pos")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([0.0, 1.0, 0.0]);
+                let s = self.sample_wind_world(pos);
+                Ok(serde_json::json!({
+                    "pos": pos,
+                    "velocity": s.velocity,
+                    "speed": s.speed(),
+                    "turbulence": s.turbulence,
+                    "gust": s.gust,
+                }))
+            }
+
+            "engine.wind_impulse" => {
+                let pos = params
+                    .get("pos")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([0.0, 1.0, 0.0]);
+                let dir = params
+                    .get("dir")
+                    .and_then(|v| serde_json::from_value::<[f32; 3]>(v.clone()).ok())
+                    .unwrap_or([1.0, 0.0, 0.0]);
+                let strength = params
+                    .get("strength")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(18.0) as f32;
+                let radius = params
+                    .get("radius")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(3.5) as f32;
+                let ttl = params
+                    .get("ttl")
+                    .and_then(|v| v.as_f64())
+                    .unwrap_or(0.5) as f32;
+                self.add_wind_impulse(pos, dir, strength, radius, ttl);
+                Ok(serde_json::json!({
+                    "injected": true,
+                    "pos": pos,
+                    "dir": dir,
+                    "strength": strength,
+                    "radius": radius,
+                    "ttl": ttl,
+                }))
+            }
+
             "engine.ui_inspect" => {
                 let ent = params.get("entity").and_then(|v| v.as_u64()).map(EntityId);
                 Ok(inspect_world_ui(self.active_world(), ent))
@@ -1120,7 +1182,7 @@ impl EngineHost {
                         }
                         if let Some(ref topic) = ev.event_name {
                             if let Some(mut pw) = self.play_world.take() {
-                                let mut bus_out = engine_script::ScriptStepOutput::default();
+                                let mut bus_out = crate::script_shim::ScriptStepOutput::default();
                                 let payload = serde_json::json!({
                                     "canvas_entity": ev.canvas_entity,
                                     "node_id": ev.node_id,
@@ -1269,7 +1331,7 @@ impl EngineHost {
                             .into(),
                     ))
                 } else {
-                    let mut step_out = engine_script::ScriptStepOutput::default();
+                    let mut step_out = crate::script_shim::ScriptStepOutput::default();
                     let in_play = self.play_world.is_some();
                     let exec_res = if let Some(mut pw) = self.play_world.take() {
                         let r = if let Some(mod_name) = module_opt {
@@ -1976,7 +2038,7 @@ return M"#,
             .expect("spawn CrateA");
         let eid = spawn_rec.affected_entity.unwrap().0;
         let tmp_prefab = std::env::temp_dir().join(format!(
-            "codeclaw_rpc_prefab_{}.prefab.ron",
+            "splax_rpc_prefab_{}.prefab.ron",
             std::process::id()
         ));
         let create_out = host

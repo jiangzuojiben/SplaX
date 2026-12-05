@@ -114,6 +114,8 @@ impl StudioState {
             .unwrap_or_default();
 
         let egui_ctx = egui::Context::default();
+        engine_editor::fonts::install_default_fonts(&egui_ctx);
+        engine_editor::theme::apply_ue5_theme(&egui_ctx);
         let egui_state = egui_winit::State::new(
             egui_ctx.clone(),
             egui::ViewportId::ROOT,
@@ -130,7 +132,8 @@ impl StudioState {
             size.width / 2,
             size.height / 2,
         );
-        let editor = EditorShell::new(endpoint);
+        let mut editor = EditorShell::new(endpoint);
+        editor.load_project_layout(host.project.vfs.project_root());
 
         let last_ipc_scene_name = host.state.world.meta.name.clone();
         Self {
@@ -163,7 +166,12 @@ impl StudioState {
     fn handle_event(&mut self, event: &WindowEvent) -> bool {
         let _ = self.egui_state.on_window_event(&self.window, event);
         match event {
-            WindowEvent::CloseRequested => return true,
+            WindowEvent::CloseRequested => {
+                let _ = self
+                    .editor
+                    .save_project_layout(self.host.project.vfs.project_root());
+                return true;
+            }
             WindowEvent::Resized(s) => self.resize(*s),
             WindowEvent::Focused(false) => self.host.input.clear_all(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
@@ -186,33 +194,18 @@ impl StudioState {
                     },
                 ..
             } => {
-                if !self.egui_ctx.wants_keyboard_input() {
-                    if self.modifiers.control_key() && *code == KeyCode::KeyZ {
-                        if self.editor.splat_paint.is_dragging() {
-                            self.editor.splat_paint.end_stroke();
-                            self.host.cancel_paint_preview(&self.gpu.device, &self.gpu.queue);
-                        }
-                        let cmd = if self.modifiers.shift_key() {
-                            EngineCommand::Redo { steps: 1 }
-                        } else {
-                            EngineCommand::Undo { steps: 1 }
-                        };
-                        let _ = self.host.execute_command(
-                            &self.gpu.device,
-                            &self.gpu.queue,
-                            CommandSource::Ui,
-                            cmd,
-                            None,
-                        );
-                    } else if !self.host.mode.is_playing() && *code == KeyCode::KeyR {
-                        let _ = self.host.execute_command(
-                            &self.gpu.device,
-                            &self.gpu.queue,
-                            CommandSource::Ui,
-                            EngineCommand::FrameCamera,
-                            None,
-                        );
-                    }
+                if !self.egui_ctx.wants_keyboard_input()
+                    && !self.host.mode.is_playing()
+                    && !self.modifiers.control_key()
+                    && *code == KeyCode::KeyR
+                {
+                    let _ = self.host.execute_command(
+                        &self.gpu.device,
+                        &self.gpu.queue,
+                        CommandSource::Ui,
+                        EngineCommand::FrameCamera,
+                        None,
+                    );
                 }
             }
             _ => {}
@@ -315,6 +308,8 @@ impl StudioState {
         }
 
         self.gpu.queue.submit(Some(encoder.finish()));
+        self.host
+            .post_render_capture(&self.gpu.device, &self.gpu.queue);
         output.present();
 
         // 3. Apply docked viewport resize & CommandBus actions cleanly after present
@@ -357,7 +352,7 @@ impl ApplicationHandler<AppEvent> for StudioApp {
             return;
         }
         let attrs = Window::default_attributes()
-            .with_title("CodeClaw Studio — Agent-Native Pixel Gaussian Splat Engine")
+            .with_title("SplaX Studio — Agent-Native Pixel Gaussian Splat Engine")
             .with_inner_size(PhysicalSize::new(1440, 860));
         let window = Arc::new(event_loop.create_window(attrs).expect("create_window"));
         self.state = Some(StudioState::new(

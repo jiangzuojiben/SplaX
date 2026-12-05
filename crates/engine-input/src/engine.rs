@@ -920,7 +920,7 @@ impl EnhancedInputEngine {
         self.raw.clear_per_tick_edges();
     }
 
-    /// Build a JSON inspection snapshot for `engine.input_inspect` / `claw input inspect`.
+    /// Build a JSON inspection snapshot for `engine.input_inspect` / `splax input inspect`.
     pub fn inspect_json(&self, player_index: Option<u8>) -> serde_json::Value {
         let players_json: Vec<serde_json::Value> = self
             .players

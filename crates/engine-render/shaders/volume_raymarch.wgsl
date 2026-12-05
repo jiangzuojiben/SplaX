@@ -6,7 +6,7 @@
 // - Full Direct Lighting from 16x9x16 Clustered Froxel Light Grid (Sun + Point + Spot + Rect)
 // - Dual-Lobe Henyey-Greenstein Phase + Multi-Scattering Octave + Physical Blackbody Fire Emission
 // - Indirect GI from 32^3 4-Mip Surfel Radiance Volume * GI Occlusion Grid + Sky L2 SH
-// - Dual-Mode Pixel / HD-2D Fusion (`out_scene_hdr` for Pixelized + `out_smooth_vol` for SmoothHdr)
+// - Unified Volumetric Fusion directly into `out_scene_hdr` (Pixel & Painterly modes)
 // - Reserved Phase 3 (4-Moment MBOIT VolShadow), Phase 4 (Froxel VolFog), Phase 5 (DynamicSim 3D) slots!
 
 struct CameraUniform {
@@ -54,7 +54,7 @@ struct LightingUniform {
 @group(0) @binding(8) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(9) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 
-// Group 1: 8/16 Sampled Textures + 1 Sampler + 3/4 Storage Textures
+// Group 1: 8/16 Sampled Textures + 1 Sampler + 2/4 Storage Textures
 @group(1) @binding(0) var scene_hdr_in: texture_2d<f32>;
 @group(1) @binding(1) var gbuf_depth: texture_2d<f32>;
 @group(1) @binding(2) var surfel_vol: texture_3d<f32>;
@@ -65,8 +65,7 @@ struct LightingUniform {
 @group(1) @binding(7) var volfog_integrated_3d: texture_3d<f32>;
 @group(1) @binding(8) var sim_density_3d: texture_3d<f32>;
 @group(1) @binding(9) var out_scene_hdr: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(10) var out_smooth_vol: texture_storage_2d<rgba16float, write>;
-@group(1) @binding(11) var out_vol_debug: texture_storage_2d<rgba16float, write>;
+@group(1) @binding(10) var out_vol_debug: texture_storage_2d<rgba16float, write>;
 
 // 4x4 Adaptive Sampling Groups LDS (4 sub-groups inside the 8x8 workgroup)
 var<workgroup> wg_light_cache: array<vec4<f32>, 64>;
@@ -227,7 +226,7 @@ fn eval_sky_ambient_vol(world_pos: vec3<f32>) -> vec3<f32> {
     return max(sky_avg, vec3<f32>(0.0));
 }
 
-// Sample CodeClaw 32^3 4-Mip Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
+// Sample SplaX 32^3 4-Mip Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
 fn eval_surfel_gi_vol(world_pos: vec3<f32>) -> vec3<f32> {
     let bmin = light_u.surfel_bounds.xyz;
     let grid_size = light_u.surfel_bounds.w;
@@ -457,14 +456,12 @@ fn cs_volume_raymarch(
 
     let seg_count = (tile.seg_masks >> 28u) & 0xFu;
     let fog_enabled = (vol_u.counts.z & 16u) != 0u;
-    let is_hd2d = (vol_u.counts.z & 8u) != 0u;
     let debug_view = vol_u.counts.w;
 
     // Fast exit if tile has no overlapping volumes AND global fog is off (except VolumeShadows debug view!)
     if (seg_count == 0u && !fog_enabled && debug_view != 12u) {
         if (in_bounds) {
             textureStore(out_scene_hdr, ipx, scene_in);
-            textureStore(out_smooth_vol, ipx, vec4<f32>(0.0, 0.0, 0.0, 1.0));
             textureStore(out_vol_debug, ipx, vec4<f32>(0.0, 0.0, 0.0, 1.0));
         }
         return;
@@ -493,10 +490,7 @@ fn cs_volume_raymarch(
     let in_grp_idx = in_grp_y * 4u + in_grp_x;
     let adaptive_on = (vol_u.counts.z & 2u) != 0u;
 
-    var scatter_pix = vec3<f32>(0.0);
-    var trans_pix = 1.0;
-    var scatter_smooth = vec3<f32>(0.0);
-    var trans_smooth = 1.0;
+    var scatter_vol = vec3<f32>(0.0);
     var total_trans = 1.0;
     var max_rate_level = 0u; // 0 = Full (blue), 1 = Half (green), 2 = Quarter (red)
     var total_steps_taken = 0u;
@@ -572,7 +566,6 @@ fn cs_volume_raymarch(
             var phase_acc = vec4<f32>(0.0);
             var gi_occ_acc = 0.0;
             var self_vis_acc = 0.0;
-            var smooth_weight = 0.0;
             var any_recv_shadow = false;
 
             if (active_pixel) {
@@ -592,9 +585,6 @@ fn cs_volume_raymarch(
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
                         emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
-                        let sm = (v.meta_flags.z >> 8u) & 0xFFu;
-                        let is_sm = (sm == 2u) || (sm == 0u && is_hd2d);
-                        if (is_sm) { smooth_weight = smooth_weight + max(d, smp.y); }
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -611,9 +601,6 @@ fn cs_volume_raymarch(
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
                         emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
-                        let sm = (v.meta_flags.z >> 8u) & 0xFFu;
-                        let is_sm = (sm == 2u) || (sm == 0u && is_hd2d);
-                        if (is_sm) { smooth_weight = smooth_weight + max(d, smp.y); }
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -630,9 +617,6 @@ fn cs_volume_raymarch(
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
                         emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
-                        let sm = (v.meta_flags.z >> 8u) & 0xFFu;
-                        let is_sm = (sm == 2u) || (sm == 0u && is_hd2d);
-                        if (is_sm) { smooth_weight = smooth_weight + max(d, smp.y); }
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -649,9 +633,6 @@ fn cs_volume_raymarch(
                         self_vis_acc = self_vis_acc + eval_quick_self_shadow(v, wpos, sun_dir_hint, time) * d;
                         let bb = vol_eval_blackbody_rgb(smp.y * v.blackbody_proc.x) * v.blackbody_proc.y;
                         emissive_acc = emissive_acc + v.emissive_absorb.xyz * d + bb;
-                        let sm = (v.meta_flags.z >> 8u) & 0xFFu;
-                        let is_sm = (sm == 2u) || (sm == 0u && is_hd2d);
-                        if (is_sm) { smooth_weight = smooth_weight + max(d, smp.y); }
                         if (((v.meta_flags.z >> 16u) & 2u) != 0u) { any_recv_shadow = true; }
                     }
                 }
@@ -728,14 +709,7 @@ fn cs_volume_raymarch(
                     sigma_t > 1e-4
                 );
 
-                let smooth_frac = clamp(smooth_weight / max(d_total, 1e-4), 0.0, 1.0);
-                if (smooth_frac > 0.5) {
-                    scatter_smooth = scatter_smooth + total_trans * integ;
-                    trans_smooth = trans_smooth * step_trans;
-                } else {
-                    scatter_pix = scatter_pix + total_trans * integ;
-                    trans_pix = trans_pix * step_trans;
-                }
+                scatter_vol = scatter_vol + total_trans * integ;
                 total_trans = total_trans * step_trans;
             }
             total_steps_taken = total_steps_taken + 1u;
@@ -760,20 +734,15 @@ fn cs_volume_raymarch(
     }
 
     if (in_bounds) {
-        // Unified transmittance composition:
-        // 1. Opaque scene attenuated by global fog + pixelized volumes
+        // Unified transmittance composition directly into out_scene_hdr
         let bg_with_fog = scene_in.rgb * fog_trans + fog_scatter;
-        let pix_composed = bg_with_fog * trans_pix + scatter_pix;
-        // Include subtle bloom contribution from smooth HDR flames in `out_scene_hdr`?
-        // Keep `out_scene_hdr` cleanly separated so `pixel_stylize` doesn't quantize `SmoothHdr` volumes;
-        // `final_composite.wgsl` blends `out_smooth_vol` over `stylized_virtual` before 32^3 LUT + Bloom!
-        let vol_pix_alpha = clamp(
-            max(1.0 - trans_pix, clamp(dot(scatter_pix, vec3<f32>(0.2126, 0.7152, 0.0722)) * 2.0, 0.0, 1.0)),
+        let composed = bg_with_fog * total_trans + scatter_vol;
+        let vol_alpha = clamp(
+            max(1.0 - total_trans, clamp(dot(scatter_vol, vec3<f32>(0.2126, 0.7152, 0.0722)) * 2.0, 0.0, 1.0)),
             0.0,
             1.0
         );
-        textureStore(out_scene_hdr, ipx, vec4<f32>(pix_composed, max(scene_in.a, vol_pix_alpha)));
-        textureStore(out_smooth_vol, ipx, vec4<f32>(scatter_smooth, trans_smooth));
+        textureStore(out_scene_hdr, ipx, vec4<f32>(composed, max(scene_in.a, vol_alpha)));
 
         // Diagnostic DebugView texture (`VolumeSegments` / `VolumeShadows` / `VolumeAdaptiveGroups` / `VolumeDensity`)
         var dbg = vec3<f32>(0.0);

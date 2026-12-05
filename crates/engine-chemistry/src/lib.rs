@@ -1,5 +1,5 @@
 //! Strictly headless Persistent Environment Field & Elemental Chemistry Engine
-//! for CodeClaw, combining Ink Studio `K.ecology` biomass/char/regrowth persistence,
+//! for SplaX, combining Ink Studio `K.ecology` biomass/char/regrowth persistence,
 //! *Breath of the Wild* 3-rule Chemistry Engine + thermal updrafts, and *Noita*
 //! cellular Fire / Water / Oil / Steam / Frost / Electricity reactions.
 

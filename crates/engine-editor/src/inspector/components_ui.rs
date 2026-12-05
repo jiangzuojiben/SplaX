@@ -91,6 +91,9 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(VirtualCameraInspector),
         Box::new(CameraBrainInspector),
         Box::new(SequencerInspector),
+        Box::new(WindFieldInspector),
+        Box::new(WindMotorInspector),
+        Box::new(WindResponderInspector),
     ]
 }
 
@@ -131,20 +134,74 @@ impl ComponentInspector for TransformInspector {
         let mut tr = bp.transform;
         let mut changed = false;
 
+        egui::Grid::new(("ue5_transform_grid", id.0))
+            .num_columns(3)
+            .spacing([6.0, 4.0])
+            .show(ui, |ui| {
+                // Location
+                ui.label(egui::RichText::new("Location").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    changed |= drag_vec3_ue5(ui, &mut tr.pos, 0.04);
+                });
+                let pos_dirty = tr.pos != [0.0, 0.0, 0.0];
+                if ui
+                    .add_enabled(
+                        pos_dirty,
+                        egui::Button::new(egui::RichText::new("↺").size(11.0))
+                            .frame(false),
+                    )
+                    .on_hover_text("Reset Location to (0, 0, 0)")
+                    .clicked()
+                {
+                    tr.pos = [0.0, 0.0, 0.0];
+                    changed = true;
+                }
+                ui.end_row();
+
+                // Rotation
+                ui.label(egui::RichText::new("Rotation").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    changed |= drag_vec3_ue5(ui, &mut tr.rot_deg, 1.0);
+                });
+                let rot_dirty = tr.rot_deg != [0.0, 0.0, 0.0];
+                if ui
+                    .add_enabled(
+                        rot_dirty,
+                        egui::Button::new(egui::RichText::new("↺").size(11.0))
+                            .frame(false),
+                    )
+                    .on_hover_text("Reset Rotation to (0, 0, 0)")
+                    .clicked()
+                {
+                    tr.rot_deg = [0.0, 0.0, 0.0];
+                    changed = true;
+                }
+                ui.end_row();
+
+                // Scale
+                ui.label(egui::RichText::new("Scale").size(11.5).color(crate::theme::TEXT_MUTED));
+                ui.horizontal(|ui| {
+                    changed |= drag_vec3_ue5(ui, &mut tr.scale, 0.02);
+                });
+                let scl_dirty = tr.scale != [1.0, 1.0, 1.0];
+                if ui
+                    .add_enabled(
+                        scl_dirty,
+                        egui::Button::new(egui::RichText::new("↺").size(11.0))
+                            .frame(false),
+                    )
+                    .on_hover_text("Reset Scale to (1, 1, 1)")
+                    .clicked()
+                {
+                    tr.scale = [1.0, 1.0, 1.0];
+                    changed = true;
+                }
+                ui.end_row();
+            });
+
+        ui.add_space(2.0);
         ui.horizontal(|ui| {
-            ui.label("Pos");
-            changed |= drag_vec3(ui, &mut tr.pos, 0.04);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Rot");
-            changed |= drag_vec3(ui, &mut tr.rot_deg, 1.0);
-        });
-        ui.horizontal(|ui| {
-            ui.label("Scl");
-            changed |= drag_vec3(ui, &mut tr.scale, 0.02);
-        });
-        ui.horizontal(|ui| {
-            if ui.small_button("Reset Transform").clicked() {
+            if ui.small_button("Reset All").clicked() {
                 tr = Transform::default();
                 changed = true;
             }
@@ -244,7 +301,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                     ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
                     ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
                     ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
-                    ("CodeClaw / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
+                    ("SplaX / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
                 ];
                 for &(label, fmt, gmode, ext, filter_label) in choices {
                     if ui.button(label).clicked() {
@@ -314,7 +371,7 @@ impl ComponentInspector for SplatAssetRefInspector {
         });
         if ui
             .checkbox(&mut sa.stylize_pixel, "Stylize Pixel (HardDisc)")
-            .on_hover_text("Apply Ink/CodeClaw crisp pixel-art disc footprints when importing triangle meshes")
+            .on_hover_text("Apply Ink/SplaX crisp pixel-art disc footprints when importing triangle meshes")
             .changed()
         {
             sa.asset = engine_core::render_settings::AssetId::INVALID;
@@ -1579,7 +1636,6 @@ impl ComponentInspector for PixelMaterialInspector {
                         for sm in [
                             engine_core::render_settings::VolumeStylizeMode::SceneDefault,
                             engine_core::render_settings::VolumeStylizeMode::Pixelized,
-                            engine_core::render_settings::VolumeStylizeMode::SmoothHdr,
                         ] {
                             changed |= ui
                                 .selectable_value(&mut m.vol_stylize_mode, sm, format!("{sm:?}"))
@@ -2900,7 +2956,7 @@ impl ComponentInspector for ScriptInspector {
     }
     fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
         EntityPatch::default().with_set("script", &(ScriptComp {
-                script_path: "behaviors/training_dummy".into(),
+                script_path: String::new(),
                 enabled: true,
                 params: std::collections::BTreeMap::new(),
             }))
@@ -5484,12 +5540,44 @@ fn edit_rgb_f32(ui: &mut egui::Ui, label: &str, col: &mut [f32; 3]) -> bool {
     changed
 }
 
-fn drag_vec3(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) -> bool {
+fn draw_axis_pill(ui: &mut egui::Ui, label: &str, color: egui::Color32, val: &mut f32, speed: f32) -> bool {
+    let mut changed = false;
+    ui.spacing_mut().item_spacing.x = 0.0;
+    let (badge_rect, _) = ui.allocate_exact_size(egui::vec2(14.0, 18.0), egui::Sense::hover());
+    ui.painter().rect_filled(
+        badge_rect,
+        egui::CornerRadius { nw: 3, sw: 3, ne: 0, se: 0 },
+        color,
+    );
+    ui.painter().text(
+        badge_rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        egui::Color32::WHITE,
+    );
+    changed |= ui
+        .add(
+            egui::DragValue::new(val)
+                .speed(speed)
+                .max_decimals(3),
+        )
+        .changed();
+    changed
+}
+
+fn drag_vec3_ue5(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) -> bool {
     let mut c = false;
-    c |= ui.add(egui::DragValue::new(&mut v[0]).speed(speed).prefix("X:")).changed();
-    c |= ui.add(egui::DragValue::new(&mut v[1]).speed(speed).prefix("Y:")).changed();
-    c |= ui.add(egui::DragValue::new(&mut v[2]).speed(speed).prefix("Z:")).changed();
+    c |= ui.horizontal(|ui| draw_axis_pill(ui, "X", crate::theme::AXIS_X, &mut v[0], speed)).inner;
+    ui.add_space(3.0);
+    c |= ui.horizontal(|ui| draw_axis_pill(ui, "Y", crate::theme::AXIS_Y, &mut v[1], speed)).inner;
+    ui.add_space(3.0);
+    c |= ui.horizontal(|ui| draw_axis_pill(ui, "Z", crate::theme::AXIS_Z, &mut v[2], speed)).inner;
     c
+}
+
+fn drag_vec3(ui: &mut egui::Ui, v: &mut [f32; 3], speed: f32) -> bool {
+    drag_vec3_ue5(ui, v, speed)
 }
 
 fn drag_vec3_clamped(
@@ -7587,7 +7675,7 @@ impl ComponentInspector for UiCanvasInspector {
         let mut canvas = UiCanvasComp::default();
         canvas.root.children.push(UiNode::label(
             "title_label",
-            "CODECLAW HUD",
+            "SPLAX HUD",
             UiAnchor::TopLeft,
             [12.0, 12.0],
         ));
@@ -8552,6 +8640,463 @@ impl ComponentInspector for SequencerInspector {
     }
 }
 
+// ─────────────────────────── 51. WindFieldComp ───────────────────────────
+
+struct WindFieldInspector;
+
+impl ComponentInspector for WindFieldInspector {
+    fn type_id(&self) -> &'static str {
+        "wind_field"
+    }
+    fn title(&self) -> &'static str {
+        "Unified 3D Wind Field"
+    }
+    fn icon(&self) -> &'static str {
+        "🌬"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("wind_field")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("wind_field", &engine_wind::WindFieldComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("wind_field")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut wf) = bp.get_comp::<engine_wind::WindFieldComp>("wind_field") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut wf.enabled, "Enabled").changed();
+            changed |= ui.checkbox(&mut wf.follow_focus, "Follow Focus").changed();
+        });
+
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Preset:");
+            if ui.small_button("Breeze").clicked() {
+                wf = engine_wind::WindFieldComp::calm_breeze();
+                changed = true;
+            }
+            if ui.small_button("Gale").clicked() {
+                wf = engine_wind::WindFieldComp::storm_gale();
+                changed = true;
+            }
+            if ui.small_button("Vortex").clicked() {
+                wf = engine_wind::WindFieldComp::tornado_vortex();
+                changed = true;
+            }
+            if ui.small_button("Guiding").clicked() {
+                wf = engine_wind::WindFieldComp::guiding_wind([0.0, 1.0, 12.0]);
+                changed = true;
+            }
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Solver:");
+            egui::ComboBox::from_id_salt(format!("wind_solver_{}", id.0))
+                .selected_text(match wf.solver_mode {
+                    engine_wind::WindSolverMode::Hybrid3dFluid => "Hybrid 3D Fluid (GoW)",
+                    engine_wind::WindSolverMode::AnalyticalFast => "Analytical Fast",
+                })
+                .show_ui(ui, |ui| {
+                    if ui
+                        .selectable_value(
+                            &mut wf.solver_mode,
+                            engine_wind::WindSolverMode::Hybrid3dFluid,
+                            "Hybrid 3D Fluid (GoW)",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                    if ui
+                        .selectable_value(
+                            &mut wf.solver_mode,
+                            engine_wind::WindSolverMode::AnalyticalFast,
+                            "Analytical Fast",
+                        )
+                        .changed()
+                    {
+                        changed = true;
+                    }
+                });
+        });
+
+        ui.horizontal(|ui| {
+            ui.label("Dir:");
+            for c in 0..3 {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut wf.global_direction[c])
+                            .speed(0.05)
+                            .range(-1.0..=1.0),
+                    )
+                    .changed();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Speed:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wf.global_speed).speed(0.2).range(0.0..=40.0))
+                .changed();
+            ui.label("Gust:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wf.gust_strength).speed(0.15).range(0.0..=30.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Turbulence:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut wf.turbulence_strength)
+                        .speed(0.1)
+                        .range(0.0..=20.0),
+                )
+                .changed();
+            ui.label("Vorticity:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wf.vorticity).speed(0.1).range(0.0..=8.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Voxel m:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wf.voxel_size).speed(0.05).range(0.2..=4.0))
+                .changed();
+            ui.label("Jacobi:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wf.jacobi_iterations).range(0..=12))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("MPM Drag:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut wf.mpm_drag_strength)
+                        .speed(0.1)
+                        .range(0.0..=15.0),
+                )
+                .changed();
+            ui.label("VFX Drag:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut wf.vfx_drag_strength)
+                        .speed(0.1)
+                        .range(0.0..=15.0),
+                )
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut wf.chemistry_coupling, "Chemistry Coupling")
+                .changed();
+            changed |= ui
+                .checkbox(&mut wf.audio_coupling, "Audio RTPC")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            changed |= ui
+                .checkbox(&mut wf.show_wind_streaks, "Wind Streaks")
+                .changed();
+            changed |= ui
+                .checkbox(&mut wf.debug_draw_vectors, "Debug Vectors")
+                .changed();
+        });
+
+        if changed {
+            wf.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("wind_field", &wf)),
+                coalesce_key: Some(format!("wind_field:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 52. WindMotorComp ───────────────────────────
+
+struct WindMotorInspector;
+
+impl ComponentInspector for WindMotorInspector {
+    fn type_id(&self) -> &'static str {
+        "wind_motor"
+    }
+    fn title(&self) -> &'static str {
+        "Wind Motor"
+    }
+    fn icon(&self) -> &'static str {
+        "🌀"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("wind_motor")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("wind_motor", &engine_wind::WindMotorComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("wind_motor")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut wm) = bp.get_comp::<engine_wind::WindMotorComp>("wind_motor") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut wm.enabled, "Enabled").changed();
+            changed |= ui
+                .checkbox(&mut wm.auto_wake_from_motion, "Auto Wake")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(format!("wind_motor_kind_{}", id.0))
+                .selected_text(format!("{:?}", wm.kind))
+                .show_ui(ui, |ui| {
+                    for k in [
+                        engine_wind::WindMotorKind::Directional,
+                        engine_wind::WindMotorKind::Omni,
+                        engine_wind::WindMotorKind::Vortex,
+                        engine_wind::WindMotorKind::Wake,
+                        engine_wind::WindMotorKind::ThermalUpdraft,
+                        engine_wind::WindMotorKind::SplineFlow,
+                    ] {
+                        if ui
+                            .selectable_value(&mut wm.kind, k, format!("{k:?}"))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Strength:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wm.strength).speed(0.25).range(-80.0..=80.0))
+                .changed();
+            ui.label("Falloff:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wm.falloff_exp).speed(0.05).range(0.2..=6.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Dir:");
+            for c in 0..3 {
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut wm.direction[c])
+                            .speed(0.05)
+                            .range(-1.0..=1.0),
+                    )
+                    .changed();
+            }
+        });
+        match &mut wm.shape {
+            engine_wind::WindMotorShape::Sphere { radius } => {
+                ui.horizontal(|ui| {
+                    ui.label("Sphere Radius:");
+                    changed |= ui
+                        .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=60.0))
+                        .changed();
+                });
+            }
+            engine_wind::WindMotorShape::Box { half_extents } => {
+                ui.horizontal(|ui| {
+                    ui.label("Box HalfExt:");
+                    for v in half_extents.iter_mut() {
+                        changed |= ui
+                            .add(egui::DragValue::new(v).speed(0.1).range(0.15..=60.0))
+                            .changed();
+                    }
+                });
+            }
+            engine_wind::WindMotorShape::Cylinder { radius, height } => {
+                ui.horizontal(|ui| {
+                    ui.label("Cyl R:");
+                    changed |= ui
+                        .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=60.0))
+                        .changed();
+                    ui.label("H:");
+                    changed |= ui
+                        .add(egui::DragValue::new(height).speed(0.1).range(0.2..=80.0))
+                        .changed();
+                });
+            }
+            engine_wind::WindMotorShape::Capsule {
+                radius,
+                half_height,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label("Cap R:");
+                    changed |= ui
+                        .add(egui::DragValue::new(radius).speed(0.1).range(0.15..=40.0))
+                        .changed();
+                    ui.label("HH:");
+                    changed |= ui
+                        .add(egui::DragValue::new(half_height).speed(0.1).range(0.0..=40.0))
+                        .changed();
+                });
+            }
+        }
+        if wm.kind == engine_wind::WindMotorKind::Vortex {
+            ui.horizontal(|ui| {
+                ui.label("Inward:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut wm.vortex_inward_pull)
+                            .speed(0.05)
+                            .range(-2.0..=2.0),
+                    )
+                    .changed();
+                ui.label("Updraft:");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut wm.vortex_updraft)
+                            .speed(0.05)
+                            .range(-2.0..=3.0),
+                    )
+                    .changed();
+            });
+        }
+
+        if changed {
+            wm.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("wind_motor", &wm)),
+                coalesce_key: Some(format!("wind_motor:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+// ─────────────────────────── 53. WindResponderComp ───────────────────────────
+
+struct WindResponderInspector;
+
+impl ComponentInspector for WindResponderInspector {
+    fn type_id(&self) -> &'static str {
+        "wind_responder"
+    }
+    fn title(&self) -> &'static str {
+        "Wind Responder (Foliage)"
+    }
+    fn icon(&self) -> &'static str {
+        "🌿"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("wind_responder")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default()
+            .with_set("wind_responder", &engine_wind::WindResponderComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("wind_responder")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut wr) = bp.get_comp::<engine_wind::WindResponderComp>("wind_responder") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut wr.enabled, "Enabled").changed();
+            changed |= ui
+                .checkbox(&mut wr.preserve_length, "Arc Length Fix")
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            if ui.small_button("Tree").clicked() {
+                wr = engine_wind::WindResponderComp::tree_canopy();
+                changed = true;
+            }
+            if ui.small_button("Grass").clicked() {
+                wr = engine_wind::WindResponderComp::grass_tuft();
+                changed = true;
+            }
+            if ui.small_button("Lantern").clicked() {
+                wr = engine_wind::WindResponderComp::lantern_hanging();
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Stiffness:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wr.stiffness).speed(0.5).range(1.0..=120.0))
+                .changed();
+            ui.label("Damping:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wr.damping).speed(0.1).range(0.2..=30.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Bend:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wr.bend_scale).speed(0.02).range(0.0..=3.0))
+                .changed();
+            ui.label("Flutter:");
+            changed |= ui
+                .add(egui::DragValue::new(&mut wr.flutter_scale).speed(0.01).range(0.0..=1.5))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Height Exp:");
+            changed |= ui
+                .add(
+                    egui::DragValue::new(&mut wr.height_exponent)
+                        .speed(0.05)
+                        .range(0.5..=5.0),
+                )
+                .changed();
+            changed |= ui
+                .checkbox(&mut wr.auto_pivot_bottom, "Auto Bottom Pivot")
+                .changed();
+        });
+
+        if changed {
+            wr.sanitize();
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("wind_responder", &wr)),
+                coalesce_key: Some(format!("wind_responder:{}", id.0)),
+                ..Default::default()
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8560,9 +9105,12 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 50);
+        assert_eq!(list.len(), 53);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 50, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 53, "all inspector type_ids must be unique");
+        assert!(ids.contains("wind_field"));
+        assert!(ids.contains("wind_motor"));
+        assert!(ids.contains("wind_responder"));
         assert!(ids.contains("splat_paint_layer"));
         assert!(ids.contains("sprite_extrude"));
         assert!(ids.contains("character_controller"));

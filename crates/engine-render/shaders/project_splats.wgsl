@@ -85,6 +85,17 @@ fn unpack_snorm8(byte_val: u32) -> f32 {
     return clamp(f32(signed_val) / 127.0, -1.0, 1.0);
 }
 
+fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
+    // Positive finite IEEE-754 f32 has sign bit 0, so bitcast<u32>(depth) is strictly monotonic
+    // with depth at full 31-bit float precision (~1e-7 relative resolution, independent of near/far).
+    // Bitwise NOT reverses order to back-to-front (farther -> smaller key).
+    // Bit 31 partitions Opaque [0..opaque_count) from VolumetricMedia [opaque_count..total),
+    // while clamping to 0x7FFFFFFEu keeps sentinel 0xFFFFFFFFu strictly at the tail.
+    let depth_bits = bitcast<u32>(max(depth, 1e-6));
+    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFEu);
+    return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
+}
+
 fn evaluate_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: f32) -> vec3<f32> {
     let phase = anim_extra.x;
     let speed = anim_extra.y;
@@ -130,7 +141,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let total_n = style.counts_debug.x;
-    sort_keys[idx] = 65535u;
+    sort_keys[idx] = 0xFFFFFFFFu;
     sort_vals[idx] = idx;
 
     if (idx >= total_n) {
@@ -283,12 +294,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     var j1: vec3<f32>;
     if (is_ortho) {
         j0 = vec3<f32>(fx, 0.0, 0.0);
-        j1 = vec3<f32>(0.0, fy, 0.0);
+        j1 = vec3<f32>(0.0, -fy, 0.0);
     } else {
         let inv_z = 1.0 / depth;
         let inv_z2 = inv_z * inv_z;
         j0 = vec3<f32>(fx * inv_z, 0.0, fx * view_pos.x * inv_z2);
-        j1 = vec3<f32>(0.0, fy * inv_z, fy * view_pos.y * inv_z2);
+        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * view_pos.y * inv_z2);
     }
 
     let a = dot(j0, cov_view * j0) + 0.28;
@@ -368,8 +379,6 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         b_col = mat.base_color_opacity.z;
     }
 
-    let depth_norm = clamp((depth - near) / max(far - near, 1e-4), 0.0, 1.0);
-
     if (is_vol_media) {
         // Compute exact symmetric 3x3 view-space precision matrix P_v = inv(cov_view)
         // for perspective-exact Vol3DGS + Condor erf analytical 1D Gaussian ray integration!
@@ -416,8 +425,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             vec4<u32>(inst_idx + 1u, mat_id, 0u, outline_flags)
         );
 
-        // Bit 15 = 1 partitions VolumetricMedia splats after all opaque splats in a single 16-bit Radix Sort!
-        sort_keys[idx] = 32768u + u32((1.0 - depth_norm) * 32766.0);
+        // Bit 31 = 1 partitions VolumetricMedia splats after all opaque splats in a single 32-bit Radix Sort!
+        sort_keys[idx] = encode_back_to_front_depth_key(depth, true);
         sort_vals[idx] = idx;
         atomicAdd(&draw_indirect.vol.instance_count, 1u);
         return;
@@ -443,8 +452,8 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<u32>(inst_idx + 1u, mat_id, pbr_packed, outline_flags)
     );
 
-    // Bit 15 = 0 partitions Opaque surface splats into [0 .. opaque_count)
-    sort_keys[idx] = u32((1.0 - depth_norm) * 32766.0);
+    // Bit 31 = 0 partitions Opaque surface splats into [0 .. opaque_count)
+    sort_keys[idx] = encode_back_to_front_depth_key(depth, false);
     sort_vals[idx] = idx;
     atomicAdd(&draw_indirect.opaque.instance_count, 1u);
 }

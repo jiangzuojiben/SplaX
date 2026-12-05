@@ -18,7 +18,7 @@ pub struct InputState {
     pub mouse_just_pressed: [bool; 3],
     /// Per-tick mouse button release edge triggers `[left, right, middle]`.
     pub mouse_just_released: [bool; 3],
-    /// Requested cursor lock state (honored by `claw-player` / `claw-studio` Play Viewport).
+    /// Requested cursor lock state (honored by `splax-player` / `splax-studio` Play Viewport).
     pub cursor_locked: bool,
 }
 

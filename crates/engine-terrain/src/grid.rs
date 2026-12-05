@@ -16,7 +16,7 @@ pub fn sanitize_f32(v: f32, fallback: f32) -> f32 {
     if v.is_finite() { v } else { fallback }
 }
 
-/// Structured query result returned by `HeightfieldGrid::sample` / CLI `claw terrain query`.
+/// Structured query result returned by `HeightfieldGrid::sample` / CLI `splax terrain query`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct TerrainSample {
     pub pos: [f32; 3],

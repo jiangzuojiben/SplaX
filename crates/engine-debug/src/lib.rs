@@ -32,7 +32,7 @@ mod tests {
         hub.set_stderr_config(false, LogLevel::Error);
         hub.set_min_level(LogLevel::Debug);
 
-        let tmp = std::env::temp_dir().join(format!("codeclaw_log_test_{}.jsonl", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("splax_log_test_{}.jsonl", std::process::id()));
         let _ = std::fs::remove_file(&tmp);
         hub.enable_file_sink(tmp.clone(), 64 * 1024, 2, Some(serde_json::json!({"test": true})))
             .unwrap();

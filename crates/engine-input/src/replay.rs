@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 pub const REPLAY_SCHEMA_VERSION: u32 = 1;
 
-/// One deterministic fixed-tick input frame for recording & bit-exact playback (`.clawreplay`).
+/// One deterministic fixed-tick input frame for recording & bit-exact playback (`.splaxreplay`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InputReplayFrame {
     pub tick: u64,
@@ -27,7 +27,7 @@ pub struct InputReplayFrame {
     pub virtual_channels: BTreeMap<String, [f32; 3]>,
 }
 
-/// Complete deterministic input replay track (`.clawreplay`, JSON or RON).
+/// Complete deterministic input replay track (`.splaxreplay`, JSON or RON).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct InputReplayTrack {
     #[serde(default = "default_replay_ver")]

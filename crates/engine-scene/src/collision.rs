@@ -182,3 +182,182 @@ pub fn build_gameplay_collision_world(world: &GameWorld) -> GameplayCollisionWor
 
     cw
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use engine_ecs::components::Transform;
+    use engine_ecs::world::{EntityBlueprint, SceneMeta};
+    use engine_splat::sdf::{CsgOp, SdfShape};
+
+    fn unit_box_sdf() -> ProceduralSdfComp {
+        ProceduralSdfComp {
+            shape: SdfShape::Box {
+                half_extents: [0.5, 0.5, 0.5],
+            },
+            op: CsgOp::Union,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn build_gameplay_collision_world_filters_collider_layers_and_inactive_ancestors() {
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        // 1. Explicit solid SDF -> included
+        let solid_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "SolidBlock".into(),
+                transform: Transform {
+                    pos: [0.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf())
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    solid: true,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        // 2. Explicit non-solid SDF (`solid: false`) AND its child -> both excluded
+        let non_solid_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "NonSolidProp".into(),
+                transform: Transform {
+                    pos: [2.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf())
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    solid: false,
+                    trigger_only: false,
+                    ..Default::default()
+                },
+            ),
+        );
+        let non_solid_child_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "NonSolidChild".into(),
+                parent: Some(non_solid_id),
+                transform: Transform {
+                    pos: [0.0, 1.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf()),
+        );
+
+        // 3. Trigger-only SDF (`solid: true, trigger_only: true`) -> excluded
+        let trigger_only_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "TriggerOnlyZone".into(),
+                transform: Transform {
+                    pos: [-2.0, 0.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf())
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    solid: true,
+                    trigger_only: true,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        // 4. Inactive ancestor -> active child with solid SDF must be excluded
+        let inactive_root = world.spawn_blueprint(EntityBlueprint {
+            name: "InactiveRoot".into(),
+            active: false,
+            ..Default::default()
+        });
+        let inactive_child_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "ActiveChildOfInactive".into(),
+                active: true,
+                parent: Some(inactive_root),
+                transform: Transform {
+                    pos: [0.0, 0.0, 3.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf())
+            .with_comp("collider_layer", &ColliderLayerComp::default()),
+        );
+
+        // 5. CSG group with one solid child and one trigger-only child -> only solid child included
+        let csg_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CsgGroup".into(),
+                ..Default::default()
+            }
+            .with_comp("csg_group", &CsgGroupComp::default()),
+        );
+        let csg_solid_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CsgSolidChild".into(),
+                parent: Some(csg_id),
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf()),
+        );
+        let _csg_trigger_child = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CsgTriggerChild".into(),
+                parent: Some(csg_id),
+                ..Default::default()
+            }
+            .with_comp("sdf", &unit_box_sdf())
+            .with_comp(
+                "collider_layer",
+                &ColliderLayerComp {
+                    solid: true,
+                    trigger_only: true,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        let cw = build_gameplay_collision_world(&world);
+        let ids: Vec<u64> = cw.sdf_groups.iter().map(|g| g.root_entity_id).collect();
+        assert!(ids.contains(&solid_id.0), "SolidBlock must be included");
+        assert!(ids.contains(&csg_id.0), "CsgGroup must be included");
+        assert!(!ids.contains(&non_solid_id.0), "NonSolidProp must be excluded");
+        assert!(
+            !ids.contains(&non_solid_child_id.0),
+            "Child of NonSolidProp must be excluded"
+        );
+        assert!(
+            !ids.contains(&trigger_only_id.0),
+            "TriggerOnlyZone must be excluded"
+        );
+        assert!(
+            !ids.contains(&inactive_child_id.0),
+            "Child of InactiveRoot must be excluded"
+        );
+
+        let csg_grp = cw
+            .sdf_groups
+            .iter()
+            .find(|g| g.root_entity_id == csg_id.0)
+            .unwrap();
+        assert_eq!(csg_grp.nodes.len(), 1);
+        assert_eq!(csg_grp.nodes[0].entity_id, csg_solid_child.0);
+    }
+}

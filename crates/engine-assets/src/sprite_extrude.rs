@@ -175,7 +175,7 @@ mod tests {
 
     #[test]
     fn png_sprite_extrude_and_destructible_conversion() {
-        let dir = std::env::temp_dir().join("codeclaw_sprite_extrude_png_test");
+        let dir = std::env::temp_dir().join("splax_sprite_extrude_png_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
 

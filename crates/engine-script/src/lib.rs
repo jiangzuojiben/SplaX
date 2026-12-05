@@ -1,21 +1,40 @@
 pub mod commands;
+pub mod editor_hooks;
+#[cfg(feature = "mlua-native")]
 pub mod gas_bridge;
 pub mod reloader;
+#[cfg(feature = "mlua-native")]
 pub mod sdk_bridge;
+pub mod snapshot;
 pub mod stubs;
+#[cfg(feature = "mlua-native")]
 pub mod tasks;
+#[cfg(feature = "mlua-native")]
 pub mod vm;
+#[cfg(not(feature = "mlua-native"))]
+pub mod web_sidecar;
 
 pub use commands::{
     ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand, ScriptDebugAction,
     ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction, ScriptSceneAction,
-    ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction,
+    ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction, ScriptWindAction,
 };
-pub use gas_bridge::{EnhancedInputSnapshot, PlayerInputSnapshot};
+pub use editor_hooks::{
+    EditorScriptAction, EditorScriptHost, EditorViewerSnapshot, RelatedAssetAction,
+    RelatedAssetLink,
+};
 pub use reloader::ScriptHotReloader;
+pub use snapshot::{
+    EnhancedInputSnapshot, PlayerInputSnapshot, ScriptBackendKind, ScriptRuntimeSnapshot,
+    normalize_module_name,
+};
 pub use stubs::{generate_luau_type_stubs, generate_luaurc_json};
+#[cfg(feature = "mlua-native")]
 pub use tasks::{RunningAbilityTask, TaskWaitCondition};
-pub use vm::{LuauRuntime, ScriptRuntimeSnapshot, normalize_module_name};
+#[cfg(feature = "mlua-native")]
+pub use vm::LuauRuntime;
+#[cfg(not(feature = "mlua-native"))]
+pub use web_sidecar::LuauRuntime;
 
 #[cfg(test)]
 mod tests {
@@ -411,7 +430,7 @@ mod tests {
     #[test]
     fn luau_disk_hot_reload_and_require_and_syntax_check() {
         let tmp = std::env::temp_dir().join(format!(
-            "codeclaw_luau_hotreload_{}",
+            "splax_luau_hotreload_{}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -701,7 +720,7 @@ mod tests {
         use engine_vfs::DirVfs;
         use std::sync::Arc;
 
-        let tmp = std::env::temp_dir().join("codeclaw_phase2_sdk_test");
+        let tmp = std::env::temp_dir().join("splax_phase2_sdk_test");
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(tmp.join("data")).unwrap();
         std::fs::write(tmp.join("data/items.json"), r#"{"potion":{"heal":35}}"#).unwrap();
@@ -842,7 +861,7 @@ mod tests {
         assert!(d_luau.contains("export type AutoloadSingleton"));
         assert!(d_luau.contains("world_to_screen"));
         let luaurc = generate_luaurc_json("scripts", &BTreeMap::new());
-        assert!(luaurc.contains("codeclaw"));
+        assert!(luaurc.contains("splax"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

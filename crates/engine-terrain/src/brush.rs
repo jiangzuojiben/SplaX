@@ -4,7 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
-/// Terrain editing brush operation mode (Studio Viewport Brush, CLI `claw terrain sculpt/paint`, Luau `stamp_crater`).
+/// Terrain editing brush operation mode (Studio Viewport Brush, CLI `splax terrain sculpt/paint`, Luau `stamp_crater`).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum TerrainBrushKind {

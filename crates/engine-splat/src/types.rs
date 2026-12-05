@@ -822,6 +822,12 @@ pub fn sort_splats_morton(splats: &mut [SplatGpu]) {
 pub struct WorldBuffer {
     pub name: String,
     pub splats: Vec<SplatGpu>,
+    /// Optional per-asset GPU PBR material table indexed by per-splat `local_mat_slot`
+    /// (populated by multi-material glTF/GLB imports).
+    pub materials: Vec<MaterialGpu>,
+    /// Optional per-splat 4-bone Linear Blend Skinning weights (`([joint; 4], [weight; 4])`),
+    /// length 0 or equal to `splats.len()` (populated by skinned glTF/GLB imports).
+    pub skin_weights: Vec<([u16; 4], [f32; 4])>,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub background: [f32; 3],
@@ -835,6 +841,8 @@ impl WorldBuffer {
         Self {
             name: name.into(),
             splats,
+            materials: Vec::new(),
+            skin_weights: Vec::new(),
             bounds_min,
             bounds_max,
             background: [0.08, 0.10, 0.16],

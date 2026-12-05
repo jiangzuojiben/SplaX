@@ -140,11 +140,12 @@ fn diffuse_eon(diffuse_color: vec3<f32>, roughness: f32, NoV: f32, NoL: f32, VoL
     return max(f_ss + f_ms, vec3<f32>(0.0));
 }
 
-// Inverted GGX & Cloth visibility for Velvet/Cloth fuzz (BRDF.ush:685-695)
+// Inverted GGX & Cloth visibility for Velvet/Cloth fuzz (UE 5.9 BRDF.ush: D_InvGGX)
 fn d_inv_ggx(a2: f32, NoH: f32) -> f32 {
     let a = 4.0;
     let d = (NoH - a2 * NoH) * NoH + a2;
-    return rcp_safe(PI * (1.0 + a * a2)) * (1.0 + a * exp(-d / max(a2, 1e-4)));
+    let ratio = a2 / max(d, 1e-5);
+    return rcp_safe(PI * (1.0 + a * a2)) * (1.0 + a * ratio * ratio);
 }
 
 fn rcp_safe(x: f32) -> f32 {
@@ -247,64 +248,89 @@ fn build_surface_pbr(
     );
 }
 
-fn eval_ue5_direct_bxdf(s: SurfacePbr, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> DirectLighting {
+fn eval_ue5_direct_bxdf_area(
+    s: SurfacePbr,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l_diff: vec3<f32>,
+    l_spec: vec3<f32>,
+    spec_a2_light: f32
+) -> DirectLighting {
     if (s.shading_model == SHADING_UNLIT) {
         return DirectLighting(vec3<f32>(0.0), vec3<f32>(0.0), vec3<f32>(0.0));
     }
 
-    let NoL_raw = dot(n, l);
-    let NoL = max(NoL_raw, 0.0);
-    let NoV = clamp(abs(dot(n, v)) + 1e-5, 1e-5, 1.0);
-    let VoL = dot(v, l);
-    let inv_len_h = inverseSqrt(max(2.0 + 2.0 * VoL, 1e-5));
-    let NoH = clamp((NoL + NoV) * inv_len_h, 0.0, 1.0);
-    let VoH = clamp(inv_len_h + inv_len_h * VoL, 0.0, 1.0);
+    let NoL_raw = dot(n, l_diff);
+    let NoL_diff = max(NoL_raw, 0.0);
+    let NoL_spec = max(dot(n, l_spec), 0.0);
+    let NoV_raw = dot(n, v);
+    let NoV = clamp(abs(NoV_raw) + 1e-5, 1e-5, 1.0);
+    let VoL_diff = dot(v, l_diff);
+
+    // Compute true signed half-vector dot products (avoids fake silhouette rims when dot(n, v) < 0)
+    let h_raw = l_spec + v;
+    let h_len_sq = dot(h_raw, h_raw);
+    var NoH = 0.0;
+    var VoH = 0.0;
+    if (h_len_sq > 1e-6) {
+        let h = h_raw * inverseSqrt(h_len_sq);
+        NoH = clamp(dot(n, h), 0.0, 1.0);
+        VoH = clamp(dot(v, h), 0.0, 1.0);
+    }
 
     let a = s.roughness * s.roughness;
     let a2 = max(a * a, 1e-5);
+    let spec_energy_norm = a2 / max(a2 + spec_a2_light, 1e-5);
     let energy = compute_energy_conservation(s.f0, s.f90, s.roughness, NoV);
 
-    let base_diff = diffuse_eon(s.diffuse_color, s.roughness, NoV, NoL, VoL) * energy.diffuse_preserve;
-    let base_spec = (d_ggx(a2, NoH) * vis_smith_joint_approx(a2, NoV, NoL)) * f_schlick(s.f0, s.f90, VoH) * energy.w_multiscatter;
+    let base_diff = diffuse_eon(s.diffuse_color, s.roughness, NoV, NoL_diff, VoL_diff) * energy.diffuse_preserve;
+    let base_spec = (d_ggx(a2, NoH) * spec_energy_norm * vis_smith_joint_approx(a2, NoV, NoL_spec))
+        * f_schlick(s.f0, s.f90, VoH)
+        * energy.w_multiscatter;
 
     switch (s.shading_model) {
         case SHADING_CLEAR_COAT: {
             let cc = clamp(s.clear_coat, 0.0, 1.0);
             let cc_a = s.clear_coat_roughness * s.clear_coat_roughness;
             let cc_a2 = max(cc_a * cc_a, 1e-5);
+            let cc_energy_norm = cc_a2 / max(cc_a2 + spec_a2_light, 1e-5);
             let f_cc = f_schlick(vec3<f32>(0.04), 1.0, VoH);
-            let spec_cc = (d_ggx(cc_a2, NoH) * vis_smith_joint_approx(cc_a2, NoV, NoL)) * f_cc * cc;
+            let spec_cc = (d_ggx(cc_a2, NoH) * cc_energy_norm * vis_smith_joint_approx(cc_a2, NoV, NoL_spec)) * f_cc * cc;
             let coat_atten = 1.0 - cc * f_cc.x;
             return DirectLighting(
-                base_diff * NoL * coat_atten,
-                (base_spec * coat_atten * coat_atten + spec_cc) * NoL,
+                base_diff * NoL_diff * coat_atten,
+                (base_spec * coat_atten * coat_atten + spec_cc) * NoL_spec,
                 vec3<f32>(0.0)
             );
         }
         case SHADING_SUBSURFACE: {
             let opacity = clamp(s.subsurface_opacity, 0.0, 1.0);
-            let in_scatter = pow(clamp(dot(l, -v), 0.0, 1.0), 12.0) * mix(3.0, 0.1, opacity);
+            let in_scatter = pow(clamp(dot(l_diff, -v), 0.0, 1.0), 12.0) * mix(3.0, 0.1, opacity);
             let wrapped = pow(clamp((NoL_raw + 0.5) / 1.5, 0.0, 1.0), 1.5) * (2.5 / 1.5);
             let back_scatter = s.ao * mix(1.0, wrapped, opacity) * (0.5 * INV_PI);
             let trans = s.subsurface_color * (in_scatter * 0.25 + back_scatter);
-            return DirectLighting(base_diff * NoL, base_spec * NoL, trans);
+            return DirectLighting(base_diff * NoL_diff, base_spec * NoL_spec, trans);
         }
         case SHADING_TWOSIDED_FOLIAGE: {
             let wrap_nol = clamp((-NoL_raw + 0.5) / 2.25, 0.0, 1.0);
-            let scatter = d_ggx(0.36, clamp(-VoL, 0.0, 1.0));
+            let scatter = d_ggx(0.36, clamp(-VoL_diff, 0.0, 1.0));
             let trans = s.subsurface_color * (wrap_nol * (0.25 + scatter * 0.35)) * s.subsurface_opacity;
-            return DirectLighting(base_diff * NoL, base_spec * NoL, trans);
+            return DirectLighting(base_diff * NoL_diff, base_spec * NoL_spec, trans);
         }
         case SHADING_CLOTH: {
             let cloth_weight = clamp(s.subsurface_opacity, 0.0, 1.0);
             let f_cloth = f_schlick(s.subsurface_color, 1.0, VoH);
-            let spec_cloth = (d_inv_ggx(a2, NoH) * vis_cloth(NoV, NoL)) * f_cloth;
+            let spec_cloth = (d_inv_ggx(a2, NoH) * vis_cloth(NoV, NoL_spec)) * f_cloth;
             let spec = mix(base_spec, spec_cloth, cloth_weight);
-            return DirectLighting(base_diff * NoL, spec * NoL, vec3<f32>(0.0));
+            return DirectLighting(base_diff * NoL_diff, spec * NoL_spec, vec3<f32>(0.0));
         }
         default: {
             // SHADING_DEFAULT_LIT
-            return DirectLighting(base_diff * NoL, base_spec * NoL, vec3<f32>(0.0));
+            return DirectLighting(base_diff * NoL_diff, base_spec * NoL_spec, vec3<f32>(0.0));
         }
     }
+}
+
+fn eval_ue5_direct_bxdf(s: SurfacePbr, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> DirectLighting {
+    return eval_ue5_direct_bxdf_area(s, n, v, l, l, 0.0);
 }

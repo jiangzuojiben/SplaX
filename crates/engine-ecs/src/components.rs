@@ -307,6 +307,8 @@ pub struct MpmBodyComp {
     #[serde(default)]
     pub initial_velocity: [f32; 3],
     #[serde(default)]
+    pub initial_angular_velocity: [f32; 3],
+    #[serde(default)]
     pub kinematic_vel: [f32; 3],
     #[serde(default)]
     pub kinematic_osc_amp: [f32; 3],
@@ -326,6 +328,7 @@ impl Default for MpmBodyComp {
             friction_angle_deg: default_friction(),
             fill_interior: true,
             initial_velocity: [0.0; 3],
+            initial_angular_velocity: [0.0; 3],
             kinematic_vel: [0.0; 3],
             kinematic_osc_amp: [0.0; 3],
             kinematic_osc_freq: 0.0,

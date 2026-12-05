@@ -2,12 +2,17 @@
 name = "engine-samples"
 version.workspace = true
 edition.workspace = true
-description = "Optional showcase presets & demo Luau scripts separated from the closed-source CodeClaw engine core (never linked into shipping claw-player)"
+description = "Optional showcase presets & demo Luau scripts separated from the closed-source SplaX engine core (never linked into shipping splax-player)"
 
 [dependencies]
 engine-core.workspace = true
+engine-curve.workspace = true
+engine-vfx.workspace = true
+engine-cinematics.workspace = true
 engine-vfs.workspace = true
 engine-splat.workspace = true
+engine-volume.workspace = true
+engine-wind.workspace = true
 engine-gas.workspace = true
 engine-anim.workspace = true
 engine-terrain.workspace = true
@@ -16,6 +21,8 @@ engine-chemistry.workspace = true
 engine-destruct.workspace = true
 engine-gameplay.workspace = true
 engine-audio.workspace = true
+engine-ui.workspace = true
+engine-input.workspace = true
 engine-ecs.workspace = true
 engine-scene.workspace = true
 glam.workspace = true

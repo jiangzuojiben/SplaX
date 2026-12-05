@@ -1,10 +1,10 @@
 //! 240-frame rolling CPU/Schedule stage profiler with P50/P95/P99 statistics & Chrome Trace (`perfetto`) JSON export.
 
+use engine_core::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
-use std::time::Instant;
 
 pub const DEFAULT_PROFILE_HISTORY: usize = 240;
 

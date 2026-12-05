@@ -3,6 +3,8 @@ pub mod context;
 pub mod skinning;
 pub mod splat_pool;
 pub mod terrain_trails;
+pub mod wind_field;
+pub mod wind_foliage;
 
 /// Pluggable pre-projection GPU compute pass trait (enables domain plugins to register
 /// custom WGSL compute passes operating on `GpuSplatPool` without hardcoding into `EngineHost`).

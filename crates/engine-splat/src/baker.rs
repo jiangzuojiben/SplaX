@@ -7,6 +7,83 @@ use crate::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis, tangent_basis,
 };
 use glam::Vec3;
+use std::collections::HashMap;
+
+#[derive(Clone, Copy)]
+struct SurfaceSample {
+    pos: Vec3,
+    normal: Vec3,
+    blend_color: Vec3,
+    node_idx: usize,
+    init_abs_dist: f32,
+    order_idx: u32,
+}
+
+/// Normal-aware 3D spatial-hash deduplication for Newton-projected SDF surface samples.
+///
+/// Eliminates multi-layer coplanar splats produced when both sides of `shell_band` project onto the
+/// same zero isosurface, while keeping opposite-facing thin walls (`dot <= normal_dot_thresh`) and
+/// sharp creases (e.g. 60° HexPrism ridges / 90° box corners) intact.
+fn deduplicate_surface_samples(
+    samples: Vec<SurfaceSample>,
+    min_dist: f32,
+    normal_dot_thresh: f32,
+) -> Vec<SurfaceSample> {
+    if samples.len() <= 1 || !min_dist.is_finite() || min_dist <= 1e-6 {
+        return samples;
+    }
+
+    let inv_cell = 1.0 / min_dist;
+    let min_dist_sq = min_dist * min_dist;
+
+    // Prioritize samples originally closest to the SDF zero isosurface (deterministic tie-break by order_idx).
+    let mut ranked: Vec<usize> = (0..samples.len()).collect();
+    ranked.sort_by(|&a, &b| {
+        samples[a]
+            .init_abs_dist
+            .total_cmp(&samples[b].init_abs_dist)
+            .then_with(|| samples[a].order_idx.cmp(&samples[b].order_idx))
+    });
+
+    let mut cell_heads: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(samples.len());
+    let mut accepted: Vec<usize> = Vec::with_capacity(samples.len());
+    let mut next_in_cell: Vec<u32> = Vec::with_capacity(samples.len());
+
+    'outer: for idx in ranked {
+        let s = samples[idx];
+        let cx = (s.pos.x * inv_cell).floor() as i32;
+        let cy = (s.pos.y * inv_cell).floor() as i32;
+        let cz = (s.pos.z * inv_cell).floor() as i32;
+
+        for dz in -1..=1 {
+            for dy in -1..=1 {
+                for dx in -1..=1 {
+                    if let Some(&head) = cell_heads.get(&(cx + dx, cy + dy, cz + dz)) {
+                        let mut cur = head;
+                        while cur != u32::MAX {
+                            let other = samples[accepted[cur as usize]];
+                            if (other.pos - s.pos).length_squared() < min_dist_sq
+                                && other.normal.dot(s.normal) > normal_dot_thresh
+                            {
+                                continue 'outer;
+                            }
+                            cur = next_in_cell[cur as usize];
+                        }
+                    }
+                }
+            }
+        }
+
+        let acc_slot = accepted.len() as u32;
+        accepted.push(idx);
+        let prev_head = cell_heads.insert((cx, cy, cz), acc_slot).unwrap_or(u32::MAX);
+        next_in_cell.push(prev_head);
+    }
+
+    // Restore deterministic grid traversal order for downstream RNG jitter/seed coherence.
+    accepted.sort_unstable_by_key(|&idx| samples[idx].order_idx);
+    accepted.into_iter().map(|idx| samples[idx]).collect()
+}
 
 /// Deterministic fast hash RNG for organic baking jitter and particle emission.
 #[derive(Clone, Copy)]
@@ -173,6 +250,8 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
 
         let shell_band = res * 0.85;
         let grad_eps = (res * 0.25).max(1e-3);
+        let mut raw_samples: Vec<SurfaceSample> = Vec::with_capacity(16_384);
+        let mut order_idx: u32 = 0;
 
         for iz in 0..=nz {
             let wz = bmin.z + iz as f32 * res;
@@ -212,67 +291,95 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
                         continue;
                     }
 
-                    let node = &script.solids[hit.node_idx];
                     let n = estimate_normal(&script.solids, p, grad_eps);
                     let normal = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
-                    let (t1, t2) = tangent_basis(normal);
+                    let init_abs_dist = (hit0.dist / last_grad_len.max(0.15)).abs();
 
-                    // Tangential organic jitter to eliminate moire grids
-                    if node.jitter > 0.0 {
-                        let j1 = rng.range(-0.5, 0.5) * res * node.jitter;
-                        let j2 = rng.range(-0.5, 0.5) * res * node.jitter;
-                        p += t1 * j1 + t2 * j2;
-                        // Re-snap gently to surface
-                        let hd = eval_scene(&script.solids, p).dist;
-                        p -= normal * hd;
-                    }
-
-                    // Slight organic brightness modulation for rich pixel-art texture
-                    let noise = if node.color_noise > 0.0 {
-                        1.0 + rng.range(-node.color_noise, node.color_noise)
-                    } else {
-                        1.0
-                    };
-                    let col = (hit.blend_color * noise).clamp(Vec3::ZERO, Vec3::ONE);
-                    let rgb = [
-                        (col.x * 255.0).round() as u8,
-                        (col.y * 255.0).round() as u8,
-                        (col.z * 255.0).round() as u8,
-                    ];
-
-                    // Tangent-aligned flattened surfel covariance
-                    let sigma_t = res * node.splat_scale * rng.range(0.92, 1.08);
-                    let sigma_n = (sigma_t * node.anisotropy.clamp(0.12, 1.0)).max(res * 0.12);
-                    let cov = covariance_from_basis(t1, t2, normal, sigma_t, sigma_t, sigma_n);
-
-                    let phase = rng.range(0.0, std::f32::consts::TAU)
-                        + (p.x * 0.7 + p.z * 0.5 + p.y * 0.3);
-                    let seed = (rng.next_u32() & 0xFF) as u8;
-
-                    let mut sp = SplatGpu::new(
-                        p,
-                        node.density.clamp(0.05, 1.0),
-                        cov,
-                        rgb,
-                        node.ramp_id,
-                        node.kind_id,
-                        node.footprint,
-                        seed,
+                    raw_samples.push(SurfaceSample {
+                        pos: p,
                         normal,
-                        node.anim_mode,
-                        phase,
-                        node.anim_speed,
-                        node.anim_range,
-                    );
-                    sp.cov1_kind[3] = crate::types::pack_kind_footprint_mat(
-                        node.kind_id,
-                        node.footprint,
-                        seed,
-                        hit.node_idx as u16,
-                    );
-                    splats.push(sp);
+                        blend_color: hit.blend_color,
+                        node_idx: hit.node_idx,
+                        init_abs_dist,
+                        order_idx,
+                    });
+                    order_idx = order_idx.wrapping_add(1);
                 }
             }
+        }
+
+        // Deduplicate coplanar multi-layer projections on the same sheet (`min_dist = 0.55 * res`,
+        // `normal_dot > 0.55` preserves 60° HexPrism edges, 90° corners, and thin two-sided walls).
+        let deduped = deduplicate_surface_samples(raw_samples, res * 0.55, 0.55);
+        splats.reserve(deduped.len());
+
+        for sample in deduped {
+            let mut p = sample.pos;
+            let mut normal = sample.normal;
+            let node = &script.solids[sample.node_idx];
+            let (mut t1, mut t2) = tangent_basis(normal);
+
+            // Tangential organic jitter to eliminate moire grids
+            if node.jitter > 0.0 {
+                let j1 = rng.range(-0.5, 0.5) * res * node.jitter;
+                let j2 = rng.range(-0.5, 0.5) * res * node.jitter;
+                p += t1 * j1 + t2 * j2;
+                // Re-snap gently to surface and refresh analytical surface normal + tangent frame
+                let hd = eval_scene(&script.solids, p).dist;
+                p -= normal * hd;
+                let n_re = estimate_normal(&script.solids, p, grad_eps);
+                if n_re.length_squared() > 1e-4 {
+                    normal = n_re;
+                    let basis = tangent_basis(normal);
+                    t1 = basis.0;
+                    t2 = basis.1;
+                }
+            }
+
+            // Slight organic brightness modulation for rich pixel-art texture
+            let noise = if node.color_noise > 0.0 {
+                1.0 + rng.range(-node.color_noise, node.color_noise)
+            } else {
+                1.0
+            };
+            let col = (sample.blend_color * noise).clamp(Vec3::ZERO, Vec3::ONE);
+            let rgb = [
+                (col.x * 255.0).round() as u8,
+                (col.y * 255.0).round() as u8,
+                (col.z * 255.0).round() as u8,
+            ];
+
+            // Tangent-aligned flattened surfel covariance
+            let sigma_t = res * node.splat_scale * rng.range(0.92, 1.08);
+            let sigma_n = (sigma_t * node.anisotropy.clamp(0.12, 1.0)).max(res * 0.12);
+            let cov = covariance_from_basis(t1, t2, normal, sigma_t, sigma_t, sigma_n);
+
+            let phase = rng.range(0.0, std::f32::consts::TAU)
+                + (p.x * 0.7 + p.z * 0.5 + p.y * 0.3);
+            let seed = (rng.next_u32() & 0xFF) as u8;
+
+            let mut sp = SplatGpu::new(
+                p,
+                node.density.clamp(0.05, 1.0),
+                cov,
+                rgb,
+                node.ramp_id,
+                node.kind_id,
+                node.footprint,
+                seed,
+                normal,
+                node.anim_mode,
+                phase,
+                node.anim_speed,
+                node.anim_range,
+            );
+            sp.cov1_kind[3] = crate::types::pack_kind_footprint_mat(
+                node.kind_id,
+                node.footprint,
+                seed,
+                sample.node_idx as u16,
+            );
+            splats.push(sp);
         }
     }
 
@@ -1060,5 +1167,73 @@ mod tests {
         let back_ron: SceneScript = ron::from_str(&ron_text).unwrap();
         assert_eq!(back_ron.name, script.name);
         assert_eq!(back_ron.solids.len(), script.solids.len());
+    }
+
+    #[test]
+    fn bake_sdf_deduplicates_coplanar_layers_while_preserving_opposing_walls() {
+        let res = 0.1;
+        let script = SceneScript {
+            name: "DedupBox".to_string(),
+            default_res: res,
+            default_palette: None,
+            background: [0.0; 3],
+            solids: vec![SolidNode {
+                name: "Box".into(),
+                shape: SdfShape::RoundBox {
+                    half_extents: [0.5, 0.5, 0.04], // Thin slab so +Z and -Z walls sit close together!
+                    radius: 0.01,
+                },
+                op: CsgOp::Union,
+                pos: [0.0, 0.0, 0.0],
+                rot_deg: [0.0, 0.0, 0.0],
+                scale: [1.0, 1.0, 1.0],
+                color: [180, 180, 200],
+                ramp_id: 0,
+                kind_id: 1,
+                footprint: FootprintShape::Square,
+                density: 0.99,
+                anisotropy: 0.22,
+                splat_scale: 0.95,
+                jitter: 0.0,
+                color_noise: 0.0,
+                anim_mode: AnimMode::Static,
+                anim_speed: 0.0,
+                anim_range: 0.0,
+                modifiers: Vec::new(),
+            }],
+            emitters: Vec::new(),
+        };
+        let world = bake_scene_script(&script, Some(res));
+        assert!(!world.splats.is_empty());
+
+        let min_dist = res * 0.55;
+        let min_dist_sq = min_dist * min_dist;
+        let mut front_count = 0usize;
+        let mut back_count = 0usize;
+        for (i, a) in world.splats.iter().enumerate() {
+            let pa = a.position();
+            let (na, _) = crate::types::unpack_normal_anim(a.anim_extra[3]);
+            if na.z > 0.8 {
+                front_count += 1;
+            } else if na.z < -0.8 {
+                back_count += 1;
+            }
+            for b in &world.splats[i + 1..] {
+                let pb = b.position();
+                let (nb, _) = crate::types::unpack_normal_anim(b.anim_extra[3]);
+                // Packed snorm8 normals have small quantization error, so check > 0.65
+                if na.dot(nb) > 0.65 {
+                    let d2 = (pa - pb).length_squared();
+                    assert!(
+                        d2 >= min_dist_sq - 1e-5,
+                        "Found coplanar duplicate splats at dist={} < min_dist={} (na={na:?}, nb={nb:?})",
+                        d2.sqrt(),
+                        min_dist
+                    );
+                }
+            }
+        }
+        assert!(front_count >= 50, "front wall should stay populated (got {front_count})");
+        assert!(back_count >= 50, "opposing back wall must not be culled (got {back_count})");
     }
 }

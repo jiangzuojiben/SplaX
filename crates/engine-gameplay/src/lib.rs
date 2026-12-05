@@ -1,4 +1,4 @@
-//! Strictly headless pure-Rust Gameplay Framework for CodeClaw Engine:
+//! Strictly headless pure-Rust Gameplay Framework for SplaX Engine:
 //! - **ECS #27 `CharacterControllerComp`**: Mesh-free 3-source Kinematic Character Controller
 //!   (Terrain + SDF/CSG + DestructibleVoxel) with Collide-and-Slide, Step-Up, Slope Limiting,
 //!   Ground Snap, Coyote Time, Jump Buffer, GAS gating & Chemistry surface friction.

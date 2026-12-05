@@ -40,11 +40,159 @@ pub struct BlastResult {
     pub dirty_bricks: Vec<BrickCoord>,
     pub micro_debris: Vec<MicroDebrisSpec>,
     pub detached_islands: Vec<DebrisIsland>,
+    /// Flying voxel fragments sampled directly from voxels shattered inside the blast cavity.
+    #[serde(default)]
+    pub blast_debris: Vec<MicroDebrisSpec>,
+    #[serde(default)]
+    pub primary_material: Option<VoxelMaterialKind>,
 }
 
 const MAX_SECONDARY_EPICENTERS: usize = 16;
 const MAX_SECONDARY_EXPLOSION_RECORDS: usize = 256;
-const MAX_MICRO_DEBRIS_PER_CLUSTER: usize = 16;
+const MAX_MICRO_DEBRIS_PER_CLUSTER: usize = 20;
+const MAX_BLAST_MICRO_DEBRIS: usize = 52;
+/// Detached islands larger than this threshold under strong blasts split via Voronoi seeds
+/// into 2..=4 jagged chunks so buildings fracture naturally instead of lifting as a single block.
+const VORONOI_SPLIT_MIN_VOXELS: usize = 120;
+
+fn dominant_material(counts: &[usize; 16]) -> Option<VoxelMaterialKind> {
+    let mut best_idx = 0usize;
+    let mut best_cnt = 0usize;
+    for (i, &c) in counts.iter().enumerate().skip(1) {
+        if c > best_cnt {
+            best_cnt = c;
+            best_idx = i;
+        }
+    }
+    if best_cnt == 0 {
+        None
+    } else {
+        Some(VoxelMaterialKind::from_u8(best_idx as u8))
+    }
+}
+
+fn build_removed_micro_debris(
+    removed_samples: &[([u32; 3], Vec3, VoxelMaterialKind)],
+    blast_origin: Vec3,
+    blast_power: f32,
+    voxel_size: f32,
+    max_count: usize,
+) -> Vec<MicroDebrisSpec> {
+    if removed_samples.is_empty() || max_count == 0 {
+        return Vec::new();
+    }
+    let safe_origin = if blast_origin.is_finite() {
+        blast_origin
+    } else {
+        Vec3::ZERO
+    };
+    let safe_power = blast_power.clamp(0.8, 30.0);
+    let step = (removed_samples.len() / max_count).max(1);
+    let mut out = Vec::with_capacity(removed_samples.len().min(max_count));
+    for (i, &([x, y, z], p, mat)) in removed_samples.iter().enumerate() {
+        if i % step != 0 || out.len() >= max_count {
+            continue;
+        }
+        let delta = p - safe_origin;
+        let dist = delta.length();
+        let radial = if dist > 1e-4 {
+            delta / dist
+        } else {
+            Vec3::new(
+                hash_coords_f32(x, y, z, 3),
+                0.75,
+                hash_coords_f32(x, y, z, 7),
+            )
+            .normalize_or_zero()
+        };
+        let jitter = Vec3::new(
+            hash_coords_f32(x, y, z, 17),
+            hash_coords_f32(x, y, z, 31) * 0.5 + 0.5,
+            hash_coords_f32(x, y, z, 47),
+        );
+        let speed = (safe_power * 1.15 / (0.65 + dist * 0.65)).clamp(1.8, 10.5);
+        let vel = radial * speed + Vec3::Y * (1.2 + speed * 0.42).min(6.2) + jitter * 1.65;
+        let props = mat.props();
+        let use_inner = (i & 1) == 1;
+        out.push(MicroDebrisSpec {
+            local_pos: p.to_array(),
+            vel: vel.to_array(),
+            color: if use_inner { props.inner_color } else { props.color },
+            ramp_id: props.ramp_id,
+            size: (voxel_size * (0.68 + 0.42 * ((x.wrapping_mul(7) ^ z.wrapping_mul(13)) & 7) as f32 / 7.0))
+                .clamp(0.05, 0.36),
+        });
+    }
+    out
+}
+
+/// Deterministically split a large detached voxel cluster into 2..=4 irregular Voronoi chunks
+/// biased around the blast direction so collapsing structures break into tumbling masonry/timber.
+fn split_component_voronoi(
+    cells_meta: Vec<([u32; 3], VoxelMaterialKind, bool)>,
+    vol: &VoxelVolume,
+    blast_origin: Vec3,
+    target_chunks: usize,
+    min_chunk_voxels: usize,
+) -> Vec<Vec<([u32; 3], VoxelMaterialKind, bool)>> {
+    let n_chunks = target_chunks.clamp(2, 4);
+    if cells_meta.len() < min_chunk_voxels.max(12) * 2 {
+        return vec![cells_meta];
+    }
+
+    let mut bmin = Vec3::splat(f32::INFINITY);
+    let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+    for &([x, y, z], _, _) in &cells_meta {
+        let p = vol.voxel_center_local(x, y, z);
+        bmin = bmin.min(p);
+        bmax = bmax.max(p);
+    }
+    let center = (bmin + bmax) * 0.5;
+    let ext = (bmax - bmin).max(Vec3::splat(vol.voxel_size));
+
+    // Place Voronoi seeds asymmetrically along the dominant horizontal axes + slight vertical offset
+    let base_angle = (center.z - blast_origin.z).atan2(center.x - blast_origin.x);
+    let mut seeds = Vec::with_capacity(n_chunks);
+    for k in 0..n_chunks {
+        let ang = base_angle + (k as f32) * (std::f32::consts::TAU / n_chunks as f32) + 0.37;
+        let y_off = if (k & 1) == 0 { -0.18 } else { 0.22 };
+        let seed = center
+            + Vec3::new(
+                ang.cos() * ext.x * 0.28,
+                y_off * ext.y,
+                ang.sin() * ext.z * 0.28,
+            );
+        seeds.push(seed);
+    }
+
+    let mut buckets: Vec<Vec<([u32; 3], VoxelMaterialKind, bool)>> =
+        (0..n_chunks).map(|_| Vec::new()).collect();
+    for item in cells_meta {
+        let ([x, y, z], _, _) = item;
+        let p = vol.voxel_center_local(x, y, z);
+        // Subtle deterministic jagged warp so fracture seams look irregular rather than planar
+        let warp = Vec3::new(
+            hash_coords_f32(x, y, z, 71),
+            hash_coords_f32(x, y, z, 89),
+            hash_coords_f32(x, y, z, 103),
+        ) * (vol.voxel_size * 0.65);
+        let pw = p + warp;
+        let mut best_k = 0usize;
+        let mut best_d2 = f32::INFINITY;
+        for (k, &s) in seeds.iter().enumerate() {
+            let d2 = pw.distance_squared(s);
+            if d2 < best_d2 {
+                best_d2 = d2;
+                best_k = k;
+            }
+        }
+        buckets[best_k].push(item);
+    }
+
+    buckets.retain(|b| !b.is_empty());
+    buckets.sort_by_key(|b| std::cmp::Reverse(b.len()));
+    buckets
+}
 
 #[inline]
 fn hash_coords_f32(x: u32, y: u32, z: u32, salt: u32) -> f32 {
@@ -131,6 +279,8 @@ fn propagate_explosive_chain(
     initial_triggers: Vec<Vec3>,
     removed_count: &mut usize,
     secondary_explosions: &mut Vec<[f32; 3]>,
+    removed_samples: &mut Vec<([u32; 3], Vec3, VoxelMaterialKind)>,
+    mat_counts: &mut [usize; 16],
 ) {
     if initial_triggers.is_empty() {
         return;
@@ -180,6 +330,11 @@ fn propagate_explosive_chain(
                         remove_voxel_and_mark(vol, sparse_overrides, dirty, x, y, z)
                     {
                         *removed_count += 1;
+                        let mi = (removed as u8 as usize).min(15);
+                        mat_counts[mi] += 1;
+                        if removed_samples.len() < 1024 {
+                            removed_samples.push(([x, y, z], p, removed));
+                        }
                         if removed == VoxelMaterialKind::Explosive {
                             if secondary_explosions.len() < MAX_SECONDARY_EXPLOSION_RECORDS {
                                 secondary_explosions.push(p.to_array());
@@ -248,6 +403,29 @@ pub fn extract_disconnected_islands(
     micro_debris_threshold: usize,
     max_spawned_islands: usize,
     dirty_bricks: &mut BTreeSet<BrickCoord>,
+) -> (Vec<DebrisIsland>, Vec<MicroDebrisSpec>) {
+    extract_disconnected_islands_ex(
+        vol,
+        sparse_overrides,
+        blast_origin,
+        blast_impulse,
+        micro_debris_threshold,
+        max_spawned_islands,
+        dirty_bricks,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn extract_disconnected_islands_ex(
+    vol: &mut VoxelVolume,
+    sparse_overrides: &mut BTreeMap<u32, u8>,
+    blast_origin: Vec3,
+    blast_impulse: f32,
+    micro_debris_threshold: usize,
+    max_spawned_islands: usize,
+    dirty_bricks: &mut BTreeSet<BrickCoord>,
+    allow_voronoi_split: bool,
 ) -> (Vec<DebrisIsland>, Vec<MicroDebrisSpec>) {
     let total = vol.total_cells();
     if total == 0 || vol.solid_count() == 0 {
@@ -467,104 +645,139 @@ pub fn extract_disconnected_islands(
             }
         }
 
-        if cells_meta.len() <= micro_debris_threshold || islands.len() >= max_spawned_islands {
-            let step = (cells_meta.len() / MAX_MICRO_DEBRIS_PER_CLUSTER).max(1);
-            for (i, &([x, y, z], mat, damaged)) in cells_meta.iter().enumerate() {
-                if i % step != 0 {
-                    continue;
-                }
-                let p = vol.voxel_center_local(x, y, z);
-                let delta = p - safe_origin;
-                let dir = if delta.length_squared() > 1e-6 {
-                    delta.normalize()
+        // Voronoi multi-chunk fracture for large detached structures under blast impact
+        // so towers/walls shatter into 2..=4 jagged tumbling chunks instead of lifting as 1 block!
+        let remaining_island_budget = max_spawned_islands.saturating_sub(islands.len());
+        let sub_clusters: Vec<Vec<([u32; 3], VoxelMaterialKind, bool)>> =
+            if allow_voronoi_split
+                && cells_meta.len() >= VORONOI_SPLIT_MIN_VOXELS
+                && remaining_island_budget >= 2
+                && safe_impulse >= 2.2
+            {
+                let target_chunks = if cells_meta.len() >= 300 {
+                    remaining_island_budget.min(4)
                 } else {
-                    Vec3::Y
+                    remaining_island_budget.min(3)
                 };
-                let jitter = Vec3::new(
-                    hash_coords_f32(x, y, z, 11),
-                    hash_coords_f32(x, y, z, 23).abs(),
-                    hash_coords_f32(x, y, z, 37),
-                ) * 0.65;
-                let speed = (safe_impulse * 1.4 / (1.0 + delta.length())).clamp(0.8, 12.0);
-                let vel = dir * speed + Vec3::Y * (0.4 * speed).min(3.5) + jitter;
-                let props = mat.props();
-                micro_debris.push(MicroDebrisSpec {
-                    local_pos: p.to_array(),
-                    vel: vel.to_array(),
-                    color: if damaged { props.inner_color } else { props.color },
-                    ramp_id: props.ramp_id,
-                    size: vs * 0.85,
+                split_component_voronoi(
+                    cells_meta,
+                    vol,
+                    safe_origin,
+                    target_chunks,
+                    micro_debris_threshold.max(12),
+                )
+            } else {
+                vec![cells_meta]
+            };
+
+        for (sub_idx, sub_cells) in sub_clusters.into_iter().enumerate() {
+            if sub_cells.is_empty() {
+                continue;
+            }
+            if sub_cells.len() <= micro_debris_threshold || islands.len() >= max_spawned_islands {
+                let step = (sub_cells.len() / MAX_MICRO_DEBRIS_PER_CLUSTER).max(1);
+                for (i, &([x, y, z], mat, damaged)) in sub_cells.iter().enumerate() {
+                    if i % step != 0 {
+                        continue;
+                    }
+                    let p = vol.voxel_center_local(x, y, z);
+                    let delta = p - safe_origin;
+                    let dir = if delta.length_squared() > 1e-6 {
+                        delta.normalize()
+                    } else {
+                        Vec3::Y
+                    };
+                    let jitter = Vec3::new(
+                        hash_coords_f32(x, y, z, 11),
+                        hash_coords_f32(x, y, z, 23).abs(),
+                        hash_coords_f32(x, y, z, 37),
+                    ) * 0.85;
+                    let speed = (safe_impulse * 1.35 / (1.0 + delta.length())).clamp(1.0, 11.5);
+                    let vel = dir * speed + Vec3::Y * (0.45 * speed).min(4.0) + jitter;
+                    let props = mat.props();
+                    micro_debris.push(MicroDebrisSpec {
+                        local_pos: p.to_array(),
+                        vel: vel.to_array(),
+                        color: if damaged { props.inner_color } else { props.color },
+                        ramp_id: props.ramp_id,
+                        size: vs * 0.92,
+                    });
+                }
+            } else {
+                let mut min_x = u32::MAX;
+                let mut min_y = u32::MAX;
+                let mut min_z = u32::MAX;
+                let mut max_x = 0u32;
+                let mut max_y = 0u32;
+                let mut max_z = 0u32;
+                for &([x, y, z], _, _) in &sub_cells {
+                    min_x = min_x.min(x);
+                    min_y = min_y.min(y);
+                    min_z = min_z.min(z);
+                    max_x = max_x.max(x);
+                    max_y = max_y.max(y);
+                    max_z = max_z.max(z);
+                }
+
+                let cdx = max_x - min_x + 1;
+                let cdy = max_y - min_y + 1;
+                let cdz = max_z - min_z + 1;
+
+                let mut island_vol =
+                    VoxelVolume::new_empty([cdx, cdy, cdz], vs, AnchorPolicy::NoneFreeFloating);
+                for &([x, y, z], mat, damaged) in &sub_cells {
+                    let lx = x - min_x;
+                    let ly = y - min_y;
+                    let lz = z - min_z;
+                    island_vol.set(lx, ly, lz, mat);
+                    if damaged {
+                        island_vol.set_exposed_damage(lx, ly, lz, true);
+                    }
+                }
+
+                // Exact local-space offset so `island_vol.voxel_center_local(lx, ly, lz) + local_offset == parent.voxel_center_local(x, y, z)`.
+                let local_offset = Vec3::new(
+                    (min_x as f32 + 0.5 * cdx as f32 - 0.5 * vol.dims[0] as f32) * vs,
+                    (min_y as f32) * vs,
+                    (min_z as f32 + 0.5 * cdz as f32 - 0.5 * vol.dims[2] as f32) * vs,
+                );
+
+                let (mass, com_child) = island_vol.compute_mass_and_com();
+                let com_parent = local_offset + com_child;
+                let delta = com_parent - safe_origin;
+                let dist = delta.length().max(vs);
+                // Weighty toppling impulse: spread chunks horizontally & tumble rather than sky-launching!
+                let horiz = Vec3::new(delta.x, 0.0, delta.z);
+                let horiz_dir = if horiz.length_squared() > 1e-5 {
+                    horiz.normalize()
+                } else {
+                    let a = (sub_idx as f32) * 2.1 + 0.4;
+                    Vec3::new(a.cos(), 0.0, a.sin())
+                };
+                let speed =
+                    (safe_impulse * 0.72 / (mass.max(0.4).sqrt() * (1.0 + dist * 0.45))).clamp(0.45, 5.2);
+                let up_pop = (0.28 + speed * 0.24).clamp(0.25, 1.55);
+                let linear_vel = horiz_dir * (speed * 1.15) + Vec3::Y * up_pop;
+
+                // Strong horizontal-axis toppling torque produces natural rolling/tipping collapse!
+                let tip_axis = Vec3::Y.cross(horiz_dir).normalize_or_zero();
+                let spin_mag = (1.45 + speed * 0.65).clamp(1.2, 4.6);
+                let yaw_spin = if (sub_idx & 1) == 0 { 0.65 } else { -0.65 };
+                let angular_vel = if tip_axis.length_squared() > 1e-4 {
+                    tip_axis * spin_mag + Vec3::Y * yaw_spin
+                } else {
+                    Vec3::new(1.6, yaw_spin, -1.2)
+                };
+
+                islands.push(DebrisIsland {
+                    volume: island_vol,
+                    local_offset,
+                    mass,
+                    linear_vel,
+                    angular_vel,
+                    voxel_count: sub_cells.len(),
                 });
             }
-        } else {
-            let mut min_x = u32::MAX;
-            let mut min_y = u32::MAX;
-            let mut min_z = u32::MAX;
-            let mut max_x = 0u32;
-            let mut max_y = 0u32;
-            let mut max_z = 0u32;
-            for &([x, y, z], _, _) in &cells_meta {
-                min_x = min_x.min(x);
-                min_y = min_y.min(y);
-                min_z = min_z.min(z);
-                max_x = max_x.max(x);
-                max_y = max_y.max(y);
-                max_z = max_z.max(z);
-            }
-
-            let cdx = max_x - min_x + 1;
-            let cdy = max_y - min_y + 1;
-            let cdz = max_z - min_z + 1;
-
-            let mut island_vol =
-                VoxelVolume::new_empty([cdx, cdy, cdz], vs, AnchorPolicy::NoneFreeFloating);
-            for &([x, y, z], mat, damaged) in &cells_meta {
-                let lx = x - min_x;
-                let ly = y - min_y;
-                let lz = z - min_z;
-                island_vol.set(lx, ly, lz, mat);
-                if damaged {
-                    island_vol.set_exposed_damage(lx, ly, lz, true);
-                }
-            }
-
-            // Exact local-space offset so `island_vol.voxel_center_local(lx, ly, lz) + local_offset == parent.voxel_center_local(x, y, z)`.
-            let local_offset = Vec3::new(
-                (min_x as f32 + 0.5 * cdx as f32 - 0.5 * vol.dims[0] as f32) * vs,
-                (min_y as f32) * vs,
-                (min_z as f32 + 0.5 * cdz as f32 - 0.5 * vol.dims[2] as f32) * vs,
-            );
-
-            let (mass, com_child) = island_vol.compute_mass_and_com();
-            let com_parent = local_offset + com_child;
-            let delta = com_parent - safe_origin;
-            let dist = delta.length().max(vs);
-            let dir = if delta.length_squared() > 1e-6 {
-                delta.normalize()
-            } else {
-                Vec3::Y
-            };
-            let speed = (safe_impulse / (mass.max(0.25).sqrt() * (1.0 + dist * 0.5))).clamp(0.4, 14.0);
-            let linear_vel = dir * speed + Vec3::Y * (0.28 * speed).min(3.0);
-
-            // Torque from off-center blast lever arm produces realistic tumbling.
-            let lever = Vec3::new(delta.x, delta.y * 0.35, delta.z);
-            let raw_ang = lever.cross(Vec3::Y * speed + dir * (speed * 0.5));
-            let ang_len = raw_ang.length();
-            let angular_vel = if ang_len.is_finite() && ang_len > 1e-4 {
-                raw_ang * ((ang_len.min(6.0)) / ang_len)
-            } else {
-                Vec3::new(0.25, 0.0, -0.25)
-            };
-
-            islands.push(DebrisIsland {
-                volume: island_vol,
-                local_offset,
-                mass,
-                linear_vel,
-                angular_vel,
-                voxel_count: cells_meta.len(),
-            });
         }
     }
 
@@ -596,6 +809,8 @@ impl DestructibleVoxelComp {
         let mut removed_count = 0usize;
         let mut explosive_triggers = Vec::new();
         let mut secondary_explosions = Vec::new();
+        let mut removed_samples: Vec<([u32; 3], Vec3, VoxelMaterialKind)> = Vec::new();
+        let mut mat_counts = [0usize; 16];
 
         if let Some((min_v, max_v)) = sphere_voxel_aabb(vol, local_center, radius) {
             for z in min_v[2]..=max_v[2] {
@@ -624,6 +839,11 @@ impl DestructibleVoxelComp {
                             z,
                         ) {
                             removed_count += 1;
+                            let mi = (removed as u8 as usize).min(15);
+                            mat_counts[mi] += 1;
+                            if removed_samples.len() < 1024 {
+                                removed_samples.push(([x, y, z], p, removed));
+                            }
                             if removed == VoxelMaterialKind::Explosive {
                                 explosive_triggers.push(p);
                             }
@@ -640,10 +860,21 @@ impl DestructibleVoxelComp {
             explosive_triggers,
             &mut removed_count,
             &mut secondary_explosions,
+            &mut removed_samples,
+            &mut mat_counts,
         );
 
+        let blast_debris = build_removed_micro_debris(
+            &removed_samples,
+            local_center,
+            power,
+            vol.voxel_size,
+            MAX_BLAST_MICRO_DEBRIS,
+        );
+        let primary_material = dominant_material(&mat_counts);
+
         let (detached_islands, micro_debris) = if removed_count > 0 {
-            extract_disconnected_islands(
+            extract_disconnected_islands_ex(
                 vol,
                 &mut self.sparse_overrides,
                 local_center,
@@ -651,6 +882,7 @@ impl DestructibleVoxelComp {
                 micro_thresh,
                 max_islands,
                 &mut dirty,
+                radius >= 0.85 && power >= 3.5,
             )
         } else {
             (Vec::new(), Vec::new())
@@ -664,6 +896,8 @@ impl DestructibleVoxelComp {
             dirty_bricks: dirty.into_iter().collect(),
             micro_debris,
             detached_islands,
+            blast_debris,
+            primary_material,
         }
     }
 
@@ -714,6 +948,8 @@ impl DestructibleVoxelComp {
         let mut removed_count = 0usize;
         let mut explosive_triggers = Vec::new();
         let mut secondary_explosions = Vec::new();
+        let mut removed_samples: Vec<([u32; 3], Vec3, VoxelMaterialKind)> = Vec::new();
+        let mut mat_counts = [0usize; 16];
 
         for z in min_z..=max_z {
             for y in min_y..=max_y {
@@ -741,6 +977,11 @@ impl DestructibleVoxelComp {
                         z,
                     ) {
                         removed_count += 1;
+                        let mi = (removed as u8 as usize).min(15);
+                        mat_counts[mi] += 1;
+                        if removed_samples.len() < 1024 {
+                            removed_samples.push(([x, y, z], p, removed));
+                        }
                         if removed == VoxelMaterialKind::Explosive {
                             explosive_triggers.push(p);
                         }
@@ -756,7 +997,18 @@ impl DestructibleVoxelComp {
             explosive_triggers,
             &mut removed_count,
             &mut secondary_explosions,
+            &mut removed_samples,
+            &mut mat_counts,
         );
+
+        let blast_debris = build_removed_micro_debris(
+            &removed_samples,
+            center,
+            power,
+            vol.voxel_size,
+            MAX_BLAST_MICRO_DEBRIS,
+        );
+        let primary_material = dominant_material(&mat_counts);
 
         let (detached_islands, micro_debris) = if removed_count > 0 {
             extract_disconnected_islands(
@@ -780,6 +1032,8 @@ impl DestructibleVoxelComp {
             dirty_bricks: dirty.into_iter().collect(),
             micro_debris,
             detached_islands,
+            blast_debris,
+            primary_material,
         }
     }
 
@@ -812,6 +1066,8 @@ impl DestructibleVoxelComp {
         let mut removed_count = 0usize;
         let mut explosive_triggers = Vec::new();
         let mut secondary_explosions = Vec::new();
+        let mut removed_samples: Vec<([u32; 3], Vec3, VoxelMaterialKind)> = Vec::new();
+        let mut mat_counts = [0usize; 16];
 
         if let Some((min_v, max_v)) = sphere_voxel_aabb(vol, local_center, radius) {
             for z in min_v[2]..=max_v[2] {
@@ -838,6 +1094,11 @@ impl DestructibleVoxelComp {
                             z,
                         ) {
                             removed_count += 1;
+                            let mi = (removed as u8 as usize).min(15);
+                            mat_counts[mi] += 1;
+                            if removed_samples.len() < 1024 {
+                                removed_samples.push(([x, y, z], p, removed));
+                            }
                             if removed == VoxelMaterialKind::Explosive {
                                 explosive_triggers.push(p);
                             }
@@ -854,6 +1115,8 @@ impl DestructibleVoxelComp {
             explosive_triggers,
             &mut removed_count,
             &mut secondary_explosions,
+            &mut removed_samples,
+            &mut mat_counts,
         );
 
         let collapse_impulse = if secondary_explosions.is_empty() {
@@ -861,6 +1124,15 @@ impl DestructibleVoxelComp {
         } else {
             6.5
         };
+
+        let blast_debris = build_removed_micro_debris(
+            &removed_samples,
+            local_center,
+            collapse_impulse,
+            vol.voxel_size,
+            if secondary_explosions.is_empty() { 16 } else { MAX_BLAST_MICRO_DEBRIS },
+        );
+        let primary_material = dominant_material(&mat_counts);
 
         let (detached_islands, micro_debris) = if removed_count > 0 {
             extract_disconnected_islands(
@@ -884,6 +1156,8 @@ impl DestructibleVoxelComp {
             dirty_bricks: dirty.into_iter().collect(),
             micro_debris,
             detached_islands,
+            blast_debris,
+            primary_material,
         }
     }
 
@@ -952,6 +1226,12 @@ impl DestructibleVoxelComp {
             dirty_bricks: dirty.into_iter().collect(),
             micro_debris,
             detached_islands,
+            blast_debris: Vec::new(),
+            primary_material: if removed_count > 0 {
+                Some(VoxelMaterialKind::Ice)
+            } else {
+                None
+            },
         }
     }
 

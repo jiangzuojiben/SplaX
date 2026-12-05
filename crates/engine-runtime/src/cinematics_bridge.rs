@@ -9,17 +9,15 @@ use engine_cinematics::{
     SequenceEvalOutput, SequenceImpulse, SequencerComp, TrackBinding, VirtualCameraComp,
     VirtualCameraSnapshot, evaluate_sequence_scrub, step_sequencer,
 };
-use engine_core::camera::OrbitCamera;
-use engine_core::render_settings::RenderSettings;
 use engine_curve::{ArcLengthLut, Easing, SplineComp};
 use engine_ecs::components::{
     CameraComp, DirectionalLightComp, EntityId, GlobalTransform, Name, PointLightComp,
-    SpotLightComp, Tags, Transform,
+    RectLightComp, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
-use engine_scene::scene_doc::camera_transform_and_comp_from_orbit;
 use engine_scene::spatial::WorldSpatialCache;
-use engine_script::{ScriptCameraAction, ScriptSequenceAction};
+use crate::script_shim::{ScriptCameraAction, ScriptSequenceAction};
+use engine_splat::PixelMaterialComp;
 use engine_terrain::TerrainComp;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
@@ -37,7 +35,7 @@ pub struct CinematicsEventRecord {
     pub detail: serde_json::Value,
 }
 
-/// Per-frame telemetry entry written into `sequence_manifest.json` by `claw seq render`.
+/// Per-frame telemetry entry written into `sequence_manifest.json` by `splax seq render`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SequenceManifestFrame {
     pub frame: u32,
@@ -66,7 +64,7 @@ pub struct SequenceManifest {
     pub frames: Vec<SequenceManifestFrame>,
 }
 
-/// Options for headless deterministic offline sequence trailer rendering (`claw seq render`).
+/// Options for headless deterministic offline sequence trailer rendering (`splax seq render`).
 #[derive(Clone, Debug)]
 pub struct SequenceRenderOptions {
     pub sequencer_entity: Option<EntityId>,
@@ -543,6 +541,29 @@ impl EngineHost {
                                 sl.color = c;
                             }
                         }
+                        if let Ok(mut rl) = world.ecs.get::<&mut RectLightComp>(e) {
+                            if let Some(i) = ls.light_intensity {
+                                rl.intensity = i.max(0.0);
+                            }
+                            if let Some(c) = ls.light_color {
+                                rl.color = c;
+                            }
+                        }
+                        if ls.emissive_intensity.is_some() || ls.emissive_color.is_some() {
+                            if let Ok(mut mat) = world.ecs.get::<&mut PixelMaterialComp>(e) {
+                                if let Some(ei) = ls.emissive_intensity {
+                                    mat.emissive_intensity = ei.max(0.0);
+                                }
+                                if let Some(ec) = ls.emissive_color {
+                                    mat.emissive_color = [
+                                        ec[0].max(0.0),
+                                        ec[1].max(0.0),
+                                        ec[2].max(0.0),
+                                    ];
+                                }
+                                transform_changed = true;
+                            }
+                        }
                     }
                 }
             }
@@ -925,7 +946,7 @@ impl EngineHost {
         }
     }
 
-    /// Headless deterministic offline Level Sequencer trailer exporter (`claw seq render`):
+    /// Headless deterministic offline Level Sequencer trailer exporter (`splax seq render`):
     /// exports PNG frame sequence, optional Contact Sheet PNG, `sequence_manifest.json`,
     /// and optional synchronized offline-mixed `.wav` sidecar!
     pub fn render_sequence_offline(
@@ -1147,10 +1168,4 @@ impl EngineHost {
 
         Ok(manifest)
     }
-}
-
-/// Silence unused import warnings if `camera_transform_and_comp_from_orbit` isn't needed directly.
-#[allow(dead_code)]
-fn _keep_imports(_: fn(&OrbitCamera) -> (Transform, CameraComp), _: RenderSettings) {
-    let _ = camera_transform_and_comp_from_orbit;
 }

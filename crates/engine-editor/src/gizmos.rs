@@ -475,7 +475,7 @@ impl GizmoSystem {
     }
 
     /// Render the Studio-only 3D Debug Draw queue (`engine_debug::DebugDrawQueue`)
-    /// directly onto the `egui` viewport painter (keeps `claw-player` & offline PNGs 100% pure).
+    /// directly onto the `egui` viewport painter (keeps `splax-player` & offline PNGs 100% pure).
     pub fn draw_debug_draw_queue(
         &self,
         ui: &mut egui::Ui,

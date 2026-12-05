@@ -1,22 +1,38 @@
 pub mod audio_preset;
 pub mod blueprint;
+pub mod curve_vfx_cinematics_presets;
 pub mod demo_scripts;
 pub mod gameplay_preset;
+pub mod infra_debug_preset;
 pub mod living_world_preset;
 pub mod presets;
+pub mod render_physics_presets;
+pub mod ui_input_preset;
+pub mod wind_preset;
+pub mod world_sim_presets;
 
 pub use audio_preset::preset_audio_showcase;
 pub use blueprint::{SampleBlueprint, spawn_sample};
+pub use curve_vfx_cinematics_presets::{
+    preset_cinematics_studio_lab, preset_curve_spline_lab, preset_vfx_contact_lab,
+};
 pub use demo_scripts::{
     FIRE_TRAP_LUAU, GATE_SENSOR_LUAU, HEAL_SHRINE_LUAU, sample_audio_cue_routes,
     sample_builtin_scripts, sample_rtpc_bindings,
 };
 pub use gameplay_preset::preset_gameplay_arena;
+pub use infra_debug_preset::{INFRA_DEBUG_PROBE_LUAU, preset_infra_debug_lab};
 pub use living_world_preset::living_world_preset_world;
 pub use presets::{
     preset_anim_showcase, preset_authoring_showcase, preset_gas_arena, preset_mpm_playground,
     preset_terrain_valley,
 };
+pub use render_physics_presets::preset_mpm_stress_lab;
+pub use ui_input_preset::{
+    UI_SANDBOX_HUD_LUAU, UI_SANDBOX_HUD_MODULE, preset_ui_input_sandbox,
+};
+pub use wind_preset::preset_wind_field_lab;
+pub use world_sim_presets::{preset_chemistry_destruct_lab, preset_pcg_biomes_lab};
 
 use engine_ecs::world::GameWorld;
 use engine_scene::ink_studio::import_scene_script;
@@ -37,6 +53,16 @@ pub const BUILTIN_PRESETS: &[&str] = &[
     "floating_island",
     "retro_monolith",
     "footprint_showcase",
+    // Module test labs (Teamwork full-module matrix)
+    "curve_spline_lab",
+    "vfx_contact_lab",
+    "cinematics_studio_lab",
+    "ui_input_sandbox",
+    "chemistry_destruct_lab",
+    "pcg_biomes_lab",
+    "mpm_stress_lab",
+    "infra_debug_lab",
+    "wind_field_lab",
 ];
 
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
@@ -62,6 +88,33 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         }
         "terrain_valley" | "terrain-valley" | "valley" | "terrain" => {
             return Some(preset_terrain_valley());
+        }
+        "curve_spline_lab" | "curve-spline-lab" | "curve" | "spline" => {
+            return Some(preset_curve_spline_lab());
+        }
+        "vfx_contact_lab" | "vfx-contact-lab" | "vfx" | "contacts" => {
+            return Some(preset_vfx_contact_lab());
+        }
+        "cinematics_studio_lab" | "cinematics-studio-lab" | "cinematics" | "sequencer" => {
+            return Some(preset_cinematics_studio_lab());
+        }
+        "ui_input_sandbox" | "ui-input-sandbox" | "ui_input" | "ui" | "input" => {
+            return Some(preset_ui_input_sandbox());
+        }
+        "chemistry_destruct_lab" | "chemistry-destruct-lab" | "chemistry" | "destruct" => {
+            return Some(preset_chemistry_destruct_lab());
+        }
+        "pcg_biomes_lab" | "pcg-biomes-lab" | "pcg" | "biomes" => {
+            return Some(preset_pcg_biomes_lab());
+        }
+        "mpm_stress_lab" | "mpm-stress-lab" | "mpm_stress" => {
+            return Some(preset_mpm_stress_lab());
+        }
+        "infra_debug_lab" | "infra-debug-lab" | "infra" | "debug" => {
+            return Some(preset_infra_debug_lab());
+        }
+        "wind_field_lab" | "wind-field-lab" | "wind" => {
+            return Some(preset_wind_field_lab());
         }
         _ => {}
     }

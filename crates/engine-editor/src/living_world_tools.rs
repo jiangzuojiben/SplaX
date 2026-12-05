@@ -50,11 +50,11 @@ pub enum ViewportToolTab {
 impl ViewportToolTab {
     pub fn label(self) -> &'static str {
         match self {
-            ViewportToolTab::SelectGizmo => "✥ Select",
-            ViewportToolTab::SplatPaint => "🎨 Splat Paint",
-            ViewportToolTab::TerrainSculpt => "🏔 Terrain",
-            ViewportToolTab::ChemBrush => "🔥 Chem Brush",
-            ViewportToolTab::DestructTool => "💥 Destruct",
+            ViewportToolTab::SelectGizmo => "Select",
+            ViewportToolTab::SplatPaint => "Splat Paint",
+            ViewportToolTab::TerrainSculpt => "Terrain",
+            ViewportToolTab::ChemBrush => "Chem Brush",
+            ViewportToolTab::DestructTool => "Destruct",
         }
     }
 }

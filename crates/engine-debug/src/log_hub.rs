@@ -10,6 +10,7 @@
 //! - Automatic Luau `file:line` stack parser and stable diagnostic error code classification.
 //! - Optional rotating `.jsonl` file sink (`4 MiB × 3`) + 100% isomorphic offline `.jsonl` query engine.
 
+use engine_core::time::Instant;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -19,7 +20,6 @@ use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::Instant;
 
 pub const DEFAULT_RING_CAPACITY: usize = 4096;
 pub const DEFAULT_ROTATE_MAX_BYTES: u64 = 4 * 1024 * 1024;
@@ -193,7 +193,7 @@ impl LogCategory {
             Self::Vfs
         } else if t.contains("rpc") || t.contains("ipc") {
             Self::Rpc
-        } else if t.contains("engine_editor") || t.contains("claw_studio") {
+        } else if t.contains("engine_editor") || t.contains("splax_studio") {
             Self::Editor
         } else if t.contains("engine_scene") || t.contains("engine_ecs") || t.contains("engine_terrain") || t.contains("engine_anim") || t.contains("engine_pcg") {
             Self::Scene
@@ -340,7 +340,7 @@ pub struct LogSummary {
     pub marks: BTreeMap<String, u64>,
 }
 
-/// Machine assertion specification (`claw log assert` / `engine.log_assert`).
+/// Machine assertion specification (`splax log assert` / `engine.log_assert`).
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct LogAssertSpec {
     #[serde(default)]
@@ -512,6 +512,7 @@ struct RotatingFileSink {
 }
 
 impl RotatingFileSink {
+    #[cfg(not(target_arch = "wasm32"))]
     fn open(path: PathBuf, max_bytes: u64, keep_files: usize) -> Result<Self, String> {
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -587,6 +588,7 @@ struct LogHubInner {
     marks: BTreeMap<String, u64>,
     stderr_enabled: bool,
     stderr_level: LogLevel,
+    console_sink: Option<fn(LogLevel, &str)>,
     file_sink: Option<RotatingFileSink>,
     frame: u64,
     sim_time: f32,
@@ -612,6 +614,7 @@ impl LogHub {
                 marks: BTreeMap::new(),
                 stderr_enabled: true,
                 stderr_level: LogLevel::Warn,
+                console_sink: None,
                 file_sink: None,
                 frame: 0,
                 sim_time: 0.0,
@@ -654,7 +657,14 @@ impl LogHub {
         }
     }
 
-    /// Attach or replace the rotating `.jsonl` file sink (e.g. `user://logs/codeclaw.jsonl`).
+    /// Optional platform console sink (e.g. browser `console.*` on WebAssembly or `logcat`/`os_log` on mobile).
+    pub fn set_console_sink(&self, sink: Option<fn(LogLevel, &str)>) {
+        if let Ok(mut g) = self.inner.lock() {
+            g.console_sink = sink;
+        }
+    }
+
+    /// Attach or replace the rotating `.jsonl` file sink (e.g. `user://logs/splax.jsonl`).
     pub fn enable_file_sink(
         &self,
         path: PathBuf,
@@ -662,21 +672,29 @@ impl LogHub {
         keep_files: usize,
         session_meta: Option<serde_json::Value>,
     ) -> Result<(), String> {
-        let sink = RotatingFileSink::open(path.clone(), max_bytes, keep_files)?;
-        if let Ok(mut g) = self.inner.lock() {
-            g.file_sink = Some(sink);
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = (path, max_bytes, keep_files, session_meta);
+            return Err("Rotating file sink is unavailable on WebAssembly".to_string());
         }
-        self.push_structured(
-            LogLevel::Info,
-            LogCategory::Engine,
-            Some("SESSION_START".into()),
-            "engine_debug",
-            format!("Log session started -> {}", path.display()),
-            None,
-            None,
-            session_meta,
-        );
-        Ok(())
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let sink = RotatingFileSink::open(path.clone(), max_bytes, keep_files)?;
+            if let Ok(mut g) = self.inner.lock() {
+                g.file_sink = Some(sink);
+            }
+            self.push_structured(
+                LogLevel::Info,
+                LogCategory::Engine,
+                Some("SESSION_START".into()),
+                "engine_debug",
+                format!("Log session started -> {}", path.display()),
+                None,
+                None,
+                session_meta,
+            );
+            Ok(())
+        }
     }
 
     pub fn disable_file_sink(&self) {
@@ -770,7 +788,9 @@ impl LogHub {
             fields,
         };
 
-        if g.stderr_enabled && level >= g.stderr_level {
+        if let Some(cb) = g.console_sink {
+            cb(level, &rec.format_compact(1));
+        } else if g.stderr_enabled && level >= g.stderr_level {
             let _ = writeln!(std::io::stderr(), "{}", rec.format_compact(1));
         }
         if let Some(ref mut sink) = g.file_sink {

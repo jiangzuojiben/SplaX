@@ -1,4 +1,4 @@
-//! `claw cam` & `claw seq` live RPC + offline headless trailer suite commands.
+//! `splax cam` & `splax seq` live RPC + offline headless trailer suite commands.
 
 use crate::rpc_client::RpcClient;
 use crate::{CliErr, load_offline_state};
@@ -166,7 +166,7 @@ pub fn run_cam_offline(
             Ok(json!({ "cameras": cams }))
         }
         CamAction::Cut { .. } | CamAction::Blend { .. } => Err(CliErr::validation(
-            "`claw cam cut/blend` requires a live Studio/Player IPC session (--live)",
+            "`splax cam cut/blend` requires a live Studio/Player IPC session (--live)",
         )),
     }
 }
@@ -200,7 +200,7 @@ pub fn run_seq_live(rpc: &RpcClient, action: &SeqAction) -> Result<serde_json::V
             .map_err(CliErr::from_rpc),
         SeqAction::InitPreset { preset, out } => write_seq_preset(preset, out),
         SeqAction::Render { .. } => Err(CliErr::validation(
-            "`claw seq render` runs offline in headless GPU mode (omit --live)",
+            "`splax seq render` runs offline in headless GPU mode (omit --live)",
         )),
     }
 }

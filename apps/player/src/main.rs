@@ -51,7 +51,7 @@ impl PlayerLaunchArgs {
                     let is_pak = p
                         .extension()
                         .and_then(|s| s.to_str())
-                        .map(|e| e.eq_ignore_ascii_case("clawpak"))
+                        .map(|e| e.eq_ignore_ascii_case("splaxpak"))
                         .unwrap_or(false);
                     if is_pak || p.is_dir() {
                         out.explicit_project_or_pak = Some(p);
@@ -67,9 +67,9 @@ impl PlayerLaunchArgs {
     }
 }
 
-/// Standalone closed-source shipping runtime binary (`claw-player`).
+/// Standalone closed-source shipping runtime binary (`splax-player`).
 /// Zero `egui`, zero `engine-samples`, zero WAAPI HTTP client (`ureq`).
-/// Discovers `game.clawpak` / `claw.project.ron`, respects `WindowConfig` and `ShippingConfig`,
+/// Discovers `game.splaxpak` / `splax.project.ron`, respects `WindowConfig` and `ShippingConfig`,
 /// defaults to game `CameraComp`, and enters Play mode immediately.
 struct PlayerState {
     window: Arc<Window>,
@@ -209,6 +209,8 @@ impl PlayerState {
         self.host
             .encode_render_to_view(&self.gpu.device, &self.gpu.queue, &mut encoder, &view);
         self.gpu.queue.submit(Some(encoder.finish()));
+        self.host
+            .post_render_capture(&self.gpu.device, &self.gpu.queue);
         output.present();
     }
 }
@@ -240,7 +242,7 @@ impl ApplicationHandler<PlayerEvent> for PlayerApp {
         let win_cfg = &project.manifest.window;
         let mut attrs = Window::default_attributes()
             .with_title(if win_cfg.title.trim().is_empty() {
-                "CodeClaw Player".to_string()
+                "SplaX Player".to_string()
             } else {
                 win_cfg.title.clone()
             })

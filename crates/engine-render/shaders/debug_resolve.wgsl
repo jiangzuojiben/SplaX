@@ -54,6 +54,16 @@ fn kind_debug_color(kind: f32) -> vec3<f32> {
     );
 }
 
+fn shading_model_color(sm: u32) -> vec3<f32> {
+    if (sm == 0u) { return vec3<f32>(0.72, 0.76, 0.82); } // DefaultLit
+    if (sm == 1u) { return vec3<f32>(1.00, 0.59, 0.51); } // Subsurface
+    if (sm == 2u) { return vec3<f32>(0.33, 0.84, 0.39); } // Foliage
+    if (sm == 3u) { return vec3<f32>(0.33, 0.76, 1.00); } // ClearCoat
+    if (sm == 4u) { return vec3<f32>(0.86, 0.59, 1.00); } // Cloth
+    if (sm == 5u) { return vec3<f32>(1.00, 0.90, 0.35); } // Unlit
+    return vec3<f32>(0.43, 0.94, 0.86);                   // VolumetricMedia / other
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(gbuf_albedo));
@@ -84,8 +94,53 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let mk = textureLoad(gbuf_mat_kind, px, 0).xy;
         return vec4<f32>(kind_debug_color(f32(mk.y)), 1.0);
     }
-    // Fallback: visualize PBR (R=roughness, G=metallic, B=ao)
-    if (!is_fg) { return vec4<f32>(0.02, 0.02, 0.03, 1.0); }
+
+    if (!is_fg) {
+        return vec4<f32>(0.02, 0.02, 0.04, 1.0);
+    }
+
     let pbr = textureLoad(gbuf_pbr, px, 0);
+    // 31 = BaseColor (unpremultiplied linear albedo)
+    if (debug_mode == 31u) {
+        let base = clamp(alb_a.rgb / max(alb_a.a, 0.12), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(base, 1.0);
+    }
+    // 32 = Roughness
+    if (debug_mode == 32u) {
+        let r = f32(pbr.r) / 255.0;
+        return vec4<f32>(vec3<f32>(r), 1.0);
+    }
+    // 33 = Metallic
+    if (debug_mode == 33u) {
+        let m = f32(pbr.g) / 255.0;
+        return vec4<f32>(vec3<f32>(m), 1.0);
+    }
+    // 34 = Material AO
+    if (debug_mode == 34u) {
+        let ao = f32(pbr.b) / 255.0;
+        return vec4<f32>(vec3<f32>(ao), 1.0);
+    }
+    // 36 = Shading Model ID
+    if (debug_mode == 36u) {
+        let sm = pbr.a & 0xFu;
+        return vec4<f32>(shading_model_color(sm), 1.0);
+    }
+    // 37 = PBR Albedo Validator (Unity/UE dielectric luminance range [0.02, 0.90])
+    if (debug_mode == 37u) {
+        let base = alb_a.rgb / max(alb_a.a, 0.12);
+        let metal = f32(pbr.g) / 255.0;
+        let lum = dot(base, vec3<f32>(0.2126, 0.7152, 0.0722));
+        if (metal < 0.5) {
+            if (lum < 0.02) {
+                return vec4<f32>(0.18, 0.42, 1.0, 1.0); // Too dark (blue warning)
+            }
+            if (lum > 0.90) {
+                return vec4<f32>(1.0, 0.18, 0.18, 1.0); // Too bright (red warning)
+            }
+        }
+        return vec4<f32>(vec3<f32>(clamp(lum * 0.65 + 0.18, 0.12, 0.85)), 1.0);
+    }
+
+    // Fallback: visualize PBR (R=roughness, G=metallic, B=ao)
     return vec4<f32>(f32(pbr.r) / 255.0, f32(pbr.g) / 255.0, f32(pbr.b) / 255.0, 1.0);
 }

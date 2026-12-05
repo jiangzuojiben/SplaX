@@ -10,10 +10,10 @@ pub use engine_physics_mpm::builder::{
 };
 use engine_physics_mpm::solver::MpmSolver;
 use engine_scene::scene_doc::{
-    ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding,
+    ChemistrySurfaceBinding, SkinnedSplatBinding, TerrainTrailBinding, WindFoliageBinding,
     apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat, collect_world_solids,
-    emit_entity_materials, resolve_entity_destruct_bricks, resolve_entity_local_asset,
-    resolve_entity_terrain_chunks,
+    emit_entity_materials, extract_wind_foliage_binding, resolve_entity_destruct_bricks,
+    resolve_entity_local_asset, resolve_entity_terrain_chunks,
 };
 use engine_splat::sdf::{
     CsgOp, SdfModifier, SdfShape, bounds_with_modifiers, eval_shape_with_modifiers,
@@ -42,6 +42,7 @@ pub struct MpmSceneMeta {
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
+    pub wind_foliage_bindings: Vec<WindFoliageBinding>,
     pub terrain_tail_splat_offset: u32,
 }
 
@@ -105,6 +106,7 @@ pub fn rebuild_mpm_from_world_with_assets(
         skinned_bindings: built.skinned_bindings,
         terrain_trail_bindings: built.terrain_trail_bindings,
         chemistry_surface_bindings: built.chemistry_surface_bindings,
+        wind_foliage_bindings: built.wind_foliage_bindings,
         terrain_tail_splat_offset: built.terrain_tail_splat_offset,
     };
     let payload = MpmSimPayload {
@@ -145,6 +147,7 @@ pub struct MpmBuildOutput {
     pub skinned_bindings: Vec<SkinnedSplatBinding>,
     pub terrain_trail_bindings: Vec<TerrainTrailBinding>,
     pub chemistry_surface_bindings: Vec<ChemistrySurfaceBinding>,
+    pub wind_foliage_bindings: Vec<WindFoliageBinding>,
     pub terrain_field: Option<MpmTerrainField>,
     /// Start index of tail-packed `TerrainComp` splats (all MPM particles strictly precede this offset,
     /// enabling runtime Play-mode terrain craters without shifting any MPM particle `splat_idx`!).
@@ -251,6 +254,7 @@ pub fn build_mpm_world_with_assets(
     let mut skinned_bindings: Vec<SkinnedSplatBinding> = Vec::new();
     let mut terrain_trail_bindings: Vec<TerrainTrailBinding> = Vec::new();
     let mut chemistry_surface_bindings: Vec<ChemistrySurfaceBinding> = Vec::new();
+    let mut wind_foliage_bindings: Vec<WindFoliageBinding> = Vec::new();
     let mut terrain_field: Option<MpmTerrainField> = None;
 
     let mut mpm_sdf_entities: Vec<(EntityId, ProceduralSdfComp, MpmBodyComp)> = Vec::new();
@@ -355,7 +359,28 @@ pub fn build_mpm_world_with_assets(
                             splats.push(s);
                             splat_instance_ids.push(inst_idx);
                         }
-                        let weights = rig.compute_skin_weights_batch(&local_pts);
+                        let max_bone = (rig.bones.len() - 1).min(u16::MAX as usize) as u16;
+                        let weights = if asset.skin_weights.len() == asset.splats.len()
+                            && !asset.skin_weights.is_empty()
+                        {
+                            asset
+                                .skin_weights
+                                .iter()
+                                .map(|&(j, w)| {
+                                    (
+                                        [
+                                            j[0].min(max_bone),
+                                            j[1].min(max_bone),
+                                            j[2].min(max_bone),
+                                            j[3].min(max_bone),
+                                        ],
+                                        w,
+                                    )
+                                })
+                                .collect()
+                        } else {
+                            rig.compute_skin_weights_batch(&local_pts)
+                        };
                         skinned_bindings.push(SkinnedSplatBinding {
                             entity_id: id,
                             splat_offset,
@@ -363,6 +388,29 @@ pub fn build_mpm_world_with_assets(
                             bone_count: rig.bones.len() as u32,
                             weights,
                         });
+                    } else if let Some(wb) = extract_wind_foliage_binding(
+                        world,
+                        id,
+                        splats.len() as u32,
+                        asset.splats.len() as u32,
+                        model,
+                        asset.bounds_min,
+                        asset.bounds_max,
+                    ) {
+                        // Keep wind-responsive foliage in local space so `GpuWindFoliage` applies
+                        // God-of-War pivot-root arc bend identically across static & MPM scenes!
+                        instances.push(GpuInstance::from_transform(id.0, model, true));
+                        for ls in &asset.splats {
+                            let mut s = *ls;
+                            if is_external {
+                                if let Some(ref m) = ext_mat {
+                                    apply_pixel_material_to_external_splat(&mut s, m);
+                                }
+                            }
+                            splats.push(s);
+                            splat_instance_ids.push(inst_idx);
+                        }
+                        wind_foliage_bindings.push(wb);
                     } else {
                         instances.push(GpuInstance::identity_live(id.0));
                         let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
@@ -550,10 +598,18 @@ pub fn build_mpm_world_with_assets(
                 total_m += pm[3];
             }
             let com = sum_mx / total_m.max(1e-5);
+            let ang0 = Vec3::from(mpm.initial_angular_velocity);
+            let has_ang0 = ang0.length_squared() > 1e-6;
             for i in p_start..p_start + p_count {
                 let p = Vec3::new(pb.pos_mass[i][0], pb.pos_mass[i][1], pb.pos_mass[i][2]);
                 let off = p - com;
                 pb.rigid_rest_offset[i] = [off.x, off.y, off.z, f32::from_bits(body_id)];
+                if has_ang0 {
+                    let v_rot = ang0.cross(off);
+                    pb.vel_jp[i][0] += v_rot.x;
+                    pb.vel_jp[i][1] += v_rot.y;
+                    pb.vel_jp[i][2] += v_rot.z;
+                }
             }
             let is_kin = if mpm.material == MpmMaterialKind::KinematicRigid {
                 1u32
@@ -786,10 +842,18 @@ pub fn build_mpm_world_with_assets(
                 total_m += pm[3];
             }
             let com = sum_mx / total_m.max(1e-5);
+            let ang0 = Vec3::from(mpm.initial_angular_velocity);
+            let has_ang0 = ang0.length_squared() > 1e-6;
             for i in p_start..p_start + p_count {
                 let p = Vec3::new(pb.pos_mass[i][0], pb.pos_mass[i][1], pb.pos_mass[i][2]);
                 let off = p - com;
                 pb.rigid_rest_offset[i] = [off.x, off.y, off.z, f32::from_bits(body_id)];
+                if has_ang0 {
+                    let v_rot = ang0.cross(off);
+                    pb.vel_jp[i][0] += v_rot.x;
+                    pb.vel_jp[i][1] += v_rot.y;
+                    pb.vel_jp[i][2] += v_rot.z;
+                }
             }
             let is_kin = if mpm.material == MpmMaterialKind::KinematicRigid {
                 1u32
@@ -877,10 +941,18 @@ pub fn build_mpm_world_with_assets(
                 total_m += pm[3];
             }
             let com = sum_mx / total_m.max(1e-5);
+            let ang0 = Vec3::from(mpm.initial_angular_velocity);
+            let has_ang0 = ang0.length_squared() > 1e-6;
             for i in p_start..p_start + p_count {
                 let p = Vec3::new(pb.pos_mass[i][0], pb.pos_mass[i][1], pb.pos_mass[i][2]);
                 let off = p - com;
                 pb.rigid_rest_offset[i] = [off.x, off.y, off.z, f32::from_bits(body_id)];
+                if has_ang0 {
+                    let v_rot = ang0.cross(off);
+                    pb.vel_jp[i][0] += v_rot.x;
+                    pb.vel_jp[i][1] += v_rot.y;
+                    pb.vel_jp[i][2] += v_rot.z;
+                }
             }
             let is_kin = if mpm.material == MpmMaterialKind::KinematicRigid {
                 1u32
@@ -1150,6 +1222,7 @@ pub fn build_mpm_world_with_assets(
         skinned_bindings,
         terrain_trail_bindings,
         chemistry_surface_bindings,
+        wind_foliage_bindings,
         terrain_field,
         terrain_tail_splat_offset,
         materials,

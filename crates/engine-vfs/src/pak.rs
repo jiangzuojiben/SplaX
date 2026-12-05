@@ -1,3 +1,5 @@
+use crate::export::{ShippingOverrides, glob_matches};
+use crate::manifest::{PROJECT_MANIFEST_FILENAME, ProjectManifest};
 use crate::sha256::sha256_hex;
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
@@ -7,11 +9,15 @@ use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::path::Path;
 
-pub const CLAWPAK_MAGIC: &[u8; 8] = b"CLAWPAK1";
-pub const CLAWPAK_MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
+pub const SPLAXPAK_MAGIC: &[u8; 8] = b"SPLXPAK1";
+pub const SPLAXPAK_MAGIC_V2: &[u8; 8] = b"SPLXPAK2";
+/// Optional trailer appended after an embedded `.splaxpak` inside a single-file native executable:
+/// `[...exe...][...splaxpak...][8B pak_len u64 LE][8B "SPLXTRL1"]`.
+pub const SPLAXPAK_TRAILER_MAGIC: &[u8; 8] = b"SPLXTRL1";
+pub const SPLAXPAK_MAX_ENTRY_BYTES: usize = 256 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClawPakEntry {
+pub struct SplaxPakEntry {
     /// Canonical relative `res://` path without scheme (e.g. `"scenes/main.ron"`).
     pub path: String,
     pub offset: u64,
@@ -21,55 +27,154 @@ pub struct ClawPakEntry {
     pub sha256: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClawPakIndex {
-    pub version: u32,
-    pub entries: Vec<ClawPakEntry>,
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct SplaxPakMetadata {
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub shipping: bool,
+    #[serde(default)]
+    pub app_version: Option<String>,
 }
 
-/// Summary returned when packing a project directory into a single `.clawpak` archive.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ClawPakReport {
+pub struct SplaxPakIndex {
+    pub version: u32,
+    #[serde(default)]
+    pub metadata: SplaxPakMetadata,
+    pub entries: Vec<SplaxPakEntry>,
+}
+
+/// Cooking & filtering options for `.splaxpak` v2 packaging (`splax build`).
+#[derive(Clone, Debug)]
+pub struct SplaxPakCookOptions {
+    /// Optional include globs (empty = include all non-excluded files).
+    pub include_globs: Vec<String>,
+    /// Exclude globs applied to relative `res://` paths.
+    pub exclude_globs: Vec<String>,
+    /// Optional shipping overrides stamped into the packed `splax.project.ron` copy.
+    pub shipping_overrides: Option<ShippingOverrides>,
+    /// Strip `//` & `/* ... */` comments and empty lines from `.ron` text assets during cooking.
+    pub strip_ron_comments: bool,
+    /// Target label recorded into `.splaxpak` v2 metadata (e.g. `"web"`, `"windows"`).
+    pub target_label: Option<String>,
+    /// Game version string recorded into metadata.
+    pub app_version: Option<String>,
+    /// Format version (`1` for legacy `SPLXPAK1`, `2` for cooked `SPLXPAK2`).
+    pub format_version: u32,
+}
+
+impl Default for SplaxPakCookOptions {
+    fn default() -> Self {
+        Self {
+            include_globs: Vec::new(),
+            exclude_globs: Vec::new(),
+            shipping_overrides: None,
+            strip_ron_comments: false,
+            target_label: None,
+            app_version: None,
+            format_version: 2,
+        }
+    }
+}
+
+/// Summary returned when packing a project directory into a single `.splaxpak` archive.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SplaxPakReport {
     pub out_path: String,
+    pub format_version: u32,
     pub file_count: usize,
+    pub excluded_count: usize,
     pub raw_bytes: u64,
     pub packed_bytes: u64,
+    pub pak_sha256: String,
+    #[serde(default)]
+    pub size_by_extension: BTreeMap<String, u64>,
+    #[serde(default)]
+    pub size_by_top_dir: BTreeMap<String, u64>,
 }
 
-/// Binary archive format for shipping closed-source CodeClaw games:
-/// `[8B MAGIC "CLAWPAK1"][8B index_offset u64 LE][8B index_len u64 LE][...payload blobs...][JSON ClawPakIndex]`
-pub struct ClawPakArchive {
+/// Binary archive format for shipping closed-source SplaX games:
+/// `[8B MAGIC "SPLXPAK1"|"SPLXPAK2"][8B index_offset u64 LE][8B index_len u64 LE][...payload blobs...][JSON SplaxPakIndex]`
+pub struct SplaxPakArchive {
     data: Vec<u8>,
-    entries: BTreeMap<String, ClawPakEntry>,
+    entries: BTreeMap<String, SplaxPakEntry>,
+    format_version: u32,
+    metadata: SplaxPakMetadata,
 }
 
-impl ClawPakArchive {
+impl SplaxPakArchive {
     pub fn open_file(path: &Path) -> Result<Self, String> {
         let data = std::fs::read(path)
-            .map_err(|e| format!("Failed to read .clawpak '{}': {e}", path.display()))?;
+            .map_err(|e| format!("Failed to read .splaxpak '{}': {e}", path.display()))?;
         Self::from_bytes(data)
     }
 
-    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
-        if data.len() < 24 || &data[0..8] != CLAWPAK_MAGIC {
-            return Err("Invalid .clawpak header magic (expected CLAWPAK1)".to_string());
+    /// Attempt to extract an embedded `.splaxpak` appended to the end of a standalone executable.
+    pub fn open_from_exe_trailer(exe_path: &Path) -> Result<Option<Self>, String> {
+        let data = std::fs::read(exe_path)
+            .map_err(|e| format!("Failed to read executable '{}': {e}", exe_path.display()))?;
+        if data.len() < 40 {
+            return Ok(None);
         }
+        let trailer_start = data.len() - 16;
+        if &data[trailer_start + 8..] != SPLAXPAK_TRAILER_MAGIC {
+            return Ok(None);
+        }
+        let pak_len =
+            u64::from_le_bytes(data[trailer_start..trailer_start + 8].try_into().unwrap()) as usize;
+        if pak_len < 24 || pak_len > trailer_start {
+            return Err("Corrupt embedded .splaxpak trailer length".to_string());
+        }
+        let pak_slice = data[trailer_start - pak_len..trailer_start].to_vec();
+        Ok(Some(Self::from_bytes(pak_slice)?))
+    }
+
+    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+        if data.len() < 24 {
+            return Err("Invalid .splaxpak header (file too small)".to_string());
+        }
+        let magic = &data[0..8];
+        let format_version = if magic == SPLAXPAK_MAGIC {
+            1
+        } else if magic == SPLAXPAK_MAGIC_V2 {
+            2
+        } else {
+            return Err("Invalid .splaxpak header magic (expected SPLXPAK1 or SPLXPAK2)".to_string());
+        };
         let idx_offset = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
         let idx_len = u64::from_le_bytes(data[16..24].try_into().unwrap()) as usize;
         let idx_end = idx_offset
             .checked_add(idx_len)
-            .ok_or_else(|| "Corrupt .clawpak index offset overflow".to_string())?;
+            .ok_or_else(|| "Corrupt .splaxpak index offset overflow".to_string())?;
         if idx_offset < 24 || idx_end > data.len() {
-            return Err("Corrupt .clawpak index bounds".to_string());
+            return Err("Corrupt .splaxpak index bounds".to_string());
         }
-        let index: ClawPakIndex = serde_json::from_slice(&data[idx_offset..idx_end])
-            .map_err(|e| format!("Corrupt .clawpak JSON index: {e}"))?;
+        let index: SplaxPakIndex = serde_json::from_slice(&data[idx_offset..idx_end])
+            .map_err(|e| format!("Corrupt .splaxpak JSON index: {e}"))?;
         let mut entries = BTreeMap::new();
         for entry in index.entries {
             let norm = normalize_rel_path(&entry.path)?;
             entries.insert(norm, entry);
         }
-        Ok(Self { data, entries })
+        Ok(Self {
+            data,
+            entries,
+            format_version: index.version.max(format_version),
+            metadata: index.metadata,
+        })
+    }
+
+    pub fn format_version(&self) -> u32 {
+        self.format_version
+    }
+
+    pub fn metadata(&self) -> &SplaxPakMetadata {
+        &self.metadata
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
     pub fn exists(&self, rel_path: &str) -> bool {
@@ -100,8 +205,8 @@ impl ClawPakArchive {
         let entry = self
             .entries
             .get(&norm)
-            .ok_or_else(|| format!("Asset 'res://{norm}' not found in .clawpak"))?;
-        if entry.raw_len as usize > CLAWPAK_MAX_ENTRY_BYTES {
+            .ok_or_else(|| format!("Asset 'res://{norm}' not found in .splaxpak"))?;
+        if entry.raw_len as usize > SPLAXPAK_MAX_ENTRY_BYTES {
             return Err(format!(
                 "Asset 'res://{norm}' exceeds max entry size ({} bytes)",
                 entry.raw_len
@@ -111,9 +216,9 @@ impl ClawPakArchive {
         let len = entry.compressed_len as usize;
         let end = start
             .checked_add(len)
-            .ok_or_else(|| "Corrupt .clawpak entry range".to_string())?;
+            .ok_or_else(|| "Corrupt .splaxpak entry range".to_string())?;
         if end > self.data.len() {
-            return Err(format!("Corrupt .clawpak entry bounds for 'res://{norm}'"));
+            return Err(format!("Corrupt .splaxpak entry bounds for 'res://{norm}'"));
         }
         let slice = &self.data[start..end];
         let raw = if entry.compressed {
@@ -143,35 +248,101 @@ impl ClawPakArchive {
     }
 }
 
-/// Pack a game project directory into a deterministic, integrity-checked `.clawpak` archive.
-pub fn pack_directory_to_clawpak(src_dir: &Path, out_pak: &Path) -> Result<ClawPakReport, String> {
+/// Pack a game project directory into a deterministic, integrity-checked `.splaxpak` archive (default options).
+pub fn pack_directory_to_splaxpak(src_dir: &Path, out_pak: &Path) -> Result<SplaxPakReport, String> {
+    let mut opts = SplaxPakCookOptions::default();
+    opts.format_version = 1;
+    pack_directory_with_options(src_dir, out_pak, &opts)
+}
+
+/// Pack and cook a game project directory into a `.splaxpak` archive with glob filtering,
+/// shipping manifest rewriting, RON comment stripping, and detailed size breakdown telemetry.
+pub fn pack_directory_with_options(
+    src_dir: &Path,
+    out_pak: &Path,
+    opts: &SplaxPakCookOptions,
+) -> Result<SplaxPakReport, String> {
     if !src_dir.is_dir() {
         return Err(format!(
             "Project directory '{}' does not exist",
             src_dir.display()
         ));
     }
-    let mut rel_files = Vec::new();
-    collect_files_recursive(src_dir, src_dir, &mut rel_files)?;
-    rel_files.sort();
+    let mut all_files = Vec::new();
+    collect_files_recursive(src_dir, src_dir, &mut all_files)?;
+    all_files.sort();
+
+    let mut rel_files = Vec::with_capacity(all_files.len());
+    let mut excluded_count = 0usize;
+    for rel in all_files {
+        // Always retain `splax.project.ron` so shipping runtimes can boot
+        let is_manifest = rel.eq_ignore_ascii_case(PROJECT_MANIFEST_FILENAME);
+        if !is_manifest {
+            if !opts.include_globs.is_empty()
+                && !opts.include_globs.iter().any(|g| glob_matches(g, &rel))
+            {
+                excluded_count += 1;
+                continue;
+            }
+            if opts.exclude_globs.iter().any(|g| glob_matches(g, &rel)) {
+                excluded_count += 1;
+                continue;
+            }
+        }
+        rel_files.push(rel);
+    }
+
+    let format_version = if opts.format_version >= 2 { 2 } else { 1 };
+    let magic = if format_version >= 2 {
+        SPLAXPAK_MAGIC_V2
+    } else {
+        SPLAXPAK_MAGIC
+    };
 
     let mut payload = Vec::new();
-    // Reserve 24-byte header
-    payload.extend_from_slice(CLAWPAK_MAGIC);
+    payload.extend_from_slice(magic);
     payload.extend_from_slice(&[0u8; 16]);
 
     let mut entries = Vec::with_capacity(rel_files.len());
     let mut raw_total = 0u64;
+    let mut size_by_extension: BTreeMap<String, u64> = BTreeMap::new();
+    let mut size_by_top_dir: BTreeMap<String, u64> = BTreeMap::new();
 
     for rel in rel_files {
         let full = src_dir.join(&rel);
-        let raw = std::fs::read(&full)
+        let mut raw = std::fs::read(&full)
             .map_err(|e| format!("Failed to read '{}': {e}", full.display()))?;
+
+        // Cook `splax.project.ron` with shipping overrides without modifying disk sources
+        if rel.eq_ignore_ascii_case(PROJECT_MANIFEST_FILENAME) {
+            if let Some(overrides) = &opts.shipping_overrides {
+                if let Ok(txt) = String::from_utf8(raw.clone()) {
+                    if let Ok(mut manifest) =
+                        ProjectManifest::from_str_auto(&txt, Path::new(PROJECT_MANIFEST_FILENAME))
+                    {
+                        manifest.shipping.ipc_enabled = overrides.ipc_enabled;
+                        manifest.debug.allow_cheats_in_shipping = overrides.allow_cheats;
+                        if let Some(ltf) = overrides.log_to_file {
+                            manifest.debug.log_to_file = ltf;
+                        }
+                        if let Ok(cooked) = ron::to_string(&manifest) {
+                            raw = cooked.into_bytes();
+                        }
+                    }
+                }
+            }
+        } else if opts.strip_ron_comments && rel.to_ascii_lowercase().ends_with(".ron") {
+            if let Ok(txt) = String::from_utf8(raw.clone()) {
+                let stripped = strip_ron_comments_safe(&txt);
+                raw = stripped.into_bytes();
+            }
+        }
+
         raw_total = raw_total.saturating_add(raw.len() as u64);
         let digest = sha256_hex(&raw);
 
         // Try zlib compression; store uncompressed if already compressed (e.g. PNG/SPZ/OGG)
-        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
         enc.write_all(&raw)
             .map_err(|e| format!("Compression failed for '{rel}': {e}"))?;
         let compressed_bytes = enc
@@ -184,9 +355,24 @@ pub fn pack_directory_to_clawpak(src_dir: &Path, out_pak: &Path) -> Result<ClawP
             &raw
         };
 
+        let ext = Path::new(&rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| format!(".{}", s.to_ascii_lowercase()))
+            .unwrap_or_else(|| "(no_ext)".to_string());
+        *size_by_extension.entry(ext).or_insert(0) += stored.len() as u64;
+
+        let top_dir = rel
+            .split('/')
+            .next()
+            .filter(|_| rel.contains('/'))
+            .unwrap_or("(root)")
+            .to_string();
+        *size_by_top_dir.entry(top_dir).or_insert(0) += stored.len() as u64;
+
         let offset = payload.len() as u64;
         payload.extend_from_slice(stored);
-        entries.push(ClawPakEntry {
+        entries.push(SplaxPakEntry {
             path: rel,
             offset,
             compressed_len: stored.len() as u64,
@@ -196,18 +382,25 @@ pub fn pack_directory_to_clawpak(src_dir: &Path, out_pak: &Path) -> Result<ClawP
         });
     }
 
-    let index = ClawPakIndex {
-        version: 1,
+    let index = SplaxPakIndex {
+        version: format_version,
+        metadata: SplaxPakMetadata {
+            target: opts.target_label.clone(),
+            shipping: opts.shipping_overrides.is_some(),
+            app_version: opts.app_version.clone(),
+        },
         entries,
     };
     let idx_bytes = serde_json::to_vec(&index)
-        .map_err(|e| format!("Failed to serialize .clawpak index: {e}"))?;
+        .map_err(|e| format!("Failed to serialize .splaxpak index: {e}"))?;
     let idx_offset = payload.len() as u64;
     let idx_len = idx_bytes.len() as u64;
     payload.extend_from_slice(&idx_bytes);
 
     payload[8..16].copy_from_slice(&idx_offset.to_le_bytes());
     payload[16..24].copy_from_slice(&idx_len.to_le_bytes());
+
+    let pak_sha256 = sha256_hex(&payload);
 
     if let Some(parent) = out_pak.parent() {
         if !parent.as_os_str().is_empty() {
@@ -216,14 +409,92 @@ pub fn pack_directory_to_clawpak(src_dir: &Path, out_pak: &Path) -> Result<ClawP
         }
     }
     std::fs::write(out_pak, &payload)
-        .map_err(|e| format!("Failed to write .clawpak '{}': {e}", out_pak.display()))?;
+        .map_err(|e| format!("Failed to write .splaxpak '{}': {e}", out_pak.display()))?;
 
-    Ok(ClawPakReport {
+    Ok(SplaxPakReport {
         out_path: out_pak.display().to_string(),
+        format_version,
         file_count: index.entries.len(),
+        excluded_count,
         raw_bytes: raw_total,
         packed_bytes: payload.len() as u64,
+        pak_sha256,
+        size_by_extension,
+        size_by_top_dir,
     })
+}
+
+/// Append a `.splaxpak` file onto a copy of a standalone executable using `SPLXTRL1` trailer format.
+pub fn embed_splaxpak_into_executable(
+    template_exe: &Path,
+    pak_path: &Path,
+    out_exe: &Path,
+) -> Result<u64, String> {
+    let mut exe_bytes = std::fs::read(template_exe)
+        .map_err(|e| format!("Failed to read template exe '{}': {e}", template_exe.display()))?;
+    let pak_bytes = std::fs::read(pak_path)
+        .map_err(|e| format!("Failed to read .splaxpak '{}': {e}", pak_path.display()))?;
+    let pak_len = pak_bytes.len() as u64;
+    exe_bytes.extend_from_slice(&pak_bytes);
+    exe_bytes.extend_from_slice(&pak_len.to_le_bytes());
+    exe_bytes.extend_from_slice(SPLAXPAK_TRAILER_MAGIC);
+    if let Some(parent) = out_exe.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create dir '{}': {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(out_exe, &exe_bytes)
+        .map_err(|e| format!("Failed to write embedded executable '{}': {e}", out_exe.display()))?;
+    Ok(exe_bytes.len() as u64)
+}
+
+/// String-literal-aware RON comment stripper (`//` and `/* ... */`) for smaller cooked assets.
+fn strip_ron_comments_safe(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut in_string = false;
+    let mut escaped = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if in_string {
+            out.push(c);
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == '"' {
+                in_string = false;
+            }
+            i += 1;
+            continue;
+        }
+        if c == '"' {
+            in_string = true;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '/' {
+            i += 2;
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < chars.len() && chars[i + 1] == '*' {
+            i += 2;
+            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(chars.len());
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
 }
 
 fn collect_files_recursive(
@@ -237,11 +508,11 @@ fn collect_files_recursive(
         let entry = entry_res.map_err(|e| format!("Directory entry error: {e}"))?;
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
-        // Skip hidden VCS/editor/build dirs & existing `.clawpak` outputs
+        // Skip hidden VCS/editor/build dirs & existing `.splaxpak` outputs
         if name.starts_with('.')
             || name.eq_ignore_ascii_case("dist")
             || name.eq_ignore_ascii_case("target")
-            || name.ends_with(".clawpak")
+            || name.ends_with(".splaxpak")
         {
             continue;
         }

@@ -45,6 +45,8 @@ struct VsOut {
     @location(4) inv_axes: vec4<f32>,
     @location(5) @interpolate(flat) meta_bits: u32,
     @location(6) @interpolate(flat) entity_meta: vec4<u32>,
+    // xy = (view_n.x / fx, -view_n.y / fy), z = facing (>0 when facing camera), w = max_dz clamp
+    @location(7) @interpolate(flat) plane_info: vec4<f32>,
 };
 
 // 7 Color Attachments, EXACT 32 bytes/sample under wgpu 24 Limits::default():
@@ -93,14 +95,33 @@ fn vs_main(
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
 
+    // Precompute view-space tangent-plane depth slope for per-pixel ray-plane depth reconstruction
+    let fx = max(cam.viewport_focal.z, 1e-4);
+    let fy = max(cam.viewport_focal.w, 1e-4);
+    let is_ortho = cam.params.x > 0.5;
+    let center_px = p.center_depth_radius.xy;
+    let center_d = p.center_depth_radius.z;
+    let raw_n = p.normal_meta.xyz;
+    let world_n = select(vec3<f32>(0.0, 1.0, 0.0), normalize(raw_n), dot(raw_n, raw_n) > 1e-6);
+    let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let view_n = normalize(w_rot * world_n);
+    var facing = view_n.z;
+    if (!is_ortho) {
+        let dir_c = vec3<f32>((center_px.x - 0.5 * vw) / fx, (0.5 * vh - center_px.y) / fy, -1.0);
+        facing = -dot(view_n, dir_c);
+    }
+    let world_r = radius * select(center_d / fx, 1.0 / fx, is_ortho);
+    let max_dz = clamp(world_r * 0.65, 0.01, 1.2);
+
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.5, 1.0);
     out.px_offset = offset_px;
     out.conic_opacity = p.conic_opacity;
     out.color_ramp = p.color_ramp;
-    out.normal_depth = vec4<f32>(p.normal_meta.xyz, p.center_depth_radius.z);
+    out.normal_depth = vec4<f32>(world_n, center_d);
     out.inv_axes = p.inv_axes;
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
     out.entity_meta = p.entity_meta;
+    out.plane_info = vec4<f32>(view_n.x / fx, -view_n.y / fy, facing, max_dz);
     return out;
 }
 
@@ -178,10 +199,24 @@ fn fs_main(in: VsOut) -> FsOut {
     let mat_id = in.entity_meta.y & 0xFFFFu;
     let outline_group_id = in.entity_meta.w & 0xFFFFu;
 
+    // Ray-tangent-plane depth eliminates flat per-splat depth staircases on curved surfaces
+    let delta_nd = in.plane_info.x * d.x + in.plane_info.y * d.y;
+    let facing = in.plane_info.z;
+    let max_dz = in.plane_info.w;
+    let tilt_w = smoothstep(0.08, 0.32, facing);
+    var raw_dz = 0.0;
+    if (cam.params.x > 0.5) {
+        raw_dz = delta_nd / max(facing, 0.25);
+    } else {
+        let denom = max(facing - delta_nd, 0.15 * max(facing, 0.25));
+        raw_dz = in.normal_depth.w * (facing / denom - 1.0);
+    }
+    let surf_depth = max(in.normal_depth.w + clamp(raw_dz * tilt_w, -max_dz, max_dz), cam.params.y + 1e-4);
+
     var out: FsOut;
     out.gbuf_albedo = vec4<f32>(in.color_ramp.rgb, alpha);
     out.gbuf_normal = encode_octahedral_normal(in.normal_depth.xyz);
-    out.gbuf_depth = in.normal_depth.w;
+    out.gbuf_depth = surf_depth;
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
     out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
     out.gbuf_instance = in.entity_meta.x;

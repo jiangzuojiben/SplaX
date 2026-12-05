@@ -3,7 +3,12 @@ name = "engine-ui"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["embedded-default-font"]
+embedded-default-font = []
+
 [dependencies]
+ab_glyph.workspace = true
 bytemuck.workspace = true
 serde.workspace = true
 serde_json.workspace = true

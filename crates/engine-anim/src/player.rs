@@ -23,7 +23,7 @@ pub struct AnimTickOutput {
     pub fired_notifies: Vec<AnimNotifyEvent>,
 }
 
-/// Lightweight structured telemetry snapshot exposed to Studio Live Debugger & `claw anim inspect`.
+/// Lightweight structured telemetry snapshot exposed to Studio Live Debugger & `splax anim inspect`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct AnimInspectSnapshot {
     pub enabled: bool,

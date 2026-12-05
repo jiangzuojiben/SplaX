@@ -95,6 +95,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys 0.6.0+11769913",
  "num_enum",
+ "simd_cesu8",
  "thiserror 2.0.21",
 ]
 
@@ -449,6 +450,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e764a1d40d510daf35e07be9eb06e75770908c27d411ee6c92109c9840eaaf7"
 
 [[package]]
+name = "bit_field"
+version = "0.10.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb2907cc03d08cdb1c6724ad0670ce67c4a71e1c45a6d7635224011714cfc4b1"
+
+[[package]]
 name = "bitflags"
 version = "1.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -693,84 +700,6 @@ name = "clap_lex"
 version = "1.1.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e0921b3876b3a1df8a1c9f912e7f94342458022c2e84288015893d83c4d62a79"
-
-[[package]]
-name = "claw"
-version = "0.2.0"
-dependencies = [
- "clap",
- "engine-anim",
- "engine-assets",
- "engine-audio",
- "engine-chemistry",
- "engine-cinematics",
- "engine-command",
- "engine-core",
- "engine-curve",
- "engine-debug",
- "engine-destruct",
- "engine-ecs",
- "engine-gameplay",
- "engine-gas",
- "engine-gpu",
- "engine-input",
- "engine-pcg",
- "engine-physics-mpm",
- "engine-render",
- "engine-runtime",
- "engine-samples",
- "engine-scene",
- "engine-script",
- "engine-splat",
- "engine-terrain",
- "engine-ui",
- "engine-vfs",
- "engine-vfx",
- "engine-volume",
- "env_logger",
- "glam",
- "image",
- "log",
- "ron",
- "serde",
- "serde_json",
- "ureq",
- "wgpu",
-]
-
-[[package]]
-name = "claw-player"
-version = "0.2.0"
-dependencies = [
- "engine-debug",
- "engine-gpu",
- "engine-runtime",
- "engine-vfs",
- "env_logger",
- "log",
- "wgpu",
- "winit",
-]
-
-[[package]]
-name = "claw-studio"
-version = "0.2.0"
-dependencies = [
- "egui",
- "egui-wgpu",
- "egui-winit",
- "engine-command",
- "engine-debug",
- "engine-editor",
- "engine-gpu",
- "engine-runtime",
- "engine-samples",
- "engine-vfs",
- "env_logger",
- "log",
- "wgpu",
- "winit",
-]
 
 [[package]]
 name = "clipboard-win"
@@ -1090,6 +1019,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "egui_commonmark"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4a1e5d9a91b1b7a320c9b7f56d1878416d7c9bab3eaf337b036e0ddfabf58623"
+dependencies = [
+ "egui",
+ "egui_commonmark_backend",
+ "egui_extras",
+ "pulldown-cmark",
+]
+
+[[package]]
+name = "egui_commonmark_backend"
+version = "0.20.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "efb41b6833a6aaa99ca5c4f8e75b2410d69a7b3e30148d413f541147404a0dfa"
+dependencies = [
+ "egui",
+ "egui_extras",
+ "pulldown-cmark",
+]
+
+[[package]]
 name = "egui_dock"
 version = "0.16.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1099,6 +1051,19 @@ dependencies = [
  "egui",
  "paste",
  "serde",
+]
+
+[[package]]
+name = "egui_extras"
+version = "0.31.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "624659a2e972a46f4d5f646557906c55f1cd5a0836eddbe610fdf1afba1b4226"
+dependencies = [
+ "ahash",
+ "egui",
+ "enum-map",
+ "log",
+ "profiling",
 ]
 
 [[package]]
@@ -1139,7 +1104,7 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine-anim"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-curve",
  "glam",
@@ -1150,7 +1115,7 @@ dependencies = [
 
 [[package]]
 name = "engine-assets"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
@@ -1169,7 +1134,7 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "cpal",
  "glam",
@@ -1185,7 +1150,7 @@ dependencies = [
 
 [[package]]
 name = "engine-chemistry"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-gas",
@@ -1199,7 +1164,7 @@ dependencies = [
 
 [[package]]
 name = "engine-cinematics"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-curve",
@@ -1212,7 +1177,7 @@ dependencies = [
 
 [[package]]
 name = "engine-command"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
@@ -1244,18 +1209,20 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
  "glam",
  "schemars",
  "serde",
+ "serde_json",
+ "web-time",
 ]
 
 [[package]]
 name = "engine-curve"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "glam",
@@ -1267,7 +1234,7 @@ dependencies = [
 
 [[package]]
 name = "engine-debug"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "glam",
@@ -1280,7 +1247,7 @@ dependencies = [
 
 [[package]]
 name = "engine-destruct"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-splat",
@@ -1293,7 +1260,7 @@ dependencies = [
 
 [[package]]
 name = "engine-ecs"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "glam",
@@ -1307,10 +1274,11 @@ dependencies = [
 
 [[package]]
 name = "engine-editor"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "egui",
  "egui-wgpu",
+ "egui_commonmark",
  "egui_dock",
  "engine-anim",
  "engine-assets",
@@ -1340,17 +1308,20 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-wind",
  "glam",
+ "image",
  "log",
  "rfd",
  "ron",
+ "serde",
  "serde_json",
  "wgpu",
 ]
 
 [[package]]
 name = "engine-gameplay"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-chemistry",
  "engine-core",
@@ -1366,7 +1337,7 @@ dependencies = [
 
 [[package]]
 name = "engine-gas"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1375,7 +1346,7 @@ dependencies = [
 
 [[package]]
 name = "engine-gpu"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine-core",
@@ -1388,7 +1359,7 @@ dependencies = [
 
 [[package]]
 name = "engine-input"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "glam",
@@ -1402,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "engine-pcg"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-splat",
@@ -1416,7 +1387,7 @@ dependencies = [
 
 [[package]]
 name = "engine-physics-mpm"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine-gpu",
@@ -1430,7 +1401,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1446,12 +1417,13 @@ dependencies = [
  "pollster",
  "schemars",
  "serde",
+ "serde_json",
  "wgpu",
 ]
 
 [[package]]
 name = "engine-runtime"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -1482,6 +1454,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-wind",
  "glam",
  "image",
  "libloading",
@@ -1496,22 +1469,29 @@ dependencies = [
 
 [[package]]
 name = "engine-samples"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
  "engine-audio",
  "engine-chemistry",
+ "engine-cinematics",
  "engine-core",
+ "engine-curve",
  "engine-destruct",
  "engine-ecs",
  "engine-gameplay",
  "engine-gas",
+ "engine-input",
  "engine-pcg",
  "engine-scene",
  "engine-splat",
  "engine-terrain",
+ "engine-ui",
  "engine-vfs",
+ "engine-vfx",
+ "engine-volume",
+ "engine-wind",
  "glam",
  "ron",
  "serde_json",
@@ -1519,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "engine-scene"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
@@ -1540,6 +1520,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-wind",
  "glam",
  "ron",
  "schemars",
@@ -1549,7 +1530,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-anim",
  "engine-audio",
@@ -1571,16 +1552,19 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
+ "engine-wind",
  "glam",
+ "js-sys",
  "mlua",
  "ron",
  "serde",
  "serde_json",
+ "wasm-bindgen",
 ]
 
 [[package]]
 name = "engine-splat"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine-core",
@@ -1594,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-curve",
@@ -1608,8 +1592,9 @@ dependencies = [
 
 [[package]]
 name = "engine-ui"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
  "schemars",
  "serde",
@@ -1618,7 +1603,7 @@ dependencies = [
 
 [[package]]
 name = "engine-vfs"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "flate2",
@@ -1631,11 +1616,12 @@ dependencies = [
 
 [[package]]
 name = "engine-vfx"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "engine-core",
  "engine-curve",
  "engine-splat",
+ "engine-wind",
  "glam",
  "ron",
  "schemars",
@@ -1645,7 +1631,7 @@ dependencies = [
 
 [[package]]
 name = "engine-volume"
-version = "0.2.0"
+version = "0.1.0"
 dependencies = [
  "bytemuck",
  "engine-core",
@@ -1654,6 +1640,37 @@ dependencies = [
  "schemars",
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "engine-wind"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "glam",
+ "schemars",
+ "serde",
+]
+
+[[package]]
+name = "enum-map"
+version = "2.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6866f3bfdf8207509a033af1a75a7b08abda06bbaaeae6669323fd5a097df2e9"
+dependencies = [
+ "enum-map-derive",
+ "serde",
+]
+
+[[package]]
+name = "enum-map-derive"
+version = "0.17.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f282cfdfe92516eb26c2af8589c274c7c17681f5ecc03c18255fe741c6aa64eb"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1787,6 +1804,21 @@ checksum = "8be9f3dfaaffdae2972880079a491a1a8bb7cbed0b8dd7a347f668b4150a3b93"
 dependencies = [
  "event-listener",
  "pin-project-lite",
+]
+
+[[package]]
+name = "exr"
+version = "1.74.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "cb29d0be702adf92c645d9b2f93472906ba83d400e59f98adb3770ce5c18c2f6"
+dependencies = [
+ "bit_field",
+ "half",
+ "lebe",
+ "miniz_oxide 0.8.9",
+ "multiversion",
+ "smallvec",
+ "zune-inflate",
 ]
 
 [[package]]
@@ -2262,10 +2294,24 @@ checksum = "85ab80394333c02fe689eaf900ab500fbd0c2213da414687ebf995a65d5a6104"
 dependencies = [
  "bytemuck",
  "byteorder-lite",
+ "exr",
+ "image-webp",
  "moxcms",
  "num-traits",
  "png",
  "tiff",
+ "zune-core",
+ "zune-jpeg",
+]
+
+[[package]]
+name = "image-webp"
+version = "0.2.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7c8d2831f3eb9706eeac62164959a288f12c047a3c53b353c6c00d5d60eb5c7f"
+dependencies = [
+ "byteorder-lite",
+ "quick-error",
 ]
 
 [[package]]
@@ -2451,6 +2497,12 @@ name = "lazy_static"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
+
+[[package]]
+name = "lebe"
+version = "0.5.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "7a79a3332a6609480d7d0c9eab957bca6b455b91bb84e66d19f5ff66294b85b8"
 
 [[package]]
 name = "libc"
@@ -2650,6 +2702,28 @@ checksum = "bb85c154ba489f01b25c0d36ae69a87e4a1c73a72631fc6c0eb6dde34a73e44b"
 dependencies = [
  "num-traits",
  "pxfm",
+]
+
+[[package]]
+name = "multiversion"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "eb8a68be21d0755f83bfe47e79b896cc732687cf1903f0e50585e8d6ecc53076"
+dependencies = [
+ "multiversion-macros",
+ "target-features",
+]
+
+[[package]]
+name = "multiversion-macros"
+version = "0.8.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "a05e0c3c3e4edaa21d87c645852ed0b0c3663752bcc6ec43353bd6189dce35e1"
+dependencies = [
+ "proc-macro2",
+ "quote",
+ "syn 2.0.119",
+ "target-features",
 ]
 
 [[package]]
@@ -3352,6 +3426,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
+name = "pulldown-cmark"
+version = "0.12.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f86ba2052aebccc42cbbb3ed234b8b13ce76f75c3551a303cb2bcffcff12bb14"
+dependencies = [
+ "bitflags 2.13.2",
+ "memchr",
+ "unicase",
+]
+
+[[package]]
 name = "pxfm"
 version = "0.1.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3877,6 +3962,124 @@ dependencies = [
 ]
 
 [[package]]
+name = "splax"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "engine-anim",
+ "engine-assets",
+ "engine-audio",
+ "engine-chemistry",
+ "engine-cinematics",
+ "engine-command",
+ "engine-core",
+ "engine-curve",
+ "engine-debug",
+ "engine-destruct",
+ "engine-ecs",
+ "engine-gameplay",
+ "engine-gas",
+ "engine-gpu",
+ "engine-input",
+ "engine-pcg",
+ "engine-physics-mpm",
+ "engine-render",
+ "engine-runtime",
+ "engine-samples",
+ "engine-scene",
+ "engine-script",
+ "engine-splat",
+ "engine-terrain",
+ "engine-ui",
+ "engine-vfs",
+ "engine-vfx",
+ "engine-volume",
+ "engine-wind",
+ "env_logger",
+ "flate2",
+ "glam",
+ "image",
+ "log",
+ "ron",
+ "serde",
+ "serde_json",
+ "tiny_http",
+ "ureq",
+ "wgpu",
+]
+
+[[package]]
+name = "splax-player"
+version = "0.1.0"
+dependencies = [
+ "engine-debug",
+ "engine-gpu",
+ "engine-runtime",
+ "engine-vfs",
+ "env_logger",
+ "log",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "splax-player-mobile"
+version = "0.1.0"
+dependencies = [
+ "engine-core",
+ "engine-debug",
+ "engine-gpu",
+ "engine-input",
+ "engine-runtime",
+ "engine-vfs",
+ "log",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "splax-player-web"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "engine-core",
+ "engine-debug",
+ "engine-gpu",
+ "engine-input",
+ "engine-runtime",
+ "engine-vfs",
+ "js-sys",
+ "log",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
+name = "splax-studio"
+version = "0.1.0"
+dependencies = [
+ "egui",
+ "egui-wgpu",
+ "egui-winit",
+ "engine-command",
+ "engine-debug",
+ "engine-editor",
+ "engine-gpu",
+ "engine-runtime",
+ "engine-samples",
+ "engine-vfs",
+ "env_logger",
+ "log",
+ "wgpu",
+ "winit",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4103,6 +4306,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "target-features"
+version = "0.1.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c1bbb9f3c5c463a01705937a24fdabc5047929ac764b2d5b9cf681c1f5041ed5"
+
+[[package]]
 name = "tempfile"
 version = "3.27.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4327,6 +4536,12 @@ dependencies = [
  "tempfile",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "unicase"
+version = "2.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "357cc3acc6a036009fd6c973ed009037c732d60d0b4f6c673e9041497482a28f"
 
 [[package]]
 name = "unicode-ident"
@@ -5185,6 +5400,17 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
+name = "xtask"
+version = "0.1.0"
+dependencies = [
+ "clap",
+ "engine-script",
+ "engine-vfs",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "yoke"
 version = "0.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5368,6 +5594,15 @@ name = "zune-core"
 version = "0.5.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c1a65ee146f41cb456b005bc898af3ab1495ded4ee61ac3637103f40ccacac18"
+
+[[package]]
+name = "zune-inflate"
+version = "0.2.54"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73ab332fe2f6680068f3582b16a24f90ad7096d5d39b974d1c0aff0125116f02"
+dependencies = [
+ "simd-adler32",
+]
 
 [[package]]
 name = "zune-jpeg"

@@ -11,7 +11,7 @@ use engine_splat::sdf::CsgOp;
 use glam::Vec3;
 
 /// External compatibility importer converting a legacy Ink-Studio-style declarative `SceneScript`
-/// into CodeClaw's decoupled orthogonal L1 ECS `GameWorld`.
+/// into SplaX's decoupled orthogonal L1 ECS `GameWorld`.
 pub fn import_scene_script(script: &SceneScript) -> GameWorld {
     crate::plugins::ensure_builtin_components_registered();
     let meta = SceneMeta {

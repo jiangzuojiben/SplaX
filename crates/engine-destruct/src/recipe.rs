@@ -30,7 +30,7 @@ pub enum VoxelRecipe {
     CrateStack { width: u32, height: u32, depth: u32 },
     /// Cylindrical oil barrel: `Explosive` core wrapped in a `Wood`/`Metal` shell.
     OilBarrel { radius_vox: u32, height: u32 },
-    /// Voxelizes any CodeClaw `SdfShape` into a solid `VoxelVolume`.
+    /// Voxelizes any SplaX `SdfShape` into a solid `VoxelVolume`.
     FromSdf {
         shape: SdfShape,
         dims: [u32; 3],

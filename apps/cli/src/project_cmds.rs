@@ -1,4 +1,4 @@
-//! Closed-Source Game Project Toolchain Commands (`claw init`, `claw doctor`, `claw pack`, `claw run`, `claw studio`).
+//! Closed-Source Game Project Toolchain Commands (`splax init`, `splax doctor`, `splax pack`, `splax run`, `splax studio`).
 
 use clap::ValueEnum;
 use engine_ecs::components::{CameraComp, DirectionalLightComp, ScriptComp, Transform};
@@ -9,7 +9,7 @@ use engine_splat::sdf::SdfShape;
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_ui::{UiAnchor, UiCanvasComp, UiNode};
 use engine_vfs::{
-    PROJECT_MANIFEST_FILENAME, ProjectContext, ProjectManifest, pack_directory_to_clawpak,
+    PROJECT_MANIFEST_FILENAME, ProjectContext, ProjectManifest, pack_directory_to_splaxpak,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -21,7 +21,7 @@ pub enum InitTemplate {
     Topdown,
 }
 
-/// `claw init <name> [--dir <path>] [--template blank|action-rpg|topdown]`
+/// `splax init <name> [--dir <path>] [--template blank|action-rpg|topdown]`
 pub fn run_init(
     name: &str,
     dir_opt: Option<&Path>,
@@ -44,13 +44,13 @@ pub fn run_init(
         "audio",
         "data",
         "plugins",
-        ".codeclaw/types",
+        ".splax/types",
     ] {
         std::fs::create_dir_all(project_dir.join(sub))
             .map_err(|e| format!("Failed to create '{sub}': {e}"))?;
     }
 
-    // 1. Write `claw.project.ron`
+    // 1. Write `splax.project.ron` & default `export_presets.ron`
     let mut manifest = ProjectManifest::default();
     manifest.name = name.to_string();
     manifest.window.title = name.to_string();
@@ -58,10 +58,15 @@ pub fn run_init(
     manifest.scripts.autoloads = vec!["autoloads/game_manager".to_string()];
     manifest.save_ron(&project_dir.join(PROJECT_MANIFEST_FILENAME))?;
 
-    // 2. Write auto-generated Luau type stubs (`codeclaw.d.luau`) & `.luaurc`
+    let mut export_presets = engine_vfs::ExportPresetsFile::default();
+    export_presets.common.app_name = Some(name.to_string());
+    export_presets.common.app_id = Some(export_presets.resolved_app_id(name));
+    export_presets.save_ron(&project_dir.join(engine_vfs::EXPORT_PRESETS_FILENAME))?;
+
+    // 2. Write auto-generated Luau type stubs (`splax.d.luau`) & `.luaurc`
     let d_luau = generate_luau_type_stubs();
-    std::fs::write(project_dir.join(".codeclaw/types/codeclaw.d.luau"), &d_luau)
-        .map_err(|e| format!("Failed to write codeclaw.d.luau: {e}"))?;
+    std::fs::write(project_dir.join(".splax/types/splax.d.luau"), &d_luau)
+        .map_err(|e| format!("Failed to write splax.d.luau: {e}"))?;
     let luaurc = generate_luaurc_json(&manifest.paths.scripts, &manifest.scripts.require_aliases);
     std::fs::write(project_dir.join(".luaurc"), &luaurc)
         .map_err(|e| format!("Failed to write .luaurc: {e}"))?;
@@ -329,11 +334,11 @@ return Player
         "template": format!("{template:?}"),
         "manifest": project_dir.join(PROJECT_MANIFEST_FILENAME).display().to_string(),
         "startup_scene": "res://scenes/main.ron",
-        "type_stubs": ".codeclaw/types/codeclaw.d.luau",
+        "type_stubs": ".splax/types/splax.d.luau",
     }))
 }
 
-/// `claw doctor [--project <dir>]` — project health, scene, script syntax & asset ref validator.
+/// `splax doctor [--project <dir>]` — project health, scene, script syntax & asset ref validator.
 pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let ctx = ProjectContext::discover(project_dir_opt)?;
@@ -397,9 +402,9 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
 
     // 4. Check Luau type stubs presence
     if let Some(root) = ctx.vfs.project_root() {
-        if !root.join(".codeclaw/types/codeclaw.d.luau").is_file() {
+        if !root.join(".splax/types/splax.d.luau").is_file() {
             warnings.push(
-                "Missing .codeclaw/types/codeclaw.d.luau (run `claw script types` to generate)"
+                "Missing .splax/types/splax.d.luau (run `splax script types` to generate)"
                     .into(),
             );
         }
@@ -418,38 +423,38 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
     }))
 }
 
-/// `claw pack [--project <dir>] --out <dist_dir_or_pak>`
+/// `splax pack [--project <dir>] --out <dist_dir_or_pak>`
 pub fn run_pack(project_dir_opt: Option<&Path>, out: &Path) -> Result<serde_json::Value, String> {
     let ctx = ProjectContext::discover(project_dir_opt)?;
     let root = ctx
         .vfs
         .project_root()
-        .ok_or_else(|| "Cannot pack from an already-packed .clawpak archive".to_string())?;
+        .ok_or_else(|| "Cannot pack from an already-packed .splaxpak archive".to_string())?;
 
     let is_pak_file = out
         .extension()
         .and_then(|s| s.to_str())
-        .map(|s| s.eq_ignore_ascii_case("clawpak"))
+        .map(|s| s.eq_ignore_ascii_case("splaxpak"))
         .unwrap_or(false);
     let pak_path = if is_pak_file {
         out.to_path_buf()
     } else {
         std::fs::create_dir_all(out)
             .map_err(|e| format!("Failed to create dist dir '{}': {e}", out.display()))?;
-        out.join("game.clawpak")
+        out.join("game.splaxpak")
     };
 
-    let report = pack_directory_to_clawpak(root, &pak_path)?;
+    let report = pack_directory_to_splaxpak(root, &pak_path)?;
 
-    // If packing into a dist directory and a sibling `claw-player` binary exists, copy it alongside `game.clawpak`!
+    // If packing into a dist directory and a sibling `splax-player` binary exists, copy it alongside `game.splaxpak`!
     let mut copied_player: Option<String> = None;
     if !is_pak_file {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(bin_dir) = exe.parent() {
                 let player_name = if cfg!(windows) {
-                    "claw-player.exe"
+                    "splax-player.exe"
                 } else {
-                    "claw-player"
+                    "splax-player"
                 };
                 let src_player = bin_dir.join(player_name);
                 if src_player.is_file() {
@@ -472,7 +477,7 @@ pub fn run_pack(project_dir_opt: Option<&Path>, out: &Path) -> Result<serde_json
     }))
 }
 
-/// Locate a sibling CodeClaw binary (`claw-player` or `claw-studio`) next to `claw`.
+/// Locate a sibling SplaX binary (`splax-player` or `splax-studio`) next to `splax`.
 fn find_sibling_binary(base_name: &str) -> Result<PathBuf, String> {
     let fname = if cfg!(windows) {
         format!("{base_name}.exe")
@@ -488,18 +493,18 @@ fn find_sibling_binary(base_name: &str) -> Result<PathBuf, String> {
         }
     }
     Err(format!(
-        "Could not locate sibling binary '{fname}' next to `claw` (build with `cargo build -p {base_name}`)"
+        "Could not locate sibling binary '{fname}' next to `splax` (build with `cargo build -p {base_name}`)"
     ))
 }
 
-/// `claw run [--project <dir>] [--pak <file>] [--scene <uri>] [--dev-ipc]`
+/// `splax run [--project <dir>] [--pak <file>] [--scene <uri>] [--dev-ipc]`
 pub fn run_launch_player(
     project: Option<&Path>,
     pak: Option<&Path>,
     scene: Option<&str>,
     dev_ipc: bool,
 ) -> Result<serde_json::Value, String> {
-    let bin = find_sibling_binary("claw-player")?;
+    let bin = find_sibling_binary("splax-player")?;
     let mut cmd = std::process::Command::new(&bin);
     if let Some(p) = pak {
         cmd.arg("--pak").arg(p);
@@ -521,12 +526,12 @@ pub fn run_launch_player(
     }))
 }
 
-/// `claw studio [--project <dir>] [--scene <uri>]`
+/// `splax studio [--project <dir>] [--scene <uri>]`
 pub fn run_launch_studio(
     project: Option<&Path>,
     scene: Option<&str>,
 ) -> Result<serde_json::Value, String> {
-    let bin = find_sibling_binary("claw-studio")?;
+    let bin = find_sibling_binary("splax-studio")?;
     let mut cmd = std::process::Command::new(&bin);
     if let Some(p) = project {
         cmd.arg("--project").arg(p);

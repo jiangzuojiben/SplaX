@@ -1,10 +1,10 @@
 [package]
-name = "claw-studio"
+name = "splax-studio"
 version.workspace = true
 edition.workspace = true
 
 [[bin]]
-name = "claw-studio"
+name = "splax-studio"
 path = "src/main.rs"
 
 [dependencies]

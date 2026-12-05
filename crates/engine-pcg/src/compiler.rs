@@ -54,7 +54,7 @@ pub struct CompiledWorldPlan {
     pub node_count: usize,
 }
 
-/// Compact structured summary snapshot for CLI `claw pcg inspect` and Studio UI.
+/// Compact structured summary snapshot for CLI `splax pcg inspect` and Studio UI.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct PcgInspectSnapshot {
     pub recipe_name: String,

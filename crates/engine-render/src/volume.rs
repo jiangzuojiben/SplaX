@@ -5,7 +5,7 @@ use crate::lighting::GpuLight;
 use crate::volume_sim::SceneVolumeForce;
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    DebugView, RenderSettings, StylizationPipelineMode, VolSplatBlendMode, VolumeSettings,
+    DebugView, RenderSettings, VolSplatBlendMode, VolumeSettings,
     VolumeStylizeMode, VolumetricFogSettings,
 };
 use engine_volume::format::{BRICK_DATA_U32S_4BIT, SparseVolumeFrame};
@@ -146,7 +146,6 @@ pub struct VolumePassUniform {
 pub const VOL_PASS_FLAG_BLUE_NOISE: u32 = 1 << 0;
 pub const VOL_PASS_FLAG_ADAPTIVE: u32 = 1 << 1;
 pub const VOL_PASS_FLAG_VOL_SHADOWS: u32 = 1 << 2;
-pub const VOL_PASS_FLAG_HD2D_MODE: u32 = 1 << 3;
 pub const VOL_PASS_FLAG_FOG_ENABLED: u32 = 1 << 4;
 pub const VOL_PASS_FLAG_VOL_SPLAT_SHADOWS: u32 = 1 << 5;
 
@@ -165,7 +164,6 @@ impl VolumePassUniform {
     pub fn from_settings(
         vol_cfg: &VolumeSettings,
         fog_cfg: &VolumetricFogSettings,
-        pipeline_mode: StylizationPipelineMode,
         debug_view: DebugView,
         volume_count: u32,
         vol_shadow_slot_count: u32,
@@ -182,9 +180,6 @@ impl VolumePassUniform {
         }
         if vol_cfg.volumetric_shadows && vol_shadow_slot_count > 0 {
             flags |= VOL_PASS_FLAG_VOL_SHADOWS;
-        }
-        if pipeline_mode == StylizationPipelineMode::Hd2dPbr {
-            flags |= VOL_PASS_FLAG_HD2D_MODE;
         }
         if fog_cfg.enabled {
             flags |= VOL_PASS_FLAG_FOG_ENABLED;
@@ -238,7 +233,7 @@ pub struct VolShadowSlotGpu {
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct VolSplatUniform {
-    /// `x = density_scale`, `y = resolved_blend_mode (1..3)`, `z = frame_seed`, `w = is_hd2d`.
+    /// `x = density_scale`, `y = resolved_blend_mode (1..3)`, `z = frame_seed`, `w = 0.0`.
     pub params: [f32; 4],
     /// `x = cpu_opaque_count`, `y = cpu_vol_count`, `z = use_cpu_counts (0/1)`, `w = debug_view`.
     pub counts: [u32; 4],
@@ -251,7 +246,6 @@ impl VolSplatUniform {
     pub fn build(
         vol_cfg: &VolumeSettings,
         resolved_blend: VolSplatBlendMode,
-        pipeline_mode: StylizationPipelineMode,
         debug_view: DebugView,
         cpu_counts: Option<(u32, u32)>,
         virtual_w: u32,
@@ -274,11 +268,7 @@ impl VolSplatUniform {
                 vol_cfg.vol_splat_density_scale.clamp(0.05, 16.0),
                 resolved_blend as u32 as f32,
                 (frame_idx & 0xFFFF) as f32,
-                if pipeline_mode == StylizationPipelineMode::Hd2dPbr {
-                    1.0
-                } else {
-                    0.0
-                },
+                0.0,
             ],
             counts: [cpu_op, cpu_vol, use_cpu, debug_view as u32],
             dims: [virtual_w, virtual_h, stoch_scale, flags],

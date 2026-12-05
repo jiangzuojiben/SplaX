@@ -36,7 +36,7 @@ use engine_vfs::ProjectManifest;
 use engine_volume::VolumeComp;
 use schemars::schema_for;
 
-/// Canonical list of supported `claw schema dump <target>` names.
+/// Canonical list of supported `splax schema dump <target>` names.
 pub const SCHEMA_TARGETS: &[&str] = &[
     "all",
     "commands",
@@ -218,7 +218,7 @@ pub fn try_dump_schema(target: &str) -> Result<serde_json::Value, String> {
     Ok(v)
 }
 
-/// Dump machine-readable JSON Schema for agent self-discovery (`claw schema dump`).
+/// Dump machine-readable JSON Schema for agent self-discovery (`splax schema dump`).
 pub fn dump_schema(target: &str) -> serde_json::Value {
     try_dump_schema(target).unwrap_or_else(|_| try_dump_schema("all").unwrap())
 }

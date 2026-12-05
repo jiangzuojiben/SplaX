@@ -987,7 +987,7 @@ impl EnvironmentFieldGrid {
     }
 }
 
-/// Compact inspect snapshot returned by CLI `claw chem inspect` and Studio UI.
+/// Compact inspect snapshot returned by CLI `splax chem inspect` and Studio UI.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ChemistryInspectSnapshot {
     pub enabled: bool,

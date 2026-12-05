@@ -24,7 +24,7 @@ fn spline_e2e_dual_sweep_terrain_road_follower_luau_and_openrpc() {
     };
 
     let tmp_dir = std::env::temp_dir().join(format!(
-        "codeclaw_curve_spline_e2e_{}",
+        "splax_curve_spline_e2e_{}",
         std::process::id()
     ));
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -290,7 +290,7 @@ return M
     let mut manifest = ProjectManifest::default();
     manifest.name = "SplineShowcase".into();
     manifest.startup_scene = "res://scenes/main.ron".into();
-    manifest.save_ron(&tmp_dir.join("claw.project.ron")).unwrap();
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
 
     let project = ProjectContext::open_dir(&tmp_dir).unwrap();
     let mut host = EngineHost::new_with_project(
@@ -376,7 +376,7 @@ return M
         "Scene must bake terrain + SplineSweepComp + SdfShape::SplineSweep splats"
     );
 
-    // 6. Render 800x480 verification PNG when CODECLAW_CAPTURE_CURVE_PNG is set
+    // 6. Render 800x480 verification PNG when SPLAX_CAPTURE_CURVE_PNG is set
     host.state.camera.target = glam::Vec3::new(0.0, 0.85, -0.2);
     host.state.camera.distance = 9.5;
     host.state.camera.yaw = 0.42;
@@ -395,7 +395,7 @@ return M
         2,
     );
     assert!(w > 0 && h > 0 && rgba.len() == (w * h * 4) as usize);
-    if let Ok(out_png) = std::env::var("CODECLAW_CAPTURE_CURVE_PNG") {
+    if let Ok(out_png) = std::env::var("SPLAX_CAPTURE_CURVE_PNG") {
         let p = PathBuf::from(out_png);
         if let Some(parent) = p.parent() {
             let _ = std::fs::create_dir_all(parent);

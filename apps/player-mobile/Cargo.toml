@@ -1,0 +1,23 @@
+[package]
+name = "splax-player-mobile"
+version.workspace = true
+edition.workspace = true
+description = "Closed-source Android (GameActivity + Vulkan + Oboe) and iOS (UIKit + Metal + CoreAudio) runtime player for SplaX games"
+
+[lib]
+name = "splax_player_mobile"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+engine-core.workspace = true
+engine-vfs.workspace = true
+engine-input.workspace = true
+engine-debug.workspace = true
+engine-gpu.workspace = true
+engine-runtime = { path = "../../crates/engine-runtime", default-features = false, features = ["mlua-native"] }
+wgpu.workspace = true
+winit.workspace = true
+log.workspace = true
+
+[target.'cfg(target_os = "android")'.dependencies]
+winit = { workspace = true, features = ["android-game-activity"] }

@@ -1,0 +1,862 @@
+//! WebAssembly Luau Sidecar Runtime (`#[cfg(not(feature = "mlua-native"))]`).
+//!
+//! Bridges `EngineHost` on `wasm32-unknown-unknown` to the browser's official `luau_vm.wasm`
+//! sidecar (registered at `globalThis.__splaxLuauBridge` by `luau_bridge.js`), exchanging
+//! compact JSON frame snapshots & `ScriptStepOutput` command lists in a single WASM↔JS call per tick.
+
+use crate::commands::{
+    ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptLogEntry, ScriptLogLevel,
+    ScriptSceneAction, ScriptSequenceAction, ScriptStepOutput, ScriptVfxAction,
+};
+use crate::snapshot::{ScriptBackendKind, ScriptRuntimeSnapshot, normalize_module_name};
+use engine_ecs::components::{EntityId, Name, ScriptComp, Transform};
+use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_gameplay::TriggerEvent;
+use engine_gas::{
+    EffectApplyResult, GameplayCueEvent, GameplayEffectDef, GameplayEvent, GameplayTag,
+};
+use engine_vfs::Vfs;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[derive(Serialize)]
+struct SidecarEntityDto {
+    id: u64,
+    name: String,
+    pos: [f32; 3],
+    rot_deg: [f32; 3],
+    scale: [f32; 3],
+    script_path: Option<String>,
+    params: serde_json::Value,
+}
+
+#[derive(Serialize)]
+struct SidecarTickPayload<'a> {
+    phase: &'a str,
+    dt: f32,
+    sim_time: f32,
+    keys_pressed: &'a HashSet<String>,
+    keys_just_pressed: &'a HashSet<String>,
+    snapshot: &'a ScriptRuntimeSnapshot,
+    autoloads: &'a [String],
+    entities: Vec<SidecarEntityDto>,
+    extra: serde_json::Value,
+}
+
+#[derive(Deserialize, Default)]
+struct SidecarCommandResult {
+    #[serde(default)]
+    logs: Vec<SidecarLogDto>,
+    #[serde(default)]
+    commands: Vec<SidecarCmdDto>,
+}
+
+#[derive(Deserialize)]
+struct SidecarLogDto {
+    #[serde(default)]
+    level: String,
+    #[serde(default)]
+    source: String,
+    #[serde(default)]
+    message: String,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum SidecarCmdDto {
+    SetPos { entity: u64, pos: [f32; 3] },
+    Translate { entity: u64, delta: [f32; 3] },
+    SetRot { entity: u64, rot_deg: [f32; 3] },
+    SetScale { entity: u64, scale: [f32; 3] },
+    SetUiText { node_id: String, text: String },
+    SetUiProgress { node_id: String, value: f32 },
+    SetUiVisible { node_id: String, visible: bool },
+    SpawnPrefab { uri: String, pos: Option<[f32; 3]>, name: Option<String> },
+    LoadScene { uri: String },
+    ReloadScene,
+    BusEmit { topic: String, payload: serde_json::Value },
+    AudioPlay { event: String, entity: Option<u64> },
+    VfxSpawn { recipe: String, pos: [f32; 3], normal: Option<[f32; 3]> },
+    CameraShake { amplitude: f32, duration: f32, frequency: Option<f32> },
+    SequencePlay { entity: u64 },
+    SequenceStop { entity: u64 },
+}
+
+/// Web-portable `LuauRuntime` backed by the browser `luau_vm.wasm` sidecar (Option 1A).
+pub struct LuauRuntime {
+    pub scripts_root: PathBuf,
+    vfs: Option<Arc<dyn Vfs>>,
+    scripts_dir_rel: String,
+    rng_seed: u64,
+    hot_reload_enabled: bool,
+    inline_modules: HashMap<String, String>,
+    registered_in_sidecar: HashSet<String>,
+    cue_handler_modules: Vec<String>,
+    autoload_modules: Vec<String>,
+    initialized_entities: HashSet<EntityId>,
+    runtime_snapshot: ScriptRuntimeSnapshot,
+    audio_backend_label: String,
+    audio_bus_peaks_db: HashMap<String, f32>,
+    pending_events: Vec<GameplayEvent>,
+    next_audio_playing_id: u32,
+    pub logs: Vec<ScriptLogEntry>,
+}
+
+impl LuauRuntime {
+    pub fn new(scripts_root: impl Into<PathBuf>) -> Result<Self, String> {
+        Ok(Self {
+            scripts_root: scripts_root.into(),
+            vfs: None,
+            scripts_dir_rel: "scripts".to_string(),
+            rng_seed: 1337,
+            hot_reload_enabled: false,
+            inline_modules: HashMap::new(),
+            registered_in_sidecar: HashSet::new(),
+            cue_handler_modules: Vec::new(),
+            autoload_modules: Vec::new(),
+            initialized_entities: HashSet::new(),
+            runtime_snapshot: ScriptRuntimeSnapshot::default(),
+            audio_backend_label: "WebAudio".to_string(),
+            audio_bus_peaks_db: HashMap::new(),
+            pending_events: Vec::new(),
+            next_audio_playing_id: 1,
+            logs: Vec::new(),
+        })
+    }
+
+    pub fn backend_kind(&self) -> ScriptBackendKind {
+        #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+        {
+            ScriptBackendKind::WebLuauSidecar
+        }
+        #[cfg(not(all(target_arch = "wasm32", feature = "web-luau-sidecar")))]
+        {
+            ScriptBackendKind::Null
+        }
+    }
+
+    pub fn set_scripts_root(&mut self, new_root: PathBuf) {
+        self.scripts_root = new_root;
+        self.registered_in_sidecar.clear();
+    }
+
+    pub fn set_vfs(&mut self, vfs: Option<Arc<dyn Vfs>>, scripts_dir_rel: impl Into<String>) {
+        let rel = scripts_dir_rel.into().trim_matches('/').to_string();
+        self.vfs = vfs;
+        self.scripts_dir_rel = if rel.is_empty() {
+            "scripts".to_string()
+        } else {
+            rel
+        };
+        self.registered_in_sidecar.clear();
+    }
+
+    pub fn set_hot_reload_enabled(&mut self, enabled: bool) {
+        self.hot_reload_enabled = enabled;
+    }
+
+    pub fn set_memory_limit_bytes(&self, _bytes: usize) {}
+
+    pub fn set_rng_seed(&mut self, seed: u64) {
+        self.rng_seed = seed;
+    }
+
+    pub fn clear_inline_modules(&mut self) {
+        self.inline_modules.clear();
+        self.registered_in_sidecar.clear();
+    }
+
+    pub fn clear_cue_handler_modules(&mut self) {
+        self.cue_handler_modules.clear();
+    }
+
+    pub fn set_runtime_snapshot(&mut self, snapshot: ScriptRuntimeSnapshot) {
+        self.runtime_snapshot = snapshot;
+    }
+
+    pub fn set_autoload_modules(&mut self, modules: &[String]) {
+        self.autoload_modules.clear();
+        for m in modules {
+            if let Ok(norm) = normalize_module_name(m) {
+                if !self.autoload_modules.contains(&norm) {
+                    self.autoload_modules.push(norm);
+                }
+            }
+        }
+    }
+
+    pub fn autoload_modules(&self) -> &[String] {
+        &self.autoload_modules
+    }
+
+    pub fn set_audio_telemetry(
+        &mut self,
+        backend_label: impl Into<String>,
+        bus_peaks_db: HashMap<String, f32>,
+    ) {
+        self.audio_backend_label = backend_label.into();
+        self.audio_bus_peaks_db = bus_peaks_db;
+    }
+
+    pub fn set_interrupt_limit(&self, _limit: u64) {}
+
+    pub fn register_inline_module(
+        &mut self,
+        module_name: impl Into<String>,
+        source: impl Into<String>,
+    ) {
+        if let Ok(norm) = normalize_module_name(&module_name.into()) {
+            let src = source.into();
+            self.inline_modules.insert(norm.clone(), src.clone());
+            self.push_module_to_sidecar(&norm, &src);
+        }
+    }
+
+    pub fn register_cue_handler_module(&mut self, module_name: impl Into<String>) {
+        if let Ok(norm) = normalize_module_name(&module_name.into()) {
+            if !self.cue_handler_modules.contains(&norm) {
+                self.cue_handler_modules.push(norm);
+            }
+        }
+    }
+
+    pub fn check_syntax(&self, _source: &str, _chunk_name: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn reset_for_play(&mut self) {
+        self.reset_for_play_with_seed(self.rng_seed);
+    }
+
+    pub fn reset_for_play_with_seed(&mut self, seed: u64) {
+        self.rng_seed = seed;
+        self.initialized_entities.clear();
+        self.pending_events.clear();
+        self.registered_in_sidecar.clear();
+        self.next_audio_playing_id = 1;
+        self.call_sidecar_reset(false, seed);
+    }
+
+    pub fn reset_for_scene_transition(&mut self) {
+        self.initialized_entities.clear();
+        self.pending_events.clear();
+        self.call_sidecar_reset(true, self.rng_seed);
+    }
+
+    pub fn reload_all(&mut self) -> Result<usize, String> {
+        let count = self.registered_in_sidecar.len();
+        self.registered_in_sidecar.clear();
+        Ok(count)
+    }
+
+    pub fn reload_module(&mut self, module_name: &str) -> Result<(), String> {
+        let norm = normalize_module_name(module_name)?;
+        self.registered_in_sidecar.remove(&norm);
+        Ok(())
+    }
+
+    pub fn poll_hot_reload(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn poll_hot_reload_now(&mut self) -> Vec<String> {
+        Vec::new()
+    }
+
+    pub fn running_task_count(&self) -> usize {
+        0
+    }
+
+    pub fn send_gameplay_event(&mut self, event: GameplayEvent) {
+        self.pending_events.push(event);
+    }
+
+    pub fn logs(&self) -> &[ScriptLogEntry] {
+        &self.logs
+    }
+
+    pub fn push_log(&mut self, level: ScriptLogLevel, source: impl Into<String>, message: String) {
+        let src = source.into();
+        let hub_level = match level {
+            ScriptLogLevel::Info => engine_debug::LogLevel::Info,
+            ScriptLogLevel::Warn => engine_debug::LogLevel::Warn,
+            ScriptLogLevel::Error => engine_debug::LogLevel::Error,
+        };
+        engine_debug::global_log_hub().push_structured(
+            hub_level,
+            engine_debug::LogCategory::Script,
+            None,
+            src.clone(),
+            message.clone(),
+            None,
+            None,
+            None,
+        );
+        if self.logs.len() >= 256 {
+            self.logs.remove(0);
+        }
+        self.logs.push(ScriptLogEntry {
+            level,
+            source: src,
+            message,
+        });
+    }
+
+    pub fn apply_effect_with_custom_calc(
+        &mut self,
+        world: &mut GameWorld,
+        source: EntityId,
+        target: EntityId,
+        def: GameplayEffectDef,
+        set_by_caller: BTreeMap<String, f32>,
+    ) -> Result<EffectApplyResult, String> {
+        let source_attrs = world
+            .get_comp::<engine_gas::AbilitySystemComp>(source)
+            .map(|a| a.attributes.clone());
+        let te = world
+            .hecs_entity(target)
+            .ok_or_else(|| format!("Target entity #{} not found", target.0))?;
+        let mut asc = world
+            .ecs
+            .get::<&mut engine_gas::AbilitySystemComp>(te)
+            .map_err(|_| format!("Target entity #{} has no AbilitySystemComp", target.0))?;
+        Ok(asc.apply_effect(
+            def,
+            source.0,
+            target.0,
+            source_attrs.as_ref(),
+            set_by_caller,
+            &[],
+        ))
+    }
+
+    pub fn try_activate_ability(
+        &mut self,
+        world: &mut GameWorld,
+        owner: EntityId,
+        ability_id: &str,
+        _target: Option<EntityId>,
+        _sim_time: f32,
+    ) -> Result<(u64, ScriptStepOutput), String> {
+        let oe = world
+            .hecs_entity(owner)
+            .ok_or_else(|| format!("Owner entity #{} not found", owner.0))?;
+        let mut asc = world
+            .ecs
+            .get::<&mut engine_gas::AbilitySystemComp>(oe)
+            .map_err(|_| format!("Owner entity #{} has no AbilitySystemComp", owner.0))?;
+        let (handle, _) = asc.begin_ability_activation(ability_id, _target.map(|t| t.0))?;
+        let _ = asc.commit_ability(ability_id, owner.0);
+        let _ = asc.end_ability(handle);
+        Ok((handle, ScriptStepOutput::default()))
+    }
+
+    pub fn cancel_handles(
+        &mut self,
+        _world: &mut GameWorld,
+        _owner: EntityId,
+        _handles: &[u64],
+        _sim_time: f32,
+    ) -> ScriptStepOutput {
+        ScriptStepOutput::default()
+    }
+
+    pub fn cancel_abilities_with_tags(
+        &mut self,
+        _world: &mut GameWorld,
+        _owner: EntityId,
+        _tags: &[GameplayTag],
+        _sim_time: f32,
+    ) -> (usize, ScriptStepOutput) {
+        (0, ScriptStepOutput::default())
+    }
+
+    fn resolve_module_source(&self, norm: &str) -> Option<String> {
+        if let Some(src) = self.inline_modules.get(norm) {
+            return Some(src.clone());
+        }
+        if let Some(vfs) = &self.vfs {
+            for ext in ["luau", "lua"] {
+                let uri = format!("res://{}/{norm}.{ext}", self.scripts_dir_rel);
+                if let Ok(txt) = vfs.read_res_string(&uri) {
+                    return Some(txt);
+                }
+            }
+        }
+        None
+    }
+
+    fn ensure_modules_synced(&mut self, world: &GameWorld) {
+        let mut needed: Vec<String> = self.autoload_modules.clone();
+        for &id in world.entity_ids() {
+            if let Some(sc) = world.get_comp::<ScriptComp>(id) {
+                if sc.enabled && !sc.script_path.trim().is_empty() {
+                    if let Ok(norm) = normalize_module_name(&sc.script_path) {
+                        if !needed.contains(&norm) {
+                            needed.push(norm);
+                        }
+                    }
+                }
+            }
+        }
+        for norm in needed {
+            if !self.registered_in_sidecar.contains(&norm) {
+                if let Some(src) = self.resolve_module_source(&norm) {
+                    self.push_module_to_sidecar(&norm, &src);
+                    self.registered_in_sidecar.insert(norm);
+                }
+            }
+        }
+    }
+
+    fn collect_entities(world: &GameWorld) -> Vec<SidecarEntityDto> {
+        world
+            .entity_ids()
+            .iter()
+            .copied()
+            .map(|id| {
+                let tf = world
+                    .get_comp::<Transform>(id)
+                    .map(|r| (*r).clone())
+                    .unwrap_or_default();
+                let sc = world.get_comp::<ScriptComp>(id);
+                let (script_path, params) = match sc {
+                    Some(s) if s.enabled && !s.script_path.trim().is_empty() => (
+                        normalize_module_name(&s.script_path).ok(),
+                        serde_json::to_value(&s.params).unwrap_or(serde_json::Value::Null),
+                    ),
+                    _ => (None, serde_json::Value::Null),
+                };
+                let name = world
+                    .get_comp::<Name>(id)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_default();
+                SidecarEntityDto {
+                    id: id.0,
+                    name,
+                    pos: tf.pos,
+                    rot_deg: tf.rot_deg,
+                    scale: tf.scale,
+                    script_path,
+                    params,
+                }
+            })
+            .collect()
+    }
+
+    fn apply_sidecar_result(
+        &mut self,
+        world: &mut GameWorld,
+        res: SidecarCommandResult,
+    ) -> ScriptStepOutput {
+        let mut out = ScriptStepOutput::default();
+        for l in res.logs {
+            let level = match l.level.to_ascii_lowercase().as_str() {
+                "warn" | "warning" => ScriptLogLevel::Warn,
+                "error" | "err" => ScriptLogLevel::Error,
+                _ => ScriptLogLevel::Info,
+            };
+            self.push_log(level, l.source.clone(), l.message.clone());
+            out.logs.push(ScriptLogEntry {
+                level,
+                source: l.source,
+                message: l.message,
+            });
+        }
+        for cmd in res.commands {
+            match cmd {
+                SidecarCmdDto::SetPos { entity, pos } => {
+                    let eid = EntityId(entity);
+                    if let Some(mut tf) = world.get_comp_mut::<Transform>(eid) {
+                        tf.pos = pos;
+                        out.dirty_instances.push(eid);
+                    }
+                }
+                SidecarCmdDto::Translate { entity, delta } => {
+                    let eid = EntityId(entity);
+                    if let Some(mut tf) = world.get_comp_mut::<Transform>(eid) {
+                        tf.pos[0] += delta[0];
+                        tf.pos[1] += delta[1];
+                        tf.pos[2] += delta[2];
+                        out.dirty_instances.push(eid);
+                    }
+                }
+                SidecarCmdDto::SetRot { entity, rot_deg } => {
+                    let eid = EntityId(entity);
+                    if let Some(mut tf) = world.get_comp_mut::<Transform>(eid) {
+                        tf.rot_deg = rot_deg;
+                        out.dirty_instances.push(eid);
+                    }
+                }
+                SidecarCmdDto::SetScale { entity, scale } => {
+                    let eid = EntityId(entity);
+                    if let Some(mut tf) = world.get_comp_mut::<Transform>(eid) {
+                        tf.scale = scale;
+                        out.dirty_instances.push(eid);
+                    }
+                }
+                SidecarCmdDto::SetUiText { node_id, text } => {
+                    let ids: Vec<EntityId> = world.entity_ids().to_vec();
+                    for id in ids {
+                        if let Some(mut canvas) = world.get_comp_mut::<engine_ui::UiCanvasComp>(id)
+                        {
+                            if let Some(node) = canvas.root.find_mut(&node_id) {
+                                node.text = text.clone();
+                                out.ui_changed = true;
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::SetUiProgress { node_id, value } => {
+                    let ids: Vec<EntityId> = world.entity_ids().to_vec();
+                    for id in ids {
+                        if let Some(mut canvas) = world.get_comp_mut::<engine_ui::UiCanvasComp>(id)
+                        {
+                            if let Some(node) = canvas.root.find_mut(&node_id) {
+                                node.value = value.clamp(0.0, 1.0);
+                                out.ui_changed = true;
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::SetUiVisible { node_id, visible } => {
+                    let ids: Vec<EntityId> = world.entity_ids().to_vec();
+                    for id in ids {
+                        if let Some(mut canvas) = world.get_comp_mut::<engine_ui::UiCanvasComp>(id)
+                        {
+                            if let Some(node) = canvas.root.find_mut(&node_id) {
+                                node.visible = visible;
+                                out.ui_changed = true;
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::SpawnPrefab { uri, pos, name } => {
+                    if let Some(vfs) = &self.vfs {
+                        if let Ok(txt) = vfs.read_res_string(&uri) {
+                            if let Ok(mut bp) = ron::from_str::<EntityBlueprint>(&txt) {
+                                if let Some(p) = pos {
+                                    bp.transform.pos = p;
+                                }
+                                if let Some(n) = name {
+                                    bp.name = n;
+                                }
+                                let spawned = world.spawn_blueprint(bp);
+                                out.dirty_instances.push(spawned);
+                                out.structure_changed = true;
+                            }
+                        }
+                    }
+                }
+                SidecarCmdDto::LoadScene { uri } => {
+                    out.scene_actions.push(ScriptSceneAction::Load { uri });
+                }
+                SidecarCmdDto::ReloadScene => {
+                    out.scene_actions.push(ScriptSceneAction::Reload);
+                }
+                SidecarCmdDto::BusEmit { topic, payload } => {
+                    out.bus_events.push(ScriptBusEvent { topic, payload });
+                }
+                SidecarCmdDto::AudioPlay { event, entity } => {
+                    let pid = self.next_audio_playing_id;
+                    self.next_audio_playing_id = self.next_audio_playing_id.wrapping_add(1).max(1);
+                    out.audio_actions.push(ScriptAudioAction::PostEvent {
+                        event,
+                        entity: entity.map(EntityId),
+                        pos: None,
+                        assigned_playing_id: pid,
+                    });
+                }
+                SidecarCmdDto::VfxSpawn {
+                    recipe,
+                    pos,
+                    normal,
+                } => {
+                    out.vfx_actions.push(ScriptVfxAction::Spawn {
+                        recipe,
+                        pos,
+                        normal: normal.unwrap_or([0.0, 1.0, 0.0]),
+                        scale: 1.0,
+                    });
+                }
+                SidecarCmdDto::CameraShake {
+                    amplitude,
+                    duration,
+                    frequency,
+                } => {
+                    out.camera_actions.push(ScriptCameraAction::Shake {
+                        amplitude,
+                        duration,
+                        frequency: frequency.unwrap_or(24.0),
+                    });
+                }
+                SidecarCmdDto::SequencePlay { entity } => {
+                    out.sequence_actions.push(ScriptSequenceAction::Play {
+                        entity: EntityId(entity),
+                    });
+                }
+                SidecarCmdDto::SequenceStop { entity } => {
+                    out.sequence_actions.push(ScriptSequenceAction::Stop {
+                        entity: EntityId(entity),
+                    });
+                }
+            }
+        }
+        out
+    }
+
+    pub fn step_tick(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        self.ensure_modules_synced(world);
+        let entities = Self::collect_entities(world);
+        for e in &entities {
+            if e.script_path.is_some() {
+                self.initialized_entities.insert(EntityId(e.id));
+            }
+        }
+        let payload = SidecarTickPayload {
+            phase: "physics_tick",
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities,
+            extra: serde_json::Value::Null,
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
+    }
+
+    pub fn step_frame(
+        &mut self,
+        world: &mut GameWorld,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        self.ensure_modules_synced(world);
+        let payload = SidecarTickPayload {
+            phase: "frame",
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities: Self::collect_entities(world),
+            extra: serde_json::Value::Null,
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
+    }
+
+    pub fn dispatch_gameplay_cue(
+        &mut self,
+        _world: &mut GameWorld,
+        _cue: GameplayCueEvent,
+        _sim_time: f32,
+    ) -> ScriptStepOutput {
+        ScriptStepOutput::default()
+    }
+
+    pub fn dispatch_trigger_events(
+        &mut self,
+        _world: &mut GameWorld,
+        _events: &[TriggerEvent],
+        _dt: f32,
+        _sim_time: f32,
+        _keys_pressed: &HashSet<String>,
+        _keys_just_pressed: &HashSet<String>,
+    ) -> ScriptStepOutput {
+        ScriptStepOutput::default()
+    }
+
+    pub fn notify_play_stop(&mut self, _world: &mut GameWorld, _sim_time: f32) -> ScriptStepOutput {
+        self.initialized_entities.clear();
+        ScriptStepOutput::default()
+    }
+
+    pub fn notify_scene_changing(
+        &mut self,
+        _world: &mut GameWorld,
+        _next_uri: &str,
+        _sim_time: f32,
+    ) -> ScriptStepOutput {
+        ScriptStepOutput::default()
+    }
+
+    pub fn notify_scene_loaded(
+        &mut self,
+        world: &mut GameWorld,
+        scene_uri: &str,
+        sim_time: f32,
+    ) -> ScriptStepOutput {
+        self.ensure_modules_synced(world);
+        let empty = HashSet::new();
+        let payload = SidecarTickPayload {
+            phase: "scene_loaded",
+            dt: 0.0,
+            sim_time,
+            keys_pressed: &empty,
+            keys_just_pressed: &empty,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities: Self::collect_entities(world),
+            extra: serde_json::json!({ "scene_uri": scene_uri }),
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            self.apply_sidecar_result(world, res)
+        } else {
+            ScriptStepOutput::default()
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn dispatch_bus_event(
+        &mut self,
+        world: &mut GameWorld,
+        topic: &str,
+        payload_val: &serde_json::Value,
+        dt: f32,
+        sim_time: f32,
+        keys_pressed: &HashSet<String>,
+        keys_just_pressed: &HashSet<String>,
+        out: &mut ScriptStepOutput,
+        depth: usize,
+    ) {
+        if depth >= 6 {
+            return;
+        }
+        let payload = SidecarTickPayload {
+            phase: "bus_event",
+            dt,
+            sim_time,
+            keys_pressed,
+            keys_just_pressed,
+            snapshot: &self.runtime_snapshot,
+            autoloads: &self.autoload_modules,
+            entities: Self::collect_entities(world),
+            extra: serde_json::json!({ "topic": topic, "payload": payload_val }),
+        };
+        if let Some(res) = self.invoke_sidecar_step(&payload) {
+            let sub = self.apply_sidecar_result(world, res);
+            out.extend_from(sub);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn invoke_module_function(
+        &mut self,
+        _world: &mut GameWorld,
+        _module_name: &str,
+        _func_name: &str,
+        _args: &serde_json::Value,
+        _sim_time: f32,
+        _keys_pressed: &HashSet<String>,
+        _keys_just_pressed: &HashSet<String>,
+        _out: &mut ScriptStepOutput,
+    ) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn eval_inline_snippet(
+        &mut self,
+        _world: &mut GameWorld,
+        _source: &str,
+        _sim_time: f32,
+        _keys_pressed: &HashSet<String>,
+        _keys_just_pressed: &HashSet<String>,
+        _out: &mut ScriptStepOutput,
+    ) -> Result<serde_json::Value, String> {
+        Ok(serde_json::Value::Null)
+    }
+
+    #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+    fn push_module_to_sidecar(&self, name: &str, source: &str) {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        let Ok(bridge) = js_sys::Reflect::get(&global, &JsValue::from_str("__splaxLuauBridge"))
+        else {
+            return;
+        };
+        if bridge.is_undefined() || bridge.is_null() {
+            return;
+        }
+        if let Ok(func) = js_sys::Reflect::get(&bridge, &JsValue::from_str("registerModule")) {
+            if let Some(f) = func.dyn_ref::<js_sys::Function>() {
+                let _ = f.call2(&bridge, &JsValue::from_str(name), &JsValue::from_str(source));
+            }
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-luau-sidecar")))]
+    fn push_module_to_sidecar(&self, _name: &str, _source: &str) {}
+
+    #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+    fn call_sidecar_reset(&self, keep_autoloads: bool, seed: u64) {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        let Ok(bridge) = js_sys::Reflect::get(&global, &JsValue::from_str("__splaxLuauBridge"))
+        else {
+            return;
+        };
+        if bridge.is_undefined() || bridge.is_null() {
+            return;
+        }
+        if let Ok(func) = js_sys::Reflect::get(&bridge, &JsValue::from_str("reset")) {
+            if let Some(f) = func.dyn_ref::<js_sys::Function>() {
+                let _ = f.call2(
+                    &bridge,
+                    &JsValue::from_bool(keep_autoloads),
+                    &JsValue::from_f64((seed & 0x7FFF_FFFF) as f64),
+                );
+            }
+        }
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-luau-sidecar")))]
+    fn call_sidecar_reset(&self, _keep_autoloads: bool, _seed: u64) {}
+
+    #[cfg(all(target_arch = "wasm32", feature = "web-luau-sidecar"))]
+    fn invoke_sidecar_step(&self, payload: &SidecarTickPayload<'_>) -> Option<SidecarCommandResult> {
+        use wasm_bindgen::{JsCast, JsValue};
+        let global = js_sys::global();
+        let bridge =
+            js_sys::Reflect::get(&global, &JsValue::from_str("__splaxLuauBridge")).ok()?;
+        if bridge.is_undefined() || bridge.is_null() {
+            return None;
+        }
+        let func = js_sys::Reflect::get(&bridge, &JsValue::from_str("stepJson")).ok()?;
+        let f = func.dyn_ref::<js_sys::Function>()?;
+        let json_in = serde_json::to_string(payload).ok()?;
+        let js_out = f.call1(&bridge, &JsValue::from_str(&json_in)).ok()?;
+        let json_out = js_out.as_string()?;
+        serde_json::from_str::<SidecarCommandResult>(&json_out).ok()
+    }
+
+    #[cfg(not(all(target_arch = "wasm32", feature = "web-luau-sidecar")))]
+    fn invoke_sidecar_step(
+        &self,
+        _payload: &SidecarTickPayload<'_>,
+    ) -> Option<SidecarCommandResult> {
+        None
+    }
+}

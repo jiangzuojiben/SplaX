@@ -160,6 +160,21 @@ impl TransientResourcePool {
         };
     }
 
+    /// Reserve a pooled physical texture that has been re-imported as `ExternalTexture::Retained`
+    /// so no transient texture in the current graph can alias it during this frame.
+    pub fn reserve_imported_texture(&mut self, id: PhysicalId) {
+        for entry in &mut self.textures {
+            if entry.retained.id == id {
+                entry.frame_intervals.push(LifetimeInterval {
+                    first: 0,
+                    last: usize::MAX,
+                });
+                entry.last_used_frame = self.frame_index;
+                break;
+            }
+        }
+    }
+
     /// Acquire (or alias) a pooled `wgpu::Texture` matching `desc` and containing `required_usage`
     /// that does not overlap `lifetime` with any other virtual resource already assigned to it this frame.
     pub fn acquire_texture(

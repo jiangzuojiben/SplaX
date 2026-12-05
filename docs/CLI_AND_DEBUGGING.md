@@ -1,0 +1,73 @@
+# SplaX Agent CLI & Render Debugging Guide
+
+SplaX is built from the ground up as an **Agent-Native Engine**: every Studio inspection, scene mutation, physics step, render diagnostic, and profiling query works identically via the `splax` CLI in both **Offline Headless GPU** mode and **Live Attach (`--attach auto`)** mode over localhost HTTP JSON-RPC 2.0.
+
+---
+
+## 1. Dual-Mode `splax` CLI Quick Reference
+
+```powershell
+# Schema Introspection (for AI agents & automation tooling)
+splax --json schema dump --target commands
+
+# Discover running Studio / Player instances (127.0.0.1 ephemeral port + Bearer token)
+splax --json instances list
+
+# Offline Headless GPU Rendering
+splax --preset pbr_lighting_showcase render shot --pass final --out shot.png
+splax --preset pbr_lighting_showcase render shot --pass direct-lighting --out direct.png
+splax --preset pbr_lighting_showcase render turn --angles 8 --cols 4 --out turnaround.png
+splax --preset pbr_lighting_showcase render passes --out-dir passes_out
+
+# 3x3 Labeled Render Debug Contact Sheets (lighting | material | gi)
+splax --preset floating_island render debug-sheet --sheet-preset lighting --out sheet_lighting.png
+splax --preset floating_island render debug-sheet --sheet-preset material --out sheet_material.png
+splax --preset floating_island render debug-sheet --sheet-preset gi --out sheet_gi.png
+
+# Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
+splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
+
+# Live Attach Commands (Studio / Player)
+splax --json --attach auto render stats
+splax --json --attach auto debug cvar set r.debug_view indirect_lighting
+splax --json --attach auto log summary --top-k 10
+splax --json --attach auto render record start --out clip.gif --fps 20 --max-duration 3.0
+```
+
+---
+
+## 2. 42 Categorized Render Debug Views
+
+All 42 `DebugView` modes are accessible via:
+- **Studio Viewport**: UE5-style 6-category **`View Mode ▾`** menu + hotkeys (`Alt+1` Final, `Alt+2` BaseColor, `Alt+3` DirectLighting, `Alt+4` IndirectLighting, `Alt+5` LightingOnly, `Alt+6` Normals)
+- **Studio `Render Debugger` Panel**: `Window → Render Debugger`
+- **CVar**: `r.debug_view <name>` (accepts canonical names & aliases such as `direct`, `indirect`, `unlit`, `vct`, `ev`, `nan`)
+- **CLI**: `splax render shot --pass <kebab-name>`
+
+| Category | Views (`DebugView` IDs) | RenderGraph Auto-Culling (Single Mode) |
+| :--- | :--- | :--- |
+| **Composite & Output** | `Final(0)`, `RawSplats(1)`, `PreTonemapHdr(38)`, `Bloom(39)` | Full chain / Bloom-only chain |
+| **Direct Lighting** | `DirectLighting(18)`, `DirectDiffuse(19)`, `DirectSpecular(20)`, `Shadows(7)`, `ShadowCascades(21)`, `LightComplexity(22)` | Culls Hi-Z, Hybrid AO, GI/SSR |
+| **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)`, `Ssgi(26)`, `Ssr(27)`, `Ao(8)`, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
+| **Lookdev** | `Clay(17)`, `LightingOnly(29)`, `DetailLighting(30)` | Neutral lighting & normal-detail verification |
+| **G-Buffer & Material** | `BaseColor(31)`, `Normals(2)`, `Roughness(32)`, `Metallic(33)`, `MaterialAo(34)`, `Emissive(35)`, `ShadingModel(36)`, `PbrValidator(37)`, `Depth(3)`, `KindId(4)` | **Auto-culls all 5 lighting/AO/GI passes** (except `Emissive`) |
+| **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM & volumetric overlays |
+
+---
+
+## 3. Studio `Render Debugger` Features
+
+- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Surfel VCT`, `SSGI`, `SSR`, `Hybrid AO`, `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
+- **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`).
+- **Single-Frame GPU Compare Modes**:
+  - **Split-Screen A/B**: Left half renders pixel-exact `Final Lit`, right half renders any selected `DebugView`, with an interactive draggable vertical divider handle directly in the Studio Viewport.
+  - **2×2 Quad Overview**: Zero double-rasterization 4-quadrant live viewport with 3 presets (`Lighting`, `Material`, `GI Breakdown`) and corner badges.
+- **Viewport Overlays**: Automatic bottom-left color-ramp legends for heatmap/validator modes (`FalseColorExposure`, `ShadowCascades`, `LightComplexity`, `PbrValidator`, `ShadingModel`, `NanInfDetector`) and bottom-right `Debug Overrides Active [Reset]` warning pill.
+
+---
+
+## 4. Structured Logging, CVars & Profiling (`engine-debug`)
+
+- **LogHub (`user://logs/splax.jsonl`)**: Structured JSONL logs with category filtering, deduplicated `splax log summary`, and `splax log assert` CI checks.
+- **Built-in CVars**: `log.level`, `log.file_enabled`, `r.debug_view`, `r.pixel_scale`, `r.style_preset`, `debug.draw`, `prof.enabled`, `sim.pause`.
+- **Profiler & Trace Export**: Live per-stage microsecond breakdown (`Input`, `ScriptAndGas`, `Gameplay`, `Render`) with Chrome Tracing JSON export (`splax debug trace-export`).

@@ -138,7 +138,7 @@ pub fn draw_enhanced_console_panel(
         if ui.small_button("Export .jsonl").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("JSON Lines Log", &["jsonl", "log"])
-                .set_file_name("codeclaw_logs.jsonl")
+                .set_file_name("splax_logs.jsonl")
                 .save_file()
             {
                 match hub.export_jsonl(&path) {
@@ -310,7 +310,7 @@ pub fn draw_profiler_debug_panel(
         if ui.small_button("📈 Export Chrome Trace").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Chrome / Perfetto Trace JSON", &["json"])
-                .set_file_name("codeclaw_trace.json")
+                .set_file_name("splax_trace.json")
                 .save_file()
             {
                 match host.profiler.export_chrome_trace(&path) {
@@ -322,7 +322,7 @@ pub fn draw_profiler_debug_panel(
         if ui.small_button("📦 Export Debug Bundle").clicked() {
             if let Some(path) = rfd::FileDialog::new()
                 .add_filter("Debug Bundle JSON", &["json"])
-                .set_file_name("codeclaw_debug_bundle.json")
+                .set_file_name("splax_debug_bundle.json")
                 .save_file()
             {
                 let bundle = host.build_debug_bundle_json(None, None);

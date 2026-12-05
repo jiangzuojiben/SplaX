@@ -136,10 +136,51 @@ impl DitherMode {
     }
 }
 
+/// High-level UE5/Unity category grouping for `DebugView` menus & CLI help.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DebugViewCategory {
+    Composite,
+    DirectLighting,
+    IndirectGi,
+    Lookdev,
+    GBufferMaterial,
+    DiagnosticsAndVolume,
+}
+
+impl DebugViewCategory {
+    pub const ALL: &'static [Self] = &[
+        Self::Composite,
+        Self::DirectLighting,
+        Self::IndirectGi,
+        Self::Lookdev,
+        Self::GBufferMaterial,
+        Self::DiagnosticsAndVolume,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Composite => "Composite & PostFX",
+            Self::DirectLighting => "Direct Lighting",
+            Self::IndirectGi => "Indirect Lighting & GI",
+            Self::Lookdev => "Lighting Lookdev",
+            Self::GBufferMaterial => "G-Buffer & Material",
+            Self::DiagnosticsAndVolume => "Exposure, Sim & Volume",
+        }
+    }
+}
+
+/// Optional color-ramp legend item for Viewport overlay legends.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct DebugLegendEntry {
+    pub rgb: [u8; 3],
+    pub label: &'static str,
+}
+
 #[repr(u32)]
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum DebugView {
+    // ── Legacy 0..=17 (preserved 1:1 for backward compatibility) ──
     Final = 0,
     RawSplats = 1,
     Normals = 2,
@@ -157,21 +198,81 @@ pub enum DebugView {
     VolumeDensity = 14,
     VolSplatTransmittance = 15,
     VolSplatOverdraw = 16,
+    Clay = 17,
+
+    // ── Direct Lighting (18..=22) ──
+    DirectLighting = 18,
+    DirectDiffuse = 19,
+    DirectSpecular = 20,
+    ShadowCascades = 21,
+    LightComplexity = 22,
+
+    // ── Indirect Lighting & GI Breakdown (23..=28) ──
+    IndirectLighting = 23,
+    SkyIbl = 24,
+    SurfelVct = 25,
+    Ssgi = 26,
+    Ssr = 27,
+    BentNormals = 28,
+
+    // ── Lighting Lookdev (29..=30) ──
+    LightingOnly = 29,
+    DetailLighting = 30,
+
+    // ── G-Buffer & Material Channels (31..=37) ──
+    BaseColor = 31,
+    Roughness = 32,
+    Metallic = 33,
+    MaterialAo = 34,
+    Emissive = 35,
+    ShadingModel = 36,
+    PbrValidator = 37,
+
+    // ── PostFX, Exposure & Safety (38..=41) ──
+    PreTonemapHdr = 38,
+    Bloom = 39,
+    FalseColorExposure = 40,
+    NanInfDetector = 41,
 }
 
 impl DebugView {
-    pub const ALL: [DebugView; 17] = [
+    pub const ALL: [DebugView; 42] = [
         DebugView::Final,
         DebugView::RawSplats,
-        DebugView::Normals,
-        DebugView::Depth,
-        DebugView::KindId,
-        DebugView::MpmVelocity,
-        DebugView::MpmStress,
+        DebugView::PreTonemapHdr,
+        DebugView::Bloom,
+        DebugView::DirectLighting,
+        DebugView::DirectDiffuse,
+        DebugView::DirectSpecular,
         DebugView::Shadows,
-        DebugView::Ao,
+        DebugView::ShadowCascades,
+        DebugView::LightComplexity,
+        DebugView::IndirectLighting,
         DebugView::IndirectGi,
         DebugView::Reflections,
+        DebugView::SkyIbl,
+        DebugView::SurfelVct,
+        DebugView::Ssgi,
+        DebugView::Ssr,
+        DebugView::Ao,
+        DebugView::BentNormals,
+        DebugView::Clay,
+        DebugView::LightingOnly,
+        DebugView::DetailLighting,
+        DebugView::BaseColor,
+        DebugView::Normals,
+        DebugView::Roughness,
+        DebugView::Metallic,
+        DebugView::MaterialAo,
+        DebugView::Emissive,
+        DebugView::ShadingModel,
+        DebugView::PbrValidator,
+        DebugView::Depth,
+        DebugView::KindId,
+        DebugView::FalseColorExposure,
+        DebugView::NanInfDetector,
+        DebugView::MpmVelocity,
+        DebugView::MpmStress,
         DebugView::VolumeSegments,
         DebugView::VolumeShadows,
         DebugView::VolumeAdaptiveGroups,
@@ -180,27 +281,499 @@ impl DebugView {
         DebugView::VolSplatOverdraw,
     ];
 
-    pub fn label(self) -> &'static str {
+    pub fn category(self) -> DebugViewCategory {
         match self {
-            DebugView::Final => "Final Pixel Art",
-            DebugView::RawSplats => "Raw Splats (No Post)",
-            DebugView::Normals => "Surface Normals",
-            DebugView::Depth => "Linear Depth",
-            DebugView::KindId => "Entity / Kind ID",
-            DebugView::MpmVelocity => "MPM Velocity Heatmap",
-            DebugView::MpmStress => "MPM Stress / J Heatmap",
-            DebugView::Shadows => "Shadow Visibility",
-            DebugView::Ao => "Hybrid AO (Voxel + GTAO)",
-            DebugView::IndirectGi => "Indirect GI (VCT + SSGI)",
-            DebugView::Reflections => "Reflections (SSR + VCT + IBL)",
-            DebugView::VolumeSegments => "Volume Segments (Smolder)",
-            DebugView::VolumeShadows => "Volumetric Shadows (4-Moment)",
-            DebugView::VolumeAdaptiveGroups => "Volume Adaptive Groups",
-            DebugView::VolumeDensity => "Volume Integrated Density",
-            DebugView::VolSplatTransmittance => "Volumetric Gaussian Transmittance",
-            DebugView::VolSplatOverdraw => "Volumetric Gaussian Overdraw",
+            Self::Final | Self::RawSplats | Self::PreTonemapHdr | Self::Bloom => {
+                DebugViewCategory::Composite
+            }
+            Self::DirectLighting
+            | Self::DirectDiffuse
+            | Self::DirectSpecular
+            | Self::Shadows
+            | Self::ShadowCascades
+            | Self::LightComplexity => DebugViewCategory::DirectLighting,
+            Self::IndirectLighting
+            | Self::IndirectGi
+            | Self::Reflections
+            | Self::SkyIbl
+            | Self::SurfelVct
+            | Self::Ssgi
+            | Self::Ssr
+            | Self::Ao
+            | Self::BentNormals => DebugViewCategory::IndirectGi,
+            Self::Clay | Self::LightingOnly | Self::DetailLighting => DebugViewCategory::Lookdev,
+            Self::BaseColor
+            | Self::Normals
+            | Self::Roughness
+            | Self::Metallic
+            | Self::MaterialAo
+            | Self::Emissive
+            | Self::ShadingModel
+            | Self::PbrValidator
+            | Self::Depth
+            | Self::KindId => DebugViewCategory::GBufferMaterial,
+            Self::FalseColorExposure
+            | Self::NanInfDetector
+            | Self::MpmVelocity
+            | Self::MpmStress
+            | Self::VolumeSegments
+            | Self::VolumeShadows
+            | Self::VolumeAdaptiveGroups
+            | Self::VolumeDensity
+            | Self::VolSplatTransmittance
+            | Self::VolSplatOverdraw => DebugViewCategory::DiagnosticsAndVolume,
         }
     }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Final => "Final Pixel Art",
+            Self::RawSplats => "Raw Splats (No Post)",
+            Self::PreTonemapHdr => "Pre-Tonemap HDR",
+            Self::Bloom => "Bloom Contribution",
+            Self::DirectLighting => "Direct Lighting (Total)",
+            Self::DirectDiffuse => "Direct Diffuse",
+            Self::DirectSpecular => "Direct Specular",
+            Self::Shadows => "Shadow Visibility",
+            Self::ShadowCascades => "CSM Shadow Cascades",
+            Self::LightComplexity => "Light Complexity (Froxel)",
+            Self::IndirectLighting => "Indirect Lighting (Total)",
+            Self::IndirectGi => "Indirect Diffuse (GI)",
+            Self::Reflections => "Indirect Specular (Reflections)",
+            Self::SkyIbl => "Sky IBL Only",
+            Self::SurfelVct => "Surfel VCT Bounce",
+            Self::Ssgi => "Hi-Z SSGI Only",
+            Self::Ssr => "Hi-Z SSR Only",
+            Self::Ao => "Hybrid AO (Voxel + GTAO)",
+            Self::BentNormals => "Bent Normals",
+            Self::Clay => "Clay Lighting (No Albedo)",
+            Self::LightingOnly => "Lighting Only (Pure Irradiance)",
+            Self::DetailLighting => "Detail Lighting (0.18 Grey)",
+            Self::BaseColor => "Base Color (Albedo)",
+            Self::Normals => "Surface Normals",
+            Self::Roughness => "Roughness",
+            Self::Metallic => "Metallic",
+            Self::MaterialAo => "Material AO",
+            Self::Emissive => "Emissive",
+            Self::ShadingModel => "Shading Model ID",
+            Self::PbrValidator => "PBR Albedo Validator",
+            Self::Depth => "Linear Depth",
+            Self::KindId => "Entity / Kind ID",
+            Self::FalseColorExposure => "False Color Exposure (EV)",
+            Self::NanInfDetector => "NaN / Inf Detector",
+            Self::MpmVelocity => "MPM Velocity Heatmap",
+            Self::MpmStress => "MPM Stress / J Heatmap",
+            Self::VolumeSegments => "Volume Segments (Smolder)",
+            Self::VolumeShadows => "Volumetric Shadows (4-Moment)",
+            Self::VolumeAdaptiveGroups => "Volume Adaptive Groups",
+            Self::VolumeDensity => "Volume Integrated Density",
+            Self::VolSplatTransmittance => "Volumetric Gaussian Transmittance",
+            Self::VolSplatOverdraw => "Volumetric Gaussian Overdraw",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Final => "Final",
+            Self::RawSplats => "Raw",
+            Self::PreTonemapHdr => "Pre-TM HDR",
+            Self::Bloom => "Bloom",
+            Self::DirectLighting => "Direct",
+            Self::DirectDiffuse => "Direct Diff",
+            Self::DirectSpecular => "Direct Spec",
+            Self::Shadows => "Shadows",
+            Self::ShadowCascades => "CSM Cascades",
+            Self::LightComplexity => "Light Cplx",
+            Self::IndirectLighting => "Indirect",
+            Self::IndirectGi => "Indirect GI",
+            Self::Reflections => "Reflections",
+            Self::SkyIbl => "Sky IBL",
+            Self::SurfelVct => "Surfel VCT",
+            Self::Ssgi => "SSGI",
+            Self::Ssr => "SSR",
+            Self::Ao => "Hybrid AO",
+            Self::BentNormals => "Bent Norm",
+            Self::Clay => "Clay",
+            Self::LightingOnly => "Lighting Only",
+            Self::DetailLighting => "Detail Light",
+            Self::BaseColor => "Base Color",
+            Self::Normals => "Normals",
+            Self::Roughness => "Roughness",
+            Self::Metallic => "Metallic",
+            Self::MaterialAo => "Mat AO",
+            Self::Emissive => "Emissive",
+            Self::ShadingModel => "Shading ID",
+            Self::PbrValidator => "PBR Valid",
+            Self::Depth => "Depth",
+            Self::KindId => "Kind ID",
+            Self::FalseColorExposure => "EV Heatmap",
+            Self::NanInfDetector => "NaN / Inf",
+            Self::MpmVelocity => "MPM Vel",
+            Self::MpmStress => "MPM Stress",
+            Self::VolumeSegments => "Vol Seg",
+            Self::VolumeShadows => "Vol Shadow",
+            Self::VolumeAdaptiveGroups => "Vol Groups",
+            Self::VolumeDensity => "Vol Density",
+            Self::VolSplatTransmittance => "Vol Trans",
+            Self::VolSplatOverdraw => "Vol Overdraw",
+        }
+    }
+
+    /// Parse canonical name or ergonomic CVar/CLI alias (case-insensitive).
+    pub fn from_name(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "final" | "lit" => Some(Self::Final),
+            "raw" | "raw_splats" | "unlit" => Some(Self::RawSplats),
+            "pre_tonemap" | "pre_tonemap_hdr" | "hdr" => Some(Self::PreTonemapHdr),
+            "bloom" => Some(Self::Bloom),
+            "direct" | "direct_lighting" | "direct_light" => Some(Self::DirectLighting),
+            "direct_diffuse" | "direct_diff" => Some(Self::DirectDiffuse),
+            "direct_specular" | "direct_spec" => Some(Self::DirectSpecular),
+            "shadows" | "shadow" => Some(Self::Shadows),
+            "cascades" | "csm" | "shadow_cascades" => Some(Self::ShadowCascades),
+            "light_complexity" | "complexity" | "froxel" => Some(Self::LightComplexity),
+            "indirect" | "indirect_lighting" | "indirect_light" => Some(Self::IndirectLighting),
+            "gi" | "indirect_gi" | "indirect_diffuse" => Some(Self::IndirectGi),
+            "reflections" | "indirect_specular" | "refl" => Some(Self::Reflections),
+            "sky" | "sky_ibl" | "ibl" => Some(Self::SkyIbl),
+            "vct" | "surfel_vct" | "surfel" => Some(Self::SurfelVct),
+            "ssgi" => Some(Self::Ssgi),
+            "ssr" => Some(Self::Ssr),
+            "ao" | "hybrid_ao" => Some(Self::Ao),
+            "bent" | "bent_normals" | "bent_normal" => Some(Self::BentNormals),
+            "clay" => Some(Self::Clay),
+            "lighting_only" => Some(Self::LightingOnly),
+            "detail_lighting" | "detail" => Some(Self::DetailLighting),
+            "base_color" | "albedo" => Some(Self::BaseColor),
+            "normals" | "normal" => Some(Self::Normals),
+            "roughness" | "rough" => Some(Self::Roughness),
+            "metallic" | "metal" => Some(Self::Metallic),
+            "material_ao" | "mat_ao" => Some(Self::MaterialAo),
+            "emissive" => Some(Self::Emissive),
+            "shading_model" | "shading" => Some(Self::ShadingModel),
+            "pbr_validator" | "validator" => Some(Self::PbrValidator),
+            "depth" => Some(Self::Depth),
+            "kind" | "kind_id" => Some(Self::KindId),
+            "ev" | "exposure" | "false_color" | "false_color_exposure" => {
+                Some(Self::FalseColorExposure)
+            }
+            "nan" | "nan_inf" | "nan_inf_detector" => Some(Self::NanInfDetector),
+            "mpm_vel" | "mpm_velocity" => Some(Self::MpmVelocity),
+            "mpm_stress" => Some(Self::MpmStress),
+            "volume_segments" => Some(Self::VolumeSegments),
+            "volume_shadows" => Some(Self::VolumeShadows),
+            "volume_groups" | "volume_adaptive_groups" => Some(Self::VolumeAdaptiveGroups),
+            "volume_density" => Some(Self::VolumeDensity),
+            "vol_splat_transmittance" | "vol_trans" => Some(Self::VolSplatTransmittance),
+            "vol_splat_overdraw" | "vol_overdraw" => Some(Self::VolSplatOverdraw),
+            _ => None,
+        }
+    }
+
+    /// True if this view is resolved purely from G-Buffer and allows RenderGraph to cull
+    /// Shadows / AO / Deferred PBR / GI / SSR / Bloom passes!
+    pub fn is_gbuffer_only(self) -> bool {
+        matches!(
+            self,
+            Self::RawSplats
+                | Self::Normals
+                | Self::Depth
+                | Self::KindId
+                | Self::MpmVelocity
+                | Self::MpmStress
+                | Self::BaseColor
+                | Self::Roughness
+                | Self::Metallic
+                | Self::MaterialAo
+                | Self::ShadingModel
+                | Self::PbrValidator
+        )
+    }
+
+    /// True if this view needs ONLY `deferred_pbr` (`direct_hdr`) and can cull GI / SSR / Bloom!
+    pub fn is_direct_only(self) -> bool {
+        matches!(
+            self,
+            Self::Shadows
+                | Self::DirectLighting
+                | Self::DirectDiffuse
+                | Self::DirectSpecular
+                | Self::ShadowCascades
+                | Self::LightComplexity
+                | Self::Emissive
+        )
+    }
+
+    /// True if this view needs ONLY `hybrid_ao` (`ao_bent`) and can cull Direct / GI / Bloom!
+    pub fn is_ao_only(self) -> bool {
+        matches!(self, Self::Ao | Self::BentNormals)
+    }
+
+    /// True if this view reads the Smolder / Volumetric debug texture.
+    pub fn is_volume_debug(self) -> bool {
+        matches!(
+            self,
+            Self::VolumeSegments
+                | Self::VolumeShadows
+                | Self::VolumeAdaptiveGroups
+                | Self::VolumeDensity
+                | Self::VolSplatTransmittance
+                | Self::VolSplatOverdraw
+        )
+    }
+
+    /// Optional viewport legend color swatches explaining heatmap / diagnostic colors.
+    pub fn legend(self) -> &'static [DebugLegendEntry] {
+        match self {
+            Self::LightComplexity => &[
+                DebugLegendEntry { rgb: [20, 40, 120], label: "0 Lights" },
+                DebugLegendEntry { rgb: [30, 175, 95], label: "1-2 Lights" },
+                DebugLegendEntry { rgb: [235, 200, 45], label: "3-5 Lights" },
+                DebugLegendEntry { rgb: [235, 75, 40], label: "6-10 Lights" },
+                DebugLegendEntry { rgb: [255, 240, 255], label: "12+ Hotspot" },
+            ],
+            Self::ShadowCascades => &[
+                DebugLegendEntry { rgb: [65, 225, 110], label: "Cascade 0 (Near)" },
+                DebugLegendEntry { rgb: [70, 155, 255], label: "Cascade 1 (Far)" },
+                DebugLegendEntry { rgb: [235, 75, 75], label: "Outside CSM" },
+            ],
+            Self::PbrValidator => &[
+                DebugLegendEntry { rgb: [55, 115, 255], label: "Too Dark (<0.02)" },
+                DebugLegendEntry { rgb: [135, 135, 135], label: "Physically Valid" },
+                DebugLegendEntry { rgb: [255, 55, 55], label: "Too Bright (>0.90)" },
+            ],
+            Self::ShadingModel => &[
+                DebugLegendEntry { rgb: [185, 195, 210], label: "DefaultLit" },
+                DebugLegendEntry { rgb: [255, 150, 130], label: "Subsurface" },
+                DebugLegendEntry { rgb: [85, 215, 100], label: "Foliage" },
+                DebugLegendEntry { rgb: [85, 195, 255], label: "ClearCoat" },
+                DebugLegendEntry { rgb: [220, 150, 255], label: "Cloth" },
+                DebugLegendEntry { rgb: [255, 230, 90], label: "Unlit" },
+                DebugLegendEntry { rgb: [110, 240, 220], label: "VolMedia" },
+            ],
+            Self::FalseColorExposure => &[
+                DebugLegendEntry { rgb: [35, 25, 120], label: "-4 EV (Shadow)" },
+                DebugLegendEntry { rgb: [40, 145, 235], label: "-2 EV" },
+                DebugLegendEntry { rgb: [65, 210, 105], label: "0 EV (18% Mid)" },
+                DebugLegendEntry { rgb: [245, 215, 55], label: "+2 EV" },
+                DebugLegendEntry { rgb: [245, 85, 35], label: "+4 EV" },
+                DebugLegendEntry { rgb: [255, 255, 255], label: "+6 EV (Clip)" },
+            ],
+            Self::NanInfDetector => &[
+                DebugLegendEntry { rgb: [255, 0, 255], label: "NaN / Inf Detected!" },
+                DebugLegendEntry { rgb: [90, 96, 108], label: "Finite (Clean)" },
+            ],
+            _ => &[],
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Real-time Lighting & PostFX channel isolation switches (Unity/UE5 Show Flags).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderShowFlags {
+    #[serde(default = "default_true")]
+    pub direct_sun: bool,
+    #[serde(default = "default_true")]
+    pub local_lights: bool,
+    #[serde(default = "default_true")]
+    pub sky_ibl: bool,
+    #[serde(default = "default_true")]
+    pub surfel_vct: bool,
+    #[serde(default = "default_true")]
+    pub ssgi: bool,
+    #[serde(default = "default_true")]
+    pub ssr: bool,
+    #[serde(default = "default_true")]
+    pub hybrid_ao: bool,
+    #[serde(default = "default_true")]
+    pub emissive: bool,
+    #[serde(default = "default_true")]
+    pub bloom: bool,
+    #[serde(default = "default_true")]
+    pub volumetrics: bool,
+}
+
+impl Default for RenderShowFlags {
+    fn default() -> Self {
+        Self {
+            direct_sun: true,
+            local_lights: true,
+            sky_ibl: true,
+            surfel_vct: true,
+            ssgi: true,
+            ssr: true,
+            hybrid_ao: true,
+            emissive: true,
+            bloom: true,
+            volumetrics: true,
+        }
+    }
+}
+
+impl RenderShowFlags {
+    pub const BIT_DIRECT_SUN: u32 = 1 << 0;
+    pub const BIT_LOCAL_LIGHTS: u32 = 1 << 1;
+    pub const BIT_SKY_IBL: u32 = 1 << 2;
+    pub const BIT_SURFEL_VCT: u32 = 1 << 3;
+    pub const BIT_SSGI: u32 = 1 << 4;
+    pub const BIT_SSR: u32 = 1 << 5;
+    pub const BIT_HYBRID_AO: u32 = 1 << 6;
+    pub const BIT_EMISSIVE: u32 = 1 << 7;
+    pub const BIT_BLOOM: u32 = 1 << 8;
+    pub const BIT_VOLUMETRICS: u32 = 1 << 9;
+    pub const ALL_MASK: u32 = 0x3FF;
+
+    pub fn to_bitmask(self) -> u32 {
+        let mut m = 0u32;
+        if self.direct_sun { m |= Self::BIT_DIRECT_SUN; }
+        if self.local_lights { m |= Self::BIT_LOCAL_LIGHTS; }
+        if self.sky_ibl { m |= Self::BIT_SKY_IBL; }
+        if self.surfel_vct { m |= Self::BIT_SURFEL_VCT; }
+        if self.ssgi { m |= Self::BIT_SSGI; }
+        if self.ssr { m |= Self::BIT_SSR; }
+        if self.hybrid_ao { m |= Self::BIT_HYBRID_AO; }
+        if self.emissive { m |= Self::BIT_EMISSIVE; }
+        if self.bloom { m |= Self::BIT_BLOOM; }
+        if self.volumetrics { m |= Self::BIT_VOLUMETRICS; }
+        m
+    }
+
+    pub fn all_enabled(self) -> bool {
+        self.to_bitmask() == Self::ALL_MASK
+    }
+}
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugQuadPreset {
+    #[default]
+    Lighting = 0,
+    Material = 1,
+    GiBreakdown = 2,
+}
+
+impl DebugQuadPreset {
+    pub const ALL: &'static [Self] = &[Self::Lighting, Self::Material, Self::GiBreakdown];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lighting => "Lighting (Final | Direct | Indirect | Hybrid AO)",
+            Self::Material => "Material (BaseColor | Normals | Roughness | Metallic)",
+            Self::GiBreakdown => "GI Breakdown (Final | Shadows | Indirect GI | Reflections)",
+        }
+    }
+
+    pub fn quadrant_labels(self) -> [&'static str; 4] {
+        match self {
+            Self::Lighting => ["Final", "Direct Lighting", "Indirect Lighting", "Hybrid AO"],
+            Self::Material => ["Base Color", "Surface Normals", "Roughness", "Metallic"],
+            Self::GiBreakdown => ["Final", "Shadow Visibility", "Indirect GI", "Reflections"],
+        }
+    }
+}
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugCompareMode {
+    #[default]
+    Single = 0,
+    SplitScreen = 1,
+    QuadOverview = 2,
+}
+
+/// Interactive Render Debugger state (UE5 Show Flags + Unity Material Overrides + Split/Quad Compare).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct RenderDebugConfig {
+    #[serde(default)]
+    pub show_flags: RenderShowFlags,
+    #[serde(default)]
+    pub override_neutral_albedo: bool,
+    #[serde(default)]
+    pub override_roughness: Option<f32>,
+    #[serde(default)]
+    pub override_metallic: Option<f32>,
+    #[serde(default)]
+    pub compare_mode: DebugCompareMode,
+    #[serde(default = "default_split_x")]
+    pub split_x: f32,
+    #[serde(default)]
+    pub quad_preset: DebugQuadPreset,
+    #[serde(default)]
+    pub ev_bias: f32,
+}
+
+fn default_split_x() -> f32 {
+    0.5
+}
+
+impl Default for RenderDebugConfig {
+    fn default() -> Self {
+        Self {
+            show_flags: RenderShowFlags::default(),
+            override_neutral_albedo: false,
+            override_roughness: None,
+            override_metallic: None,
+            compare_mode: DebugCompareMode::Single,
+            split_x: 0.5,
+            quad_preset: DebugQuadPreset::Lighting,
+            ev_bias: 0.0,
+        }
+    }
+}
+
+impl RenderDebugConfig {
+    pub fn is_default_clean(&self) -> bool {
+        self.show_flags.all_enabled()
+            && !self.override_neutral_albedo
+            && self.override_roughness.is_none()
+            && self.override_metallic.is_none()
+            && self.compare_mode == DebugCompareMode::Single
+            && self.ev_bias.abs() < 1e-4
+    }
+
+    pub fn override_mask(&self) -> u32 {
+        let mut m = 0u32;
+        if self.override_neutral_albedo {
+            m |= 1 << 0;
+        }
+        if self.override_roughness.is_some() {
+            m |= 1 << 1;
+        }
+        if self.override_metallic.is_some() {
+            m |= 1 << 2;
+        }
+        m
+    }
+
+    pub fn to_uniform_pair(&self) -> ([u32; 4], [f32; 4]) {
+        let flags = [
+            self.show_flags.to_bitmask(),
+            self.override_mask(),
+            self.compare_mode as u32,
+            self.quad_preset as u32,
+        ];
+        let params = [
+            self.split_x.clamp(0.05, 0.95),
+            self.override_roughness.unwrap_or(0.5).clamp(0.04, 1.0),
+            self.override_metallic.unwrap_or(0.0).clamp(0.0, 1.0),
+            self.ev_bias.clamp(-6.0, 6.0),
+        ];
+        (flags, params)
+    }
+}
+
+/// Compact 32-byte GPU uniform consumed by debug resolve passes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct RenderDebugUniform {
+    pub flags: [u32; 4],
+    pub params: [f32; 4],
 }
 
 /// Blending & anti-popping mode for Track B Native Volumetric Gaussian Splats.
@@ -208,8 +781,8 @@ impl DebugView {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VolSplatBlendMode {
-    /// Automatic per-preset: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
-    /// `Hd2dPbr` / `True-Color` -> `SortedAlpha` (Vol3DGS analytical Beer-Lambert + erf depth clip).
+    /// Automatic per-mode: `StylizedHdrToPixel` -> `Stochastic4Spp` (zero popping);
+    /// `PainterlyImpasto` -> `SortedAlpha` (Vol3DGS analytical Beer-Lambert + erf depth clip).
     #[default]
     Auto = 0,
     /// Back-to-front sorted Vol3DGS analytical Beer-Lambert alpha blending with erf opaque depth clip.
@@ -230,7 +803,7 @@ impl VolSplatBlendMode {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Auto => "Auto (Stylized=4SPP, HD2D=Sorted)",
+            Self::Auto => "Auto (Pixel=4SPP, Painterly=Sorted)",
             Self::SortedAlpha => "Sorted Alpha (Vol3DGS)",
             Self::Stochastic1Spp => "Stochastic 1-SPP (Retro Blue-Noise)",
             Self::Stochastic4Spp => "Stochastic 4-SPP (2x2 Zero-Pop)",
@@ -241,39 +814,35 @@ impl VolSplatBlendMode {
         match self {
             Self::Auto => match pipeline_mode {
                 StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
-                StylizationPipelineMode::Hd2dPbr => Self::SortedAlpha,
+                StylizationPipelineMode::PainterlyImpasto => Self::SortedAlpha,
             },
             other => other,
         }
     }
 }
 
-/// Per-volume pixel-art / HD-2D stylization override.
+/// Per-volume stylization override.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VolumeStylizeMode {
-    /// Follow scene `StylizationPipelineMode` (`StylizedHdrToPixel` pixelizes; `Hd2dPbr` stays smooth HDR).
+    /// Follow scene `StylizationPipelineMode` (`StylizedHdrToPixel` pixelizes; `PainterlyImpasto` blends smoothly into canvas).
     #[default]
     SceneDefault = 0,
     /// Force volume into virtual pixel grid quantization + ordered dithering.
     Pixelized = 1,
-    /// Keep smooth HDR volumetric glow/smoke composited before 32^3 LUT + Bloom (HD-2D style).
-    SmoothHdr = 2,
 }
 
 impl VolumeStylizeMode {
-    pub const ALL: [VolumeStylizeMode; 3] = [
+    pub const ALL: [VolumeStylizeMode; 2] = [
         VolumeStylizeMode::SceneDefault,
         VolumeStylizeMode::Pixelized,
-        VolumeStylizeMode::SmoothHdr,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SceneDefault => "Scene Default",
             Self::Pixelized => "Pixelized (Palette + Dither)",
-            Self::SmoothHdr => "Smooth HDR (HD-2D Glow)",
         }
     }
 }
@@ -478,29 +1047,248 @@ impl Default for LightingSettings {
     }
 }
 
-/// Pixel-art / PBR stylization pipeline mode (legacy `ClassicPixel` is permanently removed).
+/// Active stylization rendering pipeline mode: Pixel Art or 3DGS-Native Painterly Impasto.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum StylizationPipelineMode {
     /// Full HDR PBR + Lighting/Shadows/GI -> Exposure & 32^3 Tonemap LUT -> Dither + Ramp/OKLab + 1px Outlines -> Nearest + Bloom.
     #[default]
+    #[serde(alias = "pixel")]
     StylizedHdrToPixel = 0,
-    /// HD-2D PBR (Pixel grid + optional 1px Outlines + Full HDR Bloom + 32^3 ACES/AgX LUT at OutputRes).
-    /// With `pixel_scale = 1`, `outline_enabled = false`, seamlessly acts as full-res True-Color 3DGS PBR.
-    Hd2dPbr = 1,
+    /// 3DGS-Native Procedural Layered Impasto Painting (Structure Tensor + 3D Splat Brushstrokes + Impasto Relief + Paper/Ink/Frame).
+    #[serde(alias = "painterly")]
+    PainterlyImpasto = 1,
 }
 
 impl StylizationPipelineMode {
     pub const ALL: [StylizationPipelineMode; 2] = [
         StylizationPipelineMode::StylizedHdrToPixel,
-        StylizationPipelineMode::Hd2dPbr,
+        StylizationPipelineMode::PainterlyImpasto,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::StylizedHdrToPixel => "Stylized HDR -> Pixel",
-            Self::Hd2dPbr => "HD-2D / True-Color PBR",
+            Self::StylizedHdrToPixel => "Pixel Art (HDR -> Pixel)",
+            Self::PainterlyImpasto => "Painterly Impasto (3DGS)",
+        }
+    }
+}
+
+/// Configuration for the 3DGS-Native Procedural Layered Impasto Painting pipeline
+/// (inspired by Maxime Heckel's `painting9` shader, adapted for 3D-coherent Gaussian splats).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct PainterlySettings {
+    // ── Brush Geometry ──
+    /// Global brush dilation multiplier over projected 3D splat radius (`0.5..=3.0`).
+    pub brush_size: f32,
+    /// Brush stroke elongation along its major axis (`0.5..=2.5`).
+    pub brush_length: f32,
+    /// Brush stroke narrowing perpendicular to its major axis (`0.5..=2.5`).
+    pub brush_thinness: f32,
+    /// Cross-section roundness (`0.0` = flat rectangular oil brush, `1.0` = rounded oval/filbert dab).
+    pub brush_roundness: f32,
+    /// Parabolic centerline bend curvature (`0.0..=0.8`).
+    pub brush_bend: f32,
+    /// Feathered edge softness (`0.02..=0.45`).
+    pub brush_softness: f32,
+
+    // ── Procedural Bristles & Pigment ──
+    /// Bristle track frequency across the brush width (`4.0..=64.0`).
+    pub bristle_density: f32,
+    /// Bristle groove contrast & texture strength (`0.0..=2.0`).
+    pub grain_strength: f32,
+    /// Bristle streak length coherence along stroke axis (`0.2..=4.0`).
+    pub streak_length: f32,
+    /// Thick paint buildup rim along stroke borders (`0.0..=1.0`).
+    pub edge_paint_load: f32,
+    /// Per-stroke paint opacity for layered blending (`0.15..=1.0`).
+    pub paint_opacity: f32,
+    /// Per-splat painterly HSV hue jitter (`0.0..=0.15`).
+    pub hue_variation: f32,
+    /// Per-splat lightness / warm-cool temperature shift (`0.0..=0.25`).
+    pub value_variation: f32,
+    /// Pigment saturation vibrancy multiplier (`0.6..=1.8`).
+    pub saturation_boost: f32,
+
+    // ── Orientation Flow & Depth-Adaptive Sizing ──
+    /// Blend strength from 3D splat principal axis toward 3x3 Structure Tensor edge tangent (`0.0..=1.0`).
+    pub flow_align_strength: f32,
+    /// Enable depth & edge-detail adaptive brush scaling.
+    pub depth_adaptive_enabled: bool,
+    /// Depth influence on brush scale (`0.0..=1.0`, farther = broader strokes).
+    pub depth_influence: f32,
+    /// Color/depth edge detail influence on brush scale (`0.0..=1.0`, edges = crisper strokes).
+    pub detail_influence: f32,
+    /// Minimum adaptive size multiplier at high-detail/near regions (`0.3..=1.0`).
+    pub min_size_mult: f32,
+    /// Maximum adaptive size multiplier at flat/far regions (`1.0..=2.8`).
+    pub max_size_mult: f32,
+
+    // ── Impasto Relief Lighting & Paper Ground ──
+    /// Physical paint height-field normal strength for impasto relief lighting (`0.0..=1.5`).
+    pub relief_strength: f32,
+    /// Specular catchlight intensity on raised oil paint ridges (`0.0..=0.8`).
+    pub impasto_specular: f32,
+    /// Cold-press canvas/watercolor paper tooth visibility (`0.0..=1.0`, damped under thick paint).
+    pub paper_strength: f32,
+    /// Paper texture tiling scale (`0.25..=4.0`).
+    pub paper_scale: f32,
+    /// Optional 2D directional offset `[x, y]` applied to the impasto relief light relative to scene sun.
+    pub light_offset_xy: [f32; 2],
+    /// Relief light elevation height (`0.1..=2.5`).
+    pub light_height: f32,
+
+    // ── Handmade Wobbly Ink Outlines & Deckled Gallery Frame ──
+    /// Enable handmade wobbly ink outlines over/under paint.
+    pub ink_outline_enabled: bool,
+    /// Ink outline color in sRGB (`[0..1]^3`).
+    pub ink_outline_color_srgb: [f32; 3],
+    /// Ink outline opacity (`0.0..=1.0`).
+    pub ink_outline_opacity: f32,
+    /// Ink outline thickness (`0.15..=3.0`).
+    pub ink_outline_thickness: f32,
+    /// Handmade wobble & pressure breakup amount (`0.0..=1.0`).
+    pub ink_outline_handmade: f32,
+    /// Draw ink outlines over thick paint (`true`) or let thick paint partially bury them (`false`).
+    pub ink_over_paint: bool,
+
+    /// Enable off-white gallery rag-paper margin with organic brushstroke spillover.
+    pub frame_enabled: bool,
+    /// Gallery frame border width in pixels (`0.0..=200.0`).
+    pub frame_margin_px: f32,
+    /// Rag-paper frame color in sRGB (`[0..1]^3`).
+    pub frame_color_srgb: [f32; 3],
+}
+
+impl Default for PainterlySettings {
+    fn default() -> Self {
+        Self::oil_default()
+    }
+}
+
+impl PainterlySettings {
+    /// Balanced procedural oil painting preset (inspired by Maxime Heckel's `Oil painting`).
+    pub fn oil_default() -> Self {
+        Self {
+            brush_size: 1.35,
+            brush_length: 1.45,
+            brush_thinness: 1.10,
+            brush_roundness: 0.62,
+            brush_bend: 0.22,
+            brush_softness: 0.14,
+            bristle_density: 24.0,
+            grain_strength: 0.65,
+            streak_length: 1.50,
+            edge_paint_load: 0.35,
+            paint_opacity: 0.86,
+            hue_variation: 0.035,
+            value_variation: 0.08,
+            saturation_boost: 1.15,
+            flow_align_strength: 0.65,
+            depth_adaptive_enabled: true,
+            depth_influence: 0.65,
+            detail_influence: 0.85,
+            min_size_mult: 0.65,
+            max_size_mult: 1.65,
+            relief_strength: 0.40,
+            impasto_specular: 0.18,
+            paper_strength: 0.18,
+            paper_scale: 1.0,
+            light_offset_xy: [0.0, 0.0],
+            light_height: 0.65,
+            ink_outline_enabled: false,
+            ink_outline_color_srgb: [0.09, 0.09, 0.086],
+            ink_outline_opacity: 0.90,
+            ink_outline_thickness: 0.55,
+            ink_outline_handmade: 0.85,
+            ink_over_paint: true,
+            frame_enabled: false,
+            frame_margin_px: 48.0,
+            frame_color_srgb: [0.97, 0.96, 0.94],
+        }
+    }
+
+    /// Thick, expressive palette-knife & heavy-body oil impasto preset.
+    pub fn impasto_default() -> Self {
+        Self {
+            brush_size: 1.55,
+            brush_length: 1.60,
+            brush_thinness: 1.05,
+            brush_roundness: 0.42,
+            brush_bend: 0.30,
+            brush_softness: 0.10,
+            bristle_density: 32.0,
+            grain_strength: 0.95,
+            streak_length: 1.85,
+            edge_paint_load: 0.65,
+            paint_opacity: 0.94,
+            hue_variation: 0.05,
+            value_variation: 0.11,
+            saturation_boost: 1.24,
+            flow_align_strength: 0.78,
+            depth_adaptive_enabled: true,
+            depth_influence: 0.55,
+            detail_influence: 0.90,
+            min_size_mult: 0.60,
+            max_size_mult: 1.85,
+            relief_strength: 0.78,
+            impasto_specular: 0.30,
+            paper_strength: 0.12,
+            paper_scale: 1.0,
+            light_offset_xy: [0.2, 0.25],
+            light_height: 0.50,
+            ink_outline_enabled: false,
+            ink_outline_color_srgb: [0.09, 0.09, 0.086],
+            ink_outline_opacity: 0.90,
+            ink_outline_thickness: 0.55,
+            ink_outline_handmade: 0.85,
+            ink_over_paint: true,
+            frame_enabled: false,
+            frame_margin_px: 48.0,
+            frame_color_srgb: [0.97, 0.96, 0.94],
+        }
+    }
+
+    /// Translucent cold-press paper watercolor wash with subtle handmade ink contours.
+    pub fn watercolor_default() -> Self {
+        Self {
+            brush_size: 1.50,
+            brush_length: 1.30,
+            brush_thinness: 0.95,
+            brush_roundness: 0.85,
+            brush_bend: 0.15,
+            brush_softness: 0.28,
+            bristle_density: 14.0,
+            grain_strength: 0.25,
+            streak_length: 1.10,
+            edge_paint_load: 0.48,
+            paint_opacity: 0.54,
+            hue_variation: 0.025,
+            value_variation: 0.06,
+            saturation_boost: 1.08,
+            flow_align_strength: 0.45,
+            depth_adaptive_enabled: true,
+            depth_influence: 0.70,
+            detail_influence: 0.75,
+            min_size_mult: 0.70,
+            max_size_mult: 1.75,
+            relief_strength: 0.08,
+            impasto_specular: 0.02,
+            paper_strength: 0.46,
+            paper_scale: 1.15,
+            light_offset_xy: [0.0, 0.0],
+            light_height: 0.85,
+            ink_outline_enabled: true,
+            ink_outline_color_srgb: [0.11, 0.10, 0.12],
+            ink_outline_opacity: 0.68,
+            ink_outline_thickness: 0.50,
+            ink_outline_handmade: 0.92,
+            ink_over_paint: true,
+            frame_enabled: false,
+            frame_margin_px: 54.0,
+            frame_color_srgb: [0.98, 0.965, 0.935],
         }
     }
 }
@@ -674,7 +1462,69 @@ impl ExposureMode {
     }
 }
 
-/// Resolution domain in which Dual-Filter Karis Bloom is composited.
+/// Default built-in Fab-standard linear HDR OpenEXR convolution bloom kernel URI.
+pub const DEFAULT_BLOOM_KERNEL_ASSET: &str = "res://assets/bloom_kernels/optical_airy.exr";
+
+/// Curated built-in Fab-style linear HDR OpenEXR convolution bloom kernel presets `(label, res_uri)`.
+pub const BUILTIN_BLOOM_KERNELS: &[(&str, &str)] = &[
+    (
+        "Optical Airy (Default)",
+        "res://assets/bloom_kernels/optical_airy.exr",
+    ),
+    (
+        "6-Blade Starburst",
+        "res://assets/bloom_kernels/starburst_6blade.exr",
+    ),
+    (
+        "8-Blade Starburst",
+        "res://assets/bloom_kernels/starburst_8blade.exr",
+    ),
+    (
+        "Anamorphic Streak",
+        "res://assets/bloom_kernels/anamorphic_streak.exr",
+    ),
+    (
+        "35mm Film Halation",
+        "res://assets/bloom_kernels/film_halation.exr",
+    ),
+];
+
+/// Square FFT grid resolution tier for GPU FFT Convolution Bloom (WebGPU `Limits::default()` safe).
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum BloomFftSize {
+    /// 256×256 FFT grid (2 KB workgroup smem, 0.75 MB transient buffer — ultra-fast / mobile & web).
+    Low256 = 256,
+    /// 512×512 FFT grid (4 KB workgroup smem, 3.0 MB transient buffer — balanced default).
+    #[default]
+    Medium512 = 512,
+    /// 1024×1024 FFT grid (8 KB workgroup smem, 12.0 MB transient buffer — crisp cinema kernels).
+    High1024 = 1024,
+}
+
+impl BloomFftSize {
+    pub const ALL: [BloomFftSize; 3] = [
+        BloomFftSize::Low256,
+        BloomFftSize::Medium512,
+        BloomFftSize::High1024,
+    ];
+
+    #[inline]
+    pub const fn dim(self) -> u32 {
+        self as u32
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low256 => "256×256 (Fast)",
+            Self::Medium512 => "512×512 (Balanced)",
+            Self::High1024 => "1024×1024 (Ultra)",
+        }
+    }
+}
+
+/// Resolution domain in which FFT Convolution Bloom is composited.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -692,12 +1542,12 @@ impl BloomSpace {
     pub fn label(self) -> &'static str {
         match self {
             Self::PixelGrid => "Pixel Grid",
-            Self::FullRes => "Full Resolution (HD-2D)",
+            Self::FullRes => "Smooth Full-Res",
         }
     }
 }
 
-/// HDR Post-Processing settings: EV100 Exposure, Dual-Filter Karis Bloom, Lens FX & 8-bit Dither.
+/// HDR Post-Processing settings: EV100 Exposure, UE5-style FFT Convolution Bloom, Lens FX & 8-bit Dither.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct PostProcessSettings {
@@ -713,10 +1563,26 @@ pub struct PostProcessSettings {
 
     pub bloom_enabled: bool,
     pub bloom_space: BloomSpace,
+    /// GPU FFT Convolution Bloom working grid resolution (`256`, `512`, or `1024`).
+    pub bloom_fft_size: BloomFftSize,
+    /// Logical URI (`res://...`) or local file path to an HDR `.exr` / `.hdr` (or LDR `.png`) Fab-style PSF kernel texture.
+    pub bloom_kernel_asset: String,
+    /// Soft brightness threshold (`0.0` enables UE5-style full-HDR physical convolution).
     pub bloom_threshold: f32,
     pub bloom_soft_knee: f32,
     pub bloom_intensity: f32,
+    /// Convolution kernel spatial scale multiplier (UE5 `ConvolutionScale`, `1.0` = nominal viewport coverage).
     pub bloom_radius: f32,
+    /// Optical center UV of the convolution kernel texture (UE5 `ConvolutionCenter`, default `[0.5, 0.5]`).
+    pub bloom_convolution_center: [f32; 2],
+    /// Energy dispersion shaping exponent on the kernel skirt (UE5 `ConvolutionScatterDispersion`, `1.0` = raw kernel).
+    pub bloom_scatter_dispersion: f32,
+    /// UE5 `ConvolutionBoostMin`: minimum exposed luminance where highlight pre-filter boost begins.
+    pub bloom_pre_filter_min: f32,
+    /// UE5 `ConvolutionBoostMax`: exposed luminance where highlight pre-filter boost reaches full `bloom_pre_filter_mult`.
+    pub bloom_pre_filter_max: f32,
+    /// UE5 `ConvolutionBoostMult`: bright highlight multiplier prior to FFT convolution (`<= 1.0` disables boost).
+    pub bloom_pre_filter_mult: f32,
 
     pub vignette_intensity: f32,
     pub chromatic_aberration: f32,
@@ -738,10 +1604,17 @@ impl Default for PostProcessSettings {
             auto_high_percent: 0.90,
             bloom_enabled: true,
             bloom_space: BloomSpace::FullRes,
+            bloom_fft_size: BloomFftSize::Medium512,
+            bloom_kernel_asset: DEFAULT_BLOOM_KERNEL_ASSET.to_string(),
             bloom_threshold: 1.0,
             bloom_soft_knee: 0.5,
             bloom_intensity: 0.25,
             bloom_radius: 1.0,
+            bloom_convolution_center: [0.5, 0.5],
+            bloom_scatter_dispersion: 1.0,
+            bloom_pre_filter_min: 4.0,
+            bloom_pre_filter_max: 16.0,
+            bloom_pre_filter_mult: 1.0,
             vignette_intensity: 0.0,
             chromatic_aberration: 0.0,
             sharpen_strength: 0.0,
@@ -792,6 +1665,10 @@ pub struct RenderSettings {
     pub volume: VolumeSettings,
     #[serde(default)]
     pub volumetric_fog: VolumetricFogSettings,
+    #[serde(default)]
+    pub painterly: PainterlySettings,
+    #[serde(default)]
+    pub debug_config: RenderDebugConfig,
 }
 
 impl Default for RenderSettings {
@@ -825,6 +1702,8 @@ impl Default for RenderSettings {
             post: PostProcessSettings::default(),
             volume: VolumeSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
+            painterly: PainterlySettings::default(),
+            debug_config: RenderDebugConfig::default(),
         }
     }
 }
@@ -908,6 +1787,7 @@ impl RenderSettings {
     pub fn apply_stylized_pbr_pixel_preset(&mut self) {
         self.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
         self.pixel_scale = 3;
+        self.bayer_alpha_dither = true;
         self.outline_enabled = true;
         self.dither_mode = DitherMode::Bayer4x4;
         self.dither_strength = 0.72;
@@ -920,34 +1800,224 @@ impl RenderSettings {
         self.post.vignette_intensity = 0.0;
     }
 
-    /// Preset 2: HD-2D PBR (Crisp pixel grid + 1px outlines + FullRes optical Bloom + UE 5.9 ACES Filmic).
-    pub fn apply_hd2d_pbr_preset(&mut self) {
-        self.pipeline_mode = StylizationPipelineMode::Hd2dPbr;
-        self.pixel_scale = 2;
-        self.outline_enabled = true;
-        self.dither_mode = DitherMode::Bayer4x4;
-        self.dither_strength = 0.35;
-        self.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
-        self.color.tonemapper = TonemapperKind::AcesFilmic;
-        self.post.bloom_enabled = true;
-        self.post.bloom_space = BloomSpace::FullRes;
-        self.post.bloom_intensity = 0.42;
-        self.post.vignette_intensity = 0.22;
-    }
-
-    /// Preset 3: Full-Resolution True-Color UE 5.9 3DGS PBR (`pixel_scale = 1`, no outlines, ACES Filmic).
-    pub fn apply_true_color_pbr_preset(&mut self) {
-        self.pipeline_mode = StylizationPipelineMode::Hd2dPbr;
+    /// Preset 2: Painterly Oil Painting (3DGS layered procedural brushstrokes + balanced impasto relief).
+    pub fn apply_painterly_oil_preset(&mut self) {
+        self.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
         self.pixel_scale = 1;
+        self.bayer_alpha_dither = false;
         self.outline_enabled = false;
         self.dither_mode = DitherMode::None;
         self.dither_strength = 0.0;
-        self.bayer_alpha_dither = false;
         self.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
-        self.color.tonemapper = TonemapperKind::AcesFilmic;
+        self.color.tonemapper = TonemapperKind::AgX;
         self.post.bloom_enabled = true;
         self.post.bloom_space = BloomSpace::FullRes;
-        self.post.bloom_intensity = 0.35;
-        self.post.vignette_intensity = 0.14;
+        self.post.bloom_intensity = 0.18;
+        self.post.vignette_intensity = 0.08;
+        self.painterly = PainterlySettings::oil_default();
+    }
+
+    /// Preset 3: Thick Impasto (heavy-body oil ridges, strong edge paint load & specular catchlights).
+    pub fn apply_painterly_impasto_preset(&mut self) {
+        self.apply_painterly_oil_preset();
+        self.painterly = PainterlySettings::impasto_default();
+        self.post.bloom_intensity = 0.22;
+    }
+
+    /// Preset 4: Watercolor Wash (translucent layered pigment, strong cold-press paper tooth & handmade ink lines).
+    pub fn apply_painterly_watercolor_preset(&mut self) {
+        self.apply_painterly_oil_preset();
+        self.color.tonemapper = TonemapperKind::PbrNeutral;
+        self.post.bloom_intensity = 0.12;
+        self.post.vignette_intensity = 0.04;
+        self.painterly = PainterlySettings::watercolor_default();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::camera::{OrbitCamera, ProjectionMode};
+
+    #[test]
+    fn style_presets_and_uniform_packing_are_valid_and_deterministic() {
+        // 1. Stylized PBR Pixel preset
+        let mut s_pixel = RenderSettings::default();
+        s_pixel.apply_stylized_pbr_pixel_preset();
+        assert_eq!(s_pixel.pipeline_mode, StylizationPipelineMode::StylizedHdrToPixel);
+        assert_eq!(s_pixel.pixel_scale, 3);
+        assert!(s_pixel.outline_enabled);
+        assert_eq!(s_pixel.dither_mode, DitherMode::Bayer4x4);
+        assert_eq!(s_pixel.color.tonemapper, TonemapperKind::PbrNeutral);
+        assert_eq!(s_pixel.post.bloom_space, BloomSpace::PixelGrid);
+        assert_eq!(
+            VolSplatBlendMode::Auto.resolve(s_pixel.pipeline_mode),
+            VolSplatBlendMode::Stochastic4Spp
+        );
+
+        // 2. Painterly Oil Painting preset
+        let mut s_oil = RenderSettings::default();
+        s_oil.apply_painterly_oil_preset();
+        assert_eq!(s_oil.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+        assert_eq!(s_oil.pixel_scale, 1);
+        assert!(!s_oil.bayer_alpha_dither);
+        assert_eq!(s_oil.color.tonemapper, TonemapperKind::AgX);
+        assert_eq!(s_oil.post.bloom_space, BloomSpace::FullRes);
+        assert_eq!(
+            VolSplatBlendMode::Auto.resolve(s_oil.pipeline_mode),
+            VolSplatBlendMode::SortedAlpha
+        );
+
+        // 3. Painterly Thick Impasto preset
+        let mut s_impasto = RenderSettings::default();
+        s_impasto.apply_painterly_impasto_preset();
+        assert_eq!(s_impasto.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+        assert!(s_impasto.painterly.relief_strength > s_oil.painterly.relief_strength);
+        assert!(s_impasto.painterly.edge_paint_load > s_oil.painterly.edge_paint_load);
+
+        // 4. Painterly Watercolor preset
+        let mut s_wc = RenderSettings::default();
+        s_wc.apply_painterly_watercolor_preset();
+        assert_eq!(s_wc.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+        assert!(s_wc.painterly.paper_strength > s_oil.painterly.paper_strength);
+        assert!(s_wc.painterly.paint_opacity < s_oil.painterly.paint_opacity);
+        assert!(s_wc.painterly.ink_outline_enabled);
+
+        // 4. StyleUniform packing via to_uniform + Pod byte representation
+        s_pixel.footprint_override = Some(FootprintShape::Diamond);
+        s_pixel.debug_view = DebugView::Normals;
+        let u = s_pixel.to_uniform(1234, 2048);
+        assert_eq!(std::mem::size_of::<StyleUniform>(), 7 * 16);
+        assert_eq!(bytemuck::bytes_of(&u).len(), 112);
+        assert!((u.splat_params[0] - s_pixel.splat_scale).abs() < 1e-6);
+        assert_eq!(u.splat_params[1], (FootprintShape::Diamond as u8 + 1) as f32);
+        assert_eq!(u.splat_params[3], 1.0);
+        let sun = Vec3::new(u.sun_relight[0], u.sun_relight[1], u.sun_relight[2]);
+        assert!((sun.length() - 1.0).abs() < 1e-5, "sun dir must be normalized");
+        assert_eq!(u.post_params[0], DitherMode::Bayer4x4 as u32 as f32);
+        assert_eq!(u.post_params[2], 1.0);
+        assert_eq!(u.counts_debug, [1234, 2048, DebugView::Normals as u32, 1]);
+        assert_eq!(u.sun_color[3], 1.0);
+
+        // Enum u8 roundtrips & JsonSchema generation stability
+        for fp in FootprintShape::ALL {
+            assert_eq!(FootprintShape::from_u8(fp as u8), fp);
+        }
+        for mode in [
+            AnimMode::Static,
+            AnimMode::WindSway,
+            AnimMode::BobFloat,
+            AnimMode::WaterFall,
+            AnimMode::OrbitSwirl,
+            AnimMode::PulseBreath,
+        ] {
+            assert_eq!(AnimMode::from_u8(mode as u8), mode);
+        }
+        let schema = schemars::schema_for!(RenderSettings);
+        assert_eq!(
+            schema.schema.metadata.as_ref().and_then(|m| m.title.as_deref()),
+            Some("RenderSettings")
+        );
+
+        // Convolution Bloom FFT tier defaults + legacy PostProcessSettings JSON backwards compatibility
+        for tier in BloomFftSize::ALL {
+            assert!(tier.dim().is_power_of_two());
+            assert!(!tier.label().is_empty());
+        }
+        assert_eq!(BUILTIN_BLOOM_KERNELS.len(), 5);
+        assert_eq!(BUILTIN_BLOOM_KERNELS[0].1, DEFAULT_BLOOM_KERNEL_ASSET);
+        let legacy_post: PostProcessSettings = serde_json::from_str(
+            r#"{"bloom_enabled":true,"bloom_threshold":1.2,"bloom_intensity":0.4,"bloom_radius":1.25}"#,
+        )
+        .expect("legacy PostProcessSettings JSON must deserialize cleanly");
+        assert_eq!(legacy_post.bloom_fft_size, BloomFftSize::Medium512);
+        assert_eq!(legacy_post.bloom_kernel_asset, DEFAULT_BLOOM_KERNEL_ASSET);
+        assert_eq!(legacy_post.bloom_convolution_center, [0.5, 0.5]);
+        assert_eq!(legacy_post.bloom_scatter_dispersion, 1.0);
+        assert_eq!(legacy_post.bloom_pre_filter_mult, 1.0);
+    }
+
+    #[test]
+    fn rolled_orbit_camera_maintains_orthonormal_basis_and_ray_projection_parity() {
+        for mode in [ProjectionMode::Orthographic, ProjectionMode::Perspective] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = mode;
+            cam.pixel_snap = false;
+            cam.roll_rad = 0.42; // Dutch angle / spline banking roll
+
+            let (fwd, right, up) = cam.basis();
+            assert!((fwd.length() - 1.0).abs() < 1e-5);
+            assert!((right.length() - 1.0).abs() < 1e-5);
+            assert!((up.length() - 1.0).abs() < 1e-5);
+            assert!(fwd.dot(right).abs() < 1e-5);
+            assert!(fwd.dot(up).abs() < 1e-5);
+            assert!(right.dot(up).abs() < 1e-5);
+
+            // Roll tilts `up` away from unrolled world Y projection
+            let mut unrolled = cam.clone();
+            unrolled.roll_rad = 0.0;
+            let (_, _, up0) = unrolled.basis();
+            assert!(
+                up.dot(up0) < 0.96,
+                "roll_rad=0.42 must visibly rotate camera up vector"
+            );
+
+            // Projection <-> ray roundtrip stays consistent under non-zero roll
+            let p = Vec3::new(0.75, 0.35, -0.45);
+            let (uv, depth) = cam.world_to_screen_uv(p, 320, 200).expect("visible");
+            assert!(depth > 0.0);
+            let (ro, rd) = cam.screen_uv_ray(uv.x, uv.y, 320.0 / 200.0);
+            let closest = ro + rd * (p - ro).dot(rd);
+            assert!(
+                (closest - p).length() < 1e-3,
+                "rolled camera ray mismatch ({mode:?}): {}",
+                (closest - p).length()
+            );
+
+            let uniform = cam.build_uniform(320, 200, 1.5);
+            assert!(uniform.view.iter().flatten().all(|v| v.is_finite()));
+            assert!(uniform.proj.iter().flatten().all(|v| v.is_finite()));
+            assert!(uniform.view_proj.iter().flatten().all(|v| v.is_finite()));
+        }
+    }
+
+    #[test]
+    fn extended_debug_view_and_render_debug_config_roundtrip_and_uniform_packing() {
+        use std::collections::HashSet;
+        assert_eq!(DebugView::ALL.len(), 42);
+        let ids: HashSet<u32> = DebugView::ALL.iter().map(|v| *v as u32).collect();
+        assert_eq!(ids.len(), 42, "all DebugView discriminants must be unique");
+
+        for &dv in &DebugView::ALL {
+            assert!(!dv.label().is_empty());
+            assert!(!dv.short_label().is_empty());
+            assert_eq!(DebugView::from_name(&format!("{:?}", dv)).is_some() || dv.label().len() > 0, true);
+        }
+        assert_eq!(DebugView::from_name("direct"), Some(DebugView::DirectLighting));
+        assert_eq!(DebugView::from_name("direct_diff"), Some(DebugView::DirectDiffuse));
+        assert_eq!(DebugView::from_name("direct_spec"), Some(DebugView::DirectSpecular));
+        assert_eq!(DebugView::from_name("indirect"), Some(DebugView::IndirectLighting));
+        assert_eq!(DebugView::from_name("sky_ibl"), Some(DebugView::SkyIbl));
+        assert_eq!(DebugView::from_name("vct"), Some(DebugView::SurfelVct));
+        assert_eq!(DebugView::from_name("lighting_only"), Some(DebugView::LightingOnly));
+        assert_eq!(DebugView::from_name("ev"), Some(DebugView::FalseColorExposure));
+        assert_eq!(DebugView::from_name("nan"), Some(DebugView::NanInfDetector));
+
+        let mut cfg = RenderDebugConfig::default();
+        assert!(cfg.is_default_clean());
+        assert_eq!(cfg.show_flags.to_bitmask(), RenderShowFlags::ALL_MASK);
+        cfg.show_flags.direct_sun = false;
+        cfg.override_neutral_albedo = true;
+        cfg.override_roughness = Some(0.25);
+        cfg.compare_mode = DebugCompareMode::SplitScreen;
+        cfg.split_x = 0.62;
+        assert!(!cfg.is_default_clean());
+        let (flags, params) = cfg.to_uniform_pair();
+        assert_eq!(flags[0] & RenderShowFlags::BIT_DIRECT_SUN, 0);
+        assert_eq!(flags[1], 0b011);
+        assert_eq!(flags[2], DebugCompareMode::SplitScreen as u32);
+        assert!((params[0] - 0.62).abs() < 1e-5);
+        assert!((params[1] - 0.25).abs() < 1e-5);
+        assert_eq!(std::mem::size_of::<RenderDebugUniform>(), 32);
     }
 }

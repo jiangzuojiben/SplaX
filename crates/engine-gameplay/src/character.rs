@@ -1,6 +1,6 @@
 //! Kinematic Character Controller (ECS Component #27: `CharacterControllerComp`).
 //!
-//! Pure-Rust, mesh-free KCC designed for Ink Studio / CodeClaw 3D Pixel-Art games:
+//! Pure-Rust, mesh-free KCC designed for Ink Studio / SplaX 3D Pixel-Art games:
 //! - Vertical capsule (`foot_pos` at `local y = 0`) colliding uniformly against `TerrainComp`,
 //!   `ProceduralSdfComp` / `CsgGroupComp`, and `DestructibleVoxelComp` (dynamic bridge collapses!).
 //! - Collide-and-Slide (up to 4 iterations), automatic Step-Up (`step_height`), slope limiting
@@ -92,7 +92,7 @@ pub struct CharacterRuntimeState {
     pub ground_entity: Option<u64>,
     pub coyote_timer: f32,
     pub jump_buffer_timer: f32,
-    /// Optional 1-tick wish movement queued by Luau (`ctx:char_move`) or CLI (`claw char move`).
+    /// Optional 1-tick wish movement queued by Luau (`ctx:char_move`) or CLI (`splax char move`).
     pub scripted_wish_xz: [f32; 2],
     pub scripted_jump: bool,
     pub scripted_sprint: bool,

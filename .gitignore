@@ -1,5 +1,10 @@
-# Rust build artifacts
+# Rust build artifacts & staged export templates
 /target/
+/dist/
+
+# Generated Studio local layout & Luau LSP stubs
+/.splax/
+/.luaurc
 
 # OS & editor files
 .DS_Store

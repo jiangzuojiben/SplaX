@@ -20,7 +20,7 @@ impl RpcClient {
     ) -> Result<Self, (i32, &'static str, String)> {
         let timeout_ms = timeout_ms_opt
             .or_else(|| {
-                std::env::var("CODECLAW_IPC_TIMEOUT_MS")
+                std::env::var("SPLAX_IPC_TIMEOUT_MS")
                     .ok()
                     .and_then(|s| s.parse::<u64>().ok())
             })
@@ -42,7 +42,7 @@ impl RpcClient {
             return Err((
                 3,
                 "no_live_instance",
-                "No live CodeClaw Studio/Player instances found. Launch `claw-studio` or `claw-player` first, or omit --attach for offline mode.".to_string(),
+                "No live SplaX Studio/Player instances found. Launch `splax-studio` or `splax-player` first, or omit --attach for offline mode.".to_string(),
             ));
         }
 

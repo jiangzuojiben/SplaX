@@ -1,11 +1,11 @@
 //! Phase 3 Closed-Source SDK CLI Subcommands (Live & Offline Parity):
-//! - `claw script {check, test, run, types, reload, logs}`
-//! - `claw ui {inspect, click, set-text}`
-//! - `claw input {key-down, key-up, tap, mouse-move, click, action}`
-//! - `claw prefab {create, instantiate, inspect}`
-//! - `claw save {inspect, clear}`
-//! - `claw scene {new, load, save, presets}`
-//! - `claw rpc discover` (OpenRPC 1.3.2!)
+//! - `splax script {check, test, run, types, reload, logs}`
+//! - `splax ui {inspect, click, set-text}`
+//! - `splax input {key-down, key-up, tap, mouse-move, click, action}`
+//! - `splax prefab {create, instantiate, inspect}`
+//! - `splax save {inspect, clear}`
+//! - `splax scene {new, load, save, presets}`
+//! - `splax rpc discover` (OpenRPC 1.3.2!)
 
 use engine_ecs::components::EntityId;
 use engine_ecs::world::{EntityBlueprint, GameWorld};
@@ -16,7 +16,7 @@ use engine_vfs::ProjectContext;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
-/// `claw script types [--project <dir>]` — write `.codeclaw/types/codeclaw.d.luau` & `.luaurc`.
+/// `splax script types [--project <dir>]` — write `.splax/types/splax.d.luau` & `.luaurc`.
 pub fn run_script_types(project_opt: Option<&Path>) -> Result<serde_json::Value, String> {
     let ctx = ProjectContext::discover(project_opt)?;
     let root = ctx
@@ -24,10 +24,10 @@ pub fn run_script_types(project_opt: Option<&Path>) -> Result<serde_json::Value,
         .project_root()
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("."));
-    let types_dir = root.join(".codeclaw").join("types");
+    let types_dir = root.join(".splax").join("types");
     std::fs::create_dir_all(&types_dir)
         .map_err(|e| format!("Failed to create {}: {e}", types_dir.display()))?;
-    let d_luau_path = types_dir.join("codeclaw.d.luau");
+    let d_luau_path = types_dir.join("splax.d.luau");
     std::fs::write(&d_luau_path, generate_luau_type_stubs())
         .map_err(|e| format!("Failed to write {}: {e}", d_luau_path.display()))?;
     let luaurc_path = root.join(".luaurc");
@@ -40,7 +40,7 @@ pub fn run_script_types(project_opt: Option<&Path>) -> Result<serde_json::Value,
     }))
 }
 
-/// `claw script check [<path>] [--project <dir>]` — syntax-check one file or all `.luau` scripts in project.
+/// `splax script check [<path>] [--project <dir>]` — syntax-check one file or all `.luau` scripts in project.
 pub fn run_script_check_offline(
     path_opt: Option<&Path>,
     project_opt: Option<&Path>,
@@ -87,7 +87,7 @@ pub fn run_script_check_offline(
     }))
 }
 
-/// `claw script test [--project <dir>]` — run all `*_test.luau` scripts inside sandboxed headless `LuauRuntime`!
+/// `splax script test [--project <dir>]` — run all `*_test.luau` scripts inside sandboxed headless `LuauRuntime`!
 pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let ctx = ProjectContext::discover(project_opt)?;
@@ -161,7 +161,7 @@ pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json:
     }))
 }
 
-/// `claw save inspect` / `claw save clear` — manage sandboxed `user://` save slots.
+/// `splax save inspect` / `splax save clear` — manage sandboxed `user://` save slots.
 pub fn run_save_inspect(project_opt: Option<&Path>) -> Result<serde_json::Value, String> {
     let ctx = ProjectContext::discover(project_opt)?;
     let files = ctx.vfs.list_user("user://");
@@ -206,7 +206,7 @@ pub fn run_save_clear(
     }))
 }
 
-/// Offline `claw prefab inspect <path>`
+/// Offline `splax prefab inspect <path>`
 pub fn run_prefab_inspect(path: &Path) -> Result<serde_json::Value, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read prefab '{}': {e}", path.display()))?;
@@ -224,7 +224,7 @@ pub fn run_prefab_inspect(path: &Path) -> Result<serde_json::Value, String> {
     }))
 }
 
-/// Offline `claw ui inspect` / `click` / `set-text` on a SceneDoc file.
+/// Offline `splax ui inspect` / `click` / `set-text` on a SceneDoc file.
 pub fn run_ui_inspect_offline(
     world: &GameWorld,
     entity_opt: Option<u64>,
@@ -254,7 +254,7 @@ pub fn run_ui_set_text_offline(
     }))
 }
 
-/// Offline `claw scene new <out>`
+/// Offline `splax scene new <out>`
 pub fn run_scene_new_offline(name: &str, out: &Path) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let mut st = engine_command::bus::EngineState::new_default();

@@ -56,6 +56,12 @@ struct MpmUniform {
     terrain_dims_params: vec4<f32>,
     // x = water_level, y = has_water (1.0), z = flow_strength, w = pad
     terrain_water_flow: vec4<f32>,
+    // xyz = wind volume origin_min, w = wind voxel_size
+    wind_origin_voxel: vec4<f32>,
+    // xyz = wind grid_dims (f32), w = wind drag strength (<=0 disables)
+    wind_dims_drag: vec4<f32>,
+    // xyz = fallback global wind direction, w = fallback global wind speed
+    wind_global_dir_spd: vec4<f32>,
     fields: array<ForceFieldGpu, 8>,
     colliders: array<SdfColliderGpu, 16>,
 };
@@ -77,9 +83,11 @@ struct GridNodeAtomic {
 @group(0) @binding(6) var<storage, read_write> rot_norm: array<vec4<f32>>;   // 2 vec4 per particle
 @group(0) @binding(7) var<storage, read_write> grid_atomic: array<GridNodeAtomic>;
 @group(0) @binding(8) var<storage, read_write> grid_vel: array<vec4<f32>>;
-// Zero-storage-buffer terrain height+normal & flow textures (sampled texture slots 0..2 / 16)
+// Zero-storage-buffer terrain height+normal & flow textures + 3D Wind Field (sampled texture slots 0..3 / 16)
 @group(0) @binding(9) var terrain_height_tex: texture_2d<f32>;
 @group(0) @binding(10) var terrain_flow_tex: texture_2d<f32>;
+@group(0) @binding(11) var wind_vel_tex: texture_3d<f32>;
+@group(0) @binding(12) var wind_sampler: sampler;
 
 fn sample_tex_bilinear(tex: texture_2d<f32>, uv: vec2<f32>, dims: vec2<f32>) -> vec4<f32> {
     let max_c = max(dims - vec2<f32>(1.0), vec2<f32>(0.0));
@@ -412,6 +420,30 @@ fn cs_grid_update(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Gravity override zone
             accel += f.dir_strength.xyz * f.dir_strength.w;
         }
+    }
+
+    // Unified 3D Wind Field Aerodynamic Coupling (zero extra storage buffers!)
+    if (u.wind_dims_drag.w > 1e-4) {
+        let ext = u.wind_dims_drag.xyz * max(u.wind_origin_voxel.w, 0.1);
+        let uvw = (world_p - u.wind_origin_voxel.xyz) / max(ext, vec3<f32>(0.5));
+        let fallback_w = u.wind_global_dir_spd.xyz * u.wind_global_dir_spd.w;
+        var wind_v = fallback_w;
+        var wind_turb = 0.25;
+        if (uvw.x >= 0.0 && uvw.x <= 1.0 && uvw.y >= 0.0 && uvw.y <= 1.0 && uvw.z >= 0.0 && uvw.z <= 1.0) {
+            let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+            let blend = smoothstep(0.0, 0.15, edge);
+            let ws = textureSampleLevel(wind_vel_tex, wind_sampler, uvw, 0.0);
+            wind_v = mix(fallback_w, ws.xyz, blend);
+            wind_turb = ws.w * blend;
+        }
+        let flutter_phase = u.step_params.z * 9.5 + world_p.x * 3.1 + world_p.z * 2.7;
+        let flutter_vec = vec3<f32>(
+            sin(flutter_phase),
+            cos(flutter_phase * 0.8) * 0.4,
+            cos(flutter_phase * 1.15)
+        ) * (wind_turb * 0.45);
+        let rel_w = (wind_v + flutter_vec) - v;
+        accel += rel_w * u.wind_dims_drag.w;
     }
 
     v = (v + dt * accel) * damp;

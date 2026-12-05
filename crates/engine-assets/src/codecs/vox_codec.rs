@@ -16,7 +16,7 @@ const VOX_MAGIC: &[u8; 4] = b"VOX ";
 const MAX_VOX_MODEL_DIM: u32 = 256;
 const MAX_VOX_TOTAL_VOXELS: usize = 2_000_000;
 
-/// Single solid voxel parsed from a MagicaVoxel `.vox` file in CodeClaw Y-up integer coordinates.
+/// Single solid voxel parsed from a MagicaVoxel `.vox` file in SplaX Y-up integer coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub struct VoxCell {
     pub x: i32,
@@ -25,7 +25,7 @@ pub struct VoxCell {
     pub color_index: u8,
 }
 
-/// Parsed MagicaVoxel scene (all models flattened into CodeClaw Y-up coordinates with resolved palette).
+/// Parsed MagicaVoxel scene (all models flattened into SplaX Y-up coordinates with resolved palette).
 #[derive(Clone, Debug)]
 pub struct VoxScene {
     pub cells: Vec<VoxCell>,
@@ -186,7 +186,7 @@ pub fn parse_vox_bytes(bytes: &[u8]) -> Result<VoxScene, String> {
         }
     }
 
-    // Flatten into CodeClaw Y-up integer grid: MagicaVoxel (x, y_depth, z_up) -> CodeClaw (x, z_up, -y_depth)
+    // Flatten into SplaX Y-up integer grid: MagicaVoxel (x, y_depth, z_up) -> SplaX (x, z_up, -y_depth)
     let mut cell_map: BTreeMap<(i32, i32, i32), u8> = BTreeMap::new();
     for (mid, trans, rot) in placements {
         let Some(model) = models.get(mid) else {
@@ -222,7 +222,7 @@ pub fn parse_vox_bytes(bytes: &[u8]) -> Result<VoxScene, String> {
                 + rot[2][2] as i64 * local.z as i64
                 + trans.z as i64)
                 .clamp(-1_000_000, 1_000_000) as i32;
-            // Convert MagicaVoxel Z-up `(rx, ry, rz)` -> CodeClaw Y-up `(rx, rz, -ry)`
+            // Convert MagicaVoxel Z-up `(rx, ry, rz)` -> SplaX Y-up `(rx, rz, -ry)`
             cell_map.insert((rx, rz, -ry), ci);
             if cell_map.len() >= MAX_VOX_TOTAL_VOXELS {
                 break;
@@ -423,7 +423,7 @@ pub fn encode_voxel_volume_to_vox(vol: &VoxelVolume) -> Result<Vec<u8>, String> 
     }
 
     let mut vox_list: Vec<[u8; 4]> = Vec::new();
-    // Convert CodeClaw Y-up `(x, y, z)` -> MagicaVoxel Z-up `(x, dz-1-z, y)`
+    // Convert SplaX Y-up `(x, y, z)` -> MagicaVoxel Z-up `(x, dz-1-z, y)`
     for z in 0..dz {
         for y in 0..dy {
             for x in 0..dx {

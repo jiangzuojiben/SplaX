@@ -531,22 +531,32 @@ mod tests {
         let (c3, r3) = unpack_rgb_ramp(out[3].cov0_color[3]);
         let (c4, r4) = unpack_rgb_ramp(out[4].cov0_color[3]);
 
-        assert_eq!((r0, r1, r2, r3, r4), (2, 2, 2, 2, 2), "Palette ramp must be preserved");
-        assert!(c0[0] > 200 && c0[2] < 90, "Burn splat must glow warm orange-gold: {c0:?}");
+        // Affected elemental splats switch to ramp=0 (OKLab exact matching) so fire/ice/electric
+        // tints are not remapped through the underlying grass/stone 4-step ramp; untagged splat 4 stays ramp=2.
+        assert_eq!(
+            (r0, r1, r2, r3, r4),
+            (0, 0, 0, 0, 2),
+            "Active chemistry splats must override ramp to 0 while untagged splat preserves ramp 2"
+        );
+        assert!(c0[0] > 200 && c0[2] < 110, "Burn splat must glow warm orange-gold: {c0:?}");
         assert!(c1[0] < 60 && c1[1] < 60 && c1[2] < 60, "Char splat must darken to soot: {c1:?}");
         assert!(c2[2] > 210 && c2[1] > 210, "Frost splat must brighten to ice cyan-white: {c2:?}");
-        assert!(c3[2] > 180 && c3[1] > 190, "Charge splat must flash electric cyan: {c3:?}");
+        assert!(
+            c3[2] > 140 && c3[1] > 175 && c3[2] > c3[0] + 50,
+            "Charge splat must flash electric cyan: {c3:?}"
+        );
         assert_eq!(c4, [80, 160, 80], "Untagged splat must stay completely untouched");
 
-        // Deactivate & restore -> exact original base RGB!
+        // Deactivate & restore -> exact original base RGB & palette ramp!
         chem.deactivate_and_restore();
         let mut enc2 = gpu.device.create_command_encoder(&Default::default());
         chem.encode_pass(&gpu.device, &gpu.queue, &mut enc2, &pool, false);
         gpu.queue.submit(Some(enc2.finish()));
         let restored = read_live(&gpu.device, &gpu.queue, &pool);
         for i in 0..4 {
-            let (ci, _) = unpack_rgb_ramp(restored[i].cov0_color[3]);
+            let (ci, ri) = unpack_rgb_ramp(restored[i].cov0_color[3]);
             assert_eq!(ci, [80, 160, 80], "Deactivate must restore exact rest color on splat {i}");
+            assert_eq!(ri, 2, "Deactivate must restore exact rest palette ramp on splat {i}");
         }
     }
 }

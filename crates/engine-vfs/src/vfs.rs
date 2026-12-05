@@ -1,9 +1,158 @@
 use crate::manifest::{PROJECT_MANIFEST_FILENAME, ProjectManifest};
-use crate::pak::{ClawPakArchive, normalize_rel_path};
+use crate::pak::{SplaxPakArchive, normalize_rel_path};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
-/// Unified Virtual File System bridging Dev (`DirVfs`) and Shipping (`ClawPakVfs`) closed-source runtimes.
+/// Pluggable sandboxed persistence backend for `user://` data (OS filesystem on Desktop/Mobile,
+/// in-memory + browser localStorage/IndexedDB sync on WebAssembly).
+pub trait UserStorage: Send + Sync {
+    fn write_bytes(&self, rel: &str, data: &[u8]) -> Result<(), String>;
+    fn read_bytes(&self, rel: &str) -> Result<Vec<u8>, String>;
+    fn exists(&self, rel: &str) -> bool;
+    fn delete(&self, rel: &str) -> Result<bool, String>;
+    fn list(&self, rel_dir: &str) -> Vec<String>;
+}
+
+/// Native filesystem `UserStorage` rooted at a sandboxed per-game save directory.
+pub struct FsUserStorage {
+    root: PathBuf,
+}
+
+impl FsUserStorage {
+    pub fn new(root: PathBuf) -> Self {
+        Self { root }
+    }
+}
+
+impl UserStorage for FsUserStorage {
+    fn write_bytes(&self, rel: &str, data: &[u8]) -> Result<(), String> {
+        let target = self.root.join(rel);
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create user save dir: {e}"))?;
+        }
+        std::fs::write(&target, data).map_err(|e| format!("Failed to write user://{rel}: {e}"))
+    }
+
+    fn read_bytes(&self, rel: &str) -> Result<Vec<u8>, String> {
+        let target = self.root.join(rel);
+        std::fs::read(&target).map_err(|e| format!("Failed to read user://{rel}: {e}"))
+    }
+
+    fn exists(&self, rel: &str) -> bool {
+        self.root.join(rel).is_file()
+    }
+
+    fn delete(&self, rel: &str) -> Result<bool, String> {
+        let target = self.root.join(rel);
+        if target.is_file() {
+            std::fs::remove_file(&target)
+                .map_err(|e| format!("Failed to delete user://{rel}: {e}"))?;
+            Ok(true)
+        } else {
+            Ok(false)
+        }
+    }
+
+    fn list(&self, rel_dir: &str) -> Vec<String> {
+        let dir = if rel_dir.is_empty() {
+            self.root.clone()
+        } else {
+            self.root.join(rel_dir)
+        };
+        let mut out = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                if let Some(name) = ent.file_name().to_str() {
+                    if rel_dir.is_empty() {
+                        out.push(name.to_string());
+                    } else {
+                        out.push(format!("{rel_dir}/{name}"));
+                    }
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+}
+
+/// Thread-safe in-memory `UserStorage` (used on WebAssembly before/alongside browser storage flush and in tests).
+#[derive(Default)]
+pub struct MemoryUserStorage {
+    files: Mutex<BTreeMap<String, Vec<u8>>>,
+}
+
+impl MemoryUserStorage {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn snapshot_all(&self) -> BTreeMap<String, Vec<u8>> {
+        self.files.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn hydrate(&self, entries: BTreeMap<String, Vec<u8>>) {
+        if let Ok(mut g) = self.files.lock() {
+            *g = entries;
+        }
+    }
+}
+
+impl UserStorage for MemoryUserStorage {
+    fn write_bytes(&self, rel: &str, data: &[u8]) -> Result<(), String> {
+        self.files
+            .lock()
+            .map_err(|_| "MemoryUserStorage poisoned".to_string())?
+            .insert(rel.to_string(), data.to_vec());
+        Ok(())
+    }
+
+    fn read_bytes(&self, rel: &str) -> Result<Vec<u8>, String> {
+        self.files
+            .lock()
+            .map_err(|_| "MemoryUserStorage poisoned".to_string())?
+            .get(rel)
+            .cloned()
+            .ok_or_else(|| format!("user://{rel} not found"))
+    }
+
+    fn exists(&self, rel: &str) -> bool {
+        self.files
+            .lock()
+            .map(|g| g.contains_key(rel))
+            .unwrap_or(false)
+    }
+
+    fn delete(&self, rel: &str) -> Result<bool, String> {
+        Ok(self
+            .files
+            .lock()
+            .map_err(|_| "MemoryUserStorage poisoned".to_string())?
+            .remove(rel)
+            .is_some())
+    }
+
+    fn list(&self, rel_dir: &str) -> Vec<String> {
+        let prefix = if rel_dir.is_empty() {
+            String::new()
+        } else {
+            format!("{rel_dir}/")
+        };
+        self.files
+            .lock()
+            .map(|g| {
+                g.keys()
+                    .filter(|k| prefix.is_empty() || k.starts_with(&prefix))
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+/// Unified Virtual File System bridging Dev (`DirVfs`) and Shipping (`SplaxPakVfs`) closed-source runtimes.
 pub trait Vfs: Send + Sync {
     fn is_shipping(&self) -> bool;
     fn project_root(&self) -> Option<&Path>;
@@ -16,7 +165,7 @@ pub trait Vfs: Send + Sync {
     }
     fn exists_res(&self, uri: &str) -> bool;
     fn list_res_dir(&self, uri_dir: &str) -> Vec<String>;
-    /// Optional native filesystem path for Dev-mode tools (returns `None` when inside `.clawpak`).
+    /// Optional native filesystem path for Dev-mode tools (returns `None` when inside `.splaxpak`).
     fn resolve_native_path(&self, uri: &str) -> Option<PathBuf>;
 
     /// Sandboxed `user://` persistence API (never escapes `user_data_root`).
@@ -215,24 +364,42 @@ impl Vfs for DirVfs {
     }
 }
 
-/// Shipping read-only `.clawpak` VFS for closed-source `claw-player` game distribution.
-pub struct ClawPakVfs {
-    archive: ClawPakArchive,
+/// Shipping read-only `.splaxpak` VFS for closed-source `splax-player` / `splax-player-web` / mobile distribution.
+pub struct SplaxPakVfs {
+    archive: SplaxPakArchive,
     user_root: PathBuf,
+    user_storage: Arc<dyn UserStorage>,
 }
 
-impl ClawPakVfs {
+impl SplaxPakVfs {
     pub fn open(pak_path: &Path, user_root: PathBuf) -> Result<Self, String> {
-        let archive = ClawPakArchive::open_file(pak_path)?;
-        Ok(Self { archive, user_root })
+        let archive = SplaxPakArchive::open_file(pak_path)?;
+        Ok(Self::from_archive(archive, user_root))
     }
 
-    pub fn from_archive(archive: ClawPakArchive, user_root: PathBuf) -> Self {
-        Self { archive, user_root }
+    pub fn from_archive(archive: SplaxPakArchive, user_root: PathBuf) -> Self {
+        let user_storage: Arc<dyn UserStorage> = Arc::new(FsUserStorage::new(user_root.clone()));
+        Self {
+            archive,
+            user_root,
+            user_storage,
+        }
+    }
+
+    /// Construct a pure-memory `.splaxpak` VFS (ideal for WebGPU WASM & Mobile AssetManager).
+    pub fn from_archive_with_storage(
+        archive: SplaxPakArchive,
+        user_storage: Arc<dyn UserStorage>,
+    ) -> Self {
+        Self {
+            archive,
+            user_root: PathBuf::from("user://"),
+            user_storage,
+        }
     }
 }
 
-impl Vfs for ClawPakVfs {
+impl Vfs for SplaxPakVfs {
     fn is_shipping(&self) -> bool {
         true
     }
@@ -260,6 +427,43 @@ impl Vfs for ClawPakVfs {
     fn resolve_native_path(&self, _uri: &str) -> Option<PathBuf> {
         None
     }
+
+    fn write_user_bytes(&self, uri: &str, data: &[u8]) -> Result<(), String> {
+        let rel = normalize_rel_path(uri)?;
+        if rel.is_empty() {
+            return Err("user:// path cannot be empty".to_string());
+        }
+        self.user_storage.write_bytes(&rel, data)
+    }
+
+    fn read_user_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
+        let rel = normalize_rel_path(uri)?;
+        if rel.is_empty() {
+            return Err("user:// path cannot be empty".to_string());
+        }
+        self.user_storage.read_bytes(&rel)
+    }
+
+    fn exists_user(&self, uri: &str) -> bool {
+        normalize_rel_path(uri)
+            .ok()
+            .filter(|r| !r.is_empty())
+            .map(|rel| self.user_storage.exists(&rel))
+            .unwrap_or(false)
+    }
+
+    fn delete_user(&self, uri: &str) -> Result<bool, String> {
+        let rel = normalize_rel_path(uri)?;
+        if rel.is_empty() {
+            return Err("user:// path cannot be empty".to_string());
+        }
+        self.user_storage.delete(&rel)
+    }
+
+    fn list_user(&self, uri_dir: &str) -> Vec<String> {
+        let rel = normalize_rel_path(uri_dir).unwrap_or_default();
+        self.user_storage.list(&rel)
+    }
 }
 
 /// Active project context owning `ProjectManifest` + `Arc<dyn Vfs>`.
@@ -278,18 +482,18 @@ impl ProjectContext {
             .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '_' })
             .collect();
         let slug = if slug.is_empty() {
-            "CodeClawGame".to_string()
+            "SplaXGame".to_string()
         } else {
             slug
         };
         let base = std::env::var_os("LOCALAPPDATA")
             .or_else(|| std::env::var_os("XDG_DATA_HOME"))
             .map(PathBuf::from)
-            .unwrap_or_else(|| std::env::temp_dir().join("CodeClawData"));
-        base.join("CodeClawGames").join(slug)
+            .unwrap_or_else(|| std::env::temp_dir().join("SplaXData"));
+        base.join("SplaXGames").join(slug)
     }
 
-    /// Open a development game project directory containing `claw.project.ron`.
+    /// Open a development game project directory containing `splax.project.ron`.
     pub fn open_dir(project_dir: &Path) -> Result<Self, String> {
         let manifest_path = project_dir.join(PROJECT_MANIFEST_FILENAME);
         let manifest = if manifest_path.is_file() {
@@ -311,9 +515,9 @@ impl ProjectContext {
         })
     }
 
-    /// Open a packed shipping `.clawpak` archive (reads `res://claw.project.ron` inside archive in a single pass).
+    /// Open a packed shipping `.splaxpak` archive (reads `res://splax.project.ron` inside archive in a single pass).
     pub fn open_pak(pak_path: &Path) -> Result<Self, String> {
-        let archive = ClawPakArchive::open_file(pak_path)?;
+        let archive = SplaxPakArchive::open_file(pak_path)?;
         let manifest = if archive.exists(PROJECT_MANIFEST_FILENAME) {
             let bytes = archive.read_bytes(PROJECT_MANIFEST_FILENAME)?;
             let txt = String::from_utf8(bytes)
@@ -323,7 +527,7 @@ impl ProjectContext {
             ProjectManifest::default()
         };
         let user_dir = Self::default_user_data_dir(&manifest.name);
-        let vfs = Arc::new(ClawPakVfs::from_archive(archive, user_dir));
+        let vfs = Arc::new(SplaxPakVfs::from_archive(archive, user_dir));
         Ok(Self {
             manifest,
             vfs,
@@ -331,16 +535,39 @@ impl ProjectContext {
         })
     }
 
+    /// Open a `.splaxpak` directly from in-memory bytes (for WebAssembly `fetch("game.splaxpak")`
+    /// and Android/iOS bundled assets) with a pluggable `UserStorage` backend.
+    pub fn from_pak_bytes(
+        bytes: Vec<u8>,
+        user_storage: Arc<dyn UserStorage>,
+    ) -> Result<Self, String> {
+        let archive = SplaxPakArchive::from_bytes(bytes)?;
+        let manifest = if archive.exists(PROJECT_MANIFEST_FILENAME) {
+            let mbytes = archive.read_bytes(PROJECT_MANIFEST_FILENAME)?;
+            let txt = String::from_utf8(mbytes)
+                .map_err(|e| format!("Invalid UTF-8 in {PROJECT_MANIFEST_FILENAME}: {e}"))?;
+            ProjectManifest::from_str_auto(&txt, Path::new(PROJECT_MANIFEST_FILENAME))?
+        } else {
+            ProjectManifest::default()
+        };
+        let vfs = Arc::new(SplaxPakVfs::from_archive_with_storage(archive, user_storage));
+        Ok(Self {
+            manifest,
+            vfs,
+            pak_path: None,
+        })
+    }
+
     /// Discover project context using closed-source launch precedence:
-    /// 1. Explicit `.clawpak` or project directory or file inside a project directory
-    /// 2. Sibling `game.clawpak` next to executable
-    /// 3. Sibling `claw.project.ron` next to executable or in CWD
+    /// 1. Explicit `.splaxpak` or project directory or file inside a project directory
+    /// 2. Sibling `game.splaxpak` next to executable
+    /// 3. Sibling `splax.project.ron` next to executable or in CWD
     /// 4. Fallback `DirVfs` at CWD with default `ProjectManifest`.
     pub fn discover(explicit: Option<&Path>) -> Result<Self, String> {
         if let Some(p) = explicit {
             if p.extension()
                 .and_then(|s| s.to_str())
-                .map(|s| s.eq_ignore_ascii_case("clawpak"))
+                .map(|s| s.eq_ignore_ascii_case("splaxpak"))
                 .unwrap_or(false)
             {
                 return Self::open_pak(p);
@@ -356,7 +583,7 @@ impl ProjectContext {
                 let dir = p.parent().unwrap_or_else(|| Path::new("."));
                 return Self::open_dir(dir);
             }
-            // Walk up ancestors from a scene file to find nearest `claw.project.ron`
+            // Walk up ancestors from a scene file to find nearest `splax.project.ron`
             if let Some(root) = find_ancestor_project_root(p) {
                 return Self::open_dir(&root);
             }
@@ -368,8 +595,26 @@ impl ProjectContext {
         }
 
         if let Ok(exe) = std::env::current_exe() {
+            // Check for single-file embedded `.splaxpak` trailer first (`SPLXTRL1`)
+            if let Ok(Some(archive)) = SplaxPakArchive::open_from_exe_trailer(&exe) {
+                let manifest = if archive.exists(PROJECT_MANIFEST_FILENAME) {
+                    let bytes = archive.read_bytes(PROJECT_MANIFEST_FILENAME)?;
+                    let txt = String::from_utf8(bytes)
+                        .map_err(|e| format!("Invalid UTF-8 in {PROJECT_MANIFEST_FILENAME}: {e}"))?;
+                    ProjectManifest::from_str_auto(&txt, Path::new(PROJECT_MANIFEST_FILENAME))?
+                } else {
+                    ProjectManifest::default()
+                };
+                let user_dir = Self::default_user_data_dir(&manifest.name);
+                let vfs = Arc::new(SplaxPakVfs::from_archive(archive, user_dir));
+                return Ok(Self {
+                    manifest,
+                    vfs,
+                    pak_path: Some(exe),
+                });
+            }
             if let Some(exe_dir) = exe.parent() {
-                let sibling_pak = exe_dir.join("game.clawpak");
+                let sibling_pak = exe_dir.join("game.splaxpak");
                 if sibling_pak.is_file() {
                     return Self::open_pak(&sibling_pak);
                 }

@@ -1,16 +1,22 @@
 use engine_anim::{AnimPlayerComp, BoneSocketComp, SkeletonComp};
 use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
 use engine_chemistry::EnvironmentFieldComp;
+use engine_cinematics::{CameraBrainComp, SequencerComp, VirtualCameraComp};
+use engine_curve::{SplineComp, SplineFollowerComp, SplineSweepComp};
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::*;
 use engine_ecs::world::{EntityBlueprint as CoreEntityBlueprint, GameWorld};
 use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
 use engine_gas::AbilitySystemComp;
+use engine_input::PlayerInputComp;
 use engine_pcg::PcgWorldComp;
 use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_ui::UiCanvasComp;
+use engine_vfx::{RibbonTrailComp, SurfaceMaterialComp, VfxEmitterComp};
+use engine_volume::VolumeComp;
 
 /// Ergonomic typed builder strictly inside `engine-samples` that compiles sample entity literals
 /// into L1 open `engine_ecs::EntityBlueprint` (`components: BTreeMap<String, serde_json::Value>`).
@@ -39,6 +45,9 @@ pub struct SampleBlueprint {
     pub camera: Option<CameraComp>,
     pub ability_system: Option<AbilitySystemComp>,
     pub script: Option<ScriptComp>,
+    pub custom_data: Option<CustomDataComp>,
+    pub prefab_ref: Option<PrefabRefComp>,
+    pub collider_layer: Option<ColliderLayerComp>,
     pub skeleton: Option<SkeletonComp>,
     pub anim_player: Option<AnimPlayerComp>,
     pub bone_socket: Option<BoneSocketComp>,
@@ -56,6 +65,18 @@ pub struct SampleBlueprint {
     pub audio_source: Option<AudioSourceComp>,
     pub audio_room: Option<AudioRoomComp>,
     pub audio_bank: Option<AudioBankComp>,
+    pub volume: Option<VolumeComp>,
+    pub ui_canvas: Option<UiCanvasComp>,
+    pub player_input: Option<PlayerInputComp>,
+    pub spline: Option<SplineComp>,
+    pub spline_follower: Option<SplineFollowerComp>,
+    pub spline_sweep: Option<SplineSweepComp>,
+    pub vfx_emitter: Option<VfxEmitterComp>,
+    pub ribbon_trail: Option<RibbonTrailComp>,
+    pub surface_material: Option<SurfaceMaterialComp>,
+    pub virtual_camera: Option<VirtualCameraComp>,
+    pub camera_brain: Option<CameraBrainComp>,
+    pub sequencer: Option<SequencerComp>,
 }
 
 impl Default for SampleBlueprint {
@@ -84,6 +105,9 @@ impl Default for SampleBlueprint {
             camera: None,
             ability_system: None,
             script: None,
+            custom_data: None,
+            prefab_ref: None,
+            collider_layer: None,
             skeleton: None,
             anim_player: None,
             bone_socket: None,
@@ -101,6 +125,18 @@ impl Default for SampleBlueprint {
             audio_source: None,
             audio_room: None,
             audio_bank: None,
+            volume: None,
+            ui_canvas: None,
+            player_input: None,
+            spline: None,
+            spline_follower: None,
+            spline_sweep: None,
+            vfx_emitter: None,
+            ribbon_trail: None,
+            surface_material: None,
+            virtual_camera: None,
+            camera_brain: None,
+            sequencer: None,
         }
     }
 }
@@ -140,6 +176,9 @@ impl From<SampleBlueprint> for CoreEntityBlueprint {
         opt!(camera, "camera");
         opt!(ability_system, "ability_system");
         opt!(script, "script");
+        opt!(custom_data, "custom_data");
+        opt!(prefab_ref, "prefab_ref");
+        opt!(collider_layer, "collider_layer");
         opt!(skeleton, "skeleton");
         opt!(anim_player, "anim_player");
         opt!(bone_socket, "bone_socket");
@@ -157,6 +196,18 @@ impl From<SampleBlueprint> for CoreEntityBlueprint {
         opt!(audio_source, "audio_source");
         opt!(audio_room, "audio_room");
         opt!(audio_bank, "audio_bank");
+        opt!(volume, "volume");
+        opt!(ui_canvas, "ui_canvas");
+        opt!(player_input, "player_input");
+        opt!(spline, "spline");
+        opt!(spline_follower, "spline_follower");
+        opt!(spline_sweep, "spline_sweep");
+        opt!(vfx_emitter, "vfx_emitter");
+        opt!(ribbon_trail, "ribbon_trail");
+        opt!(surface_material, "surface_material");
+        opt!(virtual_camera, "virtual_camera");
+        opt!(camera_brain, "camera_brain");
+        opt!(sequencer, "sequencer");
         bp
     }
 }

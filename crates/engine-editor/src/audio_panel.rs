@@ -1,6 +1,6 @@
 use engine_audio::{
     ActiveBackendKind, AudioBackendKind, AudioBankComp, AudioBusTelemetry, AudioTelemetrySnapshot,
-    CODECLAW_WWISE_ABI_VERSION, SILENCE_DB, WwiseDynamicBridge, WwiseManifest,
+    SPLAX_WWISE_ABI_VERSION, SILENCE_DB, WwiseDynamicBridge, WwiseManifest,
 };
 use engine_command::command::EngineCommand;
 use engine_ecs::components::EntityId;
@@ -173,7 +173,7 @@ pub fn draw_audio_mixer_panel(
         cols[1].vertical(|ui| {
             ui.horizontal(|ui| {
                 ui.strong("🎛 Wwise Live Monitor");
-                ui.weak(format!("(ABI v{CODECLAW_WWISE_ABI_VERSION})"));
+                ui.weak(format!("(ABI v{SPLAX_WWISE_ABI_VERSION})"));
                 if ui
                     .small_button("📂 SoundBanksInfo.json...")
                     .on_hover_text("Load Audiokinetic Wwise SoundBanksInfo.json or Wwise_IDs.h")

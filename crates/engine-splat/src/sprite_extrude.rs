@@ -493,7 +493,7 @@ pub fn rasterize_sprite_voxel_grid(
     let outline_darken = comp.outline_darken.clamp(0.0, 0.6);
 
     for img_y in 0..h {
-        // Flip Y so image top row (`img_y = 0`) sits at `y = height - 1` (upright in CodeClaw Y-up!)
+        // Flip Y so image top row (`img_y = 0`) sits at `y = height - 1` (upright in SplaX Y-up!)
         let vy = (h - 1 - img_y) as u32;
         for img_x in 0..w {
             let pidx = img_y * w + img_x;

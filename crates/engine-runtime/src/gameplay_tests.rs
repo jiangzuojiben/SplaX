@@ -461,7 +461,7 @@ fn gameplay_capture_visual_showcase_pngs() {
     use engine_chemistry::ElementKind;
     use std::path::PathBuf;
 
-    let out_dir = std::env::var("CODECLAW_SHOWCASE_OUT_DIR")
+    let out_dir = std::env::var("SPLAX_SHOWCASE_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     let _ = std::fs::create_dir_all(&out_dir);
@@ -487,7 +487,7 @@ fn gameplay_capture_visual_showcase_pngs() {
             None,
         )
         .expect("load gameplay_arena");
-        host.state.settings.apply_hd2d_pbr_preset();
+        host.state.settings.apply_painterly_oil_preset();
         host.state.settings.pixel_scale = 2;
         host.preview_game_camera = true;
         host.adopt_primary_camera();

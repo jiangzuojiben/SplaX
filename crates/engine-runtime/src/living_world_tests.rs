@@ -38,7 +38,7 @@ fn living_world_showcase_all_three_abilities_collapse_and_rollback() {
     let preset_world = builtin_world_by_name("living_world").expect("living_world preset");
     let doc = SceneDoc::from_world(&preset_world);
     let tmp_ron = std::env::temp_dir().join(format!(
-        "codeclaw_living_world_roundtrip_{}.ron",
+        "splax_living_world_roundtrip_{}.ron",
         std::process::id()
     ));
     let _ = std::fs::remove_file(&tmp_ron);
@@ -476,7 +476,7 @@ transform: Transform {
 fn living_world_capture_visual_showcase_pngs() {
     use engine_chemistry::ElementKind;
 
-    let out_dir = std::env::var("CODECLAW_SHOWCASE_OUT_DIR")
+    let out_dir = std::env::var("SPLAX_SHOWCASE_OUT_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::temp_dir());
     let _ = std::fs::create_dir_all(&out_dir);
@@ -503,7 +503,7 @@ fn living_world_capture_visual_showcase_pngs() {
             None,
         )
         .expect("load living_world");
-        host.state.settings.apply_hd2d_pbr_preset();
+        host.state.settings.apply_painterly_oil_preset();
         host.state.settings.pixel_scale = 3;
         host.preview_game_camera = true;
         host.adopt_primary_camera();

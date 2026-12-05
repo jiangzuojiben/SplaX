@@ -51,6 +51,8 @@ struct LightingUniform {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
+    debug_flags: vec4<u32>,  // x=show_flags, y=override_flags, z=compare_mode, w=quad_preset
+    debug_params: vec4<f32>, // x=split_x, y=override_rough, z=override_metal, w=ev_bias
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -362,7 +364,14 @@ fn eval_dir_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, linea
     return min(vis, contact) * voxel_soft;
 }
 
-fn sample_local_shadow_slot(slot_id: u32, world_pos: vec3<f32>, n: vec3<f32>, filter_mode: u32, px: vec2<i32>) -> f32 {
+fn sample_local_shadow_slot(
+    slot_id: u32,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    filter_mode: u32,
+    px: vec2<i32>,
+    clamp_edges: bool
+) -> f32 {
     if (slot_id >= light_u.gi_flags.w) {
         return 1.0;
     }
@@ -373,8 +382,13 @@ fn sample_local_shadow_slot(slot_id: u32, world_pos: vec3<f32>, n: vec3<f32>, fi
         return 1.0;
     }
     let ndc = clip.xyz / clip.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    if (ndc.z <= 0.0 || ndc.z >= 1.0) {
+        return 1.0;
+    }
+    var uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    if (clamp_edges) {
+        uv = clamp(uv, vec2<f32>(0.004), vec2<f32>(0.996));
+    } else if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99) {
         return 1.0;
     }
     let rect = slot.atlas_uv_rect;
@@ -409,7 +423,7 @@ fn eval_local_shadow(l: GpuLight, kind: u32, base_slot: u32, world_pos: vec3<f32
         return 1.0;
     }
     if (kind == 1u) {
-        return sample_local_shadow_slot(base_slot, world_pos, n, filter_mode, px);
+        return sample_local_shadow_slot(base_slot, world_pos, n, filter_mode, px, false);
     }
     if (kind == 0u) {
         let d = world_pos - l.pos_inv_radius.xyz;
@@ -422,7 +436,7 @@ fn eval_local_shadow(l: GpuLight, kind: u32, base_slot: u32, world_pos: vec3<f32
         } else {
             face = select(5u, 4u, d.z >= 0.0);
         }
-        return sample_local_shadow_slot(base_slot + face, world_pos, n, filter_mode, px);
+        return sample_local_shadow_slot(base_slot + face, world_pos, n, filter_mode, px, true);
     }
     return 1.0;
 }
@@ -479,25 +493,63 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
 
-    let albedo = alb_a.rgb / max(alb_a.a, 0.12);
+    let debug_mode = style.counts_debug.z;
+    let show_mask = light_u.debug_flags.x;
+    let ovr_mask = light_u.debug_flags.y;
+    let show_sun = (show_mask & 1u) != 0u;
+    let show_local = (show_mask & 2u) != 0u;
+    let show_emissive = (show_mask & 128u) != 0u;
+
+    let is_clay = debug_mode == 17u;
+    let is_lighting_only = debug_mode == 29u;
+    let is_detail_lighting = debug_mode == 30u;
+    let force_neutral_albedo = is_detail_lighting || ((ovr_mask & 1u) != 0u);
+
+    let raw_albedo = alb_a.rgb / max(alb_a.a, 0.12);
+    var albedo = raw_albedo;
+    if (is_clay) {
+        albedo = vec3<f32>(0.55, 0.55, 0.55);
+    } else if (is_lighting_only) {
+        albedo = vec3<f32>(0.50, 0.50, 0.50);
+    } else if (force_neutral_albedo) {
+        albedo = vec3<f32>(0.18, 0.18, 0.18);
+    }
+
     let n = decode_octahedral_normal(oct_n);
-    let rough = f32(pbr_u.r) / 255.0;
-    let metal = f32(pbr_u.g) / 255.0;
+    var rough = select(f32(pbr_u.r) / 255.0, 0.72, is_clay || is_lighting_only);
+    var metal = select(f32(pbr_u.g) / 255.0, 0.0, is_clay || is_lighting_only);
+    if ((ovr_mask & 2u) != 0u) {
+        rough = light_u.debug_params.y;
+    }
+    if ((ovr_mask & 4u) != 0u) {
+        metal = light_u.debug_params.z;
+    }
     let ao = f32(pbr_u.b) / 255.0;
-    let shading_model = pbr_u.a & 0xFu;
+    let raw_shading_model = pbr_u.a & 0xFu;
+    let shading_model = select(raw_shading_model, SHADING_DEFAULT_LIT, is_clay || is_lighting_only || is_detail_lighting);
 
     let mat_len = arrayLength(&materials);
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
     let mat = materials[mat_id];
-    let emissive = mat.emissive_sss.xyz;
+    let raw_emissive = select(vec3<f32>(0.0), mat.emissive_sss.xyz, show_emissive);
+    let emissive = select(raw_emissive, raw_emissive * 0.35, is_clay);
 
-    if (shading_model == SHADING_UNLIT) {
+    // 35 = Emissive only debug view
+    if (debug_mode == 35u) {
+        return vec4<f32>(max(mat.emissive_sss.xyz, vec3<f32>(0.0)), 1.0);
+    }
+
+    if (!is_clay && !is_lighting_only && !is_detail_lighting && shading_model == SHADING_UNLIT) {
+        if (debug_mode == 18u || debug_mode == 19u || debug_mode == 20u) {
+            return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+        }
         return vec4<f32>(albedo + emissive, 1.0);
     }
 
     let px_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_pos = reconstruct_world_pos(px_uv, depth);
     let v = compute_view_dir(world_pos);
+    let r_vec = reflect(-v, n);
     let sun_dir = normalize(style.sun_relight.xyz);
     let ambient = style.bg_ambient.w;
 
@@ -506,10 +558,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     // 1. Directional Sun + B3 Hybrid 3DGS Shadows + Phase 3 4-Moment MBOIT Volumetric Shadows
     let sun_vol_vis = sample_vol_shadow_for_light(0xFFFFu, world_pos);
     let sun_vis = eval_dir_shadow(world_pos, n, sun_dir, depth, px, dims) * sun_vol_vis;
-    let sun_bxdf = eval_ue5_direct_bxdf(surf, n, v, sun_dir);
+    let sun_bxdf = eval_ue5_direct_bxdf_area(surf, n, v, sun_dir, sun_dir, 0.0);
     let sun_radiance = style.sun_color.rgb * (PI * (0.95 - ambient * 0.20));
-    var direct_rgb = (sun_bxdf.diffuse + sun_bxdf.specular) * sun_radiance * sun_vis
-        + sun_bxdf.transmission * sun_radiance * mix(0.35, 1.0, sun_vis);
+    var direct_diff = vec3<f32>(0.0);
+    var direct_spec = vec3<f32>(0.0);
+    var direct_trans = vec3<f32>(0.0);
+    if (show_sun) {
+        direct_diff = sun_bxdf.diffuse * sun_radiance * sun_vis;
+        direct_spec = sun_bxdf.specular * sun_radiance * sun_vis;
+        direct_trans = sun_bxdf.transmission * sun_radiance * mix(0.35, 1.0, sun_vis);
+    }
 
     // 2. A3 3D Clustered Froxel Local Lights (Point / Spot / Rect)
     let cid = compute_cluster_id(px_uv, depth);
@@ -517,84 +575,164 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base_off = cid * light_u.cluster_dims.w;
     let filter_mode = light_u.shadow_flags.y;
 
-    for (var i = 0u; i < count; i = i + 1u) {
-        let li = cluster_indices[base_off + i];
-        let l = lights[li];
-        let inv_r = l.pos_inv_radius.w;
-        if (inv_r <= 0.0) {
-            continue;
+    // 21 = CSM Shadow Cascades debug visualization
+    if (debug_mode == 21u) {
+        var casc_col = vec3<f32>(0.92, 0.30, 0.30); // Outside CSM
+        if (depth <= light_u.dir_shadow_splits.x) {
+            casc_col = vec3<f32>(0.25, 0.88, 0.43); // Cascade 0 (Near)
+        } else if (depth <= light_u.dir_shadow_splits.y) {
+            casc_col = vec3<f32>(0.28, 0.62, 1.00); // Cascade 1 (Far)
         }
-        let packed = bitcast<u32>(l.dir_type_flags.w);
-        let kind = packed & 0xFu;
-        let base_slot = (packed >> 4u) & 0xFFu;
-
-        var to_light = l.pos_inv_radius.xyz - world_pos;
-        var l_rad = l.color_intensity.rgb * PI;
-
-        // Rect area light: representative closest point on emitter rectangle (UE 5.9 RectLight approximation)
-        if (kind == 2u) {
-            let l_dir = normalize(l.dir_type_flags.xyz);
-            let up_h = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(l_dir.y) < 0.96);
-            let rt_x = normalize(cross(up_h, l_dir));
-            let rt_y = cross(l_dir, rt_x);
-            let half_w = f32((packed >> 16u) & 0xFFu) / 20.0;
-            let half_h = f32((packed >> 24u) & 0xFFu) / 20.0;
-
-            let rel = world_pos - l.pos_inv_radius.xyz;
-            // One-sided emitter facing check
-            if (dot(rel, l_dir) <= 0.0) {
-                continue;
-            }
-            let cx = clamp(dot(rel, rt_x), -half_w, half_w);
-            let cy = clamp(dot(rel, rt_y), -half_h, half_h);
-            let closest = l.pos_inv_radius.xyz + rt_x * cx + rt_y * cy;
-            to_light = closest - world_pos;
-            let area_boost = clamp(0.5 + 0.35 * (half_w * half_h * 4.0), 0.5, 2.5);
-            l_rad = l_rad * area_boost;
-        }
-
-        let dist_sq = dot(to_light, to_light);
-        let dist = sqrt(max(dist_sq, 1e-6));
-        if (dist * inv_r >= 1.0) {
-            continue;
-        }
-        let l_vec = to_light / dist;
-
-        var atten = eval_local_light_attenuation(
-            dist_sq,
-            inv_r,
-            l.color_intensity.w,
-            l.spot_params.z,
-            l.spot_params.w > 0.5
-        );
-
-        // Spot angular cone attenuation (UE 5.9 GetSpotAttenuation)
-        if (kind == 1u) {
-            let cos_theta = dot(-l_vec, normalize(l.dir_type_flags.xyz));
-            let spot_t = clamp((cos_theta - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
-            atten = atten * (spot_t * spot_t);
-        }
-
-        if (atten <= 1e-5) {
-            continue;
-        }
-
-        let l_vis = eval_local_shadow(l, kind, base_slot, world_pos, n, filter_mode, px)
-            * sample_vol_shadow_for_light(li, world_pos);
-        if (l_vis <= 1e-4) {
-            continue;
-        }
-
-        // Representative sphere soft specular broadening (UE 5.9 SphereLight)
-        var local_surf = surf;
-        if (l.color_intensity.w > 0.001) {
-            let alpha_add = clamp(l.color_intensity.w / max(2.0 * dist, 0.1), 0.0, 0.45);
-            local_surf.roughness = clamp(surf.roughness + alpha_add, 0.04, 1.0);
-        }
-
-        let bxdf = eval_ue5_direct_bxdf(local_surf, n, v, l_vec);
-        direct_rgb = direct_rgb + (bxdf.diffuse + bxdf.specular + bxdf.transmission) * l_rad * (atten * l_vis);
+        return vec4<f32>(casc_col * mix(0.30, 1.0, sun_vis), sun_vis);
     }
 
+    // 22 = Froxel Local Light Complexity heatmap
+    if (debug_mode == 22u) {
+        let fc = f32(count);
+        var heat = vec3<f32>(0.08, 0.16, 0.47); // 0 lights
+        if (fc >= 12.0) {
+            heat = vec3<f32>(1.0, 0.94, 1.0);
+        } else if (fc >= 6.0) {
+            let t = clamp((fc - 6.0) / 6.0, 0.0, 1.0);
+            heat = mix(vec3<f32>(0.92, 0.29, 0.16), vec3<f32>(1.0, 0.94, 1.0), t);
+        } else if (fc >= 3.0) {
+            let t = clamp((fc - 3.0) / 3.0, 0.0, 1.0);
+            heat = mix(vec3<f32>(0.92, 0.78, 0.18), vec3<f32>(0.92, 0.29, 0.16), t);
+        } else if (fc >= 1.0) {
+            let t = clamp((fc - 1.0) / 2.0, 0.0, 1.0);
+            heat = mix(vec3<f32>(0.12, 0.69, 0.37), vec3<f32>(0.92, 0.78, 0.18), t);
+        }
+        return vec4<f32>(heat, sun_vis);
+    }
+
+    if (show_local) {
+        for (var i = 0u; i < count; i = i + 1u) {
+            let li = cluster_indices[base_off + i];
+            let l = lights[li];
+            let inv_r = l.pos_inv_radius.w;
+            if (inv_r <= 0.0) {
+                continue;
+            }
+            let packed = bitcast<u32>(l.dir_type_flags.w);
+            let kind = packed & 0xFu;
+            let base_slot = (packed >> 4u) & 0xFFu;
+
+            var to_light = l.pos_inv_radius.xyz - world_pos;
+            var l_rad = l.color_intensity.rgb * PI;
+            var l_spec = vec3<f32>(0.0);
+            var spec_a2_light = 0.0;
+            var has_rect_spec = false;
+
+            // Rect area light: diffuse closest point + reflection-ray MRP specular (Karis / UE 5.9)
+            if (kind == 2u) {
+                let l_dir = normalize(l.dir_type_flags.xyz);
+                let up_h = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(l_dir.y) < 0.96);
+                let rt_x = normalize(cross(up_h, l_dir));
+                let rt_y = cross(l_dir, rt_x);
+                let half_w = f32((packed >> 16u) & 0xFFu) / 20.0;
+                let half_h = f32((packed >> 24u) & 0xFFu) / 20.0;
+
+                let rel = world_pos - l.pos_inv_radius.xyz;
+                let plane_dist = dot(rel, l_dir);
+                if (plane_dist <= 0.0) {
+                    continue;
+                }
+                let cx = clamp(dot(rel, rt_x), -half_w, half_w);
+                let cy = clamp(dot(rel, rt_y), -half_h, half_h);
+                let closest = l.pos_inv_radius.xyz + rt_x * cx + rt_y * cy;
+                to_light = closest - world_pos;
+                let area_boost = clamp(0.5 + 0.35 * (half_w * half_h * 4.0), 0.5, 2.5);
+                l_rad = l_rad * area_boost;
+
+                // Intersect reflection ray `r_vec` with the emitter plane and clamp to rect bounds (MRP)
+                let r_dot_ld = dot(r_vec, l_dir);
+                let t_hit = plane_dist / max(-r_dot_ld, 0.05);
+                let hit_rel = rel + r_vec * t_hit;
+                let sx = clamp(dot(hit_rel, rt_x), -half_w, half_w);
+                let sy = clamp(dot(hit_rel, rt_y), -half_h, half_h);
+                let closest_spec = l.pos_inv_radius.xyz + rt_x * sx + rt_y * sy;
+                let to_spec = closest_spec - world_pos;
+                let to_spec_len_sq = dot(to_spec, to_spec);
+                if (to_spec_len_sq > 1e-8) {
+                    l_spec = to_spec * inverseSqrt(to_spec_len_sq);
+                    has_rect_spec = true;
+                }
+                let center_dist_sq = max(dot(rel, rel), 0.1);
+                let cos_light = clamp(plane_dist * inverseSqrt(center_dist_sq), 0.1, 1.0);
+                let rect_area = max(4.0 * half_w * half_h, 0.01);
+                let solid_angle = clamp((rect_area * cos_light) / center_dist_sq, 1e-4, 2.0 * PI);
+                spec_a2_light = clamp(solid_angle / (4.0 * PI), 0.0, 0.5);
+            }
+
+            let dist_sq = dot(to_light, to_light);
+            let dist = sqrt(max(dist_sq, 1e-6));
+            if (dist * inv_r >= 1.0) {
+                continue;
+            }
+            let l_vec = to_light / dist;
+
+            var atten = eval_local_light_attenuation(
+                dist_sq,
+                inv_r,
+                l.color_intensity.w,
+                l.spot_params.z,
+                l.spot_params.w > 0.5
+            );
+
+            // Spot angular cone attenuation (UE 5.9 GetSpotAttenuation)
+            if (kind == 1u) {
+                let cos_theta = dot(-l_vec, normalize(l.dir_type_flags.xyz));
+                let spot_t = clamp((cos_theta - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
+                atten = atten * (spot_t * spot_t);
+            }
+
+            if (atten <= 1e-5) {
+                continue;
+            }
+
+            let l_vis = eval_local_shadow(l, kind, base_slot, world_pos, n, filter_mode, px)
+                * sample_vol_shadow_for_light(li, world_pos);
+            if (l_vis <= 1e-4) {
+                continue;
+            }
+
+            // Representative sphere MRP + alpha^2 energy normalization for Point/Spot lights (Karis / UE 5.9)
+            if (!has_rect_spec) {
+                l_spec = l_vec;
+                let source_r = l.color_intensity.w;
+                if (kind != 2u && source_r > 0.001) {
+                    let proj = max(dot(to_light, r_vec), 0.0);
+                    let c2r = proj * r_vec - to_light;
+                    let c2r_len_sq = dot(c2r, c2r);
+                    let closest_pt = to_light + c2r * clamp(source_r * inverseSqrt(max(c2r_len_sq, 1e-8)), 0.0, 1.0);
+                    let cp_len_sq = dot(closest_pt, closest_pt);
+                    if (cp_len_sq > 1e-8) {
+                        l_spec = closest_pt * inverseSqrt(cp_len_sq);
+                    }
+                    let sin_alpha = clamp(source_r / max(dist, source_r + 0.01), 0.0, 0.999);
+                    spec_a2_light = 0.25 * sin_alpha * sin_alpha;
+                }
+            }
+
+            let bxdf = eval_ue5_direct_bxdf_area(surf, n, v, l_vec, l_spec, spec_a2_light);
+            let w_rad = l_rad * (atten * l_vis);
+            direct_diff = direct_diff + bxdf.diffuse * w_rad;
+            direct_spec = direct_spec + bxdf.specular * w_rad;
+            direct_trans = direct_trans + bxdf.transmission * w_rad;
+        }
+    }
+
+    // 18 = DirectLighting (Total), 19 = DirectDiffuse, 20 = DirectSpecular
+    if (debug_mode == 18u) {
+        return vec4<f32>(max(direct_diff + direct_spec + direct_trans, vec3<f32>(0.0)), sun_vis);
+    }
+    if (debug_mode == 19u) {
+        return vec4<f32>(max(direct_diff + direct_trans, vec3<f32>(0.0)), sun_vis);
+    }
+    if (debug_mode == 20u) {
+        return vec4<f32>(max(direct_spec, vec3<f32>(0.0)), sun_vis);
+    }
+
+    let direct_rgb = direct_diff + direct_spec + direct_trans;
     return vec4<f32>(max(direct_rgb + emissive, vec3<f32>(0.0)), sun_vis);
 }

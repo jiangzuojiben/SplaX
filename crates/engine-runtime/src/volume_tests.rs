@@ -70,8 +70,8 @@ use std::path::PathBuf;
         .unwrap();
         assert!((host.state.settings.volume.step_scale - 1.0).abs() < 1e-4);
 
-        // 2. Render showcase in all 3 style presets cleanly
-        for preset in ["stylized_pbr_pixel", "hd2d_pbr", "true_color_pbr"] {
+        // 2. Render showcase across Pixel & Painterly presets cleanly
+        for preset in ["stylized_pbr_pixel", "painterly_oil", "painterly_impasto"] {
             host.execute_command(
                 &gpu.device,
                 &gpu.queue,
@@ -208,12 +208,12 @@ use std::path::PathBuf;
 
         // 2. Render across presets, blend modes, and diagnostic views cleanly
         let configs = [
-            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::Final),
+            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::Final),
             ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic4Spp, DebugView::Final),
             ("stylized_pbr_pixel", VolSplatBlendMode::Stochastic1Spp, DebugView::Final),
-            ("true_color_pbr", VolSplatBlendMode::SortedAlpha, DebugView::Final),
-            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::VolumeShadows),
-            ("hd2d_pbr", VolSplatBlendMode::SortedAlpha, DebugView::VolSplatTransmittance),
+            ("painterly_impasto", VolSplatBlendMode::SortedAlpha, DebugView::Final),
+            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::VolumeShadows),
+            ("painterly_oil", VolSplatBlendMode::SortedAlpha, DebugView::VolSplatTransmittance),
         ];
         for (preset, blend, dv) in configs {
             let mut vcfg = host.state.settings.volume.clone();

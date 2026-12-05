@@ -1,9 +1,7 @@
 // Prepended with `common/pbr_brdf.wgsl`.
-// Virtual-Resolution 2-Mode Pixel Stylization Pass -> `stylized_virtual` (Rgba16Float).
-// - Mode 0 (`StylizedHdrToPixel`): SceneHDR * EV100 -> 32^3 3D Grading/Tonemap LUT -> Ordered Dither
-//   + Ink-Studio 4-Step Ramp / OKLab Palette Quantization + Crisp 1px Outlines (outputs SDR linear).
-// - Mode 1 (`Hd2dPbr`): SceneHDR * EV100 + Optional Crisp 1px Outlines -> preserves FULL HDR range
-//   for Output-Res FullRes Bloom + 32^3 ACES/AgX LUT in `final_composite.wgsl`!
+// Virtual-Resolution Pixel Stylization Pass -> `stylized_virtual` (Rgba16Float).
+// SceneHDR * EV100 -> 32^3 3D Grading/Tonemap LUT -> Ordered Dither
+// + Ink-Studio 4-Step Ramp / OKLab Palette Quantization + Crisp 1px Outlines (outputs SDR linear).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -35,7 +33,7 @@ struct FinalCompositeUniform {
     params_a: vec4<f32>,
     params_b: vec4<f32>,
     dims: vec4<f32>,
-    flags: vec4<u32>, // x = pipeline_mode (0=StylizedHdrToPixel, 1=Hd2dPbr)
+    flags: vec4<u32>, // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto)
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -221,7 +219,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let is_fg = alb_a.a >= 0.08;
     let has_pix_vol = (!is_fg) && (scene_sample.a >= 0.06);
 
-    let is_hd2d = comp_u.flags.x == 1u;
     let outline_on = style.post_params.z > 0.5;
     let outline_depth_thresh = style.post_params.w;
     let outline_norm_thresh = style.outline_color_norm.w;
@@ -239,9 +236,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 }
             }
         }
-        if (is_hd2d) {
-            return vec4<f32>(hdr_exposed, 1.0);
-        }
         let sdr_bg = sample_color_lut_3d(hdr_exposed);
         if (has_pix_vol) {
             if (palette.header.y != 0u) {
@@ -254,19 +248,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
 
-    // ─── Mode 1: Hd2dPbr (Full HDR preserved for Output-Res Bloom + 32^3 ACES/AgX LUT!) ──
-    if (is_hd2d) {
-        var hdr_out = hdr_exposed;
-        if (dither_strength > 0.001 && dither_mode != 0u) {
-            hdr_out = max(hdr_out + vec3<f32>(dither_val * dither_strength * 0.025), vec3<f32>(0.0));
-        }
-        if (outline_on && is_internal_outline_pixel(px, dims, mat_kind.y, outline_depth_thresh, outline_norm_thresh)) {
-            hdr_out = mix(style.outline_color_norm.rgb, hdr_out * 0.25, 0.25);
-        }
-        return vec4<f32>(hdr_out, 1.0);
-    }
-
-    // ─── Mode 0: StylizedHdrToPixel (32^3 LUT -> Dither + Ramp/OKLab + 1px Outlines) ──
+    // ─── StylizedHdrToPixel (32^3 LUT -> Dither + Ramp/OKLab + 1px Outlines) ──
     let sdr_lit = sample_color_lut_3d(hdr_exposed);
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let ramp_id = (pbr_u.a >> 4u) & 0xFu;
@@ -277,9 +259,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat_pal_mode = unpack_material_palette_mode(mat);
 
     var resolved: vec3<f32>;
-    let force_true_color = (mat_pal_mode == 3u) || (mat_pal_mode == 0u && palette.header.y != 0u);
-    let use_ramp = (mat_pal_mode == 1u && ramp_id > 0u)
-        || (mat_pal_mode == 0u && palette.header.y == 0u && palette.header.z != 0u && ramp_id > 0u);
+    let is_clay = style.counts_debug.z == 17u;
+    let force_true_color = is_clay || (mat_pal_mode == 3u) || (mat_pal_mode == 0u && palette.header.y != 0u);
+    let use_ramp = (!is_clay)
+        && ((mat_pal_mode == 1u && ramp_id > 0u)
+            || (mat_pal_mode == 0u && palette.header.y == 0u && palette.header.z != 0u && ramp_id > 0u));
 
     if (force_true_color) {
         resolved = max(sdr_lit + vec3<f32>(dither_val * dither_strength * 0.04), vec3<f32>(0.0));

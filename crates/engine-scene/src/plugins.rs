@@ -13,6 +13,7 @@ use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_wind::{WindFieldComp, WindMotorComp, WindResponderComp};
 use std::sync::{Arc, Once};
 
 pub struct SplatPlugin;
@@ -382,7 +383,35 @@ impl EnginePlugin for CinematicsPlugin {
     }
 }
 
-/// Build the default `PluginRegistry` containing all standard CodeClaw engine domain plugins.
+pub struct WindPlugin;
+impl EnginePlugin for WindPlugin {
+    fn name(&self) -> &'static str {
+        "wind"
+    }
+    fn register_components(&self, reg: &mut ComponentRegistry) {
+        reg.register(
+            TypedComponent::<WindFieldComp>::new("wind_field", "WindField", "World", "WIND")
+                .with_sanitize(|c| c.sanitize())
+                .with_reset_runtime(WindFieldComp::reset_runtime_state),
+        );
+        reg.register(
+            TypedComponent::<WindMotorComp>::new("wind_motor", "WindMotor", "World", "WMTR")
+                .with_sanitize(|c| c.sanitize()),
+        );
+        reg.register(
+            TypedComponent::<WindResponderComp>::new(
+                "wind_responder",
+                "WindResponder",
+                "World",
+                "FOL",
+            )
+            .with_sanitize(|c| c.sanitize())
+            .with_asset_rebuild(true),
+        );
+    }
+}
+
+/// Build the default `PluginRegistry` containing all standard SplaX engine domain plugins.
 pub fn standard_plugin_registry() -> PluginRegistry {
     let mut reg = PluginRegistry::new();
     reg.add_plugin(SplatPlugin);
@@ -394,6 +423,7 @@ pub fn standard_plugin_registry() -> PluginRegistry {
     reg.add_plugin(TerrainPlugin);
     reg.add_plugin(PcgPlugin);
     reg.add_plugin(ChemistryPlugin);
+    reg.add_plugin(WindPlugin);
     reg.add_plugin(DestructPlugin);
     reg.add_plugin(GameplayPlugin);
     reg.add_plugin(AudioPlugin);
