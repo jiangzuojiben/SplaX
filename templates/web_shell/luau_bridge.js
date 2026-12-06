@@ -928,6 +928,8 @@ export class LuauWebRuntime {
           commands.push({ op: "set_rot", entity: Number(eid), rot_deg: __toVec3(rot) }),
         set_scale: (eid, sc) =>
           commands.push({ op: "set_scale", entity: Number(eid), scale: __toVec3(sc, [1, 1, 1]) }),
+        set_group_active: (tag, active) =>
+          commands.push({ op: "set_group_active", tag: String(tag), active: Boolean(active) }),
         find_by_name: (name) => {
           const ent = (req.entities || []).find((e) => e.name === String(name));
           return ent ? Number(ent.id) : undefined;
@@ -1038,6 +1040,10 @@ export class LuauWebRuntime {
           else if (Array.isArray(values)) for (const x of values) vals.push(Number(x ?? 0));
           commands.push({ op: "render_set_param", graph: String(graph), buffer: String(buffer), values: vals });
         },
+        apply_lighting_preset: (arg) => {
+          const uri_or_json = typeof arg === "string" ? arg : JSON.stringify(arg ?? {});
+          commands.push({ op: "render_apply_lighting_preset", uri_or_json });
+        },
       },
       texture: {
         create: (name, w, h, fmt = "rgba8_srgb") =>
@@ -1073,12 +1079,19 @@ export class LuauWebRuntime {
             arr.push({
               pos: p.pos ? [Number(p.pos[1] ?? 0), Number(p.pos[2] ?? 0), Number(p.pos[3] ?? 0)] : [0, 0, 0],
               scale: p.scale ? [Number(p.scale[1] ?? 0.06), Number(p.scale[2] ?? 0.06), Number(p.scale[3] ?? 0.06)] : [0.06, 0.06, 0.06],
+              rot: p.rot ? [Number(p.rot[1] ?? 0), Number(p.rot[2] ?? 0), Number(p.rot[3] ?? 0), Number(p.rot[4] ?? 1)] : undefined,
               normal: p.normal ? [Number(p.normal[1] ?? 0), Number(p.normal[2] ?? 1), Number(p.normal[3] ?? 0)] : [0, 1, 0],
               color: p.color ? [Number(p.color[1] ?? 255), Number(p.color[2] ?? 255), Number(p.color[3] ?? 255)] : [255, 255, 255],
               opacity: p.opacity !== undefined ? Number(p.opacity) : 1.0,
+              footprint: p.footprint !== undefined ? Number(p.footprint) : undefined,
+              outline_group_id: p.outline_group_id !== undefined ? Number(p.outline_group_id) : undefined,
+              ramp_id: p.ramp_id !== undefined ? Number(p.ramp_id) : undefined,
             });
           }
           commands.push({ op: "splat_update_range", entity: Number(eid), offset: Number(offset || 0), splats: arr });
+        },
+        set_active_count: (eid, count) => {
+          commands.push({ op: "splat_set_active_count", entity: Number(eid), count: Math.max(0, Number(count || 0)) });
         },
       },
     });

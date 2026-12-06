@@ -341,6 +341,26 @@ pub(crate) fn attach_sdk_apis(
             })?,
         )?;
         world_api.set(
+            "set_group_active",
+            lua.create_function(|lua, (tag, active): (String, bool)| -> LuaResult<()> {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    let mut br = b.borrow_mut();
+                    let matching: Vec<EntityId> = br
+                        .entity_tags
+                        .iter()
+                        .filter(|(_, tags)| tags.iter().any(|t| t == &tag))
+                        .map(|(&id, _)| id)
+                        .collect();
+                    for id in matching {
+                        br.active.insert(id, active);
+                    }
+                    br.commands
+                        .push(ScriptCommand::SetGroupActive { tag, active });
+                }
+                Ok(())
+            })?,
+        )?;
+        world_api.set(
             "get_tags",
             lua.create_function(|lua, eid: u64| -> LuaResult<Table> {
                 let tbl = lua.create_table()?;
@@ -2066,6 +2086,56 @@ fn parse_vec3_value(v: Value) -> Option<[f32; 3]> {
     }
 }
 
+fn parse_vec4_value(v: Value) -> Option<[f32; 4]> {
+    let Value::Table(t) = v else {
+        return None;
+    };
+    let x = t.get::<f32>("x").or_else(|_| t.get::<f32>(1)).ok()?;
+    let y = t.get::<f32>("y").or_else(|_| t.get::<f32>(2)).ok()?;
+    let z = t.get::<f32>("z").or_else(|_| t.get::<f32>(3)).ok()?;
+    let w = t.get::<f32>("w").or_else(|_| t.get::<f32>(4)).ok()?;
+    if x.is_finite() && y.is_finite() && z.is_finite() && w.is_finite() {
+        Some([x, y, z, w])
+    } else {
+        None
+    }
+}
+
+fn lua_value_to_json(v: &Value) -> serde_json::Value {
+    match v {
+        Value::Nil => serde_json::Value::Null,
+        Value::Boolean(b) => serde_json::Value::Bool(*b),
+        Value::Integer(i) => serde_json::json!(*i),
+        Value::Number(n) => serde_json::json!(*n),
+        Value::String(s) => s
+            .to_str()
+            .map(|st| serde_json::Value::String(st.to_string()))
+            .unwrap_or(serde_json::Value::Null),
+        Value::Table(t) => {
+            let seq_len = t.raw_len();
+            if seq_len > 0 {
+                let mut arr = Vec::with_capacity(seq_len);
+                for i in 1..=seq_len {
+                    if let Ok(item) = t.raw_get::<Value>(i) {
+                        arr.push(lua_value_to_json(&item));
+                    }
+                }
+                return serde_json::Value::Array(arr);
+            }
+            let mut map = serde_json::Map::new();
+            for pair in t.clone().pairs::<Value, Value>().flatten() {
+                if let Value::String(k) = pair.0 {
+                    if let Ok(ks) = k.to_str() {
+                        map.insert(ks.to_string(), lua_value_to_json(&pair.1));
+                    }
+                }
+            }
+            serde_json::Value::Object(map)
+        }
+        _ => serde_json::Value::Null,
+    }
+}
+
 fn attach_spline_and_curve_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     let spline_api = lua.create_table()?;
 
@@ -3131,7 +3201,8 @@ fn attach_enhanced_input_player_methods(
 
 fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
     use crate::commands::{
-        DynamicSplatPointDto, ScriptRenderExtCmd, ScriptSplatPatchCmd, ScriptTextureCmd,
+        DynamicSplatPointDto, ScriptRenderExtCmd, ScriptSplatActiveCountCmd, ScriptSplatPatchCmd,
+        ScriptTextureCmd,
     };
 
     // ── ctx.render ────────────────────────────────────────────────────────────
@@ -3175,6 +3246,23 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                         values,
                     },
                 ));
+            }
+            Ok(())
+        })?,
+    )?;
+    render_api.set(
+        "apply_lighting_preset",
+        lua.create_function(|lua, arg: Value| -> LuaResult<()> {
+            let uri_or_json = match arg {
+                Value::String(s) => s.to_str()?.to_string(),
+                other => lua_value_to_json(&other).to_string(),
+            };
+            if !uri_or_json.trim().is_empty() {
+                if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                    b.borrow_mut().commands.push(ScriptCommand::RenderExt(
+                        ScriptRenderExtCmd::ApplyLightingPreset { uri_or_json },
+                    ));
+                }
             }
             Ok(())
         })?,
@@ -3283,12 +3371,20 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                     .and_then(|v| parse_rgba(&v))
                     .unwrap_or([255, 255, 255, 255]);
                 let opacity = item.get::<f32>("opacity").unwrap_or(1.0);
+                let rot = item.get::<Value>("rot").ok().and_then(parse_vec4_value);
+                let footprint = item.get::<u32>("footprint").ok();
+                let outline_group_id = item.get::<u32>("outline_group_id").ok();
+                let ramp_id = item.get::<u32>("ramp_id").ok();
                 splats.push(DynamicSplatPointDto {
                     pos,
                     scale,
+                    rot,
                     color: [col_rgba[0], col_rgba[1], col_rgba[2]],
                     opacity,
                     normal,
+                    footprint,
+                    outline_group_id,
+                    ramp_id,
                 });
                 if splats.len() >= 16_384 {
                     break;
@@ -3304,6 +3400,22 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                         },
                     ));
                 }
+            }
+            Ok(())
+        })?,
+    )?;
+    splat_api.set(
+        "set_active_count",
+        lua.create_function(|lua, (entity_id, count): (u64, u32)| -> LuaResult<()> {
+            if let Some(b) = lua.app_data_ref::<RefCell<FrameBridge>>() {
+                b.borrow_mut()
+                    .commands
+                    .push(ScriptCommand::SplatSetActiveCount(
+                        ScriptSplatActiveCountCmd {
+                            entity: EntityId(entity_id),
+                            count,
+                        },
+                    ));
             }
             Ok(())
         })?,

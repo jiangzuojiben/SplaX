@@ -127,6 +127,10 @@ pub enum ScriptCommand {
         entity: EntityId,
         active: bool,
     },
+    SetGroupActive {
+        tag: String,
+        active: bool,
+    },
     AddTag {
         entity: EntityId,
         tag: String,
@@ -483,6 +487,8 @@ pub enum ScriptCommand {
     Texture(ScriptTextureCmd),
     /// Bounded dynamic Splat patch command emitted by Luau `ctx.splat.*`.
     SplatPatch(ScriptSplatPatchCmd),
+    /// Adjust active live slice count for a `DynamicSplatComp` entity (`ctx.splat.set_active_count`).
+    SplatSetActiveCount(ScriptSplatActiveCountCmd),
 }
 
 #[derive(Clone, Debug)]
@@ -490,6 +496,7 @@ pub enum ScriptRenderExtCmd {
     LoadGraph { uri: String },
     SetGraphEnabled { name: String, enabled: bool },
     SetParamFloats { graph: String, buffer: String, values: Vec<f32> },
+    ApplyLightingPreset { uri_or_json: String },
 }
 
 #[derive(Clone, Debug)]
@@ -503,9 +510,13 @@ pub enum ScriptTextureCmd {
 pub struct DynamicSplatPointDto {
     pub pos: [f32; 3],
     pub scale: [f32; 3],
+    pub rot: Option<[f32; 4]>,
     pub color: [u8; 3],
     pub opacity: f32,
     pub normal: [f32; 3],
+    pub footprint: Option<u32>,
+    pub outline_group_id: Option<u32>,
+    pub ramp_id: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -513,6 +524,12 @@ pub struct ScriptSplatPatchCmd {
     pub entity: EntityId,
     pub offset: u32,
     pub splats: Vec<DynamicSplatPointDto>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ScriptSplatActiveCountCmd {
+    pub entity: EntityId,
+    pub count: u32,
 }
 
 /// Deferred Wind Field action executed by `EngineHost` (`wind_bridge`).
@@ -705,6 +722,7 @@ pub struct ScriptStepOutput {
     pub render_cmds: Vec<ScriptRenderExtCmd>,
     pub texture_cmds: Vec<ScriptTextureCmd>,
     pub splat_patches: Vec<ScriptSplatPatchCmd>,
+    pub splat_active_counts: Vec<ScriptSplatActiveCountCmd>,
     pub logs: Vec<ScriptLogEntry>,
 }
 
@@ -737,6 +755,7 @@ impl ScriptStepOutput {
         self.render_cmds.extend(other.render_cmds);
         self.texture_cmds.extend(other.texture_cmds);
         self.splat_patches.extend(other.splat_patches);
+        self.splat_active_counts.extend(other.splat_active_counts);
         self.logs.extend(other.logs);
     }
 }

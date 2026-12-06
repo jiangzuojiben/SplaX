@@ -2,8 +2,9 @@ use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
-    ColorManagementSettings, DebugView, DitherMode, FootprintShape, LightingSettings,
-    PainterlySettings, PostProcessSettings, RenderSettings, SortMode, StylizationPipelineMode,
+    ColorManagementSettings, DebugView, DitherMode, FootprintShape, GlyphAsciiSettings,
+    LightingSettings, PainterlySettings, PostProcessSettings, RenderSettings, SortMode,
+    StylizationPipelineMode,
 };
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
@@ -130,6 +131,8 @@ pub struct RenderSettingsPatch {
     #[serde(default)]
     pub painterly: Option<PainterlySettings>,
     #[serde(default)]
+    pub glyph_ascii: Option<GlyphAsciiSettings>,
+    #[serde(default)]
     pub debug_config: Option<engine_core::render_settings::RenderDebugConfig>,
 }
 
@@ -247,6 +250,9 @@ impl RenderSettingsPatch {
         }
         if let Some(ref v) = self.painterly {
             s.painterly = v.clone();
+        }
+        if let Some(ref v) = self.glyph_ascii {
+            s.glyph_ascii = v.clone();
         }
         if let Some(ref v) = self.debug_config {
             s.debug_config = v.clone();

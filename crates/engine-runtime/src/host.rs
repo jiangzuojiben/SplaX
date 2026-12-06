@@ -227,6 +227,7 @@ pub struct EngineHost {
     /// When true, renders using the active primary `CameraComp` entity instead of the free editor camera.
     pub preview_game_camera: bool,
     pub pending_rest_to_live_copy: bool,
+    pub pending_mpm_live_sync: bool,
     pub pending_mpm_reset: bool,
     pub pending_step_ticks: u32,
     pub pending_step_dt: Option<f32>,
@@ -271,6 +272,7 @@ pub struct EngineHost {
     video_cache: crate::video_bridge::VideoPlaybackCache,
     pending_video_dt: f32,
     dynamic_splat_ranges: HashMap<EntityId, (u32, u32)>,
+    dynamic_splat_active_counts: HashMap<EntityId, u32>,
     loaded_custom_graph_uris: HashMap<String, Option<String>>,
 }
 
@@ -407,7 +409,11 @@ impl EngineHost {
             };
             match doc_res {
                 Ok(doc) => {
-                    let mut st = EngineState::from_world(doc.to_world());
+                    let world = doc.to_world_expanded(project.vfs.as_ref()).unwrap_or_else(|e| {
+                        log::warn!("Prefab expansion failed in '{}': {e}", path.display());
+                        doc.to_world()
+                    });
+                    let mut st = EngineState::from_world(world);
                     if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
                         st.settings = rs;
                     }
@@ -441,7 +447,11 @@ impl EngineHost {
         {
             match SceneDoc::load_from_vfs(project.vfs.as_ref(), &project.manifest.startup_scene) {
                 Ok(doc) => {
-                    let mut st = EngineState::from_world(doc.to_world());
+                    let world = doc.to_world_expanded(project.vfs.as_ref()).unwrap_or_else(|e| {
+                        log::warn!("Prefab expansion failed in startup scene: {e}");
+                        doc.to_world()
+                    });
+                    let mut st = EngineState::from_world(world);
                     if let Some(rs) = doc.render_settings.or_else(|| project.manifest.render_defaults.clone()) {
                         st.settings = rs;
                     }
@@ -631,6 +641,7 @@ impl EngineHost {
             status_message,
             preview_game_camera: false,
             pending_rest_to_live_copy: false,
+            pending_mpm_live_sync: false,
             pending_mpm_reset: false,
             pending_step_ticks: 0,
             pending_step_dt: None,
@@ -661,6 +672,7 @@ impl EngineHost {
             video_cache: crate::video_bridge::VideoPlaybackCache::default(),
             pending_video_dt: 0.0,
             dynamic_splat_ranges: HashMap::new(),
+            dynamic_splat_active_counts: HashMap::new(),
             loaded_custom_graph_uris: HashMap::new(),
         };
         host.load_project_vfx_assets();
@@ -742,6 +754,8 @@ impl EngineHost {
         self.renderer.reset_painterly_history();
         self.loaded_custom_graph_uris.clear();
         self.dynamic_splat_ranges.clear();
+        self.dynamic_splat_active_counts.clear();
+        self.pending_mpm_live_sync = false;
         self.pending_video_dt = 0.0;
         let asset_vfs: Arc<dyn engine_assets::asset_server::AssetByteSource> =
             Arc::new(VfsAssetByteSource(Arc::clone(&project.vfs)));
@@ -1184,6 +1198,12 @@ impl EngineHost {
     }
 
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if let Err(e) = engine_scene::scene_doc::expand_prefab_refs_in_world(
+            &mut self.state.world,
+            self.project.vfs.as_ref(),
+        ) {
+            log::warn!("PrefabRefComp expansion warning: {e}");
+        }
         self.edit_anim_preview_active = false;
         self.edit_anim_preview_bones.clear();
         self.pending_mpm_rest_instance_restore = false;
@@ -1268,6 +1288,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
+            self.dynamic_splat_active_counts.clear();
         }
         if find_active_chemistry_entity(&self.state.world).is_none() {
             self.chemistry_surface.deactivate_and_restore();
@@ -1819,6 +1840,8 @@ impl EngineHost {
         self.clock.reset();
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
+        self.pending_mpm_live_sync = false;
+        self.dynamic_splat_active_counts.clear();
         self.pending_mpm_reset = true;
         self.pending_sim_ticks = 0;
         self.pending_script_ticks = 0;
@@ -1922,6 +1945,8 @@ impl EngineHost {
         self.renderer.reset_volume_sim();
         self.renderer.reset_painterly_history();
         self.pending_rest_to_live_copy = false;
+        self.pending_mpm_live_sync = false;
+        self.dynamic_splat_active_counts.clear();
         self.pending_mpm_reset = false;
         self.pending_step_ticks = 0;
         self.pending_sim_ticks = 0;
@@ -1997,6 +2022,8 @@ impl EngineHost {
         self.renderer.reset_painterly_history();
         self.loaded_custom_graph_uris.clear();
         self.dynamic_splat_ranges.clear();
+        self.dynamic_splat_active_counts.clear();
+        self.pending_mpm_live_sync = false;
         self.pending_video_dt = 0.0;
         self.current_scene_uri = self.resolve_scene_uri_for_path(path);
         let _ = self.run_sync_schedule(device, queue, None);
@@ -2432,8 +2459,17 @@ impl EngineHost {
         self.pending_vfx_ticks = self.pending_vfx_ticks.saturating_add(fixed_ticks);
         self.pending_sim_dt = tick_dt;
 
-        // Godot-style per-render-frame `on_frame(ctx, self, dt)` hook when actively playing
+        // Godot-style per-render-frame `on_frame(ctx, self, dt)` (and initial `on_ready`) when actively playing.
+        // Always flush pending ECS/Render sync and `copy_rest_to_live` BEFORE running Luau so frame-0
+        // `ctx.splat.update_range` patches are never overwritten by a deferred rest->live copy!
         if matches!(self.mode, EngineMode::Play { paused: false }) {
+            if !self.state.dirty.is_empty()
+                || !self.state.pending_runtime_hooks.is_empty()
+                || self.pending_mpm_rest_instance_restore
+            {
+                self.run_sync_stages_from_flush(device, queue);
+            }
+            self.flush_pending_rest_to_live_copy(device, queue);
             let eff_cam = self.effective_camera();
             if let Some(mut pw) = self.play_world.take() {
                 self.push_script_runtime_snapshot(&eff_cam);
@@ -2482,6 +2518,7 @@ impl EngineHost {
             self.pending_script_ticks = 0;
             return false;
         }
+        self.flush_pending_rest_to_live_copy(device, queue);
         let ticks = self.pending_script_ticks;
         self.pending_script_ticks = 0;
         let tick_dt = self.pending_sim_dt;
@@ -2779,9 +2816,32 @@ impl EngineHost {
                         log::warn!("ctx.render.set_param('{graph}', '{buffer}') failed: {e}");
                     }
                 }
+                ScriptRenderExtCmd::ApplyLightingPreset { uri_or_json } => {
+                    let trimmed = uri_or_json.trim();
+                    let parsed = if trimmed.starts_with('{') {
+                        serde_json::from_str::<engine_core::render_settings::LightingAtmospherePreset>(
+                            trimmed,
+                        )
+                        .map_err(|e| format!("Invalid lighting preset JSON table: {e}"))
+                    } else {
+                        self.project.vfs.read_res_string(trimmed).and_then(|text| {
+                            ron::from_str::<engine_core::render_settings::LightingAtmospherePreset>(
+                                &text,
+                            )
+                            .or_else(|_| serde_json::from_str(&text))
+                            .map_err(|e| format!("Invalid LightingAtmospherePreset '{trimmed}': {e}"))
+                        })
+                    };
+                    match parsed {
+                        Ok(preset) => preset.apply_to(&mut self.state.settings),
+                        Err(e) => log::warn!("ctx.render.apply_lighting_preset failed: {e}"),
+                    }
+                }
             }
         }
 
+        let mut frame_upload_pixels: usize = 0;
+        let mut upload_budget_warned = false;
         for cmd in &out.texture_cmds {
             match cmd {
                 ScriptTextureCmd::Create {
@@ -2803,6 +2863,27 @@ impl EngineHost {
                     srgb,
                     bytes,
                 } => {
+                    let pixels = (*width as usize).saturating_mul(*height as usize);
+                    let next_total = frame_upload_pixels.saturating_add(pixels);
+                    if next_total > engine_core::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS {
+                        log::warn!(
+                            "[script-tex] Rejected ctx.texture.upload_rgba8('{name}', {width}x{height}): \
+                             per-frame upload budget ({next_total} > {} pixels) exceeded. \
+                             Avoid CPU soft-rasterizing into dynamic textures; render 3D scenes via 3DGS splats/meshes.",
+                            engine_core::render_ext::SCRIPT_TEX_UPLOAD_MAX_PIXELS
+                        );
+                        continue;
+                    }
+                    frame_upload_pixels = next_total;
+                    if !upload_budget_warned
+                        && frame_upload_pixels > engine_core::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
+                    {
+                        upload_budget_warned = true;
+                        log::warn!(
+                            "[script-tex] High per-frame texture upload ({frame_upload_pixels} > {} pixels) on slot '{name}'",
+                            engine_core::render_ext::SCRIPT_TEX_UPLOAD_WARN_PIXELS
+                        );
+                    }
                     let _ = self.renderer.dynamic_textures_mut().upload_rgba8(
                         device,
                         queue,
@@ -2860,24 +2941,71 @@ impl EngineHost {
                 let cap = self.dynamic_splat_ranges[&patch.entity].1;
                 patch.splats.len().min((cap - patch.offset) as usize)
             };
+            let (default_fp, default_ramp, default_outline_group) = if patch.entity.0 != 0 {
+                let w = self.active_world();
+                if let Some(he) = w.hecs_entity(patch.entity) {
+                    if let Ok(mat) = w.ecs.get::<&engine_splat::MaterialComp>(he) {
+                        (mat.footprint, mat.ramp_id, mat.outline_group_id)
+                    } else {
+                        (FootprintShape::default(), 0u8, 0u16)
+                    }
+                } else {
+                    (FootprintShape::default(), 0u8, 0u16)
+                }
+            } else {
+                (FootprintShape::default(), 0u8, 0u16)
+            };
             let gpu_splats: Vec<SplatGpu> = patch.splats[..max_len]
                 .iter()
                 .map(|pt| {
+                    let sx = pt.scale[0].max(1e-4);
+                    let sy = pt.scale[1].max(1e-4);
+                    let sz = pt.scale[2].max(1e-4);
+                    let cov = if let Some(r) = pt.rot {
+                        let q_raw = glam::Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+                        let q = if q_raw.length_squared() > 1e-8 {
+                            q_raw.normalize()
+                        } else {
+                            glam::Quat::IDENTITY
+                        };
+                        let rot_m = glam::Mat3::from_quat(q);
+                        let m0 = rot_m.x_axis * sx;
+                        let m1 = rot_m.y_axis * sy;
+                        let m2 = rot_m.z_axis * sz;
+                        let r0 = Vec3::new(m0.x, m1.x, m2.x);
+                        let r1 = Vec3::new(m0.y, m1.y, m2.y);
+                        let r2 = Vec3::new(m0.z, m1.z, m2.z);
+                        [
+                            r0.dot(r0),
+                            r0.dot(r1),
+                            r0.dot(r2),
+                            r1.dot(r1),
+                            r1.dot(r2),
+                            r2.dot(r2),
+                        ]
+                    } else {
+                        [sx * sx, 0.0, 0.0, sy * sy, 0.0, sz * sz]
+                    };
+                    let fp = pt
+                        .footprint
+                        .and_then(|idx| FootprintShape::ALL.get(idx as usize).copied())
+                        .unwrap_or(default_fp);
+                    let ramp = pt
+                        .ramp_id
+                        .map(|r| r.min(255) as u8)
+                        .unwrap_or(default_ramp);
+                    let kind_id = pt
+                        .outline_group_id
+                        .map(|g| g.min(u16::MAX as u32) as u16)
+                        .unwrap_or(default_outline_group);
                     SplatGpu::new(
                         Vec3::from(pt.pos),
                         pt.opacity,
-                        [
-                            pt.scale[0] * pt.scale[0],
-                            0.0,
-                            0.0,
-                            pt.scale[1] * pt.scale[1],
-                            0.0,
-                            pt.scale[2] * pt.scale[2],
-                        ],
+                        cov,
                         pt.color,
-                        0,
-                        0,
-                        FootprintShape::default(),
+                        ramp,
+                        kind_id,
+                        fp,
                         0,
                         Vec3::from(pt.normal),
                         AnimMode::Static,
@@ -2893,7 +3021,65 @@ impl EngineHost {
                 if end > start {
                     self.pool_splats_cpu[start..end].copy_from_slice(&gpu_splats[..(end - start)]);
                 }
+                if patch.entity.0 != 0 {
+                    let prev_active = self
+                        .dynamic_splat_active_counts
+                        .get(&patch.entity)
+                        .copied()
+                        .unwrap_or(0);
+                    self.dynamic_splat_active_counts
+                        .insert(patch.entity, prev_active.max(patch.offset + (n as u32)));
+                }
             }
+        }
+
+        for cmd in &out.splat_active_counts {
+            let Some(&(base, cap)) = self.dynamic_splat_ranges.get(&cmd.entity) else {
+                continue;
+            };
+            let target = cmd.count.min(cap);
+            let prev = self
+                .dynamic_splat_active_counts
+                .get(&cmd.entity)
+                .copied()
+                .unwrap_or(cap);
+            if target < prev {
+                let placeholder = SplatGpu::new(
+                    Vec3::ZERO,
+                    0.0,
+                    [0.0001, 0.0, 0.0, 0.0001, 0.0, 0.0001],
+                    [0, 0, 0],
+                    0,
+                    0,
+                    FootprintShape::default(),
+                    0,
+                    Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                let mut cur = target;
+                while cur < prev {
+                    let chunk = ((prev - cur) as usize).min(16_384);
+                    let zeros = vec![placeholder; chunk];
+                    if let Ok(n) = self.pool.patch_splat_slice(queue, base + cur, &zeros) {
+                        let start = (base + cur) as usize;
+                        let end = (start + n).min(self.pool_splats_cpu.len());
+                        if end > start {
+                            self.pool_splats_cpu[start..end]
+                                .copy_from_slice(&zeros[..(end - start)]);
+                        }
+                        if n == 0 {
+                            break;
+                        }
+                        cur += n as u32;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            self.dynamic_splat_active_counts.insert(cmd.entity, target);
         }
     }
 
@@ -3412,7 +3598,12 @@ impl EngineHost {
         self.char_move_holds.clear();
         self.pending_clicked_ui_nodes.clear();
 
-        let new_edit_world = doc.to_world();
+        let new_edit_world = doc
+            .to_world_expanded(self.project.vfs.as_ref())
+            .unwrap_or_else(|e| {
+                log::warn!("Prefab expansion failed on scene transition '{uri}': {e}");
+                doc.to_world()
+            });
         if let Some(rs) = doc.render_settings {
             self.state.settings = rs;
         }
@@ -3788,6 +3979,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
+            self.dynamic_splat_active_counts.clear();
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -4633,6 +4825,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
+            self.dynamic_splat_active_counts.clear();
             self.pending_rest_to_live_copy = true;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -5588,6 +5781,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|b| (b.entity_id, (b.splat_offset, b.capacity)))
                 .collect();
+            self.dynamic_splat_active_counts.clear();
         }
         self.pool.set_use_live(true);
         self.pending_rest_to_live_copy = true;
@@ -6618,6 +6812,23 @@ impl EngineHost {
         }
     }
 
+    fn flush_pending_rest_to_live_copy(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.pending_rest_to_live_copy {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("flush_rest_to_live_copy"),
+            });
+            self.pool.copy_rest_to_live(&mut enc);
+            queue.submit(Some(enc.finish()));
+            self.pending_rest_to_live_copy = false;
+            self.skinner.mark_dirty();
+            self.terrain_trails.mark_dirty();
+            self.chemistry_surface.mark_dirty();
+            if self.mode.is_playing() && self.mpm.particle_count() > 0 {
+                self.pending_mpm_live_sync = true;
+            }
+        }
+    }
+
     pub fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if !self.state.dirty.is_empty()
             || !self.state.pending_runtime_hooks.is_empty()
@@ -6640,17 +6851,8 @@ impl EngineHost {
             self.mpm.reset_to_rest(queue);
             self.pending_mpm_reset = false;
         }
-        let mut live_copied_needs_mpm_sync = false;
-        if self.pending_rest_to_live_copy {
-            let mut enc = device.create_command_encoder(&Default::default());
-            self.pool.copy_rest_to_live(&mut enc);
-            queue.submit(Some(enc.finish()));
-            self.pending_rest_to_live_copy = false;
-            self.skinner.mark_dirty();
-            self.terrain_trails.mark_dirty();
-            self.chemistry_surface.mark_dirty();
-            live_copied_needs_mpm_sync = has_mpm;
-        }
+        self.flush_pending_rest_to_live_copy(device, queue);
+        let mut live_copied_needs_mpm_sync = std::mem::take(&mut self.pending_mpm_live_sync) && has_mpm;
 
         if lockstep_ticks > 1 {
             // Deterministic tick-by-tick lockstep (`ScriptAndGas -> Animation -> Physics`) for multi-frame `step_sim`!
@@ -7239,7 +7441,12 @@ impl EngineHost {
         let ron_text = String::from_utf8(bytes)
             .map_err(|e| format!("Custom RenderGraph '{trimmed}' is not valid UTF-8: {e}"))?;
         let spec: engine_core::render_ext::CustomRenderGraphSpec = ron::from_str(&ron_text)
-            .map_err(|e| format!("Failed to parse Custom RenderGraph '{trimmed}': {e}"))?;
+            .map_err(|e| {
+                format!(
+                    "Failed to parse Custom RenderGraph '{trimmed}': {}",
+                    engine_core::render_ext::explain_custom_render_graph_ron_error(&ron_text, e)
+                )
+            })?;
         let name = spec.name.clone();
         self.register_custom_render_graph_spec(device, queue, spec)?;
         self.loaded_custom_graph_uris
@@ -7329,7 +7536,11 @@ impl EngineHost {
             match cmd {
                 NativeRenderExtCmd::RegisterRenderGraph { ron_spec } => {
                     match ron::from_str::<engine_core::render_ext::CustomRenderGraphSpec>(&ron_spec)
-                    {
+                        .map_err(|e| {
+                            engine_core::render_ext::explain_custom_render_graph_ron_error(
+                                &ron_spec, e,
+                            )
+                        }) {
                         Ok(spec) => {
                             if let Err(e) = self.register_custom_render_graph_spec(device, queue, spec) {
                                 log::warn!("[native-plugin] register_render_graph failed: {e}");

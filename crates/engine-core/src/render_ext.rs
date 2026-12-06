@@ -152,12 +152,10 @@ pub enum CustomRenderHook {
     AfterGeometry,
     /// After deferred PBR + GI + Volumetrics -> `scene_hdr`, before stylization.
     AfterLighting,
-    /// Replaces built-in `pixel_stylize` / `painterly_resolve` when writing `stylized_virtual`.
-    ReplaceStylize,
     /// Immediately after `stylized_virtual` is produced.
     #[default]
     AfterStylize,
-    /// Before Bloom pass (controls Glyphoras glyph/cell order relative to optical bloom).
+    /// Before Bloom pass (controls optical bloom relative to custom post-passes).
     BeforeBloom,
     /// After Bloom pass, before final output composite (ideal for directional/masked scanline CA).
     AfterBloom,
@@ -166,11 +164,10 @@ pub enum CustomRenderHook {
 }
 
 impl CustomRenderHook {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 7] = [
         Self::PreSplatCompute,
         Self::AfterGeometry,
         Self::AfterLighting,
-        Self::ReplaceStylize,
         Self::AfterStylize,
         Self::BeforeBloom,
         Self::AfterBloom,
@@ -182,13 +179,39 @@ impl CustomRenderHook {
             Self::PreSplatCompute => "Pre-Splat Compute",
             Self::AfterGeometry => "After Geometry (G-Buffer)",
             Self::AfterLighting => "After Lighting (Scene HDR)",
-            Self::ReplaceStylize => "Replace Stylize",
             Self::AfterStylize => "After Stylize (Virtual)",
             Self::BeforeBloom => "Before Bloom",
             Self::AfterBloom => "After Bloom",
             Self::AfterFinalComposite => "After Final Composite",
         }
     }
+}
+
+/// Soft warning threshold (4 KB / 1,024 floats) for a CustomRenderGraph `ParamBuf`.
+pub const CUSTOM_PARAM_BUF_WARN_BYTES: u64 = 4_096;
+/// Hard ceiling (16 KB / 4,096 floats) for a CustomRenderGraph `ParamBuf` — prevents stuffing image/tile lookup tables into uniform/param arrays.
+pub const CUSTOM_PARAM_BUF_MAX_BYTES: u64 = 16_384;
+/// Soft warning threshold (256x256 pixels) for per-frame `ctx.texture.upload_rgba8` uploads.
+pub const SCRIPT_TEX_UPLOAD_WARN_PIXELS: usize = 256 * 256;
+/// Hard per-frame budget (512x512 = 262,144 pixels) for `ctx.texture.upload_rgba8` uploads.
+pub const SCRIPT_TEX_UPLOAD_MAX_PIXELS: usize = 512 * 512;
+
+/// Returns `true` when `name` identifies an upstream 3D render/G-Buffer texture produced by SplaX's 3DGS pipeline.
+pub fn is_engine_3d_upstream_tex(name: &str) -> bool {
+    matches!(
+        name,
+        "scene_hdr"
+            | "stylized_virtual"
+            | "bloom_tex"
+            | "output_view"
+            | "final_composite"
+            | "gbuf_albedo"
+            | "gbuf_normal"
+            | "gbuf_depth"
+            | "gbuf_pbr"
+            | "gbuf_mat_kind"
+            | "gbuf_instance"
+    )
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -336,6 +359,89 @@ pub struct CustomRenderGraphSpec {
     pub passes: Vec<CustomPassDesc>,
 }
 
+/// Formats an actionable v0.3.0 migration error when parsing a `.rgraph.ron` specification fails
+/// (for instance when encountering the removed `replace_stylize` hook).
+pub fn explain_custom_render_graph_ron_error(
+    ron_text: &str,
+    err: impl std::fmt::Display,
+) -> String {
+    if ron_text.contains("replace_stylize") || ron_text.contains("ReplaceStylize") {
+        format!(
+            "CustomRenderHook::ReplaceStylize was removed in SplaX v0.3.0 (Splat-First contract): \
+             use a built-in StylizationPipelineMode (`StylizedHdrToPixel`, `PainterlyImpasto`, or `GlyphAscii`) \
+             with `after_lighting`, `after_stylize`, or `before_bloom` hooks instead. (RON error: {err})"
+        )
+    } else {
+        format!("Failed to parse Custom RenderGraph RON: {err}")
+    }
+}
+
+impl CustomRenderGraphSpec {
+    /// Validates SplaX v0.3.0 Splat-First RenderGraph invariants and returns non-fatal warnings.
+    pub fn validate_splat_first_contract(&self) -> Result<Vec<String>, String> {
+        let mut warnings = Vec::new();
+        if self.passes.is_empty() {
+            return Err(format!(
+                "CustomRenderGraph '{}' must declare at least one pass",
+                self.name
+            ));
+        }
+
+        for buf in &self.buffers {
+            let effective_bytes = (buf.size_bytes as u64)
+                .max((buf.initial_floats.len() as u64) * 4)
+                .max(16);
+            if effective_bytes > CUSTOM_PARAM_BUF_MAX_BYTES {
+                return Err(format!(
+                    "CustomRenderGraph '{}' buffer '{}' allocates {} bytes (>{} byte ParamBuf hard limit). \
+                     Do not pack raster/lookup tables into ParamBuf; use DynamicTex assets or native 3DGS resources.",
+                    self.name, buf.name, effective_bytes, CUSTOM_PARAM_BUF_MAX_BYTES
+                ));
+            }
+            if effective_bytes > CUSTOM_PARAM_BUF_WARN_BYTES {
+                warnings.push(format!(
+                    "CustomRenderGraph '{}' buffer '{}' allocates {} bytes (>{} byte warning threshold)",
+                    self.name, buf.name, effective_bytes, CUSTOM_PARAM_BUF_WARN_BYTES
+                ));
+            }
+        }
+
+        if self.hook != CustomRenderHook::PreSplatCompute {
+            let binds_any_upstream = self.passes.iter().any(|p| {
+                p.bindings.iter().any(|b| match b {
+                    CustomBindingRef::EngineTex(tex) => is_engine_3d_upstream_tex(tex),
+                    _ => false,
+                })
+            });
+            if !binds_any_upstream {
+                return Err(format!(
+                    "CustomRenderGraph '{}' at hook {:?} does not bind any upstream 3D engine texture \
+                     (`EngineTex(\"scene_hdr\"|\"stylized_virtual\"|\"bloom_tex\"|\"gbuf_*\")`). \
+                     Standalone 2D shader replacements that discard 3DGS geometry/lighting are disallowed.",
+                    self.name, self.hook
+                ));
+            }
+        } else {
+            let binds_splats = self.passes.iter().any(|p| {
+                p.bindings.iter().any(|b| {
+                    matches!(
+                        b,
+                        CustomBindingRef::ActiveSplatsRead | CustomBindingRef::ActiveSplatsReadWrite
+                    )
+                })
+            });
+            if !binds_splats {
+                warnings.push(format!(
+                    "CustomRenderGraph '{}' at hook PreSplatCompute does not bind ActiveSplatsRead/ActiveSplatsReadWrite",
+                    self.name
+                ));
+            }
+        }
+
+        Ok(warnings)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -379,11 +485,76 @@ mod tests {
         };
 
         let ron_text = ron::ser::to_string_pretty(&spec, Default::default()).unwrap();
-        let ron_back: CustomRenderGraphSpec = ron::from_str(&ron_text).unwrap();
+        let ron_back: CustomRenderGraphSpec = ron::from_str(&ron_text)
+            .map_err(|e| explain_custom_render_graph_ron_error(&ron_text, e))
+            .unwrap();
         assert_eq!(ron_back, spec);
+        assert!(ron_back.validate_splat_first_contract().unwrap().is_empty());
 
         let json_text = serde_json::to_string(&spec).unwrap();
         let json_back: CustomRenderGraphSpec = serde_json::from_str(&json_text).unwrap();
         assert_eq!(json_back, spec);
+    }
+
+    #[test]
+    fn splat_first_contract_rejects_replace_stylize_no_3d_tex_and_oversized_parambuf() {
+        let legacy_ron = r#"(
+            name: "legacy",
+            hook: replace_stylize,
+            passes: [],
+        )"#;
+        let err = ron::from_str::<CustomRenderGraphSpec>(legacy_ron)
+            .map_err(|e| explain_custom_render_graph_ron_error(legacy_ron, e))
+            .unwrap_err();
+        assert!(
+            err.contains("ReplaceStylize"),
+            "expected migration hint, got: {err}"
+        );
+
+        let no_3d_spec = CustomRenderGraphSpec {
+            name: "shadertoy_bypass".to_string(),
+            hook: CustomRenderHook::AfterLighting,
+            enabled: true,
+            priority: 0,
+            textures: Vec::new(),
+            buffers: Vec::new(),
+            passes: vec![CustomPassDesc {
+                id: "bypass".to_string(),
+                kind: CustomPassKind::FullscreenFragment,
+                shader_uri: String::new(),
+                inline_wgsl: None,
+                entry_point: "main".to_string(),
+                bindings: vec![CustomBindingRef::EngineFrameUniform],
+                color_targets: vec![CustomBindingRef::EngineTarget("scene_hdr".to_string())],
+            }],
+        };
+        assert!(no_3d_spec.validate_splat_first_contract().is_err());
+
+        let big_buf_spec = CustomRenderGraphSpec {
+            name: "big_table".to_string(),
+            hook: CustomRenderHook::AfterStylize,
+            enabled: true,
+            priority: 0,
+            textures: Vec::new(),
+            buffers: vec![CustomBufDesc {
+                name: "lut".to_string(),
+                kind: CustomBufKind::Storage,
+                size_bytes: 20_000,
+                initial_floats: Vec::new(),
+            }],
+            passes: vec![CustomPassDesc {
+                id: "p0".to_string(),
+                kind: CustomPassKind::FullscreenFragment,
+                shader_uri: String::new(),
+                inline_wgsl: None,
+                entry_point: "main".to_string(),
+                bindings: vec![
+                    CustomBindingRef::EngineTex("stylized_virtual".to_string()),
+                    CustomBindingRef::ParamBuf("lut".to_string()),
+                ],
+                color_targets: vec![CustomBindingRef::EngineTarget("stylized_virtual".to_string())],
+            }],
+        };
+        assert!(big_buf_spec.validate_splat_first_contract().is_err());
     }
 }

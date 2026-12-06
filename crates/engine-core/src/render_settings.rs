@@ -815,6 +815,7 @@ impl VolSplatBlendMode {
             Self::Auto => match pipeline_mode {
                 StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
                 StylizationPipelineMode::PainterlyImpasto => Self::SortedAlpha,
+                StylizationPipelineMode::GlyphAscii => Self::Stochastic4Spp,
             },
             other => other,
         }
@@ -1047,7 +1048,7 @@ impl Default for LightingSettings {
     }
 }
 
-/// Active stylization rendering pipeline mode: Pixel Art or 3DGS-Native Painterly Impasto.
+/// Active stylization rendering pipeline mode: Pixel Art, Painterly Impasto, or 3DGS Glyph/ASCII.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1059,18 +1060,127 @@ pub enum StylizationPipelineMode {
     /// 3DGS-Native Procedural Layered Impasto Painting (Structure Tensor + 3D Splat Brushstrokes + Impasto Relief + Paper/Ink/Frame).
     #[serde(alias = "painterly")]
     PainterlyImpasto = 1,
+    /// 3DGS-Native Screen-Space Glyph / ASCII Cell Stylization (reads 3DGS `scene_hdr` + G-Buffer depth/normal + optional custom atlas).
+    #[serde(alias = "glyph", alias = "ascii")]
+    GlyphAscii = 2,
 }
 
 impl StylizationPipelineMode {
-    pub const ALL: [StylizationPipelineMode; 2] = [
+    pub const ALL: [StylizationPipelineMode; 3] = [
         StylizationPipelineMode::StylizedHdrToPixel,
         StylizationPipelineMode::PainterlyImpasto,
+        StylizationPipelineMode::GlyphAscii,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::StylizedHdrToPixel => "Pixel Art (HDR -> Pixel)",
             Self::PainterlyImpasto => "Painterly Impasto (3DGS)",
+            Self::GlyphAscii => "Glyph / ASCII (3DGS)",
+        }
+    }
+}
+
+/// Built-in procedural charset or custom `DynamicTexturePool` atlas for `StylizationPipelineMode::GlyphAscii`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GlyphCharsetMode {
+    #[default]
+    AsciiDensity = 0,
+    BlockShade = 1,
+    BotanicalGlyph = 2,
+    CustomAtlas = 3,
+}
+
+impl GlyphCharsetMode {
+    pub const ALL: [Self; 4] = [
+        Self::AsciiDensity,
+        Self::BlockShade,
+        Self::BotanicalGlyph,
+        Self::CustomAtlas,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::AsciiDensity => "ASCII Density (. : - = + * # % @)",
+            Self::BlockShade => "Block / Stipple Shade",
+            Self::BotanicalGlyph => "Botanical / Organic Glyphs",
+            Self::CustomAtlas => "Custom DynamicTexture Atlas",
+        }
+    }
+}
+
+/// Colorization rule for `StylizationPipelineMode::GlyphAscii`.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum GlyphColorMode {
+    #[default]
+    QuantizedSplatColor = 0,
+    MonochromeTinted = 1,
+    TerminalDuotone = 2,
+}
+
+impl GlyphColorMode {
+    pub const ALL: [Self; 3] = [
+        Self::QuantizedSplatColor,
+        Self::MonochromeTinted,
+        Self::TerminalDuotone,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::QuantizedSplatColor => "Quantized 3DGS Scene Color",
+            Self::MonochromeTinted => "Monochrome Tinted",
+            Self::TerminalDuotone => "Terminal Duotone",
+        }
+    }
+}
+
+/// Configuration for the 3DGS-Native Screen-Space Glyph / ASCII stylization pipeline.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct GlyphAsciiSettings {
+    /// Virtual pixel cell size per glyph (`4..=24`, default `8`).
+    pub cell_size_px: u32,
+    pub charset_mode: GlyphCharsetMode,
+    pub color_mode: GlyphColorMode,
+    /// Foreground glyph tint in linear-friendly normalized `[0..1]^3`.
+    pub fg_tint: [f32; 3],
+    /// Cell background fill color `[0..1]^3`.
+    pub bg_color: [f32; 3],
+    /// HDR luminance boost before glyph density mapping (`0.2..=4.0`).
+    pub fg_boost: f32,
+    /// Background color mix behind empty/dark pixels (`0.0..=1.0`).
+    pub bg_mix: f32,
+    /// G-Buffer depth/normal silhouette boost for rim/edge glyph selection (`0.0..=2.0`).
+    pub depth_edge_weight: f32,
+    /// Multi-tap temporal stability weight inside each cell (`0.0..=1.0`).
+    pub jitter_stability: f32,
+    /// Optional `DynamicTexturePool` slot name when `charset_mode == CustomAtlas`.
+    pub custom_atlas_slot: String,
+    /// Columns in `custom_atlas_slot` (`1..=64`).
+    pub atlas_cols: u32,
+    /// Rows in `custom_atlas_slot` (`1..=64`).
+    pub atlas_rows: u32,
+}
+
+impl Default for GlyphAsciiSettings {
+    fn default() -> Self {
+        Self {
+            cell_size_px: 8,
+            charset_mode: GlyphCharsetMode::AsciiDensity,
+            color_mode: GlyphColorMode::QuantizedSplatColor,
+            fg_tint: [0.55, 1.0, 0.72],
+            bg_color: [0.02, 0.04, 0.05],
+            fg_boost: 1.25,
+            bg_mix: 0.15,
+            depth_edge_weight: 0.45,
+            jitter_stability: 0.85,
+            custom_atlas_slot: String::new(),
+            atlas_cols: 16,
+            atlas_rows: 8,
         }
     }
 }
@@ -1808,6 +1918,65 @@ fn default_sun_color() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LightingAtmospherePreset {
+    pub sun_azimuth_deg: Option<f32>,
+    pub sun_elevation_deg: Option<f32>,
+    pub sun_color_srgb: Option<[f32; 3]>,
+    pub relight_strength: Option<f32>,
+    pub ambient_strength: Option<f32>,
+    pub background_srgb: Option<[f32; 3]>,
+    pub pipeline_mode: Option<StylizationPipelineMode>,
+    pub lighting: Option<LightingSettings>,
+    pub color: Option<ColorManagementSettings>,
+    pub post: Option<PostProcessSettings>,
+    pub volumetric_fog: Option<VolumetricFogSettings>,
+    pub glyph_ascii: Option<GlyphAsciiSettings>,
+}
+
+impl LightingAtmospherePreset {
+    /// Applies all present overrides in-place onto `settings` with zero splat geometry rebuild.
+    pub fn apply_to(&self, settings: &mut RenderSettings) {
+        if let Some(v) = self.sun_azimuth_deg {
+            settings.sun_azimuth_deg = v;
+        }
+        if let Some(v) = self.sun_elevation_deg {
+            settings.sun_elevation_deg = v;
+        }
+        if let Some(v) = self.sun_color_srgb {
+            settings.sun_color_srgb = v;
+        }
+        if let Some(v) = self.relight_strength {
+            settings.relight_strength = v;
+        }
+        if let Some(v) = self.ambient_strength {
+            settings.ambient_strength = v;
+        }
+        if let Some(v) = self.background_srgb {
+            settings.background_srgb = v;
+        }
+        if let Some(v) = self.pipeline_mode {
+            settings.pipeline_mode = v;
+        }
+        if let Some(ref v) = self.lighting {
+            settings.lighting = v.clone();
+        }
+        if let Some(ref v) = self.color {
+            settings.color = v.clone();
+        }
+        if let Some(ref v) = self.post {
+            settings.post = v.clone();
+        }
+        if let Some(ref v) = self.volumetric_fog {
+            settings.volumetric_fog = v.clone();
+        }
+        if let Some(ref v) = self.glyph_ascii {
+            settings.glyph_ascii = v.clone();
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettings {
     pub pixel_scale: u32,
@@ -1848,6 +2017,8 @@ pub struct RenderSettings {
     #[serde(default)]
     pub painterly: PainterlySettings,
     #[serde(default)]
+    pub glyph_ascii: GlyphAsciiSettings,
+    #[serde(default)]
     pub debug_config: RenderDebugConfig,
 }
 
@@ -1883,6 +2054,7 @@ impl Default for RenderSettings {
             volume: VolumeSettings::default(),
             volumetric_fog: VolumetricFogSettings::default(),
             painterly: PainterlySettings::default(),
+            glyph_ascii: GlyphAsciiSettings::default(),
             debug_config: RenderDebugConfig::default(),
         }
     }
@@ -2078,6 +2250,14 @@ mod tests {
         assert_eq!(u.post_params[2], 1.0);
         assert_eq!(u.counts_debug, [1234, 2048, DebugView::Normals as u32, 1]);
         assert_eq!(u.sun_color[3], 1.0);
+
+        assert_eq!(StylizationPipelineMode::ALL.len(), 3);
+        assert_eq!(
+            VolSplatBlendMode::Auto.resolve(StylizationPipelineMode::GlyphAscii),
+            VolSplatBlendMode::Stochastic4Spp
+        );
+        let g = GlyphAsciiSettings::default();
+        assert_eq!(g.cell_size_px, 8);
 
         // Enum u8 roundtrips & JsonSchema generation stability
         for fp in FootprintShape::ALL {

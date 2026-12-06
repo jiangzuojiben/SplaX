@@ -21,7 +21,7 @@ cargo run --release -p xtask -- dist-engine --out-dir dist/engine
 cargo run --release -p xtask -- dist-engine --skip-web --out-dir dist/engine
 
 # Verify SHA-256 digests of every staged export template
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.2.0/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.3.0/templates
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
@@ -62,8 +62,10 @@ cargo check -p splax-player-web --target wasm32-unknown-unknown
 python -m http.server 8080 --directory dist/web
 ```
 
-### WebGPU Production Checklist
-- **Shader Limits**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, and 16-byte uniform alignment.
+### WebGPU & Splat-First Production Checklist
+- **Shader & RenderGraph Contracts**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor --strict` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, 16-byte uniform alignment, `ParamBuf <= 16 KB` (`4 KB` warning), and mandatory upstream 3D texture bindings on post hooks (`ReplaceStylize` removed; native `StylizedHdrToPixel`, `PainterlyImpasto`, and `GlyphAscii` built into the engine).
+- **Offline Splat Baking**: Convert heavy `ProceduralSdfComp`/`CsgGroupComp` scenes (`splax scene bake-splats --scene ... --out-dir ... --format spz --group-by tag`) or Luau `on_ready` generators (`splax asset bake-script --script ... --out ...spz`) into pre-baked compressed `.spz`/`.splat` assets prior to `splax pack` / `splax build`.
+- **Prefabs & Scene Validation**: `splax doctor --strict` validates `PrefabRefComp` URIs, flags custom-pass scenes lacking 3DGS/surface geometry, and flags scenes with `>500` unbaked SDF entities.
 - **VFS-First External Assets**: `splaxpak` shipping archives bundle external `.glb`/`.ply`/`.vox`/`.cvol`, shaders, and frames via `AssetByteSource`, loading without raw disk files.
 - **Fonts**: Bundled `SmileySans-Oblique.woff2` lives under `templates/web_shell/fonts/` for zero external CDN dependency.
 - **Audio, Video & Input**: Browser WebAudio unlocks on first user gesture; `VideoSourceComp::WebVideoElement` syncs `<video>` elements via `copyExternalImageToTexture`; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.

@@ -7,14 +7,21 @@
 //! - `splax scene {new, load, save, presets}`
 //! - `splax rpc discover` (OpenRPC 1.3.2!)
 
-use engine_ecs::components::EntityId;
-use engine_ecs::world::{EntityBlueprint, GameWorld};
+use engine_assets::asset_server::{AssetByteSource, AssetServer};
+use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_splats_to_path};
+use engine_core::render_settings::{AnimMode, FootprintShape};
+use engine_ecs::components::{CsgGroupComp, DynamicSplatComp, EntityId, ScriptComp, SplatAssetRefComp, Tags};
+use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
 use engine_runtime::ui_bridge::{find_clickable_ui_node, inspect_world_ui, set_world_ui_text};
-use engine_scene::scene_doc::SceneDoc;
+use engine_scene::scene_doc::{SceneDoc, assemble_scene_instances, expand_prefab_refs_in_world};
 use engine_script::{LuauRuntime, generate_luau_type_stubs, generate_luaurc_json};
-use engine_vfs::ProjectContext;
-use std::collections::HashSet;
+use engine_splat::ProceduralSdfComp;
+use engine_splat::types::SplatGpu;
+use engine_vfs::{ProjectContext, Vfs};
+use glam::{Mat3, Mat4, Quat, Vec3};
+use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// `splax script types [--project <dir>]` — write `.splax/types/splax.d.luau` & `.luaurc`.
 pub fn run_script_types(project_opt: Option<&Path>) -> Result<serde_json::Value, String> {
@@ -279,5 +286,409 @@ pub fn run_scene_new_offline(name: &str, out: &Path) -> Result<serde_json::Value
         "scene": name,
         "schema_version": doc.schema_version,
         "entity_count": doc.entities.len(),
+    }))
+}
+
+struct CliVfsByteSource(Arc<dyn Vfs>);
+
+impl AssetByteSource for CliVfsByteSource {
+    fn read_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
+        self.0.read_res_bytes(uri)
+    }
+
+    fn exists(&self, uri: &str) -> bool {
+        self.0.exists_res(uri)
+    }
+}
+
+fn sanitize_bake_stem(raw: &str) -> String {
+    let out: String = raw
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if out.trim_matches('_').is_empty() {
+        "group".to_string()
+    } else {
+        out
+    }
+}
+
+fn asset_ext_for_format(fmt: AssetFormat) -> &'static str {
+    match fmt {
+        AssetFormat::Spz => "spz",
+        AssetFormat::CompressedPly => "compressed.ply",
+        AssetFormat::Ply => "ply",
+        AssetFormat::DotSplat => "splat",
+        AssetFormat::InkRaw => "bin",
+        AssetFormat::Glb => "glb",
+        AssetFormat::Gltf => "gltf",
+        AssetFormat::Obj => "obj",
+        AssetFormat::Vox => "vox",
+    }
+}
+
+/// Offline `splax scene bake-splats` — bakes SDF/CSG entities into compressed `.spz`/`.splat`/`.ply`
+/// assets and writes a lightweight baked `.ron` scene replacing baked SDFs with `SplatAssetRefComp`.
+pub fn run_scene_bake_splats_offline(
+    project_dir_opt: Option<&Path>,
+    scene: &str,
+    out_dir: &Path,
+    format: &str,
+    group_by: &str,
+    out_scene_opt: Option<&Path>,
+    res: Option<f32>,
+) -> Result<serde_json::Value, String> {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let fmt = AssetFormat::from_str_name(format).ok_or_else(|| {
+        format!("Unknown --format '{format}' (expected spz, splat, ply, or compressed.ply)")
+    })?;
+    let ctx_opt = ProjectContext::discover(project_dir_opt).ok();
+    let doc = if scene.starts_with("res://") {
+        let ctx = ctx_opt
+            .as_ref()
+            .ok_or_else(|| format!("Cannot resolve '{scene}' without a project context"))?;
+        SceneDoc::load_from_vfs(ctx.vfs.as_ref(), scene)?
+    } else {
+        SceneDoc::load_from_path(Path::new(scene))?
+    };
+
+    let mut world = doc.to_world();
+    let mut assets = AssetServer::new();
+    if let Some(ref ctx) = ctx_opt {
+        let _ = expand_prefab_refs_in_world(&mut world, ctx.vfs.as_ref());
+        assets.set_base_dir(ctx.vfs.project_root().map(|p| p.to_path_buf()));
+        assets.set_byte_source(Some(Arc::new(CliVfsByteSource(Arc::clone(&ctx.vfs)))));
+    }
+
+    let assembled = assemble_scene_instances(&world, &mut assets, res);
+    let mut inst_splats: BTreeMap<u32, Vec<SplatGpu>> = BTreeMap::new();
+    for (sp, &iid) in assembled
+        .local_splats
+        .iter()
+        .zip(assembled.splat_instance_ids.iter())
+    {
+        inst_splats.entry(iid).or_default().push(*sp);
+    }
+
+    let mut baked_ids: HashSet<EntityId> = HashSet::new();
+    let mut grouped_splats: BTreeMap<String, (Vec<SplatGpu>, Option<EntityBlueprint>)> =
+        BTreeMap::new();
+    let group_mode = group_by.trim().to_ascii_lowercase();
+
+    for &eid in world.entity_ids() {
+        let Some(he) = world.hecs_entity(eid) else {
+            continue;
+        };
+        let is_sdf_or_csg = world.ecs.get::<&ProceduralSdfComp>(he).is_ok()
+            || world.ecs.get::<&CsgGroupComp>(he).is_ok();
+        let has_asset_ref = world.ecs.get::<&SplatAssetRefComp>(he).is_ok();
+        if !is_sdf_or_csg || has_asset_ref {
+            continue;
+        }
+        let Some(&inst_idx) = assembled.entity_to_instance.get(&eid) else {
+            continue;
+        };
+        let Some(splats) = inst_splats.get(&inst_idx) else {
+            continue;
+        };
+        if splats.is_empty() {
+            continue;
+        }
+        baked_ids.insert(eid);
+
+        let mut bp = world.export_blueprint(eid).unwrap_or_default();
+        if group_mode == "entity" {
+            let key = format!("{}_{}", sanitize_bake_stem(&bp.name), eid.0);
+            grouped_splats.insert(key, (splats.clone(), Some(bp)));
+        } else {
+            let model = Mat4::from_cols_array_2d(&assembled.instances[inst_idx as usize].model);
+            let world_splats: Vec<SplatGpu> =
+                splats.iter().map(|s| s.transformed(model)).collect();
+            let key = if group_mode == "all" {
+                "baked_scene".to_string()
+            } else {
+                let first_tag = world
+                    .ecs
+                    .get::<&Tags>(he)
+                    .ok()
+                    .and_then(|t| t.0.first().cloned())
+                    .unwrap_or_else(|| "default".to_string());
+                sanitize_bake_stem(&first_tag)
+            };
+            let entry = grouped_splats
+                .entry(key.clone())
+                .or_insert_with(|| (Vec::new(), None));
+            entry.0.extend(world_splats);
+            if entry.1.is_none() {
+                bp.name = format!("Baked_{key}");
+                bp.transform = Default::default();
+                entry.1 = Some(bp);
+            }
+        }
+    }
+
+    std::fs::create_dir_all(out_dir)
+        .map_err(|e| format!("Failed to create '{}': {e}", out_dir.display()))?;
+    let abs_out_dir = out_dir
+        .canonicalize()
+        .unwrap_or_else(|_| out_dir.to_path_buf());
+    let proj_root_canon = ctx_opt
+        .as_ref()
+        .and_then(|c| c.vfs.project_root())
+        .and_then(|r| r.canonicalize().ok());
+    let ext = asset_ext_for_format(fmt);
+    let mut export_opts = AssetExportOptions::default();
+    export_opts.format = fmt;
+
+    let mut exported_files = Vec::new();
+    let mut replacement_entities = Vec::new();
+    let mut total_splats_baked = 0usize;
+
+    for (key, (splats, bp_opt)) in grouped_splats {
+        let out_file = out_dir.join(format!("{key}.{ext}"));
+        export_splats_to_path(&out_file, &splats, &export_opts)?;
+        total_splats_baked += splats.len();
+
+        let abs_file = abs_out_dir.join(format!("{key}.{ext}"));
+        let source_uri = if let Some(ref root_c) = proj_root_canon {
+            if let Ok(rel) = abs_file.strip_prefix(root_c) {
+                format!("res://{}", rel.to_string_lossy().replace('\\', "/"))
+            } else {
+                out_file.to_string_lossy().replace('\\', "/")
+            }
+        } else {
+            out_file.to_string_lossy().replace('\\', "/")
+        };
+
+        let mut bp = bp_opt.unwrap_or_default();
+        bp.components.remove("procedural_sdf");
+        bp.components.remove("sdf");
+        bp.components.remove("csg_group");
+        bp.components.insert(
+            "splat_asset_ref".to_string(),
+            serde_json::to_value(SplatAssetRefComp {
+                source_uri: Some(source_uri.clone()),
+                stylize_pixel: true,
+                ..Default::default()
+            })
+            .map_err(|e| format!("Serialize SplatAssetRefComp: {e}"))?,
+        );
+        replacement_entities.push(bp);
+        exported_files.push(serde_json::json!({
+            "group": key,
+            "path": out_file.display().to_string(),
+            "source_uri": source_uri,
+            "splats": splats.len(),
+        }));
+    }
+
+    let mut new_entities: Vec<EntityBlueprint> = world
+        .export_all_blueprints()
+        .into_iter()
+        .filter(|bp| !bp.id.is_some_and(|id| baked_ids.contains(&id)))
+        .collect();
+    new_entities.extend(replacement_entities);
+
+    let mut baked_doc = doc;
+    baked_doc.entities = new_entities;
+    let out_scene_path = out_scene_opt
+        .map(PathBuf::from)
+        .unwrap_or_else(|| out_dir.join("baked_scene.ron"));
+    baked_doc.save_ron(&out_scene_path)?;
+
+    Ok(serde_json::json!({
+        "baked_sdf_entities": baked_ids.len(),
+        "exported_groups": exported_files,
+        "total_splats_baked": total_splats_baked,
+        "out_scene": out_scene_path.display().to_string(),
+        "format": format,
+        "group_by": group_by,
+    }))
+}
+
+/// Offline `splax asset bake-script` — runs a Luau script's `on_ready` headlessly on a stub
+/// `DynamicSplatComp` entity and exports all `ctx.splat.update_range` points to `.spz`/`.splat`/`.ply`.
+pub fn run_asset_bake_script_offline(
+    project_dir_opt: Option<&Path>,
+    script: &str,
+    out: &Path,
+    entity_capacity: u32,
+) -> Result<serde_json::Value, String> {
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let fmt = AssetFormat::from_path(out).ok_or_else(|| {
+        format!(
+            "Cannot infer export format from '{}'; use .spz, .splat, .ply, or .compressed.ply",
+            out.display()
+        )
+    })?;
+
+    let ctx_opt = ProjectContext::discover(project_dir_opt).ok();
+    let script_path_obj = Path::new(script);
+    let (mut rt, script_mod) = if script_path_obj.is_file() {
+        let abs = script_path_obj
+            .canonicalize()
+            .unwrap_or_else(|_| script_path_obj.to_path_buf());
+        let parent = abs
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let stem = abs
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("bake")
+            .to_string();
+        (LuauRuntime::new(&parent)?, stem)
+    } else if let Some(ref ctx) = ctx_opt {
+        let root = ctx
+            .vfs
+            .project_root()
+            .map(|r| r.join(&ctx.manifest.paths.scripts))
+            .unwrap_or_else(|| PathBuf::from(&ctx.manifest.paths.scripts));
+        let mut r = LuauRuntime::new(&root)?;
+        r.set_vfs(Some(Arc::clone(&ctx.vfs)), ctx.manifest.paths.scripts.clone());
+        (r, script.to_string())
+    } else {
+        return Err(format!("Script '{script}' not found on disk or in project"));
+    };
+
+    let cap = entity_capacity.max(1);
+    let mut world = GameWorld::new(SceneMeta::default());
+    let eid = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "ScriptBakeStub".to_string(),
+            ..Default::default()
+        }
+        .with_comp(
+            "dynamic_splat",
+            &DynamicSplatComp {
+                capacity: cap,
+                initial_uri: None,
+                enabled: true,
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: script_mod.clone(),
+                enabled: true,
+                params: BTreeMap::new(),
+            },
+        ),
+    );
+
+    let step_out = rt.step_tick(
+        &mut world,
+        1.0 / 60.0,
+        0.0,
+        &HashSet::new(),
+        &HashSet::new(),
+    );
+
+    let placeholder = SplatGpu::new(
+        Vec3::ZERO,
+        0.0,
+        [0.0001, 0.0, 0.0, 0.0001, 0.0, 0.0001],
+        [0, 0, 0],
+        0,
+        0,
+        FootprintShape::default(),
+        0,
+        Vec3::Y,
+        AnimMode::Static,
+        0.0,
+        0.0,
+        0.0,
+    );
+    let mut buffer: Vec<SplatGpu> = Vec::new();
+    for patch in &step_out.splat_patches {
+        if patch.entity.0 != 0 && patch.entity != eid {
+            continue;
+        }
+        let start = patch.offset as usize;
+        let needed = start.saturating_add(patch.splats.len()).min(cap as usize);
+        if buffer.len() < needed {
+            buffer.resize(needed, placeholder);
+        }
+        for (i, pt) in patch.splats.iter().enumerate() {
+            let dst = start + i;
+            if dst >= cap as usize {
+                break;
+            }
+            let sx = pt.scale[0].max(1e-4);
+            let sy = pt.scale[1].max(1e-4);
+            let sz = pt.scale[2].max(1e-4);
+            let cov = if let Some(r) = pt.rot {
+                let q_raw = Quat::from_xyzw(r[0], r[1], r[2], r[3]);
+                let q = if q_raw.length_squared() > 1e-8 {
+                    q_raw.normalize()
+                } else {
+                    Quat::IDENTITY
+                };
+                let rot_m = Mat3::from_quat(q);
+                let m0 = rot_m.x_axis * sx;
+                let m1 = rot_m.y_axis * sy;
+                let m2 = rot_m.z_axis * sz;
+                let r0 = Vec3::new(m0.x, m1.x, m2.x);
+                let r1 = Vec3::new(m0.y, m1.y, m2.y);
+                let r2 = Vec3::new(m0.z, m1.z, m2.z);
+                [
+                    r0.dot(r0),
+                    r0.dot(r1),
+                    r0.dot(r2),
+                    r1.dot(r1),
+                    r1.dot(r2),
+                    r2.dot(r2),
+                ]
+            } else {
+                [sx * sx, 0.0, 0.0, sy * sy, 0.0, sz * sz]
+            };
+            let fp = pt
+                .footprint
+                .and_then(|idx| FootprintShape::ALL.get(idx as usize).copied())
+                .unwrap_or_default();
+            let ramp = pt.ramp_id.unwrap_or(0).min(255) as u8;
+            let kind_id = pt.outline_group_id.unwrap_or(0).min(u16::MAX as u32) as u16;
+            buffer[dst] = SplatGpu::new(
+                Vec3::from(pt.pos),
+                pt.opacity,
+                cov,
+                pt.color,
+                ramp,
+                kind_id,
+                fp,
+                0,
+                Vec3::from(pt.normal),
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            );
+        }
+    }
+    let exported: Vec<SplatGpu> = buffer
+        .into_iter()
+        .filter(|s| s.pos_density[3] > 0.0)
+        .collect();
+    if exported.is_empty() {
+        return Err(format!(
+            "Script '{script_mod}' emitted 0 dynamic splats in on_ready"
+        ));
+    }
+
+    let mut export_opts = AssetExportOptions::default();
+    export_opts.format = fmt;
+    export_splats_to_path(out, &exported, &export_opts)?;
+
+    Ok(serde_json::json!({
+        "script": script_mod,
+        "out": out.display().to_string(),
+        "splats_exported": exported.len(),
+        "format": format!("{fmt:?}"),
     }))
 }

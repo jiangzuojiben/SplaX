@@ -2284,6 +2284,32 @@ impl LuauRuntime {
                         out.dirty_instances.push(entity);
                     }
                 }
+                ScriptCommand::SetGroupActive { tag, active } => {
+                    let matching: Vec<EntityId> = world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            world
+                                .hecs_entity(id)
+                                .and_then(|e| {
+                                    world
+                                        .ecs
+                                        .get::<&Tags>(e)
+                                        .ok()
+                                        .map(|t| t.0.iter().any(|x| x == &tag))
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    for id in matching {
+                        if let Some(e) = world.hecs_entity(id) {
+                            let _ = world.ecs.insert_one(e, Active(active));
+                            transform_dirty = true;
+                            out.dirty_instances.push(id);
+                        }
+                    }
+                }
                 ScriptCommand::SetMaterialColor {
                     entity,
                     color,
@@ -3494,6 +3520,9 @@ impl LuauRuntime {
                 }
                 ScriptCommand::SplatPatch(cmd) => {
                     out.splat_patches.push(cmd);
+                }
+                ScriptCommand::SplatSetActiveCount(cmd) => {
+                    out.splat_active_counts.push(cmd);
                 }
             }
         }

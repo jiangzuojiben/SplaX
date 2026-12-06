@@ -1790,3 +1790,588 @@ fn m4_stylized_2_painterly_history_mixbox_pixel_rules_scanline_ca_and_iridescent
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
 }
+
+#[test]
+fn v03_m2_dynamic_splat_frame0_no_race_anisotropic_quat_and_active_count() {
+    use engine_core::render_settings::FootprintShape;
+    use engine_ecs::components::{DynamicSplatComp, ScriptComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::PixelMaterialComp;
+    use engine_vfs::ProjectContext;
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping GPU test (no adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_v03_m2_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+    let manifest = engine_vfs::ProjectManifest {
+        name: "V03M2Test".to_string(),
+        startup_scene: "res://scenes/main.ron".to_string(),
+        ..Default::default()
+    };
+    manifest.save_ron(&tmp_dir.join("splax.project.ron")).unwrap();
+
+    // Frame-0 test: write splats in on_ready WITH anisotropic scale + 45deg quat rotation, NO retryAt hack!
+    // Later toggle via `set_active_count(ctx.owner, 0)` after 0.5s.
+    let lua_src = r#"
+local M = {}
+M._cleared = false
+function M.on_ready(ctx, self)
+    -- 45 deg rotation around Z axis: q = (0, 0, sin(pi/8), cos(pi/8))
+    local s = math.sin(math.pi / 8)
+    local c = math.cos(math.pi / 8)
+    ctx.splat.update_range(ctx.owner, 0, {
+        { pos = { -0.55,  0.35, 0.0 }, scale = { 0.95, 0.35, 0.35 }, rot = { 0, 0, s, c }, color = { 255, 60, 40 }, opacity = 1.0, footprint = 2, outline_group_id = 7, ramp_id = 3 },
+        { pos = {  0.55,  0.35, 0.0 }, scale = { 0.95, 0.35, 0.35 }, rot = { 0, 0, s, c }, color = { 40, 120, 255 }, opacity = 1.0, footprint = 3, outline_group_id = 8, ramp_id = 4 },
+        { pos = { -0.55, -0.35, 0.0 }, scale = { 0.95, 0.35, 0.35 }, rot = { 0, 0, s, c }, color = { 60, 255, 110 }, opacity = 1.0, footprint = 1, outline_group_id = 7, ramp_id = 2 },
+        { pos = {  0.55, -0.35, 0.0 }, scale = { 0.95, 0.35, 0.35 }, rot = { 0, 0, s, c }, color = { 255, 220, 40 }, opacity = 1.0, footprint = 1, outline_group_id = 8, ramp_id = 1 },
+    })
+end
+function M.on_frame(ctx, self, dt)
+    if ctx.sim_time > 0.25 and not M._cleared then
+        M._cleared = true
+        ctx.splat.set_active_count(ctx.owner, 0)
+    end
+end
+return M
+"#;
+    std::fs::write(tmp_dir.join("scripts/dyn_f0.luau"), lua_src).unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    let dyn_id = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "DynQuad".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "dynamic_splat",
+            &DynamicSplatComp {
+                capacity: 16,
+                initial_uri: None,
+                enabled: true,
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                ramp_id: 1,
+                footprint: FootprintShape::HardDisc,
+                outline_group_id: 5,
+                ..PixelMaterialComp::default()
+            },
+        )
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "dyn_f0".to_string(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scenes/main.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 2.2;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.outline_enabled = false;
+    host.state.settings.ambient_strength = 1.0;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+
+    let cam = host.effective_camera();
+    let settings = host.effective_render_settings();
+    host.sync_scene_lighting(&settings);
+    let (_, _, edit_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &settings,
+        0.0,
+        1,
+    );
+
+    // 1. Frame-0 interactive Play (NO pause/step_sim workaround): on_ready MUST survive flush_pending_gpu_state!
+    host.enter_play();
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let cam_p = host.effective_camera();
+    let set_p = host.effective_render_settings();
+    host.sync_scene_lighting(&set_p);
+    let (_, _, f0_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_p,
+        &set_p,
+        0.016,
+        1,
+    );
+    let f0_rmse = rgba8_rgb_rmse(&edit_px, &f0_px);
+    assert!(
+        f0_rmse > 0.025,
+        "Frame-0 on_ready dynamic splats must render immediately without retryAt hack (rmse={f0_rmse:.4})"
+    );
+
+    // 2. Verify anisotropic quaternion rotation wrote non-zero off-diagonal covariance `c01` + packed footprint/ramp/kind_id!
+    let sp0 = host.pool_splats_cpu[0];
+    assert!(
+        sp0.cov0_color[1].abs() > 0.05,
+        "45-deg rotated anisotropic splat must produce non-zero off-diagonal c01 (got {})",
+        sp0.cov0_color[1]
+    );
+    assert!(sp0.pos_density[3] > 0.9);
+    let (kind0, fp0, _) = engine_splat::types::unpack_kind_footprint(sp0.cov1_kind[3]);
+    assert_eq!(kind0, 7);
+    assert_eq!(fp0, FootprintShape::Square); // index 2
+    let (_, ramp0) = engine_splat::types::unpack_rgb_ramp(sp0.cov0_color[3]);
+    assert_eq!(ramp0, 3);
+
+    // 3. Advance sim_time past 0.25s -> Lua calls `ctx.splat.set_active_count(ctx.owner, 0)` -> splats vanish!
+    host.pause_play();
+    host.step_sim(20, Some(1.0 / 60.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host.pause_play(); // toggle pause off to resume Play
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    assert_eq!(
+        host.pool_splats_cpu[0].pos_density[3], 0.0,
+        "set_active_count(0) must zero out previously written dynamic splat density"
+    );
+    let _ = dyn_id;
+    let (_, _, cleared_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam_p,
+        &set_p,
+        0.35,
+        1,
+    );
+    let cleared_rmse = rgba8_rgb_rmse(&edit_px, &cleared_px);
+    assert!(
+        cleared_rmse < 0.01,
+        "After set_active_count(0), dynamic entity must match empty backdrop (rmse={cleared_rmse:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v03_m3_prefab_ref_expansion_and_zero_rebake_lighting_preset_shot_switch() {
+    use engine_core::render_settings::LightingAtmospherePreset;
+    use engine_ecs::components::{PrefabRefComp, ScriptComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::{PrefabBundle, SceneDoc, TRANSIENT_PREFAB_CHILD_TAG};
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+    use engine_vfs::ProjectContext;
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping M3 GPU test (no GPU adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_v03_m3_prefab_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("scenes")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("prefabs")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("presets")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("scripts")).unwrap();
+    engine_vfs::ProjectManifest {
+        name: "V03M3Prefab".to_string(),
+        startup_scene: "res://scenes/main.ron".to_string(),
+        ..Default::default()
+    }
+    .save_ron(&tmp_dir.join("splax.project.ron"))
+    .unwrap();
+
+    // 1. Multi-entity .prefab.ron with relative offset children
+    let child_bp = EntityBlueprint {
+        name: "BeaconCore".to_string(),
+        ..Default::default()
+    }
+    .with_comp(
+        "sdf",
+        &ProceduralSdfComp {
+            shape: SdfShape::Sphere { radius: 0.75 },
+            op: CsgOp::Union,
+            res_override: Some(0.11),
+            ..ProceduralSdfComp::default()
+        },
+    )
+    .with_comp(
+        "material",
+        &PixelMaterialComp {
+            color: [230, 230, 230],
+            ..PixelMaterialComp::default()
+        },
+    );
+    let bundle = PrefabBundle {
+        entities: vec![child_bp],
+    };
+    std::fs::write(
+        tmp_dir.join("prefabs/beacon.prefab.ron"),
+        ron::ser::to_string_pretty(&bundle, Default::default()).unwrap(),
+    )
+    .unwrap();
+
+    // 2. Write two LightingAtmospherePreset files (Day vs Night)
+    let night_preset = LightingAtmospherePreset {
+        ambient_strength: Some(0.12),
+        background_srgb: Some([0.02, 0.03, 0.14]),
+        sun_color_srgb: Some([0.25, 0.45, 1.0]),
+        ..Default::default()
+    };
+    std::fs::write(
+        tmp_dir.join("presets/night.ron"),
+        ron::ser::to_string_pretty(&night_preset, Default::default()).unwrap(),
+    )
+    .unwrap();
+
+    // 3. Director script switching shot group & lighting preset in O(1) at sim_time > 0.1s
+    std::fs::write(
+        tmp_dir.join("scripts/shot_switch.luau"),
+        r#"
+local M = {}
+M._switched = false
+function M.on_frame(ctx, self, dt)
+    if ctx.sim_time > 0.1 and not M._switched then
+        M._switched = true
+        ctx.render.apply_lighting_preset("res://presets/night.ron")
+        ctx.world.set_group_active("shot_day", false)
+        ctx.world.set_group_active("shot_night", true)
+    end
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    // Day shot prefab instance (starts active, red override)
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "DayBeacon".to_string(),
+            tags: vec!["shot_day".to_string()],
+            transform: engine_ecs::components::Transform {
+                pos: [-0.6, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "prefab_ref",
+            &PrefabRefComp {
+                source_uri: "res://prefabs/beacon.prefab.ron".to_string(),
+                overrides: [(
+                    "material".to_string(),
+                    serde_json::json!({ "color": [255, 50, 40] }),
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ),
+    );
+    // Night shot prefab instance (starts inactive, cyan override)
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "NightBeacon".to_string(),
+            tags: vec!["shot_night".to_string()],
+            active: false,
+            transform: engine_ecs::components::Transform {
+                pos: [0.6, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "prefab_ref",
+            &PrefabRefComp {
+                source_uri: "res://prefabs/beacon.prefab.ron".to_string(),
+                overrides: [(
+                    "material".to_string(),
+                    serde_json::json!({ "color": [40, 220, 255] }),
+                )]
+                .into_iter()
+                .collect(),
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Director".to_string(),
+            ..Default::default()
+        }
+        .with_comp(
+            "script",
+            &ScriptComp {
+                script_path: "shot_switch".to_string(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scenes/main.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    // Prefabs must already be expanded into live world & GPU splat pool!
+    assert!(host.state.world.entity_count() >= 5);
+    assert!(host.pool.splat_count > 10);
+    // Saving expanded scene must strip transient prefab children!
+    let saved_doc = SceneDoc::from_world(&host.state.world);
+    assert_eq!(saved_doc.entities.len(), 3);
+    assert!(
+        !saved_doc
+            .entities
+            .iter()
+            .any(|bp| bp.tags.iter().any(|t| t == TRANSIENT_PREFAB_CHILD_TAG))
+    );
+
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 3.2;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.outline_enabled = false;
+    host.state.settings.ambient_strength = 0.85;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+
+    let cam = host.effective_camera();
+    let s_day = host.effective_render_settings();
+    host.sync_scene_lighting(&s_day);
+    let (_, _, day_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_day,
+        0.0,
+        1,
+    );
+
+    // Enter Play, advance past 0.1s -> script switches preset & active groups with ZERO splat re-uploads!
+    host.enter_play();
+    let uploads_before = host.pool.splat_upload_count();
+    host.pause_play();
+    host.step_sim(10, Some(1.0 / 60.0));
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    host.pause_play();
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+    assert_eq!(
+        host.pool.splat_upload_count(),
+        uploads_before,
+        "apply_lighting_preset + set_group_active must execute with ZERO splat re-uploads"
+    );
+    let s_night = host.effective_render_settings();
+    assert!((s_night.ambient_strength - 0.12).abs() < 1e-4);
+    host.sync_scene_lighting(&s_night);
+    let (_, _, night_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_night,
+        0.2,
+        1,
+    );
+    let shot_rmse = rgba8_rgb_rmse(&day_px, &night_px);
+    assert!(
+        shot_rmse > 0.04,
+        "Lighting preset + set_group_active shot switch must visibly transform frame (rmse={shot_rmse:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
+    use engine_core::render_settings::{GlyphCharsetMode, GlyphColorMode, StylizationPipelineMode};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping M4 GlyphAscii GPU test (no GPU adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "HeroSphere".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Sphere { radius: 0.9 },
+                op: CsgOp::Union,
+                res_override: Some(0.09),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [110, 235, 160],
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+
+    let mut host = EngineHost::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        192,
+        144,
+        None,
+    );
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::LoadSceneDoc {
+            doc: SceneDoc::from_world(&world),
+            reframe: true,
+        },
+        None,
+    )
+    .unwrap();
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.distance = 2.6;
+    host.state.settings.pixel_scale = 1;
+    host.renderer.ensure_virtual_size(&gpu.device, 192, 144, 1);
+
+    let cam = host.effective_camera();
+    let mut s = host.effective_render_settings();
+    s.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+    host.sync_scene_lighting(&s);
+    let (_, _, px_pixel) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s,
+        0.0,
+        1,
+    );
+
+    // 1. Native 3DGS GlyphAscii (AsciiDensity)
+    s.pipeline_mode = StylizationPipelineMode::GlyphAscii;
+    s.glyph_ascii.cell_size_px = 8;
+    s.glyph_ascii.charset_mode = GlyphCharsetMode::AsciiDensity;
+    s.glyph_ascii.color_mode = GlyphColorMode::QuantizedSplatColor;
+    let (_, _, px_ascii) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s,
+        0.05,
+        1,
+    );
+    let rmse_ascii = rgba8_rgb_rmse(&px_pixel, &px_ascii);
+    assert!(
+        rmse_ascii > 0.03,
+        "Native GlyphAscii must visibly stylize 3DGS scene_hdr (rmse={rmse_ascii:.4})"
+    );
+
+    // 2. BotanicalGlyph + TerminalDuotone
+    s.glyph_ascii.charset_mode = GlyphCharsetMode::BotanicalGlyph;
+    s.glyph_ascii.color_mode = GlyphColorMode::TerminalDuotone;
+    let (_, _, px_botanical) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s,
+        0.10,
+        1,
+    );
+    let rmse_bot = rgba8_rgb_rmse(&px_ascii, &px_botanical);
+    assert!(
+        rmse_bot > 0.02,
+        "BotanicalGlyph + TerminalDuotone must visibly differ from AsciiDensity (rmse={rmse_bot:.4})"
+    );
+
+    // 3. CustomAtlas uploaded into DynamicTexturePool
+    let mut atlas_rgba = vec![0u8; 64 * 32 * 4];
+    for y in 0..32usize {
+        for x in 0..64usize {
+            let idx = (y * 64 + x) * 4;
+            let bar = if ((x + y) % 4) < 2 { 255 } else { 20 };
+            atlas_rgba[idx] = bar;
+            atlas_rgba[idx + 1] = bar;
+            atlas_rgba[idx + 2] = bar;
+            atlas_rgba[idx + 3] = 255;
+        }
+    }
+    host.renderer
+        .dynamic_textures_mut()
+        .upload_rgba8(&gpu.device, &gpu.queue, "custom_glyphs", 64, 32, false, &atlas_rgba)
+        .unwrap();
+    s.glyph_ascii.charset_mode = GlyphCharsetMode::CustomAtlas;
+    s.glyph_ascii.custom_atlas_slot = "custom_glyphs".to_string();
+    s.glyph_ascii.atlas_cols = 8;
+    s.glyph_ascii.atlas_rows = 4;
+    let (_, _, px_custom) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s,
+        0.15,
+        1,
+    );
+    let rmse_custom = rgba8_rgb_rmse(&px_botanical, &px_custom);
+    assert!(
+        rmse_custom > 0.02,
+        "CustomAtlas charset must visibly sample DynamicTexturePool atlas (rmse={rmse_custom:.4})"
+    );
+}

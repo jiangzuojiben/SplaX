@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, PainterlyReliefLightMode, PainterlySettings, PostProcessSettings,
-    RenderSettings,
+    ColorManagementSettings, GlyphAsciiSettings, PainterlyReliefLightMode, PainterlySettings,
+    PostProcessSettings, RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -326,6 +326,65 @@ impl FinalCompositeUniform {
     }
 }
 
+/// 16-byte aligned 80-byte GPU uniform for the native 3DGS Glyph/ASCII stylization pass.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct GlyphAsciiUniform {
+    /// `[virtual_w, virtual_h, cell_size_px, depth_edge_weight]`
+    pub dims_cell: [f32; 4],
+    /// `[fg_tint.r, fg_tint.g, fg_tint.b, fg_boost]`
+    pub fg_tint_boost: [f32; 4],
+    /// `[bg_color.r, bg_color.g, bg_color.b, bg_mix]`
+    pub bg_color_mix: [f32; 4],
+    /// `[jitter_stability, has_custom_atlas (0/1), atlas_cols, atlas_rows]`
+    pub atlas_params: [f32; 4],
+    /// `[charset_mode, color_mode, cell_size_px_u32, reserved]`
+    pub flags: [u32; 4],
+}
+
+impl GlyphAsciiUniform {
+    pub fn from_settings(
+        g: &GlyphAsciiSettings,
+        virtual_w: u32,
+        virtual_h: u32,
+        has_custom_atlas: bool,
+    ) -> Self {
+        let cell = g.cell_size_px.clamp(4, 24);
+        Self {
+            dims_cell: [
+                virtual_w.max(1) as f32,
+                virtual_h.max(1) as f32,
+                cell as f32,
+                g.depth_edge_weight.clamp(0.0, 2.0),
+            ],
+            fg_tint_boost: [
+                g.fg_tint[0].clamp(0.0, 4.0),
+                g.fg_tint[1].clamp(0.0, 4.0),
+                g.fg_tint[2].clamp(0.0, 4.0),
+                g.fg_boost.clamp(0.2, 4.0),
+            ],
+            bg_color_mix: [
+                g.bg_color[0].clamp(0.0, 2.0),
+                g.bg_color[1].clamp(0.0, 2.0),
+                g.bg_color[2].clamp(0.0, 2.0),
+                g.bg_mix.clamp(0.0, 1.0),
+            ],
+            atlas_params: [
+                g.jitter_stability.clamp(0.0, 1.0),
+                if has_custom_atlas { 1.0 } else { 0.0 },
+                g.atlas_cols.clamp(1, 64) as f32,
+                g.atlas_rows.clamp(1, 64) as f32,
+            ],
+            flags: [
+                g.charset_mode as u32,
+                g.color_mode as u32,
+                cell,
+                0,
+            ],
+        }
+    }
+}
+
 fn srgb_to_linear_f32(c: f32) -> f32 {
     let x = c.clamp(0.0, 1.0);
     if x <= 0.04045 {
@@ -585,5 +644,7 @@ mod tests {
         );
         assert_eq!(u_srgb.params_b[1], 0.0);
         assert_eq!(u_unorm.params_b[1], 1.0);
+        assert_eq!(std::mem::size_of::<GlyphAsciiUniform>(), 80);
+        assert_eq!(std::mem::align_of::<GlyphAsciiUniform>(), 4);
     }
 }

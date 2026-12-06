@@ -560,6 +560,10 @@ impl CustomRenderGraphRuntime {
         spec: CustomRenderGraphSpec,
         shaders_by_uri: &HashMap<String, String>,
     ) -> Result<(), String> {
+        let warnings = spec.validate_splat_first_contract()?;
+        for w in warnings {
+            log::warn!("[custom-rgraph] {w}");
+        }
         let mut local_tex_descs = HashMap::new();
         for t in &spec.textures {
             let fmt = dynamic_format_to_wgpu(t.format);

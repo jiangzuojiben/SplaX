@@ -93,6 +93,8 @@ enum SidecarCmdDto {
     RenderLoadGraph { uri: String },
     RenderSetEnabled { name: String, enabled: bool },
     RenderSetParam { graph: String, buffer: String, values: Vec<f32> },
+    RenderApplyLightingPreset { uri_or_json: String },
+    SetGroupActive { tag: String, active: bool },
     TextureCreate { name: String, width: u32, height: u32, format: String },
     TextureDrawTextGrid {
         name: String,
@@ -111,6 +113,10 @@ enum SidecarCmdDto {
         entity: u64,
         offset: u32,
         splats: Vec<serde_json::Value>,
+    },
+    SplatSetActiveCount {
+        entity: u64,
+        count: u32,
     },
 }
 
@@ -711,6 +717,37 @@ impl LuauRuntime {
                         },
                     );
                 }
+                SidecarCmdDto::RenderApplyLightingPreset { uri_or_json } => {
+                    out.render_cmds.push(
+                        crate::commands::ScriptRenderExtCmd::ApplyLightingPreset { uri_or_json },
+                    );
+                }
+                SidecarCmdDto::SetGroupActive { tag, active } => {
+                    let matching: Vec<EntityId> = world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .filter(|&id| {
+                            world
+                                .hecs_entity(id)
+                                .and_then(|e| {
+                                    world
+                                        .ecs
+                                        .get::<&engine_ecs::components::Tags>(e)
+                                        .ok()
+                                        .map(|t| t.0.iter().any(|x| x == &tag))
+                                })
+                                .unwrap_or(false)
+                        })
+                        .collect();
+                    for id in matching {
+                        if let Some(e) = world.hecs_entity(id) {
+                            let _ = world.ecs.insert_one(e, engine_ecs::components::Active(active));
+                            out.dirty_instances.push(id);
+                        }
+                    }
+                    world.rebuild_children_and_transforms();
+                }
                 SidecarCmdDto::TextureCreate {
                     name,
                     width,
@@ -779,12 +816,31 @@ impl LuauRuntime {
                                 ]
                             })
                             .unwrap_or([255, 255, 255]);
+                        let rot = v.get("rot").and_then(|a| a.as_array()).and_then(|a| {
+                            if a.len() >= 4 {
+                                Some([
+                                    a[0].as_f64()? as f32,
+                                    a[1].as_f64()? as f32,
+                                    a[2].as_f64()? as f32,
+                                    a[3].as_f64()? as f32,
+                                ])
+                            } else {
+                                None
+                            }
+                        });
                         dtos.push(crate::commands::DynamicSplatPointDto {
                             pos: arr3("pos", [0.0, 0.0, 0.0]),
                             scale: arr3("scale", [0.06, 0.06, 0.06]),
+                            rot,
                             color: col,
                             opacity: v.get("opacity").and_then(|x| x.as_f64()).unwrap_or(1.0) as f32,
                             normal: arr3("normal", [0.0, 1.0, 0.0]),
+                            footprint: v.get("footprint").and_then(|x| x.as_u64()).map(|n| n as u32),
+                            outline_group_id: v
+                                .get("outline_group_id")
+                                .and_then(|x| x.as_u64())
+                                .map(|n| n as u32),
+                            ramp_id: v.get("ramp_id").and_then(|x| x.as_u64()).map(|n| n as u32),
                         });
                     }
                     if !dtos.is_empty() {
@@ -794,6 +850,14 @@ impl LuauRuntime {
                             splats: dtos,
                         });
                     }
+                }
+                SidecarCmdDto::SplatSetActiveCount { entity, count } => {
+                    out.splat_active_counts.push(
+                        crate::commands::ScriptSplatActiveCountCmd {
+                            entity: EntityId(entity),
+                            count,
+                        },
+                    );
                 }
             }
         }

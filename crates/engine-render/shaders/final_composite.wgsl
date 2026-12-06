@@ -148,10 +148,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 4. Pipeline Mode Tonemapping:
-    //    - `PainterlyImpasto` (1): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
+    //    - `PainterlyImpasto` (1) / `GlyphAscii` (2): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
     //    - `StylizedHdrToPixel` (0): `stylized_virtual` is already LUT-mapped + quantized SDR.
     var lin_sdr: vec3<f32>;
-    if (comp_u.flags.x == 1u) {
+    if (comp_u.flags.x >= 1u) {
         let hdr_with_bloom = max(base_col + bloom_col, vec3<f32>(0.0));
         lin_sdr = sample_color_lut_3d(hdr_with_bloom);
     } else {

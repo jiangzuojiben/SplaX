@@ -59,7 +59,8 @@ use engine_command::command::{
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{
     BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, DEFAULT_BLOOM_KERNEL_ASSET, ExposureMode,
-    FootprintShape, GiTier, ShadowFilterMode, StylizationPipelineMode, TonemapperKind,
+    FootprintShape, GiTier, GlyphCharsetMode, GlyphColorMode, ShadowFilterMode,
+    StylizationPipelineMode, TonemapperKind,
     WorkingColorSpace,
 };
 use engine_ecs::components::{
@@ -2965,7 +2966,59 @@ transform: Transform {
                         });
                     });
 
-                if s.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
+                if s.pipeline_mode == StylizationPipelineMode::GlyphAscii {
+                    egui::CollapsingHeader::new("Glyph / ASCII (3DGS)")
+                        .default_open(true)
+                        .show(ui, |ui| {
+                            let mut g = s.glyph_ascii.clone();
+                            let mut changed = false;
+                            let mut cell = g.cell_size_px as i32;
+                            if ui.add(egui::Slider::new(&mut cell, 4..=24).text("Cell Size (px)")).changed() {
+                                g.cell_size_px = cell.max(4) as u32;
+                                changed = true;
+                            }
+                            egui::ComboBox::from_label("Charset Mode")
+                                .selected_text(g.charset_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for c in GlyphCharsetMode::ALL {
+                                        changed |= ui.selectable_value(&mut g.charset_mode, c, c.label()).changed();
+                                    }
+                                });
+                            egui::ComboBox::from_label("Color Mode")
+                                .selected_text(g.color_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for c in GlyphColorMode::ALL {
+                                        changed |= ui.selectable_value(&mut g.color_mode, c, c.label()).changed();
+                                    }
+                                });
+                            changed |= ui.add(egui::Slider::new(&mut g.fg_boost, 0.2..=4.0).text("FG Luminance Boost")).changed();
+                            changed |= ui.add(egui::Slider::new(&mut g.bg_mix, 0.0..=1.0).text("BG Fill Mix")).changed();
+                            changed |= ui.add(egui::Slider::new(&mut g.depth_edge_weight, 0.0..=2.0).text("Depth Edge Weight")).changed();
+                            changed |= ui.add(egui::Slider::new(&mut g.jitter_stability, 0.0..=1.0).text("Temporal Stability")).changed();
+                            ui.horizontal(|ui| {
+                                ui.label("FG Tint:");
+                                changed |= ui.color_edit_button_rgb(&mut g.fg_tint).changed();
+                                ui.label("BG:");
+                                changed |= ui.color_edit_button_rgb(&mut g.bg_color).changed();
+                            });
+                            ui.horizontal(|ui| {
+                                ui.label("Atlas Slot:");
+                                changed |= ui.text_edit_singleline(&mut g.custom_atlas_slot).changed();
+                            });
+                            if changed {
+                                s.glyph_ascii = g.clone();
+                                self.out.commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            glyph_ascii: Some(g),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+                        });
+                } else if s.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
                     egui::CollapsingHeader::new("Painterly Impasto (3DGS Brushstrokes)")
                         .default_open(true)
                         .show(ui, |ui| {

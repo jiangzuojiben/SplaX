@@ -182,6 +182,7 @@ mod null_backend {
         LoadGraph { uri: String },
         SetGraphEnabled { name: String, enabled: bool },
         SetParamFloats { graph: String, buffer: String, values: Vec<f32> },
+        ApplyLightingPreset { uri_or_json: String },
     }
 
     #[derive(Clone, Debug)]
@@ -195,9 +196,13 @@ mod null_backend {
     pub struct DynamicSplatPointDto {
         pub pos: [f32; 3],
         pub scale: [f32; 3],
+        pub rot: Option<[f32; 4]>,
         pub color: [u8; 3],
         pub opacity: f32,
         pub normal: [f32; 3],
+        pub footprint: Option<u32>,
+        pub outline_group_id: Option<u32>,
+        pub ramp_id: Option<u32>,
     }
 
     #[derive(Clone, Debug)]
@@ -205,6 +210,12 @@ mod null_backend {
         pub entity: EntityId,
         pub offset: u32,
         pub splats: Vec<DynamicSplatPointDto>,
+    }
+
+    #[derive(Clone, Debug)]
+    pub struct ScriptSplatActiveCountCmd {
+        pub entity: EntityId,
+        pub count: u32,
     }
 
     #[derive(Clone, Debug, Default)]
@@ -234,6 +245,7 @@ mod null_backend {
         pub render_cmds: Vec<ScriptRenderExtCmd>,
         pub texture_cmds: Vec<ScriptTextureCmd>,
         pub splat_patches: Vec<ScriptSplatPatchCmd>,
+        pub splat_active_counts: Vec<ScriptSplatActiveCountCmd>,
         pub logs: Vec<ScriptLogEntry>,
     }
 
@@ -266,6 +278,7 @@ mod null_backend {
             self.render_cmds.extend(other.render_cmds);
             self.texture_cmds.extend(other.texture_cmds);
             self.splat_patches.extend(other.splat_patches);
+            self.splat_active_counts.extend(other.splat_active_counts);
             self.logs.extend(other.logs);
         }
     }

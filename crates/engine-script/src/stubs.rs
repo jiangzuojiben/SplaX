@@ -50,6 +50,7 @@ export type WorldApi = {
     get_name: (entity: EntityId) -> string?,
     is_active: (entity: EntityId) -> boolean,
     set_active: (entity: EntityId, active: boolean) -> (),
+    set_group_active: (tag: string, active: boolean) -> (),
     get_tags: (entity: EntityId) -> { string },
     add_tag: (entity: EntityId, tag: string) -> (),
     remove_tag: (entity: EntityId, tag: string) -> (),
@@ -361,6 +362,7 @@ export type RenderApi = {
     load_graph: (uri: string) -> (),
     set_enabled: (name: string, enabled: boolean) -> (),
     set_param: (graph: string, buffer: string, values: { number }) -> (),
+    apply_lighting_preset: (uri_or_table: string | { [string]: any }) -> (),
 }
 
 export type TextureApi = {
@@ -372,13 +374,18 @@ export type TextureApi = {
 export type DynamicSplatPoint = {
     pos: Vec3,
     scale: Vec3?,
+    rot: { number }?,
     color: ColorRgb?,
     opacity: number?,
     normal: Vec3?,
+    footprint: number?,
+    outline_group_id: number?,
+    ramp_id: number?,
 }
 
 export type SplatApi = {
     update_range: (entity: EntityId, offset: number, points: { DynamicSplatPoint }) -> (),
+    set_active_count: (entity: EntityId, count: number) -> (),
 }
 
 export type DebugApi = {

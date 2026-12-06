@@ -16,7 +16,7 @@ use crate::lighting::{
 };
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, ExposureUniform,
-    FinalCompositeUniform, HISTOGRAM_BINS, PainterlyUniform, compute_bloom_roi,
+    FinalCompositeUniform, GlyphAsciiUniform, HISTOGRAM_BINS, PainterlyUniform, compute_bloom_roi,
 };
 use crate::radix_sort::{
     GpuRadixSorter, RADIX_BLOCK_SIZE, cpu_counting_sort_back_to_front,
@@ -200,6 +200,7 @@ struct StaticPhysicalIds {
     composite_buf: PhysicalId,
     export_composite_buf: PhysicalId,
     painterly_buf: PhysicalId,
+    glyph_ascii_buf: PhysicalId,
     footprint_tex: PhysicalId,
     atlas_sampler: PhysicalId,
     blue_noise_tex: PhysicalId,
@@ -266,6 +267,7 @@ impl StaticPhysicalIds {
             composite_buf: PhysicalId::next(),
             export_composite_buf: PhysicalId::next(),
             painterly_buf: PhysicalId::next(),
+            glyph_ascii_buf: PhysicalId::next(),
             footprint_tex: PhysicalId::next(),
             atlas_sampler: PhysicalId::next(),
             blue_noise_tex: PhysicalId::next(),
@@ -418,6 +420,7 @@ struct FramePrep {
     vol_shadow_slot_rects: Vec<[u32; 4]>,
     compare_mode: DebugCompareMode,
     pipeline_mode: StylizationPipelineMode,
+    glyph_ascii_atlas_slot: String,
     output_w: u32,
     output_h: u32,
 }
@@ -740,6 +743,7 @@ struct StaticPipelines {
     composite_buf: wgpu::Buffer,
     export_composite_buf: wgpu::Buffer,
     painterly_buf: wgpu::Buffer,
+    glyph_ascii_buf: wgpu::Buffer,
     vol_pass_buf: wgpu::Buffer,
     vol_splat_buf: wgpu::Buffer,
     vol_splat_shadow_buf: wgpu::Buffer,
@@ -881,6 +885,11 @@ struct StaticPipelines {
     painterly_history_blend_bgl: wgpu::BindGroupLayout,
     painterly_history_blend_layout_key: LayoutKey,
     painterly_history_blend_pipeline: wgpu::RenderPipeline,
+
+    // 3DGS-Native Screen-Space Glyph / ASCII pipeline
+    glyph_ascii_bgl: wgpu::BindGroupLayout,
+    glyph_ascii_layout_key: LayoutKey,
+    glyph_ascii_pipeline: wgpu::RenderPipeline,
 
     final_composite_bgl: wgpu::BindGroupLayout,
     final_composite_layout_key: LayoutKey,
@@ -1203,6 +1212,12 @@ impl SplatRenderer {
         let painterly_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("painterly_uniform"),
             size: std::mem::size_of::<PainterlyUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let glyph_ascii_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("glyph_ascii_uniform"),
+            size: std::mem::size_of::<GlyphAsciiUniform>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -1808,6 +1823,7 @@ impl SplatRenderer {
                 cache: None,
             });
 
+
         let normal_ewa_resolve_src =
             compose_wgsl(include_str!("../shaders/splat_normal_ewa_resolve.wgsl"));
         let normal_ewa_resolve_shader =
@@ -1867,6 +1883,7 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
 
         // ─── Phase 3A: 3D Clustered Froxel Culling Compute Pipeline ───────────────
         let cluster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -1982,6 +1999,7 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
 
         // ─── Phase 3C: Virtual Hi-Z Min/Max Depth Pyramid Pipelines ──────────────
         let hiz_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2257,6 +2275,7 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
 
         // ─── Pass 4b: Multi-Tier Indirect GI (Sky SH + Surfel VCT + SSGI) & Hi-Z SSR ─
         let gi_ssr_src = compose_wgsl(include_str!("../shaders/gi_ssr_composite.wgsl"));
@@ -2608,6 +2627,7 @@ impl SplatRenderer {
                 cache: None,
             });
 
+
         let painterly_splat_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("painterly_splat_wgsl"),
             source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/painterly_splat.wgsl").into()),
@@ -2679,6 +2699,7 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
 
         let painterly_resolve_src = compose_wgsl(include_str!("../shaders/painterly_resolve.wgsl"));
         let painterly_resolve_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -2769,6 +2790,35 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
+
+        // 3DGS-Native Screen-Space Glyph / ASCII stylization pipeline
+        let glyph_ascii_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("glyph_ascii_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/glyph_ascii.wgsl").into()),
+        });
+        let glyph_ascii_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("glyph_ascii_bgl"),
+            entries: &[
+                uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
+                tex_unfilterable_entry(1),
+                tex_unfilterable_entry(2),
+                tex_unfilterable_entry(3),
+                tex_2d_filterable_entry(4, wgpu::ShaderStages::FRAGMENT),
+                sampler_filter_entry(5, wgpu::ShaderStages::FRAGMENT),
+            ],
+        });
+        let glyph_ascii_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("glyph_ascii_layout"),
+            bind_group_layouts: &[&glyph_ascii_bgl],
+            push_constant_ranges: &[],
+        });
+        let glyph_ascii_pipeline = make_resolve_pipe(
+            "glyph_ascii_pipeline",
+            &glyph_ascii_layout,
+            &glyph_ascii_shader,
+            VirtualTargets::SCENE_HDR_FORMAT,
+        );
 
         // ─── Phase 4E: Output-Res Final Composite (Pixel / Painterly + Bloom + LUT + LensFX + OETF) ─
         let final_comp_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -3422,6 +3472,7 @@ impl SplatRenderer {
                 cache: None,
             });
 
+
         // Track B2: Sorting-Free Blue-Noise Stochastic Transparency (StochasticSplats ICCV 2025)
         let vol_splat_stoch_src =
             compose_vol_splat_wgsl(include_str!("../shaders/vol_splat_stochastic.wgsl"));
@@ -3479,6 +3530,7 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             });
+
 
         // Stochastic 1x/2x2 Resolve + Dual-Track Composite
         let vol_dual_comp_src =
@@ -3673,6 +3725,7 @@ impl SplatRenderer {
                 cache: None,
             });
 
+
         let vol_pool = GpuVolumePool::new(device);
 
         let retained_materials_cap = 256u32;
@@ -3714,6 +3767,7 @@ impl SplatRenderer {
                 composite_buf,
                 export_composite_buf,
                 painterly_buf,
+                glyph_ascii_buf,
                 vol_pass_buf,
                 vol_splat_buf,
                 vol_splat_shadow_buf,
@@ -3824,6 +3878,9 @@ impl SplatRenderer {
                 painterly_history_blend_bgl,
                 painterly_history_blend_layout_key: LayoutKey::next(),
                 painterly_history_blend_pipeline,
+                glyph_ascii_bgl,
+                glyph_ascii_layout_key: LayoutKey::next(),
+                glyph_ascii_pipeline,
                 final_composite_bgl,
                 final_composite_layout_key: LayoutKey::next(),
                 final_composite_pipeline,
@@ -4362,7 +4419,6 @@ impl SplatRenderer {
             for hook in [
                 CustomRenderHook::AfterGeometry,
                 CustomRenderHook::AfterLighting,
-                CustomRenderHook::ReplaceStylize,
                 CustomRenderHook::AfterStylize,
                 CustomRenderHook::BeforeBloom,
                 CustomRenderHook::AfterBloom,
@@ -4768,6 +4824,18 @@ impl SplatRenderer {
         } else if !settings.painterly.history_enabled {
             self.painterly_history = None;
         }
+        let glyph_ascii_atlas_slot = settings.glyph_ascii.custom_atlas_slot.trim().to_string();
+        if settings.pipeline_mode == StylizationPipelineMode::GlyphAscii {
+            let has_custom_atlas = !glyph_ascii_atlas_slot.is_empty()
+                && self.dynamic_textures.contains(&glyph_ascii_atlas_slot);
+            let glyph_u = GlyphAsciiUniform::from_settings(
+                &settings.glyph_ascii,
+                vw,
+                vh,
+                has_custom_atlas,
+            );
+            queue.write_buffer(&self.res.glyph_ascii_buf, 0, bytemuck::bytes_of(&glyph_u));
+        }
 
         let out_w = vw * upscale.max(1);
         let out_h = vh * upscale.max(1);
@@ -4884,6 +4952,7 @@ impl SplatRenderer {
             vol_shadow_slot_rects,
             compare_mode: effective_compare,
             pipeline_mode: settings.pipeline_mode,
+            glyph_ascii_atlas_slot,
             output_w: out_w,
             output_h: out_h,
         }
@@ -8705,39 +8774,7 @@ impl SplatRenderer {
                     res.ids.composite_buf
                 };
 
-                let replace_stylize_active = custom_ctx
-                    .is_some_and(|(cg, _)| cg.has_enabled_hook(CustomRenderHook::ReplaceStylize));
-                if replace_stylize_active {
-                    if let Some((cg, dyn_tex)) = custom_ctx {
-                        let mut slots = HookTexSlots {
-                            scene_hdr: Some(scene_hdr),
-                            stylized_virtual: Some(stylized_virtual),
-                            bloom_tex: Some(bloom_pyramid),
-                            gbuf_albedo: Some(gbuf.albedo),
-                            gbuf_normal: Some(gbuf.normal),
-                            gbuf_depth: Some(gbuf.depth),
-                            gbuf_pbr: Some(gbuf.pbr),
-                            gbuf_mat_kind: Some(gbuf.mat_kind),
-                            gbuf_instance: Some(gbuf.instance_id),
-                            ..Default::default()
-                        };
-                        cg.inject_hook_passes(
-                            graph,
-                            CustomRenderHook::ReplaceStylize,
-                            &mut slots,
-                            &res.cam_buf,
-                            res.ids.cam_buf,
-                            dyn_tex,
-                            virtual_w,
-                            virtual_h,
-                            prep.output_w,
-                            prep.output_h,
-                        );
-                        if let Some(updated) = slots.stylized_virtual {
-                            stylized_virtual = updated;
-                        }
-                    }
-                } else if prep.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
+                if prep.pipeline_mode == StylizationPipelineMode::PainterlyImpasto {
                     let tiles_x = virtual_w.div_ceil(8).max(1);
                     let tiles_y = virtual_h.div_ceil(8).max(1);
 
@@ -9177,6 +9214,100 @@ impl SplatRenderer {
                                 occlusion_query_set: None,
                             });
                             rpass.set_pipeline(&res.painterly_resolve_pipeline);
+                            rpass.set_bind_group(0, bg.as_ref(), &[]);
+                            rpass.draw(0..3, 0..1);
+                        },
+                    );
+                } else if prep.pipeline_mode == StylizationPipelineMode::GlyphAscii {
+                    let atlas_slot = prep.glyph_ascii_atlas_slot.clone();
+                    graph.add_pass(
+                        "glyph_ascii_pass",
+                        RgPassFlags::NONE,
+                        |pb| {
+                            pb.sample_tex(scene_hdr)
+                                .sample_tex(gbuf.depth)
+                                .sample_tex(gbuf.normal)
+                                .color_target(stylized_virtual);
+                        },
+                        move |ctx| {
+                            let (atlas_view, atlas_id, atlas_gen) = custom_ctx
+                                .and_then(|(_, d)| {
+                                    if atlas_slot.is_empty() {
+                                        d.white_fallback()
+                                    } else {
+                                        d.get_view_or_white(Some(&atlas_slot))
+                                    }
+                                })
+                                .unwrap_or((&res.paper_view, res.ids.paper_tex, 0));
+                            let keys = [
+                                PhysicalBindingKey::buffer(res.ids.glyph_ascii_buf, 0),
+                                ctx.resources.tex_binding_key(scene_hdr),
+                                ctx.resources.tex_binding_key(gbuf.depth),
+                                ctx.resources.tex_binding_key(gbuf.normal),
+                                PhysicalBindingKey::texture(atlas_id, atlas_gen),
+                                PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                            ];
+                            let bg = ctx.bind_cache.get_or_create(
+                                res.glyph_ascii_layout_key,
+                                &keys,
+                                || {
+                                    ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                        label: Some("glyph_ascii_bg"),
+                                        layout: &res.glyph_ascii_bgl,
+                                        entries: &[
+                                            wgpu::BindGroupEntry {
+                                                binding: 0,
+                                                resource: res.glyph_ascii_buf.as_entire_binding(),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 1,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    ctx.resources.texture_view(scene_hdr),
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 2,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    ctx.resources.texture_view(gbuf.depth),
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 3,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    ctx.resources.texture_view(gbuf.normal),
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 4,
+                                                resource: wgpu::BindingResource::TextureView(
+                                                    atlas_view,
+                                                ),
+                                            },
+                                            wgpu::BindGroupEntry {
+                                                binding: 5,
+                                                resource: wgpu::BindingResource::Sampler(
+                                                    &res.linear_sampler,
+                                                ),
+                                            },
+                                        ],
+                                    })
+                                },
+                            );
+                            let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                                label: Some("glyph_ascii_pass"),
+                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                    view: ctx.resources.texture_view(stylized_virtual),
+                                    resolve_target: None,
+                                    ops: wgpu::Operations {
+                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                        store: wgpu::StoreOp::Store,
+                                    },
+                                })],
+                                depth_stencil_attachment: None,
+                                timestamp_writes: None,
+                                occlusion_query_set: None,
+                            });
+                            rpass.set_pipeline(&res.glyph_ascii_pipeline);
                             rpass.set_bind_group(0, bg.as_ref(), &[]);
                             rpass.draw(0..3, 0..1);
                         },
@@ -10486,6 +10617,7 @@ impl SplatRenderer {
             vol_shadow_slot_rects: Vec::new(),
             compare_mode: DebugCompareMode::Single,
             pipeline_mode: self.last_pipeline_mode,
+            glyph_ascii_atlas_slot: String::new(),
             output_w: out_w,
             output_h: out_h,
         };

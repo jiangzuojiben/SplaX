@@ -7,8 +7,8 @@ use engine_core::render_settings::{AnimMode, AssetId, FootprintShape, RenderSett
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform,
-    Name, ParticleVolumeComp, PointLightComp, ProceduralAnimComp, RectLightComp, SkyLightComp,
-    SkyLightMode, SplatAssetRefComp, SpotLightComp, Transform,
+    Name, ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
+    SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::bake_scene_script;
@@ -28,12 +28,22 @@ use engine_vfs::Vfs;
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::path::Path;
 
 pub const SCENE_SCHEMA_VERSION: u32 = 1;
+/// Internal tag marking transient entities spawned by `PrefabRefComp` expansion so scene saves
+/// keep only the lightweight `PrefabRefComp` reference instead of duplicating child entities.
+pub const TRANSIENT_PREFAB_CHILD_TAG: &str = "__splax_prefab_child";
+
+/// Multi-entity `.prefab.ron` container (also accepts single `EntityBlueprint` files).
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct PrefabBundle {
+    #[serde(default)]
+    pub entities: Vec<EntityBlueprint>,
+}
 
 fn default_scene_schema_version() -> u32 {
     SCENE_SCHEMA_VERSION
@@ -62,6 +72,14 @@ pub struct SceneDoc {
 }
 
 impl SceneDoc {
+    fn export_non_transient_blueprints(world: &GameWorld) -> Vec<EntityBlueprint> {
+        world
+            .export_all_blueprints()
+            .into_iter()
+            .filter(|bp| !bp.tags.iter().any(|t| t == TRANSIENT_PREFAB_CHILD_TAG))
+            .collect()
+    }
+
     pub fn from_world(world: &GameWorld) -> Self {
         Self {
             schema_version: SCENE_SCHEMA_VERSION,
@@ -70,7 +88,7 @@ impl SceneDoc {
             render_settings: None,
             editor_camera: None,
             volumetric_fog: world.volumetric_fog.clone(),
-            entities: world.export_all_blueprints(),
+            entities: Self::export_non_transient_blueprints(world),
         }
     }
 
@@ -86,7 +104,7 @@ impl SceneDoc {
             render_settings,
             editor_camera,
             volumetric_fog: world.volumetric_fog.clone(),
-            entities: world.export_all_blueprints(),
+            entities: Self::export_non_transient_blueprints(world),
         }
     }
 
@@ -96,6 +114,13 @@ impl SceneDoc {
         world.volumetric_fog = self.volumetric_fog.clone();
         world.spawn_batch(self.entities.iter().cloned());
         world
+    }
+
+    /// Instantiates this scene and recursively expands any `PrefabRefComp` references via `vfs`.
+    pub fn to_world_expanded(&self, vfs: &dyn Vfs) -> Result<GameWorld, String> {
+        let mut world = self.to_world();
+        expand_prefab_refs_in_world(&mut world, vfs)?;
+        Ok(world)
     }
 
     pub fn from_scene_script(script: &SceneScript) -> Self {
@@ -235,6 +260,180 @@ impl SceneDoc {
             .map_err(|e| format!("JSON serialize error: {e}"))?;
         std::fs::write(path, text).map_err(|e| format!("Write error: {e}"))
     }
+}
+
+/// Parses either a single `EntityBlueprint` prefab, a multi-entity `PrefabBundle`, or a `SceneDoc`
+/// formatted as RON or JSON.
+pub fn parse_prefab_blueprints(text: &str, label: &str) -> Result<Vec<EntityBlueprint>, String> {
+    if let Ok(bundle) = ron::from_str::<PrefabBundle>(text) {
+        if !bundle.entities.is_empty() {
+            return Ok(bundle.entities);
+        }
+    }
+    if let Ok(bundle) = serde_json::from_str::<PrefabBundle>(text) {
+        if !bundle.entities.is_empty() {
+            return Ok(bundle.entities);
+        }
+    }
+    if let Ok(bp) = ron::from_str::<EntityBlueprint>(text) {
+        return Ok(vec![bp]);
+    }
+    if let Ok(bp) = serde_json::from_str::<EntityBlueprint>(text) {
+        return Ok(vec![bp]);
+    }
+    if let Ok(doc) = ron::from_str::<SceneDoc>(text) {
+        if !doc.entities.is_empty() {
+            return Ok(doc.entities);
+        }
+    }
+    if let Ok(doc) = serde_json::from_str::<SceneDoc>(text) {
+        if !doc.entities.is_empty() {
+            return Ok(doc.entities);
+        }
+    }
+    Err(format!(
+        "Unable to parse prefab '{label}' as PrefabBundle, EntityBlueprint, or SceneDoc"
+    ))
+}
+
+fn apply_prefab_overrides(
+    bp: &mut EntityBlueprint,
+    overrides: &std::collections::BTreeMap<String, serde_json::Value>,
+) {
+    for (comp_key, override_val) in overrides {
+        if comp_key == "name" {
+            if let Some(s) = override_val.as_str() {
+                bp.name = s.to_string();
+            }
+            continue;
+        }
+        if comp_key == "active" {
+            if let Some(a) = override_val.as_bool() {
+                bp.active = a;
+            }
+            continue;
+        }
+        if let Some(existing) = bp.components.get_mut(comp_key) {
+            if let (Some(dst), Some(src)) = (existing.as_object_mut(), override_val.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+                continue;
+            }
+        }
+        bp.components.insert(comp_key.clone(), override_val.clone());
+    }
+}
+
+fn expand_entity_prefab_recursive(
+    world: &mut GameWorld,
+    host_id: EntityId,
+    vfs: &dyn Vfs,
+    visited_stack: &mut HashSet<String>,
+    depth: usize,
+    spawned_count: &mut usize,
+) -> Result<(), String> {
+    if depth >= 8 {
+        return Err(format!(
+            "PrefabRefComp recursion depth exceeded limit (8) on entity {}",
+            host_id.0
+        ));
+    }
+    let Some(pref) = world
+        .hecs_entity(host_id)
+        .and_then(|he| world.ecs.get::<&PrefabRefComp>(he).ok().map(|p| (*p).clone()))
+    else {
+        return Ok(());
+    };
+    let uri = pref.source_uri.trim().to_string();
+    if uri.is_empty() {
+        return Ok(());
+    }
+    // Idempotency: if host already owns transient expanded children, skip re-expanding.
+    let already_expanded = world.children_of(host_id).into_iter().any(|cid| {
+        world
+            .hecs_entity(cid)
+            .and_then(|ce| {
+                world
+                    .ecs
+                    .get::<&Tags>(ce)
+                    .ok()
+                    .map(|t| t.0.iter().any(|tag| tag == TRANSIENT_PREFAB_CHILD_TAG))
+            })
+            .unwrap_or(false)
+    });
+    if already_expanded {
+        return Ok(());
+    }
+    if !visited_stack.insert(uri.clone()) {
+        return Err(format!(
+            "Cyclic PrefabRefComp reference detected at '{uri}' (depth={depth})"
+        ));
+    }
+
+    let text = vfs
+        .read_res_string(&uri)
+        .map_err(|e| format!("Failed to load PrefabRefComp '{uri}': {e}"))?;
+    let blueprints = parse_prefab_blueprints(&text, &uri)?;
+    let orig_ids: HashSet<EntityId> = blueprints.iter().filter_map(|b| b.id).collect();
+    let mut id_map: HashMap<EntityId, EntityId> = HashMap::new();
+    let mut newly_spawned = Vec::with_capacity(blueprints.len());
+
+    let mut applied_root_overrides = false;
+    for mut bp in blueprints {
+        let old_id = bp.id.take();
+        let is_root = bp.parent.map(|p| !orig_ids.contains(&p)).unwrap_or(true);
+        if is_root && !applied_root_overrides && !pref.overrides.is_empty() {
+            apply_prefab_overrides(&mut bp, &pref.overrides);
+            applied_root_overrides = true;
+        }
+        bp.parent = match bp.parent {
+            Some(old_parent) if orig_ids.contains(&old_parent) => {
+                Some(*id_map.get(&old_parent).unwrap_or(&host_id))
+            }
+            _ => Some(host_id),
+        };
+        if !bp.tags.iter().any(|t| t == TRANSIENT_PREFAB_CHILD_TAG) {
+            bp.tags.push(TRANSIENT_PREFAB_CHILD_TAG.to_string());
+        }
+        let new_id = world.spawn_blueprint(bp);
+        if let Some(oid) = old_id {
+            id_map.insert(oid, new_id);
+        }
+        *spawned_count += 1;
+        newly_spawned.push(new_id);
+    }
+
+    for cid in newly_spawned {
+        expand_entity_prefab_recursive(world, cid, vfs, visited_stack, depth + 1, spawned_count)?;
+    }
+    visited_stack.remove(&uri);
+    Ok(())
+}
+
+/// Recursively expands all `PrefabRefComp` entities in `world` using `vfs` (up to depth 8,
+/// with cycle detection and `PrefabRefComp::overrides` component merging).
+pub fn expand_prefab_refs_in_world(world: &mut GameWorld, vfs: &dyn Vfs) -> Result<usize, String> {
+    let candidates: Vec<EntityId> = world
+        .entity_ids()
+        .iter()
+        .copied()
+        .filter(|&id| {
+            world
+                .hecs_entity(id)
+                .map(|he| world.ecs.get::<&PrefabRefComp>(he).is_ok())
+                .unwrap_or(false)
+        })
+        .collect();
+    let mut spawned_count = 0usize;
+    let mut visited = HashSet::new();
+    for id in candidates {
+        expand_entity_prefab_recursive(world, id, vfs, &mut visited, 0, &mut spawned_count)?;
+    }
+    if spawned_count > 0 {
+        world.rebuild_children_and_transforms();
+    }
+    Ok(spawned_count)
 }
 
 /// Build `AssetImportOptions` from an entity's `SplatAssetRefComp` settings.

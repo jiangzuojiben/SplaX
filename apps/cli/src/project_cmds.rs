@@ -339,7 +339,16 @@ return Player
 }
 
 /// `splax doctor [--project <dir>]` — project health, scene, script syntax & asset ref validator.
+#[allow(dead_code)]
 pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, String> {
+    run_doctor_with_opts(project_dir_opt, false)
+}
+
+/// `splax doctor [--strict] [--project <dir>]` — validates manifest, scenes, prefabs, scripts, and Splat-First contracts.
+pub fn run_doctor_with_opts(
+    project_dir_opt: Option<&Path>,
+    strict: bool,
+) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let ctx = ProjectContext::discover(project_dir_opt)?;
     let mut issues: Vec<String> = Vec::new();
@@ -449,8 +458,35 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
                                 match ron::from_str::<
                                     engine_core::render_ext::CustomRenderGraphSpec,
                                 >(&src)
-                                {
+                                .map_err(|e| {
+                                    engine_core::render_ext::explain_custom_render_graph_ron_error(
+                                        &src, e,
+                                    )
+                                }) {
                                     Ok(spec) => {
+                                        match spec.validate_splat_first_contract() {
+                                            Ok(contract_warnings) => {
+                                                for cw in contract_warnings {
+                                                    if strict {
+                                                        issues.push(format!(
+                                                            "RenderGraph '{}' [strict]: {cw}",
+                                                            p.display()
+                                                        ));
+                                                    } else {
+                                                        warnings.push(format!(
+                                                            "RenderGraph '{}': {cw}",
+                                                            p.display()
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(e) => {
+                                                issues.push(format!(
+                                                    "RenderGraph '{}': {e}",
+                                                    p.display()
+                                                ));
+                                            }
+                                        }
                                         for pass in &spec.passes {
                                             if let Some(ref inline) = pass.inline_wgsl {
                                                 shaders_checked += 1;
@@ -468,7 +504,7 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
                                     }
                                     Err(e) => {
                                         issues.push(format!(
-                                            "RenderGraph '{}': RON parse error: {e}",
+                                            "RenderGraph '{}': {e}",
                                             p.display()
                                         ));
                                     }
@@ -487,12 +523,94 @@ pub fn run_doctor(project_dir_opt: Option<&Path>) -> Result<serde_json::Value, S
         }
     }
 
+    // 5. Inspect scenes for Splat-First health (prefab_ref URIs, 0-geometry custom passes, >500 unbaked SDFs)
+    let mut scenes_checked = 0usize;
+    let mut seen_scene_uris: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+    for rel in ctx.vfs.list_res_dir(&ctx.manifest.paths.scenes) {
+        if rel.ends_with(".ron") {
+            seen_scene_uris.insert(rel.trim_start_matches("res://").to_string());
+        }
+    }
+    let startup_trimmed = ctx.manifest.startup_scene.trim().trim_start_matches("res://");
+    if !startup_trimmed.is_empty() && ctx.vfs.exists_res(startup_trimmed) {
+        seen_scene_uris.insert(startup_trimmed.to_string());
+    }
+    for scene_uri in seen_scene_uris {
+        scenes_checked += 1;
+        match SceneDoc::load_from_vfs(ctx.vfs.as_ref(), &scene_uri) {
+            Ok(doc) => {
+                let mut geom_count = 0usize;
+                let mut unbaked_sdf_count = 0usize;
+                let mut has_custom_pass = false;
+                for bp in &doc.entities {
+                    if bp.has_comp("custom_render_pass") {
+                        has_custom_pass = true;
+                    }
+                    if bp.has_comp("procedural_sdf") && !bp.has_comp("splat_asset_ref") {
+                        unbaked_sdf_count += 1;
+                    }
+                    if bp.has_comp("procedural_sdf")
+                        || bp.has_comp("splat_asset")
+                        || bp.has_comp("splat_asset_ref")
+                        || bp.has_comp("dynamic_splat")
+                        || bp.has_comp("textured_surface")
+                        || bp.has_comp("csg_group")
+                        || bp.has_comp("prefab_ref")
+                    {
+                        geom_count += 1;
+                    }
+                    if let Some(prefab_ref) =
+                        bp.get_comp::<engine_ecs::components::PrefabRefComp>("prefab_ref")
+                    {
+                        let uri = prefab_ref.source_uri.trim();
+                        if uri.is_empty() {
+                            issues.push(format!(
+                                "Scene '{}' entity '{}' has empty PrefabRefComp source_uri",
+                                scene_uri, bp.name
+                            ));
+                        } else if !ctx.vfs.exists_res(uri) {
+                            issues.push(format!(
+                                "Scene '{}' entity '{}' references missing prefab '{}'",
+                                scene_uri, bp.name, uri
+                            ));
+                        }
+                    }
+                }
+                if has_custom_pass && geom_count == 0 {
+                    let msg = format!(
+                        "Scene '{scene_uri}' attaches a Custom RenderGraph with 0 3DGS/surface geometry entities (post-only / shader-bypass anti-pattern)"
+                    );
+                    if strict {
+                        issues.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                }
+                if unbaked_sdf_count > 500 {
+                    let msg = format!(
+                        "Scene '{scene_uri}' contains {unbaked_sdf_count} (>500) unbaked ProceduralSdfComp entities; run `splax scene bake-splats` to bake into persistent splat assets"
+                    );
+                    if strict {
+                        issues.push(msg);
+                    } else {
+                        warnings.push(msg);
+                    }
+                }
+            }
+            Err(e) => {
+                issues.push(format!("Scene '{scene_uri}' failed to parse: {e}"));
+            }
+        }
+    }
+
     Ok(serde_json::json!({
         "healthy": issues.is_empty(),
+        "strict": strict,
         "project_name": ctx.manifest.name,
         "engine_version": ctx.manifest.engine_version,
         "startup_scene": ctx.manifest.startup_scene,
         "startup_scene_ok": startup_ok,
+        "scenes_checked": scenes_checked,
         "scripts_checked": scripts_checked,
         "shaders_checked": shaders_checked,
         "rgraphs_checked": rgraphs_checked,

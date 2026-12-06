@@ -352,7 +352,11 @@ enum Commands {
         template: InitTemplate,
     },
     /// Diagnose project manifest, startup scene, Luau script syntax, and asset references
-    Doctor,
+    Doctor {
+        /// Treat Splat-First architecture warnings (>4KB ParamBuf, 0-geometry custom passes, >500 unbaked SDFs) as errors
+        #[arg(long)]
+        strict: bool,
+    },
     /// Pack a game project into a shipping `.splaxpak` archive (verified with SHA-256)
     Pack {
         /// Output `.splaxpak` file path
@@ -1583,6 +1587,27 @@ enum SceneAction {
         active: bool,
     },
     EntityDelete { id: u64 },
+    /// Offline bake SDF/CSG entities in a scene into `.spz`/`.splat`/`.ply` assets and emit a baked scene `.ron`
+    BakeSplats {
+        /// Scene path or `res://` URI
+        #[arg(long)]
+        scene: String,
+        /// Output directory for baked `.spz`/`.splat`/`.ply` files and baked scene
+        #[arg(long, default_value = "assets/baked")]
+        out_dir: PathBuf,
+        /// Output splat format (`spz`, `splat`, `ply`, `compressed.ply`)
+        #[arg(long, default_value = "spz")]
+        format: String,
+        /// Grouping strategy (`tag`, `entity`, `all`)
+        #[arg(long, default_value = "tag")]
+        group_by: String,
+        /// Optional output baked scene `.ron` path (defaults to `<out_dir>/baked_scene.ron`)
+        #[arg(long)]
+        out_scene: Option<PathBuf>,
+        /// Optional SDF baking voxel resolution override
+        #[arg(long)]
+        res: Option<f32>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1725,6 +1750,18 @@ enum AssetAction {
         vox_voxel_size: Option<f32>,
         #[arg(long)]
         res: Option<f32>,
+    },
+    /// Run a Luau script's `on_ready` headlessly over a DynamicSplatComp stub and export `.spz`/`.splat`/`.ply` directly
+    BakeScript {
+        /// Path to a `.luau` script file or project script module name
+        #[arg(long)]
+        script: String,
+        /// Output `.spz`/`.splat`/`.ply`/`.compressed.ply` asset path
+        #[arg(long)]
+        out: PathBuf,
+        /// DynamicSplat capacity allocated to the stub entity during baking
+        #[arg(long, default_value_t = 65_536)]
+        entity_capacity: u32,
     },
 }
 
@@ -2541,6 +2578,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 )
                 .map_err(CliErr::from_rpc)
             }
+            SceneAction::BakeSplats { .. } => dispatch_offline(cli),
         },
         Commands::Sdf { action } => match action {
             SdfAction::Eval { x, y, z } => query(EngineQuery::SdfEval { pos: [*x, *y, *z] }),
@@ -4071,10 +4109,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 )
                 .map_err(CliErr::from_rpc)
             }
-            AssetAction::Stats { .. } | AssetAction::Convert { .. } => dispatch_offline(cli),
+            AssetAction::Stats { .. }
+            | AssetAction::Convert { .. }
+            | AssetAction::BakeScript { .. } => dispatch_offline(cli),
         },
         Commands::Init { .. }
-        | Commands::Doctor
+        | Commands::Doctor { .. }
         | Commands::Pack { .. }
         | Commands::Build { .. }
         | Commands::Serve { .. }
@@ -4548,6 +4588,17 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         },
 
         Commands::Asset { action } => match action {
+            AssetAction::BakeScript {
+                script,
+                out,
+                entity_capacity,
+            } => sdk_cmds::run_asset_bake_script_offline(
+                cli.project.as_deref(),
+                script,
+                out,
+                *entity_capacity,
+            )
+            .map_err(CliErr::internal),
             AssetAction::Stats {
                 path,
                 res,
@@ -5238,6 +5289,23 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     let saved = save_if_requested(cli, &state)?;
                     Ok(serde_json::json!({ "receipt": receipt, "saved": saved }))
                 }
+                SceneAction::BakeSplats {
+                    scene,
+                    out_dir,
+                    format,
+                    group_by,
+                    out_scene,
+                    res,
+                } => sdk_cmds::run_scene_bake_splats_offline(
+                    cli.project.as_deref(),
+                    scene,
+                    out_dir,
+                    format,
+                    group_by,
+                    out_scene.as_deref(),
+                    *res,
+                )
+                .map_err(CliErr::internal),
             }
         }
 
@@ -8699,8 +8767,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             dir,
             template,
         } => project_cmds::run_init(name, dir.as_deref(), *template).map_err(CliErr::validation),
-        Commands::Doctor => {
-            project_cmds::run_doctor(cli.project.as_deref()).map_err(CliErr::internal)
+        Commands::Doctor { strict } => {
+            project_cmds::run_doctor_with_opts(cli.project.as_deref(), *strict)
+                .map_err(CliErr::internal)
         }
         Commands::Pack { out } => {
             project_cmds::run_pack(cli.project.as_deref(), out).map_err(CliErr::internal)
@@ -12378,6 +12447,187 @@ return T
         );
 
         let _ = pak_host.project.vfs.delete_user("user://save.json");
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn v03_m3_doctor_strict_and_offline_bake_splats_and_bake_script() {
+        use engine_core::render_ext::{
+            CustomBindingRef, CustomBufDesc, CustomBufKind, CustomPassDesc, CustomPassKind,
+            CustomRenderGraphSpec, CustomRenderHook,
+        };
+        use engine_ecs::components::{CustomRenderPassComp, PrefabRefComp};
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+        use engine_scene::scene_doc::SceneDoc;
+        use engine_splat::sdf::{CsgOp, SdfShape};
+        use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let tmp = std::env::temp_dir().join(format!("splax_v03_m3_cli_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(tmp.join("scenes")).unwrap();
+        std::fs::create_dir_all(tmp.join("shaders")).unwrap();
+        std::fs::create_dir_all(tmp.join("scripts")).unwrap();
+        std::fs::create_dir_all(tmp.join("assets/baked")).unwrap();
+
+        let manifest = engine_vfs::ProjectManifest {
+            name: "V03M3Cli".to_string(),
+            startup_scene: "res://scenes/post_only.ron".to_string(),
+            ..Default::default()
+        };
+        manifest.save_ron(&tmp.join("splax.project.ron")).unwrap();
+
+        // 1. Write a .rgraph.ron with >4KB ParamBuf (warning in normal mode, error in --strict)
+        let rgraph = CustomRenderGraphSpec {
+            name: "warn_big_param".to_string(),
+            hook: CustomRenderHook::AfterStylize,
+            enabled: true,
+            priority: 0,
+            textures: Vec::new(),
+            buffers: vec![CustomBufDesc {
+                name: "big_uniform".to_string(),
+                kind: CustomBufKind::Uniform,
+                size_bytes: 5_120,
+                initial_floats: Vec::new(),
+            }],
+            passes: vec![CustomPassDesc {
+                id: "p0".to_string(),
+                kind: CustomPassKind::FullscreenFragment,
+                shader_uri: String::new(),
+                inline_wgsl: None,
+                entry_point: "main".to_string(),
+                bindings: vec![CustomBindingRef::EngineTex("stylized_virtual".to_string())],
+                color_targets: vec![CustomBindingRef::EngineTarget("stylized_virtual".to_string())],
+            }],
+        };
+        std::fs::write(
+            tmp.join("shaders/warn.rgraph.ron"),
+            ron::ser::to_string_pretty(&rgraph, Default::default()).unwrap(),
+        )
+        .unwrap();
+
+        // 2. Scene with CustomRenderPassComp and 0 3DGS geometry + separate scene with missing prefab_ref URI
+        let mut post_only = GameWorld::new(SceneMeta::default());
+        post_only.spawn_blueprint(
+            EntityBlueprint {
+                name: "PostOnly".to_string(),
+                ..Default::default()
+            }
+            .with_comp(
+                "custom_render_pass",
+                &CustomRenderPassComp {
+                    graph_uri: "res://shaders/warn.rgraph.ron".to_string(),
+                    enabled: true,
+                    params: Default::default(),
+                },
+            ),
+        );
+        SceneDoc::from_world(&post_only)
+            .save_ron(&tmp.join("scenes/post_only.ron"))
+            .unwrap();
+
+        let mut broken_prefab = GameWorld::new(SceneMeta::default());
+        broken_prefab.spawn_blueprint(
+            EntityBlueprint {
+                name: "MissingPrefab".to_string(),
+                ..Default::default()
+            }
+            .with_comp(
+                "prefab_ref",
+                &PrefabRefComp {
+                    source_uri: "res://prefabs/does_not_exist.prefab.ron".to_string(),
+                    overrides: Default::default(),
+                },
+            ),
+        );
+        SceneDoc::from_world(&broken_prefab)
+            .save_ron(&tmp.join("scenes/broken_prefab.ron"))
+            .unwrap();
+
+        let doc_strict = project_cmds::run_doctor_with_opts(Some(&tmp), true).unwrap();
+        assert_eq!(doc_strict["healthy"], false);
+        let issues = doc_strict["issues"].as_array().unwrap();
+        assert!(
+            issues.iter().any(|v| v.as_str().unwrap_or("").contains("warning threshold")),
+            "doctor --strict must flag >4KB ParamBuf as error: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|v| v.as_str().unwrap_or("").contains("0 3DGS/surface geometry")),
+            "doctor --strict must flag 0-geometry custom pass scene: {issues:?}"
+        );
+        assert!(
+            issues.iter().any(|v| v.as_str().unwrap_or("").contains("missing prefab")),
+            "doctor --strict must flag missing prefab_ref URI: {issues:?}"
+        );
+
+        // 3. Test `splax scene bake-splats` on a multi-SDF scene grouped by tag -> .spz + baked_scene.ron
+        let mut sdf_world = GameWorld::new(SceneMeta::default());
+        sdf_world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StoneA".to_string(),
+                tags: vec!["corridor".to_string()],
+                ..Default::default()
+            }
+            .with_comp(
+                "sdf",
+                &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.6 },
+                    op: CsgOp::Union,
+                    res_override: Some(0.14),
+                    ..ProceduralSdfComp::default()
+                },
+            )
+            .with_comp("material", &PixelMaterialComp::default()),
+        );
+        let sdf_scene_path = tmp.join("scenes/sdf_world.ron");
+        SceneDoc::from_world(&sdf_world)
+            .save_ron(&sdf_scene_path)
+            .unwrap();
+        let bake_out_dir = tmp.join("assets/baked");
+        let bake_res = sdk_cmds::run_scene_bake_splats_offline(
+            Some(&tmp),
+            "res://scenes/sdf_world.ron",
+            &bake_out_dir,
+            "spz",
+            "tag",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(bake_res["baked_sdf_entities"], 1);
+        assert!(bake_res["total_splats_baked"].as_u64().unwrap_or(0) > 0);
+        assert!(bake_out_dir.join("corridor.spz").is_file());
+        let baked_doc = SceneDoc::load_from_path(&bake_out_dir.join("baked_scene.ron")).unwrap();
+        assert!(baked_doc.entities.iter().any(|bp| bp.has_comp("splat_asset_ref")));
+        assert!(!baked_doc.entities.iter().any(|bp| bp.has_comp("sdf")));
+
+        // 4. Test `splax asset bake-script` -> executes Luau `on_ready` and writes .spz
+        let script_path = tmp.join("scripts/bake_prop.luau");
+        std::fs::write(
+            &script_path,
+            r#"
+local M = {}
+function M.on_ready(ctx, self)
+    ctx.splat.update_range(ctx.owner, 0, {
+        { pos = { 0, 0, 0 }, scale = { 0.4, 0.2, 0.2 }, rot = { 0, 0, 0.38268, 0.92388 }, color = { 240, 120, 40 }, opacity = 0.95 },
+        { pos = { 0.5, 0.2, 0 }, scale = { 0.3, 0.3, 0.3 }, color = { 40, 200, 240 }, opacity = 0.9 },
+    })
+end
+return M
+"#,
+        )
+        .unwrap();
+        let script_spz = tmp.join("assets/baked/from_script.spz");
+        let script_bake_res = sdk_cmds::run_asset_bake_script_offline(
+            Some(&tmp),
+            &script_path.display().to_string(),
+            &script_spz,
+            128,
+        )
+        .unwrap();
+        assert_eq!(script_bake_res["splats_exported"], 2);
+        assert!(script_spz.is_file());
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

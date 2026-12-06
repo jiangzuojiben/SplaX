@@ -48,7 +48,7 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 
 | Namespace | Key Capabilities |
 | :--- | :--- |
-| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, custom data, spatial queries (`raycast`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
+| `ctx.world` | Transform (`get_pos`, `set_pos`, `translate`, `set_rot`, `set_scale`), hierarchy (`get_parent`, `get_children`, `set_parent`), tags, active & batch group toggling (`set_active`, `set_group_active`), custom data, spatial queries (`raycast`, `query_radius`, `overlap_sphere`), runtime color/emissive/light overrides, `spawn_prefab`, `spawn_entity`, `despawn` |
 | `ctx.input` | Enhanced Input `action_state(name)`, `is_action_triggered(name)`, `action_axis2d(name)`, `add_context` / `remove_context`, `begin_rebind` / `save_overrides` / `reset_overrides`, `play_rumble`, plus raw key/mouse polling |
 | `ctx.gas` | `apply_effect`, `activate_ability`, `cancel_abilities_with_tags`, `get_attribute`, `has_tag`, `send_event`, `cue` |
 | `ctx.physics` | MLS-MPM radial/directional impulses (`apply_impulse`, `apply_fluid_impulse`) |
@@ -58,9 +58,9 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly; Level Sequencer `play`, `pause`, `stop`, `seek` |
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
 | `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
-| `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over `.rgraph.ron` + WebGPU-verified WGSL passes |
-| `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for 3D `TexturedSurfaceComp` (`dyn://<slot>`) & custom WGSL bindings |
-| `ctx.splat` | Play-mode bounded GPU splat buffer patching (`update_range`, `<= 16,384` splats/frame) against pre-allocated `DynamicSplatComp` slices with `Stop` rollback |
+| `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over Splat-First `.rgraph.ron` passes, plus zero-rebake `apply_lighting_preset(uri_or_table)` (`LightingAtmospherePreset`) |
+| `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for 3D `TexturedSurfaceComp` (`dyn://<slot>`), native `GlyphAscii` custom atlases, & custom WGSL bindings (per-frame `upload_rgba8` budget warns `>256×256` and rejects `>512×512` pixels) |
+| `ctx.splat` | Frame-0 deterministic GPU splat patching (`update_range` up to `16,384` points/frame with anisotropic quaternion `rot`, `footprint`, `outline_group_id`, `ramp_id`, plus `set_active_count(entity, count)`) with `Stop` rollback |
 | `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |
 
 ---
