@@ -102,6 +102,8 @@ pub struct LightingUniform {
     pub dir_cookie_up: [f32; 4],
     /// `[scroll_u * time, scroll_v * time, cookie_strength, 0.0]`
     pub dir_cookie_offset: [f32; 4],
+    /// `[far0 - 0.1, far1 - 0.1, (far0 - 0.1) / texel0, (far1 - 0.1) / texel1]` for world-consistent PCSS.
+    pub dir_shadow_depth_scale: [f32; 4],
 }
 
 impl Default for LightingUniform {
@@ -220,6 +222,12 @@ pub fn prepare_frame_lighting(
         None => 0u32,
         Some(fp) => (fp as u32) + 1,
     };
+    let shadow_anim_flag = if settings.animate { 1u32 } else { 0u32 };
+    let shadow_time_bits = if settings.animate {
+        input.sim_time.to_bits()
+    } else {
+        0u32
+    };
 
     let mut dir_jobs = Vec::new();
     let shadows_on = settings.lighting.shadows_enabled && input.sun_cast_shadows && total_splats > 0;
@@ -236,7 +244,7 @@ pub fn prepare_frame_lighting(
                     cascade_res as f32,
                 ],
                 proj_focal: [sx0, sx0, 0.1, far0],
-                counts: [total_splats, fp_override, 0, 0],
+                counts: [total_splats, fp_override, shadow_anim_flag, shadow_time_bits],
             },
         });
         if cascade_count > 1 {
@@ -257,7 +265,7 @@ pub fn prepare_frame_lighting(
                         cascade_res as f32,
                     ],
                     proj_focal: [sx1, sx1, 0.1, far1],
-                    counts: [total_splats, fp_override, 0, 0],
+                    counts: [total_splats, fp_override, shadow_anim_flag, shadow_time_bits],
                 },
             });
         }
@@ -339,7 +347,7 @@ pub fn prepare_frame_lighting(
                                     tile_f,
                                 ],
                                 proj_focal: [fy, fy, near, radius],
-                                counts: [total_splats, fp_override, 0, 0],
+                                counts: [total_splats, fp_override, shadow_anim_flag, shadow_time_bits],
                             },
                         });
                     }
@@ -400,7 +408,7 @@ pub fn prepare_frame_lighting(
                                         sub_f,
                                     ],
                                     proj_focal: [fy, fy, near, radius],
-                                    counts: [total_splats, fp_override, 0, 0],
+                                    counts: [total_splats, fp_override, shadow_anim_flag, shadow_time_bits],
                                 },
                             });
                         }
@@ -433,13 +441,13 @@ pub fn prepare_frame_lighting(
     let local_light_count = gpu_lights.len() as u32;
     // Append Directional Sun sentinel at `lights[local_light_count]` so Smolder Volume & Froxel Fog
     // shaders can read Sun direction + linear radiance directly alongside Clustered Local Lights!
-    let sun_strength = settings.relight_strength.max(0.0);
+    let sun_strength = settings.sun_intensity.max(0.0);
     gpu_lights.push(GpuLight {
         pos_inv_radius: [0.0, 0.0, 0.0, 0.0],
         color_intensity: [
-            sun_lin.x * sun_strength * 2.4,
-            sun_lin.y * sun_strength * 2.4,
-            sun_lin.z * sun_strength * 2.4,
+            sun_lin.x * sun_strength * std::f32::consts::PI,
+            sun_lin.y * sun_strength * std::f32::consts::PI,
+            sun_lin.z * sun_strength * std::f32::consts::PI,
             sun_strength,
         ],
         dir_type_flags: [sun_dir.x, sun_dir.y, sun_dir.z, f32::from_bits(3u32)],
@@ -450,12 +458,19 @@ pub fn prepare_frame_lighting(
         shadow_slots.push(ShadowSlotGpu::default());
     }
 
-    let sky_sh = compute_sky_l2_sh(&input.sky, sun_dir, sun_lin);
+    let eff_sky_intensity = if input.sky.enabled {
+        (input.sky.intensity * settings.lighting.sky_intensity).clamp(0.0, 6.0)
+    } else {
+        0.0
+    };
+    let mut scaled_sky = input.sky.clone();
+    scaled_sky.intensity = eff_sky_intensity;
+    let sky_sh = compute_sky_l2_sh(&scaled_sky, sun_dir, sun_lin);
     let zenith_lin = [
         srgb_f32_to_linear_clamped(input.sky.zenith_srgb[0]),
         srgb_f32_to_linear_clamped(input.sky.zenith_srgb[1]),
         srgb_f32_to_linear_clamped(input.sky.zenith_srgb[2]),
-        if input.sky.enabled { input.sky.intensity } else { 0.0 },
+        eff_sky_intensity,
     ];
     let horizon_lin = [
         srgb_f32_to_linear_clamped(input.sky.horizon_srgb[0]),
@@ -563,7 +578,13 @@ pub fn prepare_frame_lighting(
         ],
         dir_cookie_right: [cookie_right.x, cookie_right.y, cookie_right.z, cookie_scale_x],
         dir_cookie_up: [cookie_up.x, cookie_up.y, cookie_up.z, cookie_scale_y],
-        dir_cookie_offset: [scroll_u, scroll_v, cookie_strength, 0.0],
+        dir_cookie_offset: [scroll_u, scroll_v, cookie_strength, input.sim_time],
+        dir_shadow_depth_scale: [
+            (far0 - 0.1).max(0.1),
+            (far1 - 0.1).max(0.1),
+            (far0 - 0.1).max(0.1) / texel0.max(1e-4),
+            (far1 - 0.1).max(0.1) / texel1.max(1e-4),
+        ],
     };
 
     let mut hasher = DefaultHasher::new();

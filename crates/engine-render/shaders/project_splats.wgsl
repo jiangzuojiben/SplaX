@@ -96,42 +96,6 @@ fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
     return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
 }
 
-fn evaluate_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: f32) -> vec3<f32> {
-    let phase = anim_extra.x;
-    let speed = anim_extra.y;
-    let range = anim_extra.z;
-    if (anim_mode == 0u || speed == 0.0 || range == 0.0) {
-        return pos;
-    }
-    let w = t * speed + phase;
-    switch (anim_mode) {
-        case 1u: {
-            return pos + vec3<f32>(sin(w) * range, cos(w * 0.7) * range * 0.25, cos(w * 0.85) * range * 0.7);
-        }
-        case 2u: {
-            return pos + vec3<f32>(0.0, sin(w) * range, 0.0);
-        }
-        case 3u: {
-            let cycle = fract(phase * 0.15915494 + t * speed * 0.35);
-            let dy = (0.5 - cycle) * range;
-            let flutter = sin(w * 3.0) * 0.03;
-            return vec3<f32>(pos.x + flutter, pos.y + dy, pos.z + cos(w * 2.5) * 0.03);
-        }
-        case 4u: {
-            let a = t * speed;
-            let c = cos(a);
-            let s = sin(a);
-            return vec3<f32>(pos.x * c - pos.z * s, pos.y + sin(w) * 0.05, pos.x * s + pos.z * c);
-        }
-        case 5u: {
-            return pos + vec3<f32>(0.0, sin(w) * range * 0.6, 0.0);
-        }
-        default: {
-            return pos;
-        }
-    }
-}
-
 @compute @workgroup_size(256)
 fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
@@ -239,7 +203,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     if (style.counts_debug.w != 0u) {
-        world_pos = evaluate_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
+        world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
     }
 
     let view_pos = cam.view * vec4<f32>(world_pos, 1.0);
@@ -272,8 +236,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var scale_mult = style.splat_params.x;
     if (style.counts_debug.w != 0u && anim_mode == 5u) {
-        let pulse = 1.0 + sin(cam.eye_time.w * s.anim_extra.y + s.anim_extra.x) * 0.18;
-        scale_mult *= pulse;
+        scale_mult *= evaluate_splat_scale_pulse(s.anim_extra, anim_mode, cam.eye_time.w);
     }
     let s2 = scale_mult * scale_mult;
 
@@ -297,39 +260,45 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         j1 = vec3<f32>(0.0, -fy, 0.0);
     } else {
         let inv_z = 1.0 / depth;
-        let inv_z2 = inv_z * inv_z;
-        j0 = vec3<f32>(fx * inv_z, 0.0, fx * view_pos.x * inv_z2);
-        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * view_pos.y * inv_z2);
+        let lim_x = 1.3 * (0.5 * vw / max(fx, 1e-4));
+        let lim_y = 1.3 * (0.5 * vh / max(fy, 1e-4));
+        let tx = clamp(view_pos.x * inv_z, -lim_x, lim_x);
+        let ty = clamp(view_pos.y * inv_z, -lim_y, lim_y);
+        j0 = vec3<f32>(fx * inv_z, 0.0, fx * tx * inv_z);
+        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * ty * inv_z);
     }
 
-    let a = dot(j0, cov_view * j0) + 0.28;
+    let a0 = dot(j0, cov_view * j0);
     let b = dot(j0, cov_view * j1);
-    let c = dot(j1, cov_view * j1) + 0.28;
+    let c0 = dot(j1, cov_view * j1);
+    let det_raw = max(a0 * c0 - b * b, 0.0);
+    let a = a0 + 0.3;
+    let c = c0 + 0.3;
     let det = a * c - b * b;
     if (det <= 1e-6) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
+    }
+    if (!is_vol_media && style.splat_params.w <= 0.5 && pixel_override == 0u) {
+        let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
+        opacity = opacity * mip_comp;
     }
 
     let inv_det = 1.0 / det;
     let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
 
     let mid = 0.5 * (a + c);
-    let disc = sqrt(max(0.1, mid * mid - det));
-    let lambda1 = max(0.1, mid + disc);
-    let lambda2 = max(0.1, mid - disc);
+    let disc = sqrt(max(0.0, mid * mid - det));
+    let lambda1 = max(1e-4, mid + disc);
+    let lambda2 = max(1e-4, mid - disc);
     let radius_px = select(
-        clamp(ceil(2.6 * sqrt(lambda1)), 1.0, 96.0),
+        clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 96.0),
         clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0),
         is_vol_media
     );
 
-    var eig_v1 = vec2<f32>(1.0, 0.0);
-    if (abs(b) > 1e-5) {
-        eig_v1 = normalize(vec2<f32>(lambda1 - c, b));
-    } else if (c > a) {
-        eig_v1 = vec2<f32>(0.0, 1.0);
-    }
+    let eig_theta = 0.5 * atan2(2.0 * b, a - c);
+    let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
     let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
     let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
@@ -441,7 +410,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
     let model_ramp_u8 = shading_model | ((ramp_u & 0xFu) << 4u);
     let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
-    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u);
+    let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
+    let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
+    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag;
 
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),

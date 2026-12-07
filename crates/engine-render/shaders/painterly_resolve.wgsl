@@ -217,12 +217,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let relief_presence = clamp(paint_u.impasto_a.x * 1.15 + paint_u.impasto_a.z * 0.45, 0.0, 1.0);
     // Centered near 0.96 so PBR midtones stay saturated while paint ridges pop with subtle light & micro-shadow
     let diff_mod = mix(1.0, 0.68 + 0.52 * ndotl, relief_presence);
-    let spec_term = pow(max(dot(n_impasto, h_dir), 0.0), 28.0)
-        * pt_atten
-        * paint_u.impasto_a.y
-        * clamp(ph_center.r * 1.25, 0.0, 1.0);
+    // Physical normalized Blinn-Phong + Fresnel (F0=0.04) clearcoat varnish specular
+    let noh = max(dot(n_impasto, h_dir), 0.0);
+    let voh = max(dot(v_dir, h_dir), 0.0);
+    let fresnel_cc = 0.04 + 0.96 * pow(1.0 - voh, 5.0);
+    let varnish_mask = clamp(paint_u.impasto_a.y, 0.0, 2.0) * clamp(ph_center.r * 1.25, 0.0, 1.0);
+    let spec_norm = (28.0 + 8.0) / (8.0 * PI);
+    let spec_term = spec_norm * pow(noh, 28.0) * fresnel_cc * ndotl * varnish_mask;
+    let coat_atten = 1.0 - clamp(fresnel_cc * clamp(varnish_mask, 0.0, 1.0), 0.0, 0.5);
 
-    var lit_col = max(pc.rgb * diff_mod + style.sun_color.rgb * spec_term, vec3<f32>(0.0));
+    var lit_col = max(pc.rgb * diff_mod * coat_atten + style.sun_color.rgb * style.sun_color.w * spec_term, vec3<f32>(0.0));
 
     // 3. Optional Handmade Wobbly Ink Outlines
     if (ink_enabled) {

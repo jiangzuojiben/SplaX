@@ -1,11 +1,12 @@
 // AMD FidelityFX RCAS (Robust Contrast-Adaptive Sharpening) Pass -> Rgba16Float.
-// Operates post-upscale in invertible Reinhard-compressed HDR space without ringing.
+// Operates post-upscale in invertible max3-Reinhard compressed HDR space without ringing or hue clipping.
 
 struct UpscalerUniform {
     dims: vec4<f32>,      // xy = render_w, render_h; zw = target_w, target_h
     params: vec4<f32>,    // x = taa_blend, y = variance_gamma, z = reactive_weight, w = rcas_sharpness
     jitter_uv: vec4<f32>, // unused here
     flags: vec4<u32>,     // flags
+    sky_reproj: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> up_u: UpscalerUniform;
@@ -30,14 +31,18 @@ fn luma_rec709(c: vec3<f32>) -> f32 {
     return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+fn max3(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
 fn hdr_compress(c: vec3<f32>) -> vec3<f32> {
     let p = max(c, vec3<f32>(0.0));
-    return p / (1.0 + luma_rec709(p));
+    return p / (1.0 + max3(p));
 }
 
 fn hdr_decompress(c: vec3<f32>) -> vec3<f32> {
-    let p = max(c, vec3<f32>(0.0));
-    return p / max(1.0 - luma_rec709(p), 1e-4);
+    let p = clamp(c, vec3<f32>(0.0), vec3<f32>(0.9995));
+    return p / max(1.0 - max3(p), 1e-4);
 }
 
 @fragment
@@ -70,7 +75,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let lobe = clamp(min(hit_min, hit_max), 0.0, 0.1875);
     let w = -lobe * sharpness;
 
+    let min_c = min(min(b, d), min(f, min(h, e)));
+    let max_c = max(max(b, d), max(f, max(h, e)));
     let rcas = (b * w + d * w + f * w + h * w + e) / max(1.0 + 4.0 * w, 1e-4);
-    let out_comp = clamp(rcas, vec3<f32>(0.0), vec3<f32>(0.999));
+    let out_comp = clamp(rcas, min_c, max_c);
     return vec4<f32>(hdr_decompress(out_comp), e_raw.a);
 }

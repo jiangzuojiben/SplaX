@@ -217,7 +217,7 @@ pub fn import_scene_script(script: &SceneScript) -> GameWorld {
             "directional_light",
             &DirectionalLightComp {
                 color: [1.0, 1.0, 1.0],
-                intensity: 0.92,
+                intensity: 1.0,
                 ambient: 0.36,
                 enabled: true,
                 ..Default::default()

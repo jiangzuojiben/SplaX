@@ -51,6 +51,8 @@ pub struct CombineLutUniform {
 
 impl CombineLutUniform {
     pub fn from_settings(c: &ColorManagementSettings) -> Self {
+        let shadows_max = c.shadows_max.clamp(0.01, 0.9);
+        let highlights_min = c.highlights_min.clamp(shadows_max, 2.0);
         Self {
             flags: [c.working_space as u32, c.tonemapper as u32, 0, 0],
             film_a: [
@@ -61,14 +63,14 @@ impl CombineLutUniform {
             ],
             film_b: [
                 c.film.white_clip.clamp(0.0, 0.25),
-                c.white_temp_k.clamp(1500.0, 15000.0),
+                c.white_temp_k.clamp(1000.0, 15000.0),
                 c.white_tint.clamp(-1.0, 1.0),
                 0.0,
             ],
             smh_ranges: [
-                c.shadows_max.clamp(0.01, 0.9),
-                c.highlights_min.clamp(0.1, 2.0),
-                c.highlights_max.max(c.highlights_min + 0.05),
+                shadows_max,
+                highlights_min,
+                c.highlights_max.max(highlights_min + 0.05),
                 0.0,
             ],
             global_sat: c.global.saturation,
@@ -358,15 +360,15 @@ impl GlyphAsciiUniform {
                 g.depth_edge_weight.clamp(0.0, 2.0),
             ],
             fg_tint_boost: [
-                g.fg_tint[0].clamp(0.0, 4.0),
-                g.fg_tint[1].clamp(0.0, 4.0),
-                g.fg_tint[2].clamp(0.0, 4.0),
+                srgb_to_linear_hdr(g.fg_tint[0], 4.0),
+                srgb_to_linear_hdr(g.fg_tint[1], 4.0),
+                srgb_to_linear_hdr(g.fg_tint[2], 4.0),
                 g.fg_boost.clamp(0.2, 4.0),
             ],
             bg_color_mix: [
-                g.bg_color[0].clamp(0.0, 2.0),
-                g.bg_color[1].clamp(0.0, 2.0),
-                g.bg_color[2].clamp(0.0, 2.0),
+                srgb_to_linear_hdr(g.bg_color[0], 2.0),
+                srgb_to_linear_hdr(g.bg_color[1], 2.0),
+                srgb_to_linear_hdr(g.bg_color[2], 2.0),
                 g.bg_mix.clamp(0.0, 1.0),
             ],
             atlas_params: [
@@ -385,13 +387,17 @@ impl GlyphAsciiUniform {
     }
 }
 
-fn srgb_to_linear_f32(c: f32) -> f32 {
-    let x = c.clamp(0.0, 1.0);
+fn srgb_to_linear_hdr(c: f32, max_val: f32) -> f32 {
+    let x = c.clamp(0.0, max_val);
     if x <= 0.04045 {
         x / 12.92
     } else {
         ((x + 0.055) / 1.055).powf(2.4)
     }
+}
+
+fn srgb_to_linear_f32(c: f32) -> f32 {
+    srgb_to_linear_hdr(c, 1.0)
 }
 
 /// 320-byte GPU uniform driving all passes of the 3DGS-Native Painterly Impasto 2.0 pipeline.
@@ -563,7 +569,7 @@ pub struct TemporalUniform {
     pub flags: [u32; 4],
 }
 
-/// 64-byte GPU uniform driving TAA / FSR 1.0 EASU / FSR 2 Temporal / FSR RCAS passes.
+/// 128-byte GPU uniform driving TAA / FSR 1.0 EASU / FSR 2 Temporal / FSR RCAS passes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct UpscalerUniform {
@@ -575,9 +581,12 @@ pub struct UpscalerUniform {
     pub jitter_uv: [f32; 4],
     /// `[history_valid (0|1), upscaler_mode, rcas_enabled, frame_index]`
     pub flags: [u32; 4],
+    /// Analytical sky/background reprojection: `prev_unjittered_vp * cur_unjittered_vp.inverse()`.
+    pub sky_reproj: [[f32; 4]; 4],
 }
 
 impl UpscalerUniform {
+    #[allow(clippy::too_many_arguments)]
     pub fn from_settings(
         post: &PostProcessSettings,
         render_w: u32,
@@ -588,6 +597,7 @@ impl UpscalerUniform {
         prev_jitter_px: [f32; 2],
         history_valid: bool,
         frame_index: u32,
+        sky_reproj: [[f32; 4]; 4],
     ) -> Self {
         let rw = render_w.max(1) as f32;
         let rh = render_h.max(1) as f32;
@@ -614,6 +624,7 @@ impl UpscalerUniform {
                 if rcas_sharp > 1e-4 { 1 } else { 0 },
                 frame_index,
             ],
+            sky_reproj,
         }
     }
 }
@@ -635,16 +646,28 @@ pub struct DofUniform {
 }
 
 impl DofUniform {
-    pub fn from_settings(post: &PostProcessSettings, target_w: u32, target_h: u32) -> Self {
+    pub fn from_settings(
+        post: &PostProcessSettings,
+        target_w: u32,
+        target_h: u32,
+        cam_fov_y_deg: f32,
+    ) -> Self {
         let d = &post.dof;
+        let sensor_h_m = (d.sensor_height_mm * 0.001).clamp(0.004, 0.1);
+        let focal_m = if d.focal_length_mm > 0.0 {
+            (d.focal_length_mm * 0.001).clamp(0.008, 0.8)
+        } else {
+            let half_fov = (cam_fov_y_deg.clamp(10.0, 120.0) * 0.5).to_radians();
+            (0.5 * sensor_h_m / half_fov.tan().max(1e-3)).clamp(0.008, 0.8)
+        };
         let angle = d.tilt_angle_deg.to_radians();
         let (sin_a, cos_a) = angle.sin_cos();
         Self {
             lens_params: [
                 d.focus_distance.clamp(0.05, 500.0),
-                (d.focal_length_mm * 0.001).clamp(0.008, 0.8),
+                focal_m,
                 d.aperture_f_stop.clamp(0.7, 32.0),
-                (d.sensor_height_mm * 0.001).clamp(0.004, 0.1),
+                sensor_h_m,
             ],
             bokeh_params: [
                 d.max_blur_radius_px.clamp(1.0, 48.0),
@@ -691,7 +714,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
         assert_eq!(std::mem::size_of::<PainterlyUniform>(), 320);
         assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
-        assert_eq!(std::mem::size_of::<UpscalerUniform>(), 64);
+        assert_eq!(std::mem::size_of::<UpscalerUniform>(), 128);
         assert_eq!(std::mem::size_of::<DofUniform>(), 80);
     }
 
@@ -776,5 +799,20 @@ mod tests {
         assert_eq!(u_unorm.params_b[1], 1.0);
         assert_eq!(std::mem::size_of::<GlyphAsciiUniform>(), 80);
         assert_eq!(std::mem::align_of::<GlyphAsciiUniform>(), 4);
+    }
+
+    #[test]
+    fn glyph_ascii_uniform_linearizes_srgb_tint_and_bg() {
+        assert_eq!(std::mem::size_of::<GlyphAsciiUniform>(), 80);
+        let mut g = GlyphAsciiSettings::default();
+        g.fg_tint = [0.5, 0.0, 1.0];
+        g.bg_color = [0.5, 0.0, 1.0];
+        let u = GlyphAsciiUniform::from_settings(&g, 640, 360, false);
+        assert!((u.fg_tint_boost[0] - 0.21404114).abs() < 1e-4);
+        assert_eq!(u.fg_tint_boost[1], 0.0);
+        assert!((u.fg_tint_boost[2] - 1.0).abs() < 1e-5);
+        assert!((u.bg_color_mix[0] - 0.21404114).abs() < 1e-4);
+        assert_eq!(u.bg_color_mix[1], 0.0);
+        assert!((u.bg_color_mix[2] - 1.0).abs() < 1e-5);
     }
 }

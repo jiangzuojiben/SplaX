@@ -1,4 +1,4 @@
-// Sideband Quantized Spherical Harmonics (SH1-3) Compute Evaluation Pass (`@workgroup_size(64, 1, 1)`).
+// Sideband Quantized Spherical Harmonics (SH1-3) Compute Evaluation Pass (`@workgroup_size(256, 1, 1)`).
 // Uses 6/8 WebGPU Core storage buffers so `project_splats.wgsl` (already at 8/8) remains untouched.
 // Dispatched conditionally ONLY when `pool.sh_splat_count > 0 && sh_max_degree > 0 && sh_strength > 0`.
 
@@ -90,13 +90,20 @@ const SH_C3_4: f32 = -0.45704579946;
 const SH_C3_5: f32 = 1.44530572132;
 const SH_C3_6: f32 = -0.59004358993;
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
     let idx = gid.x;
     if (idx >= sh_u.counts.x) {
         return;
     }
-    if (projected[idx].center_depth_radius.w <= 0.0) {
+    let proj_meta = projected[idx];
+    if (proj_meta.center_depth_radius.w <= 0.0) {
+        return;
+    }
+    let meta_flags = proj_meta.entity_meta.w;
+    let shading_model = (proj_meta.entity_meta.z >> 24u) & 0xFu;
+    // Skip volumetric media (bit 19), tint-overridden splats (bit 20), and lit PBR splats (only eval SH on SHADING_UNLIT == 0)
+    if ((meta_flags & ((1u << 19u) | (1u << 20u))) != 0u || shading_model != 0u) {
         return;
     }
     let inst_idx = splat_instance_ids[idx];
@@ -132,10 +139,17 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var d = view_world;
     if (!is_world_live) {
-        let c0 = normalize(inst.model[0].xyz);
-        let c1 = normalize(inst.model[1].xyz);
-        let c2 = normalize(inst.model[2].xyz);
-        d = normalize(vec3<f32>(dot(view_world, c0), dot(view_world, c1), dot(view_world, c2)));
+        let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+        let c0 = cross(a_mat[1], a_mat[2]);
+        let c1 = cross(a_mat[2], a_mat[0]);
+        let c2 = cross(a_mat[0], a_mat[1]);
+        let det = dot(a_mat[0], c0);
+        let sign_det = select(1.0, -1.0, det < 0.0);
+        let d_local = vec3<f32>(dot(c0, view_world), dot(c1, view_world), dot(c2, view_world)) * sign_det;
+        let d_len_sq = dot(d_local, d_local);
+        if (d_len_sq > 1e-10) {
+            d = d_local * inverseSqrt(d_len_sq);
+        }
     }
 
     let local_idx = idx - sh_meta.base_splat;
@@ -185,8 +199,8 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
         f32((col_bits >> 8u) & 0xFFu) / 255.0,
         f32((col_bits >> 16u) & 0xFFu) / 255.0
     );
-    let sh_srgb = max(dc_srgb + delta * sh_u.params.x, vec3<f32>(0.0));
-    projected[idx].color_ramp.x = srgb_to_linear_scalar(min(sh_srgb.x, 4.0));
-    projected[idx].color_ramp.y = srgb_to_linear_scalar(min(sh_srgb.y, 4.0));
-    projected[idx].color_ramp.z = srgb_to_linear_scalar(min(sh_srgb.z, 4.0));
+    let sh_srgb = clamp(dc_srgb + delta * sh_u.params.x, vec3<f32>(0.0), vec3<f32>(1.0));
+    projected[idx].color_ramp.x = srgb_to_linear_scalar(sh_srgb.x);
+    projected[idx].color_ramp.y = srgb_to_linear_scalar(sh_srgb.y);
+    projected[idx].color_ramp.z = srgb_to_linear_scalar(sh_srgb.z);
 }

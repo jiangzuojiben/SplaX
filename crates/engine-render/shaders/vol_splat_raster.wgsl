@@ -115,13 +115,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.09, 0.045, 0.015, 0.0);
     }
 
-    // Subtle intra-splat sculptural directional shading using exact 3D hit offset at t_max!
-    let hit_v = ro_v + rd_v * clamp(res.z, 0.0, t_opaque);
-    let rel = hit_v - in.mu_sigma.xyz;
-    let rel_len = length(rel);
-    let rim_dot = select(0.0, dot(rel / rel_len, in.sun_v), rel_len > 1e-4);
-    let sculpt = mix(0.84 + 0.24 * rim_dot, 1.0, in.radiance_ms.w * 0.45);
-    let rad = max(in.radiance_ms.rgb * sculpt, vec3<f32>(0.0));
+    let rad = max(in.radiance_ms.rgb, vec3<f32>(0.0));
 
     // Premultiplied radiance + alpha (hardware blend computes C_new = a*L + (1-a)*C_old, T_new = (1-a)*T_old!)
     return vec4<f32>(rad * alpha, alpha);

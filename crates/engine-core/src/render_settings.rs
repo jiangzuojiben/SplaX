@@ -1077,7 +1077,7 @@ impl Default for LightingSettings {
             contact_shadows: true,
             contact_shadow_length: 0.45,
             voxel_soft_shadow_strength: 0.35,
-            shadow_tint: [0.14, 0.17, 0.28],
+            shadow_tint: [1.0, 1.0, 1.0],
             pcss_light_size: default_pcss_light_size(),
             pcss_min_penumbra_texels: default_pcss_min_penumbra_texels(),
             pcss_max_penumbra_texels: default_pcss_max_penumbra_texels(),
@@ -1198,9 +1198,9 @@ pub struct GlyphAsciiSettings {
     pub cell_size_px: u32,
     pub charset_mode: GlyphCharsetMode,
     pub color_mode: GlyphColorMode,
-    /// Foreground glyph tint in linear-friendly normalized `[0..1]^3`.
+    /// Foreground glyph tint in sRGB `[0..1]^3` (matching Studio color picker, linearized on upload).
     pub fg_tint: [f32; 3],
-    /// Cell background fill color `[0..1]^3`.
+    /// Cell background fill color in sRGB `[0..1]^3` (matching Studio color picker, linearized on upload).
     pub bg_color: [f32; 3],
     /// HDR luminance boost before glyph density mapping (`0.2..=4.0`).
     pub fg_boost: f32,
@@ -1225,9 +1225,9 @@ impl Default for GlyphAsciiSettings {
             charset_mode: GlyphCharsetMode::AsciiDensity,
             color_mode: GlyphColorMode::QuantizedSplatColor,
             fg_tint: [0.55, 1.0, 0.72],
-            bg_color: [0.02, 0.04, 0.05],
+            bg_color: [0.03, 0.03, 0.035],
             fg_boost: 1.25,
-            bg_mix: 0.15,
+            bg_mix: 0.55,
             depth_edge_weight: 0.45,
             jitter_stability: 0.85,
             custom_atlas_slot: String::new(),
@@ -2142,12 +2142,17 @@ fn default_sun_color() -> [f32; 3] {
     [1.0, 1.0, 1.0]
 }
 
+fn default_sun_intensity() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LightingAtmospherePreset {
     pub sun_azimuth_deg: Option<f32>,
     pub sun_elevation_deg: Option<f32>,
     pub sun_color_srgb: Option<[f32; 3]>,
+    pub sun_intensity: Option<f32>,
     pub relight_strength: Option<f32>,
     pub ambient_strength: Option<f32>,
     pub background_srgb: Option<[f32; 3]>,
@@ -2170,6 +2175,9 @@ impl LightingAtmospherePreset {
         }
         if let Some(v) = self.sun_color_srgb {
             settings.sun_color_srgb = v;
+        }
+        if let Some(v) = self.sun_intensity {
+            settings.sun_intensity = v.max(0.0);
         }
         if let Some(v) = self.relight_strength {
             settings.relight_strength = v;
@@ -2231,6 +2239,8 @@ pub struct RenderSettings {
     pub sun_elevation_deg: f32,
     #[serde(default = "default_sun_color")]
     pub sun_color_srgb: [f32; 3],
+    #[serde(default = "default_sun_intensity")]
+    pub sun_intensity: f32,
     pub relight_strength: f32,
     pub ambient_strength: f32,
     pub background_srgb: [f32; 3],
@@ -2278,7 +2288,8 @@ impl Default for RenderSettings {
             sun_azimuth_deg: 38.0,
             sun_elevation_deg: 54.0,
             sun_color_srgb: default_sun_color(),
-            relight_strength: 0.92,
+            sun_intensity: default_sun_intensity(),
+            relight_strength: 1.0,
             ambient_strength: 0.36,
             background_srgb: [0.11, 0.15, 0.26],
             animate: true,
@@ -2338,7 +2349,7 @@ impl RenderSettings {
                 self.footprint_softness,
                 if self.bayer_alpha_dither { 1.0 } else { 0.0 },
             ],
-            sun_relight: [sun.x, sun.y, sun.z, self.relight_strength],
+            sun_relight: [sun.x, sun.y, sun.z, self.relight_strength.clamp(0.0, 1.0)],
             bg_ambient: [
                 srgb_f32_to_linear(self.background_srgb[0]),
                 srgb_f32_to_linear(self.background_srgb[1]),
@@ -2367,7 +2378,7 @@ impl RenderSettings {
                 srgb_f32_to_linear(self.sun_color_srgb[0]),
                 srgb_f32_to_linear(self.sun_color_srgb[1]),
                 srgb_f32_to_linear(self.sun_color_srgb[2]),
-                1.0,
+                self.sun_intensity.max(0.0),
             ],
         }
     }

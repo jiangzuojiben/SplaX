@@ -34,6 +34,14 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
+};
+
+struct GpuLight {
+    pos_inv_radius: vec4<f32>,
+    color_intensity: vec4<f32>,
+    dir_type_flags: vec4<f32>,
+    spot_params: vec4<f32>,
 };
 
 struct SplatGpu {
@@ -65,6 +73,7 @@ const FIXED_SCALE: f32 = 256.0;
 @group(0) @binding(9) var surfel_vol_prev: texture_3d<f32>;
 @group(0) @binding(10) var linear_sampler: sampler;
 @group(0) @binding(11) var surfel_vol_dst: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(12) var<storage, read> lights: array<GpuLight>;
 
 fn srgb_scalar_to_lin(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -187,6 +196,11 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (!is_world_live) {
         world_pos = (inst.model * vec4<f32>(world_pos, 1.0)).xyz;
     }
+    let na_bits = bitcast<u32>(s.anim_extra.w);
+    let anim_mode = (na_bits >> 24u) & 0xFFu;
+    if (style.counts_debug.w != 0u && anim_mode != 0u) {
+        world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, light_u.dir_cookie_offset.w);
+    }
 
     let grid_min = light_u.surfel_bounds.xyz;
     let grid_size = max(light_u.surfel_bounds.w, 1.0);
@@ -196,7 +210,6 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     // World normal
-    let na_bits = bitcast<u32>(s.anim_extra.w);
     var n = vec3<f32>(
         unpack_snorm8_gi(na_bits & 0xFFu),
         unpack_snorm8_gi((na_bits >> 8u) & 0xFFu),
@@ -208,8 +221,11 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         n = normalize(n);
     }
     if (!is_world_live) {
-        let wn = a_mat * n;
-        if (dot(wn, wn) > 1e-8) {
+        let c0 = cross(a_mat[1], a_mat[2]);
+        let c1 = cross(a_mat[2], a_mat[0]);
+        let c2 = cross(a_mat[0], a_mat[1]);
+        let wn = mat3x3<f32>(c0, c1, c2) * n;
+        if (dot(wn, wn) > 1e-10) {
             n = normalize(wn);
         }
     }
@@ -231,17 +247,54 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let diffuse_albedo = albedo * (1.0 - metallic);
     let emissive = mat.emissive_sss.xyz;
 
-    // Direct sun bounce + sky ambient + previous-frame secondary multi-bounce!
+    // Direct sun + local lights bounce + sky ambient + previous-frame secondary multi-bounce!
     let sun_dir = normalize(style.sun_relight.xyz);
     let nol = max(dot(n, sun_dir), 0.0);
     let shadow_vis = sample_dir_shadow_surfel(world_pos, n);
-    let sun_rad = style.sun_color.rgb * (PI * (0.95 - style.bg_ambient.w * 0.20));
-    let direct_bounce = diffuse_albedo * INV_PI * sun_rad * nol * shadow_vis;
+    let sun_rad = style.sun_color.rgb * style.sun_color.w * PI;
+    var direct_bounce = diffuse_albedo * INV_PI * sun_rad * nol * shadow_vis;
+
+    let local_bounce_n = min(light_u.gi_flags.z, min(8u, arrayLength(&lights)));
+    for (var li = 0u; li < local_bounce_n; li = li + 1u) {
+        let l = lights[li];
+        let inv_r = l.pos_inv_radius.w;
+        if (inv_r <= 0.0) {
+            continue;
+        }
+        let packed = bitcast<u32>(l.dir_type_flags.w);
+        let kind = packed & 0xFu;
+        let to_l = l.pos_inv_radius.xyz - world_pos;
+        let dist_sq = dot(to_l, to_l);
+        if (dist_sq * inv_r * inv_r >= 1.0) {
+            continue;
+        }
+        let dist = sqrt(max(dist_sq, 1e-6));
+        let l_dir = to_l / dist;
+        let l_nol = max(dot(n, l_dir), 0.0);
+        if (l_nol <= 1e-4) {
+            continue;
+        }
+        var atten = eval_local_light_attenuation(
+            dist_sq,
+            inv_r,
+            l.color_intensity.w,
+            l.spot_params.z,
+            l.spot_params.w > 0.5
+        );
+        if (kind == 1u) {
+            atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
+        } else if (kind == 2u) {
+            atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
+        }
+        if (atten > 1e-5) {
+            direct_bounce = direct_bounce + diffuse_albedo * l.color_intensity.rgb * (atten * l_nol);
+        }
+    }
 
     // Sample previous frame's coarser radiance mip along normal for stable multi-bounce GI
     let bounce_uvw = clamp(uvw + n * (1.5 / f32(SURFEL_DIM)), vec3<f32>(0.02), vec3<f32>(0.98));
     let prev_rad = textureSampleLevel(surfel_vol_prev, linear_sampler, bounce_uvw, 1.0).rgb;
-    let sky_bounce = eval_sky_sh_diffuse_gi(n) * light_u.gi_weights.w * 0.35;
+    let sky_bounce = eval_sky_sh_diffuse_gi(n);
     let multi_bounce = diffuse_albedo * (prev_rad * 0.55 + sky_bounce);
 
     // Optional saturation boost for vivid pixel-art bounce light

@@ -6,6 +6,7 @@ struct UpscalerUniform {
     params: vec4<f32>,    // x = taa_blend, y = variance_gamma, z = reactive_weight, w = rcas_sharpness
     jitter_uv: vec4<f32>, // unused here
     flags: vec4<u32>,     // flags
+    sky_reproj: mat4x4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> up_u: UpscalerUniform;
@@ -31,14 +32,18 @@ fn luma_rec709(c: vec3<f32>) -> f32 {
     return dot(max(c, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
 }
 
+fn max3(c: vec3<f32>) -> f32 {
+    return max(c.r, max(c.g, c.b));
+}
+
 fn hdr_compress(c: vec3<f32>) -> vec3<f32> {
     let p = max(c, vec3<f32>(0.0));
-    return p / (1.0 + luma_rec709(p));
+    return p / (1.0 + max3(p));
 }
 
 fn hdr_decompress(c: vec3<f32>) -> vec3<f32> {
-    let p = max(c, vec3<f32>(0.0));
-    return p / max(1.0 - luma_rec709(p), 1e-4);
+    let p = clamp(c, vec3<f32>(0.0), vec3<f32>(0.9995));
+    return p / max(1.0 - max3(p), 1e-4);
 }
 
 fn load_comp(px: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {

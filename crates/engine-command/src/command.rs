@@ -117,6 +117,8 @@ pub struct RenderSettingsPatch {
     pub sun_azimuth_deg: Option<f32>,
     pub sun_elevation_deg: Option<f32>,
     pub sun_color_srgb: Option<[f32; 3]>,
+    #[serde(default)]
+    pub sun_intensity: Option<f32>,
     pub relight_strength: Option<f32>,
     pub ambient_strength: Option<f32>,
     pub background_srgb: Option<[f32; 3]>,
@@ -222,6 +224,9 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.sun_color_srgb {
             s.sun_color_srgb = v;
+        }
+        if let Some(v) = self.sun_intensity {
+            s.sun_intensity = v.max(0.0);
         }
         if let Some(v) = self.relight_strength {
             s.relight_strength = v.clamp(0.0, 1.0);

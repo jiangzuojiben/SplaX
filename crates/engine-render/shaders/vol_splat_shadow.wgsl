@@ -60,27 +60,6 @@ const QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0,  1.0)
 );
 
-fn eval_vol_anim(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u32, t: f32) -> vec3<f32> {
-    let phase = anim_extra.x;
-    let speed = anim_extra.y;
-    let range = anim_extra.z;
-    if (anim_mode == 0u || speed == 0.0 || range == 0.0) {
-        return pos;
-    }
-    let w = t * speed + phase;
-    switch (anim_mode) {
-        case 1u: { return pos + vec3<f32>(sin(w) * range, cos(w * 0.7) * range * 0.25, cos(w * 0.85) * range * 0.7); }
-        case 2u: { return pos + vec3<f32>(0.0, sin(w) * range, 0.0); }
-        case 4u: {
-            let a = t * speed;
-            let c = cos(a);
-            let s = sin(a);
-            return vec3<f32>(pos.x * c - pos.z * s, pos.y + sin(w) * 0.05, pos.x * s + pos.z * c);
-        }
-        default: { return pos; }
-    }
-}
-
 @vertex
 fn vs_main(
     @builtin(vertex_index) vid: u32,
@@ -162,7 +141,7 @@ fn vs_main(
     }
     let anim_mode = (bitcast<u32>(s.anim_extra.w) >> 24u) & 0xFFu;
     if (ssu.slot_counts.z != 0u && anim_mode != 0u) {
-        world_pos = eval_vol_anim(world_pos, s.anim_extra, anim_mode, ssu.params.y);
+        world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, ssu.params.y);
     }
 
     let s_mult = max(ssu.params.z, 0.2);

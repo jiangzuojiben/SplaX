@@ -33,6 +33,14 @@ fn cs_volfog_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     let max_d = max(fog_u.height_aniso.w, eff_near + 0.5);
     let is_ortho = (fog_u.dims_flags.w & 2u) != 0u;
     let inv_d = 1.0 / f32(fdims.z);
+    let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(fdims.xy);
+    let ndc_x = uv.x * 2.0 - 1.0;
+    let ndc_y = 1.0 - uv.y * 2.0;
+    let view_ray_len = select(
+        length(vec3<f32>(ndc_x * fog_u.start_params.z, ndc_y * fog_u.start_params.w, -1.0)),
+        1.0,
+        is_ortho
+    );
 
     var accum_scatter = vec3<f32>(0.0);
     var accum_trans = 1.0;
@@ -40,15 +48,15 @@ fn cs_volfog_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     for (var z = 0u; z < fdims.z; z = z + 1u) {
         let z0 = fog_slice_depth(f32(z) * inv_d, eff_near, max_d, is_ortho);
         let z1 = fog_slice_depth(f32(z + 1u) * inv_d, eff_near, max_d, is_ortho);
-        let dz = max(z1 - z0, 1e-4);
+        let dt = max(z1 - z0, 1e-4) * view_ray_len;
 
         let voxel = textureLoad(in_scatter_3d, vec3<i32>(i32(gid.x), i32(gid.y), i32(z)), 0);
         let scatter = max(voxel.rgb, vec3<f32>(0.0));
         let sigma_t = max(voxel.a, 0.0);
 
-        let step_trans = exp(-sigma_t * dz);
+        let step_trans = exp(-sigma_t * dt);
         let integ = select(
-            scatter * dz,
+            scatter * dt,
             scatter * (1.0 - step_trans) / max(sigma_t, 1e-5),
             sigma_t > 1e-5
         );

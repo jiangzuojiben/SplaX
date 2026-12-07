@@ -18,6 +18,7 @@ const SHADING_VOLUMETRIC_MEDIA: u32 = 6u;
 const SPLAT_KIND_VOLUMETRIC_MEDIA_BIT: u32 = 0x8000u;
 const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 32u;
 const PROJ_FLAG_VOLUMETRIC_MEDIA: u32 = 1u << 19u;
+const PROJ_FLAG_TINT_OVERRIDDEN: u32 = 1u << 20u;
 
 struct MaterialGpu {
     base_color_opacity: vec4<f32>, // xyz = linear base_color, w = opacity
@@ -28,6 +29,18 @@ struct MaterialGpu {
                                    // z = outline_group_id:16 | ext_flags:16
                                    // w = reserved
 };
+
+const MAT_ID_NEUTRAL_SURFACE: u32 = 0xFFFFFFFFu;
+
+fn neutral_default_material() -> MaterialGpu {
+    var m: MaterialGpu;
+    m.base_color_opacity = vec4<f32>(1.0, 1.0, 1.0, 1.0);
+    m.pbr_params = vec4<f32>(0.0, 0.5, 0.5, 1.0);
+    m.emissive_sss = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    // SHADING_DEFAULT_LIT (1u << 24), footprint = HardDisc (2u << 16)
+    m.packed_ext = vec4<u32>(1u << 24u, 2u << 16u, 0u, 0u);
+    return m;
+}
 
 fn pbr_pow5(x: f32) -> f32 {
     let x2 = x * x;
@@ -280,11 +293,12 @@ fn eval_ue5_direct_bxdf_area(
 
     let a = s.roughness * s.roughness;
     let a2 = max(a * a, 1e-5);
-    let spec_energy_norm = a2 / max(a2 + spec_a2_light, 1e-5);
+    let a2_spec = clamp(a2 + spec_a2_light, 1e-5, 1.0);
+    let spec_energy_norm = a2 / a2_spec;
     let energy = compute_energy_conservation(s.f0, s.f90, s.roughness, NoV);
 
     let base_diff = diffuse_eon(s.diffuse_color, s.roughness, NoV, NoL_diff, VoL_diff) * energy.diffuse_preserve;
-    let base_spec = (d_ggx(a2, NoH) * spec_energy_norm * vis_smith_joint_approx(a2, NoV, NoL_spec))
+    let base_spec = (d_ggx(a2_spec, NoH) * spec_energy_norm * vis_smith_joint_approx(a2_spec, NoV, NoL_spec))
         * f_schlick(s.f0, s.f90, VoH)
         * energy.w_multiscatter;
 
@@ -293,9 +307,10 @@ fn eval_ue5_direct_bxdf_area(
             let cc = clamp(s.clear_coat, 0.0, 1.0);
             let cc_a = s.clear_coat_roughness * s.clear_coat_roughness;
             let cc_a2 = max(cc_a * cc_a, 1e-5);
-            let cc_energy_norm = cc_a2 / max(cc_a2 + spec_a2_light, 1e-5);
+            let cc_a2_spec = clamp(cc_a2 + spec_a2_light, 1e-5, 1.0);
+            let cc_energy_norm = cc_a2 / cc_a2_spec;
             let f_cc = f_schlick(vec3<f32>(0.04), 1.0, VoH);
-            let spec_cc = (d_ggx(cc_a2, NoH) * cc_energy_norm * vis_smith_joint_approx(cc_a2, NoV, NoL_spec)) * f_cc * cc;
+            let spec_cc = (d_ggx(cc_a2_spec, NoH) * cc_energy_norm * vis_smith_joint_approx(cc_a2_spec, NoV, NoL_spec)) * f_cc * cc;
             let coat_atten = 1.0 - cc * f_cc.x;
             return DirectLighting(
                 base_diff * NoL_diff * coat_atten,

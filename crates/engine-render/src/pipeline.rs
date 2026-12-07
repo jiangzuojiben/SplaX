@@ -55,6 +55,8 @@ const EXTRACTION_BLOOM: ExtractionSlot = ExtractionSlot::Custom(4);
 const EXTRACTION_VOL_DEBUG: ExtractionSlot = ExtractionSlot::Custom(6);
 
 const PBR_COMMON_WGSL: &str = include_str!("../shaders/common/pbr_brdf.wgsl");
+const LIGHT_EVAL_COMMON_WGSL: &str = include_str!("../shaders/common/light_eval.wgsl");
+const SPLAT_ANIM_COMMON_WGSL: &str = include_str!("../shaders/common/splat_anim.wgsl");
 const VOLUME_SHADOW_COMMON_WGSL: &str = include_str!("../shaders/common/volume_shadow.wgsl");
 const VOLUME_COMMON_WGSL: &str = include_str!("../shaders/common/volume_sample.wgsl");
 const VOL_SPLAT_MATH_WGSL: &str = include_str!("../shaders/common/vol_splat_math.wgsl");
@@ -85,8 +87,18 @@ fn bloom_freq_buf_size(fft_n: u32) -> u64 {
 }
 
 fn compose_wgsl(body: &str) -> String {
-    let mut s = String::with_capacity(PBR_COMMON_WGSL.len() + body.len() + 2);
+    let mut s = String::with_capacity(
+        PBR_COMMON_WGSL.len()
+            + LIGHT_EVAL_COMMON_WGSL.len()
+            + SPLAT_ANIM_COMMON_WGSL.len()
+            + body.len()
+            + 6,
+    );
     s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(SPLAT_ANIM_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -94,9 +106,15 @@ fn compose_wgsl(body: &str) -> String {
 
 fn compose_deferred_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
-        PBR_COMMON_WGSL.len() + VOLUME_SHADOW_COMMON_WGSL.len() + body.len() + 4,
+        PBR_COMMON_WGSL.len()
+            + LIGHT_EVAL_COMMON_WGSL.len()
+            + VOLUME_SHADOW_COMMON_WGSL.len()
+            + body.len()
+            + 6,
     );
     s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LIGHT_EVAL_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
@@ -106,8 +124,14 @@ fn compose_deferred_wgsl(body: &str) -> String {
 
 fn compose_volume_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
-        VOLUME_SHADOW_COMMON_WGSL.len() + VOLUME_COMMON_WGSL.len() + body.len() + 4,
+        LIGHT_EVAL_COMMON_WGSL.len()
+            + VOLUME_SHADOW_COMMON_WGSL.len()
+            + VOLUME_COMMON_WGSL.len()
+            + body.len()
+            + 6,
     );
+    s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_COMMON_WGSL);
@@ -127,13 +151,16 @@ fn compose_vol_splat_wgsl(body: &str) -> String {
 fn compose_vol_splat_shade_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
         PBR_COMMON_WGSL.len()
+            + LIGHT_EVAL_COMMON_WGSL.len()
             + VOLUME_SHADOW_COMMON_WGSL.len()
             + VOLUME_COMMON_WGSL.len()
             + VOL_SPLAT_MATH_WGSL.len()
             + body.len()
-            + 8,
+            + 10,
     );
     s.push_str(PBR_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LIGHT_EVAL_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
@@ -2346,6 +2373,7 @@ impl SplatRenderer {
                 sampler_cmp_entry(8, wgpu::ShaderStages::COMPUTE),
                 tex_3d_filterable_entry(9, wgpu::ShaderStages::COMPUTE),
                 sampler_filter_entry(10, wgpu::ShaderStages::COMPUTE),
+                storage_entry(12, wgpu::ShaderStages::COMPUTE, true),
             ],
         });
         let surfel_inject_layout =
@@ -2729,6 +2757,7 @@ impl SplatRenderer {
                     tex_unfilterable_entry(12),
                     tex_3d_filterable_entry(13, wgpu::ShaderStages::FRAGMENT),
                     sampler_filter_entry(14, wgpu::ShaderStages::FRAGMENT),
+                    tex_2d_filterable_entry(15, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
         let pixel_stylize_layout =
@@ -3009,8 +3038,10 @@ impl SplatRenderer {
                     uniform_entry(0, wgpu::ShaderStages::FRAGMENT),
                     tex_unfilterable_entry(1),
                     tex_unfilterable_entry(2),
-                    tex_unfilterable_entry(3),
-                    tex_unfilterable_entry(4),
+                    tex_2d_filterable_entry(3, wgpu::ShaderStages::FRAGMENT),
+                    tex_2d_filterable_entry(4, wgpu::ShaderStages::FRAGMENT),
+                    tex_unfilterable_entry(5),
+                    sampler_filter_entry(6, wgpu::ShaderStages::FRAGMENT),
                 ],
             });
         let painterly_hist_layout =
@@ -3068,6 +3099,7 @@ impl SplatRenderer {
                 tex_unfilterable_entry(3),
                 tex_2d_filterable_entry(4, wgpu::ShaderStages::FRAGMENT),
                 sampler_filter_entry(5, wgpu::ShaderStages::FRAGMENT),
+                storage_entry(6, wgpu::ShaderStages::FRAGMENT, true),
             ],
         });
         let glyph_ascii_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4067,12 +4099,15 @@ impl SplatRenderer {
             let body = include_str!("../shaders/vol_splat_shadow.wgsl");
             let mut s = String::with_capacity(
                 PBR_COMMON_WGSL.len()
+                    + SPLAT_ANIM_COMMON_WGSL.len()
                     + VOLUME_SHADOW_COMMON_WGSL.len()
                     + VOL_SPLAT_MATH_WGSL.len()
                     + body.len()
-                    + 6,
+                    + 8,
             );
             s.push_str(PBR_COMMON_WGSL);
+            s.push('\n');
+            s.push_str(SPLAT_ANIM_COMMON_WGSL);
             s.push('\n');
             s.push_str(VOLUME_SHADOW_COMMON_WGSL);
             s.push('\n');
@@ -4925,12 +4960,6 @@ impl SplatRenderer {
             queue.write_buffer(&self.res.sh_eval_buf, 0, bytemuck::bytes_of(&sh_u));
         }
         self.dynamic_textures.ensure_fallbacks(device, queue);
-        self.textured_surface_res.prepare(
-            device,
-            queue,
-            self.prev_view_proj,
-            &self.scene_textured_surfaces,
-        );
         let cur_vp = glam::Mat4::from_cols_array_2d(&cam_unjittered_u.view_proj);
         let cur_eye = camera.eye_position();
         let (cur_fwd, _, _) = camera.basis();
@@ -4949,6 +4978,15 @@ impl SplatRenderer {
                 h.reset();
             }
         }
+        let history_valid_frame = self.has_prev_frame && !cam_cut;
+        self.textured_surface_res.prepare(
+            device,
+            queue,
+            self.prev_view_proj,
+            cur_vp,
+            history_valid_frame,
+            &self.scene_textured_surfaces,
+        );
         let temporal_u = TemporalUniform {
             prev_unjittered_vp: self.prev_view_proj.to_cols_array_2d(),
             cur_unjittered_vp: cam_unjittered_u.view_proj,
@@ -4959,10 +4997,10 @@ impl SplatRenderer {
                 self.prev_jitter_px[1],
             ],
             flags: [
-                if self.has_prev_frame && !cam_cut { 1 } else { 0 },
+                if history_valid_frame { 1 } else { 0 },
                 upscaler_mode as u32,
                 self.temporal_frame_idx,
-                0,
+                self.prev_frame_time.to_bits(),
             ],
         };
         queue.write_buffer(&self.res.temporal_buf, 0, bytemuck::bytes_of(&temporal_u));
@@ -4983,6 +5021,11 @@ impl SplatRenderer {
             self.temporal_history = None;
             false
         };
+        let sky_reproj = if temp_hist_valid && cur_vp.determinant().abs() > 1e-8 {
+            (self.prev_view_proj * cur_vp.inverse()).to_cols_array_2d()
+        } else {
+            glam::Mat4::IDENTITY.to_cols_array_2d()
+        };
         let upscaler_u = UpscalerUniform::from_settings(
             &settings.post,
             render_w,
@@ -4993,13 +5036,14 @@ impl SplatRenderer {
             self.prev_jitter_px,
             temp_hist_valid,
             self.temporal_frame_idx,
+            sky_reproj,
         );
         queue.write_buffer(&self.res.upscaler_buf, 0, bytemuck::bytes_of(&upscaler_u));
         let rcas_active = settings.post.fsr_rcas_sharpness.clamp(0.0, 1.0) > 1e-4;
         let dof_mode = settings.post.dof.mode;
         let dof_stage = settings.post.dof.stage;
         if dof_mode != DofMode::Off {
-            let dof_u = DofUniform::from_settings(&settings.post, vw, vh);
+            let dof_u = DofUniform::from_settings(&settings.post, vw, vh, camera.fov_y_deg);
             queue.write_buffer(&self.res.dof_buf, 0, bytemuck::bytes_of(&dof_u));
         }
         if self.custom_graphs_persistent_dirty {
@@ -5407,6 +5451,8 @@ impl SplatRenderer {
         queue.write_buffer(&self.res.vol_pass_buf, 0, bytemuck::bytes_of(&vol_u));
 
         if fog_active {
+            let fov_tan_x = 0.5 * cam_u.viewport_focal[0] / cam_u.viewport_focal[2].max(1e-4);
+            let fov_tan_y = 0.5 * cam_u.viewport_focal[1] / cam_u.viewport_focal[3].max(1e-4);
             let fog_u = VolFogUniform::from_settings(
                 &settings.volumetric_fog,
                 camera.near,
@@ -5414,6 +5460,7 @@ impl SplatRenderer {
                 self.vol_pool.vol_shadow_slot_count > 0,
                 settings.lighting.shadows_enabled,
                 elapsed_time,
+                [fov_tan_x, fov_tan_y],
             );
             queue.write_buffer(&self.res.volfog_buf, 0, bytemuck::bytes_of(&fog_u));
         }
@@ -5860,7 +5907,7 @@ impl SplatRenderer {
                                 });
                         cpass.set_pipeline(&res.sh_eval_pipeline);
                         cpass.set_bind_group(0, bg.as_ref(), &[]);
-                        cpass.dispatch_workgroups(splat_count.div_ceil(64), 1, 1);
+                        cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
                     },
                 );
             }
@@ -6884,6 +6931,7 @@ impl SplatRenderer {
                                 PhysicalBindingKey::sampler(res.ids.shadow_cmp_sampler),
                                 PhysicalBindingKey::texture(surfel_prev_pid, 0),
                                 PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                             ];
                             let inject_bg = ctx.bind_cache.get_or_create(
                                 res.surfel_inject_layout_key,
@@ -6903,6 +6951,7 @@ impl SplatRenderer {
                                         &res.shadow_cmp_sampler,
                                         &surfel_prev_tex.full_view,
                                         &res.linear_sampler,
+                                        &res.lights_buf,
                                     )
                                 },
                             );
@@ -7452,7 +7501,7 @@ impl SplatRenderer {
                                 });
                                 cp.set_pipeline(&res.vol_mpm_splat_pipeline);
                                 cp.set_bind_group(0, bg.as_ref(), &[]);
-                                cp.dispatch_workgroups(splat_count.div_ceil(64), 1, 1);
+                                cp.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
                             }
                             {
                                 let mut cp = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
@@ -8687,7 +8736,7 @@ impl SplatRenderer {
                             cpass.set_pipeline(&res.vol_splat_shade_pipeline);
                             cpass.set_bind_group(0, bg0.as_ref(), &[]);
                             cpass.set_bind_group(1, bg1.as_ref(), &[]);
-                            cpass.dispatch_workgroups(splat_n.div_ceil(64).max(1), 1, 1);
+                            cpass.dispatch_workgroups(splat_n.div_ceil(256).max(1), 1, 1);
                         },
                     );
 
@@ -10322,6 +10371,7 @@ impl SplatRenderer {
                                         .sample_tex(paint_height)
                                         .sample_tex(prev_color_rg)
                                         .sample_tex(prev_height_rg)
+                                        .sample_tex(gbuf.velocity)
                                         .color_target(next_color_rg)
                                         .color_target(next_height_rg);
                                 },
@@ -10332,6 +10382,8 @@ impl SplatRenderer {
                                         ctx.resources.tex_binding_key(paint_height),
                                         ctx.resources.tex_binding_key(prev_color_rg),
                                         ctx.resources.tex_binding_key(prev_height_rg),
+                                        ctx.resources.tex_binding_key(gbuf.velocity),
+                                        PhysicalBindingKey::sampler(res.ids.linear_sampler),
                                     ];
                                     let bg = ctx.bind_cache.get_or_create(
                                         res.painterly_history_blend_layout_key,
@@ -10346,6 +10398,8 @@ impl SplatRenderer {
                                                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(paint_height)) },
                                                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(prev_color_rg)) },
                                                     wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(prev_height_rg)) },
+                                                    wgpu::BindGroupEntry { binding: 5, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(gbuf.velocity)) },
+                                                    wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::Sampler(&res.linear_sampler) },
                                                 ],
                                             })
                                         },
@@ -10467,6 +10521,7 @@ impl SplatRenderer {
                             pb.sample_tex(scene_hdr)
                                 .sample_tex(gbuf.depth)
                                 .sample_tex(gbuf.normal)
+                                .read_buf(exposure_state_rg)
                                 .color_target(stylized_virtual);
                         },
                         move |ctx| {
@@ -10486,6 +10541,7 @@ impl SplatRenderer {
                                 ctx.resources.tex_binding_key(gbuf.normal),
                                 PhysicalBindingKey::texture(atlas_id, atlas_gen),
                                 PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                ctx.resources.buf_binding_key(exposure_state_rg),
                             ];
                             let bg = ctx.bind_cache.get_or_create(
                                 res.glyph_ascii_layout_key,
@@ -10529,6 +10585,10 @@ impl SplatRenderer {
                                                     &res.linear_sampler,
                                                 ),
                                             },
+                                            wgpu::BindGroupEntry {
+                                                binding: 6,
+                                                resource: ctx.resources.buffer(exposure_state_rg).as_entire_binding(),
+                                            },
                                         ],
                                     })
                                 },
@@ -10553,6 +10613,7 @@ impl SplatRenderer {
                         },
                     );
                 } else {
+                    let bloom_active = prep.bloom_active;
                     graph.add_pass(
                         "pixel_stylize_pass",
                         RgPassFlags::NONE,
@@ -10567,6 +10628,9 @@ impl SplatRenderer {
                                 .sample_tex(gbuf.mat_kind)
                                 .sample_tex(color_lut_rg)
                                 .color_target(stylized_virtual);
+                            if bloom_active {
+                                pb.sample_tex(bloom_pyramid);
+                            }
                         },
                         move |ctx| {
                             let comp_buf = if use_export_pipeline {
@@ -10584,6 +10648,17 @@ impl SplatRenderer {
                             } else {
                                 &res.style_buf
                             };
+                            let (bloom_key, bloom_view) = if bloom_active {
+                                (
+                                    ctx.resources.tex_binding_key(bloom_pyramid),
+                                    ctx.resources.texture_view(bloom_pyramid),
+                                )
+                            } else {
+                                (
+                                    PhysicalBindingKey::texture(res.ids.black_dummy_tex, 0),
+                                    &res.black_dummy_view,
+                                )
+                            };
                             let keys = [
                                 PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                                 PhysicalBindingKey::buffer(stylize_style_id, 0),
@@ -10600,6 +10675,7 @@ impl SplatRenderer {
                                 PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                                 ctx.resources.tex_binding_key(color_lut_rg),
                                 PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                                bloom_key,
                             ];
                             let bg = ctx.bind_cache.get_or_create(
                                 res.pixel_stylize_layout_key,
@@ -10623,6 +10699,7 @@ impl SplatRenderer {
                                         &res.blue_noise_view,
                                         ctx.resources.texture_view(color_lut_rg),
                                         &res.linear_sampler,
+                                        bloom_view,
                                     )
                                 },
                             );
@@ -13006,6 +13083,7 @@ fn make_surfel_inject_bg(
     cmp_sampler: &wgpu::Sampler,
     surfel_prev: &wgpu::TextureView,
     linear_sampler: &wgpu::Sampler,
+    lights: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("surfel_inject_bg"),
@@ -13022,6 +13100,7 @@ fn make_surfel_inject_bg(
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(cmp_sampler) },
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(surfel_prev) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::Sampler(linear_sampler) },
+            wgpu::BindGroupEntry { binding: 12, resource: lights.as_entire_binding() },
         ],
     })
 }
@@ -13501,6 +13580,7 @@ fn make_pixel_stylize_bg(
     blue_noise_view: &wgpu::TextureView,
     color_lut_view: &wgpu::TextureView,
     linear_sampler: &wgpu::Sampler,
+    bloom_view: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("pixel_stylize_bg"),
@@ -13521,6 +13601,7 @@ fn make_pixel_stylize_bg(
             wgpu::BindGroupEntry { binding: 12, resource: wgpu::BindingResource::TextureView(blue_noise_view) },
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(color_lut_view) },
             wgpu::BindGroupEntry { binding: 14, resource: wgpu::BindingResource::Sampler(linear_sampler) },
+            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(bloom_view) },
         ],
     })
 }
@@ -14588,7 +14669,8 @@ mod tests {
         settings.pixel_scale = 1;
         settings.sun_elevation_deg = 78.0;
         settings.sun_azimuth_deg = 10.0;
-        settings.relight_strength = 1.6;
+        settings.sun_intensity = 1.6;
+        settings.relight_strength = 1.0;
         settings.debug_view = DebugView::Shadows;
 
         let world = bake_scene_script(&preset_floating_island(), None);
@@ -15430,7 +15512,8 @@ mod tests {
         settings.apply_painterly_oil_preset();
         settings.sun_elevation_deg = 78.0; // Nearly overhead sun -> cloud casts shadow straight onto floor!
         settings.sun_azimuth_deg = 25.0;
-        settings.relight_strength = 2.6;
+        settings.sun_intensity = 2.6;
+        settings.relight_strength = 1.0;
         settings.volume.enabled = true;
         settings.volume.volumetric_shadows = true;
 
@@ -16311,5 +16394,292 @@ mod tests {
             let lit = px.chunks_exact(4).filter(|p| p[0] > 8 || p[1] > 8 || p[2] > 8).count();
             assert!(lit > 100, "FFT tier {:?} rendered empty output", tier);
         }
+    }
+
+    #[test]
+    fn white_furnace_energy_conservation_across_roughness_and_metal() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
+        use engine_core::render_settings::{
+            ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut splats = Vec::new();
+        let mut inst_ids = Vec::new();
+        let cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(0.45, 0.08, 0.45));
+        for ix in -4..=4 {
+            for iz in -4..=4 {
+                splats.push(SplatGpu::new(
+                    glam::Vec3::new(ix as f32 * 0.35, 0.0, iz as f32 * 0.35),
+                    1.0,
+                    cov,
+                    [255, 255, 255],
+                    0,
+                    0,
+                    FootprintShape::HardDisc,
+                    0,
+                    glam::Vec3::Y,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                inst_ids.push(0u32);
+            }
+        }
+        let instances = [GpuInstance::identity_live(1).with_material_id(0, false)];
+
+        let palettes = builtin_palettes();
+        let true_color_pal = palettes
+            .iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+        settings.pixel_scale = 1;
+        settings.sun_intensity = 0.0;
+        settings.relight_strength = 1.0;
+        settings.use_color_ramps = false;
+        settings.dither_mode = DitherMode::None;
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        settings.lighting.ao_enabled = false;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+        settings.lighting.sky_intensity = 1.0;
+        settings.lighting.shadow_tint = [1.0, 1.0, 1.0];
+        settings.post.bloom_intensity = 0.0;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+        settings.color = ColorManagementSettings {
+            tonemapper: TonemapperKind::None,
+            ..Default::default()
+        };
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = ProjectionMode::Perspective;
+        camera.target = glam::Vec3::ZERO;
+        camera.distance = 2.4;
+        camera.pitch = 1.45;
+        camera.yaw = 0.0;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            64,
+            64,
+            1,
+            true_color_pal,
+            &settings,
+        );
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-3.0, -1.0, -3.0],
+            scene_bounds_max: [3.0, 2.0, 3.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 0.5,
+                zenith_srgb: [1.0, 1.0, 1.0],
+                horizon_srgb: [1.0, 1.0, 1.0],
+                ground_srgb: [1.0, 1.0, 1.0],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        for (rough, metal) in [(0.15_f32, 0.0_f32), (0.85, 0.0), (0.15, 1.0), (0.85, 1.0)] {
+            let mat = MaterialGpu::from_params(
+                [255, 255, 255],
+                1.0,
+                metal,
+                rough,
+                1.0,
+                1.0,
+                [0.0; 3],
+                0.0,
+                1,
+                0.0,
+                0.1,
+                [255, 255, 255],
+                0.0,
+                FootprintShape::HardDisc,
+                0,
+                0,
+                0,
+                false,
+                true,
+                false,
+            );
+            pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+            pool.upload_materials(&gpu.device, &gpu.queue, &[mat]);
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                0.0,
+                1,
+            );
+            let idx = (32 * 64 + 32) * 4;
+            let lum = px[idx] as f32 * 0.2126 + px[idx + 1] as f32 * 0.7152 + px[idx + 2] as f32 * 0.0722;
+            // Unit white sky at intensity 0.5 corresponds to linear 0.50 (~187 sRGB byte).
+            assert!(
+                (150.0..=215.0).contains(&lum),
+                "White furnace failed for rough={rough}, metal={metal}: center sRGB={:?}, lum={lum:.1}",
+                &px[idx..idx + 4]
+            );
+        }
+    }
+
+    #[test]
+    fn zero_sky_floor_leaves_dark_unlit_volume_and_fog() {
+        use engine_core::lighting::{SceneLightingInput, SceneSkyLight};
+        use engine_core::render_settings::{
+            ColorManagementSettings, DitherMode, ExposureMode, FootprintShape,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SHADING_MODEL_VOLUMETRIC_MEDIA, SplatGpu,
+            covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let cov = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::splat(0.65));
+        let splats = vec![SplatGpu::new_volumetric(
+            glam::Vec3::ZERO,
+            2.5,
+            cov,
+            [230, 235, 245],
+            0,
+            20,
+            0,
+            0.0,
+            0.0,
+            0.0,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        )];
+        let inst_ids = vec![0u32];
+        let instances = [GpuInstance::identity_live(1)
+            .with_material_id(0, false)
+            .with_volumetric_media(true)];
+        let mat_vol = MaterialGpu::from_params(
+            [230, 235, 245],
+            1.0,
+            0.0,
+            0.5,
+            0.5,
+            1.0,
+            [0.0; 3],
+            0.0,
+            SHADING_MODEL_VOLUMETRIC_MEDIA,
+            0.0,
+            0.1,
+            [255, 255, 255],
+            0.0,
+            FootprintShape::SoftGaussian,
+            0,
+            20,
+            0,
+            false,
+            true,
+            true,
+        );
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat_vol]);
+
+        let palettes = builtin_palettes();
+        let true_color_pal = palettes
+            .iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+        settings.pixel_scale = 1;
+        settings.background_srgb = [0.0, 0.0, 0.0];
+        settings.sun_intensity = 0.0;
+        settings.relight_strength = 1.0;
+        settings.use_color_ramps = false;
+        settings.dither_mode = DitherMode::None;
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        settings.lighting.ao_enabled = false;
+        settings.volume.enabled = true;
+        settings.volumetric_fog.enabled = true;
+        settings.volumetric_fog.density = 0.25;
+        settings.post.bloom_intensity = 0.0;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 0.0;
+        settings.color = ColorManagementSettings {
+            tonemapper: TonemapperKind::None,
+            ..Default::default()
+        };
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.target = glam::Vec3::ZERO;
+        camera.distance = 3.2;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            64,
+            64,
+            1,
+            true_color_pal,
+            &settings,
+        );
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-3.0, -3.0, -3.0],
+            scene_bounds_max: [3.0, 3.0, 3.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: false,
+                intensity: 0.0,
+                procedural_atmosphere: false,
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+
+        let (_, _, px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let max_rgb = px
+            .chunks_exact(4)
+            .map(|c| c[0].max(c[1]).max(c[2]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_rgb <= 2,
+            "Unlit volume + fog with disabled sky/sun must have zero sky ambient floor, got max RGB={max_rgb}"
+        );
     }
 }

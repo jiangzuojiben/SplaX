@@ -20,6 +20,7 @@ pub struct SurfaceVertex {
 struct SurfaceUniformGpu {
     model: [[f32; 4]; 4],
     prev_view_proj_model: [[f32; 4]; 4],
+    cur_unjittered_vp_model: [[f32; 4]; 4],
     base_color_rough: [f32; 4],
     emissive_metal: [f32; 4],
     ids: [u32; 4],
@@ -163,9 +164,14 @@ pub struct TexturedSurfacePassResources {
 
 impl TexturedSurfacePassResources {
     pub fn new(device: &wgpu::Device) -> Self {
+        let wgsl_src = format!(
+            "{}\n{}",
+            include_str!("../shaders/common/pbr_brdf.wgsl"),
+            include_str!("../shaders/textured_surface.wgsl")
+        );
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("textured_surface.wgsl"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("../shaders/textured_surface.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(wgsl_src.into()),
         });
 
         let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -436,6 +442,8 @@ impl TexturedSurfacePassResources {
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         prev_view_proj: Mat4,
+        cur_unjittered_vp: Mat4,
+        history_valid: bool,
         items: &[SceneTexturedSurfaceItem],
     ) {
         self.prepared_draws.clear();
@@ -457,7 +465,9 @@ impl TexturedSurfacePassResources {
 
             let has_albedo = item.albedo_slot.is_some();
             let has_emissive_tex = item.emissive_slot.is_some();
-            let flags = (u32::from(has_albedo)) | (u32::from(has_emissive_tex) << 1);
+            let flags = (u32::from(has_albedo))
+                | (u32::from(has_emissive_tex) << 1)
+                | (u32::from(history_valid) << 2);
             let ei = item.emissive_intensity.max(0.0);
             let has_emissive = ei > 0.0001
                 && (has_emissive_tex
@@ -466,9 +476,11 @@ impl TexturedSurfacePassResources {
                     || item.emissive_linear[2] > 0.0001);
 
             let prev_vpm = prev_view_proj * item.prev_model;
+            let cur_vpm = cur_unjittered_vp * item.model;
             let uni = SurfaceUniformGpu {
                 model: item.model.to_cols_array_2d(),
                 prev_view_proj_model: prev_vpm.to_cols_array_2d(),
+                cur_unjittered_vp_model: cur_vpm.to_cols_array_2d(),
                 base_color_rough: [
                     item.base_color_linear[0],
                     item.base_color_linear[1],

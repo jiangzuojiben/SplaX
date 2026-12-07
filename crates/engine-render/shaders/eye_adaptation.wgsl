@@ -33,12 +33,9 @@ fn cs_histogram_build(@builtin(global_invocation_id) gid: vec3<u32>) {
     let px = textureLoad(scene_hdr, vec2<i32>(gid.xy), 0);
     // Weight foreground pixels strongly; still include background at low weight so empty scenes stay sane
     let lum = dot(max(px.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-    if (lum < 1e-4) {
-        return;
-    }
-    let log_l = clamp(log2(lum), LOG2_MIN, LOG2_MAX);
+    let log_l = clamp(log2(max(lum, 1e-6)), LOG2_MIN, LOG2_MAX);
     let t = (log_l - LOG2_MIN) / (LOG2_MAX - LOG2_MIN);
-    let bin = clamp(u32(floor(t * f32(HIST_BINS - 1u))), 0u, HIST_BINS - 1u);
+    let bin = min(u32(floor(t * f32(HIST_BINS))), HIST_BINS - 1u);
     let weight = select(1u, 4u, px.a >= 0.08);
     atomicAdd(&hist_bins[bin], weight);
 }

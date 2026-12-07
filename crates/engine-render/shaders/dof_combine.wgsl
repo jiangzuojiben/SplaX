@@ -41,6 +41,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let far_blend = smoothstep(0.5, 2.5, coc) * far.a;
     var col = mix(sharp.rgb, far.rgb, far_blend);
-    col = mix(col, near.rgb, clamp(near.a, 0.0, 1.0));
+    let near_a = clamp(near.a, 0.0, 1.0);
+    col = col * (1.0 - near_a) + near.rgb;
     return vec4<f32>(col, sharp.a);
 }

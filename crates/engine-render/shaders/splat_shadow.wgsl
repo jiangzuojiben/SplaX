@@ -110,6 +110,11 @@ fn vs_main(
     if (!is_world_live) {
         world_pos = (inst.model * vec4<f32>(world_pos, 1.0)).xyz;
     }
+    let anim_mode = (bitcast<u32>(s.anim_extra.w) >> 24u) & 0xFFu;
+    let anim_t = bitcast<f32>(spu.counts.w);
+    if (spu.counts.z != 0u && anim_mode != 0u) {
+        world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, anim_t);
+    }
 
     let view_pos = spu.light_view * vec4<f32>(world_pos, 1.0);
     let depth = -view_pos.z;
@@ -129,7 +134,10 @@ fn vs_main(
         return out;
     }
 
-    let s_mult = max(spu.params.z, 0.2);
+    var s_mult = max(spu.params.z, 0.2);
+    if (spu.counts.z != 0u && anim_mode == 5u) {
+        s_mult *= evaluate_splat_scale_pulse(s.anim_extra, anim_mode, anim_t);
+    }
     var sigma = mat3x3<f32>(
         vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
         vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
@@ -143,6 +151,7 @@ fn vs_main(
     let w_rot = mat3x3<f32>(spu.light_view[0].xyz, spu.light_view[1].xyz, spu.light_view[2].xyz);
     let cov_view = w_rot * sigma * transpose(w_rot);
 
+    let vp_px = max(spu.params.w, 64.0);
     let fx = spu.proj_focal.x;
     let fy = spu.proj_focal.y;
     let is_ortho = spu.params.x > 0.5;
@@ -153,14 +162,17 @@ fn vs_main(
         j1 = vec3<f32>(0.0, -fy, 0.0);
     } else {
         let inv_z = 1.0 / depth;
-        let inv_z2 = inv_z * inv_z;
-        j0 = vec3<f32>(fx * inv_z, 0.0, fx * view_pos.x * inv_z2);
-        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * view_pos.y * inv_z2);
+        let lim_x = 1.3 * (0.5 * vp_px / max(fx, 1e-4));
+        let lim_y = 1.3 * (0.5 * vp_px / max(fy, 1e-4));
+        let tx = clamp(view_pos.x * inv_z, -lim_x, lim_x);
+        let ty = clamp(view_pos.y * inv_z, -lim_y, lim_y);
+        j0 = vec3<f32>(fx * inv_z, 0.0, fx * tx * inv_z);
+        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * ty * inv_z);
     }
 
-    let a = dot(j0, cov_view * j0) + 0.35;
+    let a = dot(j0, cov_view * j0) + 0.3;
     let b = dot(j0, cov_view * j1);
-    let c = dot(j1, cov_view * j1) + 0.35;
+    let c = dot(j1, cov_view * j1) + 0.3;
     let det = a * c - b * b;
     if (det <= 1e-6) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
@@ -171,22 +183,17 @@ fn vs_main(
     let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
 
     let mid = 0.5 * (a + c);
-    let disc = sqrt(max(0.1, mid * mid - det));
-    let lambda1 = max(0.1, mid + disc);
-    let lambda2 = max(0.1, mid - disc);
-    let radius_px = clamp(ceil(2.2 * sqrt(lambda1)), 1.0, 64.0);
+    let disc = sqrt(max(0.0, mid * mid - det));
+    let lambda1 = max(1e-4, mid + disc);
+    let lambda2 = max(1e-4, mid - disc);
+    let radius_px = clamp(ceil(2.5 * sqrt(lambda1)), 1.0, 64.0);
 
-    var eig_v1 = vec2<f32>(1.0, 0.0);
-    if (abs(b) > 1e-5) {
-        eig_v1 = normalize(vec2<f32>(lambda1 - c, b));
-    } else if (c > a) {
-        eig_v1 = vec2<f32>(0.0, 1.0);
-    }
+    let eig_theta = 0.5 * atan2(2.0 * b, a - c);
+    let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
     let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
     let inv_s1 = 1.0 / max(1.8 * sqrt(lambda1), 0.5);
     let inv_s2 = 1.0 / max(1.8 * sqrt(lambda2), 0.5);
 
-    let vp_px = max(spu.params.w, 64.0);
     let corner = QUAD_CORNERS[vid];
     let offset_px = corner * radius_px;
     let ndc_off = vec2<f32>(offset_px.x / (0.5 * vp_px), -offset_px.y / (0.5 * vp_px));

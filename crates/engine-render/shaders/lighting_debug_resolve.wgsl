@@ -32,6 +32,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> style: StyleUniform;

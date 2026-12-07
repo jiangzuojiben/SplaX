@@ -57,6 +57,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,  // xyz=right basis, w=scale_x
     dir_cookie_up: vec4<f32>,     // xyz=up basis, w=scale_y
     dir_cookie_offset: vec4<f32>, // xy=scroll_uv, z=strength, w=0
+    dir_shadow_depth_scale: vec4<f32>, // [far0-0.1, far1-0.1, (far0-0.1)/texel0, (far1-0.1)/texel1]
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -291,11 +292,13 @@ fn sample_dir_cascade(
     let rot = mat2x2<f32>(vec2<f32>(ca, sa), vec2<f32>(-sa, ca));
 
     if (filter_mode == 3u) {
-        // PCSS: 12-tap Blocker Search -> Contact-Hardening Penumbra -> 16-tap Rotated Poisson PCF
+        // PCSS: world-space blocker search + contact-hardening penumbra consistent across cascades
         let tx_min = vec2<i32>(i32(select(0.0, half_w, cascade_idx > 0u)), 0);
         let tx_max = vec2<i32>(i32(select(half_w - 1.0, atlas_dims.x - 1.0, cascade_idx > 0u)), i32(atlas_dims.y - 1.0));
         let light_size = clamp(light_u.pcss_params.x, 0.001, 1.0);
-        let search_texels = clamp(light_size * 0.25 * half_w, 2.0, 28.0);
+        let depth_range = max(select(light_u.dir_shadow_depth_scale.x, light_u.dir_shadow_depth_scale.y, cascade_idx > 0u), 0.1);
+        let depth_to_texels = max(select(light_u.dir_shadow_depth_scale.z, light_u.dir_shadow_depth_scale.w, cascade_idx > 0u), 0.1);
+        let search_texels = clamp(light_size * 0.25 * (half_w / 1024.0) * (depth_to_texels / 32.0 + 64.0), 2.0, 28.0);
         var blocker_sum = 0.0;
         var blocker_count = 0u;
         for (var i = 0; i < 12; i = i + 1) {
@@ -312,10 +315,10 @@ fn sample_dir_cascade(
             return vec2<f32>(1.0, 1.0);
         }
         let avg_blocker = blocker_sum / f32(blocker_count);
-        let blocker_dz = max(cmp_z - avg_blocker, 0.0);
+        let blocker_dist_w = max(cmp_z - avg_blocker, 0.0) * depth_range;
         let min_tx = max(light_u.pcss_params.y, 0.25);
         let max_tx = max(light_u.pcss_params.z, min_tx);
-        let penumbra_tx = clamp(blocker_dz * 28.0 * light_size * half_w, min_tx, max_tx);
+        let penumbra_tx = clamp((blocker_dist_w * light_size / max(texel_world, 1e-4)), min_tx, max_tx);
         var sum_pcss = 0.0;
         for (var i = 0; i < 16; i = i + 1) {
             let off = (rot * POISSON_16[i]) * penumbra_tx * inv_dims;
@@ -431,7 +434,7 @@ fn eval_dir_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, linea
     }
 
     let contact = eval_contact_shadow(world_pos, n, sun_dir, px, dims);
-    let voxel_soft = eval_voxel_soft_shadow(world_pos, n, sun_dir);
+    let voxel_soft = select(eval_voxel_soft_shadow(world_pos, n, sun_dir), 1.0, filter_mode == 3u);
     return min(vis, contact) * voxel_soft;
 }
 
@@ -513,24 +516,6 @@ fn eval_local_shadow(l: GpuLight, kind: u32, base_slot: u32, world_pos: vec3<f32
 }
 
 // UE 5.9 DeferredLightingCommon.ush `GetLocalLightAttenuation` + SphereHorizonCosWrap
-fn eval_local_light_attenuation(
-    dist_sq: f32,
-    inv_radius: f32,
-    source_radius: f32,
-    falloff_exp: f32,
-    use_inv_sq: bool
-) -> f32 {
-    let dist_ratio_sq = dist_sq * inv_radius * inv_radius;
-    let window = clamp(1.0 - dist_ratio_sq * dist_ratio_sq, 0.0, 1.0);
-    let smooth_window = window * window;
-    if (use_inv_sq) {
-        let denom = max(dist_sq + source_radius * source_radius, 0.0625);
-        return smooth_window / denom;
-    }
-    let lin_falloff = clamp(1.0 - sqrt(dist_ratio_sq), 0.0, 1.0);
-    return pow(lin_falloff, max(falloff_exp, 0.25));
-}
-
 fn compute_cluster_id(uv: vec2<f32>, linear_depth: f32) -> u32 {
     let dims = light_u.cluster_dims;
     let cx = clamp(u32(floor(uv.x * f32(dims.x))), 0u, dims.x - 1u);
@@ -555,8 +540,30 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let alb_a = textureLoad(gbuf_albedo, px, 0);
     if (alb_a.a < 0.08) {
-        let bg_grad = style.bg_ambient.rgb * mix(1.18, 0.72, in.uv.y);
-        return vec4<f32>(bg_grad, 1.0);
+        if (light_u.sky_horizon.w > 0.5 && light_u.sky_zenith.w > 1e-4) {
+            let vw = cam.viewport_focal.x;
+            let vh = cam.viewport_focal.y;
+            let fx = max(cam.viewport_focal.z, 1e-4);
+            let fy = max(cam.viewport_focal.w, 1e-4);
+            let ndc_x = in.uv.x * 2.0 - 1.0;
+            let ndc_y = 1.0 - in.uv.y * 2.0;
+            let view_ray = select(
+                normalize(vec3<f32>(ndc_x * 0.5 * vw / fx, ndc_y * 0.5 * vh / fy, -1.0)),
+                vec3<f32>(0.0, 0.0, -1.0),
+                cam.params.x > 0.5
+            );
+            let r = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+            let ray_w = normalize(transpose(r) * view_ray);
+            let sky_y = clamp(ray_w.y, -1.0, 1.0);
+            var sky_bg: vec3<f32>;
+            if (sky_y >= 0.0) {
+                sky_bg = mix(light_u.sky_horizon.rgb, light_u.sky_zenith.rgb, pow(sky_y, 0.55));
+            } else {
+                sky_bg = mix(light_u.sky_horizon.rgb, light_u.sky_ground.rgb, pow(-sky_y, 0.65));
+            }
+            return vec4<f32>(max(sky_bg * light_u.sky_zenith.w, vec3<f32>(0.0)), 1.0);
+        }
+        return vec4<f32>(style.bg_ambient.rgb, 1.0);
     }
 
     let oct_n = textureLoad(gbuf_normal, px, 0).xy;
@@ -601,7 +608,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let mat_len = arrayLength(&materials);
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
-    let mat = materials[mat_id];
+    var mat = materials[mat_id];
+    if (mat_kind.x == MAT_ID_NEUTRAL_SURFACE) {
+        mat = neutral_default_material();
+    }
     let raw_emissive = select(vec3<f32>(0.0), mat.emissive_sss.xyz, show_emissive);
     let emissive = select(raw_emissive, raw_emissive * 0.35, is_clay);
 
@@ -622,7 +632,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let v = compute_view_dir(world_pos);
     let r_vec = reflect(-v, n);
     let sun_dir = normalize(style.sun_relight.xyz);
-    let ambient = style.bg_ambient.w;
 
     let surf = build_surface_pbr(albedo, rough, metal, ao, shading_model, mat);
 
@@ -631,7 +640,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_vis = eval_dir_shadow(world_pos, n, sun_dir, depth, px, dims) * sun_vol_vis;
     let sun_bxdf = eval_ue5_direct_bxdf_area(surf, n, v, sun_dir, sun_dir, 0.0);
     let sun_cookie = eval_dir_cookie(world_pos);
-    let sun_radiance = style.sun_color.rgb * sun_cookie * (PI * (0.95 - ambient * 0.20));
+    let sun_radiance = style.sun_color.rgb * style.sun_color.w * sun_cookie * PI;
     var direct_diff = vec3<f32>(0.0);
     var direct_spec = vec3<f32>(0.0);
     var direct_trans = vec3<f32>(0.0);
@@ -713,8 +722,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let cy = clamp(dot(rel, rt_y), -half_h, half_h);
                 let closest = l.pos_inv_radius.xyz + rt_x * cx + rt_y * cy;
                 to_light = closest - world_pos;
-                let area_boost = clamp(0.5 + 0.35 * (half_w * half_h * 4.0), 0.5, 2.5);
-                l_rad = l_rad * area_boost;
 
                 // Intersect reflection ray `r_vec` with the emitter plane and clamp to rect bounds (MRP)
                 let r_dot_ld = dot(r_vec, l_dir);
@@ -734,6 +741,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let rect_area = max(4.0 * half_w * half_h, 0.01);
                 let solid_angle = clamp((rect_area * cos_light) / center_dist_sq, 1e-4, 2.0 * PI);
                 spec_a2_light = clamp(solid_angle / (4.0 * PI), 0.0, 0.5);
+                l_rad = l_rad * cos_light;
             }
 
             let dist_sq = dot(to_light, to_light);

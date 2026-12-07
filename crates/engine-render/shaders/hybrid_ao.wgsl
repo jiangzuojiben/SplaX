@@ -33,6 +33,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -251,7 +252,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let gtao_ao = clamp(mix(1.0, gtao_raw, light_u.ao_gi_params.y), 0.12, 1.0);
 
     // Combine World-Space Surfel Voxel AO + Short-Radius Virtual GTAO
-    let combined_ao = clamp(voxel_ao * mix(1.0, gtao_ao, 0.75), 0.08, 1.0);
+    let combined_ao = clamp(min(voxel_ao, gtao_ao), 0.08, 1.0);
     let bent_n = select(n_world, normalize(bent_dir), dot(bent_dir, bent_dir) > 1e-5);
     return vec4<f32>(bent_n, combined_ao);
 }

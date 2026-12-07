@@ -56,6 +56,7 @@ fn fs_main(in: VsOut) -> GatherOut {
     var near_w = 0.0;
     var near_coc_sum = 0.0;
     var near_hits = 0.0;
+    var min_near_coc = center_coc;
 
     var far_acc = vec3<f32>(0.0);
     var far_w = 0.0;
@@ -83,6 +84,7 @@ fn fs_main(in: VsOut) -> GatherOut {
 
         // Near field bleeds outward over sharp mid/background
         if (scoc < -0.5) {
+            min_near_coc = min(min_near_coc, scoc);
             let abs_near = -scoc;
             if (abs_near >= r_px * 0.85) {
                 let w = bokeh_w * smoothstep(0.5, 2.0, abs_near);
@@ -104,13 +106,15 @@ fn fs_main(in: VsOut) -> GatherOut {
         }
     }
 
-    let avg_near_coc = select(0.0, near_coc_sum / max(near_hits, 1.0), near_hits > 0.0);
+    let dilated_near = max(-min_near_coc, 0.0);
+    let avg_near_coc = max(select(0.0, near_coc_sum / max(near_hits, 1.0), near_hits > 0.0), dilated_near * 0.5);
     let near_coverage = clamp((near_hits / f32(TAP_COUNT)) * 2.2 * smoothstep(0.5, 3.5, avg_near_coc), 0.0, 1.0);
-    let near_rgb = select(center.rgb, near_acc / max(near_w, 1e-4), near_w > 1e-4);
+    let near_rgb = select(vec3<f32>(0.0), near_acc / max(near_w, 1e-4), near_w > 1e-4);
     let far_rgb = select(center.rgb, far_acc / max(far_w, 1e-4), far_w > 1e-4);
 
     var out: GatherOut;
-    out.near_rgba = vec4<f32>(near_rgb, near_coverage);
+    // Output premultiplied near-field bokeh color to avoid background halo bleeding
+    out.near_rgba = vec4<f32>(near_rgb * near_coverage, near_coverage);
     out.far_rgba = vec4<f32>(far_rgb, select(0.0, 1.0, far_w > 1e-4));
     return out;
 }

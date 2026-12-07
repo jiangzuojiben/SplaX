@@ -1577,7 +1577,8 @@ fn m4_stylized_2_painterly_history_mixbox_pixel_rules_scanline_ca_and_iridescent
     host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
     host.state.settings.outline_enabled = true;
     host.state.settings.ambient_strength = 0.45;
-    host.state.settings.relight_strength = 1.4;
+    host.state.settings.sun_intensity = 1.4;
+    host.state.settings.relight_strength = 1.0;
 
     // 1. Painterly Impasto 2.0: off history vs Mixbox + Point2D + 4-Zone Brush + Ping-Pong History
     host.state.settings.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
@@ -2320,7 +2321,26 @@ fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
         "Native GlyphAscii must visibly stylize 3DGS scene_hdr (rmse={rmse_ascii:.4})"
     );
 
-    // 2. BotanicalGlyph + TerminalDuotone
+    // 2. Compact 3x3 glyph fallback at cell_size_px = 4 keeps 3DGS scene chromaticity vs TerminalDuotone
+    s.glyph_ascii.cell_size_px = 4;
+    let (_, _, px_ascii_4px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s,
+        0.07,
+        1,
+    );
+    let rmse_4px_vs_pixel = rgba8_rgb_rmse(&px_pixel, &px_ascii_4px);
+    assert!(
+        rmse_4px_vs_pixel > 0.02,
+        "4px GlyphAscii compact 3x3 fallback must visibly stylize scene_hdr (rmse={rmse_4px_vs_pixel:.4})"
+    );
+    s.glyph_ascii.cell_size_px = 8;
+
+    // 3. BotanicalGlyph + TerminalDuotone
     s.glyph_ascii.charset_mode = GlyphCharsetMode::BotanicalGlyph;
     s.glyph_ascii.color_mode = GlyphColorMode::TerminalDuotone;
     let (_, _, px_botanical) = host.renderer.render_frame_to_rgba8(
@@ -2337,6 +2357,11 @@ fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
     assert!(
         rmse_bot > 0.02,
         "BotanicalGlyph + TerminalDuotone must visibly differ from AsciiDensity (rmse={rmse_bot:.4})"
+    );
+    let rmse_4px_vs_duotone = rgba8_rgb_rmse(&px_ascii_4px, &px_botanical);
+    assert!(
+        rmse_4px_vs_duotone > 0.02,
+        "4px QuantizedSplatColor must retain scene color delta vs TerminalDuotone (rmse={rmse_4px_vs_duotone:.4})"
     );
 
     // 3. CustomAtlas uploaded into DynamicTexturePool
@@ -2489,7 +2514,8 @@ fn v04_m1_volfog_start_distance_dir_cookie_and_pcss_soft_shadows() {
     host.state.settings.color.tonemapper = TonemapperKind::AgX;
     host.state.settings.sun_azimuth_deg = 42.0;
     host.state.settings.sun_elevation_deg = 38.0;
-    host.state.settings.relight_strength = 1.6;
+    host.state.settings.sun_intensity = 1.6;
+    host.state.settings.relight_strength = 1.0;
     host.renderer.ensure_virtual_size(&gpu.device, 192, 144, 1);
 
     let cam = host.effective_camera();

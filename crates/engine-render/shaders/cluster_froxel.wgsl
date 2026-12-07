@@ -38,6 +38,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -69,6 +70,25 @@ fn sphere_intersects_aabb(center: vec3<f32>, radius: f32, bmin: vec3<f32>, bmax:
     let clamped = clamp(center, bmin, bmax);
     let d = center - clamped;
     return dot(d, d) <= radius * radius;
+}
+
+fn spot_cone_intersects_sphere(
+    apex: vec3<f32>,
+    dir: vec3<f32>,
+    range: f32,
+    cos_outer: f32,
+    center: vec3<f32>,
+    sphere_r: f32
+) -> bool {
+    let v = center - apex;
+    let v_len_sq = dot(v, v);
+    let sin_outer = sqrt(max(1.0 - cos_outer * cos_outer, 0.0));
+    let v1_len = dot(v, dir);
+    let dist_closest_ray = cos_outer * sqrt(max(v_len_sq - v1_len * v1_len, 0.0)) - v1_len * sin_outer;
+    let angle_cull = dist_closest_ray > sphere_r;
+    let front_cull = v1_len > sphere_r + range;
+    let back_cull = v1_len < -sphere_r;
+    return !(angle_cull || front_cull || back_cull);
 }
 
 @compute @workgroup_size(64)
@@ -109,8 +129,10 @@ fn cs_cull_clusters(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     let bmin = min(min(p000, p110), min(p001, p111));
     let bmax = max(max(p000, p110), max(p001, p111));
+    let box_center = 0.5 * (bmin + bmax);
+    let box_radius = length(0.5 * (bmax - bmin));
 
-    let num_lights = light_u.gi_flags.z;
+    let num_lights = min(light_u.gi_flags.z, arrayLength(&lights));
     let max_per = dims.w;
     let base_off = cid * max_per;
     var count = 0u;
@@ -125,8 +147,28 @@ fn cs_cull_clusters(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let radius = 1.0 / inv_r;
+        let packed = bitcast<u32>(l.dir_type_flags.w);
+        let kind = packed & 0xFu;
         let view_pos = (cam.view * vec4<f32>(l.pos_inv_radius.xyz, 1.0)).xyz;
-        if (sphere_intersects_aabb(view_pos, radius, bmin, bmax)) {
+
+        var eff_r = radius;
+        if (kind == 2u) {
+            let half_w = f32((packed >> 16u) & 0xFFu) / 20.0;
+            let half_h = f32((packed >> 24u) & 0xFFu) / 20.0;
+            eff_r = radius + length(vec2<f32>(half_w, half_h));
+            let vdir = normalize((cam.view * vec4<f32>(l.dir_type_flags.xyz, 0.0)).xyz);
+            let max_corner = select(bmin, bmax, vdir > vec3<f32>(0.0));
+            if (dot(max_corner - view_pos, vdir) <= 0.0) {
+                continue;
+            }
+        } else if (kind == 1u) {
+            let vdir = normalize((cam.view * vec4<f32>(l.dir_type_flags.xyz, 0.0)).xyz);
+            if (!spot_cone_intersects_sphere(view_pos, vdir, radius, l.spot_params.x, box_center, box_radius)) {
+                continue;
+            }
+        }
+
+        if (sphere_intersects_aabb(view_pos, eff_r, bmin, bmax)) {
             cluster_indices[base_off + count] = li;
             count = count + 1u;
         }

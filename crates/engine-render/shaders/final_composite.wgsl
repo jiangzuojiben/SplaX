@@ -74,6 +74,22 @@ fn linear_to_srgb(c: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn srgb_to_linear_channel(s: f32) -> f32 {
+    let x = clamp(s, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(c.r),
+        srgb_to_linear_channel(c.g),
+        srgb_to_linear_channel(c.b)
+    );
+}
+
 // Triangular-PDF noise in [-1, 1] from 2 spatially offset blue-noise samples (UE 5.9 PostProcessTonemap.usf)
 fn triangular_dither(out_px: vec2<i32>) -> f32 {
     let n1 = textureLoad(blue_noise_tex, out_px & vec2<i32>(63), 0).r;
@@ -150,13 +166,19 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     // 4. Pipeline Mode Tonemapping:
     //    - `PainterlyImpasto` (1) / `GlyphAscii` (2): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
-    //    - `StylizedHdrToPixel` (0): `stylized_virtual` is already LUT-mapped + quantized SDR.
+    //    - `StylizedHdrToPixel` (0):
+    //        * `PixelGrid` (0): already composited before LUT/quantization/dither inside `pixel_stylize.wgsl`!
+    //        * `FullRes` (1): apply LUT-matched filmic shoulder rolloff before compositing onto SDR output.
     var lin_sdr: vec3<f32>;
     if (comp_u.flags.x >= 1u) {
         let hdr_with_bloom = max(base_col + bloom_col, vec3<f32>(0.0));
         lin_sdr = sample_color_lut_3d(hdr_with_bloom);
+    } else if (comp_u.flags.y == 0u) {
+        lin_sdr = clamp(base_col, vec3<f32>(0.0), vec3<f32>(1.0));
     } else {
-        lin_sdr = clamp(base_col + bloom_col, vec3<f32>(0.0), vec3<f32>(1.0));
+        let lut_zero = sample_color_lut_3d(vec3<f32>(0.0));
+        let bloom_sdr = max(sample_color_lut_3d(max(bloom_col, vec3<f32>(0.0))) - lut_zero, vec3<f32>(0.0));
+        lin_sdr = clamp(base_col + (vec3<f32>(1.0) - base_col) * bloom_sdr, vec3<f32>(0.0), vec3<f32>(1.0));
     }
 
     // 5. Lens Vignette
@@ -185,7 +207,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let srgb = clamp(linear_to_srgb(lin_sdr) + vec3<f32>(dither_val), vec3<f32>(0.0), vec3<f32>(1.0));
         return vec4<f32>(srgb, 1.0);
     }
-    // Hardware sRGB target converts linear -> sRGB; apply tiny linear-domain dither scaled for smooth darks
-    let out_lin = clamp(lin_sdr + vec3<f32>(dither_val * 0.25), vec3<f32>(0.0), vec3<f32>(1.0));
-    return vec4<f32>(out_lin, 1.0);
+    // Hardware sRGB target applies linear -> sRGB OETF on write; convert back after perceptual TPDF dither so LSB amplitude is uniform across darks and highlights
+    if (dither_on) {
+        let srgb_dithered = clamp(linear_to_srgb(lin_sdr) + vec3<f32>(dither_val), vec3<f32>(0.0), vec3<f32>(1.0));
+        return vec4<f32>(srgb_to_linear(srgb_dithered), 1.0);
+    }
+    return vec4<f32>(clamp(lin_sdr, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
 }

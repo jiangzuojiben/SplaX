@@ -346,7 +346,7 @@ pub struct VolFogUniform {
     pub noise_time: [f32; 4],
     /// `x = froxel_w`, `y = froxel_h`, `z = froxel_d`, `w = flags (bit0=enabled, bit1=is_ortho, bit2=vol_shadows, bit3=csm)`.
     pub dims_flags: [u32; 4],
-    /// `x = start_distance`, `y = start_fade_distance`, `zw = 0.0`.
+    /// `x = start_distance`, `y = start_fade_distance`, `z = tan_half_fov_x`, `w = tan_half_fov_y`.
     pub start_params: [f32; 4],
 }
 
@@ -358,6 +358,7 @@ impl VolFogUniform {
         vol_shadows_active: bool,
         csm_shadows_active: bool,
         time: f32,
+        tan_half_fov: [f32; 2],
     ) -> Self {
         let srgb_to_lin = |c: f32| {
             let x = c.clamp(0.0, 1.0);
@@ -403,8 +404,8 @@ impl VolFogUniform {
             start_params: [
                 fog.start_distance.max(0.0),
                 fog.start_fade_distance.max(0.0),
-                0.0,
-                0.0,
+                if is_ortho { 0.0 } else { tan_half_fov[0].max(0.0) },
+                if is_ortho { 0.0 } else { tan_half_fov[1].max(0.0) },
             ],
         }
     }
@@ -758,7 +759,7 @@ pub fn prepare_vol_shadow_slots(
     let atlas_h = VOL_SHADOW_ATLAS_H as f32;
 
     // 1. Directional Sun tight Orthographic Volume Shadow Slot (256x256 at (0, 0))
-    let sun_strength = settings.relight_strength.max(0.0);
+    let sun_strength = settings.sun_intensity.max(0.0);
     if sun_strength > 1e-4 {
         let sun_dir = settings.sun_direction().normalize_or_zero();
         let sun_dir = if sun_dir.length_squared() > 1e-4 {
@@ -881,6 +882,11 @@ pub fn prepare_vol_shadow_slots(
     slots.len().hash(&mut hasher);
     for sl in &slots {
         sl.meta.hash(&mut hasher);
+        for row in sl.view_proj {
+            for f in row {
+                ((f * 100.0) as i32).hash(&mut hasher);
+            }
+        }
         for f in sl.light_pos_range {
             ((f * 100.0) as i32).hash(&mut hasher);
         }

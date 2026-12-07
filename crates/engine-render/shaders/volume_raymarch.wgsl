@@ -46,6 +46,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 // Group 0: Uniforms + 7/8 Storage Buffers (strictly <= wgpu Limits::default()!)
@@ -221,22 +222,28 @@ fn sample_volume_at_world(vol: VolumeInstanceGpu, world_pos: vec3<f32>, time: f3
     return vec3<f32>(max(dt.r, 0.0), max(dt.g, 0.0), gi_occ);
 }
 
-// Evaluate Sky L2 SH isotropic ambient for volumetrics (DC band + gentle vertical tint)
+// Evaluate Sky L2 SH isotropic ambient for volumetrics (DC band + indoor voxel occlusion)
 fn eval_sky_ambient_vol(world_pos: vec3<f32>) -> vec3<f32> {
-    let sky_int = light_u.sky_zenith.w * light_u.gi_weights.w;
-    if (sky_int <= 1e-4) {
-        return vec3<f32>(0.22, 0.27, 0.36);
+    if ((light_u.debug_flags.x & 4u) == 0u || light_u.sky_zenith.w <= 1e-4) {
+        return vec3<f32>(0.0);
     }
-    let sky_avg = (light_u.sky_zenith.rgb * 0.35 + light_u.sky_horizon.rgb * 0.45 + light_u.sky_ground.rgb * 0.20)
-        * sky_int;
-    return max(sky_avg, vec3<f32>(0.0));
+    var sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
+    let grid_size = light_u.surfel_bounds.w;
+    if (grid_size > 1e-4) {
+        let uvw = (world_pos - light_u.surfel_bounds.xyz) / grid_size;
+        if (all(uvw >= vec3<f32>(0.0)) && all(uvw <= vec3<f32>(1.0))) {
+            let occ_den = textureSampleLevel(surfel_vol, linear_sampler, uvw, 2.0).a;
+            sky_dc = sky_dc * (1.0 - clamp(occ_den * 0.65, 0.0, 0.85));
+        }
+    }
+    return sky_dc;
 }
 
 // Sample SplaX 32^3 4-Mip Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
 fn eval_surfel_gi_vol(world_pos: vec3<f32>) -> vec3<f32> {
     let bmin = light_u.surfel_bounds.xyz;
     let grid_size = light_u.surfel_bounds.w;
-    if (grid_size <= 1e-4) {
+    if (light_u.gi_flags.y == 0u || (light_u.debug_flags.x & 8u) == 0u || grid_size <= 1e-4) {
         return vec3<f32>(0.0);
     }
     let uvw = (world_pos - bmin) / grid_size;
@@ -251,14 +258,14 @@ fn eval_surfel_gi_vol(world_pos: vec3<f32>) -> vec3<f32> {
 // Compute 16x9x16 Clustered Froxel index matching `cluster_froxel.wgsl`
 fn cluster_index_for_world(uv: vec2<f32>, world_pos: vec3<f32>) -> u32 {
     let view_p = (cam.view * vec4<f32>(world_pos, 1.0)).xyz;
-    let lin_z = max(-view_p.z, 0.05);
+    let lin_z = max(-view_p.z, 1e-3);
     let nx = light_u.cluster_dims.x;
     let ny = light_u.cluster_dims.y;
     let nz = light_u.cluster_dims.z;
     let cx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(nx)), nx - 1u);
     let cy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(ny)), ny - 1u);
-    let near_p = max(cam.params.y, 0.05);
-    let far_p = max(cam.params.z, near_p + 1.0);
+    let near_p = max(cam.params.y, 1e-3);
+    let far_p = max(cam.params.z, near_p + 0.1);
     var cz_f: f32;
     if (cam.params.x > 0.5) {
         cz_f = clamp((lin_z - near_p) / (far_p - near_p), 0.0, 0.9999) * f32(nz);
@@ -355,15 +362,14 @@ fn eval_volume_lighting(
         if (sun_l.color_intensity.w > 1e-4) {
             let sun_dir = normalize(sun_l.dir_type_flags.xyz);
             let cos_t = dot(rd, sun_dir);
-            // Scale 4*pi-normalized HG phase by 4.0 so isotropic scattering matches Lambertian PBR (1/pi) exposure!
-            let p1 = vol_eval_dual_lobe_phase(cos_t, phase) * 4.0;
-            let p2 = mix(p1, 1.0 / VOL_PI, 0.65); // multi-scattering octave
+            let p1 = vol_eval_dual_lobe_phase(cos_t, phase);
+            let p2 = mix(p1, 1.0 / (4.0 * VOL_PI), 0.65); // normalized multi-scattering octave
             var vis = sun_self_vis;
             if (receive_shadows) {
                 vis = vis * sample_vol_shadow_for_light(0xFFFFu, world_pos);
             }
             let sun_rad = sun_l.color_intensity.rgb;
-            let energy = vis * p1 + pow(vis, 0.35) * p2 * ms * 0.65;
+            let energy = vis * p1 + pow(vis, 0.35) * p2 * (ms * 0.65);
             in_scatter = in_scatter + sun_rad * energy;
         }
     }
@@ -388,22 +394,20 @@ fn eval_volume_lighting(
             }
             let dist = sqrt(max(dist_sq, 1e-4));
             let l_dir = to_l / dist;
-            let win = max(1.0 - d_over_r2 * d_over_r2, 0.0);
-            var atten = (win * win) / (dist_sq + 0.15);
+            var atten = eval_local_light_attenuation(
+                dist_sq,
+                inv_r,
+                l.color_intensity.w,
+                l.spot_params.z,
+                l.spot_params.w > 0.5
+            );
 
             let packed_bits = bitcast<u32>(l.dir_type_flags.w);
             let l_kind = packed_bits & 0xFu;
             if (l_kind == 1u) {
-                // Spot light cone (matching `lighting.rs`: spot_params.x = cos_outer, .y = inv_cos_diff)
-                let spot_dir = normalize(l.dir_type_flags.xyz);
-                let cd = dot(-l_dir, spot_dir);
-                let cone = clamp((cd - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
-                atten = atten * cone * cone;
+                atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
             } else if (l_kind == 2u) {
-                // Rect light front hemisphere
-                let rect_n = normalize(l.dir_type_flags.xyz);
-                let facing = clamp(dot(-l_dir, rect_n), 0.0, 1.0);
-                atten = atten * facing;
+                atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
             }
             if (atten <= 1e-5) {
                 continue;
@@ -413,9 +417,8 @@ fn eval_volume_lighting(
                 l_vis = sample_vol_shadow_for_light(li, world_pos);
             }
             let cos_t = dot(rd, l_dir);
-            let p_l = mix(vol_eval_dual_lobe_phase(cos_t, phase) * 4.0, 1.0 / VOL_PI, ms * 0.45);
-            // Note: `l.color_intensity.rgb` already includes linear color * intensity!
-            in_scatter = in_scatter + l.color_intensity.rgb * (atten * l_vis * p_l);
+            let p_l = mix(vol_eval_dual_lobe_phase(cos_t, phase), 1.0 / (4.0 * VOL_PI), ms * 0.45);
+            in_scatter = in_scatter + (l.color_intensity.rgb * VOL_PI) * (atten * l_vis * p_l);
         }
     }
 

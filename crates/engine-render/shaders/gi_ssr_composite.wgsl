@@ -47,6 +47,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -134,7 +135,7 @@ fn eval_sky_sh_diffuse(n: vec3<f32>) -> vec3<f32> {
 
 // Procedural Split-Sum Sky Specular Radiance (roughness-convolved zenith/horizon/ground + sun lobe)
 fn eval_sky_specular(r_dir: vec3<f32>, roughness: f32) -> vec3<f32> {
-    let sky_i = light_u.sky_zenith.w * light_u.gi_weights.w;
+    let sky_i = light_u.sky_zenith.w;
     if (sky_i <= 1e-4) {
         return vec3<f32>(0.0);
     }
@@ -288,7 +289,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let mat_len = arrayLength(&materials);
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
-    let mat = materials[mat_id];
+    var mat = materials[mat_id];
+    if (mat_kind.x == MAT_ID_NEUTRAL_SURFACE) {
+        mat = neutral_default_material();
+    }
     let raw_emissive = select(vec3<f32>(0.0), mat.emissive_sss.xyz, show_emissive);
     let emissive = select(raw_emissive, raw_emissive * 0.35, is_clay);
 
@@ -333,11 +337,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let r_vec = reflect(-v, n);
 
     let gi_tier = light_u.gi_flags.y; // 0 = SkyOnly, 1 = SurfelVct, 2 = Full (SurfelVct + SSGI + SSR)
-    let ambient = style.bg_ambient.w;
 
     // ─── Tier 1: Sky L2 SH Diffuse + Roughness-Blurred Sky Specular IBL ────────
-    let sky_diff = select(vec3<f32>(0.0), eval_sky_sh_diffuse(bent_n) * (light_u.gi_weights.w * ambient * 1.15), show_sky);
-    let sky_spec = select(vec3<f32>(0.0), eval_sky_specular(r_vec, surf.roughness) * (ambient * 1.15), show_sky);
+    // Both `sky_sh` and `eval_sky_specular` already scale once by `sky_zenith.w` (`eff_sky_intensity`).
+    let sky_diff = select(vec3<f32>(0.0), eval_sky_sh_diffuse(bent_n), show_sky);
+    let sky_spec = select(vec3<f32>(0.0), eval_sky_specular(r_vec, surf.roughness), show_sky);
 
     var indirect_diff = sky_diff;
     var indirect_spec = sky_spec;
@@ -410,16 +414,17 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    // UE 5.9 Multi-Bounce AO & Split-Sum Specular EnvBRDF
+    // UE 5.9 Multi-Bounce AO & Split-Sum Specular EnvBRDF with Turquin multiscatter energy conservation
     let env_brdf = env_brdf_approx(surf.f0, surf.roughness, NoV);
+    let energy = compute_energy_conservation(surf.f0, surf.f90, surf.roughness, NoV);
     let ao_mb = ao_multi_bounce(surf.base_color, combined_ao);
     let spec_occ = clamp(pow(NoV + combined_ao, surf.roughness * surf.roughness) - 1.0 + combined_ao, 0.0, 1.0);
 
     // Subtle artistic shadow-tint modulation in shadowed areas (preserves pixel-art warmth/coolness!)
     let shadow_tint = mix(light_u.shadow_tint_voxel.rgb, vec3<f32>(1.0), clamp(direct_s.a * 0.55 + 0.45, 0.0, 1.0));
-    let final_ind_diff = indirect_diff * surf.diffuse_color * ao_mb * shadow_tint;
+    let final_ind_diff = indirect_diff * surf.diffuse_color * energy.diffuse_preserve * ao_mb * shadow_tint;
 
-    var final_ind_spec = indirect_spec * env_brdf * spec_occ;
+    var final_ind_spec = indirect_spec * env_brdf * energy.w_multiscatter * spec_occ;
     if (surf.shading_model == SHADING_CLEAR_COAT && surf.clear_coat > 0.01) {
         let cc_brdf = env_brdf_approx(vec3<f32>(0.04), surf.clear_coat_roughness, NoV);
         final_ind_spec = final_ind_spec + indirect_spec * cc_brdf * (surf.clear_coat * spec_occ);

@@ -61,26 +61,57 @@ fn vol_reconstruct_mboit_transmittance(m0_sample: vec4<f32>, m14_sample: vec4<f3
         return exp(-b0);
     }
 
-    // Receiver is INSIDE the volume along the light ray -> 4-Moment MBOIT CDF
-    let span = max(max_z - min_z, 1e-3);
-    let mean = clamp(m14_sample.x, min_z, max_z);
-    let var_z = max(m14_sample.y - mean * mean, 1e-4);
-    let sigma = sqrt(var_z);
-    let dz = z - mean;
-    let skew = clamp(
-        (m14_sample.z - 3.0 * mean * m14_sample.y + 2.0 * mean * mean * mean) / max(var_z * sigma, 1e-4),
-        -2.0,
-        2.0
-    );
-    // Kurtosis excess softly sharpens compact cores while preserving monotone smoothness
-    let mu4 = max(
-        m14_sample.w - 4.0 * mean * m14_sample.z + 6.0 * mean * mean * m14_sample.y - 3.0 * mean * mean * mean * mean,
-        var_z * var_z
-    );
-    let kurt_scale = clamp(sqrt(mu4) / max(var_z, 1e-4), 0.75, 2.2);
-    let z_eff = (dz / max(sigma, span * 0.08)) - 0.10 * skew;
-    let cdf_logistic = 1.0 / (1.0 + exp(-1.65 * clamp(kurt_scale * 0.65, 0.7, 1.4) * z_eff));
-    let cdf_lin = clamp((z - min_z) / span, 0.0, 1.0);
-    let frac = clamp(mix(cdf_logistic, cdf_lin, 0.25), 0.0, 1.0);
-    return exp(-b0 * frac);
+    // Receiver is INSIDE the volume along the light ray -> 4-Moment Hamburger MBOIT CDF
+    // Bias moments slightly toward [0, 1] uniform moments (0.5, 1/3, 0.25, 0.2) for strict Hankel PD
+    let alpha = 3e-5;
+    let b1 = mix(clamp(m14_sample.x, min_z, max_z), 0.5, alpha);
+    let b2 = mix(max(m14_sample.y, b1 * b1), 1.0 / 3.0, alpha);
+    let b3 = mix(m14_sample.z, 0.25, alpha);
+    let b4 = mix(max(m14_sample.w, b2 * b2), 0.2, alpha);
+
+    // Cholesky LDL^T factorization of 3x3 Hankel matrix [1, b1, b2; b1, b2, b3; b2, b3, b4]
+    let l10 = b1;
+    let d11 = max(b2 - l10 * l10, 1e-6);
+    let l20 = b2;
+    let l21 = (b3 - l10 * b2) / d11;
+    let d22 = max(b4 - l20 * l20 - l21 * l21 * d11, 1e-6);
+
+    // Forward/back substitution for M * c = (1, z, z^2)^T
+    let y1 = z - l10;
+    let y2 = z * z - l20 - l21 * y1;
+    let c2 = y2 / d22;
+    let c1 = y1 / d11 - l21 * c2;
+    let c0 = 1.0 - l10 * c1 - l20 * c2;
+
+    // Solve c2 * t^2 + c1 * t + c0 = 0 for the two canonical moment support points t1, t2
+    var cdf = clamp((z - min_z) / max(max_z - min_z, 1e-3), 0.0, 1.0);
+    if (abs(c2) > 1e-7) {
+        let disc = max(c1 * c1 - 4.0 * c0 * c2, 0.0);
+        let sqrt_disc = sqrt(disc);
+        let q = -0.5 * (c1 + select(-sqrt_disc, sqrt_disc, c1 >= 0.0));
+        var t1 = q / c2;
+        var t2 = select(t1, c0 / q, abs(q) > 1e-8);
+        if (t1 > t2) {
+            let tmp = t1;
+            t1 = t2;
+            t2 = tmp;
+        }
+        let p_z = c0 + c1 * z + c2 * z * z;
+        let w_z = clamp(1.0 / max(p_z, 1e-6), 0.0, 1.0);
+        var w1 = 0.0;
+        var w2 = 0.0;
+        if (abs(t2 - t1) > 1e-6) {
+            w1 = clamp(((b1 - w_z * z) - (1.0 - w_z) * t2) / (t1 - t2), 0.0, 1.0);
+            w2 = clamp((1.0 - w_z) - w1, 0.0, 1.0);
+        } else {
+            w1 = 0.5 * (1.0 - w_z);
+            w2 = w1;
+        }
+        cdf = clamp(
+            select(0.0, w1, t1 < z) + select(0.0, w2, t2 < z) + 0.5 * w_z,
+            0.0,
+            1.0
+        );
+    }
+    return exp(-b0 * cdf);
 }

@@ -43,6 +43,7 @@ struct LightingUniform {
     dir_cookie_right: vec4<f32>,
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
+    dir_shadow_depth_scale: vec4<f32>,
 };
 
 struct VolFogUniform {
@@ -187,8 +188,8 @@ fn fog_cluster_id(uv: vec2<f32>, linear_depth: f32) -> u32 {
     let nz = light_u.cluster_dims.z;
     let cx = min(u32(clamp(uv.x, 0.0, 0.9999) * f32(nx)), nx - 1u);
     let cy = min(u32(clamp(uv.y, 0.0, 0.9999) * f32(ny)), ny - 1u);
-    let near_p = max(cam.params.y, 0.05);
-    let far_p = max(cam.params.z, near_p + 1.0);
+    let near_p = max(cam.params.y, 1e-3);
+    let far_p = max(cam.params.z, near_p + 0.1);
     var cz_f: f32;
     if (cam.params.x > 0.5) {
         cz_f = clamp((linear_depth - near_p) / (far_p - near_p), 0.0, 0.9999) * f32(nz);
@@ -257,7 +258,7 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (sun_l.color_intensity.w > 1e-4) {
             let sun_dir = normalize(sun_l.dir_type_flags.xyz);
             let cos_t = dot(rd, sun_dir);
-            let phase = vol_eval_hg(cos_t, aniso) * 4.0;
+            let phase = vol_eval_hg(cos_t, aniso);
             let csm_vis = fog_sample_dir_csm_shadow(wpos, lin_z);
             let vol_vis = fog_sample_vol_shadow(0xFFFFu, wpos);
             let cookie_tint = eval_dir_cookie_fog(wpos);
@@ -285,41 +286,47 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             }
             let dist = sqrt(max(dist_sq, 1e-4));
             let l_dir = to_l / dist;
-            let win = max(1.0 - dr2 * dr2, 0.0);
-            var atten = (win * win) / (dist_sq + 0.25);
+            var atten = eval_local_light_attenuation(
+                dist_sq,
+                inv_r,
+                l.color_intensity.w,
+                l.spot_params.z,
+                l.spot_params.w > 0.5
+            );
 
             let packed = bitcast<u32>(l.dir_type_flags.w);
             let l_kind = packed & 0xFu;
             if (l_kind == 1u) {
-                let spot_dir = normalize(l.dir_type_flags.xyz);
-                let cd = dot(-l_dir, spot_dir);
-                let cone = clamp((cd - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
-                atten = atten * cone * cone;
+                atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
             } else if (l_kind == 2u) {
-                let rect_n = normalize(l.dir_type_flags.xyz);
-                atten = atten * clamp(dot(-l_dir, rect_n), 0.0, 1.0);
+                atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
             }
             if (atten <= 1e-5) {
                 continue;
             }
             let l_vis = fog_sample_vol_shadow(li, wpos);
-            let phase = vol_eval_hg(dot(rd, l_dir), aniso) * 4.0;
-            in_light = in_light + l.color_intensity.rgb * (atten * l_vis * phase);
+            let phase = vol_eval_hg(dot(rd, l_dir), aniso);
+            in_light = in_light + (l.color_intensity.rgb * VOL_PI) * (atten * l_vis * phase);
         }
     }
 
-    // 3. Ambient Sky L2 SH + 32^3 Surfel GI
-    let sky_int = light_u.sky_zenith.w * light_u.gi_weights.w;
-    var sky_amb = vec3<f32>(0.18, 0.22, 0.30);
-    if (sky_int > 1e-4) {
-        sky_amb = (light_u.sky_zenith.rgb * 0.35 + light_u.sky_horizon.rgb * 0.45 + light_u.sky_ground.rgb * 0.20) * sky_int;
+    // 3. Ambient Sky L2 SH (DC) + 32^3 Surfel GI
+    let show_sky = (light_u.debug_flags.x & 4u) != 0u;
+    let show_vct = (light_u.debug_flags.x & 8u) != 0u;
+    var sky_amb = vec3<f32>(0.0);
+    if (show_sky && light_u.sky_zenith.w > 1e-4) {
+        sky_amb = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     }
     var surfel_gi = vec3<f32>(0.0);
     let grid_size = light_u.surfel_bounds.w;
     if (grid_size > 1e-4) {
         let suvw = (wpos - light_u.surfel_bounds.xyz) / grid_size;
         if (all(suvw >= vec3<f32>(0.0)) && all(suvw <= vec3<f32>(1.0))) {
-            surfel_gi = textureSampleLevel(surfel_vol, linear_sampler, suvw, 2.0).rgb * light_u.gi_weights.x;
+            let s_rad = textureSampleLevel(surfel_vol, linear_sampler, suvw, 2.0);
+            sky_amb = sky_amb * (1.0 - clamp(s_rad.a * 0.65, 0.0, 0.85));
+            if (show_vct && light_u.gi_flags.y >= 1u) {
+                surfel_gi = s_rad.rgb * light_u.gi_weights.x;
+            }
         }
     }
     in_light = in_light + (sky_amb + surfel_gi) * ambient_int;

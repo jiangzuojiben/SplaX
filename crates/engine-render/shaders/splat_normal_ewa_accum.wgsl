@@ -147,7 +147,7 @@ fn fs_main(in: VsOut) -> FsOut {
     if (cam.params.x > 0.5) {
         raw_dz = delta_nd / max(facing, 0.25);
     } else {
-        let denom = max(facing - delta_nd, 0.15 * max(facing, 0.25));
+        let denom = max(facing - delta_nd, 0.25 * max(facing, 0.25));
         raw_dz = in.normal_depth.w * (facing / denom - 1.0);
     }
     let surf_depth = max(in.normal_depth.w + clamp(raw_dz * tilt_w, -max_dz, max_dz), cam.params.y + 1e-4);

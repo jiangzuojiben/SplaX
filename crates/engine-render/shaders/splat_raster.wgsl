@@ -154,6 +154,13 @@ fn vs_main(
                 cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
                 prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
             }
+            if (style.counts_debug.w != 0u) {
+                let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
+                if (anim_mode != 0u) {
+                    cur_wp = evaluate_splat_animation(cur_wp, s_raw.anim_extra, anim_mode, cam.eye_time.w);
+                    prev_wp = evaluate_splat_animation(prev_wp, s_raw.anim_extra, anim_mode, bitcast<f32>(temporal.flags.w));
+                }
+            }
             let cur_clip = temporal.cur_unjittered_vp * vec4<f32>(cur_wp, 1.0);
             let prev_clip = temporal.prev_unjittered_vp * vec4<f32>(prev_wp, 1.0);
             if (abs(cur_clip.w) > 1e-5 && abs(prev_clip.w) > 1e-5) {
@@ -262,7 +269,7 @@ fn fs_main(in: VsOut) -> FsOut {
     if (cam.params.x > 0.5) {
         raw_dz = delta_nd / max(facing, 0.25);
     } else {
-        let denom = max(facing - delta_nd, 0.15 * max(facing, 0.25));
+        let denom = max(facing - delta_nd, 0.25 * max(facing, 0.25));
         raw_dz = in.normal_depth.w * (facing / denom - 1.0);
     }
     let surf_depth = max(in.normal_depth.w + clamp(raw_dz * tilt_w, -max_dz, max_dz), cam.params.y + 1e-4);

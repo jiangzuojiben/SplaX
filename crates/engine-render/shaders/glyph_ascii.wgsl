@@ -16,6 +16,7 @@ struct GlyphAsciiUniform {
 @group(0) @binding(3) var gbuf_normal_tex: texture_2d<f32>;
 @group(0) @binding(4) var custom_atlas_tex: texture_2d<f32>;
 @group(0) @binding(5) var atlas_sampler: sampler;
+@group(0) @binding(6) var<storage, read> exposure_state: array<vec4<f32>>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -130,6 +131,34 @@ fn sample_botanical_5x7(rank: i32, gx: i32, gy: i32) -> f32 {
     return eval_5x7_bitmap(lo, hi, gx, gy);
 }
 
+// Compact 3x3 glyph inside a 4x4 cell (leaving column 3 and row 3 as a 1px gutter) for 4px-5px cells.
+fn sample_compact_3x3(rank: i32, mx: i32, my: i32, botanical: bool) -> f32 {
+    if (rank <= 0 || mx < 0 || mx >= 3 || my < 0 || my >= 3) {
+        return 0.0;
+    }
+    var hit = false;
+    if (rank == 1) {
+        hit = (mx == 1) && (my == 2);
+    } else if (rank == 2) {
+        hit = (mx == 1) && (my == 0 || my == 2);
+    } else if (rank == 3) {
+        hit = select(my == 1, (mx + my) == 2, botanical);
+    } else if (rank == 4) {
+        hit = ((mx == 1) && (my == 0 || my == 2)) || ((my == 1) && (mx == 0 || mx == 2));
+    } else if (rank == 5) {
+        hit = (mx == 1) || (my == 1);
+    } else if (rank == 6) {
+        hit = (my == 0) || (my == 2);
+    } else if (rank == 7) {
+        hit = (mx == 0) || (mx == 2) || (mx == 1 && my == 1);
+    } else if (rank == 8) {
+        hit = !(mx == 1 && my == 1);
+    } else {
+        hit = true;
+    }
+    return select(0.0, 1.0, hit);
+}
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let vw = i32(max(u.dims_cell.x, 1.0));
@@ -153,7 +182,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hdr_tl = textureLoad(scene_hdr_tex, c_tl, 0).rgb;
     let hdr_br = textureLoad(scene_hdr_tex, c_br, 0).rgb;
     let stab = clamp(u.atlas_params.x, 0.0, 1.0);
-    let cell_hdr = mix(hdr_c, (hdr_c * 2.0 + hdr_tl + hdr_br) * 0.25, stab);
+    let exp_mult = max(exposure_state[0].x, 1e-4);
+    let cell_hdr = mix(hdr_c, (hdr_c * 2.0 + hdr_tl + hdr_br) * 0.25, stab) * exp_mult;
 
     let ddims = vec2<i32>(textureDimensions(gbuf_depth_tex, 0));
     let scale_gbuf = vec2<f32>(ddims) / vec2<f32>(dims);
@@ -192,6 +222,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let sy = i32(floor(local_uv.y * 4.0));
         let thresh = f32(((sx * 3 + sy * 5) % 9) + 1) / 10.0;
         ink_mask = select(0.0, 1.0, tone_val >= thresh && (sx < 3 || tone_val > 0.65));
+    } else if (cell_sz < 6.0) {
+        let mx = clamp(i32(floor(local_uv.x * 4.0)), 0, 3);
+        let my = clamp(i32(floor(local_uv.y * 4.0)), 0, 3);
+        ink_mask = sample_compact_3x3(rank, mx, my, charset == 2u);
     } else {
         // Map cell local UV to crisp 5x7 glyph texels inside an 8x8 cell margin
         let gx = i32(floor(local_uv.x * 6.0)) - 0;
@@ -203,7 +237,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let bg_fill = mix(u.bg_color_mix.xyz, cell_hdr * 0.22, u.bg_color_mix.w);
+    let bg_fill = mix(u.bg_color_mix.xyz, cell_hdr * 0.45, u.bg_color_mix.w);
     var fg_hdr: vec3<f32>;
     let color_mode = u.flags.y;
     if (color_mode == 1u) {
@@ -211,8 +245,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     } else if (color_mode == 2u) {
         fg_hdr = u.fg_tint_boost.xyz * (0.8 + edge_boost);
     } else {
-        // Quantized 3DGS HDR Scene Color preserving physical shading + emissives
-        fg_hdr = max(cell_hdr, u.fg_tint_boost.xyz * (edge_boost * 0.5)) * u.fg_tint_boost.w;
+        // Quantized 3DGS HDR Scene Color preserving physical shading + emissives without tinting scene hue
+        fg_hdr = cell_hdr * (1.0 + edge_boost * 0.6) * u.fg_tint_boost.w;
     }
 
     let out_hdr = mix(bg_fill, fg_hdr, clamp(ink_mask, 0.0, 1.0));

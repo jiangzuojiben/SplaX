@@ -31,7 +31,7 @@ fn cs_mpm_vol_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-@compute @workgroup_size(64, 1, 1)
+@compute @workgroup_size(256, 1, 1)
 fn cs_mpm_vol_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
     let sp_idx = gid.x;
     let total_splats = arrayLength(&active_splats);

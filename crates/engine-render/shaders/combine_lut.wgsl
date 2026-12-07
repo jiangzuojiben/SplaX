@@ -102,20 +102,39 @@ fn log_to_lin_lut(log_c: vec3<f32>) -> vec3<f32> {
     return max(0.18 * exp2((log_c - vec3<f32>(LUT_LOG_GREY)) * LUT_STOPS) - vec3<f32>(LUT_LIN_MIN), vec3<f32>(0.0));
 }
 
-// Krystek Planckian / CIE-D chromaticity approximation + Bradford White Balance (UE 5.9 TonemapCommon.ush)
-fn white_balance_srgb(lin_srgb: vec3<f32>, temp_k: f32, tint: f32) -> vec3<f32> {
-    if (abs(temp_k - 6500.0) < 1.0 && abs(tint) < 1e-4) {
-        return lin_srgb;
-    }
-    let t = clamp(temp_k, 1500.0, 15000.0);
-    // Approximate CIE xy for correlated color temperature t
+// Krystek Planckian (<4000 K) + CIE-D Daylight (>=4000 K) + Bradford White Balance (UE 5.9 TonemapCommon.ush)
+fn planckian_xy(t: f32) -> vec2<f32> {
+    let t2 = t * t;
+    let u = (0.860117757 + 1.54118254e-4 * t + 1.28641212e-7 * t2)
+        / (1.0 + 8.42420235e-4 * t + 7.08145163e-7 * t2);
+    let v = (0.317398726 + 4.22806245e-5 * t + 4.20481691e-8 * t2)
+        / (1.0 - 2.89741816e-5 * t + 1.61456053e-7 * t2);
+    let denom = max(2.0 * u - 8.0 * v + 4.0, 1e-4);
+    return vec2<f32>((3.0 * u) / denom, (2.0 * v) / denom);
+}
+
+fn cie_d_xy(t: f32) -> vec2<f32> {
     let x = select(
         -2.0064e9 / (t * t * t) + 1.9018e6 / (t * t) + 0.24748e3 / t + 0.237040,
         -4.6070e9 / (t * t * t) + 2.9678e6 / (t * t) + 0.09911e3 / t + 0.244063,
         t <= 7000.0
     );
-    let y = -3.0 * x * x + 2.87 * x - 0.275 + tint * 0.05;
-    let src_xyz = vec3<f32>(x / max(y, 1e-4), 1.0, max(1.0 - x - y, 1e-4) / max(y, 1e-4));
+    let y = -3.0 * x * x + 2.87 * x - 0.275;
+    return vec2<f32>(x, y);
+}
+
+fn white_balance_srgb_unclamped(lin_srgb: vec3<f32>, temp_k: f32, tint: f32) -> vec3<f32> {
+    if (abs(temp_k - 6500.0) < 1.0 && abs(tint) < 1e-4) {
+        return lin_srgb;
+    }
+    let t = clamp(temp_k, 1000.0, 15000.0);
+    let xy_p = planckian_xy(t);
+    let xy_d = cie_d_xy(max(t, 4000.0));
+    let xy_blend = smoothstep(3800.0, 4200.0, t);
+    let xy = mix(xy_p, xy_d, xy_blend);
+    let x = xy.x;
+    let y = max(xy.y + tint * 0.05, 1e-4);
+    let src_xyz = vec3<f32>(x / y, 1.0, max(1.0 - x - y, 1e-4) / y);
     let d65_xyz = vec3<f32>(0.95047, 1.0, 1.08883);
 
     let src_lms = XYZ_TO_LMS * src_xyz;
@@ -124,20 +143,22 @@ fn white_balance_srgb(lin_srgb: vec3<f32>, temp_k: f32, tint: f32) -> vec3<f32> 
 
     let xyz = SRGB_TO_XYZ * lin_srgb;
     let lms = (XYZ_TO_LMS * xyz) * gain_lms;
-    return max(XYZ_TO_SRGB * (LMS_TO_XYZ * lms), vec3<f32>(0.0));
+    return XYZ_TO_SRGB * (LMS_TO_XYZ * lms);
 }
 
 // UE 5.9 PostProcessCombineLUTs.usf `ColorCorrect`
 fn color_correct_band(
     c: vec3<f32>,
+    rgb2y: vec3<f32>,
     sat: vec4<f32>,
     con: vec4<f32>,
     gam: vec4<f32>,
     gain: vec4<f32>,
     off: vec4<f32>
 ) -> vec3<f32> {
-    let luma = dot(c, AP1_RGB2Y);
-    var w = max(vec3<f32>(0.0), mix(vec3<f32>(luma), c, sat.xyz * sat.w));
+    let cp = max(c, vec3<f32>(0.0));
+    let luma = dot(cp, rgb2y);
+    var w = max(vec3<f32>(0.0), mix(vec3<f32>(luma), cp, sat.xyz * sat.w));
     let con_p = max(con.xyz * con.w, vec3<f32>(0.01));
     w = pow(max(w * (1.0 / 0.18), vec3<f32>(0.0)), con_p) * 0.18;
     let gam_p = max(gam.xyz * gam.w, vec3<f32>(0.01));
@@ -146,15 +167,20 @@ fn color_correct_band(
     return max(w, vec3<f32>(0.0));
 }
 
-// UE 5.9 Nuke-style Global + Shadows / Midtones / Highlights grading in AP1
-fn color_correct_all_ap1(c: vec3<f32>) -> vec3<f32> {
-    let luma = dot(c, AP1_RGB2Y);
-    let w_sh = 1.0 - smoothstep(0.0, max(lut_u.smh_ranges.x, 0.001), luma);
-    let w_hi = smoothstep(lut_u.smh_ranges.y, max(lut_u.smh_ranges.z, lut_u.smh_ranges.y + 0.01), luma);
-    let w_mid = max(1.0 - w_sh - w_hi, 0.0);
+// UE 5.9 Nuke-style Global + Shadows / Midtones / Highlights grading with partition-of-unity weights
+fn color_correct_all(c: vec3<f32>, rgb2y: vec3<f32>) -> vec3<f32> {
+    let luma = dot(max(c, vec3<f32>(0.0)), rgb2y);
+    let raw_sh = 1.0 - smoothstep(0.0, max(lut_u.smh_ranges.x, 0.001), luma);
+    let raw_hi = smoothstep(lut_u.smh_ranges.y, max(lut_u.smh_ranges.z, lut_u.smh_ranges.y + 0.01), luma);
+    let raw_mid = max(1.0 - raw_sh - raw_hi, 0.0);
+    let w_sum = max(raw_sh + raw_mid + raw_hi, 1e-4);
+    let w_sh = raw_sh / w_sum;
+    let w_mid = raw_mid / w_sum;
+    let w_hi = raw_hi / w_sum;
 
     let c_sh = color_correct_band(
         c,
+        rgb2y,
         lut_u.shadow_sat * lut_u.global_sat,
         lut_u.shadow_con * lut_u.global_con,
         lut_u.shadow_gam * lut_u.global_gam,
@@ -163,6 +189,7 @@ fn color_correct_all_ap1(c: vec3<f32>) -> vec3<f32> {
     );
     let c_mid = color_correct_band(
         c,
+        rgb2y,
         lut_u.mid_sat * lut_u.global_sat,
         lut_u.mid_con * lut_u.global_con,
         lut_u.mid_gam * lut_u.global_gam,
@@ -171,6 +198,7 @@ fn color_correct_all_ap1(c: vec3<f32>) -> vec3<f32> {
     );
     let c_hi = color_correct_band(
         c,
+        rgb2y,
         lut_u.high_sat * lut_u.global_sat,
         lut_u.high_con * lut_u.global_con,
         lut_u.high_gam * lut_u.global_gam,
@@ -260,6 +288,22 @@ const AGX_OUTSET = mat3x3<f32>(
     vec3<f32>(-0.0990297440797205, -0.0989611768448433,  1.15107367264116)
 );
 
+fn srgb_to_linear_channel(s: f32) -> f32 {
+    let x = clamp(s, 0.0, 1.0);
+    if (x <= 0.04045) {
+        return x / 12.92;
+    }
+    return pow((x + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear_vec3(s: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_channel(s.r),
+        srgb_to_linear_channel(s.g),
+        srgb_to_linear_channel(s.b)
+    );
+}
+
 fn agx_tonemap_srgb(lin_srgb: vec3<f32>) -> vec3<f32> {
     let min_ev = -12.47393;
     let max_ev = 4.026069;
@@ -269,8 +313,8 @@ fn agx_tonemap_srgb(lin_srgb: vec3<f32>) -> vec3<f32> {
     let x4 = x2 * x2;
     let sig = 15.5 * x4 * x2 - 40.14 * x4 * v + 31.96 * x4 - 6.868 * x2 * v + 0.4298 * x2 + 0.1191 * v - 0.00232;
     let srgb_out = clamp(AGX_OUTSET * clamp(sig, vec3<f32>(0.0), vec3<f32>(1.0)), vec3<f32>(0.0), vec3<f32>(1.0));
-    // AgX polynomial outputs ~gamma-2.2 display encoded; convert to linear sRGB to match LUT storage convention
-    return pow(srgb_out, vec3<f32>(2.2));
+    // Exact piecewise sRGB EOTF matches final_composite & hardware sRGB targets
+    return srgb_to_linear_vec3(srgb_out);
 }
 
 // Khronos PBR Neutral Tonemapper (Linear sRGB -> Linear sRGB [0, 1])
@@ -299,15 +343,22 @@ fn cs_combine_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uvw = vec3<f32>(gid) / 31.0;
     let lin_in = log_to_lin_lut(uvw);
 
-    // 1. White balance in linear sRGB
-    let wb_srgb = white_balance_srgb(lin_in, lut_u.film_b.y, lut_u.film_b.z);
+    // 1. White balance without premature sRGB negative clipping
+    let wb_srgb = white_balance_srgb_unclamped(lin_in, lut_u.film_b.y, lut_u.film_b.z);
 
-    // 2. Working color space -> AP1 for UE 5.9 Nuke SMH Color Grading
-    let in_ap1 = select(SRGB_TO_AP1 * wb_srgb, wb_srgb, lut_u.flags.x == 1u);
-    let graded_ap1 = color_correct_all_ap1(in_ap1);
-    let graded_srgb = max(AP1_TO_SRGB * graded_ap1, vec3<f32>(0.0));
+    // 2. Working color space selection (Linear sRGB or ACEScg AP1) with matched forward/inverse transforms
+    var graded_srgb: vec3<f32>;
+    var graded_ap1: vec3<f32>;
+    if (lut_u.flags.x == 1u) {
+        let in_ap1 = max(SRGB_TO_AP1 * wb_srgb, vec3<f32>(0.0));
+        graded_ap1 = color_correct_all(in_ap1, AP1_RGB2Y);
+        graded_srgb = max(AP1_TO_SRGB * graded_ap1, vec3<f32>(0.0));
+    } else {
+        graded_srgb = color_correct_all(max(wb_srgb, vec3<f32>(0.0)), SRGB_RGB2Y);
+        graded_ap1 = max(SRGB_TO_AP1 * graded_srgb, vec3<f32>(0.0));
+    }
 
-    // 3. Selected Tonemapper -> Linear sRGB [0, 1]
+    // 3. Selected Tonemapper -> Linear sRGB (Rgba16Float LUT preserves HDR for None)
     var out_lin_srgb: vec3<f32>;
     switch (lut_u.flags.y) {
         case 0u: {
@@ -321,7 +372,7 @@ fn cs_combine_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
             out_lin_srgb = pbr_neutral_tonemap_srgb(graded_srgb);
         }
         default: {
-            out_lin_srgb = clamp(graded_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
+            out_lin_srgb = max(graded_srgb, vec3<f32>(0.0));
         }
     }
 

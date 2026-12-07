@@ -2468,7 +2468,7 @@ pub fn collect_scene_lighting_input(
                 (settings.background_srgb[1] * 0.7 + 0.06).min(1.0),
                 (settings.background_srgb[2] * 0.7 + 0.08).min(1.0),
             ],
-            intensity: settings.lighting.sky_intensity,
+            intensity: 1.0,
             procedural_atmosphere: false,
             enabled: true,
         },
@@ -2537,7 +2537,7 @@ pub fn collect_scene_lighting_input(
                     zenith_srgb: sky.zenith_color,
                     horizon_srgb: sky.horizon_color,
                     ground_srgb: sky.ground_color,
-                    intensity: sky.intensity * settings.lighting.sky_intensity,
+                    intensity: sky.intensity,
                     procedural_atmosphere: sky.mode == SkyLightMode::ProceduralAtmosphere,
                     enabled: sky.enabled,
                 };
@@ -2702,7 +2702,7 @@ pub fn resolve_effective_render_settings(world: &GameWorld, base: &RenderSetting
         settings.sun_elevation_deg = sun_dir.y.clamp(-1.0, 1.0).asin().to_degrees();
         settings.sun_azimuth_deg = sun_dir.x.atan2(sun_dir.z).to_degrees();
         settings.sun_color_srgb = light.color;
-        settings.relight_strength = light.intensity.clamp(0.0, 1.5);
+        settings.sun_intensity = light.intensity.max(0.0);
         settings.ambient_strength = light.ambient.clamp(0.0, 1.0);
     }
     if let Some(ref fog) = world.volumetric_fog {
@@ -3240,6 +3240,7 @@ mod tests {
             (sun_dir - default_rs.sun_direction()).length() < 1e-4,
             "default SunLight direction must match RenderSettings::default() bit-for-bit"
         );
+        assert!((eff_rs.sun_intensity - default_rs.sun_intensity).abs() < 1e-5);
         assert!((eff_rs.relight_strength - default_rs.relight_strength).abs() < 1e-5);
         assert!((eff_rs.ambient_strength - default_rs.ambient_strength).abs() < 1e-5);
         assert_eq!(eff_rs.sun_color_srgb, default_rs.sun_color_srgb);

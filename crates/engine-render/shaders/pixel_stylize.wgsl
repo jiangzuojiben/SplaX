@@ -52,6 +52,7 @@ struct FinalCompositeUniform {
 @group(0) @binding(12) var blue_noise_tex: texture_2d<f32>;
 @group(0) @binding(13) var color_lut_3d: texture_3d<f32>;
 @group(0) @binding(14) var linear_sampler: sampler;
+@group(0) @binding(15) var bloom_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -91,6 +92,20 @@ fn sample_color_lut_3d(lin_hdr: vec3<f32>) -> vec3<f32> {
     let log_c = clamp(log2(max(v, vec3<f32>(1e-6))) / LUT_STOPS + vec3<f32>(LUT_LOG_GREY), vec3<f32>(0.0), vec3<f32>(1.0));
     let uvw = (log_c * 31.0 + vec3<f32>(0.5)) / 32.0;
     return textureSampleLevel(color_lut_3d, linear_sampler, uvw, 0.0).rgb;
+}
+
+fn oklab_to_linear(lab: vec3<f32>) -> vec3<f32> {
+    let l_ = lab.x + 0.3963377774 * lab.y + 0.2158037573 * lab.z;
+    let m_ = lab.x - 0.1055613458 * lab.y - 0.0638541728 * lab.z;
+    let s_ = lab.x - 0.0894841775 * lab.y - 1.2914855480 * lab.z;
+    let l = l_ * l_ * l_;
+    let m = m_ * m_ * m_;
+    let s = s_ * s_ * s_;
+    return max(vec3<f32>(
+        4.0767416621 * l - 3.3077115913 * m + 0.2309699292 * s,
+        -1.2684380046 * l + 2.6097574011 * m - 0.3413193965 * s,
+        -0.0041960863 * l - 0.7034186147 * m + 1.7076147010 * s
+    ), vec3<f32>(0.0));
 }
 
 fn cbrt_pos(x: f32) -> f32 {
@@ -230,7 +245,7 @@ fn is_internal_outline_pixel(
         if (n_mk.y != my_kind && closer_neighbor) {
             return true;
         }
-        if ((my_depth - n_depth) > outline_depth_thresh) {
+        if ((my_depth - n_depth) > outline_depth_thresh * max(min(my_depth, n_depth) * 0.25, 0.5)) {
             return true;
         }
         if (outline_norm_thresh > -0.95) {
@@ -252,7 +267,12 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
     let exp_mult = max(exposure_state[0].x, 1e-4);
     let scene_sample = textureLoad(scene_hdr, spx, 0);
-    let hdr_exposed = max(scene_sample.rgb * exp_mult, vec3<f32>(0.0));
+    var hdr_exposed = max(scene_sample.rgb * exp_mult, vec3<f32>(0.0));
+    if (comp_u.flags.z != 0u && comp_u.flags.y == 0u && comp_u.params_a.x > 1e-4) {
+        let bloom_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
+        let bloom_hdr = textureSampleLevel(bloom_tex, linear_sampler, bloom_uv, 0.0).rgb * comp_u.params_a.x;
+        hdr_exposed = hdr_exposed + max(bloom_hdr, vec3<f32>(0.0));
+    }
     let alb_a = textureLoad(gbuf_albedo, px, 0);
     let is_fg = alb_a.a >= 0.08;
     let has_pix_vol = (!is_fg) && (scene_sample.a >= 0.06);
@@ -275,7 +295,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     var edge_col = style.outline_color_norm.rgb;
                     let n_mk = textureLoad(gbuf_mat_kind, np, 0).xy;
                     let n_mid = select(0u, n_mk.x, n_mk.x < mat_len);
-                    let n_mat = materials[n_mid];
+                    var n_mat = materials[n_mid];
+                    if (n_mk.x == MAT_ID_NEUTRAL_SURFACE) {
+                        n_mat = neutral_default_material();
+                    }
                     let n_sm = (n_mat.packed_ext.x >> 24u) & 0xFu;
                     let n_meta = select(0u, n_mat.packed_ext.w, n_sm != 6u);
                     let n_lem = (n_meta >> 8u) & 0x3u;
@@ -309,7 +332,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let ramp_id = (pbr_u.a >> 4u) & 0xFu;
 
     let mat_id = select(0u, mat_kind.x, mat_kind.x < mat_len);
-    let mat = materials[mat_id];
+    var mat = materials[mat_id];
+    if (mat_kind.x == MAT_ID_NEUTRAL_SURFACE) {
+        mat = neutral_default_material();
+    }
     let mat_pal_mode = unpack_material_palette_mode(mat);
     let shading_model = (mat.packed_ext.x >> 24u) & 0xFu;
     let pix_meta = select(0u, mat.packed_ext.w, shading_model != 6u);
@@ -337,12 +363,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     if (mat_shade_steps >= 2u) {
-        let lum = dot(sdr_lit, vec3<f32>(0.2126, 0.7152, 0.0722));
-        if (lum > 1e-4) {
+        var lab = linear_to_oklab(max(sdr_lit, vec3<f32>(0.0)));
+        if (lab.x > 1e-4) {
             let steps_f = f32(mat_shade_steps);
-            let shifted = clamp(lum + eff_dither * eff_dither_strength * 0.25, 0.0, 0.9999);
+            let shifted = clamp(lab.x + eff_dither * eff_dither_strength * 0.25, 0.0, 0.9999);
             let quant = floor(shifted * steps_f) / max(steps_f - 1.0, 1.0);
-            sdr_lit = sdr_lit * (quant / lum);
+            let scale_c = quant / max(lab.x, 1e-4);
+            lab.x = quant;
+            lab.y = lab.y * clamp(scale_c, 0.35, 1.35);
+            lab.z = lab.z * clamp(scale_c, 0.35, 1.35);
+            sdr_lit = min(oklab_to_linear(lab), vec3<f32>(1.0));
         }
     }
 

@@ -23,6 +23,8 @@ struct PainterlyUniform {
 @group(0) @binding(2) var cur_paint_height: texture_2d<f32>;
 @group(0) @binding(3) var prev_paint_color: texture_2d<f32>;
 @group(0) @binding(4) var prev_paint_height: texture_2d<f32>;
+@group(0) @binding(5) var gbuf_velocity: texture_2d<f32>;
+@group(0) @binding(6) var linear_sampler: sampler;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -79,10 +81,18 @@ fn fs_main(in: VsOut) -> FsOut {
         return out;
     }
 
-    let pdims = vec2<i32>(textureDimensions(prev_paint_color));
-    let ppx = clamp(ipx, vec2<i32>(0), pdims - vec2<i32>(1));
-    let prev_c = textureLoad(prev_paint_color, ppx, 0);
-    let prev_h = textureLoad(prev_paint_height, ppx, 0);
+    let vdims = vec2<i32>(textureDimensions(gbuf_velocity, 0));
+    let vpx = clamp(vec2<i32>(floor(in.uv * vec2<f32>(vdims))), vec2<i32>(0), vdims - vec2<i32>(1));
+    let vel = textureLoad(gbuf_velocity, vpx, 0).xy;
+    let prev_uv = in.uv - vel;
+    if (any(prev_uv < vec2<f32>(0.0)) || any(prev_uv > vec2<f32>(1.0))) {
+        out.out_color = cur_c;
+        out.out_height = cur_h;
+        return out;
+    }
+
+    let prev_c = textureSampleLevel(prev_paint_color, linear_sampler, prev_uv, 0.0);
+    let prev_h = textureSampleLevel(prev_paint_height, linear_sampler, prev_uv, 0.0);
 
     let denom = max(0.25, max(length(cur_c.rgb), length(prev_c.rgb)));
     let diff = length(cur_c.rgb - prev_c.rgb) / denom;
