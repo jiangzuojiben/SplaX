@@ -1,0 +1,708 @@
+# SplaX Engine v0.3.0 接口参考文档 (API Reference)
+
+> **适用版本**：SplaX Engine `v0.3.0`  
+> **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
+> **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
+
+---
+
+## 目录
+
+1. [概览与接口分层](#1-概览与接口分层)
+2. [Luau 脚本 SDK (`ctx.*`)](#2-luau-脚本-sdk-ctx)
+3. [声明式 RenderGraph (`.rgraph.ron`) 与渲染设置接口](#3-声明式-rendergraph-rgraphron-与渲染设置接口)
+4. [ECS 场景 Schema v1 与 56 个注册组件](#4-ecs-场景-schema-v1-与-56-个注册组件)
+5. [JSON-RPC 2.0 / OpenRPC 1.3.2 实时控制接口](#5-json-rpc-20--openrpc-132-实时控制接口)
+6. [类型化命令与查询总线 (`engine-command`)](#6-类型化命令与查询总线-engine-command)
+7. [`splax` CLI 与 `cargo xtask` 命令接口](#7-splax-cli-与-cargo-xtask-命令接口)
+8. [原生 C-ABI 扩展接口](#8-原生-c-abi-扩展接口)
+
+---
+
+## 1. 概览与接口分层
+
+SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)** 与 **风格化渲染管线** 构建的双模引擎（Studio 编辑器 + Player 运行时 + Headless CLI），对外暴露七大核心接口面：
+
+| 接口层 | 目标使用者 | 载体 / 协议 | 权威源码位置 |
+| --- | --- | --- | --- |
+| **Luau 脚本 SDK** | 游戏逻辑、UI、粒子/着色控制、编辑器扩展 | 沙箱 Luau VM (`ctx.*` / 32 个命名空间) | [`scripts/types/splax.d.luau`](../scripts/types/splax.d.luau) |
+| **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、光影切换 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-core/src/render_ext.rs`](../crates/engine-core/src/render_ext.rs) |
+| **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) |
+| **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、自动化测试、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
+| **命令与查询总线** | Studio UI、CLI、Replay 共享语义层 | `EngineCommand` / `EngineQuery` (Serde JSON) | [`crates/engine-command/src/command.rs`](../crates/engine-command/src/command.rs) |
+| **双模 CLI & 构建编排** | CI/CD、离线资产烘焙、发布打包 | `splax` (47 个子命令) + `cargo xtask` (4 个子命令) | [`apps/cli/src/main.rs`](../apps/cli/src/main.rs) |
+| **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
+
+---
+
+## 2. Luau 脚本 SDK (`ctx.*`)
+
+可通过 `splax script types` 在项目中生成/刷新 `.splax/types/splax.d.luau` 与 `.luaurc`，为 Luau LSP 提供精确类型补全。
+
+### 2.1 基础类型与核心结构体
+
+```luau
+export type Vec2 = { number }
+export type Vec3 = { number }
+export type ColorRgb = { number }
+export type ColorRgba = { number }
+export type EntityId = number
+export type PlayingId = number
+export type TimerId = number
+export type BusHandle = number
+
+export type TransformTable = {
+    pos: Vec3?,
+    rot_deg: Vec3?,
+    scale: Vec3?,
+}
+
+export type RaycastHit = {
+    entity: EntityId?,
+    pos: Vec3,
+    normal: Vec3,
+    distance: number,
+}
+
+export type InputEvent = {
+    kind: "key_down" | "key_up" | "mouse_down" | "mouse_up",
+    key: string,
+    mouse_pos: Vec2?,
+}
+
+export type InputActionState = {
+    event: "None" | "Started" | "Ongoing" | "Triggered" | "Completed" | "Canceled",
+    triggered: boolean,
+    started: boolean,
+    ongoing: boolean,
+    completed: boolean,
+    canceled: boolean,
+    value: number,
+    vec2: Vec2,
+    vec3: Vec3,
+    elapsed_ongoing: number,
+    elapsed_triggered: number,
+    buffered: boolean,
+    buffer_remaining: number,
+}
+
+export type InputActionEvent = {
+    player_index: number,
+    action: string,
+    event: "Started" | "Ongoing" | "Triggered" | "Completed" | "Canceled",
+    value: number,
+    vec2: Vec2,
+    vec3: Vec3,
+    elapsed_ongoing: number,
+    elapsed_triggered: number,
+}
+
+export type SplineSample = {
+    pos: Vec3,
+    tangent: Vec3,
+    normal: Vec3,
+    binormal: Vec3,
+    rot_deg: Vec3,
+    distance: number,
+    t: number,
+    radius: number,
+    width: number,
+    bank_deg: number,
+}
+
+export type DynamicSplatPoint = {
+    pos: Vec3,
+    scale: Vec3?,
+    rot: { number }?,           -- v0.3.0 新增：四元数旋转 {x, y, z, w}
+    color: ColorRgb?,
+    opacity: number?,
+    normal: Vec3?,
+    footprint: number?,         -- v0.3.0 新增：FootprintShape ID (0..7)
+    outline_group_id: number?,  -- v0.3.0 新增：描边分组 ID
+    ramp_id: number?,           -- v0.3.0 新增：色阶 ID
+}
+
+export type WindSample = {
+    vx: number,
+    vy: number,
+    vz: number,
+    speed: number,
+    turbulence: number,
+    gust: number,
+}
+```
+
+### 2.2 `ScriptContext` 顶层字段与内置工具函数
+
+每个生命周期回调都会接收 `ctx: ScriptContext`：
+
+| 字段 / 方法 | 类型 / 签名 | 说明 |
+| --- | --- | --- |
+| `owner` | `EntityId` | 当前挂载脚本的实体 ID |
+| `target` | `EntityId?` | GAS 技能目标实体（可选） |
+| `dt` | `number` | 当前步长（秒） |
+| `sim_time` | `number` | 累计仿真时间（秒） |
+| `params` | `{ [string]: any }` | 实体组件上配置的脚本参数表 |
+| `self_state` | `{ [string]: any }` | 实体私有持久化状态表（热重载保留） |
+| `game_state` | `{ [string]: any }` | 全局跨脚本共享状态表 |
+| `log` | `(msg: string) -> ()` | Info 级别日志 |
+| `log_debug` | `(msg: string) -> ()` | Debug 级别日志 |
+| `log_trace` | `(msg: string) -> ()` | Trace 级别日志 |
+| `warn` | `(msg: string) -> ()` | Warn 级别日志 |
+| `error` | `(msg: string) -> ()` | Error 级别日志 |
+| `cue` | `(tag: string, opts: { [string]: any }?) -> ()` | 触发 Gameplay Cue（通知 Autoload `on_gameplay_cue`） |
+| `commit_ability` | `() -> boolean` | 在 GAS 技能脚本中提交冷却与消耗 |
+
+### 2.3 32 个 `ctx.*` 命名空间参考
+
+#### 1) `ctx.world` (`WorldApi`) — 实体、变换、空间查询与动态生成
+- `get_pos(entity: EntityId) -> Vec3?` / `set_pos(entity: EntityId, pos: Vec3)`
+- `get_rot(entity: EntityId) -> Vec3?` / `set_rot(entity: EntityId, rot_deg: Vec3)`
+- `get_scale(entity: EntityId) -> Vec3?` / `set_scale(entity: EntityId, scale: Vec3)`
+- `set_transform(entity: EntityId, tr: TransformTable)` / `translate(entity: EntityId, delta: Vec3)`
+- `get_name(entity: EntityId) -> string?`
+- `is_active(entity: EntityId) -> boolean` / `set_active(entity: EntityId, active: boolean)`
+- `set_group_active(tag: string, active: boolean)` *(v0.3.0 新增：零延迟批处理切换带指定 Tag 实体组显隐，适用于切镜头/切场景)*
+- `get_tags(entity: EntityId) -> { string }` / `add_tag(entity: EntityId, tag: string)` / `remove_tag(entity: EntityId, tag: string)`
+- `get_parent(entity: EntityId) -> EntityId?` / `get_children(entity: EntityId) -> { EntityId }` / `set_parent(entity: EntityId, parent: EntityId?)`
+- `get_custom(entity: EntityId, key: string) -> any` / `set_custom(entity: EntityId, key: string, value: any)`
+- `find_by_name(name: string) -> EntityId?` / `find_by_tag(tag: string) -> { EntityId }`
+- `query_radius(center: Vec3, radius: number, exclude: EntityId?) -> { EntityId }`
+- `overlap_sphere(center: Vec3, radius: number, exclude: EntityId?) -> { EntityId }`
+- `raycast(origin: Vec3, dir: Vec3, max_dist: number) -> RaycastHit?`
+- `set_color(entity: EntityId, color: ColorRgb, ramp_id: number?)`
+- `flash_color(entity: EntityId, color: ColorRgb, duration: number, ramp_id: number?)`
+- `set_emissive(entity: EntityId, intensity: number?, color: Vec3?)`
+- `set_light(entity: EntityId, intensity: number?, color: Vec3?, enabled: boolean?)`
+- `spawn_prefab(uri: string, overrides: { pos: Vec3?, rot_deg: Vec3?, scale: Vec3?, name: string?, ttl: number? }?)`
+- `spawn_entity(blueprint: { [string]: any }, ttl: number?)`
+- `spawn_vfx_sphere(pos: Vec3, radius: number, color: ColorRgb, ttl: number?)`
+- `spawn_particle_burst(pos: Vec3, color: ColorRgb, count: number?, ttl: number?)`
+- `despawn(entity: EntityId)`
+
+#### 2) `ctx.input` (`InputApi` & `EnhancedInputPlayerApi`) — 键鼠与增强输入系统
+`ctx.input` 继承 `EnhancedInputPlayerApi`（默认 Player 0），也可通过 `ctx.input.player(index)` 访问多玩家上下文：
+- **EnhancedInputPlayerApi**：
+  - `action(name: string) -> InputActionState`
+  - `action_vec2(name: string) -> Vec2` / `action_vec3(name: string) -> Vec3` / `action_axis1d(name: string) -> number`
+  - `action_triggered(name: string) -> boolean` / `action_started(name: string) -> boolean` / `action_ongoing(name: string) -> boolean` / `action_completed(name: string) -> boolean` / `action_canceled(name: string) -> boolean`
+  - `action_elapsed(name: string) -> number` / `consume_buffered(name: string) -> boolean`
+  - `add_context(context: string, priority: number?)` / `remove_context(context: string)` / `clear_contexts()`
+  - `active_contexts() -> { { name: string, priority: number } }` / `active_scheme() -> string` / `binding_display(action: string) -> string`
+  - `begin_rebind(context: string, action: string, mapping_index: number?, timeout_sec: number?)` / `cancel_rebind()`
+  - `rebind_status() -> { state: string, context: string?, action: string?, mapping_index: number?, key: string?, conflict_count: number?, timeout_sec: number? }`
+  - `save_overrides()` / `reset_overrides()`
+  - `rumble(low_freq: number, high_freq: number, duration_sec: number)` / `stop_rumble()`
+- **Raw & Screen Input (`InputApi` 扩展)**：
+  - `is_pressed(key: string) -> boolean` / `just_pressed(key: string) -> boolean` / `just_released(key: string) -> boolean`
+  - `is_action_pressed(action: string) -> boolean` / `action_just_pressed(action: string) -> boolean` / `action_axis(neg_action: string, pos_action: string) -> number`
+  - `mouse_pos() -> Vec2` / `mouse_delta() -> Vec2`
+  - `mouse_pressed(button: number | string) -> boolean` / `mouse_just_pressed(button: number | string) -> boolean` / `mouse_wheel() -> number`
+  - `set_cursor_locked(locked: boolean)`
+  - `screen_to_world_ray(x: number, y: number) -> { origin: Vec3, dir: Vec3 }`
+  - `player(index: number) -> EnhancedInputPlayerApi`
+
+#### 3) `ctx.camera` (`CameraApi`) — 主相机、虚拟相机与混合
+- `get_pos() -> Vec3`
+- `set_pose(pos: Vec3, rot_deg: Vec3?, entity: EntityId?)`
+- `look_at(target: Vec3, entity: EntityId?)`
+- `set_fov(fov_deg: number, entity: EntityId?)`
+- `set_active(entity: EntityId)`
+- `shake(amplitude: number, duration: number, frequency: number?)`
+- `world_to_screen(world_pos: Vec3) -> Vec2?`
+- `set_virtual_priority(entity: EntityId, priority: number)`
+- `blend_to(entity: EntityId, duration: number?, easing: string?)`
+- `add_trauma(amount: number)`
+- `set_dolly(entity: EntityId, path_t: number)`
+
+#### 4) `ctx.sequence` (`SequenceApi`) — 关卡定序器控制
+- `play(entity: EntityId)` / `pause(entity: EntityId)` / `stop(entity: EntityId)`
+- `seek(entity: EntityId, time: number)`
+- `is_playing(entity: EntityId) -> boolean` / `time(entity: EntityId) -> number`
+
+#### 5) `ctx.ui` (`UiApi`) — 像素 UI 画布 (`UiCanvasComp`)
+- `set_text(node_id: string, text: string, canvas_entity: EntityId?)`
+- `set_visible(node_id: string, visible: boolean, canvas_entity: EntityId?)`
+- `set_progress(node_id: string, value: number, canvas_entity: EntityId?)`
+- `set_color(node_id: string, colors: { bg: ColorRgba?, text: ColorRgba?, fill: ColorRgba? }, canvas_entity: EntityId?)`
+- `create_node(parent_id: string?, node_spec: { [string]: any }, canvas_entity: EntityId?)`
+- `remove_node(node_id: string, canvas_entity: EntityId?)`
+- `was_clicked(node_id: string) -> boolean`
+- `inspect(canvas_entity: EntityId?) -> { [string]: any }?`
+
+#### 6) `ctx.scene` (`SceneApi`) — 场景切换
+- `load(uri: string)` / `reload()` / `current() -> string`
+
+#### 7) `ctx.storage` (`StorageApi`) — 沙箱 `user://` 持久化存档
+- `save_json(key: string, data: any) -> boolean` / `load_json(key: string) -> any`
+- `exists(key: string) -> boolean` / `delete(key: string) -> boolean` / `list(prefix: string?) -> { string }`
+
+#### 8) `ctx.data` (`DataApi`) — 只读 `res://` 数据表加载
+- `load_json(res_uri: string) -> any` / `load_ron(res_uri: string) -> any`
+
+#### 9) `ctx.bus` (`BusApi`) — 跨脚本事件总线
+- `emit(topic: string, payload: any?)`
+- `on(topic: string, handler: (payload: any) -> ()) -> BusHandle`
+- `off(handle: BusHandle)`
+
+#### 10) `ctx.timer` (`TimerApi`) — 定时器
+- `after(delay_sec: number, callback: () -> ()) -> TimerId`
+- `every(interval_sec: number, callback: () -> ()) -> TimerId`
+- `cancel(id: TimerId)`
+
+#### 11) `ctx.gas` (`GasApi`) — Gameplay Ability System (GAS)
+- `get_attr(entity: EntityId, attr: string) -> number?` / `set_base_attr(entity: EntityId, attr: string, value: number)`
+- `has_tag(entity: EntityId, tag: string) -> boolean` / `get_active_tags(entity: EntityId) -> { string }`
+- `add_tag(entity: EntityId, tag: string)` / `remove_tag(entity: EntityId, tag: string)`
+- `apply_effect(target: EntityId, effect: { [string]: any }, set_by_caller: { [string]: number }?)`
+- `try_activate(entity: EntityId, ability_id: string, target: EntityId?)`
+- `grant_ability(entity: EntityId, ability: { [string]: any })` / `revoke_ability(entity: EntityId, ability_id: string)`
+- `get_cooldown(entity: EntityId, ability_id: string) -> number` / `can_activate(entity: EntityId, ability_id: string) -> boolean`
+- `cancel_with_tags(entity: EntityId, tags: { string })`
+- `send_event(tag: string, target: EntityId?, magnitude: number?, payload: any?)`
+
+#### 12) `ctx.audio` (`AudioApi`) — 原生音频混合器与 Wwise 桥接
+- `post_event(event_name: string, entity: EntityId?, pos: Vec3?) -> PlayingId`
+- `play_file(res_uri: string, opts: { entity: EntityId?, pos: Vec3?, volume: number?, looping: boolean? }?) -> PlayingId`
+- `stop_playing(playing_id: PlayingId, transition_ms: number?)` / `stop_entity(entity: EntityId)` / `stop_all()`
+- `set_rtpc(name: string, value: number, entity: EntityId?)`
+- `set_switch(group: string, state: string, entity: EntityId)` / `set_state(group: string, state: string)`
+- `post_trigger(trigger: string, entity: EntityId?)` / `load_bank(bank_name: string)`
+- `set_bus(bus_name: string, opts: { volume_db: number?, mute: boolean?, solo: boolean?, bypass_fx: boolean? })`
+- `backend_kind() -> string` / `get_bus_peak_db(bus_name: string) -> number`
+
+#### 13) `ctx.anim` (`AnimApi`) — 骨骼动画、状态机与插槽
+- `play(entity: EntityId, clip_or_state: string, crossfade: number?)`
+- `play_layer(entity: EntityId, layer_name: string, clip_name: string, opts: { [string]: any }?)` / `stop_layer(entity: EntityId, layer_name: string)`
+- `set_param(entity: EntityId, name: string, value: number | boolean)`
+- `set_ik_target(entity: EntityId, ik_name: string, world_pos: Vec3, weight: number?, enabled: boolean?)`
+- `set_quantize_fps(entity: EntityId, fps: number?)` / `squash_stretch(entity: EntityId, scale_y: number, duration: number?)`
+- `get_bone_pos(entity: EntityId, bone_name: string) -> Vec3?` / `get_socket_pos(entity: EntityId, socket_name: string) -> Vec3?`
+- `attach_to_socket(entity: EntityId, target_skeleton: EntityId, socket_name: string)` / `detach_socket(entity: EntityId)`
+
+#### 14) `ctx.char` (`CharApi`) — 运动学角色控制器
+- `move(entity: EntityId, wish_xz: Vec2, jump: boolean?, sprint: boolean?)`
+- `teleport(entity: EntityId, pos: Vec3)`
+- `is_grounded(entity: EntityId) -> boolean` / `velocity(entity: EntityId) -> Vec3?`
+
+#### 15) `ctx.nav` (`NavApi`) — 2.5D 分层导航
+- `set_destination(entity: EntityId, pos: Vec3)`
+- `follow_entity(entity: EntityId, target: EntityId, repath_dist: number?)`
+- `set_patrol(entity: EntityId, waypoints: { Vec3 }, loop_patrol: boolean?, wait_seconds: number?)`
+- `stop(entity: EntityId)` / `status(entity: EntityId) -> string`
+
+#### 16) `ctx.terrain` (`TerrainApi`) — 地形采样、弹坑与轨迹
+- `sample_height(x: number, z: number) -> number?` / `sample_biome(x: number, z: number) -> string?` / `is_underwater(x: number, z: number) -> boolean`
+- `stamp_crater(x: number, z: number, radius: number, depth: number)`
+- `add_trail(x: number, z: number, channel: string, radius: number, strength: number)`
+
+#### 17) `ctx.chem` (`ChemApi`) — 环境元素化学场
+- `inject(x: number, z: number, radius: number, element: string, strength: number)`
+- `inject_fire(x: number, z: number, radius: number, strength: number?)` / `inject_water(...)` / `inject_ice(...)` / `inject_electricity(...)`
+- `sample(x: number, z: number) -> { [string]: number }?`
+
+#### 18) `ctx.destruct` (`DestructApi`) — 体素破坏
+- `blast(pos: Vec3, radius: number, power: number, entity: EntityId?)`
+- `probe_material(entity: EntityId, world_pos: Vec3) -> string?`
+
+#### 19) `ctx.paint` (`PaintApi`) — 表面非破坏性贴花
+- `stamp_decal(entity: EntityId, world_pos: Vec3, radius: number, color: ColorRgb, roughness: number?, metallic: number?)`
+
+#### 20) `ctx.sprite` (`SpriteApi`) — 2D 精灵挤出动画帧
+- `set_frame(entity: EntityId, frame_index: number)`
+
+#### 21) `ctx.pcg` (`PcgApi`) — PCG 世界图编译
+- `compile(entity: EntityId)`
+
+#### 22) `ctx.physics` (`PhysicsApi`) — MLS-MPM 物理冲量
+- `apply_impulse(pos: Vec3, impulse: Vec3, radius: number)`
+
+#### 23) `ctx.volume` (`VolumeApi`) — 稀疏体积与流体控制
+- `set_density(entity: EntityId, density_scale: number)`
+- `set_emissive(entity: EntityId, color: { number }, intensity: number)`
+- `set_blackbody(entity: EntityId, temp_k: number, intensity: number)`
+- `add_fluid_impulse(pos: Vec3, dir: Vec3, radius: number, strength: number)`
+- `sample_density(pos: Vec3) -> number`
+- `raycast_transmittance(from: Vec3, to: Vec3) -> (number, number, EntityId?)`
+- `spawn_smoke(name: string, pos: Vec3, scale: Vec3?, density: number?, ttl: number?)`
+
+#### 24) `ctx.spline` (`SplineApi`) — 参数化 3D 样条
+- `length(entity: EntityId) -> number` / `point_count(entity: EntityId) -> number`
+- `sample(entity: EntityId, dist_or_t: number, normalized: boolean?) -> SplineSample?`
+- `closest_point(entity: EntityId, world_pos: Vec3) -> { pos: Vec3, distance: number, t: number, dist_sq: number, tangent: Vec3 }?`
+- `set_point(entity: EntityId, index_1based: number, pos: Vec3, radius: number?, width: number?)` / `add_point(entity: EntityId, pos: Vec3, radius: number?, width: number?)`
+- `set_follower(entity: EntityId, opts: { speed: number?, distance: number?, enabled: boolean? })`
+
+#### 25) `ctx.curve` (`CurveApi`) — 缓动与关键帧曲线求值
+- `eval(easing_or_keys: string | { x1: number, y1: number, x2: number, y2: number } | { { time: number, value: number } }, t: number) -> number`
+
+#### 26) `ctx.vfx` (`VfxApi`) — 粒子配方与刀光拖尾
+- `spawn(recipe: string, pos: Vec3, opts: { normal: Vec3?, scale: number? }?)`
+- `stop(handle: number)`
+- `set_ribbon_emitting(entity: EntityId, emitting: boolean)`
+
+#### 27) `ctx.contact` (`ContactApi`) — 物理材质接触响应矩阵
+- `emit(opts: { pos: Vec3, normal: Vec3?, surface_a: string?, surface_b: string?, entity_a: EntityId?, entity_b: EntityId?, kind: string?, impulse: number?, player_index: number? })`
+
+#### 28) `ctx.wind` (`WindApi`) — 统一 3D 风场
+- `sample(x: number, y: number, z: number) -> WindSample`
+- `set_global(dx: number, dy: number, dz: number, speed: number)`
+- `set_guiding_target(x: number, y: number, z: number, weight: number?)` / `clear_guiding_target()`
+- `add_impulse(x: number, y: number, z: number, dx: number, dy: number, dz: number, strength: number, radius: number?, ttl: number?)`
+
+#### 29) `ctx.render` (`RenderApi`) — RenderGraph 与光照预设控制
+- `load_graph(uri: string)`
+- `set_enabled(name: string, enabled: boolean)`
+- `set_param(graph: string, buffer: string, values: { number })`
+- `apply_lighting_preset(uri_or_table: string | { [string]: any })` *(v0.3.0 新增：支持传入 `.light.ron`/`.json` VFS URI 或内联表，热切换光影、色调、后处理、雾效与 `GlyphAsciiSettings` 而**不触发 Splat 几何重建**)*
+
+#### 30) `ctx.texture` (`TextureApi`) — 动态纹理池 (`DynamicTexturePool`)
+- `create(name: string, width: number, height: number, format: string?)`
+  - 可选 `format` 字符串：`rgba8` / `rgba8_srgb`、`rgba8_unorm` / `rgba8_linear`、`rgba16f` / `hdr`、`r8`、`r32f`
+- `upload_rgba8(name: string, width: number, height: number, data: string | { number }, srgb: boolean?)`
+  - **预算约束**：单帧总上传推荐 ≤ `256×256` 像素（软告警），硬上限 `512×512 = 262,144` 像素（见第 3 节）。
+- `draw_text_grid(name: string, cols: number, rows: number, text_or_lines: string | { string }, fg: ColorRgba?, bg: ColorRgba?)`
+
+#### 31) `ctx.splat` (`SplatApi`) — 动态 Splat 增量写回
+- `update_range(entity: EntityId, offset: number, points: { DynamicSplatPoint })`
+- `set_active_count(entity: EntityId, count: number)` *(v0.3.0 新增：O(1) 切换动态 Splat 池的激活绘制点数，避免频繁增删或整批重传)*
+
+#### 32) `ctx.debug` (`DebugApi`) — 3D 调试绘制、CVar、性能探针与断言
+- `draw_line(start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?)`
+- `draw_ray(origin: Vec3, dir: Vec3, length: number, color: ColorRgba?, duration: number?)`
+- `draw_arrow(start: Vec3, end_pos: Vec3, color: ColorRgba?, duration: number?)`
+- `draw_box(center: Vec3, half_extents: Vec3, color: ColorRgba?, duration: number?)`
+- `draw_sphere(center: Vec3, radius: number, color: ColorRgba?, duration: number?)`
+- `draw_capsule(center: Vec3, radius: number, half_height: number, color: ColorRgba?, duration: number?)`
+- `draw_axes(origin: Vec3, size: number?, duration: number?)`
+- `draw_text_3d(pos: Vec3, text: string, color: ColorRgba?, duration: number?)`
+- `clear_draw()`
+- `cvar_get(name: string) -> string?` / `cvar_set(name: string, value: boolean | number | string)` / `exec(command_line: string)`
+- `profile_begin(name: string)` / `profile_end(name: string?)`
+- `stats() -> { fps_avg: number, frame_ms_avg: number, frame_ms_p50: number, frame_ms_p95: number, frame_ms_p99: number, frame_ms_max: number, sample_count: number }`
+- `log(level: "trace" | "debug" | "info" | "warn" | "error", msg: string, fields: { [string]: any }?, code: string?)`
+- `assert(cond: boolean, msg: string?) -> boolean`
+
+### 2.4 生命周期与编辑器脚本接口
+
+#### 实体行为脚本 (`EntityBehavior` — 15 个钩子)
+- 树生命周期：`on_enter_tree(ctx, self)`、`on_ready(ctx, self)`、`on_init(ctx, self)`、`on_reload(ctx, self)`、`on_exit_tree(ctx, self)`、`on_destroy(ctx, self)`
+- 更新步进：`on_physics_tick(ctx, self, dt)`、`on_tick(ctx, dt)`、`on_frame(ctx, self, dt)`
+- 输入响应：`on_input(ctx, self, event) -> boolean?`、`on_action(ctx, self, event) -> boolean?`、`on_unhandled_input(ctx, self, event)`
+- 触发器：`on_trigger_enter(ctx, other_id, trigger_id)`、`on_trigger_stay(ctx, other_id, trigger_id, dt)`、`on_trigger_exit(ctx, other_id, trigger_id)`
+
+#### 全局常驻单例 (`AutoloadSingleton` — 8 个钩子，跨 `ctx.scene.load` 保持状态)
+- `on_ready(ctx, self)`、`on_physics_tick(ctx, self, dt)`
+- `on_scene_changing(ctx, self, next_uri)`、`on_scene_loaded(ctx, self, scene_uri)`
+- `on_gameplay_cue(ctx, self, cue)`、`on_audio_cue(ctx, self, event_name)`
+- `on_chemistry_reaction(ctx, self, info)`、`on_destruct_fracture(ctx, self, info)`
+
+#### Studio 编辑器扩展 (`scripts/editor/*.luau` — `EditorScriptModule` & `EditorHookApi`)
+- 模块钩子：`on_scene_loaded(editor: EditorHookApi, scene_uri: string)`、`related_assets(editor: EditorHookApi, rel_path: string) -> { RelatedAssetLink }?`
+- `EditorHookApi` (9 个方法)：`open_asset(rel_path, focus?)`、`replace_viewer_asset(old_rel, new_rel, focus?)`、`load_scene(uri)`、`active_viewer_asset() -> string?`、`open_viewer_assets() -> { string }`、`is_viewer_open() -> boolean`、`current_scene() -> string`、`asset_exists(uri_or_rel) -> boolean`、`log(message)`
+
+---
+
+## 3. 声明式 RenderGraph (`.rgraph.ron`) 与渲染设置接口
+
+### 3.1 `CustomRenderGraphSpec` 结构 (`.rgraph.ron`)
+
+项目可通过 `CustomRenderPassComp` 组件、`.rgraph.ron` 资产、`ctx.render.load_graph` 或 Native ABI v2 注册多通道 WGSL 渲染图：
+
+- **`CustomRenderGraphSpec`**：`name: String`、`hook: CustomRenderHook`、`enabled: bool` (默认 `true`)、`priority: i32`、`textures: Vec<CustomTexDesc>`、`buffers: Vec<CustomBufDesc>`、`passes: Vec<CustomPassDesc>`
+- **`CustomTexDesc`**：`name: String`、`size: CustomTexSize` (`virtual` | `virtual_div(u32)` | `output` | `fixed(u32, u32)`)、`format: DynamicTextureFormat` (`rgba8_unorm_srgb` | `rgba8_unorm` | `rgba16_float` | `r8_unorm` | `r32_float`)、`persistent: bool` (启用双缓冲历史帧，允许绑定 `local_prev_tex`)
+- **`CustomBufDesc`**：`name: String`、`kind: CustomBufKind` (`uniform` | `storage`)、`size_bytes: u32` (默认 `64`)、`initial_floats: Vec<f32>`
+- **`CustomPassDesc`**：`id: String`、`kind: CustomPassKind` (`fullscreen_fragment` 或 `compute { workgroup_mode: CustomWorkgroupMode }`)、`shader_uri: String` (`res://shaders/...wgsl`)、`inline_wgsl: Option<String>`、`entry_point: String` (默认 `"main"`)、`bindings: Vec<CustomBindingRef>` (`@group(0) @binding(i)`)、`color_targets: Vec<CustomBindingRef>` (`@location(0..N)`)
+- **`CustomWorkgroupMode`**：`texture_tiles8x8` (默认)、`texture_tiles16x16`、`active_splats64`、`fixed(u32, u32, u32)`
+
+### 3.2 7 个标准注入点 (`CustomRenderHook`)
+
+> [!IMPORTANT]
+> **`replace_stylize` (`CustomRenderHook::ReplaceStylize`) 已在 SplaX v0.3.0 正式移除。** 引擎强制执行 **Splat-First** 架构契约：自定义 RenderGraph 不能丢弃主 3DGS 光栅与光照通道；风格化切换应使用内置 `StylizationPipelineMode` 并搭配下方钩子做增量后期增强。
+
+| Hook (`snake_case`) | 管线位置与典型用途 |
+| --- | --- |
+| `pre_splat_compute` | `project_splats` 之前；允许绑定并修改 `active_splats` 缓冲（GPU 级点云形变/位移） |
+| `after_geometry` | G-Buffer Splat 与 `TexturedSurfaceComp` 光栅化之后、延迟光照之前 |
+| `after_lighting` | 延迟 PBR + GI + 体积散射写入 `scene_hdr` 之后、风格化解析之前 |
+| `after_stylize` | *(默认值)* `stylized_virtual` 生成之后，Bloom 之前 |
+| `before_bloom` | Bloom 通道之前（精确控制光学 Bloom 对自定义效果的响应） |
+| `after_bloom` | Bloom 通道之后、最终合成之前（适合定向/遮罩色差、扫描线拉丝等） |
+| `after_final_composite` | 输出分辨率 (`output_view`) 最终后合成之后 |
+
+### 3.3 13 种资源绑定引用 (`CustomBindingRef`)
+
+- 引擎统一参数：`engine_frame_uniform` (48B `CustomFrameUniform`)、`engine_camera_uniform` (`cam`)
+- 引擎只读纹理：`engine_tex("<name>")` — 支持 11 张上游纹理（`is_engine_3d_upstream_tex`）：
+  `scene_hdr`、`stylized_virtual`、`bloom_tex`、`output_view`、`final_composite`、`gbuf_albedo`、`gbuf_normal`、`gbuf_depth`、`gbuf_pbr`、`gbuf_mat_kind`、`gbuf_instance`
+- 引擎写入目标：`engine_target("<name>")`（如 `"scene_hdr"`、`"stylized_virtual"`、`"output_view"`）
+- 项目局部纹理：`local_tex(name)`、`local_prev_tex(name)`（Ping-Pong 历史帧）、`local_target(name)`
+- 动态池与参数：`dynamic_tex(name)`、`param_buf(name)`、`linear_sampler`、`nearest_sampler`
+- 仅 `pre_splat_compute` 可用：`active_splats_read`、`active_splats_read_write`
+
+### 3.4 Splat-First 校验规则与 WebGPU 预算常量
+
+`CustomRenderGraphSpec::validate_splat_first_contract()` 及 `splax doctor --strict` 强制执行以下护栏：
+
+| 常量 / 规则 | 数值 / 约束 | 说明 |
+| --- | --- | --- |
+| `CUSTOM_PARAM_BUF_WARN_BYTES` | `4,096` bytes (`1,024` floats) | `ParamBuf` 体积软告警阈值 |
+| `CUSTOM_PARAM_BUF_MAX_BYTES` | `16,384` bytes (`4,096` floats) | `ParamBuf` 硬上限，禁止把 2D 查表/图集塞进 Uniform/Param 数组 |
+| `SCRIPT_TEX_UPLOAD_WARN_PIXELS` | `256 × 256` (`65,536` px) | `ctx.texture.upload_rgba8` 软告警阈值 |
+| `SCRIPT_TEX_UPLOAD_MAX_PIXELS` | `512 × 512` (`262,144` px) | `ctx.texture.upload_rgba8` 单帧硬预算上限 |
+| 上游 3D 绑定强制要求 | 必须绑定至少 1 张 `gbuf_*` / `scene_hdr` / `stylized_virtual` 等（`pre_splat_compute` 除外） | 禁止与 3DGS 场景彻底脱钩的纯 2D Shadertoy 替代 |
+| WebGPU Core 对齐约束 | Storage ≤ 8 个 / stage，Workgroup ≤ 256 线程 | 保障桌面 Vulkan/DX12/Metal 与 WebGPU 双端一致运行 |
+
+### 3.5 风格化管线模式与核心渲染枚举
+
+- **`StylizationPipelineMode`**：
+  - `stylized_hdr_to_pixel` (`0`, 默认)：HDR 光照场景 → 色阶/Ordered Dither/描边像素化
+  - `painterly_impasto` (`1`, alias `painterly`)：3DGS 原生厚涂油画管线（Structure Tensor 流向 + 笔刷 + 浮雕光照 + 纸纹/墨线/画框）
+  - `glyph_ascii` (`2`, alias `glyph` / `ascii`, v0.3.0 新增)：3DGS 原生屏幕空间字符网格渲染（读取 `scene_hdr` + G-Buffer 深度/法线 + 可选自定义图集）
+- **`GlyphAsciiSettings`** (`GlyphCharsetMode` & `GlyphColorMode`)：
+  - `cell_size_px` (`4..=24`, 默认 `8`), `charset_mode`: `ascii_density` | `block_shade` | `botanical_glyph` | `custom_atlas`, `color_mode`: `quantized_splat_color` | `monochrome_tinted` | `terminal_duotone`, `fg_tint`, `bg_color`, `fg_boost`, `bg_mix`, `depth_edge_weight`, `jitter_stability`, `custom_atlas_slot`, `atlas_cols`, `atlas_rows`
+- **`PainterlySettings`**（含 Painterly 2.0 能力）：
+  - 笔刷几何 (`brush_size`, `brush_length`, `brush_thinness`, `brush_roundness`, `brush_bend`, `brush_softness`)、刷毛与颜料 (`bristle_density`, `grain_strength`, `streak_length`, `edge_paint_load`, `paint_opacity`, `hue_variation`, `value_variation`, `saturation_boost`)、流向与景深自适应 (`flow_align_strength`, `depth_adaptive_enabled`, `depth_influence`, `detail_influence`, `min_size_mult`, `max_size_mult`)、浮雕光照与纸纹 (`relief_strength`, `impasto_specular`, `paper_strength`, `paper_scale`, `light_offset_xy`, `light_height`, `relief_light_mode`: `scene_sun` | `point2_d`, `relief_point_uv`)、手绘墨线与画廊纸边 (`ink_outline_*`, `frame_*`)、**Painterly 2.0**：`history_enabled`、`history_retention`、`motion_repaint_threshold`、`camera_reproject`、`mixbox_blend`（Kubelka-Munk 颜料混合）、`brush_zones: [PainterlyBrushZone; 4]`（4 分区 HSV 笔刷乘数）
+- **逐材质像素规则 (`PixelMaterialComp`)**：
+  - `MaterialDitherRule`: `scene_default` (0) | `none` (1) | `bayer2x2` (2) | `bayer4x4` (3) | `blue_noise` (4)
+  - `LitEdgeMode`: `off` (0) | `lit_side_warm` (1) | `all_warm` (2)
+- **基础枚举**：
+  - `FootprintShape` (8 种)：`SoftGaussian` (0), `HardDisc` (1), `Square` (2), `Diamond` (3), `Chip` (4), `Cross` (5), `Star` (6), `Wedge` (7)
+  - `DitherMode` (6 种)：`none` (0), `bayer4x4` (1), `bayer8x8` (2), `checker` (3), `diagonal` (4), `blue_noise` (5)
+  - `VideoSourceKind` (4 种)：`image_sequence`, `animated_image` (GIF/APNG), `ffmpeg_file`, `web_video_element`
+  - `TexturedSurfaceMeshKind` (3 种)：`quad`, `plane_grid`, `box_cube`
+  - `LightingAtmospherePreset` (`.light.ron`/`.json`)：涵盖 `sun_azimuth_deg`, `sun_elevation_deg`, `sun_color_srgb`, `relight_strength`, `ambient_strength`, `background_srgb`, `pipeline_mode`, `lighting`, `color`, `post`, `volumetric_fog`, `glyph_ascii`
+  - `DebugView`：**42 个调试视图 (`0..=41`)**，覆盖 Final / RawSplats / Direct (Diffuse/Specular/ShadowCascades/LightComplexity) / Indirect (SkyIbl/SurfelVct/Ssgi/Ssr/Ao/BentNormals) / Lookdev (Clay/LightingOnly/DetailLighting) / GBuffer (BaseColor/Roughness/Metallic/MaterialAo/Emissive/ShadingModel/PbrValidator) / PostFX & Safety (PreTonemapHdr/Bloom/FalseColorExposure/NanInfDetector) 及 Volume/MPM 视图
+
+---
+
+## 4. ECS 场景 Schema v1 与 56 个注册组件
+
+### 4.1 场景与 Prefab 容器格式
+
+- **`SceneDoc`** (`SCENE_SCHEMA_VERSION = 1`)：字段包括 `schema_version`、`engine_version`、`meta: SceneMeta`、`render_settings: Option<RenderSettings>`、`editor_camera: Option<OrbitCamera>`、`volumetric_fog: Option<VolumetricFogSettings>`、`entities: Vec<EntityBlueprint>`。
+- **`PrefabBundle`** (`.prefab.ron` / `.prefab.json`)：支持单实体 `EntityBlueprint` 或多实体 `{ entities: Vec<EntityBlueprint> }`。通过 `PrefabRefComp` 实例化时，引擎会自动递归展开子实体并标记内置标签 `TRANSIENT_PREFAB_CHILD_TAG = "__splax_prefab_child"`；保存场景时自动过滤瞬态子实体，保持场景文件精简且支持 Prefab 联动更新。
+- **支持的 3D / 3DGS 资产格式 (`AssetFormat`)**：`.ply`、`.compressed.ply`、`.spz` (Niantic SPZ v3)、`.splat` (32B 标准高斯)、`.bin`/`.f32`/`.ink`/`.raw` (64B `SplatGpu` 原始格式)、`.glb`、`.gltf`、`.obj`、`.vox` (MagicaVoxel)。导入硬上限 `MAX_IMPORT_SPLATS = 5_000_000`。
+
+### 4.2 核心 L1 组件（`engine-ecs`，共 17 个）
+
+| Schema Key (`type_id`) | 组件类型 | 分类 | 核心职责 |
+| --- | --- | --- | --- |
+| `splat_asset` | `SplatAssetRefComp` | Geometry | 引用外部 `.spz`/`.splat`/`.ply`/`.glb` 等 3DGS 资产 |
+| `csg_group` | `CsgGroupComp` | Geometry | 分析型 SDF CSG 布尔组合组 |
+| `particle_volume` | `ParticleVolumeComp` | Geometry | 程序化粒子体积分布 |
+| `cloth` | `ClothSheetComp` | Physics | 基于物理的布料片模拟 |
+| `anim` | `ProceduralAnimComp` | Animation | GPU 过程动画 (`WindSway`/`BobFloat`/`WaterFall`/`OrbitSwirl`/`PulseBreath`) |
+| `mpm_body` | `MpmBodyComp` | Physics | 6 材质统一 WGSL MLS-MPM 物理体 |
+| `force_field` | `ForceFieldComp` | Physics | 物理力场发射/吸引/涡流 |
+| `directional_light` | `DirectionalLightComp` | Lighting | 方向光与 CSM 级联阴影 |
+| `point_light` | `PointLightComp` | Lighting | 点光源 |
+| `spot_light` | `SpotLightComp` | Lighting | 聚光灯 |
+| `rect_light` | `RectLightComp` | Lighting | 矩形面光源 |
+| `sky_light` | `SkyLightComp` | Lighting | 天空光与 IBL 环境照明 |
+| `camera` | `CameraComp` | Camera | 场景相机组件 |
+| `script` | `ScriptComp` | Scripting | 挂载 `.luau` 行为脚本与自定义 `params` |
+| `custom_data` | `CustomDataComp` | Logic | 键值持久化自定义数据 |
+| `prefab_ref` | `PrefabRefComp` | Scene | 引用外部 `.prefab.ron`，展开带 `__splax_prefab_child` |
+| `collider_layer` | `ColliderLayerComp` | Physics | 物理碰撞层与过滤掩码 |
+
+### 4.3 领域插件组件（16 个内置插件，共 39 个）
+
+| 插件名 | Schema Key (`type_id`) | 组件类型 | 核心职责 |
+| --- | --- | --- | --- |
+| `splat` (8) | `sdf` | `ProceduralSdfComp` | 分析式 SDF 实体（支持 9 种 Domain Modifier） |
+| | `material` | `PixelMaterialComp` | 色阶 `ramp_id`、自发光、`pixel_dither`、`lit_edge_mode` |
+| | `splat_paint_layer` | `SplatPaintLayerComp` | 非破坏性笔刷/贴花涂装层 |
+| | `sprite_extrude` | `SpriteExtrudeComp` | 2D 像素精灵 3D 挤出 |
+| | `textured_surface` | `TexturedSurfaceComp` | 参与深度与阴影的程序化三角网格表面 |
+| | `video_source` | `VideoSourceComp` | 序列帧/GIF/APNG/FFmpeg/WebVideo 解码至动态纹理槽 |
+| | `custom_render_pass` | `CustomRenderPassComp` | 关联 `.rgraph.ron` 自定义 RenderGraph |
+| | `dynamic_splat` | `DynamicSplatComp` | Luau / Native 可动态写入的 Splat 缓冲池 |
+| `curve` (3) | `spline` | `SplineComp` | 三次样条曲线与平行传输标架 |
+| | `spline_follower` | `SplineFollowerComp` | 沿样条运动与银行角跟随器 |
+| | `spline_sweep` | `SplineSweepComp` | 沿样条扫掠生成几何 |
+| `vfx` (3) | `vfx_emitter` | `VfxEmitterComp` | 数据驱动 `.vfx.ron` 粒子发射器 |
+| | `ribbon_trail` | `RibbonTrailComp` | 3D 丝带/刀光拖尾 |
+| | `surface_material` | `SurfaceMaterialComp` | 用于接触矩阵查表的表面材质标签 |
+| `cinematics` (3) | `virtual_camera` | `VirtualCameraComp` | Cinemachine 风格虚拟相机 |
+| | `camera_brain` | `CameraBrainComp` | 虚拟相机优先级仲裁、缓动混合与震动整合 |
+| | `sequencer` | `SequencerComp` | 多轨嵌套关卡定序器 |
+| `gas` (1) | `ability_system` | `AbilitySystemComp` | 属性集、Tags、GameplayEffects 与技能管理 |
+| `anim` (3) | `skeleton` | `SkeletonComp` | 骨骼层级与蒙皮绑定 |
+| | `anim_player` | `AnimPlayerComp` | 分层动画播放器、状态机与 IK |
+| | `bone_socket` | `BoneSocketComp` | 骨骼挂点插槽 |
+| `terrain` (1) | `terrain` | `TerrainComp` | 分块 2.5D 高度场地形、生态群落与轨迹 |
+| `pcg` (1) | `pcg_world` | `PcgWorldComp` | 确定性 Whittaker PCG 世界生成器 |
+| `chemistry` (1) | `environment_field` | `EnvironmentFieldComp` | 2D/3D 元素化学传播反应场（火/水/冰/电等） |
+| `wind` (3) | `wind_field` | `WindFieldComp` | 全局 3D 物理风场网格 |
+| | `wind_motor` | `WindMotorComp` | 局部定向/球形/涡旋风力马达 |
+| | `wind_responder` | `WindResponderComp` | 植被/物体受风弯曲响应器 |
+| `destruct` (1) | `destructible_voxel` | `DestructibleVoxelComp` | 可破坏体素结构与连通性坍塌检测 |
+| `gameplay` (4) | `character_controller` | `CharacterControllerComp` | 运动学角色胶囊控制器 |
+| | `trigger_volume` | `TriggerVolumeComp` | 纯 Luau 回调空间触发体积 |
+| | `nav_grid` | `NavGridComp` | 2.5D 分层导航网格 |
+| | `nav_agent` | `NavAgentComp` | A* 寻路、跟随与巡逻代理 |
+| `audio` (4) | `audio_listener` | `AudioListenerComp` | 3D 空间音频听者 |
+| | `audio_source` | `AudioSourceComp` | 3D 空间声源与遮挡采样 |
+| | `audio_room` | `AudioRoomComp` | 空间混响房间与门户参数 |
+| | `audio_bank` | `AudioBankComp` | 自动加载/卸载 SoundBank |
+| `volume` (1) | `volume` | `VolumeComp` | Smolder 4-bit 稀疏 `.cvol` 体积雾/烟云 |
+| `ui` (1) | `ui_canvas` | `UiCanvasComp` | 保留式像素 UI 树与事件画布 |
+| `input` (1) | `player_input` | `PlayerInputComp` | 玩家 Enhanced Input 上下文与重映射状态 |
+
+---
+
+## 5. JSON-RPC 2.0 / OpenRPC 1.3.2 实时控制接口
+
+### 5.1 连接、发现与请求格式
+
+- **传输**：嵌入式单写者 `127.0.0.1:<port>` HTTP JSON-RPC 2.0 端点 `/rpc`（通过 `crossbeam_channel` 派发至引擎主线程）。
+- **认证**：HTTP Header `Authorization: Bearer <token>`。
+- **实例发现**：运行中的 Studio / Player 会在本机实例目录写入 `instance-<pid>-<port>.json`（`InstanceDescriptor`，包含 `pid`, `app_kind`, `workspace`, `project_root`, `scene`, `endpoint`, `token`, `protocol_version: 1`），可通过 `splax instances list` 或 `--attach auto` 自动连接。
+- **标准请求体**：`{"jsonrpc": "2.0", "id": 1, "method": "engine.query", "params": {...}}`。
+
+### 5.2 全量 87 个 OpenRPC 方法目录
+
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`）：
+
+| 子系统 | 方法名 (`method`) |
+| --- | --- |
+| **自省发现 (2)** | `rpc.discover` · `rpc.openrpc` |
+| **核心命令与查询 (3)** | `engine.exec` · `engine.batch` · `engine.query` |
+| **渲染、录屏与统计 (8)** | `engine.render_shot` · `engine.render_turn` · `engine.render_passes` · `engine.render_record_start` · `engine.render_record_stop` · `engine.render_record_status` · `engine.render_record_clip` · `engine.render_stats` |
+| **物理、地形与化学 (3)** | `engine.physics_stats` · `engine.terrain_export_heightmap` · `engine.chem_export_heatmap` |
+| **资产、涂装与精灵 (6)** | `engine.asset_export` · `engine.asset_import` · `engine.paint_stroke` · `engine.paint_decal` · `engine.paint_clear` · `engine.sprite_extrude` |
+| **导航、角色与触发器 (6)** | `engine.nav_bake` · `engine.nav_find_path` · `engine.nav_set_goal` · `engine.char_move` · `engine.char_state` · `engine.trigger_inspect` |
+| **音频与离线混音 (8)** | `engine.audio_inspect` · `engine.audio_post_event` · `engine.audio_stop_all` · `engine.audio_set_rtpc` · `engine.audio_set_switch` · `engine.audio_set_state` · `engine.audio_bus_set` · `engine.audio_bounce_wav` |
+| **增强输入与回放 (6)** | `engine.input` · `engine.input_inspect` · `engine.input_context` · `engine.input_gamepad` · `engine.input_rebind` · `engine.input_replay` |
+| **结构化日志 (6)** | `engine.log_summary` · `engine.log_query` · `engine.log_context` · `engine.log_mark` · `engine.log_config` · `engine.log_assert` |
+| **调试、剖析与诊断包 (5)** | `engine.debug_cvar` · `engine.debug_draw` · `engine.debug_profile` · `engine.debug_trace_export` · `engine.debug_bundle` |
+| **样条曲线 (3)** | `engine.spline_inspect` · `engine.spline_sample` · `engine.spline_closest_point` |
+| **VFX 与接触矩阵 (5)** | `engine.vfx_spawn` · `engine.vfx_inspect` · `engine.vfx_reload` · `engine.contact_emit` · `engine.contact_inspect` |
+| **3D 风场 (3)** | `engine.wind_inspect` · `engine.wind_sample` · `engine.wind_impulse` |
+| **虚拟相机与定序器 (9)** | `engine.cam_list` · `engine.cam_set_active` · `engine.cam_blend` · `engine.seq_inspect` · `engine.seq_play` · `engine.seq_pause` · `engine.seq_stop` · `engine.seq_scrub` · `engine.seq_validate` |
+| **像素 UI (3)** | `engine.ui_inspect` · `engine.ui_click` · `engine.ui_set_text` |
+| **Luau 脚本 (4)** | `engine.script_check` · `engine.script_reload` · `engine.script_logs` · `engine.script_run` |
+| **Prefab、场景与样式 (7)** | `engine.prefab_create` · `engine.prefab_instantiate` · `engine.scene_new` · `engine.scene_load` · `engine.scene_save` · `engine.camera_set` · `engine.style_set` |
+
+---
+
+## 6. 类型化命令与查询总线 (`engine-command`)
+
+所有变更均经过统一的 `EngineCommand`（支持 Undo/Redo 历史栈与 `CommandReceipt` 回执），只读检索均经过 `EngineQuery`。序列化标签均为 `#[serde(tag = "type", rename_all = "snake_case")]`。
+
+### 6.1 核心辅助类型
+- `CommandSource`：`ui` | `cli` | `rpc` | `replay`
+- `CameraPreset`：`isometric` | `perspective` | `front` | `top` | `side`
+- `SimControl`：`edit` | `play` | `pause` | `stop`
+- `CameraPatch`：10 个可选字段（`target`, `yaw`, `pitch`, `distance`, `fov_y_deg`, `ortho_half_height`, `projection`, `pixel_snap`, `auto_turntable`, `turntable_speed`）
+- `RenderSettingsPatch`：支持 `style_preset`（`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `painterly` 与 `glyph_ascii`）
+- `CommandReceipt`：`{ command_id, source, label, dirty_bits, affected_entity, message }`
+- `HistoryEntryInfo`：`{ id, source, label, undoable }`
+
+### 6.2 `EngineCommand` 变更指令分类
+
+| 领域 | 指令 (`type` 值，snake_case) |
+| --- | --- |
+| 场景与实体 | `load_preset`, `load_scene_doc`, `spawn_entity`, `patch_entity`, `delete_entity`, `rebake_sdf` |
+| 相机、样式与模拟 | `set_camera`, `set_camera_preset`, `frame_camera`, `set_render_settings`, `select_palette`, `set_palette_swatch`, `set_sim_control`, `step_sim`, `apply_impulse` |
+| GAS 与脚本 | `gas_activate_ability`, `gas_cancel_abilities`, `gas_apply_effect`, `gas_add_tag`, `gas_remove_tag`, `gas_send_event`, `script_reload` |
+| 动画 | `anim_play`, `anim_play_layer`, `anim_set_param`, `anim_scrub` |
+| 地形与样条 | `terrain_generate`, `terrain_brush_stroke`, `terrain_add_spline`, `terrain_reclassify_biomes`, `terrain_add_trail`, `spline_set_points`, `spline_add_point`, `spline_move_point`, `spline_remove_point`, `spline_apply_to_terrain` |
+| PCG、化学、破坏与涂装 | `pcg_compile_world`, `chemistry_inject`, `chemistry_step`, `destruct_carve`, `destruct_blast`, `destruct_reset`, `splat_paint_stroke`, `splat_paint_clear`, `splat_paint_set_palette`, `sprite_extrude_to_destructible` |
+| 导航与角色 | `nav_bake`, `nav_set_goal`, `char_move`, `char_teleport` |
+| 音频控制 | `audio_post_event`, `audio_stop_all`, `audio_set_rtpc`, `audio_set_switch`, `audio_set_state`, `audio_load_bank`, `audio_unload_bank`, `audio_bus_set`, `audio_switch_backend` |
+| 历史与快照 | `undo`, `redo`, `checkpoint`, `rollback` |
+
+### 6.3 全部 32 个只读查询 (`EngineQuery`)
+
+| 领域 | 查询 (`type` 值) 与关键参数 |
+| --- | --- |
+| 场景与实体 | `scene_inspect` · `entity_list { tag }` · `entity_get { id }` · `history_list` · `schema_dump { target }` · `runtime_metrics` |
+| 空间与拾取 | `sdf_eval { pos }` · `raycast { origin, dir, max_dist }` · `volume_transmittance_ray { from, to }` · `pick_pixel { px }` · `aabb_query { min, max }` |
+| 相机与风格 | `camera_get` · `style_get` · `palette_list` |
+| 领域系统检视 | `gas_inspect { entity }` · `anim_inspect { entity }` · `terrain_inspect { entity }` · `terrain_sample { entity, x, z }` · `pcg_inspect { entity }` · `chemistry_inspect { entity }` · `chemistry_sample { entity, x, z }` · `destruct_inspect { entity }` · `char_inspect { entity }` · `trigger_inspect { entity }` |
+| 样条曲线 | `spline_inspect { entity }` · `spline_sample { entity, t, normalized }` · `spline_closest_point { entity, world_pos }` |
+| 导航 | `nav_inspect { entity }` · `nav_find_path { entity, from, to, avoid_hazards }` |
+| 音频与脚本 | `audio_inspect` · `audio_parse_wwise_manifest { path }` · `script_logs { limit }` |
+
+---
+
+## 7. `splax` CLI 与 `cargo xtask` 命令接口
+
+### 7.1 全局参数、JSON 包装与退出码
+
+- **全局参数**：`--json`（stdout 仅输出结构化 JSON，日志走 stderr）、`--attach <auto|PID|URL>`、`--token <bearer>`、`--scene <path>`、`--preset <name>`、`--in-place`、`--out <path>`、`--project <dir>`、`--timeout-ms <ms>`（默认 `30000`，覆盖 `SPLAX_IPC_TIMEOUT_MS`）。
+- **JSON Envelope (`CliEnvelope`)**：
+  ```json
+  {
+    "ok": true,
+    "mode": "offline | live",
+    "elapsed_ms": 12,
+    "data": {},
+    "error": { "code": "...", "message": "..." }
+  }
+  ```
+- **退出码**：`0` (`OK`) · `1` (`INTERNAL`) · `2` (`VALIDATION`) · `3` (`NOT_FOUND`) · `5` (`ASSERTION_FAILED`)
+
+### 7.2 47 个顶层 `splax` 子命令
+
+| 分组 | 顶层子命令 | 关键子操作 / v0.3.0 亮点 |
+| --- | --- | --- |
+| **项目、诊断与打包** | `init`, `doctor`, `pack`, `build`, `serve`, `templates`, `run`, `studio`, `save` | `doctor --strict` 将 Splat-First 告警（`>4KB` ParamBuf、0 几何绑定 Pass、`>500` 未烘焙 SDF）升格为失败；`build --target <windows/linux/macos/web/android/ios> --embed-pak` |
+| **场景、Prefab 与资产** | `scene`, `prefab`, `asset`, `sdf`, `volume`, `paint`, `sprite` | `scene bake-splats` 离线批量烘焙 SDF/CSG 至 `.spz`/`.splat`/`.ply`；`asset bake-script` 无头执行 Luau `on_ready` 直接导出静态 `.spz`；`asset convert/import/export/stats` |
+| **渲染、相机与风格** | `render`, `camera`, `style`, `cam`, `seq` | 截图/转盘 (`render`)、42 调试视图、虚拟相机融合 (`cam`)、嵌套定序器 (`seq`) |
+| **脚本与实时连接** | `script`, `rpc`, `instances`, `history`, `schema`, `runtime`, `query` | `script check` / `script test` / `script types` / `script run` / `script reload`；`rpc discover` 输出 OpenRPC 1.3.2 |
+| **物理、环境与世界** | `physics`, `terrain`, `pcg`, `chem`, `wind`, `destruct`, `spline` | MLS-MPM (`physics`)、2.5D 地形 (`terrain`)、PCG (`pcg`)、化学场 (`chem`)、3D 风场 (`wind`)、体素破坏 (`destruct`)、样条 (`spline`) |
+| **玩法、VFX 与交互** | `gas`, `anim`, `nav`, `char`, `trigger`, `audio`, `ui`, `input`, `vfx`, `contact` | 增强输入与 `.splaxreplay` 录制回放 (`input`)、接触矩阵 (`contact`)、Wwise/WAV 离线渲染 (`audio`) |
+| **日志与剖析** | `log`, `debug` | Coding-Agent 增量日志游标/断言 (`log summary/query/mark/assert`)、CVar / Chrome Trace / 诊断包 (`debug bundle`) |
+
+### 7.3 `cargo xtask` 构建与 SDK 分发编排 (`tools/xtask`)
+
+- `cargo xtask build-template --target <windows-x64|linux-x64|macos-arm64|web-webgpu|android-arm64|ios-arm64> [--profile <release|shipping|wasm-shipping>] [--out-dir dist/templates]`
+- `cargo xtask dist-engine [--version <ver>] [--profile release] [--out-dir dist/engine] [--skip-web]`
+- `cargo xtask verify-templates [--dir dist/templates]` — 校验全部 Export Template 产物 SHA-256 清单
+- `cargo xtask build-luau-wasm --luau-src <path> [--out-dir templates/web_shell]` — 通过 Emscripten 编译 C++20 Luau WASM Sidecar
+
+---
+
+## 8. 原生 C-ABI 扩展接口
+
+### 8.1 Native Extension Plugin C-ABI v2 (`native/plugin_capi/splax_plugin_capi.h`)
+
+游戏项目可将编译后的原生动态库放置于 `<project_root>/plugins/<os>-<arch>/`，实现 FMOD、Steamworks、EOS、自定义网络库或渲染参数推流，**无需修改或重编 SplaX 引擎二进制**。
+
+- **ABI 版本宏**：`#define SPLAX_PLUGIN_ABI_VERSION 2u`
+- **插件元信息 (`SplaxPluginInfo`)**：`{ uint32_t abi_version; const char* name; const char* version; const char* author; }`
+- **宿主机回调表 (`SplaxHostApi`，共 8 个回调)**：
+  - 日志：`log_info(const char*)`、`log_warn(const char*)`、`log_error(const char*)`
+  - 事件总线：`int32_t emit_bus_event(const char* topic, const char* json_payload)`（派发到 Luau `ctx.bus`）
+  - **ABI v2 安全队列化渲染/纹理/点云扩展回调（不暴露裸 `wgpu` 句柄）**：
+    - `int32_t register_render_graph(const char* ron_spec_utf8)`
+    - `int32_t set_render_param(const char* graph_name, const char* buffer_name, const float* values, uint32_t float_count)`
+    - `int32_t upload_texture_rgba8(const char* slot_name, uint32_t width, uint32_t height, const uint8_t* rgba_ptr, uint32_t byte_len)`
+    - `int32_t patch_splat_slice(uint64_t entity_id, uint32_t offset, const void* splat64_ptr, uint32_t splat_count)`
+- **动态库必须导出的 6 个入口符号 (`SPLAX_PLUGIN_EXPORT`)**：
+  1. `uint32_t splax_plugin_abi_version(void);`
+  2. `int32_t splax_plugin_describe(SplaxPluginInfo* out_info);`
+  3. `int32_t splax_plugin_init(const SplaxHostApi* host, const char* project_root_utf8);`
+  4. `void splax_plugin_tick(float dt_seconds, uint32_t is_playing);`
+  5. `void splax_plugin_on_event(const char* topic_utf8, const char* json_payload_utf8);`
+  6. `void splax_plugin_shutdown(void);`
+
+### 8.2 Native Wwise Bridge C-ABI v1 (`native/wwise_capi/splax_wwise_capi.h`)
+
+基于 `%WWISESDK%` 编译生成 `splax_wwise.dll` / `libsplax_wwise.so` / `libsplax_wwise.dylib`，放置在可执行文件同级目录（或通过 `SPLAX_WWISE_BRIDGE_PATH` 指定）即可免重编接管 Wwise 音频管线。
+
+- **ABI 版本宏**：`#define SPLAX_WWISE_ABI_VERSION 1u`
+- **核心结构体**：
+  - `SplaxWwiseCallbackEvent` (`kind`: `1=EndOfEvent`, `2=Marker`, `3=MusicSyncBeat`, `4=MusicSyncBar`; `playing_id`, `game_obj_id`, `marker_hash`)
+  - `SplaxWwiseRoomParams` (`room_id`, `aux_bus_id`, `reverb_level`, `wall_occlusion`, `front[3]`, `up[3]`, `keep_registered`)
+  - `SplaxWwisePortalParams` (`portal_id`, `front_room_id`, `back_room_id`, `center[3]`, `front[3]`, `up[3]`, `extent[3]`, `enabled`)
+- **全部 26 个 C-ABI 导出函数 (`SPLAX_WWISE_API`)**：
+  - 生命周期 (4)：`splax_wwise_abi_version`、`splax_wwise_init`、`splax_wwise_term`、`splax_wwise_render_audio`
+  - SoundBank (3)：`splax_wwise_set_base_path`、`splax_wwise_load_bank`、`splax_wwise_unload_bank`
+  - GameObject 与空间坐标 (4)：`splax_wwise_register_game_obj`、`splax_wwise_unregister_game_obj`、`splax_wwise_set_default_listeners`、`splax_wwise_set_position`
+  - 播控、参数与遮挡 (8)：`splax_wwise_post_event`、`splax_wwise_stop_playing_id`、`splax_wwise_stop_all`、`splax_wwise_set_rtpc_value`、`splax_wwise_set_switch`、`splax_wwise_set_state`、`splax_wwise_post_trigger`、`splax_wwise_set_obstruction_occlusion`
+  - SpatialAudio 房间/门户/几何 (6)：`splax_wwise_set_room`、`splax_wwise_remove_room`、`splax_wwise_set_portal`、`splax_wwise_remove_portal`、`splax_wwise_set_game_obj_in_room`、`splax_wwise_set_geometry`
+  - 回调轮询 (1)：`splax_wwise_poll_callbacks`
