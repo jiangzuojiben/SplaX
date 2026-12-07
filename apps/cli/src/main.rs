@@ -13,7 +13,7 @@ use engine_anim::{AnimParamValue, AnimPlayerComp, SkeletonComp};
 use engine_assets::asset_server::AssetServer;
 use engine_assets::codecs::{
     AssetExportOptions, AssetFileStats, AssetFormat, AssetImportOptions, GltfExportMode,
-    export_splats_to_path, import_splats_from_path, inspect_asset_file, vox_codec,
+    export_world_buffer_to_path, import_splats_from_path, inspect_asset_file, vox_codec,
 };
 use engine_assets::loader::save_ink_raw_buffer;
 use engine_audio::{
@@ -1708,6 +1708,12 @@ enum AssetAction {
         no_stylize: bool,
         #[arg(long)]
         vox_voxel_size: Option<f32>,
+        #[arg(long)]
+        max_tex_dim: Option<u32>,
+        #[arg(long)]
+        adaptive_detail: Option<f32>,
+        #[arg(long)]
+        no_double_sided: bool,
     },
     /// Import an external 3D / 3DGS asset into a scene (offline --scene/--out or live --attach auto).
     Import {
@@ -4666,6 +4672,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 no_morton,
                 no_stylize,
                 vox_voxel_size,
+                max_tex_dim,
+                adaptive_detail,
+                no_double_sided,
             } => {
                 if !input.exists() {
                     return Err(CliErr::not_found(format!(
@@ -4685,11 +4694,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let splats = if input_ext == "ron" || input_ext == "json" {
+                let wb = if input_ext == "ron" || input_ext == "json" {
                     let doc = SceneDoc::load_from_path(input).map_err(CliErr::validation)?;
                     let world = doc.to_world();
                     let mut assets = AssetServer::new();
-                    collect_world_export_splats(&world, &mut assets, None, *res).splats
+                    collect_world_export_splats(&world, &mut assets, None, *res)
                 } else {
                     let mut imp_opts = AssetImportOptions::default();
                     imp_opts.res = *res;
@@ -4697,11 +4706,18 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         imp_opts.max_splats = cap;
                     }
                     imp_opts.stylize_pixel = !*no_stylize;
+                    if let Some(dim) = *max_tex_dim {
+                        imp_opts.max_texture_dim = dim;
+                    }
+                    if let Some(det) = *adaptive_detail {
+                        imp_opts.adaptive_detail = det;
+                    }
+                    imp_opts.bake_double_sided = !*no_double_sided;
                     let (wb, _) =
                         import_splats_from_path(input, &imp_opts).map_err(CliErr::validation)?;
-                    wb.splats
+                    wb
                 };
-                if splats.is_empty() {
+                if wb.splats.is_empty() {
                     return Err(CliErr::validation("Input produced 0 splats to convert"));
                 }
                 let exp_opts = AssetExportOptions {
@@ -4712,8 +4728,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     vox_voxel_size: *vox_voxel_size,
                     ..AssetExportOptions::default()
                 };
-                let stats =
-                    export_splats_to_path(out, &splats, &exp_opts).map_err(CliErr::internal)?;
+                let stats = export_world_buffer_to_path(out, &wb, &exp_opts)
+                    .map_err(CliErr::internal)?;
                 Ok(serde_json::to_value(stats).unwrap())
             }
             AssetAction::Import {
@@ -4956,8 +4972,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     vox_voxel_size: *vox_voxel_size,
                     ..AssetExportOptions::default()
                 };
-                let stats =
-                    export_splats_to_path(out, &wb.splats, &exp_opts).map_err(CliErr::internal)?;
+                let stats = export_world_buffer_to_path(out, &wb, &exp_opts)
+                    .map_err(CliErr::internal)?;
                 Ok(serde_json::to_value(stats).unwrap())
             }
         },

@@ -1,7 +1,7 @@
 //! Pure-Rust Wavefront `.obj` (+ `.mtl` diffuse color & PNG `map_Kd` texture) bidirectional codec.
 
 use crate::codecs::mesh_to_splats::{
-    MeshPrimitive, TextureImage, bake_mesh_primitives_to_splats, linear_to_srgb_u8,
+    MeshPrimitive, TextureBinding, TextureImage, bake_mesh_primitives_to_splats, linear_to_srgb_u8,
     splats_to_export_mesh,
 };
 use crate::codecs::{AssetImportOptions, CoordSystem, convert_pos};
@@ -13,7 +13,7 @@ use std::fmt::Write as _;
 #[derive(Clone, Debug)]
 struct ObjMaterial {
     kd: [f32; 4],
-    texture: Option<TextureImage>,
+    texture: Option<TextureBinding>,
 }
 
 impl Default for ObjMaterial {
@@ -247,9 +247,9 @@ fn load_mtl_sidecar(
                         format!("{mtl_sub_dir}/{}", tex_rel.trim_start_matches("./"))
                     };
                     if let Ok(png_bytes) = opts.read_sidecar_bytes(&rel_from_obj) {
-                        if let Ok(tex) = TextureImage::from_png_bytes(&png_bytes) {
+                        if let Ok(tex) = TextureImage::from_image_bytes_resized(&png_bytes, opts.max_texture_dim) {
                             if let Some(m) = out.get_mut(nm) {
-                                m.texture = Some(tex);
+                                m.texture = Some(TextureBinding::from_image(tex));
                             }
                         }
                     }

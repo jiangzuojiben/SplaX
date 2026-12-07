@@ -2,8 +2,9 @@
 //! `KHR_gaussian_splatting_compression_spz`, and standard PBR `TRIANGLES` mesh support.
 
 use crate::codecs::mesh_to_splats::{
-    MeshPrimitive, TextureImage, bake_mesh_primitives_to_splats, linear_to_srgb_u8,
-    splats_to_export_mesh, srgb_u8_to_linear,
+    AlphaMode, MeshPrimitive, MrMaterialSlotResolver, TextureBinding, TextureImage, TextureWrap,
+    UvTransform, bake_mesh_primitives_with_materials, linear_to_srgb_u8, splats_to_export_mesh,
+    srgb_u8_to_linear,
 };
 use crate::codecs::spz_codec::{decode_spz, encode_spz};
 use crate::codecs::{
@@ -14,13 +15,16 @@ use base64::Engine as _;
 use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu, WorldBuffer};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 const GLB_MAGIC: u32 = 0x4654_6C67; // "glTF"
 const GLB_VERSION_2: u32 = 2;
 const CHUNK_JSON: u32 = 0x4E4F_534A; // "JSON"
 const CHUNK_BIN: u32 = 0x004E_4942; // "BIN\0"
 const SH_C0: f32 = 0.28209479177387814;
+/// Upper bound on input glTF triangle-mesh accessor elements (candles pack alone has 8.17M verts).
+const MAX_MESH_ACCESSOR_ELEMENTS: usize = 20_000_000;
 
 /// Decode a binary `.glb` (glTF 2.0) buffer into a `WorldBuffer`.
 /// Automatically detects `KHR_gaussian_splatting` / `KHR_gaussian_splatting_compression_spz`
@@ -155,9 +159,14 @@ fn decode_gltf_document(
         .cloned()
         .unwrap_or_default();
 
-    // Pre-decode all raster textures referenced by materials (PNG, JPEG, WebP, BMP)
+    // Pre-decode ONLY raster textures referenced by materials (downscaled to `opts.max_texture_dim`)
     let textures = load_gltf_textures(root, &buffers, &buffer_views, opts);
-    let mut mat_table = GltfMaterialTable::new();
+    let footprint = if opts.stylize_pixel {
+        FootprintShape::HardDisc
+    } else {
+        FootprintShape::SoftGaussian
+    };
+    let mut mat_table = GltfMaterialTable::new(footprint, opts.material_outline_groups);
 
     // Traverse scene graph to collect `(mesh_index, world_transform)` pairs
     let mut mesh_instances: Vec<(usize, Mat4)> = Vec::new();
@@ -294,7 +303,12 @@ fn decode_gltf_document(
 
     let mut skin_weights: Vec<([u16; 4], [f32; 4])> = Vec::new();
     if !mesh_primitives.is_empty() {
-        let sampled = bake_mesh_primitives_to_splats(&name_str, &mesh_primitives, opts)?;
+        let sampled = bake_mesh_primitives_with_materials(
+            &name_str,
+            &mesh_primitives,
+            opts,
+            Some(&mut mat_table),
+        )?;
         if !sampled.skin_weights.is_empty() {
             if !direct_splats.is_empty() {
                 skin_weights.resize(direct_splats.len(), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
@@ -397,15 +411,26 @@ fn parse_gltf_node_matrix(node: &Value) -> Mat4 {
     Mat4::from_scale_rotation_translation(s, r, t)
 }
 
+#[derive(Clone)]
+struct LoadedGltfTexture {
+    image: Arc<TextureImage>,
+    wrap_s: TextureWrap,
+    wrap_t: TextureWrap,
+}
+
 struct GltfMaterialTable {
     materials: Vec<MaterialGpu>,
     /// glTF material index -> (base_slot, optional_emissive_slot)
     index_map: HashMap<usize, (u16, Option<u16>)>,
+    /// Lazy `(mat_idx, metallic_bin, roughness_bin) -> slot` cache for `metallicRoughnessTexture`.
+    mr_cache: HashMap<(usize, u8, u8), u16>,
     has_explicit_materials: bool,
+    footprint: FootprintShape,
+    material_outline_groups: bool,
 }
 
 impl GltfMaterialTable {
-    fn new() -> Self {
+    fn new(footprint: FootprintShape, material_outline_groups: bool) -> Self {
         let default_mat = MaterialGpu::from_params(
             [255, 255, 255],
             1.0,
@@ -420,7 +445,7 @@ impl GltfMaterialTable {
             0.1,
             [255, 180, 140],
             0.5,
-            FootprintShape::HardDisc,
+            footprint,
             0,
             1,
             0,
@@ -431,7 +456,10 @@ impl GltfMaterialTable {
         Self {
             materials: vec![default_mat],
             index_map: HashMap::new(),
+            mr_cache: HashMap::new(),
             has_explicit_materials: false,
+            footprint,
+            material_outline_groups,
         }
     }
 
@@ -445,16 +473,19 @@ impl GltfMaterialTable {
             return slots;
         }
         let pbr = mat.get("pbrMetallicRoughness");
+        let has_mr_tex = pbr
+            .and_then(|p| p.get("metallicRoughnessTexture"))
+            .is_some();
         let metallic = pbr
             .and_then(|p| p.get("metallicFactor"))
             .and_then(|v| v.as_f64())
             .map(|v| (v as f32).clamp(0.0, 1.0))
-            .unwrap_or(0.0);
+            .unwrap_or(if has_mr_tex { 1.0 } else { 0.0 });
         let roughness = pbr
             .and_then(|p| p.get("roughnessFactor"))
             .and_then(|v| v.as_f64())
             .map(|v| (v as f32).clamp(0.04, 1.0))
-            .unwrap_or(0.72);
+            .unwrap_or(if has_mr_tex { 1.0 } else { 0.72 });
 
         let emissive_factor = mat
             .get("emissiveFactor")
@@ -496,6 +527,12 @@ impl GltfMaterialTable {
             1 // DefaultLit
         };
 
+        let outline_group_id = if self.material_outline_groups {
+            ((mat_idx % 254) + 1) as u16
+        } else {
+            1
+        };
+
         let em_peak = emissive_factor[0].max(emissive_factor[1]).max(emissive_factor[2]);
         let base_emissive = if has_emissive_texture {
             ([0.0, 0.0, 0.0], 0.0)
@@ -524,9 +561,9 @@ impl GltfMaterialTable {
             0.1,
             [255, 180, 140],
             0.5,
-            FootprintShape::HardDisc,
+            self.footprint,
             0,
-            1,
+            outline_group_id,
             0,
             false,
             false,
@@ -555,9 +592,9 @@ impl GltfMaterialTable {
                 0.1,
                 [255, 180, 140],
                 0.5,
-                FootprintShape::HardDisc,
+                self.footprint,
                 0,
-                1,
+                outline_group_id,
                 0,
                 false,
                 false,
@@ -573,18 +610,96 @@ impl GltfMaterialTable {
     }
 }
 
+impl MrMaterialSlotResolver for GltfMaterialTable {
+    fn resolve_mr_slot(&mut self, gltf_mat_idx: usize, metallic_bin: u8, roughness_bin: u8) -> u16 {
+        let key = (gltf_mat_idx, metallic_bin.min(3), roughness_bin.min(3));
+        if let Some(&slot) = self.mr_cache.get(&key) {
+            return slot;
+        }
+        let Some(&(base_slot, _)) = self.index_map.get(&gltf_mat_idx) else {
+            return 0;
+        };
+        if self.materials.len() >= 2047 {
+            return base_slot;
+        }
+        const METAL_BINS: [f32; 4] = [0.0, 0.33, 0.67, 0.98];
+        const ROUGH_BINS: [f32; 4] = [0.08, 0.35, 0.65, 0.92];
+        let mut mat = self.materials[base_slot as usize];
+        mat.pbr_params[0] = METAL_BINS[key.1 as usize];
+        mat.pbr_params[1] = ROUGH_BINS[key.2 as usize];
+        let slot = self.materials.len() as u16;
+        self.materials.push(mat);
+        self.mr_cache.insert(key, slot);
+        slot
+    }
+}
+
+fn collect_referenced_texture_indices(root: &Value) -> HashSet<usize> {
+    let mut referenced = HashSet::new();
+    let Some(mats) = root.get("materials").and_then(|v| v.as_array()) else {
+        return referenced;
+    };
+    let mut mark_tex = |obj: Option<&Value>| {
+        if let Some(idx) = obj.and_then(|t| t.get("index")).and_then(|v| v.as_u64()) {
+            referenced.insert(idx as usize);
+        }
+    };
+    for mat in mats {
+        if let Some(pbr) = mat.get("pbrMetallicRoughness") {
+            mark_tex(pbr.get("baseColorTexture"));
+            mark_tex(pbr.get("metallicRoughnessTexture"));
+        }
+        mark_tex(mat.get("normalTexture"));
+        mark_tex(mat.get("occlusionTexture"));
+        mark_tex(mat.get("emissiveTexture"));
+    }
+    referenced
+}
+
 fn load_gltf_textures(
     root: &Value,
     buffers: &[Vec<u8>],
     buffer_views: &[Value],
     opts: &AssetImportOptions,
-) -> Vec<Option<TextureImage>> {
+) -> Vec<Option<LoadedGltfTexture>> {
     let Some(images_val) = root.get("images").and_then(|v| v.as_array()) else {
         return Vec::new();
     };
-    let decoded_images: Vec<Option<TextureImage>> = images_val
+    let tex_arr = root.get("textures").and_then(|v| v.as_array());
+    let samplers_arr = root.get("samplers").and_then(|v| v.as_array());
+    let max_dim = opts.sanitized().max_texture_dim;
+
+    let ref_tex = collect_referenced_texture_indices(root);
+    let mut ref_images: HashSet<usize> = HashSet::new();
+    if let Some(t_arr) = tex_arr {
+        if ref_tex.is_empty() {
+            for tex in t_arr {
+                if let Some(img_idx) = tex.get("source").and_then(|v| v.as_u64()) {
+                    ref_images.insert(img_idx as usize);
+                }
+            }
+        } else {
+            for tex_idx in ref_tex {
+                if let Some(img_idx) = t_arr
+                    .get(tex_idx)
+                    .and_then(|t| t.get("source"))
+                    .and_then(|v| v.as_u64())
+                {
+                    ref_images.insert(img_idx as usize);
+                }
+            }
+        }
+    } else {
+        ref_images.extend(0..images_val.len());
+    }
+
+    let decoded_images: Vec<Option<Arc<TextureImage>>> = images_val
         .iter()
-        .map(|img| {
+        .enumerate()
+        .map(|(img_idx, img)| {
+            if !ref_images.contains(&img_idx) {
+                return None;
+            }
             let raw_bytes: Option<Vec<u8>> = if let Some(bv_idx) = img.get("bufferView").and_then(|v| v.as_u64()) {
                 get_buffer_view_slice(buffers, buffer_views, bv_idx as usize)
                     .ok()
@@ -598,26 +713,99 @@ fn load_gltf_textures(
             } else {
                 None
             };
-            raw_bytes.and_then(|b| TextureImage::from_image_bytes(&b).ok())
+            raw_bytes
+                .and_then(|b| TextureImage::from_image_bytes_resized(&b, max_dim).ok())
+                .map(Arc::new)
         })
         .collect();
 
-    // Per glTF 2.0 spec, `material.baseColorTexture.index` indexes `root["textures"]`,
-    // whose `source` field indexes `root["images"]`. Fall back to direct image indexing
-    // only if `textures` is absent.
-    if let Some(tex_arr) = root.get("textures").and_then(|v| v.as_array()) {
-        tex_arr
+    if let Some(t_arr) = tex_arr {
+        t_arr
             .iter()
             .map(|tex| {
-                tex.get("source")
+                let image = tex
+                    .get("source")
                     .and_then(|v| v.as_u64())
                     .and_then(|img_idx| decoded_images.get(img_idx as usize))
-                    .and_then(|opt| opt.clone())
+                    .and_then(|opt| opt.as_ref().map(Arc::clone))?;
+                let sampler = tex
+                    .get("sampler")
+                    .and_then(|v| v.as_u64())
+                    .and_then(|s_idx| samplers_arr.and_then(|a| a.get(s_idx as usize)));
+                let wrap_s = sampler
+                    .and_then(|s| s.get("wrapS"))
+                    .and_then(|v| v.as_u64())
+                    .map(TextureWrap::from_gltf)
+                    .unwrap_or(TextureWrap::Repeat);
+                let wrap_t = sampler
+                    .and_then(|s| s.get("wrapT"))
+                    .and_then(|v| v.as_u64())
+                    .map(TextureWrap::from_gltf)
+                    .unwrap_or(TextureWrap::Repeat);
+                Some(LoadedGltfTexture {
+                    image,
+                    wrap_s,
+                    wrap_t,
+                })
             })
             .collect()
     } else {
         decoded_images
+            .into_iter()
+            .map(|opt| {
+                opt.map(|image| LoadedGltfTexture {
+                    image,
+                    wrap_s: TextureWrap::Repeat,
+                    wrap_t: TextureWrap::Repeat,
+                })
+            })
+            .collect()
     }
+}
+
+fn parse_texture_binding(
+    tex_info: &Value,
+    textures: &[Option<LoadedGltfTexture>],
+) -> Option<TextureBinding> {
+    let tex_idx = tex_info.get("index").and_then(|v| v.as_u64())? as usize;
+    let loaded = textures.get(tex_idx)?.as_ref()?;
+    let mut transform = UvTransform {
+        tex_coord: tex_info
+            .get("texCoord")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0)
+            .min(1) as u8,
+        ..UvTransform::default()
+    };
+    if let Some(xform) = tex_info
+        .get("extensions")
+        .and_then(|e| e.get("KHR_texture_transform"))
+    {
+        if let Some(off) = xform.get("offset").and_then(|v| v.as_array()).filter(|a| a.len() == 2) {
+            transform.offset = [
+                off[0].as_f64().unwrap_or(0.0) as f32,
+                off[1].as_f64().unwrap_or(0.0) as f32,
+            ];
+        }
+        if let Some(sc) = xform.get("scale").and_then(|v| v.as_array()).filter(|a| a.len() == 2) {
+            transform.scale = [
+                sc[0].as_f64().unwrap_or(1.0) as f32,
+                sc[1].as_f64().unwrap_or(1.0) as f32,
+            ];
+        }
+        if let Some(rot) = xform.get("rotation").and_then(|v| v.as_f64()) {
+            transform.rotation = rot as f32;
+        }
+        if let Some(tc) = xform.get("texCoord").and_then(|v| v.as_u64()) {
+            transform.tex_coord = tc.min(1) as u8;
+        }
+    }
+    Some(TextureBinding {
+        image: Arc::clone(&loaded.image),
+        wrap_s: loaded.wrap_s,
+        wrap_t: loaded.wrap_t,
+        transform,
+    })
 }
 
 fn get_buffer_view_slice<'a>(
@@ -665,9 +853,9 @@ fn read_accessor_f32_vecs<const N: usize>(
         .get("count")
         .and_then(|v| v.as_u64())
         .ok_or("glTF accessor missing count")? as usize;
-    if count > MAX_IMPORT_SPLATS {
+    if count > MAX_MESH_ACCESSOR_ELEMENTS {
         return Err(format!(
-            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_IMPORT_SPLATS}"
+            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_MESH_ACCESSOR_ELEMENTS}"
         ));
     }
     let comp_type = acc
@@ -766,7 +954,7 @@ fn read_accessor_indices(
         .get(acc_idx)
         .ok_or_else(|| format!("glTF index accessor[{acc_idx}] out of bounds"))?;
     let count = acc.get("count").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-    if count > MAX_IMPORT_SPLATS * 6 {
+    if count > MAX_MESH_ACCESSOR_ELEMENTS * 3 {
         return Err(format!("glTF index count {count} exceeds safety cap"));
     }
     let comp_type = acc.get("componentType").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
@@ -915,9 +1103,9 @@ fn read_accessor_u16_vecs<const N: usize>(
         .get("count")
         .and_then(|v| v.as_u64())
         .ok_or("glTF accessor missing count")? as usize;
-    if count > MAX_IMPORT_SPLATS {
+    if count > MAX_MESH_ACCESSOR_ELEMENTS {
         return Err(format!(
-            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_IMPORT_SPLATS}"
+            "glTF accessor[{acc_idx}] count {count} exceeds cap {MAX_MESH_ACCESSOR_ELEMENTS}"
         ));
     }
     let comp_type = acc
@@ -991,7 +1179,7 @@ fn decode_gltf_triangle_primitive(
     buffer_views: &[Value],
     accessors: &[Value],
     materials: &[Value],
-    textures: &[Option<TextureImage>],
+    textures: &[Option<LoadedGltfTexture>],
     mat_table: &mut GltfMaterialTable,
     world_m: Mat4,
 ) -> Result<Option<MeshPrimitive>, String> {
@@ -1046,6 +1234,12 @@ fn decode_gltf_triangle_primitive(
         .and_then(|i| read_accessor_f32_vecs::<2>(buffers, buffer_views, accessors, i as usize).ok())
         .map(|us| us.iter().map(|u| Vec2::new(u[0], u[1])).collect())
         .unwrap_or_default();
+    let uvs1: Vec<Vec2> = attrs
+        .get("TEXCOORD_1")
+        .and_then(|v| v.as_u64())
+        .and_then(|i| read_accessor_f32_vecs::<2>(buffers, buffer_views, accessors, i as usize).ok())
+        .map(|us| us.iter().map(|u| Vec2::new(u[0], u[1])).collect())
+        .unwrap_or_default();
     let colors: Vec<[f32; 4]> = attrs
         .get("COLOR_0")
         .and_then(|v| v.as_u64())
@@ -1085,14 +1279,25 @@ fn decode_gltf_triangle_primitive(
     };
 
     let mut base_color = [1.0f32; 4];
-    let mut texture: Option<TextureImage> = None;
-    let mut normal_texture: Option<TextureImage> = None;
+    let mut texture: Option<TextureBinding> = None;
+    let mut normal_texture: Option<TextureBinding> = None;
     let mut normal_scale = 1.0f32;
-    let mut emissive_texture: Option<TextureImage> = None;
+    let mut emissive_texture: Option<TextureBinding> = None;
+    let mut metallic_roughness_texture: Option<TextureBinding> = None;
+    let mut metallic_factor = 1.0f32;
+    let mut roughness_factor = 1.0f32;
+    let mut occlusion_texture: Option<TextureBinding> = None;
+    let mut occlusion_strength = 1.0f32;
+    let mut alpha_mode = AlphaMode::Opaque;
+    let mut alpha_cutoff = 0.5f32;
+    let mut double_sided = false;
+    let mut gltf_material_idx: Option<usize> = None;
     let mut material_slot: u16 = 0;
     let mut emissive_material_slot: Option<u16> = None;
     if let Some(mat_idx) = prim.get("material").and_then(|v| v.as_u64()) {
-        if let Some(mat) = materials.get(mat_idx as usize) {
+        let m_idx = mat_idx as usize;
+        if let Some(mat) = materials.get(m_idx) {
+            gltf_material_idx = Some(m_idx);
             if let Some(pbr) = mat.get("pbrMetallicRoughness") {
                 if let Some(bcf) = pbr.get("baseColorFactor").and_then(|v| v.as_array()) {
                     if bcf.len() == 4 {
@@ -1104,35 +1309,49 @@ fn decode_gltf_triangle_primitive(
                         ];
                     }
                 }
-                if let Some(tex_idx) = pbr
-                    .get("baseColorTexture")
-                    .and_then(|t| t.get("index"))
-                    .and_then(|v| v.as_u64())
-                {
-                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
-                        texture = Some(img.clone());
-                    }
+                if let Some(bc_tex) = pbr.get("baseColorTexture") {
+                    texture = parse_texture_binding(bc_tex, textures);
+                }
+                if let Some(mr_tex) = pbr.get("metallicRoughnessTexture") {
+                    metallic_roughness_texture = parse_texture_binding(mr_tex, textures);
+                }
+                if let Some(mf) = pbr.get("metallicFactor").and_then(|v| v.as_f64()) {
+                    metallic_factor = (mf as f32).clamp(0.0, 1.0);
+                }
+                if let Some(rf) = pbr.get("roughnessFactor").and_then(|v| v.as_f64()) {
+                    roughness_factor = (rf as f32).clamp(0.04, 1.0);
                 }
             }
             if let Some(ntex) = mat.get("normalTexture") {
-                if let Some(tex_idx) = ntex.get("index").and_then(|v| v.as_u64()) {
-                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
-                        normal_texture = Some(img.clone());
-                    }
-                }
+                normal_texture = parse_texture_binding(ntex, textures);
                 if let Some(sc) = ntex.get("scale").and_then(|v| v.as_f64()) {
                     normal_scale = (sc as f32).clamp(0.0, 4.0);
                 }
             }
-            if let Some(etex) = mat.get("emissiveTexture") {
-                if let Some(tex_idx) = etex.get("index").and_then(|v| v.as_u64()) {
-                    if let Some(Some(img)) = textures.get(tex_idx as usize) {
-                        emissive_texture = Some(img.clone());
-                    }
+            if let Some(otex) = mat.get("occlusionTexture") {
+                occlusion_texture = parse_texture_binding(otex, textures);
+                if let Some(st) = otex.get("strength").and_then(|v| v.as_f64()) {
+                    occlusion_strength = (st as f32).clamp(0.0, 1.0);
                 }
             }
+            if let Some(etex) = mat.get("emissiveTexture") {
+                emissive_texture = parse_texture_binding(etex, textures);
+            }
+            alpha_mode = match mat.get("alphaMode").and_then(|v| v.as_str()).unwrap_or("OPAQUE") {
+                "MASK" => AlphaMode::Mask,
+                "BLEND" => AlphaMode::Blend,
+                _ => AlphaMode::Opaque,
+            };
+            if let Some(ac) = mat.get("alphaCutoff").and_then(|v| v.as_f64()) {
+                alpha_cutoff = (ac as f32).clamp(0.01, 0.99);
+            }
+            double_sided = mat
+                .get("doubleSided")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+
             let (slot, em_slot) = mat_table.resolve_or_insert(
-                mat_idx as usize,
+                m_idx,
                 mat,
                 emissive_texture.is_some(),
             );
@@ -1146,6 +1365,7 @@ fn decode_gltf_triangle_primitive(
         normals,
         tangents,
         uvs,
+        uvs1,
         colors,
         joints,
         weights,
@@ -1155,6 +1375,15 @@ fn decode_gltf_triangle_primitive(
         normal_texture,
         normal_scale,
         emissive_texture,
+        metallic_roughness_texture,
+        metallic_factor,
+        roughness_factor,
+        occlusion_texture,
+        occlusion_strength,
+        alpha_mode,
+        alpha_cutoff,
+        double_sided,
+        gltf_material_idx,
         material_slot,
         emissive_material_slot,
     }))

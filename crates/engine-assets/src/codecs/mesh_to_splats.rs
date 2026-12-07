@@ -7,6 +7,128 @@ use engine_splat::types::{
     pack_kind_footprint_mat, tangent_basis,
 };
 use glam::{Mat3, Vec2, Vec3};
+use std::sync::Arc;
+
+/// UV texture wrap mode mapping glTF 2.0 `sampler.wrapS` / `wrapT`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum TextureWrap {
+    #[default]
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+impl TextureWrap {
+    pub fn from_gltf(val: u64) -> Self {
+        match val {
+            33071 => Self::ClampToEdge,
+            33648 => Self::MirroredRepeat,
+            _ => Self::Repeat,
+        }
+    }
+
+    #[inline]
+    pub fn apply(self, t: f32) -> f32 {
+        if !t.is_finite() {
+            return 0.0;
+        }
+        match self {
+            Self::Repeat => t.rem_euclid(1.0),
+            Self::ClampToEdge => t.clamp(0.0, 1.0),
+            Self::MirroredRepeat => {
+                let period = t.rem_euclid(2.0);
+                if period > 1.0 { 2.0 - period } else { period }
+            }
+        }
+    }
+}
+
+/// UV transform matching Khronos `KHR_texture_transform` (`T * R * S`).
+#[derive(Copy, Clone, Debug, PartialEq)]
+pub struct UvTransform {
+    pub offset: [f32; 2],
+    pub scale: [f32; 2],
+    pub rotation: f32,
+    pub tex_coord: u8,
+}
+
+impl Default for UvTransform {
+    fn default() -> Self {
+        Self {
+            offset: [0.0, 0.0],
+            scale: [1.0, 1.0],
+            rotation: 0.0,
+            tex_coord: 0,
+        }
+    }
+}
+
+impl UvTransform {
+    #[inline]
+    pub fn apply(self, uv: Vec2) -> Vec2 {
+        let su = uv.x * self.scale[0];
+        let sv = uv.y * self.scale[1];
+        if self.rotation.abs() <= 1e-7 {
+            Vec2::new(su + self.offset[0], sv + self.offset[1])
+        } else {
+            let (s, c) = self.rotation.sin_cos();
+            Vec2::new(
+                su * c + sv * s + self.offset[0],
+                -su * s + sv * c + self.offset[1],
+            )
+        }
+    }
+}
+
+/// glTF 2.0 material alpha mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
+/// Texture binding pairing a shared decoded image with wrap modes and UV transform.
+#[derive(Clone, Debug)]
+pub struct TextureBinding {
+    pub image: Arc<TextureImage>,
+    pub wrap_s: TextureWrap,
+    pub wrap_t: TextureWrap,
+    pub transform: UvTransform,
+}
+
+impl TextureBinding {
+    pub fn from_image(image: TextureImage) -> Self {
+        Self {
+            image: Arc::new(image),
+            wrap_s: TextureWrap::Repeat,
+            wrap_t: TextureWrap::Repeat,
+            transform: UvTransform::default(),
+        }
+    }
+
+    pub fn from_arc(image: Arc<TextureImage>) -> Self {
+        Self {
+            image,
+            wrap_s: TextureWrap::Repeat,
+            wrap_t: TextureWrap::Repeat,
+            transform: UvTransform::default(),
+        }
+    }
+
+    #[inline]
+    pub fn sample(&self, uv0: Vec2, uv1: Vec2) -> [f32; 4] {
+        let base_uv = if self.transform.tex_coord == 1 { uv1 } else { uv0 };
+        let t_uv = self.transform.apply(base_uv);
+        self.image.sample_uv_wrapped(t_uv, self.wrap_s, self.wrap_t)
+    }
+}
+
+/// Trait allowing `gltf_codec` (or callers) to lazily allocate per-splat quantized PBR material slots.
+pub trait MrMaterialSlotResolver {
+    fn resolve_mr_slot(&mut self, gltf_mat_idx: usize, metallic_bin: u8, roughness_bin: u8) -> u16;
+}
 
 /// Decoded RGBA8 image buffer used for UV texture sampling during mesh-to-splat baking.
 #[derive(Clone, Debug)]
@@ -19,13 +141,23 @@ pub struct TextureImage {
 impl TextureImage {
     /// Decode any supported raster image format (PNG, JPEG, WebP, BMP) into RGBA8.
     pub fn from_image_bytes(bytes: &[u8]) -> Result<Self, String> {
-        let img = image::load_from_memory(bytes)
-            .map_err(|e| format!("Failed to decode image texture: {e}"))?
-            .to_rgba8();
+        Self::from_image_bytes_resized(bytes, u32::MAX)
+    }
+
+    /// Decode any supported raster image format and downscale with triangle filtering if either
+    /// dimension exceeds `max_dim`.
+    pub fn from_image_bytes_resized(bytes: &[u8], max_dim: u32) -> Result<Self, String> {
+        let mut img = image::load_from_memory(bytes)
+            .map_err(|e| format!("Failed to decode image texture: {e}"))?;
+        let cap = max_dim.max(16);
+        if img.width() > cap || img.height() > cap {
+            img = img.resize(cap, cap, image::imageops::FilterType::Triangle);
+        }
+        let rgba = img.to_rgba8();
         Ok(Self {
-            width: img.width(),
-            height: img.height(),
-            rgba: img.into_raw(),
+            width: rgba.width(),
+            height: rgba.height(),
+            rgba: rgba.into_raw(),
         })
     }
 
@@ -42,6 +174,11 @@ impl TextureImage {
 
     /// Bilinear repeat-wrapped sample at normalized `(u, v)` returning linear/sRGB `[r, g, b, a]` in `0..=1`.
     pub fn sample_uv(&self, uv: Vec2) -> [f32; 4] {
+        self.sample_uv_wrapped(uv, TextureWrap::Repeat, TextureWrap::Repeat)
+    }
+
+    /// Bilinear wrap-mode-aware sample at normalized `(u, v)` returning `[r, g, b, a]` in `0..=1`.
+    pub fn sample_uv_wrapped(&self, uv: Vec2, wrap_s: TextureWrap, wrap_t: TextureWrap) -> [f32; 4] {
         let Some(min_bytes) = (self.width as usize)
             .checked_mul(self.height as usize)
             .and_then(|n| n.checked_mul(4))
@@ -51,8 +188,8 @@ impl TextureImage {
         if self.width == 0 || self.height == 0 || self.rgba.len() < min_bytes {
             return [1.0; 4];
         }
-        let u = if uv.x.is_finite() { uv.x.rem_euclid(1.0) } else { 0.0 };
-        let v = if uv.y.is_finite() { uv.y.rem_euclid(1.0) } else { 0.0 };
+        let u = wrap_s.apply(uv.x);
+        let v = wrap_t.apply(uv.y);
         let fx = u * (self.width as f32 - 1.0).max(0.0);
         let fy = v * (self.height as f32 - 1.0).max(0.0);
         let x0 = (fx.floor() as u32).min(self.width - 1);
@@ -93,6 +230,8 @@ pub struct MeshPrimitive {
     /// Optional per-vertex world-space tangents `[tx, ty, tz, handedness_w]` (`TANGENT`).
     pub tangents: Vec<[f32; 4]>,
     pub uvs: Vec<Vec2>,
+    /// Optional secondary UV channel (`TEXCOORD_1`).
+    pub uvs1: Vec<Vec2>,
     pub colors: Vec<[f32; 4]>,
     /// Optional per-vertex 4-bone joint indices (`JOINTS_0`).
     pub joints: Vec<[u16; 4]>,
@@ -100,13 +239,24 @@ pub struct MeshPrimitive {
     pub weights: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
     pub base_color: [f32; 4],
-    pub texture: Option<TextureImage>,
+    pub texture: Option<TextureBinding>,
     /// Optional tangent-space normal map (`normalTexture`).
-    pub normal_texture: Option<TextureImage>,
+    pub normal_texture: Option<TextureBinding>,
     /// Normal map perturbation scale (`0.0` defaults to `1.0`).
     pub normal_scale: f32,
     /// Optional emissive mask/color texture (`emissiveTexture`).
-    pub emissive_texture: Option<TextureImage>,
+    pub emissive_texture: Option<TextureBinding>,
+    /// Optional glTF metallic-roughness texture (G = roughness, B = metallic).
+    pub metallic_roughness_texture: Option<TextureBinding>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    /// Optional ambient occlusion texture (R channel).
+    pub occlusion_texture: Option<TextureBinding>,
+    pub occlusion_strength: f32,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+    pub gltf_material_idx: Option<usize>,
     /// Local GPU material table slot written into per-splat `local_mat_slot` (11-bit).
     pub material_slot: u16,
     /// Optional secondary material slot used for bright texels when `emissive_texture` is present.
@@ -193,22 +343,37 @@ fn triangle_uv_tangent(p0: Vec3, p1: Vec3, p2: Vec3, uv0: Vec2, uv1: Vec2, uv2: 
 }
 
 /// Bake one or more `MeshPrimitive`s into a stylized or soft-Gaussian `WorldBuffer` using
-/// deterministic area-weighted low-discrepancy surface sampling (R2 quasirandom sequence).
+/// curvature-adaptive low-discrepancy surface sampling (R2 quasirandom sequence).
 pub fn bake_mesh_primitives_to_splats(
     name: impl Into<String>,
     primitives: &[MeshPrimitive],
     opts: &AssetImportOptions,
 ) -> Result<WorldBuffer, String> {
+    bake_mesh_primitives_with_materials(name, primitives, opts, None)
+}
+
+/// Bake `MeshPrimitive`s with optional lazy `MrMaterialSlotResolver` for per-splat `metallicRoughnessTexture` quantization.
+pub fn bake_mesh_primitives_with_materials(
+    name: impl Into<String>,
+    primitives: &[MeshPrimitive],
+    opts: &AssetImportOptions,
+    mut mr_resolver: Option<&mut dyn MrMaterialSlotResolver>,
+) -> Result<WorldBuffer, String> {
     let s_opts = opts.sanitized();
 
-    // Compute total surface area and AABB across all valid triangles
+    // Pass 1: Compute total surface area, curvature-adaptive importance weight, and AABB.
     let mut total_area = 0.0f64;
+    let mut total_weight = 0.0f64;
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     let mut total_tris = 0usize;
+    let mut total_double_slots = 0usize;
 
     for prim in primitives {
         let tri_count = prim.indices.len() / 3;
+        let has_nrm = prim.normals.len() == prim.positions.len();
+        let is_double = s_opts.bake_double_sided && prim.double_sided;
+        let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
         for t in 0..tri_count {
             let i0 = prim.indices[t * 3] as usize;
             let i1 = prim.indices[t * 3 + 1] as usize;
@@ -226,30 +391,56 @@ pub fn bake_mesh_primitives_to_splats(
             if area.is_finite() && area > 1e-10 {
                 bmin = bmin.min(p0).min(p1).min(p2);
                 bmax = bmax.max(p0).max(p1).max(p2);
+                let curv = if has_nrm && s_opts.adaptive_detail > 0.0 {
+                    let n0 = prim.normals[i0].normalize_or_zero();
+                    let n1 = prim.normals[i1].normalize_or_zero();
+                    let n2 = prim.normals[i2].normalize_or_zero();
+                    if n0.length_squared() > 1e-4 && n1.length_squared() > 1e-4 && n2.length_squared() > 1e-4 {
+                        let min_dot = n0.dot(n1).min(n1.dot(n2)).min(n2.dot(n0)).clamp(-1.0, 1.0);
+                        ((1.0 - min_dot) * 0.5).clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    }
+                } else {
+                    0.0
+                };
+                let mask_boost = if is_mask { 1.45 } else { 1.0 };
+                let ds_mult = if is_double { 2.0 } else { 1.0 };
+                let w = area * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64)) * mask_boost * ds_mult;
                 total_area += area;
+                total_weight += w;
                 total_tris += 1;
+                total_double_slots += if is_double { 2 } else { 1 };
             }
         }
     }
 
-    if total_tris == 0 || total_area <= 1e-10 {
+    if total_tris == 0 || total_area <= 1e-10 || total_weight <= 1e-12 {
         return Err("Mesh contains zero valid non-degenerate triangles".to_string());
     }
 
     let diag = (bmax - bmin).length().max(0.05);
     let max_splats = s_opts.max_splats.max(64) as usize;
-    let base_res = s_opts.res.unwrap_or_else(|| (diag / 48.0).clamp(0.015, 0.25));
+    let min_sensible_res = (total_area / (max_splats as f64 * 0.96).max(1.0)).sqrt() as f32;
+    let base_res = if let Some(r) = s_opts.res {
+        r
+    } else if s_opts.max_splats > 60_000 {
+        min_sensible_res.clamp(0.001, 0.25)
+    } else {
+        (diag / 48.0).clamp(0.015, 0.25).max(min_sensible_res)
+    };
     let area_per_splat_req = (base_res as f64) * (base_res as f64);
-    let desired_total = ((total_area / area_per_splat_req).ceil() as usize).clamp(total_tris.min(max_splats), max_splats);
+    let desired_total = ((total_area / area_per_splat_req).ceil() as usize)
+        .clamp(total_double_slots.min(max_splats), max_splats);
     let effective_res = ((total_area / desired_total.max(1) as f64).sqrt() as f32).max(base_res * 0.75);
 
-    let radius_tangent = effective_res * if s_opts.stylize_pixel { 0.62 } else { 0.72 };
-    let radius_normal = (effective_res * 0.22).max(1e-4);
+    let radius_normal_cap = (effective_res * 0.24).max(1e-4);
     let footprint = if s_opts.stylize_pixel {
         FootprintShape::HardDisc
     } else {
         FootprintShape::SoftGaussian
     };
+    let tangent_scale_factor = if s_opts.stylize_pixel { 0.68 } else { 0.78 };
 
     // R2 quasi-random 2D sequence constants for uniform triangle sampling
     const G: f64 = 1.324717957244746;
@@ -267,227 +458,368 @@ pub fn bake_mesh_primitives_to_splats(
     } else {
         Vec::new()
     };
-    let mut area_remainder = 0.0f64;
-    let target_area_per_splat = total_area / (desired_total.max(1) as f64);
+
+    let has_any_masked = primitives
+        .iter()
+        .any(|p| p.alpha_mode == AlphaMode::Mask && p.texture.is_some());
+    let max_passes = if has_any_masked { 3 } else { 1 };
     let mut sample_idx = 0u64;
 
-    for (prim_idx, prim) in primitives.iter().enumerate() {
-        let tri_count = prim.indices.len() / 3;
-        let has_nrm = prim.normals.len() == prim.positions.len();
-        let has_tan = prim.tangents.len() == prim.positions.len();
-        let has_uv = prim.uvs.len() == prim.positions.len();
-        let has_col = prim.colors.len() == prim.positions.len();
-        let has_skin = prim.joints.len() == prim.positions.len()
-            && prim.weights.len() == prim.positions.len()
-            && !prim.joints.is_empty();
-        let nrm_scale = if prim.normal_scale.is_finite() && prim.normal_scale > 0.0 {
-            prim.normal_scale
+    for pass_idx in 0..max_passes {
+        if splats.len() >= desired_total || splats.len() >= max_splats {
+            break;
+        }
+        if pass_idx > 0 && splats.len() * 100 >= desired_total * 90 {
+            break;
+        }
+        let target_weight_per_splat = if pass_idx == 0 {
+            total_weight / (desired_total.max(1) as f64)
         } else {
-            1.0
+            let remaining = (desired_total.saturating_sub(splats.len())).max(1);
+            total_weight / (remaining as f64)
         };
+        let mut weight_remainder = 0.0f64;
 
-        for t in 0..tri_count {
-            if splats.len() >= max_splats {
-                break;
-            }
-            let i0 = prim.indices[t * 3] as usize;
-            let i1 = prim.indices[t * 3 + 1] as usize;
-            let i2 = prim.indices[t * 3 + 2] as usize;
-            if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+        for (prim_idx, prim) in primitives.iter().enumerate() {
+            if pass_idx > 0 && prim.alpha_mode != AlphaMode::Mask {
                 continue;
             }
-            let p0 = prim.positions[i0];
-            let p1 = prim.positions[i1];
-            let p2 = prim.positions[i2];
-            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
-                continue;
-            }
-            let face_cross = (p1 - p0).cross(p2 - p0);
-            let area = 0.5 * face_cross.length() as f64;
-            if !area.is_finite() || area <= 1e-10 {
-                continue;
-            }
-            let face_n = face_cross.normalize_or_zero();
-
-            area_remainder += area;
-            let count = (area_remainder / target_area_per_splat).floor() as usize;
-            let emit_n = if count == 0 && total_tris <= max_splats && splats.len() < max_splats {
-                // Ensure tiny feature triangles in low-poly models are never dropped completely
-                area_remainder = (area_remainder - target_area_per_splat).max(0.0);
-                1
+            let tri_count = prim.indices.len() / 3;
+            let has_nrm = prim.normals.len() == prim.positions.len();
+            let has_tan = prim.tangents.len() == prim.positions.len();
+            let has_uv0 = prim.uvs.len() == prim.positions.len();
+            let has_uv1 = prim.uvs1.len() == prim.positions.len();
+            let has_col = prim.colors.len() == prim.positions.len();
+            let has_skin = prim.joints.len() == prim.positions.len()
+                && prim.weights.len() == prim.positions.len()
+                && !prim.joints.is_empty();
+            let nrm_scale = if prim.normal_scale.is_finite() && prim.normal_scale > 0.0 {
+                prim.normal_scale
             } else {
-                area_remainder -= (count as f64) * target_area_per_splat;
-                count
+                1.0
             };
-
-            let safe_nrm = |idx: usize| -> Vec3 {
-                if has_nrm {
-                    let v = prim.normals[idx];
-                    let lsq = v.length_squared();
-                    if v.is_finite() && lsq.is_finite() && lsq > 1e-6 {
-                        return v / lsq.sqrt();
-                    }
-                }
-                face_n
-            };
-            let n0 = safe_nrm(i0);
-            let n1 = safe_nrm(i1);
-            let n2 = safe_nrm(i2);
-
-            let uv0 = if has_uv { prim.uvs[i0] } else { Vec2::ZERO };
-            let uv1 = if has_uv { prim.uvs[i1] } else { Vec2::ZERO };
-            let uv2 = if has_uv { prim.uvs[i2] } else { Vec2::ZERO };
-
-            let c0 = if has_col { prim.colors[i0] } else { [1.0; 4] };
-            let c1 = if has_col { prim.colors[i1] } else { [1.0; 4] };
-            let c2 = if has_col { prim.colors[i2] } else { [1.0; 4] };
-
-            let tri_tan = if !has_tan && prim.normal_texture.is_some() && has_uv {
-                triangle_uv_tangent(p0, p1, p2, uv0, uv1, uv2)
+            let is_double = s_opts.bake_double_sided && prim.double_sided;
+            let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
+            let occ_strength = prim.occlusion_strength.clamp(0.0, 1.0);
+            let alpha_cutoff = if prim.alpha_cutoff.is_finite() {
+                prim.alpha_cutoff.clamp(0.01, 0.99)
             } else {
-                None
+                0.5
+            };
+            let metal_factor = if prim.metallic_factor.is_finite() {
+                prim.metallic_factor.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+            let rough_factor = if prim.roughness_factor.is_finite() {
+                prim.roughness_factor.clamp(0.04, 1.0)
+            } else {
+                1.0
             };
 
-            for k in 0..emit_n {
+            for t in 0..tri_count {
                 if splats.len() >= max_splats {
                     break;
                 }
-                let (b0, b1, b2) = if emit_n == 1 && k == 0 {
-                    (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
-                } else {
-                    sample_idx = sample_idx.wrapping_add(1);
-                    let r1 = ((0.5 + A1 * (sample_idx as f64)).fract()) as f32;
-                    let r2 = ((0.5 + A2 * (sample_idx as f64)).fract()) as f32;
-                    let sr1 = r1.sqrt();
-                    (1.0 - sr1, sr1 * (1.0 - r2), sr1 * r2)
-                };
-
-                let pos = p0 * b0 + p1 * b1 + p2 * b2;
-                let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or_zero();
-                if n.length_squared() < 1e-4 {
-                    n = if face_n.length_squared() > 1e-4 { face_n } else { Vec3::Y };
+                let i0 = prim.indices[t * 3] as usize;
+                let i1 = prim.indices[t * 3 + 1] as usize;
+                let i2 = prim.indices[t * 3 + 2] as usize;
+                if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+                    continue;
                 }
+                let p0 = prim.positions[i0];
+                let p1 = prim.positions[i1];
+                let p2 = prim.positions[i2];
+                if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                    continue;
+                }
+                let face_cross = (p1 - p0).cross(p2 - p0);
+                let area = 0.5 * face_cross.length() as f64;
+                if !area.is_finite() || area <= 1e-10 {
+                    continue;
+                }
+                let face_n = face_cross.normalize_or_zero();
 
-                let uv = uv0 * b0 + uv1 * b1 + uv2 * b2;
-
-                // Apply tangent-space normal map perturbation when provided
-                if let Some(ref ntex) = prim.normal_texture {
-                    let ns = ntex.sample_uv(uv);
-                    let ts = Vec3::new(
-                        (ns[0] * 2.0 - 1.0) * nrm_scale,
-                        (ns[1] * 2.0 - 1.0) * nrm_scale,
-                        (ns[2] * 2.0 - 1.0).max(0.05),
-                    )
-                    .normalize_or_zero();
-                    if ts.length_squared() > 1e-4 {
-                        let (tan_dir, handedness) = if has_tan {
-                            let t0 = prim.tangents[i0];
-                            let t1 = prim.tangents[i1];
-                            let t2 = prim.tangents[i2];
-                            let tv = Vec3::new(
-                                t0[0] * b0 + t1[0] * b1 + t2[0] * b2,
-                                t0[1] * b0 + t1[1] * b1 + t2[1] * b2,
-                                t0[2] * b0 + t1[2] * b1 + t2[2] * b2,
-                            );
-                            let h = if (t0[3] * b0 + t1[3] * b1 + t2[3] * b2) < 0.0 {
-                                -1.0
-                            } else {
-                                1.0
-                            };
-                            (tv, h)
-                        } else if let Some((tv, h)) = tri_tan {
-                            (tv, h)
-                        } else {
-                            (tangent_basis(n).0, 1.0)
-                        };
-                        let t_ortho = (tan_dir - n * tan_dir.dot(n)).normalize_or_zero();
-                        let t_vec = if t_ortho.length_squared() > 1e-4 {
-                            t_ortho
-                        } else {
-                            tangent_basis(n).0
-                        };
-                        let b_vec = n.cross(t_vec).normalize_or_zero() * handedness;
-                        let perturbed = (t_vec * ts.x + b_vec * ts.y + n * ts.z).normalize_or_zero();
-                        if perturbed.length_squared() > 1e-4 {
-                            n = perturbed;
+                let safe_nrm = |idx: usize| -> Vec3 {
+                    if has_nrm {
+                        let v = prim.normals[idx];
+                        let lsq = v.length_squared();
+                        if v.is_finite() && lsq.is_finite() && lsq > 1e-6 {
+                            return v / lsq.sqrt();
                         }
                     }
-                }
+                    face_n
+                };
+                let n0 = safe_nrm(i0);
+                let n1 = safe_nrm(i1);
+                let n2 = safe_nrm(i2);
 
-                let mut col = [
-                    (c0[0] * b0 + c1[0] * b1 + c2[0] * b2) * prim.base_color[0],
-                    (c0[1] * b0 + c1[1] * b1 + c2[1] * b2) * prim.base_color[1],
-                    (c0[2] * b0 + c1[2] * b1 + c2[2] * b2) * prim.base_color[2],
-                    (c0[3] * b0 + c1[3] * b1 + c2[3] * b2) * prim.base_color[3],
-                ];
-                if let Some(ref tex) = prim.texture {
-                    let tc = tex.sample_uv(uv);
-                    for i in 0..4 {
-                        col[i] *= tc[i];
-                    }
-                }
-                if col[3] < 0.05 {
+                let curv = if has_nrm && s_opts.adaptive_detail > 0.0 {
+                    let min_dot = n0.dot(n1).min(n1.dot(n2)).min(n2.dot(n0)).clamp(-1.0, 1.0);
+                    ((1.0 - min_dot) * 0.5).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mask_boost = if is_mask { 1.45 } else { 1.0 };
+                let ds_mult = if is_double { 2.0 } else { 1.0 };
+                let w = area * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64)) * mask_boost * ds_mult;
+
+                weight_remainder += w;
+                let slots_needed = (weight_remainder / target_weight_per_splat).floor() as usize;
+                let (emit_samples, forced_one) = if slots_needed == 0
+                    && pass_idx == 0
+                    && total_double_slots <= max_splats
+                    && splats.len() < max_splats
+                {
+                    weight_remainder = (weight_remainder - target_weight_per_splat).max(0.0);
+                    (1usize, true)
+                } else {
+                    weight_remainder -= (slots_needed as f64) * target_weight_per_splat;
+                    let sample_n = if is_double {
+                        (slots_needed / 2).max(usize::from(slots_needed > 0))
+                    } else {
+                        slots_needed
+                    };
+                    (sample_n, false)
+                };
+                if emit_samples == 0 {
                     continue;
                 }
 
-                let mut local_mat_slot = prim.material_slot;
-                if let Some(ref etex) = prim.emissive_texture {
-                    let ec = etex.sample_uv(uv);
-                    let peak = ec[0].max(ec[1]).max(ec[2]);
-                    if peak > 0.08 {
-                        if let Some(em_slot) = prim.emissive_material_slot {
-                            local_mat_slot = em_slot;
-                        }
-                        col[0] = col[0].max(ec[0]);
-                        col[1] = col[1].max(ec[1]);
-                        col[2] = col[2].max(ec[2]);
+                let raw_local_res = if forced_one {
+                    (area.sqrt() as f32).clamp(0.001, effective_res * 0.85)
+                } else {
+                    ((area / (emit_samples as f64)).sqrt() as f32)
+                        .clamp(base_res * 0.22, effective_res * 1.65)
+                };
+                // Never inflate tiny feature triangles (e.g. candle wicks, twigs) far past their triangle extent.
+                let tri_scale_cap = (area.sqrt() as f32 * 1.45).max(0.001);
+                let local_res = raw_local_res.min(tri_scale_cap);
+                let tri_radius_tangent = local_res * tangent_scale_factor;
+                let tri_radius_normal = (local_res * 0.20).clamp(1e-4, radius_normal_cap);
+
+                let uv0 = if has_uv0 { prim.uvs[i0] } else { Vec2::ZERO };
+                let uv1 = if has_uv0 { prim.uvs[i1] } else { Vec2::ZERO };
+                let uv2 = if has_uv0 { prim.uvs[i2] } else { Vec2::ZERO };
+
+                let uv1_0 = if has_uv1 { prim.uvs1[i0] } else { uv0 };
+                let uv1_1 = if has_uv1 { prim.uvs1[i1] } else { uv1 };
+                let uv1_2 = if has_uv1 { prim.uvs1[i2] } else { uv2 };
+
+                let c0 = if has_col { prim.colors[i0] } else { [1.0; 4] };
+                let c1 = if has_col { prim.colors[i1] } else { [1.0; 4] };
+                let c2 = if has_col { prim.colors[i2] } else { [1.0; 4] };
+
+                let tri_tan = if !has_tan && prim.normal_texture.is_some() && has_uv0 {
+                    triangle_uv_tangent(p0, p1, p2, uv0, uv1, uv2)
+                } else {
+                    None
+                };
+
+                for k in 0..emit_samples {
+                    if splats.len() >= max_splats {
+                        break;
                     }
-                }
-
-                let rgb = [
-                    (col[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (col[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                    (col[2].clamp(0.0, 1.0) * 255.0).round() as u8,
-                ];
-                let (t1, t2) = tangent_basis(n);
-                let cov = covariance_from_basis(t1, t2, n, radius_tangent, radius_tangent, radius_normal);
-                let kind_id = ((prim_idx % 250) + 1) as u16;
-                let seed = (splats.len() & 0xFF) as u8;
-
-                let mut sp = SplatGpu::new(
-                    pos,
-                    col[3].clamp(0.05, 1.0),
-                    cov,
-                    rgb,
-                    0,
-                    kind_id,
-                    footprint,
-                    seed,
-                    n,
-                    AnimMode::Static,
-                    0.0,
-                    0.0,
-                    0.0,
-                );
-                if local_mat_slot > 0 {
-                    sp.cov1_kind[3] = pack_kind_footprint_mat(kind_id, footprint, seed, local_mat_slot);
-                }
-                splats.push(sp);
-                if any_skinned {
-                    if has_skin {
-                        skin_weights.push(blend_triangle_skin_weights(
-                            prim.joints[i0],
-                            prim.weights[i0],
-                            prim.joints[i1],
-                            prim.weights[i1],
-                            prim.joints[i2],
-                            prim.weights[i2],
-                            b0,
-                            b1,
-                            b2,
-                        ));
+                    let (b0, b1, b2) = if emit_samples == 1 && k == 0 && pass_idx == 0 {
+                        (1.0 / 3.0, 1.0 / 3.0, 1.0 / 3.0)
                     } else {
-                        skin_weights.push(([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+                        sample_idx = sample_idx.wrapping_add(1);
+                        let r1 = ((0.5 + A1 * (sample_idx as f64)).fract()) as f32;
+                        let r2 = ((0.5 + A2 * (sample_idx as f64)).fract()) as f32;
+                        let sr1 = r1.sqrt();
+                        (1.0 - sr1, sr1 * (1.0 - r2), sr1 * r2)
+                    };
+
+                    let pos = p0 * b0 + p1 * b1 + p2 * b2;
+                    let mut n = (n0 * b0 + n1 * b1 + n2 * b2).normalize_or_zero();
+                    if n.length_squared() < 1e-4 {
+                        n = if face_n.length_squared() > 1e-4 { face_n } else { Vec3::Y };
+                    }
+
+                    let uv_0 = uv0 * b0 + uv1 * b1 + uv2 * b2;
+                    let uv_1 = uv1_0 * b0 + uv1_1 * b1 + uv1_2 * b2;
+
+                    // Alpha & base albedo sample first (skip masked-out texels early before normal map math!)
+                    let mut col = [
+                        (c0[0] * b0 + c1[0] * b1 + c2[0] * b2) * prim.base_color[0],
+                        (c0[1] * b0 + c1[1] * b1 + c2[1] * b2) * prim.base_color[1],
+                        (c0[2] * b0 + c1[2] * b1 + c2[2] * b2) * prim.base_color[2],
+                        (c0[3] * b0 + c1[3] * b1 + c2[3] * b2) * prim.base_color[3],
+                    ];
+                    if let Some(ref tex) = prim.texture {
+                        let tc = tex.sample(uv_0, uv_1);
+                        for i in 0..4 {
+                            col[i] *= tc[i];
+                        }
+                    }
+
+                    let splat_opacity = match prim.alpha_mode {
+                        AlphaMode::Opaque => 1.0,
+                        AlphaMode::Mask => {
+                            if col[3] < alpha_cutoff {
+                                continue;
+                            }
+                            1.0
+                        }
+                        AlphaMode::Blend => {
+                            if col[3] < 0.05 {
+                                continue;
+                            }
+                            col[3].clamp(0.05, 1.0)
+                        }
+                    };
+
+                    // Apply tangent-space normal map perturbation when provided
+                    if let Some(ref ntex) = prim.normal_texture {
+                        let ns = ntex.sample(uv_0, uv_1);
+                        let ts = Vec3::new(
+                            (ns[0] * 2.0 - 1.0) * nrm_scale,
+                            (ns[1] * 2.0 - 1.0) * nrm_scale,
+                            (ns[2] * 2.0 - 1.0).max(0.05),
+                        )
+                        .normalize_or_zero();
+                        if ts.length_squared() > 1e-4 {
+                            let (tan_dir, handedness) = if has_tan {
+                                let t0 = prim.tangents[i0];
+                                let t1 = prim.tangents[i1];
+                                let t2 = prim.tangents[i2];
+                                let tv = Vec3::new(
+                                    t0[0] * b0 + t1[0] * b1 + t2[0] * b2,
+                                    t0[1] * b0 + t1[1] * b1 + t2[1] * b2,
+                                    t0[2] * b0 + t1[2] * b1 + t2[2] * b2,
+                                );
+                                let h = if (t0[3] * b0 + t1[3] * b1 + t2[3] * b2) < 0.0 {
+                                    -1.0
+                                } else {
+                                    1.0
+                                };
+                                (tv, h)
+                            } else if let Some((tv, h)) = tri_tan {
+                                (tv, h)
+                            } else {
+                                (tangent_basis(n).0, 1.0)
+                            };
+                            let t_ortho = (tan_dir - n * tan_dir.dot(n)).normalize_or_zero();
+                            let t_vec = if t_ortho.length_squared() > 1e-4 {
+                                t_ortho
+                            } else {
+                                tangent_basis(n).0
+                            };
+                            let b_vec = n.cross(t_vec).normalize_or_zero() * handedness;
+                            let perturbed = (t_vec * ts.x + b_vec * ts.y + n * ts.z).normalize_or_zero();
+                            if perturbed.length_squared() > 1e-4 {
+                                n = perturbed;
+                            }
+                        }
+                    }
+
+                    // Apply ambient occlusion texture (baked cleanly into albedo in linear space)
+                    if let Some(ref otex) = prim.occlusion_texture {
+                        let occ = otex.sample(uv_0, uv_1)[0].clamp(0.0, 1.0);
+                        let ao_mul = (1.0 + occ_strength * (occ - 1.0)).clamp(0.0, 1.0);
+                        if ao_mul < 0.999 {
+                            for ch in 0..3 {
+                                let lin = srgb_f32_to_linear(col[ch]) * ao_mul;
+                                col[ch] = linear_to_srgb_f32(lin);
+                            }
+                        }
+                    }
+
+                    // Quantized metallic/roughness material slot lookup
+                    let mut local_mat_slot = prim.material_slot;
+                    if let (Some(mr_tex), Some(mat_idx), Some(resolver)) = (
+                        prim.metallic_roughness_texture.as_ref(),
+                        prim.gltf_material_idx,
+                        mr_resolver.as_deref_mut(),
+                    ) {
+                        let mr = mr_tex.sample(uv_0, uv_1);
+                        let rough = (mr[1] * rough_factor).clamp(0.0, 1.0);
+                        let metal = (mr[2] * metal_factor).clamp(0.0, 1.0);
+                        let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
+                        let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
+                        local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                    }
+
+                    if let Some(ref etex) = prim.emissive_texture {
+                        let ec = etex.sample(uv_0, uv_1);
+                        let peak = ec[0].max(ec[1]).max(ec[2]);
+                        if peak > 0.08 {
+                            if let Some(em_slot) = prim.emissive_material_slot {
+                                local_mat_slot = em_slot;
+                            }
+                            col[0] = col[0].max(ec[0]);
+                            col[1] = col[1].max(ec[1]);
+                            col[2] = col[2].max(ec[2]);
+                        }
+                    }
+
+                    let rgb = [
+                        (col[0].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (col[1].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        (col[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                    ];
+                    let kind_id = ((prim_idx % 250) + 1) as u16;
+
+                    let emit_one = |pos_e: Vec3,
+                                    n_e: Vec3,
+                                    splats_vec: &mut Vec<SplatGpu>,
+                                    skin_vec: &mut Vec<([u16; 4], [f32; 4])>| {
+                        if splats_vec.len() >= max_splats {
+                            return;
+                        }
+                        let (t1, t2) = tangent_basis(n_e);
+                        let cov = covariance_from_basis(
+                            t1,
+                            t2,
+                            n_e,
+                            tri_radius_tangent,
+                            tri_radius_tangent,
+                            tri_radius_normal,
+                        );
+                        let seed = (splats_vec.len() & 0xFF) as u8;
+                        let mut sp = SplatGpu::new(
+                            pos_e,
+                            splat_opacity,
+                            cov,
+                            rgb,
+                            0,
+                            kind_id,
+                            footprint,
+                            seed,
+                            n_e,
+                            AnimMode::Static,
+                            0.0,
+                            0.0,
+                            0.0,
+                        );
+                        if local_mat_slot > 0 {
+                            sp.cov1_kind[3] =
+                                pack_kind_footprint_mat(kind_id, footprint, seed, local_mat_slot);
+                        }
+                        splats_vec.push(sp);
+                        if any_skinned {
+                            if has_skin {
+                                skin_vec.push(blend_triangle_skin_weights(
+                                    prim.joints[i0],
+                                    prim.weights[i0],
+                                    prim.joints[i1],
+                                    prim.weights[i1],
+                                    prim.joints[i2],
+                                    prim.weights[i2],
+                                    b0,
+                                    b1,
+                                    b2,
+                                ));
+                            } else {
+                                skin_vec.push(([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
+                            }
+                        }
+                    };
+
+                    emit_one(pos, n, &mut splats, &mut skin_weights);
+                    if is_double && splats.len() < max_splats {
+                        let back_offset = (tri_radius_normal * 0.65).max(5e-4);
+                        emit_one(pos - n * back_offset, -n, &mut splats, &mut skin_weights);
                     }
                 }
             }
@@ -500,6 +832,26 @@ pub fn bake_mesh_primitives_to_splats(
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.skin_weights = skin_weights;
     Ok(wb)
+}
+
+#[inline]
+fn srgb_f32_to_linear(s: f32) -> f32 {
+    let c = s.clamp(0.0, 1.0);
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[inline]
+fn linear_to_srgb_f32(l: f32) -> f32 {
+    let c = l.clamp(0.0, 1.0);
+    if c <= 0.0031308 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
 }
 
 /// Exported universal triangle mesh buffers built from a slice of `SplatGpu`

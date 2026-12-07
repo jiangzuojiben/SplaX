@@ -104,6 +104,18 @@ impl GpuSplatPool {
         n.div_ceil(POOL_BLOCK_ALIGN) * POOL_BLOCK_ALIGN
     }
 
+    /// Maximum number of splats supported by the current device's storage binding, buffer size,
+    /// and 1D compute workgroup dispatch limits, aligned down to `POOL_BLOCK_ALIGN`.
+    pub fn max_splat_capacity(device: &wgpu::Device) -> u32 {
+        let limits = device.limits();
+        let max_binding = (limits.max_storage_buffer_binding_size as u64).min(limits.max_buffer_size);
+        let by_binding = max_binding / (std::mem::size_of::<ProjectedSplat>() as u64);
+        let by_dispatch =
+            (limits.max_compute_workgroups_per_dimension as u64) * (POOL_BLOCK_ALIGN as u64);
+        let raw = by_binding.min(by_dispatch).min(u32::MAX as u64) as u32;
+        (raw / POOL_BLOCK_ALIGN) * POOL_BLOCK_ALIGN
+    }
+
     pub fn new(device: &wgpu::Device, initial_count: usize) -> Self {
         let padded = Self::padded_for(initial_count);
         let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
@@ -273,6 +285,31 @@ impl GpuSplatPool {
     ) -> SplatSliceHandle {
         debug_assert_eq!(splats.len(), splat_instance_ids.len());
         self.sh_splat_count = 0;
+
+        let max_cap = Self::max_splat_capacity(device) as usize;
+        let subsampled: Option<(Vec<SplatGpu>, Vec<u32>)> = if max_cap > 0 && splats.len() > max_cap {
+            log::warn!(
+                "Splat upload count {} exceeds device GpuSplatPool capacity {} — uniformly subsampling to fit GPU limits",
+                splats.len(),
+                max_cap
+            );
+            let total = splats.len();
+            let mut sub_s = Vec::with_capacity(max_cap);
+            let mut sub_ids = Vec::with_capacity(max_cap);
+            for i in 0..max_cap {
+                let src_idx = ((i as u64 * total as u64) / max_cap as u64) as usize;
+                sub_s.push(splats[src_idx]);
+                sub_ids.push(splat_instance_ids[src_idx]);
+            }
+            Some((sub_s, sub_ids))
+        } else {
+            None
+        };
+        let (splats, splat_instance_ids): (&[SplatGpu], &[u32]) = match &subsampled {
+            Some((s, ids)) => (s.as_slice(), ids.as_slice()),
+            None => (splats, splat_instance_ids),
+        };
+
         let padded = Self::padded_for(splats.len());
         self.splat_count = splats.len() as u32;
         self.base_splat_count = self.splat_count;
@@ -293,15 +330,26 @@ impl GpuSplatPool {
 
         if !splats.is_empty() {
             let bytes = bytemuck::cast_slice(splats);
-            queue.write_buffer(&self.rest_splats_buf, 0, bytes);
-            if !self.use_live || reallocated {
-                queue.write_buffer(&self.live_splats_buf, 0, bytes);
-            }
-            queue.write_buffer(
+            write_buffer_chunked(queue, &self.rest_splats_buf, 0, bytes);
+            write_buffer_chunked(
+                queue,
                 &self.splat_instance_ids_buf,
                 0,
                 bytemuck::cast_slice(splat_instance_ids),
             );
+            if !self.use_live || reallocated {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pool_rest_to_live_init"),
+                });
+                enc.copy_buffer_to_buffer(
+                    &self.rest_splats_buf,
+                    0,
+                    &self.live_splats_buf,
+                    0,
+                    bytes.len() as u64,
+                );
+                queue.submit(Some(enc.finish()));
+            }
         }
 
         self.splat_instance_ids_cpu.clear();
@@ -656,11 +704,31 @@ impl GpuSplatPool {
         let base_s = self.base_splat_count as usize;
         let base_i = self.base_instance_count as usize;
         let base_m = self.base_material_count.max(1) as usize;
+        let max_cap = Self::max_splat_capacity(device) as usize;
+        let (overlay_splats, overlay_inst_ids) = if max_cap > 0 && base_s.saturating_add(overlay_splats.len()) > max_cap {
+            let avail = max_cap.saturating_sub(base_s);
+            log::warn!(
+                "Live overlay splats ({} + {} = {}) exceed device GpuSplatPool capacity {}; truncating overlay to {}",
+                base_s,
+                overlay_splats.len(),
+                base_s.saturating_add(overlay_splats.len()),
+                max_cap,
+                avail
+            );
+            (&overlay_splats[..avail], &overlay_inst_ids[..avail])
+        } else {
+            (overlay_splats, overlay_inst_ids)
+        };
         let total_splats = base_s + overlay_splats.len();
         let total_padded = Self::padded_for(total_splats);
 
         if total_padded > self.capacity_padded {
-            let new_cap = total_padded.max(self.capacity_padded.saturating_add(1024));
+            let grown = total_padded.max(self.capacity_padded.saturating_add(1024));
+            let new_cap = if max_cap > 0 {
+                grown.min(max_cap as u32).max(total_padded)
+            } else {
+                grown
+            };
             let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap);
             if base_s > 0 {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -712,12 +780,14 @@ impl GpuSplatPool {
         if !overlay_splats.is_empty() {
             let splat_off = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
             let id_off = (base_s as u64) * std::mem::size_of::<u32>() as u64;
-            queue.write_buffer(
+            write_buffer_chunked(
+                queue,
                 &self.live_splats_buf,
                 splat_off,
                 bytemuck::cast_slice(overlay_splats),
             );
-            queue.write_buffer(
+            write_buffer_chunked(
+                queue,
                 &self.splat_instance_ids_buf,
                 id_off,
                 bytemuck::cast_slice(overlay_inst_ids),
@@ -827,6 +897,16 @@ impl GpuSplatPool {
             },
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
+    }
+}
+
+fn write_buffer_chunked(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64, data: &[u8]) {
+    const CHUNK_BYTES: usize = 16 * 1024 * 1024;
+    let mut pos = 0usize;
+    while pos < data.len() {
+        let end = (pos + CHUNK_BYTES).min(data.len());
+        queue.write_buffer(buffer, offset + pos as u64, &data[pos..end]);
+        pos = end;
     }
 }
 
@@ -1131,5 +1211,35 @@ mod tests {
         pool.set_use_live(false);
         assert!(!pool.use_live);
         assert!(pool.generation > gen_play);
+    }
+
+    #[test]
+    fn gpu_splat_pool_capacity_and_chunked_gpu_copy_parity() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let cap = GpuSplatPool::max_splat_capacity(&gpu.device);
+        assert!(
+            cap >= 1_398_016 - POOL_BLOCK_ALIGN,
+            "max_splat_capacity ({cap}) must be at least WebGPU default 128 MiB floor"
+        );
+        assert_eq!(cap % POOL_BLOCK_ALIGN, 0);
+
+        // Verify chunked upload + GPU rest->live copy works cleanly across >1 block
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        let splats: Vec<SplatGpu> = (0..1024)
+            .map(|i| make_test_splat(Vec3::new(i as f32 * 0.25, 0.5, -1.0), [180, 210, 240]))
+            .collect();
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+
+        let rb_rest = readback_splats(&gpu.device, &gpu.queue, &pool.rest_splats_buf, 1024);
+        let rb_live = readback_splats(&gpu.device, &gpu.queue, &pool.live_splats_buf, 1024);
+        assert_eq!(
+            bytemuck::cast_slice::<SplatGpu, u8>(&rb_rest),
+            bytemuck::cast_slice::<SplatGpu, u8>(&rb_live),
+            "upload_rest must keep rest_splats_buf and live_splats_buf bit-exact via GPU copy"
+        );
     }
 }

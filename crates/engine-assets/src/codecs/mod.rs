@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use std::path::Path;
 
 /// Hard upper bound on imported splats to prevent OOM attacks from malformed headers.
-pub const MAX_IMPORT_SPLATS: usize = 5_000_000;
+pub const MAX_IMPORT_SPLATS: usize = 10_000_000;
 
 /// Supported standard 3D & 3DGS interchange formats.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -157,6 +157,18 @@ pub struct AssetImportOptions {
     /// Coordinate convention override (`Auto` picks the spec default for each format).
     #[serde(default)]
     pub coord_system: CoordSystem,
+    /// Maximum texture dimension (width/height) before downscaling on import (default `1024`).
+    #[serde(default = "default_max_texture_dim")]
+    pub max_texture_dim: u32,
+    /// Curvature-adaptive triangle sampling boost (`0.0` = pure area uniform, default `1.0`).
+    #[serde(default = "default_adaptive_detail")]
+    pub adaptive_detail: f32,
+    /// Emit paired opposing-normal splats for `doubleSided` glTF materials (default `true`).
+    #[serde(default = "default_true")]
+    pub bake_double_sided: bool,
+    /// Assign distinct `outline_group_id` per glTF material for sharper pixel outlines (default `true`).
+    #[serde(default = "default_true")]
+    pub material_outline_groups: bool,
     /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
     #[serde(skip)]
     pub base_dir: Option<std::path::PathBuf>,
@@ -175,6 +187,10 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("max_splats", &self.max_splats)
             .field("stylize_pixel", &self.stylize_pixel)
             .field("coord_system", &self.coord_system)
+            .field("max_texture_dim", &self.max_texture_dim)
+            .field("adaptive_detail", &self.adaptive_detail)
+            .field("bake_double_sided", &self.bake_double_sided)
+            .field("material_outline_groups", &self.material_outline_groups)
             .field("base_dir", &self.base_dir)
             .field("has_byte_source", &self.byte_source.is_some())
             .field("base_uri", &self.base_uri)
@@ -188,6 +204,10 @@ impl PartialEq for AssetImportOptions {
             && self.max_splats == other.max_splats
             && self.stylize_pixel == other.stylize_pixel
             && self.coord_system == other.coord_system
+            && self.max_texture_dim == other.max_texture_dim
+            && self.adaptive_detail == other.adaptive_detail
+            && self.bake_double_sided == other.bake_double_sided
+            && self.material_outline_groups == other.material_outline_groups
             && self.base_dir == other.base_dir
             && self.base_uri == other.base_uri
     }
@@ -195,6 +215,12 @@ impl PartialEq for AssetImportOptions {
 
 fn default_max_mesh_splats() -> u32 {
     50_000
+}
+fn default_max_texture_dim() -> u32 {
+    1024
+}
+fn default_adaptive_detail() -> f32 {
+    1.0
 }
 fn default_true() -> bool {
     true
@@ -207,6 +233,10 @@ impl Default for AssetImportOptions {
             max_splats: default_max_mesh_splats(),
             stylize_pixel: true,
             coord_system: CoordSystem::Auto,
+            max_texture_dim: default_max_texture_dim(),
+            adaptive_detail: default_adaptive_detail(),
+            bake_double_sided: true,
+            material_outline_groups: true,
             base_dir: None,
             byte_source: None,
             base_uri: None,
@@ -227,6 +257,14 @@ impl AssetImportOptions {
             max_splats: self.max_splats.clamp(64, MAX_IMPORT_SPLATS as u32),
             stylize_pixel: self.stylize_pixel,
             coord_system: self.coord_system,
+            max_texture_dim: self.max_texture_dim.clamp(64, 4096),
+            adaptive_detail: if self.adaptive_detail.is_finite() {
+                self.adaptive_detail.clamp(0.0, 8.0)
+            } else {
+                1.0
+            },
+            bake_double_sided: self.bake_double_sided,
+            material_outline_groups: self.material_outline_groups,
             base_dir: self.base_dir.clone(),
             byte_source: self.byte_source.clone(),
             base_uri: self.base_uri.clone(),
@@ -234,19 +272,37 @@ impl AssetImportOptions {
     }
 
     pub fn read_sidecar_bytes(&self, rel_uri: &str) -> Result<Vec<u8>, String> {
+        let mut candidates = Vec::with_capacity(2);
+        candidates.push(rel_uri.to_string());
+        let decoded = percent_decode_uri(rel_uri);
+        if decoded != rel_uri {
+            candidates.push(decoded);
+        }
         if let Some(ref src) = self.byte_source {
-            let joined = crate::asset_server::join_uri(self.base_uri.as_deref(), rel_uri);
-            if src.exists(&joined) {
-                return src.read_bytes(&joined);
-            }
-            if src.exists(rel_uri) {
-                return src.read_bytes(rel_uri);
+            for cand in &candidates {
+                let norm = cand.replace('\\', "/");
+                let stripped = norm.trim_start_matches("./");
+                let joined = crate::asset_server::join_uri(self.base_uri.as_deref(), stripped);
+                if src.exists(&joined) {
+                    return src.read_bytes(&joined);
+                }
+                if src.exists(stripped) {
+                    return src.read_bytes(stripped);
+                }
             }
         }
         if let Some(ref dir) = self.base_dir {
-            let p = dir.join(rel_uri);
-            return std::fs::read(&p)
-                .map_err(|e| format!("Failed to read sidecar '{}': {e}", p.display()));
+            let mut last_err = None;
+            for cand in &candidates {
+                let p = dir.join(cand);
+                match std::fs::read(&p) {
+                    Ok(bytes) => return Ok(bytes),
+                    Err(e) => last_err = Some(format!("Failed to read sidecar '{}': {e}", p.display())),
+                }
+            }
+            if let Some(err) = last_err {
+                return Err(err);
+            }
         }
         Err(format!(
             "Cannot resolve companion URI '{rel_uri}' without byte_source or base_dir"
@@ -271,7 +327,39 @@ impl AssetImportOptions {
                 CoordSystem::OpenCvYDown => 2,
             },
         );
+        mix(&mut h, s.max_texture_dim as u64);
+        mix(&mut h, s.adaptive_detail.to_bits() as u64);
+        mix(&mut h, u64::from(s.bake_double_sided));
+        mix(&mut h, u64::from(s.material_outline_groups));
         h
+    }
+}
+
+fn percent_decode_uri(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(h), Some(l)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                out.push((h << 4) | l);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_string())
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
     }
 }
 
@@ -567,6 +655,69 @@ pub fn export_splats_to_bytes(
         AssetFormat::Obj => Ok(obj_codec::encode_obj(splats, coord)),
         AssetFormat::Vox => vox_codec::encode_splats_to_vox(splats, opts.vox_voxel_size),
     }
+}
+
+/// Export a full `WorldBuffer` (preserving embedded `materials` & SH1-3 sideband when supported).
+pub fn export_world_buffer_to_bytes(
+    world: &WorldBuffer,
+    opts: &AssetExportOptions,
+) -> Result<Vec<u8>, String> {
+    if world.splats.is_empty() {
+        return Err("Cannot export 0 splats".to_string());
+    }
+    let coord = opts.coord_system.resolve_for(opts.format);
+    let sh_opt = (world.sh.degree > 0 && world.sh.splat_count() == world.splats.len())
+        .then_some(&world.sh);
+    match opts.format {
+        AssetFormat::InkRaw => crate::loader::encode_spxg_bundle(world, opts.morton_sort),
+        AssetFormat::Spz => spz_codec::encode_spz_with_sh(
+            &world.splats,
+            sh_opt,
+            opts.spz_version,
+            opts.spz_fractional_bits,
+            coord,
+            opts.morton_sort,
+        ),
+        AssetFormat::Ply => Ok(ply_codec::encode_3dgs_ply_with_sh(&world.splats, sh_opt, coord)),
+        _ => export_splats_to_bytes(&world.splats, opts),
+    }
+}
+
+/// Export a full `WorldBuffer` directly to disk (preserving `materials` & SH1-3 when supported).
+pub fn export_world_buffer_to_path(
+    path: &Path,
+    world: &WorldBuffer,
+    opts: &AssetExportOptions,
+) -> Result<AssetFileStats, String> {
+    let bytes = export_world_buffer_to_bytes(world, opts)?;
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to create export directory '{}': {e}", parent.display()))?;
+        }
+    }
+    std::fs::write(path, &bytes)
+        .map_err(|e| format!("Failed to write exported asset '{}': {e}", path.display()))?;
+    let (bmin, bmax) = compute_bounds(&world.splats);
+    let raw_64b = world.splats.len().saturating_mul(64);
+    let file_bytes = bytes.len();
+    let ratio = if file_bytes > 0 {
+        raw_64b as f32 / file_bytes as f32
+    } else {
+        0.0
+    };
+    Ok(AssetFileStats {
+        path: path.display().to_string(),
+        format: opts.format,
+        format_label: opts.format.label().to_string(),
+        splat_count: world.splats.len(),
+        file_bytes,
+        raw_64b_bytes: raw_64b,
+        compression_ratio: ratio,
+        bytes_per_splat: file_bytes as f32 / (world.splats.len().max(1) as f32),
+        bounds_min: bmin.to_array(),
+        bounds_max: bmax.to_array(),
+    })
 }
 
 /// Export `splats` directly to disk (creating parent directories automatically).
@@ -1563,5 +1714,322 @@ end_header\n".to_vec();
         assert!(saw_slot3, "expected second material splats routed to slot 3");
         assert!(saw_tilted_normal, "normalTexture must perturb sampled splat normals toward +X");
         assert!(saw_blended_skin, "JOINTS_0/WEIGHTS_0 must produce multi-bone blended splat skin weights");
+    }
+
+    #[test]
+    fn gltf_pbr_mr_ao_mask_uv_transform_double_sided_and_spxg_roundtrip() {
+        use engine_splat::types::{
+            MaterialGpu, SplatShData, unpack_kind_footprint, unpack_local_mat_slot,
+            unpack_normal_anim,
+        };
+        use std::collections::HashSet;
+        use std::io::Cursor;
+
+        let make_png = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| -> Vec<u8> {
+            let mut img = image::RgbaImage::new(w, h);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = image::Rgba(f(x, y));
+            }
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+            bytes
+        };
+
+        // Texture resize check: 256x128 -> <= 64
+        let big_png = make_png(256, 128, &|_, _| [200, 100, 50, 255]);
+        let resized = mesh_to_splats::TextureImage::from_image_bytes_resized(&big_png, 64).unwrap();
+        assert!(resized.width <= 64 && resized.height <= 64);
+        assert_eq!(resized.width, 64);
+        assert_eq!(resized.height, 32);
+
+        // 1. Quad 0 textures:
+        // - baseColor: 4x4 bright white (opaque) on bottom-right quadrant of a 4-quadrant texture tested with KHR_texture_transform on TEXCOORD_1!
+        //   (top-left = red [240,20,20], bottom-right = cyan [20,220,240])
+        let bc_png = make_png(16, 16, &|x, y| {
+            if x >= 8 && y >= 8 {
+                [20, 220, 240, 255]
+            } else {
+                [240, 20, 20, 255]
+            }
+        });
+        // - metallicRoughnessTexture (glTF spec: G = roughness, B = metallic):
+        //   left half: low roughness (25/255), high metallic (245/255)
+        //   right half: high roughness (240/255), zero metallic (0/255)
+        let mr_png = make_png(16, 16, &|x, _y| {
+            if x < 8 {
+                [0, 25, 245, 255]
+            } else {
+                [0, 240, 0, 255]
+            }
+        });
+        // - occlusionTexture (R channel): dark 64/255 everywhere
+        let occ_png = make_png(4, 4, &|_, _| [64, 64, 64, 255]);
+        // 2. Quad 1 alpha-mask texture: left half alpha=0, right half alpha=255
+        let mask_png = make_png(16, 16, &|x, _y| {
+            if x < 8 {
+                [255, 0, 0, 0]
+            } else {
+                [50, 220, 70, 255]
+            }
+        });
+
+        let mut bin = Vec::<u8>::new();
+        let pad4 = |b: &mut Vec<u8>| {
+            while !b.len().is_multiple_of(4) {
+                b.push(0);
+            }
+        };
+        let push_slice = |b: &mut Vec<u8>, bytes: &[u8]| -> (usize, usize) {
+            let off = b.len();
+            b.extend_from_slice(bytes);
+            let len = bytes.len();
+            pad4(b);
+            (off, len)
+        };
+
+        let pos: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [2.0, 0.0, 0.0],
+            [2.0, 2.0, 0.0],
+            [0.0, 2.0, 0.0],
+        ];
+        let nrm: [[f32; 3]; 4] = [[0.0, 0.0, 1.0]; 4];
+        let uv0: [[f32; 2]; 4] = [[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        // uv1 covers [0..1, 0..1], mapped via KHR_texture_transform offset=[0.55, 0.55], scale=[0.4, 0.4] into cyan bottom-right quadrant!
+        let uv1 = uv0;
+        let idx: [u16; 6] = [0, 1, 2, 0, 2, 3];
+
+        let (bv_pos, len_pos) = push_slice(&mut bin, bytemuck::cast_slice(&pos));
+        let (bv_nrm, len_nrm) = push_slice(&mut bin, bytemuck::cast_slice(&nrm));
+        let (bv_uv0, len_uv0) = push_slice(&mut bin, bytemuck::cast_slice(&uv0));
+        let (bv_uv1, len_uv1) = push_slice(&mut bin, bytemuck::cast_slice(&uv1));
+        let (bv_idx, len_idx) = push_slice(&mut bin, bytemuck::cast_slice(&idx));
+        let (bv_bc, len_bc) = push_slice(&mut bin, &bc_png);
+        let (bv_mr, len_mr) = push_slice(&mut bin, &mr_png);
+        let (bv_occ, len_occ) = push_slice(&mut bin, &occ_png);
+        let (bv_mask, len_mask) = push_slice(&mut bin, &mask_png);
+
+        let root = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": bv_pos, "byteLength": len_pos },
+                { "buffer": 0, "byteOffset": bv_nrm, "byteLength": len_nrm },
+                { "buffer": 0, "byteOffset": bv_uv0, "byteLength": len_uv0 },
+                { "buffer": 0, "byteOffset": bv_uv1, "byteLength": len_uv1 },
+                { "buffer": 0, "byteOffset": bv_idx, "byteLength": len_idx },
+                { "buffer": 0, "byteOffset": bv_bc, "byteLength": len_bc },
+                { "buffer": 0, "byteOffset": bv_mr, "byteLength": len_mr },
+                { "buffer": 0, "byteOffset": bv_occ, "byteLength": len_occ },
+                { "buffer": 0, "byteOffset": bv_mask, "byteLength": len_mask }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5126, "count": 4, "type": "VEC2" },
+                { "bufferView": 4, "componentType": 5123, "count": 6, "type": "SCALAR" }
+            ],
+            "images": [
+                { "bufferView": 5, "mimeType": "image/png" },
+                { "bufferView": 6, "mimeType": "image/png" },
+                { "bufferView": 7, "mimeType": "image/png" },
+                { "bufferView": 8, "mimeType": "image/png" }
+            ],
+            "samplers": [
+                { "wrapS": 33071, "wrapT": 33071 }
+            ],
+            "textures": [
+                { "source": 0, "sampler": 0 },
+                { "source": 1, "sampler": 0 },
+                { "source": 2, "sampler": 0 },
+                { "source": 3, "sampler": 0 }
+            ],
+            "materials": [
+                {
+                    "name": "PbrPanel",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": {
+                            "index": 0,
+                            "texCoord": 0,
+                            "extensions": {
+                                "KHR_texture_transform": {
+                                    "offset": [0.55, 0.55],
+                                    "scale": [0.4, 0.4],
+                                    "texCoord": 1
+                                }
+                            }
+                        },
+                        "metallicRoughnessTexture": { "index": 1 },
+                        "metallicFactor": 1.0,
+                        "roughnessFactor": 1.0
+                    },
+                    "occlusionTexture": { "index": 2, "strength": 1.0 },
+                    "doubleSided": true
+                },
+                {
+                    "name": "MaskedLeaf",
+                    "pbrMetallicRoughness": {
+                        "baseColorTexture": { "index": 3 },
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.85
+                    },
+                    "alphaMode": "MASK",
+                    "alphaCutoff": 0.5,
+                    "doubleSided": true
+                }
+            ],
+            "meshes": [
+                {
+                    "primitives": [{
+                        "mode": 4,
+                        "material": 0,
+                        "indices": 4,
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2, "TEXCOORD_1": 3 }
+                    }]
+                },
+                {
+                    "primitives": [{
+                        "mode": 4,
+                        "material": 1,
+                        "indices": 4,
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 }
+                    }]
+                }
+            ],
+            "nodes": [
+                { "mesh": 0 },
+                { "mesh": 1, "translation": [4.0, 0.0, 0.0] }
+            ],
+            "scenes": [{ "nodes": [0, 1] }],
+            "scene": 0
+        });
+
+        let json_bytes = serde_json::to_vec(&root).unwrap();
+        let mut glb = Vec::new();
+        let pad_len = (4 - json_bytes.len() % 4) % 4;
+        let json_len = json_bytes.len() + pad_len;
+        let total = 12 + 8 + json_len + 8 + bin.len();
+        glb.extend_from_slice(&0x4654_6C67u32.to_le_bytes());
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_len as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend(std::iter::repeat_n(b' ', pad_len));
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let opts = AssetImportOptions {
+            res: Some(0.1),
+            max_splats: 1600,
+            stylize_pixel: true,
+            ..AssetImportOptions::default()
+        };
+        let mut wb = gltf_codec::decode_glb("sponza_features.glb", &glb, &opts).unwrap();
+        assert!(wb.splats.len() <= 1600 && wb.splats.len() > 200);
+
+        let mut panel_pos_z = 0usize;
+        let mut panel_neg_z = 0usize;
+        let mut mr_slots_seen: HashSet<u16> = HashSet::new();
+        let mut saw_metal = false;
+        let mut saw_rough_dielectric = false;
+        let mut saw_leaf_green = false;
+        let mut saw_leaf_red_culled_fail = false;
+
+        for sp in &wb.splats {
+            let p = sp.position();
+            let (n, _) = unpack_normal_anim(sp.anim_extra[3]);
+            let (rgb, _) = unpack_rgb_ramp(sp.cov0_color[3]);
+            let slot = unpack_local_mat_slot(sp.cov1_kind[3]);
+            if p.x < 3.0 {
+                // Panel quad (with KHR_texture_transform cyan darkened by 0.25x occlusionTexture!)
+                assert!(
+                    rgb[1] > rgb[0] + 20 && rgb[2] > rgb[0] + 20 && rgb[1] < 165,
+                    "expected AO-darkened cyan from KHR_texture_transform on TEXCOORD_1, got {rgb:?}"
+                );
+                if n.z > 0.5 {
+                    panel_pos_z += 1;
+                } else if n.z < -0.5 {
+                    panel_neg_z += 1;
+                }
+                mr_slots_seen.insert(slot);
+                let mat = wb.materials[slot as usize];
+                if mat.pbr_params[0] > 0.8 && mat.pbr_params[1] < 0.2 {
+                    saw_metal = true;
+                }
+                if mat.pbr_params[0] < 0.1 && mat.pbr_params[1] > 0.8 {
+                    saw_rough_dielectric = true;
+                }
+            } else {
+                // Masked leaf quad (x in 4..6; left half x < 5.0 is alpha=0 and MUST be discarded)
+                if p.x < 4.95 || rgb[0] > 180 {
+                    saw_leaf_red_culled_fail = true;
+                }
+                if rgb[1] > 170 {
+                    saw_leaf_green = true;
+                }
+                assert!(
+                    (sp.pos_density[3] - 1.0).abs() < 1e-4,
+                    "AlphaMode::Mask surviving splats must be full opacity"
+                );
+            }
+        }
+        assert!(panel_pos_z > 50 && panel_neg_z > 50, "doubleSided must emit +n and -n splats");
+        assert!(mr_slots_seen.len() >= 2, "metallicRoughnessTexture must produce distinct slots");
+        assert!(saw_metal && saw_rough_dielectric, "expected both smooth-metal and rough-dielectric MR bins");
+        assert!(saw_leaf_green && !saw_leaf_red_culled_fail, "alphaMode=MASK must cull transparent half cleanly");
+
+        // Distinct outline_group_id per material on MaterialGpu
+        assert_ne!(
+            wb.materials[1].packed_ext[2] & 0xFFFF,
+            wb.materials[2].packed_ext[2] & 0xFFFF,
+            "different materials should have distinct outline_group_id"
+        );
+
+        // Lossless SPXG gzip .bin roundtrip preserving HardDisc, signed normal sign, MaterialGpu[], and SH1!
+        let sh_k = SplatShData::coeffs_per_splat(1);
+        wb.sh = SplatShData {
+            degree: 1,
+            scale: 1.0,
+            coeffs_u8: vec![140u8; wb.splats.len() * sh_k * 3],
+        };
+        let spxg_bytes = export_world_buffer_to_bytes(
+            &wb,
+            &AssetExportOptions {
+                format: AssetFormat::InkRaw,
+                morton_sort: true,
+                ..AssetExportOptions::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(&spxg_bytes[0..2], &[0x1F, 0x8B], "SPXG bundle should be gzip-compressed");
+        let rt_wb = crate::loader::parse_ink_raw_bytes("spxg_rt.bin", &spxg_bytes).unwrap();
+        assert_eq!(rt_wb.splats.len(), wb.splats.len());
+        assert_eq!(rt_wb.materials, wb.materials);
+        assert_eq!(rt_wb.sh, wb.sh);
+        // Verify opposing -n normal & HardDisc footprint survived roundtrip identically!
+        let mut saw_rt_neg_z = false;
+        let mut saw_rt_hard_disc = false;
+        for sp in &rt_wb.splats {
+            let (n, _) = unpack_normal_anim(sp.anim_extra[3]);
+            let (_, fp, _) = unpack_kind_footprint(sp.cov1_kind[3]);
+            if n.z < -0.5 {
+                saw_rt_neg_z = true;
+            }
+            if fp == FootprintShape::HardDisc {
+                saw_rt_hard_disc = true;
+            }
+        }
+        assert!(saw_rt_neg_z && saw_rt_hard_disc, "SPXG roundtrip must preserve signed normals & HardDisc");
+
+        // Verify raw 64B .bin backward compatibility remains intact
+        let raw_64b = bytemuck::cast_slice::<_, u8>(&wb.splats[..4]).to_vec();
+        let raw_wb = crate::loader::parse_ink_raw_bytes("legacy_raw.bin", &raw_64b).unwrap();
+        assert_eq!(raw_wb.splats.len(), 4);
+        let _ = MaterialGpu::default();
     }
 }

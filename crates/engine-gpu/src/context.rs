@@ -11,6 +11,24 @@ pub struct GpuContext {
 }
 
 impl GpuContext {
+    /// Negotiate up to 1 GiB storage/buffer limits when the adapter supports it, while keeping
+    /// shader stage binding counts (`max_storage_buffers_per_shader_stage = 8`,
+    /// `max_sampled_textures_per_shader_stage = 16`) at WebGPU Core defaults.
+    fn preferred_device_limits(adapter: &wgpu::Adapter) -> wgpu::Limits {
+        const TARGET_STORAGE_BINDING_BYTES: u32 = 1024 * 1024 * 1024;
+        const TARGET_BUFFER_BYTES: u64 = 1024 * 1024 * 1024;
+
+        let mut limits = wgpu::Limits::default();
+        let supported = adapter.limits();
+        limits.max_storage_buffer_binding_size = TARGET_STORAGE_BINDING_BYTES
+            .min(supported.max_storage_buffer_binding_size)
+            .max(limits.max_storage_buffer_binding_size);
+        limits.max_buffer_size = TARGET_BUFFER_BYTES
+            .min(supported.max_buffer_size)
+            .max(limits.max_buffer_size);
+        limits
+    }
+
     fn create_instance() -> wgpu::Instance {
         #[cfg(target_arch = "wasm32")]
         {
@@ -38,12 +56,18 @@ impl GpuContext {
             .ok_or_else(|| "No suitable WebGPU adapter found".to_string())?;
 
         log::info!("Headless GPU adapter: {:?}", adapter.get_info());
+        let required_limits = Self::preferred_device_limits(&adapter);
+        log::info!(
+            "Negotiated GPU limits: max_storage_buffer_binding_size={} MiB, max_buffer_size={} MiB",
+            required_limits.max_storage_buffer_binding_size / (1024 * 1024),
+            required_limits.max_buffer_size / (1024 * 1024),
+        );
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("splax_headless_device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
                     memory_hints: Default::default(),
                 },
                 None,
@@ -92,12 +116,18 @@ impl GpuContext {
             })?;
 
         log::info!("Windowed GPU adapter: {:?}", adapter.get_info());
+        let required_limits = Self::preferred_device_limits(&adapter);
+        log::info!(
+            "Negotiated GPU limits: max_storage_buffer_binding_size={} MiB, max_buffer_size={} MiB",
+            required_limits.max_storage_buffer_binding_size / (1024 * 1024),
+            required_limits.max_buffer_size / (1024 * 1024),
+        );
         let (device, queue) = adapter
             .request_device(
                 &wgpu::DeviceDescriptor {
                     label: Some("splax_windowed_device"),
                     required_features: wgpu::Features::empty(),
-                    required_limits: wgpu::Limits::default(),
+                    required_limits,
                     memory_hints: Default::default(),
                 },
                 None,
