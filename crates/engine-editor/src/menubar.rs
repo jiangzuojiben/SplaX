@@ -32,7 +32,7 @@ impl LabTarget {
     }
 }
 
-/// All 23 built-in Module Lab & Showcase scenes grouped for the `Labs` menu and Command Palette.
+/// All 24 built-in Module Lab & Showcase scenes grouped for the `Labs` menu and Command Palette.
 pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
     (
         "Core & Authoring",
@@ -61,6 +61,10 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
             (
                 "Dual-Track Volumetric Showcase",
                 LabTarget::SceneUri("res://scenes/dual_track_volumetric_showcase.ron"),
+            ),
+            (
+                "Intel Sponza Pixel Showcase",
+                LabTarget::SceneUri("res://scenes/sponza_showcase.ron"),
             ),
         ],
     ),

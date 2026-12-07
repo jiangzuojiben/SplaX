@@ -13,3 +13,7 @@ Thumbs.db
 *.swo
 .vscode/
 .idea/
+
+# Intel New Sponza raw & baked binary assets (re-bake via tools/bake_sponza.ps1)
+assets/sponza/raw/
+assets/sponza/baked/
