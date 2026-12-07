@@ -37,7 +37,9 @@ use engine_splat::paint::{
 };
 use engine_splat::sdf::{CsgOp, MAX_SDF_MODIFIERS, SdfAxis, SdfModifier, SdfShape};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
-use engine_splat::{MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp, ShadingModel};
+use engine_splat::{
+    MaterialPaletteComp, MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp, ShadingModel,
+};
 use engine_terrain::{TerrainComp, TerrainSpline, TerrainSplineKind};
 use glam::Vec3;
 
@@ -50,6 +52,7 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(ParticleVolumeInspector),
         Box::new(ClothSheetInspector),
         Box::new(PixelMaterialInspector),
+        Box::new(MaterialPaletteInspector),
         Box::new(ProceduralAnimInspector),
         Box::new(MpmBodyInspector),
         Box::new(ForceFieldInspector),
@@ -1765,6 +1768,88 @@ impl ComponentInspector for PixelMaterialInspector {
     }
 }
 
+struct MaterialPaletteInspector;
+
+impl ComponentInspector for MaterialPaletteInspector {
+    fn type_id(&self) -> &'static str {
+        "material_palette"
+    }
+    fn title(&self) -> &'static str {
+        "Material Palette (Per-Splat Slots)"
+    }
+    fn icon(&self) -> &'static str {
+        "🎭"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("material_palette")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set(
+            "material_palette",
+            &MaterialPaletteComp {
+                entries: vec![PixelMaterialComp::default()],
+            },
+        )
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("material_palette")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut pal) = bp.get_comp::<MaterialPaletteComp>("material_palette") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label(format!("Slots: {}", pal.entries.len()));
+            if ui.small_button("+ Add Slot").clicked() {
+                pal.entries.push(PixelMaterialComp::default());
+                changed = true;
+            }
+            if !pal.entries.is_empty() && ui.small_button("- Remove Last").clicked() {
+                pal.entries.pop();
+                changed = true;
+            }
+        });
+        for (idx, entry) in pal.entries.iter_mut().enumerate() {
+            ui.push_id(("mat_pal_slot", idx), |ui| {
+                egui::CollapsingHeader::new(format!("Slot {idx} (#{:02X}{:02X}{:02X})", entry.color[0], entry.color[1], entry.color[2]))
+                    .default_open(idx < 2)
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Color:");
+                            changed |= ui.color_edit_button_srgb(&mut entry.color).changed();
+                            changed |= ui.checkbox(&mut entry.tint_override, "Tint Override").changed();
+                        });
+                        changed |= ui
+                            .add(egui::Slider::new(&mut entry.roughness, 0.04..=1.0).text("Roughness"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut entry.metallic, 0.0..=1.0).text("Metallic"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(&mut entry.emissive_intensity, 0.0..=8.0).text("Emissive Int."))
+                            .changed();
+                    });
+            });
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("material_palette", &pal)),
+                coalesce_key: Some(format!("mat_pal:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 // ─────────────────────────── 8. Procedural Animation (Shared!) ───────────────────────────
 
 struct ProceduralAnimInspector;
@@ -2140,7 +2225,47 @@ impl ComponentInspector for DirectionalLightInspector {
                         .text("Contact Len"),
                 )
                 .changed();
+            let mut pcss_override = dl.pcss_light_size.is_some();
+            if ui.checkbox(&mut pcss_override, "Override PCSS Light Size").changed() {
+                dl.pcss_light_size = if pcss_override { Some(1.5) } else { None };
+                light_changed = true;
+            }
+            if let Some(ref mut sz) = dl.pcss_light_size {
+                light_changed |= ui
+                    .add(egui::Slider::new(sz, 0.05..=8.0).text("PCSS Size"))
+                    .changed();
+            }
         }
+        ui.separator();
+        ui.strong("Gobo / Light Cookie");
+        ui.horizontal(|ui| {
+            ui.label("URI:");
+            light_changed |= ui.text_edit_singleline(&mut dl.cookie_uri).changed();
+        });
+        light_changed |= ui
+            .add(egui::Slider::new(&mut dl.cookie_strength, 0.0..=1.0).text("Cookie Strength"))
+            .changed();
+        ui.horizontal(|ui| {
+            ui.label("Scale:");
+            light_changed |= ui
+                .add(egui::DragValue::new(&mut dl.cookie_scale[0]).speed(0.05).range(0.01..=64.0))
+                .changed();
+            light_changed |= ui
+                .add(egui::DragValue::new(&mut dl.cookie_scale[1]).speed(0.05).range(0.01..=64.0))
+                .changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Scroll:");
+            light_changed |= ui
+                .add(egui::DragValue::new(&mut dl.cookie_scroll[0]).speed(0.02))
+                .changed();
+            light_changed |= ui
+                .add(egui::DragValue::new(&mut dl.cookie_scroll[1]).speed(0.02))
+                .changed();
+        });
+        light_changed |= ui
+            .add(egui::Slider::new(&mut dl.cookie_rotation_deg, -180.0..=180.0).text("Cookie Rot °"))
+            .changed();
         let preview_tr = if angle_changed {
             transform_with_sun_angles(&bp.transform, az_deg, el_deg)
         } else {

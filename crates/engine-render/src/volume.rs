@@ -179,7 +179,7 @@ pub struct TileSegmentGpu {
     pub _pad: [u32; 2],
 }
 
-/// 64-byte uniform controlling `volume_cull_segments` and `volume_raymarch`.
+/// 80-byte uniform controlling `volume_cull_segments` and `volume_raymarch`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct VolumePassUniform {
@@ -191,6 +191,8 @@ pub struct VolumePassUniform {
     pub counts: [u32; 4],
     /// `x = virtual_w`, `y = virtual_h`, `z = tiles_x`, `w = tiles_y`.
     pub dims: [u32; 4],
+    /// `x = fog_start_distance`, `y = fog_start_fade_distance`, `zw = 0.0`.
+    pub start_params: [f32; 4],
 }
 
 pub const VOL_PASS_FLAG_BLUE_NOISE: u32 = 1 << 0;
@@ -259,6 +261,12 @@ impl VolumePassUniform {
                 virtual_w.div_ceil(VOL_TILE_SIZE).max(1),
                 virtual_h.div_ceil(VOL_TILE_SIZE).max(1),
             ],
+            start_params: [
+                fog_cfg.start_distance.max(0.0),
+                fog_cfg.start_fade_distance.max(0.0),
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -326,7 +334,7 @@ impl VolSplatUniform {
     }
 }
 
-/// 64-byte Global Froxel Volumetric Fog Uniform (Phase 4).
+/// 80-byte Global Froxel Volumetric Fog Uniform (Phase 4).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct VolFogUniform {
@@ -338,6 +346,8 @@ pub struct VolFogUniform {
     pub noise_time: [f32; 4],
     /// `x = froxel_w`, `y = froxel_h`, `z = froxel_d`, `w = flags (bit0=enabled, bit1=is_ortho, bit2=vol_shadows, bit3=csm)`.
     pub dims_flags: [u32; 4],
+    /// `x = start_distance`, `y = start_fade_distance`, `zw = 0.0`.
+    pub start_params: [f32; 4],
 }
 
 impl VolFogUniform {
@@ -390,6 +400,12 @@ impl VolFogUniform {
                 near_plane.max(0.05),
             ],
             dims_flags: [VOLFOG_W, VOLFOG_H, VOLFOG_D, flags],
+            start_params: [
+                fog.start_distance.max(0.0),
+                fog.start_fade_distance.max(0.0),
+                0.0,
+                0.0,
+            ],
         }
     }
 }
@@ -885,9 +901,9 @@ mod tests {
     fn gpu_volume_structs_match_wgsl_16byte_alignment() {
         assert_eq!(std::mem::size_of::<VolumeInstanceGpu>(), 368);
         assert_eq!(std::mem::size_of::<TileSegmentGpu>(), 32);
-        assert_eq!(std::mem::size_of::<VolumePassUniform>(), 64);
+        assert_eq!(std::mem::size_of::<VolumePassUniform>(), 80);
         assert_eq!(std::mem::size_of::<VolShadowSlotGpu>(), 176);
-        assert_eq!(std::mem::size_of::<VolFogUniform>(), 64);
+        assert_eq!(std::mem::size_of::<VolFogUniform>(), 80);
         assert_eq!(std::mem::size_of::<VolSplatUniform>(), 48);
         assert_eq!(std::mem::size_of::<VolSplatShadowUniform>(), 32);
     }

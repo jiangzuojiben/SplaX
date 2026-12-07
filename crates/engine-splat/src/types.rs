@@ -842,6 +842,100 @@ pub fn sort_splats_morton(splats: &mut [SplatGpu]) {
     }
 }
 
+/// Sideband quantized Spherical Harmonics (SH1-3) for view-dependent 3DGS appearance.
+/// Stored separately from 64-byte `SplatGpu` so SH0 assets pay zero memory and zero compute cost.
+/// Matches Niantic `.spz` quantization: `coeff_f32 = ((u8_val as f32) - 128.0) / 128.0 * scale`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SplatShData {
+    /// Active SH degree (`0`, `1`, `2`, or `3`).
+    pub degree: u8,
+    /// Dequantization multiplier (`1.0` for standard Niantic `.spz` SH coefficients).
+    pub scale: f32,
+    /// Packed interleaved `u8` stream: `splat_count * coeffs_per_splat(degree) * 3` bytes,
+    /// ordered `[c0_r, c0_g, c0_b, c1_r, c1_g, c1_b, ...]`.
+    pub coeffs_u8: Vec<u8>,
+}
+
+impl Default for SplatShData {
+    fn default() -> Self {
+        Self {
+            degree: 0,
+            scale: 1.0,
+            coeffs_u8: Vec::new(),
+        }
+    }
+}
+
+impl SplatShData {
+    #[inline]
+    pub const fn coeffs_per_splat(degree: u8) -> usize {
+        match degree {
+            1 => 3,
+            2 => 8,
+            3 => 15,
+            _ => 0,
+        }
+    }
+
+    #[inline]
+    pub const fn bytes_per_splat(degree: u8) -> usize {
+        Self::coeffs_per_splat(degree) * 3
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.degree == 0 || self.coeffs_u8.is_empty()
+    }
+
+    #[inline]
+    pub fn splat_count(&self) -> usize {
+        let bps = Self::bytes_per_splat(self.degree);
+        if bps == 0 {
+            0
+        } else {
+            self.coeffs_u8.len() / bps
+        }
+    }
+
+    /// Pack byte stream into little-endian `u32` words for WGSL `array<u32>` storage buffer reads.
+    pub fn pack_u32_words(&self) -> Vec<u32> {
+        let n = self.coeffs_u8.len();
+        let word_count = n.div_ceil(4);
+        let mut out = Vec::with_capacity(word_count);
+        for chunk in self.coeffs_u8.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            out.push(u32::from_le_bytes(b));
+        }
+        out
+    }
+
+    #[inline]
+    pub fn quantize_coeff(val: f32, scale: f32) -> u8 {
+        let s = scale.max(1e-5);
+        ((val / s) * 128.0 + 128.0).round().clamp(0.0, 255.0) as u8
+    }
+
+    #[inline]
+    pub fn dequantize_coeff(q: u8, scale: f32) -> f32 {
+        ((q as f32) - 128.0) / 128.0 * scale
+    }
+}
+
+/// Per-instance metadata indexing into the packed sideband `sh_coeffs` GPU buffer (16B aligned).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct ShInstanceMetaGpu {
+    /// Byte offset into `sh_coeffs` where this instance's splat `0` starts.
+    pub byte_offset: u32,
+    /// SH degree for this instance (`0..=3`, `0` = no SH sideband).
+    pub degree: u32,
+    /// Dequantization scale multiplier.
+    pub scale: f32,
+    /// First global splat index in `raw_splats` belonging to this instance.
+    pub base_splat: u32,
+}
+
 /// Baked or loaded scene buffer ready for GPU upload.
 #[derive(Clone, Debug)]
 pub struct WorldBuffer {
@@ -853,6 +947,8 @@ pub struct WorldBuffer {
     /// Optional per-splat 4-bone Linear Blend Skinning weights (`([joint; 4], [weight; 4])`),
     /// length 0 or equal to `splats.len()` (populated by skinned glTF/GLB imports).
     pub skin_weights: Vec<([u16; 4], [f32; 4])>,
+    /// Optional sideband quantized SH1-3 view-dependent color coefficients.
+    pub sh: SplatShData,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub background: [f32; 3],
@@ -868,6 +964,7 @@ impl WorldBuffer {
             splats,
             materials: Vec::new(),
             skin_weights: Vec::new(),
+            sh: SplatShData::default(),
             bounds_min,
             bounds_max,
             background: [0.08, 0.10, 0.16],

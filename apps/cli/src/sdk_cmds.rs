@@ -377,8 +377,13 @@ pub fn run_scene_bake_splats_offline(
     }
 
     let mut baked_ids: HashSet<EntityId> = HashSet::new();
-    let mut grouped_splats: BTreeMap<String, (Vec<SplatGpu>, Option<EntityBlueprint>)> =
-        BTreeMap::new();
+    struct BakedGroup {
+        splats: Vec<SplatGpu>,
+        bp: Option<EntityBlueprint>,
+        palette: Vec<engine_splat::PixelMaterialComp>,
+        mat_slots: Vec<u16>,
+    }
+    let mut grouped_splats: BTreeMap<String, BakedGroup> = BTreeMap::new();
     let group_mode = group_by.trim().to_ascii_lowercase();
 
     for &eid in world.entity_ids() {
@@ -402,10 +407,24 @@ pub fn run_scene_bake_splats_offline(
         }
         baked_ids.insert(eid);
 
+        let ent_mat = world
+            .ecs
+            .get::<&engine_splat::PixelMaterialComp>(he)
+            .map(|m| (*m).clone())
+            .unwrap_or_default();
+
         let mut bp = world.export_blueprint(eid).unwrap_or_default();
         if group_mode == "entity" {
             let key = format!("{}_{}", sanitize_bake_stem(&bp.name), eid.0);
-            grouped_splats.insert(key, (splats.clone(), Some(bp)));
+            grouped_splats.insert(
+                key,
+                BakedGroup {
+                    splats: splats.clone(),
+                    bp: Some(bp),
+                    palette: vec![ent_mat],
+                    mat_slots: vec![0u16; splats.len()],
+                },
+            );
         } else {
             let model = Mat4::from_cols_array_2d(&assembled.instances[inst_idx as usize].model);
             let world_splats: Vec<SplatGpu> =
@@ -423,12 +442,27 @@ pub fn run_scene_bake_splats_offline(
             };
             let entry = grouped_splats
                 .entry(key.clone())
-                .or_insert_with(|| (Vec::new(), None));
-            entry.0.extend(world_splats);
-            if entry.1.is_none() {
+                .or_insert_with(|| BakedGroup {
+                    splats: Vec::new(),
+                    bp: None,
+                    palette: Vec::new(),
+                    mat_slots: Vec::new(),
+                });
+            let slot_idx = if let Some(pos) = entry.palette.iter().position(|p| p == &ent_mat) {
+                pos.min(2047) as u16
+            } else {
+                let idx = entry.palette.len().min(2047);
+                if entry.palette.len() < 2048 {
+                    entry.palette.push(ent_mat);
+                }
+                idx as u16
+            };
+            entry.mat_slots.resize(entry.mat_slots.len() + world_splats.len(), slot_idx);
+            entry.splats.extend(world_splats);
+            if entry.bp.is_none() {
                 bp.name = format!("Baked_{key}");
                 bp.transform = Default::default();
-                entry.1 = Some(bp);
+                entry.bp = Some(bp);
             }
         }
     }
@@ -443,17 +477,32 @@ pub fn run_scene_bake_splats_offline(
         .and_then(|c| c.vfs.project_root())
         .and_then(|r| r.canonicalize().ok());
     let ext = asset_ext_for_format(fmt);
-    let mut export_opts = AssetExportOptions::default();
-    export_opts.format = fmt;
+    let mut base_export_opts = AssetExportOptions::default();
+    base_export_opts.format = fmt;
 
     let mut exported_files = Vec::new();
     let mut replacement_entities = Vec::new();
     let mut total_splats_baked = 0usize;
 
-    for (key, (splats, bp_opt)) in grouped_splats {
+    for (key, group) in grouped_splats {
         let out_file = out_dir.join(format!("{key}.{ext}"));
-        export_splats_to_path(&out_file, &splats, &export_opts)?;
-        total_splats_baked += splats.len();
+        let multi_mat = group.palette.len() > 1 && group.mat_slots.len() == group.splats.len();
+        let mut export_opts = base_export_opts.clone();
+        if multi_mat {
+            // Preserve exact splat order so `<file>.matslot.bin` aligns 1:1 with splat indices.
+            export_opts.morton_sort = false;
+        }
+        export_splats_to_path(&out_file, &group.splats, &export_opts)?;
+        if multi_mat {
+            let sidecar_path = out_dir.join(format!("{key}.{ext}.matslot.bin"));
+            let mut slot_bytes = Vec::with_capacity(group.mat_slots.len() * 2);
+            for slot in &group.mat_slots {
+                slot_bytes.extend_from_slice(&slot.to_le_bytes());
+            }
+            std::fs::write(&sidecar_path, &slot_bytes)
+                .map_err(|e| format!("Failed to write '{}': {e}", sidecar_path.display()))?;
+        }
+        total_splats_baked += group.splats.len();
 
         let abs_file = abs_out_dir.join(format!("{key}.{ext}"));
         let source_uri = if let Some(ref root_c) = proj_root_canon {
@@ -466,10 +515,21 @@ pub fn run_scene_bake_splats_offline(
             out_file.to_string_lossy().replace('\\', "/")
         };
 
-        let mut bp = bp_opt.unwrap_or_default();
+        let palette_count = group.palette.len();
+        let mut bp = group.bp.unwrap_or_default();
         bp.components.remove("procedural_sdf");
         bp.components.remove("sdf");
         bp.components.remove("csg_group");
+        if multi_mat {
+            bp.components.remove("material");
+            bp.components.insert(
+                "material_palette".to_string(),
+                serde_json::to_value(engine_splat::MaterialPaletteComp {
+                    entries: group.palette,
+                })
+                .map_err(|e| format!("Serialize MaterialPaletteComp: {e}"))?,
+            );
+        }
         bp.components.insert(
             "splat_asset_ref".to_string(),
             serde_json::to_value(SplatAssetRefComp {
@@ -484,7 +544,8 @@ pub fn run_scene_bake_splats_offline(
             "group": key,
             "path": out_file.display().to_string(),
             "source_uri": source_uri,
-            "splats": splats.len(),
+            "splats": group.splats.len(),
+            "materials": palette_count,
         }));
     }
 

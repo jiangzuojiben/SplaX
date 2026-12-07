@@ -397,6 +397,12 @@ fn default_contact_len() -> f32 {
 fn default_cascades() -> u8 {
     2
 }
+fn default_cookie_scale() -> [f32; 2] {
+    [0.08, 0.08]
+}
+fn default_cookie_strength() -> f32 {
+    1.0
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct DirectionalLightComp {
@@ -418,6 +424,18 @@ pub struct DirectionalLightComp {
     pub contact_shadow_length: f32,
     #[serde(default = "default_cascades")]
     pub cascade_count: u8,
+    #[serde(default)]
+    pub cookie_uri: String,
+    #[serde(default = "default_cookie_scale")]
+    pub cookie_scale: [f32; 2],
+    #[serde(default)]
+    pub cookie_scroll: [f32; 2],
+    #[serde(default)]
+    pub cookie_rotation_deg: f32,
+    #[serde(default = "default_cookie_strength")]
+    pub cookie_strength: f32,
+    #[serde(default)]
+    pub pcss_light_size: Option<f32>,
 }
 
 impl Default for DirectionalLightComp {
@@ -432,6 +450,12 @@ impl Default for DirectionalLightComp {
             normal_bias: default_normal_bias(),
             contact_shadow_length: default_contact_len(),
             cascade_count: default_cascades(),
+            cookie_uri: String::new(),
+            cookie_scale: default_cookie_scale(),
+            cookie_scroll: [0.0, 0.0],
+            cookie_rotation_deg: 0.0,
+            cookie_strength: default_cookie_strength(),
+            pcss_light_size: None,
         }
     }
 }

@@ -52,8 +52,9 @@ fn load_virtual_nearest(uv: vec2<f32>, vdims: vec2<i32>) -> vec3<f32> {
     return textureLoad(stylized_virtual, px, 0).rgb;
 }
 
-fn load_kind_at(uv: vec2<f32>, vdims: vec2<i32>) -> u32 {
-    let px = clamp(vec2<i32>(floor(uv * vec2<f32>(vdims))), vec2<i32>(0), vdims - vec2<i32>(1));
+fn load_kind_at(uv: vec2<f32>, _vdims: vec2<i32>) -> u32 {
+    let mdims = vec2<i32>(textureDimensions(gbuf_mat_kind, 0));
+    let px = clamp(vec2<i32>(floor(uv * vec2<f32>(mdims))), vec2<i32>(0), mdims - vec2<i32>(1));
     return textureLoad(gbuf_mat_kind, px, 0).y;
 }
 

@@ -4,7 +4,7 @@ pub use engine_splat::types::{
     INSTANCE_FLAG_TINT_OVERRIDE, INSTANCE_FLAG_VOLUMETRIC_MEDIA, INSTANCE_FLAG_WORLD_SPACE_LIVE,
     MaterialGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
 };
-use engine_splat::types::{ProjectedSplat, SplatGpu, SplatSliceHandle};
+use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const POOL_BLOCK_ALIGN: u32 = 256;
@@ -49,11 +49,20 @@ pub struct GpuSplatPool {
     pub live_splats_buf: wgpu::Buffer,
     pub splat_instance_ids_buf: wgpu::Buffer,
     pub instances_buf: wgpu::Buffer,
+    /// Previous-frame `GpuInstance[]` snapshot used for per-splat motion vector calculation.
+    pub prev_instances_buf: wgpu::Buffer,
     pub materials_buf: wgpu::Buffer,
     pub projected_buf: wgpu::Buffer,
     pub sort_keys_buf: wgpu::Buffer,
     pub sort_vals_buf: wgpu::Buffer,
     pub draw_indirect_buf: wgpu::Buffer,
+    /// Sideband packed quantized `u8` SH1-3 coefficients (`array<u32>`). Dummy 4B buffer when empty.
+    pub sh_coeffs_buf: wgpu::Buffer,
+    /// Per-instance 16B `ShInstanceMetaGpu` descriptors (`byte_offset`, `degree`, `scale`, `base_splat`).
+    pub sh_instance_meta_buf: wgpu::Buffer,
+    pub sh_splat_count: u32,
+    pub sh_coeffs_word_cap: u32,
+    pub sh_meta_cap: u32,
 
     pub splat_count: u32,
     pub padded_count: u32,
@@ -99,6 +108,7 @@ impl GpuSplatPool {
         let padded = Self::padded_for(initial_count);
         let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
         let instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
+        let prev_instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
         let materials_buf = allocate_materials_buffer(device, INITIAL_MATERIAL_CAPACITY);
         let draw_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_draw_indirect"),
@@ -108,17 +118,41 @@ impl GpuSplatPool {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let sh_coeffs_word_cap = 1u32;
+        let sh_coeffs_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_sh_coeffs"),
+            size: (sh_coeffs_word_cap as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let sh_meta_cap = 4u32;
+        let sh_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_sh_instance_meta"),
+            size: (sh_meta_cap as u64) * std::mem::size_of::<ShInstanceMetaGpu>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
 
         Self {
             rest_splats_buf: rest,
             live_splats_buf: live,
             splat_instance_ids_buf: inst_ids,
             instances_buf,
+            prev_instances_buf,
             materials_buf,
             projected_buf: proj,
             sort_keys_buf: keys,
             sort_vals_buf: vals,
             draw_indirect_buf,
+            sh_coeffs_buf,
+            sh_instance_meta_buf,
+            sh_splat_count: 0,
+            sh_coeffs_word_cap,
+            sh_meta_cap,
             splat_count: initial_count as u32,
             padded_count: padded,
             capacity_padded: padded,
@@ -238,6 +272,7 @@ impl GpuSplatPool {
         instances: &[GpuInstance],
     ) -> SplatSliceHandle {
         debug_assert_eq!(splats.len(), splat_instance_ids.len());
+        self.sh_splat_count = 0;
         let padded = Self::padded_for(splats.len());
         self.splat_count = splats.len() as u32;
         self.base_splat_count = self.splat_count;
@@ -272,6 +307,12 @@ impl GpuSplatPool {
         self.splat_instance_ids_cpu.clear();
         self.splat_instance_ids_cpu.extend_from_slice(splat_instance_ids);
         self.upload_instances(device, queue, instances);
+        let effective_insts = if instances.is_empty() {
+            &[GpuInstance::identity_live(0)][..]
+        } else {
+            instances
+        };
+        queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(effective_insts));
         self.base_instance_count = self.instance_count;
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
 
@@ -337,6 +378,59 @@ impl GpuSplatPool {
         }
     }
 
+    /// Upload sideband quantized SH1-3 buffers (`sh_splat_count == 0` skips any GPU write/realloc).
+    pub fn upload_sh_sideband(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        coeffs_u32: &[u32],
+        instance_meta: &[ShInstanceMetaGpu],
+        sh_splat_count: u32,
+    ) {
+        self.sh_splat_count = sh_splat_count;
+        if sh_splat_count == 0 || coeffs_u32.is_empty() || instance_meta.is_empty() {
+            return;
+        }
+        let needed_words = (coeffs_u32.len() as u32).max(1);
+        let mut realloc = false;
+        if needed_words > self.sh_coeffs_word_cap {
+            let cap = needed_words.next_power_of_two().max(64);
+            self.sh_coeffs_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_sh_coeffs"),
+                size: (cap as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.sh_coeffs_word_cap = cap;
+            realloc = true;
+        }
+        let needed_meta = (instance_meta.len() as u32).max(1);
+        if needed_meta > self.sh_meta_cap {
+            let cap = needed_meta.next_power_of_two().max(16);
+            self.sh_instance_meta_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_sh_instance_meta"),
+                size: (cap as u64) * std::mem::size_of::<ShInstanceMetaGpu>() as u64,
+                usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            self.sh_meta_cap = cap;
+            realloc = true;
+        }
+        if realloc {
+            self.generation = next_generation();
+        }
+        queue.write_buffer(&self.sh_coeffs_buf, 0, bytemuck::cast_slice(coeffs_u32));
+        queue.write_buffer(
+            &self.sh_instance_meta_buf,
+            0,
+            bytemuck::cast_slice(instance_meta),
+        );
+    }
+
     /// Upload the full GPU instance table (reallocating only if instance count exceeds capacity).
     pub fn upload_instances(
         &mut self,
@@ -354,6 +448,12 @@ impl GpuSplatPool {
         if needed > self.instance_capacity {
             let new_cap = needed.next_power_of_two().max(INITIAL_INSTANCE_CAPACITY);
             self.instances_buf = allocate_instances_buffer(device, new_cap);
+            self.prev_instances_buf = allocate_instances_buffer(device, new_cap);
+            // Seed newly allocated prev_instances_buf from existing CPU transforms (falling back to effective for new slots).
+            let mut prev_seed = effective.to_vec();
+            let copy_len = self.instances_cpu.len().min(prev_seed.len());
+            prev_seed[..copy_len].copy_from_slice(&self.instances_cpu[..copy_len]);
+            queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(&prev_seed));
             self.instance_capacity = new_cap;
             self.generation = next_generation();
         }
@@ -632,10 +732,15 @@ impl GpuSplatPool {
         self.instances_cpu.extend_from_slice(overlay_instances);
         let needed_insts = self.instances_cpu.len().max(1) as u32;
         if needed_insts > self.instance_capacity {
+            let prev_len_before = self.instances_cpu.len().min(needed_insts as usize);
+            let mut prev_seed = self.instances_cpu.clone();
             let new_cap = needed_insts
                 .next_power_of_two()
                 .max(INITIAL_INSTANCE_CAPACITY);
             self.instances_buf = allocate_instances_buffer(device, new_cap);
+            self.prev_instances_buf = allocate_instances_buffer(device, new_cap);
+            prev_seed.truncate(prev_len_before);
+            queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(&prev_seed));
             self.instance_capacity = new_cap;
             self.generation = next_generation();
             queue.write_buffer(
@@ -697,6 +802,15 @@ impl GpuSplatPool {
             .truncate(self.base_material_count.max(1) as usize);
     }
 
+    /// Snapshot current `instances_buf` into `prev_instances_buf` on-GPU at end of frame.
+    pub fn encode_snapshot_prev_instances(&self, encoder: &mut wgpu::CommandEncoder) {
+        let count = self.instance_count.min(self.instance_capacity) as u64;
+        let bytes = count * std::mem::size_of::<GpuInstance>() as u64;
+        if bytes > 0 {
+            encoder.copy_buffer_to_buffer(&self.instances_buf, 0, &self.prev_instances_buf, 0, bytes);
+        }
+    }
+
     pub fn reset_draw_indirect(&self, queue: &wgpu::Queue) {
         let reset_args = DualDrawIndirectArgs {
             opaque: DrawIndirectArgs {
@@ -724,7 +838,9 @@ fn allocate_materials_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buff
         &wgpu::util::BufferInitDescriptor {
             label: Some("pool_gpu_materials"),
             contents: bytemuck::cast_slice(&initial),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         },
     )
 }
@@ -738,7 +854,9 @@ fn allocate_instances_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buff
         &wgpu::util::BufferInitDescriptor {
             label: Some("pool_gpu_instances"),
             contents: bytemuck::cast_slice(&initial),
-            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
         },
     )
 }

@@ -16,12 +16,18 @@ use crate::codecs::{
     CoordSystem, MAX_IMPORT_SPLATS, convert_pos, convert_quat, splat_from_gaussian,
     splat_to_gaussian,
 };
-use engine_splat::types::{FootprintShape, SplatGpu, WorldBuffer, sort_splats_morton};
+use engine_splat::types::{FootprintShape, SplatGpu, SplatShData, WorldBuffer};
 use flate2::Compression;
 use flate2::read::GzDecoder;
 use flate2::write::GzEncoder;
 use glam::{Quat, Vec3};
 use std::io::{Read, Write};
+
+const OPENCV_YDOWN_SH_SIGNS: [f32; 15] = [
+    -1.0, -1.0, 1.0,
+    -1.0, 1.0, 1.0, -1.0, 1.0,
+    -1.0, 1.0, -1.0, -1.0, 1.0, -1.0, 1.0,
+];
 
 const SPZ_MAGIC: u32 = 0x5053_474E; // "NGSP" little-endian
 const SH_C0: f32 = 0.28209479177387814;
@@ -41,9 +47,21 @@ fn sh_coeffs_for_degree(deg: u8) -> Option<usize> {
     }
 }
 
-/// Encode `splats` to Niantic SPZ binary (v2 or v3, GZip-compressed).
+/// Encode `splats` (SH0 only) to Niantic SPZ binary (v2 or v3, GZip-compressed).
 pub fn encode_spz(
     splats: &[SplatGpu],
+    version: u32,
+    fractional_bits: u8,
+    coord: CoordSystem,
+    morton_sort: bool,
+) -> Result<Vec<u8>, String> {
+    encode_spz_with_sh(splats, None, version, fractional_bits, coord, morton_sort)
+}
+
+/// Encode `splats` plus optional quantized `SplatShData` (SH1-3) to Niantic SPZ binary (v2 or v3).
+pub fn encode_spz_with_sh(
+    splats: &[SplatGpu],
+    sh: Option<&SplatShData>,
     version: u32,
     fractional_bits: u8,
     coord: CoordSystem,
@@ -60,21 +78,54 @@ pub fn encode_spz(
     let frac_bits = fractional_bits.clamp(4, 16);
     let scale_pos = (1u32 << frac_bits) as f32;
 
-    let mut work: Vec<SplatGpu> = splats.to_vec();
+    let sh_active = sh.filter(|s| s.degree > 0 && s.splat_count() == splats.len());
+    let sh_degree = sh_active.map(|s| s.degree.min(3)).unwrap_or(0);
+    let sh_dim = sh_coeffs_for_degree(sh_degree).unwrap_or(0);
+    let sh_bps = sh_dim * 3;
+
+    // Track original indices when sorting so SH rows follow the exact Morton permutation.
+    let mut order: Vec<usize> = (0..splats.len()).collect();
     if morton_sort {
-        sort_splats_morton(&mut work);
+        let (bmin, bmax) = engine_splat::types::compute_bounds(splats);
+        let span = (bmax - bmin).max(Vec3::splat(1e-4));
+        let mut keyed: Vec<(u64, usize)> = splats
+            .iter()
+            .enumerate()
+            .map(|(idx, sp)| {
+                let p = ((sp.position() - bmin) / span).clamp(Vec3::ZERO, Vec3::ONE);
+                let x = (p.x * 1023.0).round() as u32;
+                let y = (p.y * 1023.0).round() as u32;
+                let z = (p.z * 1023.0).round() as u32;
+                let part = |n: u32| -> u64 {
+                    let n = n & 0x3FF;
+                    let mut res = 0u64;
+                    for b in 0..10 {
+                        res |= (((n >> b) & 1) as u64) << (3 * b);
+                    }
+                    res
+                };
+                (part(x) | (part(y) << 1) | (part(z) << 2), idx)
+            })
+            .collect();
+        keyed.sort_unstable_by_key(|&(k, i)| (k, i));
+        order = keyed.into_iter().map(|(_, i)| i).collect();
     }
+    let work: Vec<SplatGpu> = if morton_sort {
+        order.iter().map(|&i| splats[i]).collect()
+    } else {
+        splats.to_vec()
+    };
     let n = work.len();
     let rot_stride = if ver == 2 { 3 } else { 4 };
     let total_raw = 16usize
-        .saturating_add(n.saturating_mul(9 + 1 + 3 + 3 + rot_stride));
+        .saturating_add(n.saturating_mul(9 + 1 + 3 + 3 + rot_stride + sh_bps));
     let mut raw = Vec::with_capacity(total_raw);
 
     // 16-byte header
     raw.extend_from_slice(&SPZ_MAGIC.to_le_bytes());
     raw.extend_from_slice(&ver.to_le_bytes());
     raw.extend_from_slice(&(n as u32).to_le_bytes());
-    raw.push(0u8); // sh_degree = 0
+    raw.push(sh_degree);
     raw.push(frac_bits);
     raw.push(0u8); // flags
     raw.push(0u8); // reserved
@@ -141,6 +192,23 @@ pub fn encode_spz(
     raw.extend_from_slice(&colors);
     raw.extend_from_slice(&scales);
     raw.extend_from_slice(&rotations);
+
+    if let Some(sh_data) = sh_active {
+        let mut sh_out = Vec::with_capacity(n * sh_bps);
+        let flip = coord == CoordSystem::OpenCvYDown;
+        for &src_idx in &order {
+            let row = &sh_data.coeffs_u8[src_idx * sh_bps..(src_idx + 1) * sh_bps];
+            for j in 0..sh_dim {
+                let sign = if flip { OPENCV_YDOWN_SH_SIGNS[j] } else { 1.0 };
+                for c in 0..3 {
+                    let q = row[j * 3 + c];
+                    let f = SplatShData::dequantize_coeff(q, sh_data.scale) * sign;
+                    sh_out.push(SplatShData::quantize_coeff(f, 1.0));
+                }
+            }
+        }
+        raw.extend_from_slice(&sh_out);
+    }
 
     let mut enc = GzEncoder::new(Vec::new(), Compression::default());
     enc.write_all(&raw)
@@ -255,6 +323,8 @@ pub(crate) fn decode_spz_uncompressed(
     let scale_slice = &raw[cur..cur + scale_bytes];
     cur += scale_bytes;
     let rot_slice = &raw[cur..cur + rot_bytes];
+    cur += rot_bytes;
+    let sh_slice = &raw[cur..cur + sh_bytes];
 
     let mut splats = Vec::with_capacity(num_points);
     for i in 0..num_points {
@@ -311,7 +381,29 @@ pub(crate) fn decode_spz_uncompressed(
         ));
     }
 
-    Ok(WorldBuffer::from_splats(name, splats))
+    let mut wb = WorldBuffer::from_splats(name, splats);
+    if sh_degree > 0 && sh_bytes > 0 {
+        let bps = sh_dim * 3;
+        let mut coeffs = sh_slice.to_vec();
+        if coord == CoordSystem::OpenCvYDown {
+            for row in coeffs.chunks_exact_mut(bps) {
+                for j in 0..sh_dim {
+                    if OPENCV_YDOWN_SH_SIGNS[j] < 0.0 {
+                        for c in 0..3 {
+                            let val = -SplatShData::dequantize_coeff(row[j * 3 + c], 1.0);
+                            row[j * 3 + c] = SplatShData::quantize_coeff(val, 1.0);
+                        }
+                    }
+                }
+            }
+        }
+        wb.sh = SplatShData {
+            degree: sh_degree,
+            scale: 1.0,
+            coeffs_u8: coeffs,
+        };
+    }
+    Ok(wb)
 }
 
 #[inline]

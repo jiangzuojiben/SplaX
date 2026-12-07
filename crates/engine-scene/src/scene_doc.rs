@@ -19,10 +19,11 @@ use engine_splat::scene_script::{SceneScript, SolidNode};
 use engine_splat::sdf::{CsgOp, SdfShape};
 use engine_splat::sprite_extrude::{SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::types::{
-    GpuInstance, MaterialGpu, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis,
-    pack_kind_footprint, pack_rgb_ramp, tangent_basis, unpack_kind_footprint, unpack_rgb_ramp,
+    GpuInstance, MaterialGpu, ShInstanceMetaGpu, SplatGpu, WorldBuffer, compute_bounds,
+    covariance_from_basis, pack_kind_footprint, pack_rgb_ramp, tangent_basis,
+    unpack_kind_footprint, unpack_rgb_ramp,
 };
-use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+use engine_splat::{MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
 use engine_vfs::Vfs;
 use glam::{EulerRot, Mat4, Quat, Vec3};
@@ -1705,6 +1706,9 @@ pub struct AssembledScene {
     pub splat_instance_ids: Vec<u32>,
     pub instances: Vec<GpuInstance>,
     pub materials: Vec<engine_splat::types::MaterialGpu>,
+    pub sh_coeffs_u32: Vec<u32>,
+    pub sh_instance_meta: Vec<ShInstanceMetaGpu>,
+    pub sh_splat_count: u32,
     pub instance_local_bounds: Vec<(Vec3, Vec3)>,
     pub entity_to_instance: HashMap<EntityId, u32>,
     pub entity_to_material: HashMap<EntityId, u32>,
@@ -1826,7 +1830,26 @@ pub fn emit_entity_materials(
         .filter(|l| l.has_active_paint())
         .map(|l| (*l).clone());
 
-    let (base, mut per_splat_mat) = if is_csg {
+    let palette_entries = world
+        .ecs
+        .get::<&MaterialPaletteComp>(e)
+        .ok()
+        .filter(|p| !p.entries.is_empty())
+        .map(|p| p.entries.clone());
+
+    let (base, mut per_splat_mat) = if let Some(entries) = palette_entries {
+        let base = materials.len() as u32;
+        for entry in entries.iter().take(2048) {
+            let slot = materials.len() as u32;
+            materials.push(entry.to_gpu(true));
+            if slot == base {
+                if let Some(ref mut map) = entity_to_material {
+                    map.insert(id, slot);
+                }
+            }
+        }
+        (base, true)
+    } else if is_csg {
         let base = materials.len() as u32;
         for &cid in world.entity_ids() {
             let child_active = if include_inactive_csg_children {
@@ -1932,7 +1955,7 @@ pub fn build_entity_gpu_instance_with_mat(
             .and_then(|pe| world.ecs.get::<&SplatPaintLayerComp>(pe).ok().map(|l| l.has_active_paint()))
             .unwrap_or(false);
     let has_active_paint = own_active_paint || csg_parent_active_paint;
-    if is_external && !has_active_paint {
+    if is_external && !has_active_paint && !per_splat_mat {
         if let Ok(m) = world.ecs.get::<&PixelMaterialComp>(e) {
             inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
         }
@@ -1975,6 +1998,9 @@ pub fn assemble_scene_instances(
     let mut splat_instance_ids = Vec::with_capacity(8192);
     let mut instances = Vec::new();
     let mut materials = vec![engine_splat::types::MaterialGpu::default()];
+    let mut sh_coeffs_bytes: Vec<u8> = Vec::new();
+    let mut sh_instance_meta: Vec<ShInstanceMetaGpu> = Vec::new();
+    let mut sh_splat_count: u32 = 0;
     let mut instance_local_bounds = Vec::new();
     let mut entity_to_instance = HashMap::new();
     let mut entity_to_material = HashMap::new();
@@ -2017,6 +2043,12 @@ pub fn assemble_scene_instances(
                     );
                     let inst_idx = instances.len() as u32;
                     instances.push(inst);
+                    sh_instance_meta.push(ShInstanceMetaGpu {
+                        byte_offset: 0,
+                        degree: 0,
+                        scale: 1.0,
+                        base_splat: splat_offset,
+                    });
                     instance_local_bounds.push(resolved_t.local_bounds);
                     entity_to_instance.insert(id, inst_idx);
                     splat_instance_ids.resize(local_splats.len(), inst_idx);
@@ -2072,6 +2104,12 @@ pub fn assemble_scene_instances(
                     );
                     let inst_idx = instances.len() as u32;
                     instances.push(inst);
+                    sh_instance_meta.push(ShInstanceMetaGpu {
+                        byte_offset: 0,
+                        degree: 0,
+                        scale: 1.0,
+                        base_splat: splat_offset,
+                    });
                     instance_local_bounds.push(resolved_v.local_bounds);
                     entity_to_instance.insert(id, inst_idx);
                     splat_instance_ids.resize(local_splats.len(), inst_idx);
@@ -2111,6 +2149,12 @@ pub fn assemble_scene_instances(
                                 .push((Vec3::splat(-4.0), Vec3::splat(4.0)));
                             entity_to_instance.insert(id, inst_idx);
                             let splat_offset = local_splats.len() as u32;
+                            sh_instance_meta.push(ShInstanceMetaGpu {
+                                byte_offset: 0,
+                                degree: 0,
+                                scale: 1.0,
+                                base_splat: splat_offset,
+                            });
                             let init_splats: Vec<SplatGpu> = dsc
                                 .initial_uri
                                 .as_deref()
@@ -2187,6 +2231,27 @@ pub fn assemble_scene_instances(
         entity_to_instance.insert(id, inst_idx);
 
         let splat_offset = local_splats.len() as u32;
+        if !asset.sh.is_empty() && asset.sh.splat_count() == asset.splats.len() {
+            while sh_coeffs_bytes.len() % 4 != 0 {
+                sh_coeffs_bytes.push(0);
+            }
+            let byte_offset = sh_coeffs_bytes.len() as u32;
+            sh_coeffs_bytes.extend_from_slice(&asset.sh.coeffs_u8);
+            sh_splat_count = sh_splat_count.saturating_add(asset.splats.len() as u32);
+            sh_instance_meta.push(ShInstanceMetaGpu {
+                byte_offset,
+                degree: asset.sh.degree as u32,
+                scale: asset.sh.scale,
+                base_splat: splat_offset,
+            });
+        } else {
+            sh_instance_meta.push(ShInstanceMetaGpu {
+                byte_offset: 0,
+                degree: 0,
+                scale: 1.0,
+                base_splat: splat_offset,
+            });
+        }
         local_splats.extend_from_slice(&asset.splats);
         splat_instance_ids.resize(local_splats.len(), inst_idx);
 
@@ -2246,11 +2311,26 @@ pub fn assemble_scene_instances(
     let (bounds_min, bounds_max) =
         compute_instances_world_bounds(&instances, &instance_local_bounds);
 
+    let sh_coeffs_u32 = if sh_coeffs_bytes.is_empty() {
+        Vec::new()
+    } else {
+        let mut out = Vec::with_capacity(sh_coeffs_bytes.len().div_ceil(4));
+        for chunk in sh_coeffs_bytes.chunks(4) {
+            let mut b = [0u8; 4];
+            b[..chunk.len()].copy_from_slice(chunk);
+            out.push(u32::from_le_bytes(b));
+        }
+        out
+    };
+
     AssembledScene {
         local_splats,
         splat_instance_ids,
         instances,
         materials,
+        sh_coeffs_u32,
+        sh_instance_meta,
+        sh_splat_count,
         instance_local_bounds,
         entity_to_instance,
         entity_to_material,
@@ -2399,6 +2479,13 @@ pub fn collect_scene_lighting_input(
         sun_normal_bias: settings.lighting.shadow_normal_bias,
         sun_contact_len: settings.lighting.contact_shadow_length,
         sun_cascade_count: 2,
+        pcss_light_size: None,
+        dir_cookie_uri: settings.lighting.dir_cookie_uri.clone(),
+        dir_cookie_scale: settings.lighting.dir_cookie_scale,
+        dir_cookie_scroll: settings.lighting.dir_cookie_scroll,
+        dir_cookie_rotation_deg: settings.lighting.dir_cookie_rotation_deg,
+        dir_cookie_strength: settings.lighting.dir_cookie_strength,
+        sim_time: 0.0,
     };
 
     if let Some((_, _, dl)) = resolve_active_directional_light_with_id(world) {
@@ -2407,6 +2494,16 @@ pub fn collect_scene_lighting_input(
         out.sun_normal_bias = dl.normal_bias;
         out.sun_contact_len = dl.contact_shadow_length;
         out.sun_cascade_count = dl.cascade_count.clamp(1, 2);
+        if dl.pcss_light_size.is_some() {
+            out.pcss_light_size = dl.pcss_light_size;
+        }
+        if !dl.cookie_uri.trim().is_empty() {
+            out.dir_cookie_uri = dl.cookie_uri.clone();
+            out.dir_cookie_scale = dl.cookie_scale;
+            out.dir_cookie_scroll = dl.cookie_scroll;
+            out.dir_cookie_rotation_deg = dl.cookie_rotation_deg;
+            out.dir_cookie_strength = dl.cookie_strength;
+        }
     }
 
     let mut found_sky = false;

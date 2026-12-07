@@ -12,7 +12,7 @@ use engine_ecs::registry::{
 use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
 use engine_gas::AbilitySystemComp;
 use engine_pcg::PcgWorldComp;
-use engine_splat::components::{PixelMaterialComp, ProceduralSdfComp};
+use engine_splat::components::{MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
@@ -33,6 +33,15 @@ impl EnginePlugin for SplatPlugin {
         reg.register(
             TypedComponent::<PixelMaterialComp>::new("material", "PixelMaterial", "Rendering", "🎨")
                 .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<MaterialPaletteComp>::new(
+                "material_palette",
+                "MaterialPalette",
+                "Rendering",
+                "🎨",
+            )
+            .with_spatial_visual(true),
         );
         reg.register(
             TypedComponent::<SplatPaintLayerComp>::new(

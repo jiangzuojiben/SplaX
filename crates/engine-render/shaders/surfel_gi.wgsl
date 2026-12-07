@@ -28,6 +28,12 @@ struct LightingUniform {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
+    debug_flags: vec4<u32>,
+    debug_params: vec4<f32>,
+    pcss_params: vec4<f32>,
+    dir_cookie_right: vec4<f32>,
+    dir_cookie_up: vec4<f32>,
+    dir_cookie_offset: vec4<f32>,
 };
 
 struct SplatGpu {

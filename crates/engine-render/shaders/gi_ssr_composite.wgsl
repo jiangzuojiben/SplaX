@@ -43,6 +43,10 @@ struct LightingUniform {
     sky_ground: vec4<f32>,
     debug_flags: vec4<u32>,  // x=show_flags, y=override_flags, z=compare_mode, w=quad_preset
     debug_params: vec4<f32>, // x=split_x, y=override_rough, z=override_metal, w=ev_bias
+    pcss_params: vec4<f32>,
+    dir_cookie_right: vec4<f32>,
+    dir_cookie_up: vec4<f32>,
+    dir_cookie_offset: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;

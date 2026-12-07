@@ -29,12 +29,36 @@ struct ProjectedSplat {
     entity_meta: vec4<u32>, // [inst_idx+1, mat_id, pbr_packed, outline_group | flags]
 };
 
+struct TemporalUniform {
+    prev_unjittered_vp: mat4x4<f32>,
+    cur_unjittered_vp: mat4x4<f32>,
+    jitter_params: vec4<f32>,
+    flags: vec4<u32>, // x = history_valid, y = upscaler_mode, z = frame_index
+};
+
+struct SplatGpu {
+    pos_density: vec4<f32>,
+    cov0_color: vec4<f32>,
+    cov1_kind: vec4<f32>,
+    anim_extra: vec4<f32>,
+};
+
+struct GpuInstance {
+    model: mat4x4<f32>,
+    entity_id_flags: vec4<u32>,
+    tint_material: vec4<f32>,
+};
+
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> style: StyleUniform;
 @group(0) @binding(2) var<storage, read> projected: array<ProjectedSplat>;
 @group(0) @binding(3) var<storage, read> sorted_indices: array<u32>;
 @group(0) @binding(4) var footprint_atlas: texture_2d<f32>;
 @group(0) @binding(5) var atlas_sampler: sampler;
+@group(0) @binding(6) var<uniform> temporal: TemporalUniform;
+@group(0) @binding(7) var<storage, read> raw_splats: array<SplatGpu>;
+@group(0) @binding(8) var<storage, read> instances: array<GpuInstance>;
+@group(0) @binding(9) var<storage, read> prev_instances: array<GpuInstance>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
@@ -47,6 +71,7 @@ struct VsOut {
     @location(6) @interpolate(flat) entity_meta: vec4<u32>,
     // xy = (view_n.x / fx, -view_n.y / fy), z = facing (>0 when facing camera), w = max_dz clamp
     @location(7) @interpolate(flat) plane_info: vec4<f32>,
+    @location(8) @interpolate(flat) vel: vec2<f32>,
 };
 
 // 7 Color Attachments, EXACT 32 bytes/sample under wgpu 24 Limits::default():
@@ -113,6 +138,34 @@ fn vs_main(
     let world_r = radius * select(center_d / fx, 1.0 / fx, is_ortho);
     let max_dz = clamp(world_r * 0.65, 0.01, 1.2);
 
+    var vel = vec2<f32>(0.0, 0.0);
+    if (temporal.flags.x != 0u) {
+        let splat_len = arrayLength(&raw_splats);
+        let inst_len = min(arrayLength(&instances), arrayLength(&prev_instances));
+        let inst_idx = select(0u, p.entity_meta.x - 1u, p.entity_meta.x > 0u);
+        if (splat_idx < splat_len && inst_idx < inst_len) {
+            let s_raw = raw_splats[splat_idx];
+            let inst_cur = instances[inst_idx];
+            let inst_prev = prev_instances[inst_idx];
+            let is_world_live = (inst_cur.entity_id_flags.z & 2u) != 0u;
+            var cur_wp = s_raw.pos_density.xyz;
+            var prev_wp = cur_wp;
+            if (!is_world_live) {
+                cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
+                prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
+            }
+            let cur_clip = temporal.cur_unjittered_vp * vec4<f32>(cur_wp, 1.0);
+            let prev_clip = temporal.prev_unjittered_vp * vec4<f32>(prev_wp, 1.0);
+            if (abs(cur_clip.w) > 1e-5 && abs(prev_clip.w) > 1e-5) {
+                let cur_ndc = cur_clip.xy / cur_clip.w;
+                let prev_ndc = prev_clip.xy / prev_clip.w;
+                let cur_uv = vec2<f32>(cur_ndc.x * 0.5 + 0.5, 0.5 - cur_ndc.y * 0.5);
+                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+                vel = cur_uv - prev_uv;
+            }
+        }
+    }
+
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.5, 1.0);
     out.px_offset = offset_px;
     out.conic_opacity = p.conic_opacity;
@@ -122,6 +175,7 @@ fn vs_main(
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
     out.entity_meta = p.entity_meta;
     out.plane_info = vec4<f32>(view_n.x / fx, -view_n.y / fy, facing, max_dz);
+    out.vel = vel;
     return out;
 }
 
@@ -220,6 +274,6 @@ fn fs_main(in: VsOut) -> FsOut {
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
     out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
     out.gbuf_instance = in.entity_meta.x;
-    out.gbuf_velocity = vec2<f32>(0.0, 0.0);
+    out.gbuf_velocity = in.vel;
     return out;
 }

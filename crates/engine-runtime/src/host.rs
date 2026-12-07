@@ -269,6 +269,7 @@ pub struct EngineHost {
     last_viewport_size: (u32, u32),
     /// Last loaded FFT Convolution Bloom kernel URI/path synced into `self.renderer`.
     loaded_bloom_kernel_uri: String,
+    loaded_dir_cookie_uri: String,
     video_cache: crate::video_bridge::VideoPlaybackCache,
     pending_video_dt: f32,
     dynamic_splat_ranges: HashMap<EntityId, (u32, u32)>,
@@ -669,6 +670,7 @@ impl EngineHost {
             saved_edit_camera: None,
             last_viewport_size: (vw, vh),
             loaded_bloom_kernel_uri: String::new(),
+            loaded_dir_cookie_uri: String::new(),
             video_cache: crate::video_bridge::VideoPlaybackCache::default(),
             pending_video_dt: 0.0,
             dynamic_splat_ranges: HashMap::new(),
@@ -752,6 +754,7 @@ impl EngineHost {
         self.renderer.clear_transient_dynamic_textures();
         self.renderer.clear_custom_graphs();
         self.renderer.reset_painterly_history();
+        self.renderer.reset_temporal_history();
         self.loaded_custom_graph_uris.clear();
         self.dynamic_splat_ranges.clear();
         self.dynamic_splat_active_counts.clear();
@@ -1270,6 +1273,13 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.pool.upload_sh_sideband(
+                device,
+                queue,
+                &assembled.sh_coeffs_u32,
+                &assembled.sh_instance_meta,
+                assembled.sh_splat_count,
+            );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
@@ -1944,6 +1954,7 @@ impl EngineHost {
         self.mpm.clear_pending_impulse();
         self.renderer.reset_volume_sim();
         self.renderer.reset_painterly_history();
+        self.renderer.reset_temporal_history();
         self.pending_rest_to_live_copy = false;
         self.pending_mpm_live_sync = false;
         self.dynamic_splat_active_counts.clear();
@@ -2020,6 +2031,7 @@ impl EngineHost {
         self.renderer.clear_transient_dynamic_textures();
         self.renderer.clear_custom_graphs();
         self.renderer.reset_painterly_history();
+        self.renderer.reset_temporal_history();
         self.loaded_custom_graph_uris.clear();
         self.dynamic_splat_ranges.clear();
         self.dynamic_splat_active_counts.clear();
@@ -2998,7 +3010,7 @@ impl EngineHost {
                         .outline_group_id
                         .map(|g| g.min(u16::MAX as u32) as u16)
                         .unwrap_or(default_outline_group);
-                    SplatGpu::new(
+                    let mut sp = SplatGpu::new(
                         Vec3::from(pt.pos),
                         pt.opacity,
                         cov,
@@ -3012,7 +3024,12 @@ impl EngineHost {
                         0.0,
                         0.0,
                         0.0,
-                    )
+                    );
+                    if let Some(ms) = pt.mat_slot {
+                        sp.cov1_kind[3] =
+                            engine_splat::types::pack_kind_footprint_mat(kind_id, fp, 0, ms);
+                    }
+                    sp
                 })
                 .collect();
             if let Ok(n) = self.pool.patch_splat_slice(queue, abs_off, &gpu_splats) {
@@ -3963,6 +3980,13 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.pool.upload_sh_sideband(
+                device,
+                queue,
+                &assembled.sh_coeffs_u32,
+                &assembled.sh_instance_meta,
+                assembled.sh_splat_count,
+            );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {
                 self.skinner.update_entity_bones(eid.0, &mats);
@@ -4809,6 +4833,13 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.pool.upload_sh_sideband(
+                device,
+                queue,
+                &assembled.sh_coeffs_u32,
+                &assembled.sh_instance_meta,
+                assembled.sh_splat_count,
+            );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {
                 self.skinner.update_entity_bones(eid.0, &mats);
@@ -5765,6 +5796,13 @@ impl EngineHost {
             );
             self.pool
                 .upload_materials(device, queue, &assembled.materials);
+            self.pool.upload_sh_sideband(
+                device,
+                queue,
+                &assembled.sh_coeffs_u32,
+                &assembled.sh_instance_meta,
+                assembled.sh_splat_count,
+            );
             self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
             for (eid, mats) in live_skin_palettes {
                 self.skinner.update_entity_bones(eid.0, &mats);
@@ -6830,6 +6868,8 @@ impl EngineHost {
     }
 
     pub fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let eff_settings = self.effective_render_settings();
+        self.sync_dir_cookie_texture(device, queue, &eff_settings);
         if !self.state.dirty.is_empty()
             || !self.state.pending_runtime_hooks.is_empty()
             || self.pending_mpm_rest_instance_restore
@@ -7277,6 +7317,7 @@ impl EngineHost {
         } else {
             self.elapsed_anim
         };
+        input.sim_time = elapsed;
         if self.mode.is_playing() {
             self.living_fx.append_lights(&mut input, elapsed);
         }
@@ -7362,6 +7403,57 @@ impl EngineHost {
         };
         self.renderer.set_bloom_kernel(device, queue, &kernel);
         self.loaded_bloom_kernel_uri = target_uri.to_string();
+    }
+
+    /// Resolve the configured Directional Light Cookie URI (`dyn://<slot>`, `res://...`, or path)
+    /// into `DynamicTexturePool` and inform `SplatRenderer`.
+    pub fn sync_dir_cookie_texture(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        settings: &RenderSettings,
+    ) {
+        let override_uri = engine_scene::scene_doc::resolve_active_directional_light_with_id(
+            self.active_world(),
+        )
+        .map(|(_, _, dl)| dl.cookie_uri.trim().to_string())
+        .filter(|s| !s.is_empty());
+        let raw_uri = override_uri
+            .unwrap_or_else(|| settings.lighting.dir_cookie_uri.trim().to_string());
+        if raw_uri == self.loaded_dir_cookie_uri {
+            return;
+        }
+        if raw_uri.is_empty() {
+            self.renderer.set_dir_cookie_slot(None);
+            self.loaded_dir_cookie_uri.clear();
+            return;
+        }
+        if let Some(dyn_slot) = raw_uri.strip_prefix("dyn://") {
+            self.renderer.set_dir_cookie_slot(Some(dyn_slot.trim().to_string()));
+            self.loaded_dir_cookie_uri = raw_uri;
+            return;
+        }
+        if !raw_uri.contains('/') && !raw_uri.contains('\\') && !raw_uri.contains('.') {
+            self.renderer.set_dir_cookie_slot(Some(raw_uri.clone()));
+            self.loaded_dir_cookie_uri = raw_uri;
+            return;
+        }
+        let slot_name = "__dir_cookie";
+        match self.state.assets.read_raw_uri_bytes(&raw_uri).and_then(|bytes| {
+            self.renderer
+                .dynamic_textures_mut()
+                .load_image_bytes(device, queue, slot_name, &bytes, false)
+        }) {
+            Ok(_) => {
+                self.renderer.set_dir_cookie_slot(Some(slot_name.to_string()));
+                self.loaded_dir_cookie_uri = raw_uri;
+            }
+            Err(err) => {
+                log::warn!("Failed to load directional light cookie '{raw_uri}': {err}");
+                self.renderer.set_dir_cookie_slot(None);
+                self.loaded_dir_cookie_uri = raw_uri;
+            }
+        }
     }
 
     /// Sync `VideoSourceComp`, `TexturedSurfaceComp`, and offscreen RTT `UiCanvasComp` batches to `SplatRenderer`.
@@ -7611,6 +7703,7 @@ impl EngineHost {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
         self.sync_scene_lighting(&eff_settings);
+        self.sync_dir_cookie_texture(device, queue, &eff_settings);
         self.sync_bloom_kernel(device, queue, &eff_settings);
         self.flush_dynamic_surfaces_and_videos(device, queue);
         self.sync_custom_render_passes(device, queue);

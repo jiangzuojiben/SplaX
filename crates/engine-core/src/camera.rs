@@ -27,6 +27,22 @@ pub struct CameraUniform {
     pub params: [f32; 4],
 }
 
+/// Low-discrepancy Halton(2, 3) sub-pixel jitter in `(-0.5, 0.5)` pixels over a 16-frame cycle.
+pub fn halton_jitter_23(frame_index: u32) -> [f32; 2] {
+    fn halton(mut idx: u32, base: u32) -> f32 {
+        let mut f = 1.0_f32;
+        let mut r = 0.0_f32;
+        while idx > 0 {
+            f /= base as f32;
+            r += f * (idx % base) as f32;
+            idx /= base;
+        }
+        r
+    }
+    let idx = (frame_index % 16) + 1;
+    [halton(idx, 2) - 0.5, halton(idx, 3) - 0.5]
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct OrbitCamera {
     #[schemars(with = "[f32; 3]")]
@@ -183,6 +199,16 @@ impl OrbitCamera {
     }
 
     pub fn build_uniform(&self, virt_w: u32, virt_h: u32, elapsed_time: f32) -> CameraUniform {
+        self.build_uniform_jittered(virt_w, virt_h, elapsed_time, [0.0, 0.0])
+    }
+
+    pub fn build_uniform_jittered(
+        &self,
+        virt_w: u32,
+        virt_h: u32,
+        elapsed_time: f32,
+        jitter_px: [f32; 2],
+    ) -> CameraUniform {
         let vw = virt_w.max(1) as f32;
         let vh = virt_h.max(1) as f32;
         let aspect = vw / vh;
@@ -210,7 +236,7 @@ impl OrbitCamera {
         };
         let view = Mat4::look_at_rh(eye, target, up_arg);
 
-        let (proj, focal_x, focal_y, is_ortho) = match self.projection {
+        let (mut proj, focal_x, focal_y, is_ortho) = match self.projection {
             ProjectionMode::Perspective => {
                 let fov_rad = self.fov_y_deg.to_radians();
                 let proj = Mat4::perspective_rh(fov_rad, aspect, self.near, self.far);
@@ -227,6 +253,13 @@ impl OrbitCamera {
                 (proj, sx, sy, 1.0)
             }
         };
+
+        if jitter_px[0] != 0.0 || jitter_px[1] != 0.0 {
+            let jitter_ndc_x = 2.0 * jitter_px[0] / vw;
+            let jitter_ndc_y = -2.0 * jitter_px[1] / vh;
+            let jitter_mat = Mat4::from_translation(Vec3::new(jitter_ndc_x, jitter_ndc_y, 0.0));
+            proj = jitter_mat * proj;
+        }
 
         let view_proj = proj * view;
         CameraUniform {

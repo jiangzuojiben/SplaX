@@ -87,6 +87,20 @@ pub struct SceneLightingInput {
     pub sun_normal_bias: f32,
     pub sun_contact_len: f32,
     pub sun_cascade_count: u8,
+    #[serde(default)]
+    pub pcss_light_size: Option<f32>,
+    #[serde(default)]
+    pub dir_cookie_uri: String,
+    #[serde(default)]
+    pub dir_cookie_scale: [f32; 2],
+    #[serde(default)]
+    pub dir_cookie_scroll: [f32; 2],
+    #[serde(default)]
+    pub dir_cookie_rotation_deg: f32,
+    #[serde(default)]
+    pub dir_cookie_strength: f32,
+    #[serde(default)]
+    pub sim_time: f32,
 }
 
 impl Default for SceneLightingInput {
@@ -101,6 +115,13 @@ impl Default for SceneLightingInput {
             sun_normal_bias: 0.045,
             sun_contact_len: 0.45,
             sun_cascade_count: 2,
+            pcss_light_size: None,
+            dir_cookie_uri: String::new(),
+            dir_cookie_scale: [0.08, 0.08],
+            dir_cookie_scroll: [0.0, 0.0],
+            dir_cookie_rotation_deg: 0.0,
+            dir_cookie_strength: 1.0,
+            sim_time: 0.0,
         }
     }
 }

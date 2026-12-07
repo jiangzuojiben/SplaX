@@ -373,6 +373,7 @@ export type DynamicSplatPoint = {
     footprint: number?,
     outline_group_id: number?,
     ramp_id: number?,
+    mat_slot: number?,
 }
 
 export type SplatApi = {

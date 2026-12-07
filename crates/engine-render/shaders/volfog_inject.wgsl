@@ -37,6 +37,12 @@ struct LightingUniform {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
+    debug_flags: vec4<u32>,
+    debug_params: vec4<f32>,
+    pcss_params: vec4<f32>,
+    dir_cookie_right: vec4<f32>,
+    dir_cookie_up: vec4<f32>,
+    dir_cookie_offset: vec4<f32>,
 };
 
 struct VolFogUniform {
@@ -44,6 +50,7 @@ struct VolFogUniform {
     height_aniso: vec4<f32>,    // x = height_falloff, y = base_height, z = anisotropy, w = max_distance
     noise_time: vec4<f32>,      // x = noise_strength, y = ambient_intensity, z = time, w = near_plane
     dims_flags: vec4<u32>,      // x = 80, y = 45, z = 64, w = flags (bit0=on, bit1=ortho, bit2=vol_shadows, bit3=csm)
+    start_params: vec4<f32>,    // x = start_distance, y = start_fade_distance, zw = 0
 };
 
 // Group 0: Uniforms + 4/8 Storage Buffers
@@ -56,7 +63,7 @@ struct VolFogUniform {
 @group(0) @binding(6) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(7) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 
-// Group 1: 4/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
+// Group 1: 5/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
 @group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp_sampler: sampler_comparison;
 @group(1) @binding(2) var surfel_vol: texture_3d<f32>;
@@ -64,6 +71,18 @@ struct VolFogUniform {
 @group(1) @binding(4) var vol_shadow_m14_atlas: texture_2d<f32>;
 @group(1) @binding(5) var linear_sampler: sampler;
 @group(1) @binding(6) var out_scatter_3d: texture_storage_3d<rgba16float, write>;
+@group(1) @binding(7) var dir_cookie_tex: texture_2d<f32>;
+
+fn eval_dir_cookie_fog(world_pos: vec3<f32>) -> vec3<f32> {
+    if (light_u.pcss_params.w < 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let raw_u = dot(world_pos, light_u.dir_cookie_right.xyz) * light_u.dir_cookie_right.w + light_u.dir_cookie_offset.x;
+    let raw_v = dot(world_pos, light_u.dir_cookie_up.xyz) * light_u.dir_cookie_up.w + light_u.dir_cookie_offset.y;
+    let cuv = fract(vec2<f32>(raw_u, raw_v));
+    let tex_rgb = textureSampleLevel(dir_cookie_tex, linear_sampler, cuv, 0.0).rgb;
+    return mix(vec3<f32>(1.0), tex_rgb, clamp(light_u.dir_cookie_offset.z, 0.0, 1.0));
+}
 
 fn fog_slice_depth(slice_frac: f32, near_p: f32, max_d: f32, is_ortho: bool) -> f32 {
     if (is_ortho) {
@@ -190,9 +209,10 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let uv = (vec2<f32>(gid.xy) + vec2<f32>(0.5)) / vec2<f32>(fdims.xy);
     let slice_frac = (f32(gid.z) + 0.5) / f32(fdims.z);
     let near_p = max(fog_u.noise_time.w, 0.05);
-    let max_d = max(fog_u.height_aniso.w, near_p + 2.0);
+    let eff_near = max(near_p, fog_u.start_params.x);
+    let max_d = max(fog_u.height_aniso.w, eff_near + 0.5);
     let is_ortho = (fog_u.dims_flags.w & 2u) != 0u;
-    let lin_z = fog_slice_depth(slice_frac, near_p, max_d, is_ortho);
+    let lin_z = fog_slice_depth(slice_frac, eff_near, max_d, is_ortho);
 
     let wpos = fog_reconstruct_world(uv, lin_z);
     let base_density = max(fog_u.scatter_density.w, 0.0);
@@ -209,7 +229,12 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         let n = vol_fbm3(wpos * 0.35 + vec3<f32>(time * 0.14, -time * 0.04, time * 0.09), 2u);
         noise_mod = mix(1.0, 0.40 + 1.15 * n, noise_strength);
     }
-    let density = base_density * h_atten * noise_mod;
+    var fade_mod = 1.0;
+    let fade_dist = fog_u.start_params.y;
+    if (fade_dist > 1e-4) {
+        fade_mod = smoothstep(eff_near, eff_near + fade_dist, lin_z);
+    }
+    let density = base_density * h_atten * noise_mod * fade_mod;
     if (density <= 1e-5) {
         textureStore(out_scatter_3d, vec3<i32>(gid), vec4<f32>(0.0));
         return;
@@ -235,7 +260,8 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             let phase = vol_eval_hg(cos_t, aniso) * 4.0;
             let csm_vis = fog_sample_dir_csm_shadow(wpos, lin_z);
             let vol_vis = fog_sample_vol_shadow(0xFFFFu, wpos);
-            in_light = in_light + sun_l.color_intensity.rgb * (csm_vis * vol_vis * phase);
+            let cookie_tint = eval_dir_cookie_fog(wpos);
+            in_light = in_light + sun_l.color_intensity.rgb * cookie_tint * (csm_vis * vol_vis * phase);
         }
     }
 

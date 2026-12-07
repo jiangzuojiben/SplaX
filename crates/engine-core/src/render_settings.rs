@@ -914,6 +914,12 @@ pub struct VolumetricFogSettings {
     pub scattering_color: [f32; 3],
     /// Henyey-Greenstein anisotropy `g` in `[-0.85, 0.85]` (positive = god-rays toward light).
     pub anisotropy: f32,
+    /// Distance from camera (in meters) where volumetric fog begins (foregound before this stays crystal-clear).
+    #[serde(default)]
+    pub start_distance: f32,
+    /// Smooth fade-in band distance after `start_distance` (in meters; `0.0` = hard cut).
+    #[serde(default)]
+    pub start_fade_distance: f32,
     /// Maximum view distance covered by the Froxel Fog grid.
     pub max_distance: f32,
     /// 3D animated noise modulation strength `[0, 1]`.
@@ -931,6 +937,8 @@ impl Default for VolumetricFogSettings {
             base_height: 0.0,
             scattering_color: [0.76, 0.84, 0.96],
             anisotropy: 0.55,
+            start_distance: 0.0,
+            start_fade_distance: 0.0,
             max_distance: 48.0,
             noise_strength: 0.25,
             ambient_intensity: 0.45,
@@ -947,13 +955,16 @@ pub enum ShadowFilterMode {
     #[default]
     BayerDithered = 1,
     SmoothPcf = 2,
+    /// Percentage-Closer Soft Shadows (Blocker search -> Contact-hardening variable penumbra -> Rotated Poisson PCF).
+    Pcss = 3,
 }
 
 impl ShadowFilterMode {
-    pub const ALL: [ShadowFilterMode; 3] = [
+    pub const ALL: [ShadowFilterMode; 4] = [
         ShadowFilterMode::CrispPixelSnapped,
         ShadowFilterMode::BayerDithered,
         ShadowFilterMode::SmoothPcf,
+        ShadowFilterMode::Pcss,
     ];
 
     pub fn label(self) -> &'static str {
@@ -961,6 +972,7 @@ impl ShadowFilterMode {
             Self::CrispPixelSnapped => "Crisp Pixel-Snapped",
             Self::BayerDithered => "Bayer 4x4 Dithered",
             Self::SmoothPcf => "Smooth Static-Noise PCF",
+            Self::Pcss => "PCSS (Contact-Hardening)",
         }
     }
 }
@@ -996,6 +1008,22 @@ impl GiTier {
 }
 
 /// Real-time Shadows, Hybrid AO, and Multi-Tier GI settings (backwards-compatible via `#[serde(default)]`).
+fn default_pcss_light_size() -> f32 {
+    0.04
+}
+fn default_pcss_min_penumbra_texels() -> f32 {
+    1.0
+}
+fn default_pcss_max_penumbra_texels() -> f32 {
+    12.0
+}
+fn default_dir_cookie_scale() -> [f32; 2] {
+    [0.08, 0.08]
+}
+fn default_dir_cookie_strength() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct LightingSettings {
@@ -1009,6 +1037,22 @@ pub struct LightingSettings {
     pub contact_shadow_length: f32,
     pub voxel_soft_shadow_strength: f32,
     pub shadow_tint: [f32; 3],
+    #[serde(default = "default_pcss_light_size")]
+    pub pcss_light_size: f32,
+    #[serde(default = "default_pcss_min_penumbra_texels")]
+    pub pcss_min_penumbra_texels: f32,
+    #[serde(default = "default_pcss_max_penumbra_texels")]
+    pub pcss_max_penumbra_texels: f32,
+    #[serde(default)]
+    pub dir_cookie_uri: String,
+    #[serde(default = "default_dir_cookie_scale")]
+    pub dir_cookie_scale: [f32; 2],
+    #[serde(default)]
+    pub dir_cookie_scroll: [f32; 2],
+    #[serde(default)]
+    pub dir_cookie_rotation_deg: f32,
+    #[serde(default = "default_dir_cookie_strength")]
+    pub dir_cookie_strength: f32,
     pub ao_enabled: bool,
     pub gtao_radius: f32,
     pub gtao_intensity: f32,
@@ -1034,6 +1078,14 @@ impl Default for LightingSettings {
             contact_shadow_length: 0.45,
             voxel_soft_shadow_strength: 0.35,
             shadow_tint: [0.14, 0.17, 0.28],
+            pcss_light_size: default_pcss_light_size(),
+            pcss_min_penumbra_texels: default_pcss_min_penumbra_texels(),
+            pcss_max_penumbra_texels: default_pcss_max_penumbra_texels(),
+            dir_cookie_uri: String::new(),
+            dir_cookie_scale: default_dir_cookie_scale(),
+            dir_cookie_scroll: [0.0, 0.0],
+            dir_cookie_rotation_deg: 0.0,
+            dir_cookie_strength: default_dir_cookie_strength(),
             ao_enabled: true,
             gtao_radius: 0.65,
             gtao_intensity: 0.85,
@@ -1826,6 +1878,139 @@ impl ChromaticAberrationMode {
     }
 }
 
+/// Anti-aliasing and spatial/temporal upscaling mode.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum UpscalerMode {
+    /// Disabled: native 1.0x resolution, zero jitter, zero temporal pass.
+    #[default]
+    Off = 0,
+    /// Native-resolution Temporal Anti-Aliasing with Halton(2, 3) jitter and variance clipping.
+    Taa = 1,
+    /// AMD FidelityFX Super Resolution 1.0 spatial EASU + RCAS sharpening from `render_scale`.
+    Fsr1Spatial = 2,
+    /// FSR 2-style temporal accumulation + reactive mask + EASU/RCAS upscaling from `render_scale`.
+    Fsr2Temporal = 3,
+}
+
+impl UpscalerMode {
+    pub const ALL: [Self; 4] = [
+        Self::Off,
+        Self::Taa,
+        Self::Fsr1Spatial,
+        Self::Fsr2Temporal,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off (Native)",
+            Self::Taa => "TAA (Temporal AA)",
+            Self::Fsr1Spatial => "FSR 1.0 (Spatial)",
+            Self::Fsr2Temporal => "FSR 2 (Temporal Upscale)",
+        }
+    }
+}
+
+/// Depth of Field projection mode (`PhysicalLens` thin-lens telephoto/macro OR `TiltShift` miniature band).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum DofMode {
+    #[default]
+    Off = 0,
+    PhysicalLens = 1,
+    TiltShift = 2,
+}
+
+impl DofMode {
+    pub const ALL: [Self; 3] = [Self::Off, Self::PhysicalLens, Self::TiltShift];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::PhysicalLens => "Physical Lens (Telephoto)",
+            Self::TiltShift => "Tilt-Shift (Miniature)",
+        }
+    }
+}
+
+/// Where Depth of Field runs relative to pixel/painterly stylization.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum DofStage {
+    /// Optical HDR bokeh before auto-exposure, bloom, and stylization.
+    #[default]
+    PreStylizeHdr = 0,
+    /// Virtual-canvas DoF after stylization so crisp pixels themselves blur into soft bokeh.
+    PostStylizeVirtual = 1,
+}
+
+impl DofStage {
+    pub const ALL: [Self; 2] = [Self::PreStylizeHdr, Self::PostStylizeVirtual];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::PreStylizeHdr => "Pre-Stylize HDR (Optical)",
+            Self::PostStylizeVirtual => "Post-Stylize Virtual",
+        }
+    }
+}
+
+/// Depth of Field configuration supporting `PhysicalLens` (telephoto/macro) and `TiltShift`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct DepthOfFieldSettings {
+    pub mode: DofMode,
+    pub stage: DofStage,
+    /// Focal plane distance in meters (`PhysicalLens`).
+    pub focus_distance: f32,
+    /// Lens focal length in millimeters (`PhysicalLens`, e.g. `85.0` telephoto).
+    pub focal_length_mm: f32,
+    /// Lens f-stop aperture (`PhysicalLens`, e.g. `2.8`).
+    pub aperture_f_stop: f32,
+    /// Virtual camera sensor height in millimeters (`24.0` full-frame vertical).
+    pub sensor_height_mm: f32,
+    /// Maximum Circle of Confusion blur radius in pixels.
+    pub max_blur_radius_px: f32,
+    /// Aperture iris blade count (`0` = circular, `5..=9` = polygonal bokeh).
+    pub bokeh_blades: u32,
+    /// Extra energy weight multiplier on HDR specular highlights (`> 1.0`).
+    pub bokeh_highlight_boost: f32,
+    /// Normalized screen-space focus center `[u, v]` (`TiltShift`).
+    pub tilt_focus_center: [f32; 2],
+    /// Focus band orientation angle in degrees (`TiltShift`, `0` = horizontal band).
+    pub tilt_angle_deg: f32,
+    /// Sharp in-focus band width as fraction of screen height (`TiltShift`).
+    pub tilt_band_width: f32,
+    /// Smooth transition falloff width outside the focus band (`TiltShift`).
+    pub tilt_falloff: f32,
+    /// Maximum blur radius in pixels outside the tilt-shift band.
+    pub tilt_max_blur_px: f32,
+    /// Near-field CoC multiplier (`PhysicalLens`).
+    pub near_blur_scale: f32,
+    /// Far-field CoC multiplier (`PhysicalLens`).
+    pub far_blur_scale: f32,
+}
+
+impl Default for DepthOfFieldSettings {
+    fn default() -> Self {
+        Self {
+            mode: DofMode::Off,
+            stage: DofStage::PreStylizeHdr,
+            focus_distance: 8.0,
+            focal_length_mm: 85.0,
+            aperture_f_stop: 2.8,
+            sensor_height_mm: 24.0,
+            max_blur_radius_px: 16.0,
+            bokeh_blades: 6,
+            bokeh_highlight_boost: 1.5,
+            tilt_focus_center: [0.5, 0.5],
+            tilt_angle_deg: 0.0,
+            tilt_band_width: 0.18,
+            tilt_falloff: 0.22,
+            tilt_max_blur_px: 14.0,
+            near_blur_scale: 1.0,
+            far_blur_scale: 1.0,
+        }
+    }
+}
+
 /// HDR Post-Processing settings: EV100 Exposure, UE5-style FFT Convolution Bloom, Lens FX & 8-bit Dither.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1875,6 +2060,21 @@ pub struct PostProcessSettings {
     pub sharpen_strength: f32,
     pub film_grain: f32,
     pub dither_8bit: bool,
+
+    /// Anti-aliasing / upscaling mode (`Off` | `Taa` | `Fsr1Spatial` | `Fsr2Temporal`).
+    pub upscaler_mode: UpscalerMode,
+    /// Internal geometry/lighting render scale (`0.5..=1.0`) used when FSR 1.0 or FSR 2 is active.
+    pub render_scale: f32,
+    /// Steady-state history blend factor for TAA / FSR 2 (`0.05..=0.98`, typical `0.90`).
+    pub taa_blend_factor: f32,
+    /// YCoCg neighborhood variance clamp gamma (`0.5..=3.0`, typical `1.25`).
+    pub taa_variance_clamp_gamma: f32,
+    /// Reactive mask suppression weight for particles/high-motion/specular pixels (`0.0..=1.0`).
+    pub taa_reactive_weight: f32,
+    /// FidelityFX RCAS edge-aware sharpening strength (`0.0..=1.0`) applied after EASU / temporal resolve.
+    pub fsr_rcas_sharpness: f32,
+    /// Depth of Field (`PhysicalLens` telephoto/macro + `TiltShift` miniature band).
+    pub dof: DepthOfFieldSettings,
 }
 
 impl Default for PostProcessSettings {
@@ -1910,6 +2110,30 @@ impl Default for PostProcessSettings {
             sharpen_strength: 0.0,
             film_grain: 0.0,
             dither_8bit: true,
+            upscaler_mode: UpscalerMode::Off,
+            render_scale: 1.0,
+            taa_blend_factor: 0.90,
+            taa_variance_clamp_gamma: 1.25,
+            taa_reactive_weight: 0.50,
+            fsr_rcas_sharpness: 0.25,
+            dof: DepthOfFieldSettings::default(),
+        }
+    }
+}
+
+impl PostProcessSettings {
+    /// Returns the effective internal render scale in `[0.5, 1.0]`.
+    /// When `upscaler_mode` is `Off` or `Taa`, internal render scale is fixed at `1.0`.
+    pub fn effective_render_scale(&self) -> f32 {
+        match self.upscaler_mode {
+            UpscalerMode::Off | UpscalerMode::Taa => 1.0,
+            UpscalerMode::Fsr1Spatial | UpscalerMode::Fsr2Temporal => {
+                if self.render_scale.is_finite() {
+                    self.render_scale.clamp(0.5, 1.0)
+                } else {
+                    1.0
+                }
+            }
         }
     }
 }
@@ -1977,11 +2201,22 @@ impl LightingAtmospherePreset {
     }
 }
 
+fn default_sh_max_degree() -> u8 {
+    3
+}
+fn default_sh_strength() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
     pub splat_scale: f32,
+    #[serde(default = "default_sh_max_degree")]
+    pub sh_max_degree: u8,
+    #[serde(default = "default_sh_strength")]
+    pub sh_strength: f32,
     pub footprint_override: Option<FootprintShape>,
     pub footprint_softness: f32,
     pub bayer_alpha_dither: bool,
@@ -2028,6 +2263,8 @@ impl Default for RenderSettings {
             pixel_scale: 3,
             sort_mode: SortMode::GpuRadix,
             splat_scale: 1.0,
+            sh_max_degree: default_sh_max_degree(),
+            sh_strength: default_sh_strength(),
             footprint_override: None,
             footprint_softness: 0.04,
             bayer_alpha_dither: true,

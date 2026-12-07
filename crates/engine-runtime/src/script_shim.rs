@@ -203,6 +203,7 @@ mod null_backend {
         pub footprint: Option<u32>,
         pub outline_group_id: Option<u32>,
         pub ramp_id: Option<u32>,
+        pub mat_slot: Option<u16>,
     }
 
     #[derive(Clone, Debug)]

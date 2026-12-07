@@ -247,9 +247,11 @@ fn is_internal_outline_pixel(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(gbuf_albedo));
     let px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+    let sdims = vec2<i32>(textureDimensions(scene_hdr));
+    let spx = clamp(vec2<i32>(floor(in.uv * vec2<f32>(sdims))), vec2<i32>(0), sdims - vec2<i32>(1));
 
     let exp_mult = max(exposure_state[0].x, 1e-4);
-    let scene_sample = textureLoad(scene_hdr, px, 0);
+    let scene_sample = textureLoad(scene_hdr, spx, 0);
     let hdr_exposed = max(scene_sample.rgb * exp_mult, vec3<f32>(0.0));
     let alb_a = textureLoad(gbuf_albedo, px, 0);
     let is_fg = alb_a.a >= 0.08;

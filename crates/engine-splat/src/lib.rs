@@ -8,6 +8,6 @@ pub mod sprite_extrude;
 pub mod types;
 
 pub use components::{
-    MaterialComp, MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp, ShadingModel,
-    SplatSliceComp,
+    MaterialComp, MaterialPaletteComp, MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp,
+    ShadingModel, SplatSliceComp,
 };

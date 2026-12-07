@@ -1086,6 +1086,7 @@ export class LuauWebRuntime {
               footprint: p.footprint !== undefined ? Number(p.footprint) : undefined,
               outline_group_id: p.outline_group_id !== undefined ? Number(p.outline_group_id) : undefined,
               ramp_id: p.ramp_id !== undefined ? Number(p.ramp_id) : undefined,
+              mat_slot: p.mat_slot !== undefined ? Number(p.mat_slot) : undefined,
             });
           }
           commands.push({ op: "splat_update_range", entity: Number(eid), offset: Number(offset || 0), splats: arr });

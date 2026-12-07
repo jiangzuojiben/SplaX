@@ -2375,3 +2375,1155 @@ fn v03_m4_native_glyph_ascii_3dgs_stylization_and_custom_atlas() {
         "CustomAtlas charset must visibly sample DynamicTexturePool atlas (rmse={rmse_custom:.4})"
     );
 }
+
+#[test]
+fn v04_m1_volfog_start_distance_dir_cookie_and_pcss_soft_shadows() {
+    use engine_core::camera::ProjectionMode;
+    use engine_core::render_settings::{
+        ShadowFilterMode, StylizationPipelineMode, TonemapperKind,
+    };
+    use engine_ecs::components::Transform;
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping v04_m1 GPU test (no GPU adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Pillar".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "transform",
+            &Transform {
+                pos: [0.0, 1.0, 0.0],
+                ..Transform::default()
+            },
+        )
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Cylinder {
+                    radius: 0.45,
+                    half_height: 1.0,
+                },
+                op: CsgOp::Union,
+                res_override: Some(0.08),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [220, 220, 220],
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Ground".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "transform",
+            &Transform {
+                pos: [0.0, -0.15, 0.0],
+                ..Transform::default()
+            },
+        )
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [4.0, 0.15, 4.0],
+                },
+                op: CsgOp::Union,
+                res_override: Some(0.14),
+                ..ProceduralSdfComp::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [210, 210, 210],
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+
+    let mut host = EngineHost::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        192,
+        144,
+        None,
+    );
+    host.execute_command(
+        &gpu.device,
+        &gpu.queue,
+        CommandSource::Cli,
+        EngineCommand::LoadSceneDoc {
+            doc: SceneDoc::from_world(&world),
+            reframe: true,
+        },
+        None,
+    )
+    .unwrap();
+
+    host.state.camera.projection = ProjectionMode::Perspective;
+    host.state.camera.target = glam::Vec3::new(0.0, 0.6, 0.0);
+    host.state.camera.distance = 6.0;
+    host.state.camera.yaw = 0.65;
+    host.state.camera.pitch = 0.35;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
+    host.state.settings.color.tonemapper = TonemapperKind::AgX;
+    host.state.settings.sun_azimuth_deg = 42.0;
+    host.state.settings.sun_elevation_deg = 38.0;
+    host.state.settings.relight_strength = 1.6;
+    host.renderer.ensure_virtual_size(&gpu.device, 192, 144, 1);
+
+    let cam = host.effective_camera();
+
+    // 1. VolumetricFog.start_distance verification:
+    let mut s_no_fog = host.effective_render_settings();
+    s_no_fog.volumetric_fog.enabled = false;
+    host.sync_scene_lighting(&s_no_fog);
+    let (_, _, px_no_fog) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_no_fog,
+        0.0,
+        1,
+    );
+
+    let mut s_fog_near = s_no_fog.clone();
+    s_fog_near.volumetric_fog.enabled = true;
+    s_fog_near.volumetric_fog.density = 0.22;
+    s_fog_near.volumetric_fog.height_falloff = 0.05;
+    s_fog_near.volumetric_fog.scattering_color = [1.0, 0.72, 0.38];
+    s_fog_near.volumetric_fog.anisotropy = 0.65;
+    s_fog_near.volumetric_fog.max_distance = 36.0;
+    s_fog_near.volumetric_fog.start_distance = 0.0;
+    host.sync_scene_lighting(&s_fog_near);
+    let (_, _, px_fog_near) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_fog_near,
+        0.0,
+        1,
+    );
+    let rmse_fog_full = rgba8_rgb_rmse(&px_no_fog, &px_fog_near);
+    assert!(
+        rmse_fog_full > 0.02,
+        "Volumetric fog at start_distance=0 must visibly add scattering (rmse={rmse_fog_full:.4})"
+    );
+
+    // Push start_distance past the entire foreground & mid-ground -> background still has fog,
+    // while start_distance=7.0 keeps the pillar/front ground clear and differs noticeably from 0.0.
+    let mut s_fog_delayed = s_fog_near.clone();
+    s_fog_delayed.volumetric_fog.start_distance = 7.0;
+    s_fog_delayed.volumetric_fog.start_fade_distance = 2.0;
+    host.sync_scene_lighting(&s_fog_delayed);
+    let (_, _, px_fog_delayed) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_fog_delayed,
+        0.0,
+        1,
+    );
+    let rmse_start_diff = rgba8_rgb_rmse(&px_fog_near, &px_fog_delayed);
+    assert!(
+        rmse_start_diff > 0.015,
+        "VolumetricFog.start_distance=7 must clear foreground fog relative to start_distance=0 (rmse={rmse_start_diff:.4})"
+    );
+    let rmse_bg_still_foggy = rgba8_rgb_rmse(&px_no_fog, &px_fog_delayed);
+    assert!(
+        rmse_bg_still_foggy > 0.008,
+        "VolumetricFog.start_distance=7 must still render fog beyond 7m (rmse={rmse_bg_still_foggy:.4})"
+    );
+
+    // 2. Directional Light Cookie (modulates BOTH surface lighting AND volumetric fog):
+    let mut cookie_rgba = vec![0u8; 64 * 64 * 4];
+    for y in 0..64usize {
+        for x in 0..64usize {
+            let i = (y * 64 + x) * 4;
+            let stripe = ((x / 16) ^ (y / 16)) & 1 == 0;
+            if stripe {
+                cookie_rgba[i] = 255;
+                cookie_rgba[i + 1] = 240;
+                cookie_rgba[i + 2] = 200;
+            } else {
+                cookie_rgba[i] = 15;
+                cookie_rgba[i + 1] = 25;
+                cookie_rgba[i + 2] = 45;
+            }
+            cookie_rgba[i + 3] = 255;
+        }
+    }
+    host.renderer
+        .dynamic_textures_mut()
+        .upload_rgba8(&gpu.device, &gpu.queue, "cookie_checker", 64, 64, false, &cookie_rgba)
+        .unwrap();
+
+    // Switch to Pixel-mode HDR-to-pixel with no fog first to isolate surface cookie modulation
+    let mut s_surf_plain = host.effective_render_settings();
+    s_surf_plain.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+    s_surf_plain.pixel_scale = 1;
+    s_surf_plain.use_color_ramps = false;
+    s_surf_plain.dither_strength = 0.0;
+    s_surf_plain.outline_enabled = false;
+    s_surf_plain.volumetric_fog.enabled = false;
+    s_surf_plain.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+    host.sync_scene_lighting(&s_surf_plain);
+    let (_, _, px_surf_plain) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_surf_plain,
+        0.0,
+        1,
+    );
+
+    let mut s_surf_cookie = s_surf_plain.clone();
+    s_surf_cookie.lighting.dir_cookie_uri = "dyn://cookie_checker".to_string();
+    s_surf_cookie.lighting.dir_cookie_scale = [0.65, 0.65];
+    s_surf_cookie.lighting.dir_cookie_strength = 1.0;
+    host.sync_scene_lighting(&s_surf_cookie);
+    let (_, _, px_surf_cookie) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_surf_cookie,
+        0.0,
+        1,
+    );
+    let rmse_cookie_surf = rgba8_rgb_rmse(&px_surf_plain, &px_surf_cookie);
+    assert!(
+        rmse_cookie_surf > 0.03,
+        "Directional Light Cookie must visibly modulate surface lighting (rmse={rmse_cookie_surf:.4})"
+    );
+
+    // Also confirm Light Cookie modulates volumetric fog scattering!
+    let mut s_fog_plain = s_surf_plain.clone();
+    s_fog_plain.volumetric_fog.enabled = true;
+    s_fog_plain.volumetric_fog.density = 0.20;
+    s_fog_plain.volumetric_fog.anisotropy = 0.65;
+    s_fog_plain.volumetric_fog.ambient_intensity = 0.05;
+    host.sync_scene_lighting(&s_fog_plain);
+    let (_, _, px_fog_plain) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_fog_plain,
+        0.0,
+        1,
+    );
+    let mut s_fog_cookie = s_fog_plain.clone();
+    s_fog_cookie.lighting.dir_cookie_uri = "dyn://cookie_checker".to_string();
+    s_fog_cookie.lighting.dir_cookie_scale = [0.65, 0.65];
+    s_fog_cookie.lighting.dir_cookie_strength = 1.0;
+    host.sync_scene_lighting(&s_fog_cookie);
+    let (_, _, px_fog_cookie) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_fog_cookie,
+        0.0,
+        1,
+    );
+    let rmse_cookie_fog_total = rgba8_rgb_rmse(&px_fog_plain, &px_fog_cookie);
+    assert!(
+        rmse_cookie_fog_total > 0.025,
+        "Directional Light Cookie must modulate surface + volumetric fog (rmse={rmse_cookie_fog_total:.4})"
+    );
+
+    // 3. PCSS Contact-Hardening Soft Shadows verification:
+    let mut s_crisp = s_surf_plain.clone();
+    s_crisp.lighting.shadow_filter = ShadowFilterMode::CrispPixelSnapped;
+    s_crisp.lighting.shadow_resolution = 512;
+    host.sync_scene_lighting(&s_crisp);
+    let (_, _, px_crisp) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_crisp,
+        0.0,
+        1,
+    );
+
+    let mut s_pcss = s_crisp.clone();
+    s_pcss.lighting.shadow_filter = ShadowFilterMode::Pcss;
+    s_pcss.lighting.pcss_light_size = 0.08;
+    s_pcss.lighting.pcss_min_penumbra_texels = 1.0;
+    s_pcss.lighting.pcss_max_penumbra_texels = 14.0;
+    host.sync_scene_lighting(&s_pcss);
+    let (_, _, px_pcss) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_pcss,
+        0.0,
+        1,
+    );
+    let rmse_pcss = rgba8_rgb_rmse(&px_crisp, &px_pcss);
+    assert!(
+        rmse_pcss > 0.005,
+        "PCSS shadow filter must differ visibly from CrispPixelSnapped (rmse={rmse_pcss:.4})"
+    );
+    assert!(px_pcss.chunks_exact(4).any(|p| p[0] > 20 || p[1] > 20 || p[2] > 20));
+}
+
+#[test]
+fn v04_m2_per_splat_material_palette_and_sh1_3_view_dependent_eval() {
+    use engine_assets::codecs::CoordSystem;
+    use engine_assets::codecs::spz_codec::encode_spz_with_sh;
+    use engine_core::camera::ProjectionMode;
+    use engine_core::render_settings::StylizationPipelineMode;
+    use engine_ecs::components::{DynamicSplatComp, SplatAssetRefComp};
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::types::{FootprintShape, SplatShData};
+    use engine_splat::{MaterialPaletteComp, PixelMaterialComp};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping v04_m2 GPU test (no GPU adapter)");
+        return;
+    };
+    engine_scene::plugins::ensure_builtin_components_registered();
+
+    // 1. Per-Splat MaterialPaletteComp + Luau DynamicSplatPoint.mat_slot test
+    let tmp_dir = std::env::temp_dir().join("splax_v04_m2_test");
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    let script_dir = tmp_dir.join("scripts");
+    let assets_dir = tmp_dir.join("assets");
+    std::fs::create_dir_all(&script_dir).unwrap();
+    std::fs::create_dir_all(&assets_dir).unwrap();
+
+    let lua_path = script_dir.join("mat_palette_test.luau");
+    std::fs::write(
+        &lua_path,
+        r#"
+local M = {}
+function M.on_ready(ctx, self)
+    ctx.splat.update_range(ctx.owner, 0, {
+        { pos = { -0.7, 0.0, 0.0 }, scale = { 0.42, 0.42, 0.42 }, color = { 200, 200, 200 }, opacity = 1.0, mat_slot = 0 },
+        { pos = {  0.7, 0.0, 0.0 }, scale = { 0.42, 0.42, 0.42 }, color = { 200, 200, 200 }, opacity = 1.0, mat_slot = 1 },
+    })
+    ctx.splat.set_active_count(ctx.owner, 2)
+end
+return M
+"#,
+    )
+    .unwrap();
+
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "DynPalette".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "dynamic_splat",
+            &DynamicSplatComp {
+                capacity: 8,
+                enabled: true,
+                initial_uri: None,
+            },
+        )
+        .with_comp(
+            "material_palette",
+            &MaterialPaletteComp {
+                entries: vec![
+                    PixelMaterialComp {
+                        color: [240, 35, 35],
+                        tint_override: true,
+                        roughness: 0.85,
+                        ..PixelMaterialComp::default()
+                    },
+                    PixelMaterialComp {
+                        color: [35, 95, 245],
+                        tint_override: true,
+                        emissive_color: [0.15, 0.45, 2.2],
+                        emissive_intensity: 2.0,
+                        roughness: 0.25,
+                        ..PixelMaterialComp::default()
+                    },
+                ],
+            },
+        )
+        .with_comp(
+            "script",
+            &engine_ecs::components::ScriptComp {
+                script_path: "mat_palette_test".to_string(),
+                enabled: true,
+                params: Default::default(),
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = engine_vfs::ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        160,
+        120,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.projection = ProjectionMode::Perspective;
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.distance = 3.0;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.pipeline_mode = StylizationPipelineMode::PainterlyImpasto;
+    host.renderer.ensure_virtual_size(&gpu.device, 160, 120, 1);
+
+    host.enter_play();
+    host.pause_play();
+    host.step_sim(1, Some(1.0 / 60.0));
+    host.tick_frame(&gpu.device, &gpu.queue, 1.0 / 60.0, 160, 120);
+    host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+    let _ = host.run_sync_schedule(&gpu.device, &gpu.queue, None);
+    let cam = host.effective_camera();
+    let s_mat = host.effective_render_settings();
+    host.sync_scene_lighting(&s_mat);
+    let (_, _, px_mat) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &s_mat,
+        0.02,
+        1,
+    );
+    let red_dom = px_mat
+        .chunks_exact(4)
+        .filter(|p| p[0] > p[2].saturating_add(45) && p[0] > 110)
+        .count();
+    let blue_dom = px_mat
+        .chunks_exact(4)
+        .filter(|p| p[2] > p[0].saturating_add(45) && p[2] > 110)
+        .count();
+    assert!(
+        red_dom > 20 && blue_dom > 20,
+        "MaterialPaletteComp + mat_slot must render distinct red ({red_dom}) and blue ({blue_dom}) splats inside one DynamicSplatComp"
+    );
+
+    // 2. Sideband SH1-3 View-Dependent Evaluation test
+    let spz_splats = vec![engine_assets::codecs::splat_from_gaussian(
+        glam::Vec3::ZERO,
+        glam::Vec3::splat(0.55),
+        glam::Quat::IDENTITY,
+        [140, 140, 140],
+        0.99,
+        FootprintShape::SoftGaussian,
+        1,
+    )];
+    // SH degree 3 (15 coeffs * 3 = 45 bytes); strongly drive SH1 Z basis (coeff index 1):
+    // coeff[1] = (+0.95 red, -0.4 green, -0.95 blue) -> along +Z becomes warm red, along -Z cool blue!
+    let bps = SplatShData::bytes_per_splat(3);
+    let mut coeffs_u8 = vec![128u8; bps];
+    coeffs_u8[1 * 3] = SplatShData::quantize_coeff(0.95, 1.0);
+    coeffs_u8[1 * 3 + 1] = SplatShData::quantize_coeff(-0.35, 1.0);
+    coeffs_u8[1 * 3 + 2] = SplatShData::quantize_coeff(-0.95, 1.0);
+    let sh = SplatShData {
+        degree: 3,
+        scale: 1.0,
+        coeffs_u8,
+    };
+    let spz_bytes = encode_spz_with_sh(
+        &spz_splats,
+        Some(&sh),
+        3,
+        12,
+        CoordSystem::OpenCvYDown,
+        false,
+    )
+    .unwrap();
+    let spz_path = assets_dir.join("sh3_sphere.spz");
+    std::fs::write(&spz_path, &spz_bytes).unwrap();
+
+    let mut sh_world = GameWorld::new(SceneMeta::default());
+    sh_world.spawn_blueprint(
+        EntityBlueprint {
+            name: "Sh3Sphere".into(),
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                source_uri: Some("res://assets/sh3_sphere.spz".to_string()),
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                shading_model: engine_splat::ShadingModel::Unlit,
+                tint_override: false,
+                ..PixelMaterialComp::default()
+            },
+        ),
+    );
+
+    let sh_scene_path = tmp_dir.join("sh_scene.ron");
+    SceneDoc::from_world(&sh_world).save_ron(&sh_scene_path).unwrap();
+    let project_sh = engine_vfs::ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host_sh = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        128,
+        128,
+        project_sh,
+        Some(&sh_scene_path),
+    );
+    assert!(
+        host_sh.pool.sh_splat_count > 0,
+        "SH3 .spz asset must populate pool.sh_splat_count"
+    );
+
+    host_sh.state.settings.pixel_scale = 1;
+    host_sh.state.settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+    host_sh.state.settings.use_color_ramps = false;
+    host_sh.state.settings.dither_strength = 0.0;
+    host_sh.state.settings.outline_enabled = false;
+    host_sh.renderer.ensure_virtual_size(&gpu.device, 128, 128, 1);
+    host_sh.state.camera.target = glam::Vec3::ZERO;
+    host_sh.state.camera.distance = 2.5;
+    host_sh.state.camera.pitch = 0.0;
+
+    // View A (+Z side, looking toward -Z)
+    host_sh.state.camera.yaw = 0.0;
+    let cam_a = host_sh.effective_camera();
+    let mut s_sh = host_sh.effective_render_settings();
+    s_sh.sh_max_degree = 3;
+    s_sh.sh_strength = 1.0;
+    host_sh.sync_scene_lighting(&s_sh);
+    let (_, _, px_view_a) = host_sh.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host_sh.pool,
+        &host_sh.pool_splats_cpu,
+        &cam_a,
+        &s_sh,
+        0.0,
+        1,
+    );
+
+    // View B (-Z side, looking toward +Z)
+    host_sh.state.camera.yaw = std::f32::consts::PI;
+    let cam_b = host_sh.effective_camera();
+    let (_, _, px_view_b) = host_sh.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host_sh.pool,
+        &host_sh.pool_splats_cpu,
+        &cam_b,
+        &s_sh,
+        0.0,
+        1,
+    );
+    let rmse_sh_views = rgba8_rgb_rmse(&px_view_a, &px_view_b);
+    assert!(
+        rmse_sh_views > 0.04,
+        "SH1-3 evaluation must produce distinct view-dependent colors from opposite directions (rmse={rmse_sh_views:.4})"
+    );
+
+    // Confirm sh_max_degree = 0 disables SH view shift (matching neutral DC across both views!)
+    s_sh.sh_max_degree = 0;
+    let (_, _, px_sh0_a) = host_sh.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host_sh.pool,
+        &host_sh.pool_splats_cpu,
+        &cam_a,
+        &s_sh,
+        0.0,
+        1,
+    );
+    let (_, _, px_sh0_b) = host_sh.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host_sh.pool,
+        &host_sh.pool_splats_cpu,
+        &cam_b,
+        &s_sh,
+        0.0,
+        1,
+    );
+    let rmse_sh0 = rgba8_rgb_rmse(&px_sh0_a, &px_sh0_b);
+    assert!(
+        rmse_sh0 < 0.015,
+        "With sh_max_degree=0 opposite views should collapse to nearly identical SH0 DC color (rmse={rmse_sh0:.4})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}
+
+#[test]
+fn v04_m3_motion_vectors_taa_fsr1_and_fsr2_temporal_upscaling() {
+    use engine_core::camera::{OrbitCamera, ProjectionMode};
+    use engine_core::palette::builtin_palettes;
+    use engine_core::render_settings::{AnimMode, RenderSettings, UpscalerMode};
+    use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
+    use engine_render::pipeline::SplatRenderer;
+    use engine_splat::ShadingModel;
+    use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping v04_m3 GPU test (no GPU adapter)");
+        return;
+    };
+
+    // Build a textured multi-splat sphere at origin so jitter & upscaling show clear detail
+    let mut splats = Vec::new();
+    let grid_n = 7i32;
+    let r2_scale = 0.11_f32 * 0.11_f32;
+    let cov = [r2_scale, 0.0, 0.0, r2_scale, 0.0, r2_scale];
+    for iz in -grid_n..=grid_n {
+        for ix in -grid_n..=grid_n {
+            let x = ix as f32 * 0.22;
+            let z = iz as f32 * 0.22;
+            let r2 = x * x + z * z;
+            if r2 < 2.2 {
+                let y = (2.2 - r2).sqrt() * 0.55;
+                let checker = ((ix + iz) & 1) == 0;
+                let col = if checker { [245, 195, 70] } else { [45, 130, 235] };
+                let s = SplatGpu::new(
+                    glam::Vec3::new(x, y, z),
+                    1.0,
+                    cov,
+                    col,
+                    0,
+                    0,
+                    FootprintShape::HardDisc,
+                    0,
+                    glam::Vec3::new(x, y.max(0.2), z).normalize(),
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                );
+                splats.push(s);
+            }
+        }
+    }
+    let inst_ids = vec![0u32; splats.len()];
+    let base_inst = GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true);
+
+    let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+    let mat = MaterialGpu::from_params(
+        [255, 255, 255],
+        1.0,
+        0.0,
+        0.5,
+        0.5,
+        1.0,
+        [0.0; 3],
+        0.0,
+        ShadingModel::Unlit as u8,
+        0.0,
+        0.5,
+        [0; 3],
+        0.0,
+        FootprintShape::HardDisc,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+    );
+    pool.upload_materials(&gpu.device, &gpu.queue, &[mat]);
+    pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &[base_inst]);
+
+    let mut cam = OrbitCamera::new_isometric();
+    cam.projection = ProjectionMode::Perspective;
+    cam.target = glam::Vec3::new(0.0, 0.35, 0.0);
+    cam.distance = 4.2;
+    cam.yaw = 0.6;
+    cam.pitch = 0.45;
+    cam.fov_y_deg = 42.0;
+
+    let mut settings = RenderSettings::default();
+    settings.pixel_scale = 2; // Verifies Decision A3: TAA / FSR stay enabled even when pixel_scale > 1!
+    settings.use_color_ramps = false;
+    settings.dither_strength = 0.0;
+    settings.outline_enabled = true;
+    settings.background_srgb = [0.04, 0.06, 0.10];
+    settings.post.bloom_enabled = false;
+    settings.post.upscaler_mode = UpscalerMode::Off;
+    settings.post.render_scale = 1.0;
+
+    let palettes = builtin_palettes();
+    let mut renderer = SplatRenderer::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        320,
+        240,
+        settings.pixel_scale,
+        &palettes[0],
+        &settings,
+    );
+
+    let count_lit = |px: &[u8]| -> usize {
+        px.chunks_exact(4)
+            .filter(|c| c[0] > 40 || c[1] > 40 || c[2] > 40)
+            .count()
+    };
+
+    // 1. Baseline UpscalerMode::Off
+    let (w_off, h_off, px_off) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.0,
+        settings.pixel_scale,
+    );
+    assert_eq!((w_off, h_off), (320, 240));
+    let lit_off = count_lit(&px_off);
+    assert!(lit_off > 1500, "baseline render must contain sphere pixels (lit={lit_off})");
+
+    // 2. Native TAA across 4 stationary frames + 1 moving-instance frame (no black frames, smooth convergence)
+    settings.post.upscaler_mode = UpscalerMode::Taa;
+    settings.post.render_scale = 1.0;
+    settings.post.fsr_rcas_sharpness = 0.0;
+    let mut taa_frames = Vec::new();
+    for i in 0..4u32 {
+        let (_, _, px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &cam,
+            &settings,
+            i as f32 * (1.0 / 60.0),
+            settings.pixel_scale,
+        );
+        let lit = count_lit(&px);
+        assert!(lit > 1500, "TAA frame {i} must stay populated (lit={lit})");
+        taa_frames.push(px);
+    }
+    let taa_vs_off = rgba8_rgb_rmse(&taa_frames[3], &px_off);
+    assert!(
+        taa_vs_off < 0.22,
+        "Stationary TAA must match native frame closely (rmse={taa_vs_off:.4})"
+    );
+    let taa_delta_late = rgba8_rgb_rmse(&taa_frames[2], &taa_frames[3]);
+    assert!(
+        taa_delta_late < 0.08,
+        "TAA must remain stable on stationary frames (delta={taa_delta_late:.4})"
+    );
+
+    // Move instance on GPU -> motion vector reprojection should keep image coherent vs re-rendered baseline at new pose
+    let mut moved_inst = base_inst;
+    moved_inst.model[3][0] = 0.65;
+    pool.update_single_instance(&gpu.queue, 0, moved_inst);
+    let (_, _, px_taa_moved) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.10,
+        settings.pixel_scale,
+    );
+    let lit_moved = count_lit(&px_taa_moved);
+    assert!(lit_moved > 1500, "Moving TAA frame must stay populated (lit={lit_moved})");
+    // Compare against Off at the moved pose to confirm ghosting stays minimal
+    settings.post.upscaler_mode = UpscalerMode::Off;
+    let (_, _, px_off_moved) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.12,
+        settings.pixel_scale,
+    );
+    let moved_rmse = rgba8_rgb_rmse(&px_taa_moved, &px_off_moved);
+    assert!(
+        moved_rmse < 0.25,
+        "Moving instance TAA reprojection should track new pose without heavy ghosting (rmse={moved_rmse:.4})"
+    );
+
+    // Reset instance back to origin and clear temporal history
+    pool.update_single_instance(&gpu.queue, 0, base_inst);
+    renderer.reset_temporal_history();
+    let _ = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.14,
+        settings.pixel_scale,
+    );
+
+    // 3. FSR 1.0 Spatial (EASU + RCAS) at render_scale = 0.5 with pixel_scale = 2 (verifies Decision A3)
+    settings.post.upscaler_mode = UpscalerMode::Fsr1Spatial;
+    settings.post.render_scale = 0.5;
+    settings.post.fsr_rcas_sharpness = 0.0;
+    let (w_fsr1, h_fsr1, px_fsr1_nosharp) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.16,
+        settings.pixel_scale,
+    );
+    assert_eq!((w_fsr1, h_fsr1), (320, 240));
+    let lit_fsr1 = count_lit(&px_fsr1_nosharp);
+    assert!(lit_fsr1 > 1400, "FSR1 0.5x upscale must cover sphere (lit={lit_fsr1})");
+    let fsr1_vs_off = rgba8_rgb_rmse(&px_fsr1_nosharp, &px_off);
+    assert!(
+        fsr1_vs_off < 0.25,
+        "FSR1 0.5x spatial upscale must stay faithful to native frame (rmse={fsr1_vs_off:.4})"
+    );
+
+    settings.post.fsr_rcas_sharpness = 0.85;
+    let (_, _, px_fsr1_rcas) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.18,
+        settings.pixel_scale,
+    );
+    let rcas_delta = rgba8_rgb_rmse(&px_fsr1_nosharp, &px_fsr1_rcas);
+    assert!(
+        rcas_delta > 0.002,
+        "FSR RCAS sharpening must measurably modify edge detail (delta={rcas_delta:.4})"
+    );
+
+    // 4. FSR 2 Temporal Upscaling at render_scale = 0.5 + RCAS across 4 jittered frames
+    renderer.reset_temporal_history();
+    settings.post.upscaler_mode = UpscalerMode::Fsr2Temporal;
+    settings.post.render_scale = 0.5;
+    settings.post.fsr_rcas_sharpness = 0.35;
+    let mut px_fsr2_last = Vec::new();
+    for i in 0..4u32 {
+        let (w_f2, h_f2, px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &cam,
+            &settings,
+            0.20 + i as f32 * (1.0 / 60.0),
+            settings.pixel_scale,
+        );
+        assert_eq!((w_f2, h_f2), (320, 240));
+        let lit = count_lit(&px);
+        assert!(lit > 1400, "FSR2 frame {i} must stay populated (lit={lit})");
+        px_fsr2_last = px;
+    }
+    let fsr2_vs_off = rgba8_rgb_rmse(&px_fsr2_last, &px_off);
+    assert!(
+        fsr2_vs_off < 0.25,
+        "FSR2 0.5x temporal upscale must reconstruct full-res image cleanly (rmse={fsr2_vs_off:.4})"
+    );
+}
+
+#[test]
+fn v04_m4_dof_physical_telephoto_and_tilt_shift_both_stages() {
+    use engine_core::camera::{OrbitCamera, ProjectionMode};
+    use engine_core::palette::builtin_palettes;
+    use engine_core::render_settings::{AnimMode, DofMode, DofStage, RenderSettings};
+    use engine_gpu::splat_pool::{GpuInstance, GpuSplatPool};
+    use engine_render::pipeline::SplatRenderer;
+    use engine_splat::ShadingModel;
+    use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu};
+
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping v04_m4 GPU test (no GPU adapter)");
+        return;
+    };
+
+    // Build 3 high-contrast checkerboard planes at distinct depths along -Z from camera at (0, 0, 8):
+    // Near plane at z = +5.8 (d ≈ 2.2m, left x in [-1.05, -0.45])
+    // Focal plane at z = +2.0 (d ≈ 6.0m, center x in [-0.7, +0.7])
+    // Far plane at z = -6.0 (d ≈ 14.0m, right x in [+1.0, +2.6])
+    let mut splats = Vec::new();
+    let add_checker_patch =
+        |out: &mut Vec<SplatGpu>, x0: f32, x1: f32, y0: f32, y1: f32, z: f32, step: f32, r: f32| {
+            let cov = [r * r, 0.0, 0.0, r * r, 0.0, r * r];
+            let nx = ((x1 - x0) / step).round() as i32;
+            let ny = ((y1 - y0) / step).round() as i32;
+            for iy in 0..=ny {
+                for ix in 0..=nx {
+                    let x = x0 + ix as f32 * step;
+                    let y = y0 + iy as f32 * step;
+                    let c = if ((ix + iy) & 1) == 0 {
+                        [245, 245, 245]
+                    } else {
+                        [20, 45, 190]
+                    };
+                    out.push(SplatGpu::new(
+                        glam::Vec3::new(x, y, z),
+                        1.0,
+                        cov,
+                        c,
+                        0,
+                        0,
+                        FootprintShape::HardDisc,
+                        0,
+                        glam::Vec3::Z,
+                        AnimMode::Static,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
+                }
+            }
+        };
+
+    // Near checker wall (d = 2.2m) on left side of frame
+    add_checker_patch(&mut splats, -1.05, -0.35, -0.75, 0.75, 5.8, 0.09, 0.055);
+    // Focal checker wall (d = 6.0m) in center band
+    add_checker_patch(&mut splats, -0.65, 0.65, -0.8, 0.8, 2.0, 0.22, 0.12);
+    // Far checker wall (d = 14.0m) on right side & vertical extremes (for tilt-shift test)
+    add_checker_patch(&mut splats, 1.3, 4.4, -3.8, 3.8, -6.0, 0.48, 0.27);
+    // Also put high-contrast checkerboard strip near top/bottom around center for tilt-shift
+    add_checker_patch(&mut splats, -1.6, 1.6, 1.35, 2.6, 2.0, 0.22, 0.12);
+    add_checker_patch(&mut splats, -1.6, 1.6, -2.6, -1.35, 2.0, 0.22, 0.12);
+
+    let inst_ids = vec![0u32; splats.len()];
+    let base_inst = GpuInstance::from_transform(1, glam::Mat4::IDENTITY, true);
+    let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+    let mat = MaterialGpu::from_params(
+        [255, 255, 255],
+        1.0,
+        0.0,
+        0.5,
+        0.5,
+        1.0,
+        [0.0; 3],
+        0.0,
+        ShadingModel::Unlit as u8,
+        0.0,
+        0.5,
+        [0; 3],
+        0.0,
+        FootprintShape::HardDisc,
+        0,
+        0,
+        0,
+        false,
+        false,
+        false,
+    );
+    pool.upload_materials(&gpu.device, &gpu.queue, &[mat]);
+    pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &[base_inst]);
+
+    let mut cam = OrbitCamera::new_isometric();
+    cam.projection = ProjectionMode::Perspective;
+    cam.target = glam::Vec3::new(0.0, 0.0, 2.0);
+    cam.distance = 6.0;
+    cam.yaw = 0.0;
+    cam.pitch = 0.0;
+    cam.fov_y_deg = 45.0;
+
+    let mut settings = RenderSettings::default();
+    settings.pixel_scale = 1;
+    settings.use_color_ramps = false;
+    settings.dither_strength = 0.0;
+    settings.outline_enabled = false;
+    settings.background_srgb = [0.05, 0.05, 0.07];
+    settings.post.bloom_enabled = false;
+    settings.post.dof.mode = DofMode::Off;
+
+    let palettes = builtin_palettes();
+    let mut renderer = SplatRenderer::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        240,
+        180,
+        1,
+        &palettes[0],
+        &settings,
+    );
+
+    let region_grad = |px: &[u8], w: u32, h: u32, u0: f32, u1: f32, v0: f32, v1: f32| -> f32 {
+        let x0 = ((w as f32 * u0) as u32).clamp(1, w - 2);
+        let x1 = ((w as f32 * u1) as u32).clamp(x0 + 1, w - 1);
+        let y0 = ((h as f32 * v0) as u32).clamp(1, h - 2);
+        let y1 = ((h as f32 * v1) as u32).clamp(y0 + 1, h - 1);
+        let mut sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let idx = ((y * w + x) * 4) as usize;
+                let rgt = ((y * w + x + 1) * 4) as usize;
+                let dwn = (((y + 1) * w + x) * 4) as usize;
+                let gx = (px[rgt] as i32 - px[idx] as i32).abs()
+                    + (px[rgt + 1] as i32 - px[idx + 1] as i32).abs()
+                    + (px[rgt + 2] as i32 - px[idx + 2] as i32).abs();
+                let gy = (px[dwn] as i32 - px[idx] as i32).abs()
+                    + (px[dwn + 1] as i32 - px[idx + 1] as i32).abs()
+                    + (px[dwn + 2] as i32 - px[idx + 2] as i32).abs();
+                sum += (gx + gy) as f64;
+                cnt += 1;
+            }
+        }
+        (sum / (cnt.max(1) as f64 * 3.0 * 255.0)) as f32
+    };
+
+    let region_rmse = |a: &[u8], b: &[u8], w: u32, h: u32, u0: f32, u1: f32, v0: f32, v1: f32| -> f32 {
+        let x0 = (w as f32 * u0) as u32;
+        let x1 = ((w as f32 * u1) as u32).min(w);
+        let y0 = (h as f32 * v0) as u32;
+        let y1 = ((h as f32 * v1) as u32).min(h);
+        let mut sq = 0.0_f64;
+        let mut cnt = 0usize;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                for c in 0..3 {
+                    let d = (a[i + c] as f64 - b[i + c] as f64) / 255.0;
+                    sq += d * d;
+                }
+                cnt += 3;
+            }
+        }
+        (sq / cnt.max(1) as f64).sqrt() as f32
+    };
+
+    // 1. Baseline DofMode::Off
+    let (w, h, px_off) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.0,
+        1,
+    );
+    let grad_near_off = region_grad(&px_off, w, h, 0.04, 0.30, 0.28, 0.72);
+    let grad_far_off = region_grad(&px_off, w, h, 0.70, 0.96, 0.25, 0.75);
+    let grad_center_off = region_grad(&px_off, w, h, 0.42, 0.58, 0.40, 0.60);
+    assert!(grad_near_off > 0.05, "near checker must have crisp edges (grad={grad_near_off:.4})");
+    assert!(grad_far_off > 0.05, "far checker must have crisp edges (grad={grad_far_off:.4})");
+    assert!(grad_center_off > 0.05, "center checker must have crisp edges (grad={grad_center_off:.4})");
+
+    // 2. PhysicalLens Telephoto DoF on BOTH PreStylizeHdr & PostStylizeVirtual stages
+    settings.post.dof.mode = DofMode::PhysicalLens;
+    settings.post.dof.focus_distance = 6.0;
+    settings.post.dof.focal_length_mm = 135.0;
+    settings.post.dof.aperture_f_stop = 1.4;
+    settings.post.dof.max_blur_radius_px = 14.0;
+    settings.post.dof.bokeh_blades = 6;
+    settings.post.dof.bokeh_highlight_boost = 1.5;
+
+    for stage in [DofStage::PreStylizeHdr, DofStage::PostStylizeVirtual] {
+        settings.post.dof.stage = stage;
+        let (_, _, px_dof) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &cam,
+            &settings,
+            0.02,
+            1,
+        );
+        let grad_near = region_grad(&px_dof, w, h, 0.04, 0.30, 0.28, 0.72);
+        let grad_far = region_grad(&px_dof, w, h, 0.70, 0.96, 0.25, 0.75);
+        let rmse_center = region_rmse(&px_dof, &px_off, w, h, 0.42, 0.58, 0.40, 0.60);
+        let rmse_far = region_rmse(&px_dof, &px_off, w, h, 0.70, 0.96, 0.25, 0.75);
+        assert!(
+            grad_near < grad_near_off * 0.75,
+            "PhysicalLens ({stage:?}) must blur near field (off={grad_near_off:.4}, dof={grad_near:.4})"
+        );
+        assert!(
+            grad_far < grad_far_off * 0.75,
+            "PhysicalLens ({stage:?}) must blur far field (off={grad_far_off:.4}, dof={grad_far:.4})"
+        );
+        assert!(
+            rmse_center < rmse_far * 0.65,
+            "PhysicalLens ({stage:?}) focal center must stay sharper than far field (rmse_center={rmse_center:.4}, rmse_far={rmse_far:.4})"
+        );
+    }
+
+    // 3. Tilt-Shift miniature band (center horizontal band sharp, top & bottom strips blurred)
+    settings.post.dof.mode = DofMode::TiltShift;
+    settings.post.dof.stage = DofStage::PostStylizeVirtual;
+    settings.post.dof.tilt_focus_center = [0.5, 0.5];
+    settings.post.dof.tilt_angle_deg = 0.0;
+    settings.post.dof.tilt_band_width = 0.24;
+    settings.post.dof.tilt_falloff = 0.14;
+    settings.post.dof.tilt_max_blur_px = 12.0;
+
+    let grad_top_off = region_grad(&px_off, w, h, 0.25, 0.75, 0.04, 0.22);
+    let (_, _, px_tilt) = renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &pool,
+        &splats,
+        &cam,
+        &settings,
+        0.04,
+        1,
+    );
+    let grad_top_tilt = region_grad(&px_tilt, w, h, 0.25, 0.75, 0.04, 0.22);
+    let rmse_center_tilt = region_rmse(&px_tilt, &px_off, w, h, 0.35, 0.65, 0.42, 0.58);
+    let rmse_top_tilt = region_rmse(&px_tilt, &px_off, w, h, 0.25, 0.75, 0.04, 0.22);
+    assert!(
+        grad_top_tilt < grad_top_off * 0.75,
+        "TiltShift must blur top strip outside focus band (off={grad_top_off:.4}, tilt={grad_top_tilt:.4})"
+    );
+    assert!(
+        rmse_center_tilt < 0.02 && rmse_top_tilt > rmse_center_tilt * 3.0,
+        "TiltShift center band must stay crisp while outer strip blurs (center_rmse={rmse_center_tilt:.4}, top_rmse={rmse_top_tilt:.4})"
+    );
+}

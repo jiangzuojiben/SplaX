@@ -53,6 +53,10 @@ struct LightingUniform {
     sky_ground: vec4<f32>,
     debug_flags: vec4<u32>,  // x=show_flags, y=override_flags, z=compare_mode, w=quad_preset
     debug_params: vec4<f32>, // x=split_x, y=override_rough, z=override_metal, w=ev_bias
+    pcss_params: vec4<f32>,  // x=light_size, y=min_penumbra_tx, z=max_penumbra_tx, w=cookie_enabled
+    dir_cookie_right: vec4<f32>,  // xyz=right basis, w=scale_x
+    dir_cookie_up: vec4<f32>,     // xyz=up basis, w=scale_y
+    dir_cookie_offset: vec4<f32>, // xy=scroll_uv, z=strength, w=0
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -64,7 +68,7 @@ struct LightingUniform {
 @group(0) @binding(5) var<storage, read> shadow_slots: array<ShadowSlotGpu>;
 @group(0) @binding(6) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(7) var<storage, read> cluster_indices: array<u32>;
-// 9/16 sampled textures
+// 10/16 sampled textures (Group 1 adds 2 -> 12 total)
 @group(0) @binding(8) var gbuf_albedo: texture_2d<f32>;
 @group(0) @binding(9) var gbuf_normal: texture_2d<f32>;
 @group(0) @binding(10) var gbuf_depth: texture_2d<f32>;
@@ -76,6 +80,18 @@ struct LightingUniform {
 @group(0) @binding(16) var surfel_vol: texture_3d<f32>;
 @group(0) @binding(17) var linear_sampler: sampler;
 @group(0) @binding(18) var blue_noise: texture_2d<f32>;
+@group(0) @binding(19) var dir_cookie_tex: texture_2d<f32>;
+
+fn eval_dir_cookie(world_pos: vec3<f32>) -> vec3<f32> {
+    if (light_u.pcss_params.w < 0.5) {
+        return vec3<f32>(1.0);
+    }
+    let raw_u = dot(world_pos, light_u.dir_cookie_right.xyz) * light_u.dir_cookie_right.w + light_u.dir_cookie_offset.x;
+    let raw_v = dot(world_pos, light_u.dir_cookie_up.xyz) * light_u.dir_cookie_up.w + light_u.dir_cookie_offset.y;
+    let cuv = fract(vec2<f32>(raw_u, raw_v));
+    let tex_rgb = textureSampleLevel(dir_cookie_tex, linear_sampler, cuv, 0.0).rgb;
+    return mix(vec3<f32>(1.0), tex_rgb, clamp(light_u.dir_cookie_offset.z, 0.0, 1.0));
+}
 
 // Group 1: Phase 3 Smolder 4-Moment MBOIT Volumetric Shadow Maps (Volume -> Scene!)
 @group(1) @binding(0) var<uniform> vol_u: VolumePassUniform;
@@ -203,6 +219,25 @@ const DISC_8 = array<vec2<f32>, 8>(
     vec2<f32>(-0.9800,  0.0000)
 );
 
+const POISSON_16 = array<vec2<f32>, 16>(
+    vec2<f32>(-0.94201624, -0.39906216),
+    vec2<f32>( 0.94558609, -0.76890725),
+    vec2<f32>(-0.09418410, -0.92938870),
+    vec2<f32>( 0.34495938,  0.29387760),
+    vec2<f32>(-0.91588581,  0.45771432),
+    vec2<f32>(-0.81544232, -0.87912464),
+    vec2<f32>(-0.38277543,  0.27676845),
+    vec2<f32>( 0.97484398,  0.75648379),
+    vec2<f32>( 0.44323325, -0.97511554),
+    vec2<f32>( 0.53742981, -0.47373420),
+    vec2<f32>(-0.26496911, -0.41893023),
+    vec2<f32>( 0.79197514,  0.19090188),
+    vec2<f32>(-0.24188840,  0.99706507),
+    vec2<f32>(-0.81409955,  0.91437590),
+    vec2<f32>( 0.19984126,  0.78641367),
+    vec2<f32>( 0.14383161, -0.14100790)
+);
+
 fn sample_dir_cascade(
     cascade_idx: u32,
     world_pos: vec3<f32>,
@@ -232,7 +267,7 @@ fn sample_dir_cascade(
     let depth_bias = light_u.shadow_params.x * (1.0 + 2.0 * slope_scale);
     let cmp_z = clamp(ndc.z - depth_bias, 0.0, 1.0);
 
-    // filter_mode: 0 = CrispPixelSnapped, 1 = BayerDithered, 2 = SmoothPcf
+    // filter_mode: 0 = CrispPixelSnapped, 1 = BayerDithered, 2 = SmoothPcf, 3 = Pcss
     if (filter_mode == 0u) {
         let tx = clamp(
             vec2<i32>(floor(atlas_uv * atlas_dims)),
@@ -248,12 +283,48 @@ fn sample_dir_cascade(
     let u_min = x_base + inv_dims.x;
     let u_max = x_base + 0.5 - inv_dims.x;
 
-    // 4-tap / 8-tap static blue-noise rotated PCF
+    // Static blue-noise per-pixel rotation matrix
     let bn = textureLoad(blue_noise, px & vec2<i32>(63), 0).r;
     let ang = bn * 6.2831853;
     let ca = cos(ang);
     let sa = sin(ang);
     let rot = mat2x2<f32>(vec2<f32>(ca, sa), vec2<f32>(-sa, ca));
+
+    if (filter_mode == 3u) {
+        // PCSS: 12-tap Blocker Search -> Contact-Hardening Penumbra -> 16-tap Rotated Poisson PCF
+        let tx_min = vec2<i32>(i32(select(0.0, half_w, cascade_idx > 0u)), 0);
+        let tx_max = vec2<i32>(i32(select(half_w - 1.0, atlas_dims.x - 1.0, cascade_idx > 0u)), i32(atlas_dims.y - 1.0));
+        let light_size = clamp(light_u.pcss_params.x, 0.001, 1.0);
+        let search_texels = clamp(light_size * 0.25 * half_w, 2.0, 28.0);
+        var blocker_sum = 0.0;
+        var blocker_count = 0u;
+        for (var i = 0; i < 12; i = i + 1) {
+            let off = (rot * POISSON_16[i]) * search_texels * inv_dims;
+            let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
+            let stx = clamp(vec2<i32>(floor(suv * atlas_dims)), tx_min, tx_max);
+            let d = textureLoad(dir_shadow_map, stx, 0);
+            if (d < cmp_z) {
+                blocker_sum = blocker_sum + d;
+                blocker_count = blocker_count + 1u;
+            }
+        }
+        if (blocker_count == 0u) {
+            return vec2<f32>(1.0, 1.0);
+        }
+        let avg_blocker = blocker_sum / f32(blocker_count);
+        let blocker_dz = max(cmp_z - avg_blocker, 0.0);
+        let min_tx = max(light_u.pcss_params.y, 0.25);
+        let max_tx = max(light_u.pcss_params.z, min_tx);
+        let penumbra_tx = clamp(blocker_dz * 28.0 * light_size * half_w, min_tx, max_tx);
+        var sum_pcss = 0.0;
+        for (var i = 0; i < 16; i = i + 1) {
+            let off = (rot * POISSON_16[i]) * penumbra_tx * inv_dims;
+            let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
+            sum_pcss = sum_pcss + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z);
+        }
+        return vec2<f32>(sum_pcss / 16.0, 1.0);
+    }
+
     let spread = select(1.45, 1.95, filter_mode == 2u);
 
     var sum = 0.0;
@@ -559,7 +630,8 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let sun_vol_vis = sample_vol_shadow_for_light(0xFFFFu, world_pos);
     let sun_vis = eval_dir_shadow(world_pos, n, sun_dir, depth, px, dims) * sun_vol_vis;
     let sun_bxdf = eval_ue5_direct_bxdf_area(surf, n, v, sun_dir, sun_dir, 0.0);
-    let sun_radiance = style.sun_color.rgb * (PI * (0.95 - ambient * 0.20));
+    let sun_cookie = eval_dir_cookie(world_pos);
+    let sun_radiance = style.sun_color.rgb * sun_cookie * (PI * (0.95 - ambient * 0.20));
     var direct_diff = vec3<f32>(0.0);
     var direct_spec = vec3<f32>(0.0);
     var direct_trans = vec3<f32>(0.0);

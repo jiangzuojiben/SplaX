@@ -7,6 +7,7 @@ struct VolFogUniform {
     height_aniso: vec4<f32>,
     noise_time: vec4<f32>,
     dims_flags: vec4<u32>,
+    start_params: vec4<f32>, // x = start_distance, y = start_fade_distance
 };
 
 @group(0) @binding(0) var<uniform> fog_u: VolFogUniform;
@@ -28,7 +29,8 @@ fn cs_volfog_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 
     let near_p = max(fog_u.noise_time.w, 0.05);
-    let max_d = max(fog_u.height_aniso.w, near_p + 2.0);
+    let eff_near = max(near_p, fog_u.start_params.x);
+    let max_d = max(fog_u.height_aniso.w, eff_near + 0.5);
     let is_ortho = (fog_u.dims_flags.w & 2u) != 0u;
     let inv_d = 1.0 / f32(fdims.z);
 
@@ -36,8 +38,8 @@ fn cs_volfog_integrate(@builtin(global_invocation_id) gid: vec3<u32>) {
     var accum_trans = 1.0;
 
     for (var z = 0u; z < fdims.z; z = z + 1u) {
-        let z0 = fog_slice_depth(f32(z) * inv_d, near_p, max_d, is_ortho);
-        let z1 = fog_slice_depth(f32(z + 1u) * inv_d, near_p, max_d, is_ortho);
+        let z0 = fog_slice_depth(f32(z) * inv_d, eff_near, max_d, is_ortho);
+        let z1 = fog_slice_depth(f32(z + 1u) * inv_d, eff_near, max_d, is_ortho);
         let dz = max(z1 - z0, 1e-4);
 
         let voxel = textureLoad(in_scatter_3d, vec3<i32>(i32(gid.x), i32(gid.y), i32(z)), 0);

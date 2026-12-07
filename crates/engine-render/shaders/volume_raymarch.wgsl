@@ -40,6 +40,12 @@ struct LightingUniform {
     sky_zenith: vec4<f32>,
     sky_horizon: vec4<f32>,
     sky_ground: vec4<f32>,
+    debug_flags: vec4<u32>,
+    debug_params: vec4<f32>,
+    pcss_params: vec4<f32>,
+    dir_cookie_right: vec4<f32>,
+    dir_cookie_up: vec4<f32>,
+    dir_cookie_offset: vec4<f32>,
 };
 
 // Group 0: Uniforms + 7/8 Storage Buffers (strictly <= wgpu Limits::default()!)
@@ -724,17 +730,20 @@ fn cs_volume_raymarch(
     var fog_scatter = vec3<f32>(0.0);
     var fog_trans = 1.0;
     if (fog_enabled && in_bounds) {
-        let fog_max_d = max(vol_u.params_b.y, 4.0);
         let near_p = max(cam.params.y, 0.05);
-        var slice_w: f32;
-        if (cam.params.x > 0.5) {
-            slice_w = clamp((pix_lin_depth - near_p) / max(fog_max_d - near_p, 1.0), 0.0, 1.0);
-        } else {
-            slice_w = clamp(log(max(pix_lin_depth, near_p) / near_p) / log(fog_max_d / near_p), 0.0, 1.0);
+        let eff_near = max(near_p, vol_u.start_params.x);
+        if (pix_lin_depth > eff_near) {
+            let fog_max_d = max(vol_u.params_b.y, eff_near + 0.5);
+            var slice_w: f32;
+            if (cam.params.x > 0.5) {
+                slice_w = clamp((pix_lin_depth - eff_near) / max(fog_max_d - eff_near, 0.5), 0.0, 1.0);
+            } else {
+                slice_w = clamp(log(max(pix_lin_depth, eff_near) / eff_near) / log(fog_max_d / eff_near), 0.0, 1.0);
+            }
+            let fog_sample = textureSampleLevel(volfog_integrated_3d, linear_sampler, vec3<f32>(uv, slice_w), 0.0);
+            fog_scatter = fog_sample.rgb;
+            fog_trans = clamp(fog_sample.a, 0.0, 1.0);
         }
-        let fog_sample = textureSampleLevel(volfog_integrated_3d, linear_sampler, vec3<f32>(uv, slice_w), 0.0);
-        fog_scatter = fog_sample.rgb;
-        fog_trans = clamp(fog_sample.a, 0.0, 1.0);
     }
 
     if (in_bounds) {

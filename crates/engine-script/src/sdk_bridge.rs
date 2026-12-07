@@ -3375,6 +3375,10 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                 let footprint = item.get::<u32>("footprint").ok();
                 let outline_group_id = item.get::<u32>("outline_group_id").ok();
                 let ramp_id = item.get::<u32>("ramp_id").ok();
+                let mat_slot = item
+                    .get::<u32>("mat_slot")
+                    .ok()
+                    .map(|n| n.min(2047) as u16);
                 splats.push(DynamicSplatPointDto {
                     pos,
                     scale,
@@ -3385,6 +3389,7 @@ fn attach_render_ext_sdk(lua: &Lua, ctx: &Table) -> LuaResult<()> {
                     footprint,
                     outline_group_id,
                     ramp_id,
+                    mat_slot,
                 });
                 if splats.len() >= 16_384 {
                     break;

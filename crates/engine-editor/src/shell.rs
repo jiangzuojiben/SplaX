@@ -58,10 +58,9 @@ use engine_command::command::{
 };
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::{
-    BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, DEFAULT_BLOOM_KERNEL_ASSET, ExposureMode,
-    FootprintShape, GiTier, GlyphCharsetMode, GlyphColorMode, ShadowFilterMode,
-    StylizationPipelineMode, TonemapperKind,
-    WorkingColorSpace,
+    BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, DEFAULT_BLOOM_KERNEL_ASSET, DofMode, DofStage,
+    ExposureMode, FootprintShape, GiTier, GlyphCharsetMode, GlyphColorMode, ShadowFilterMode,
+    StylizationPipelineMode, TonemapperKind, UpscalerMode, WorkingColorSpace,
 };
 use engine_ecs::components::{
     DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind, Transform,
@@ -2724,6 +2723,35 @@ transform: Transform {
                                 Some("style:splat_scale".into()),
                             ));
                         }
+                        let mut sh_deg = s.sh_max_degree as i32;
+                        if ui
+                            .add(egui::Slider::new(&mut sh_deg, 0..=3).text("SH Max Degree"))
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        sh_max_degree: Some(sh_deg.clamp(0, 3) as u8),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:sh_degree".into()),
+                            ));
+                        }
+                        if ui
+                            .add(egui::Slider::new(&mut s.sh_strength, 0.0..=2.0).text("SH View Strength"))
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        sh_strength: Some(s.sh_strength),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:sh_strength".into()),
+                            ));
+                        }
 
                         let fp_label = s
                             .footprint_override
@@ -3257,6 +3285,62 @@ transform: Transform {
                                         .changed();
                                 }
                             });
+                        if l.shadow_filter == ShadowFilterMode::Pcss {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut l.pcss_light_size, 0.05..=8.0)
+                                        .text("PCSS Light Size"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut l.pcss_min_penumbra_texels, 0.25..=6.0)
+                                        .text("PCSS Min Penumbra"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut l.pcss_max_penumbra_texels, 1.0..=32.0)
+                                        .text("PCSS Max Penumbra"),
+                                )
+                                .changed();
+                        }
+                        ui.separator();
+                        ui.strong("Directional Light Cookie (Gobo)");
+                        ui.horizontal(|ui| {
+                            ui.label("URI:");
+                            changed |= ui.text_edit_singleline(&mut l.dir_cookie_uri).changed();
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut l.dir_cookie_strength, 0.0..=1.0)
+                                    .text("Cookie Strength"),
+                            )
+                            .changed();
+                        ui.horizontal(|ui| {
+                            ui.label("Scale XY:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.dir_cookie_scale[0]).speed(0.05).range(0.01..=64.0))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.dir_cookie_scale[1]).speed(0.05).range(0.01..=64.0))
+                                .changed();
+                        });
+                        ui.horizontal(|ui| {
+                            ui.label("Scroll XY:");
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.dir_cookie_scroll[0]).speed(0.02))
+                                .changed();
+                            changed |= ui
+                                .add(egui::DragValue::new(&mut l.dir_cookie_scroll[1]).speed(0.02))
+                                .changed();
+                        });
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut l.dir_cookie_rotation_deg, -180.0..=180.0)
+                                    .text("Cookie Rot °"),
+                            )
+                            .changed();
                         changed |= ui
                             .checkbox(&mut l.contact_shadows, "Screen-Space Contact Shadows")
                             .changed();
@@ -3599,6 +3683,169 @@ transform: Transform {
                             .add(egui::Slider::new(&mut p.film_grain, 0.0..=0.3).text("Film Grain"))
                             .changed();
                         changed |= ui.checkbox(&mut p.dither_8bit, "8-bit Triangular Dither").changed();
+                        ui.separator();
+                        ui.strong("AA & Upscaling (TAA / FSR 1.0 / FSR 2)");
+                        egui::ComboBox::from_id_salt("post_upscaler_mode")
+                            .selected_text(p.upscaler_mode.label())
+                            .show_ui(ui, |ui| {
+                                for um in UpscalerMode::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut p.upscaler_mode, um, um.label())
+                                        .changed();
+                                }
+                            });
+                        if matches!(
+                            p.upscaler_mode,
+                            UpscalerMode::Fsr1Spatial | UpscalerMode::Fsr2Temporal
+                        ) {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.render_scale, 0.5..=1.0)
+                                        .text("Render Scale"),
+                                )
+                                .changed();
+                        }
+                        if matches!(
+                            p.upscaler_mode,
+                            UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
+                        ) {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.taa_blend_factor, 0.05..=0.98)
+                                        .text("TAA History Blend"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.taa_variance_clamp_gamma, 0.5..=3.0)
+                                        .text("TAA Variance Gamma"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.taa_reactive_weight, 0.0..=1.0)
+                                        .text("TAA Reactive Weight"),
+                                )
+                                .changed();
+                        }
+                        if p.upscaler_mode != UpscalerMode::Off {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.fsr_rcas_sharpness, 0.0..=1.0)
+                                        .text("FSR RCAS Sharpness"),
+                                )
+                                .changed();
+                        }
+
+                        ui.separator();
+                        ui.strong("Depth of Field (Telephoto / Tilt-Shift)");
+                        egui::ComboBox::from_id_salt("post_dof_mode")
+                            .selected_text(p.dof.mode.label())
+                            .show_ui(ui, |ui| {
+                                for dm in DofMode::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut p.dof.mode, dm, dm.label())
+                                        .changed();
+                                }
+                            });
+                        if p.dof.mode != DofMode::Off {
+                            egui::ComboBox::from_id_salt("post_dof_stage")
+                                .selected_text(p.dof.stage.label())
+                                .show_ui(ui, |ui| {
+                                    for ds in DofStage::ALL {
+                                        changed |= ui
+                                            .selectable_value(&mut p.dof.stage, ds, ds.label())
+                                            .changed();
+                                    }
+                                });
+                            if p.dof.mode == DofMode::PhysicalLens {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.focus_distance, 0.25..=100.0)
+                                            .logarithmic(true)
+                                            .text("Focus Dist (m)"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.focal_length_mm, 12.0..=300.0)
+                                            .text("Focal Len (mm)"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.aperture_f_stop, 0.95..=22.0)
+                                            .text("Aperture f/"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.near_blur_scale, 0.0..=3.0)
+                                            .text("Near Scale"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.far_blur_scale, 0.0..=3.0)
+                                            .text("Far Scale"),
+                                    )
+                                    .changed();
+                            } else if p.dof.mode == DofMode::TiltShift {
+                                ui.horizontal(|ui| {
+                                    ui.label("Center UV:");
+                                    changed |= ui
+                                        .add(egui::Slider::new(&mut p.dof.tilt_focus_center[0], 0.0..=1.0))
+                                        .changed();
+                                    changed |= ui
+                                        .add(egui::Slider::new(&mut p.dof.tilt_focus_center[1], 0.0..=1.0))
+                                        .changed();
+                                });
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.tilt_angle_deg, -90.0..=90.0)
+                                            .text("Tilt Angle °"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.tilt_band_width, 0.02..=0.8)
+                                            .text("Band Width"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.tilt_falloff, 0.02..=0.8)
+                                            .text("Band Falloff"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.dof.tilt_max_blur_px, 1.0..=32.0)
+                                            .text("Tilt Max Blur px"),
+                                    )
+                                    .changed();
+                            }
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.dof.max_blur_radius_px, 2.0..=36.0)
+                                        .text("Max Bokeh px"),
+                                )
+                                .changed();
+                            let mut blades_i = p.dof.bokeh_blades as i32;
+                            if ui
+                                .add(egui::Slider::new(&mut blades_i, 0..=12).text("Iris Blades (0=Disk)"))
+                                .changed()
+                            {
+                                p.dof.bokeh_blades = if blades_i >= 5 { blades_i as u32 } else { 0 };
+                                changed = true;
+                            }
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.dof.bokeh_highlight_boost, 0.0..=6.0)
+                                        .text("Highlight Boost"),
+                                )
+                                .changed();
+                        }
                         if changed {
                             self.out.commands.push((
                                 EngineCommand::SetRenderSettings {
@@ -3681,6 +3928,12 @@ transform: Transform {
                                 .changed();
                             f_changed |= ui
                                 .add(egui::Slider::new(&mut f.max_distance, 8.0..=120.0).text("Max Distance"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.start_distance, 0.0..=60.0).text("Start Distance"))
+                                .changed();
+                            f_changed |= ui
+                                .add(egui::Slider::new(&mut f.start_fade_distance, 0.0..=20.0).text("Start Fade"))
                                 .changed();
                             f_changed |= ui
                                 .add(egui::Slider::new(&mut f.noise_strength, 0.0..=1.0).text("3D Wisp Noise"))

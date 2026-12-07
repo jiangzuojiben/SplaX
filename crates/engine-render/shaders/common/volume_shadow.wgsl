@@ -6,6 +6,7 @@ struct VolumePassUniform {
     params_b: vec4<f32>, // x = gi_intensity, y = fog_max_distance, z = fog_anisotropy, w = fog_ambient_intensity
     counts: vec4<u32>,   // x = volume_count, y = max_steps, z = flags, w = debug_view
     dims: vec4<u32>,     // x = virtual_w, y = virtual_h, z = tiles_x, w = tiles_y
+    start_params: vec4<f32>, // x = fog_start_distance, y = fog_start_fade_distance, zw = 0
 };
 
 struct VolShadowSlotGpu {

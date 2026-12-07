@@ -376,3 +376,11 @@ impl MaterialComp {
 
 #[derive(Copy, Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct SplatSliceComp(pub SplatSliceHandle);
+
+/// Per-entity PBR material palette allowing individual splats in a single static or dynamic
+/// `GpuInstance` to select distinct materials via 11-bit `local_mat_slot` (`0..=2047`).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct MaterialPaletteComp {
+    #[serde(default)]
+    pub entries: Vec<MaterialComp>,
+}

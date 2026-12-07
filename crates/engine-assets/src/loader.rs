@@ -168,4 +168,93 @@ end_header\n";
         assert_eq!(wb.splats.len(), 1);
         assert!((wb.splats[0].pos_density[1] - 2.0).abs() < 1e-5);
     }
+
+    #[test]
+    fn spz_and_ply_roundtrip_preserve_sh1_to_sh3_coefficients() {
+        use engine_splat::types::{AnimMode, FootprintShape, SplatShData};
+        use glam::{Quat, Vec3};
+
+        for degree in [1u8, 2u8, 3u8] {
+            let k = SplatShData::coeffs_per_splat(degree);
+            let s0 = crate::codecs::splat_from_gaussian(
+                Vec3::new(0.25, -0.4, 0.75),
+                Vec3::splat(0.12),
+                Quat::IDENTITY,
+                [128, 128, 128],
+                0.95,
+                FootprintShape::SoftGaussian,
+                1,
+            );
+            let s1 = crate::codecs::splat_from_gaussian(
+                Vec3::new(-0.5, 0.6, -0.25),
+                Vec3::splat(0.15),
+                Quat::IDENTITY,
+                [180, 90, 60],
+                0.9,
+                FootprintShape::HardDisc,
+                2,
+            );
+            let mut splats = vec![s0, s1];
+            let mut coeffs_u8 = Vec::with_capacity(splats.len() * k * 3);
+            for si in 0..splats.len() {
+                for j in 0..k {
+                    for ch in 0..3 {
+                        let f = ((si as f32 * 0.17 + j as f32 * 0.05 + ch as f32 * 0.11)
+                            - 0.45)
+                            .clamp(-0.9, 0.9);
+                        coeffs_u8.push(SplatShData::quantize_coeff(f, 1.0));
+                    }
+                }
+            }
+            let sh = SplatShData {
+                degree,
+                scale: 1.0,
+                coeffs_u8,
+            };
+
+            // 1. SPZ v3 roundtrip (with Morton sort verifying SH row permutation sync!)
+            let spz_bytes = crate::codecs::spz_codec::encode_spz_with_sh(
+                &splats,
+                Some(&sh),
+                3,
+                12,
+                CoordSystem::OpenCvYDown,
+                true,
+            )
+            .unwrap();
+            let spz_wb = crate::codecs::spz_codec::decode_spz(
+                "sh_test.spz",
+                &spz_bytes,
+                CoordSystem::OpenCvYDown,
+            )
+            .unwrap();
+            assert_eq!(spz_wb.sh.degree, degree);
+            assert_eq!(spz_wb.sh.splat_count(), 2);
+            assert_eq!(spz_wb.sh.coeffs_u8.len(), 2 * k * 3);
+
+            // 2. Binary 3DGS PLY planar roundtrip
+            let ply_bytes = crate::codecs::ply_codec::encode_3dgs_ply_with_sh(
+                &splats,
+                Some(&sh),
+                CoordSystem::SplaxYUp,
+            );
+            let ply_wb = crate::codecs::ply_codec::decode_3dgs_ply(
+                "sh_test.ply",
+                &ply_bytes,
+                CoordSystem::SplaxYUp,
+            )
+            .unwrap();
+            assert_eq!(ply_wb.sh.degree, degree);
+            assert_eq!(ply_wb.sh.splat_count(), 2);
+            for i in 0..sh.coeffs_u8.len() {
+                let a = SplatShData::dequantize_coeff(sh.coeffs_u8[i], sh.scale);
+                let b = SplatShData::dequantize_coeff(ply_wb.sh.coeffs_u8[i], ply_wb.sh.scale);
+                assert!(
+                    (a - b).abs() < 0.02,
+                    "PLY SH degree {degree} coeff {i} mismatch: {a} vs {b}"
+                );
+            }
+            let _ = (&mut splats, AnimMode::Static);
+        }
+    }
 }

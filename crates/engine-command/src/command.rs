@@ -134,6 +134,10 @@ pub struct RenderSettingsPatch {
     pub glyph_ascii: Option<GlyphAsciiSettings>,
     #[serde(default)]
     pub debug_config: Option<engine_core::render_settings::RenderDebugConfig>,
+    #[serde(default)]
+    pub sh_max_degree: Option<u8>,
+    #[serde(default)]
+    pub sh_strength: Option<f32>,
 }
 
 impl RenderSettingsPatch {
@@ -172,6 +176,12 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.splat_scale {
             s.splat_scale = v.clamp(0.1, 5.0);
+        }
+        if let Some(v) = self.sh_max_degree {
+            s.sh_max_degree = v.min(3);
+        }
+        if let Some(v) = self.sh_strength {
+            s.sh_strength = v.clamp(0.0, 2.0);
         }
         if let Some(v) = self.footprint_override {
             s.footprint_override = v;

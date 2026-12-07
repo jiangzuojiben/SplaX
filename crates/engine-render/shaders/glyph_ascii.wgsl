@@ -155,12 +155,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let stab = clamp(u.atlas_params.x, 0.0, 1.0);
     let cell_hdr = mix(hdr_c, (hdr_c * 2.0 + hdr_tl + hdr_br) * 0.25, stab);
 
-    let d_c = textureLoad(gbuf_depth_tex, c_center, 0).r;
-    let step_px = max(i32(cell_sz), 1);
-    let d_r = textureLoad(gbuf_depth_tex, clamp(c_center + vec2<i32>(step_px, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
-    let d_d = textureLoad(gbuf_depth_tex, clamp(c_center + vec2<i32>(0, step_px), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
-    let n_c = textureLoad(gbuf_normal_tex, c_center, 0).xyz;
-    let n_r = textureLoad(gbuf_normal_tex, clamp(c_center + vec2<i32>(step_px, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).xyz;
+    let ddims = vec2<i32>(textureDimensions(gbuf_depth_tex, 0));
+    let scale_gbuf = vec2<f32>(ddims) / vec2<f32>(dims);
+    let g_center = clamp(vec2<i32>(center_f * scale_gbuf), vec2<i32>(0), ddims - vec2<i32>(1));
+    let g_step_px = max(vec2<i32>(round(vec2<f32>(f32(cell_sz)) * scale_gbuf)), vec2<i32>(1));
+    let d_c = textureLoad(gbuf_depth_tex, g_center, 0).r;
+    let d_r = textureLoad(gbuf_depth_tex, clamp(g_center + vec2<i32>(g_step_px.x, 0), vec2<i32>(0), ddims - vec2<i32>(1)), 0).r;
+    let d_d = textureLoad(gbuf_depth_tex, clamp(g_center + vec2<i32>(0, g_step_px.y), vec2<i32>(0), ddims - vec2<i32>(1)), 0).r;
+    let n_c = textureLoad(gbuf_normal_tex, g_center, 0).xyz;
+    let n_r = textureLoad(gbuf_normal_tex, clamp(g_center + vec2<i32>(g_step_px.x, 0), vec2<i32>(0), ddims - vec2<i32>(1)), 0).xyz;
 
     let fg_present = select(0.0, 1.0, d_c > 0.0);
     let depth_diff = (abs(d_c - d_r) + abs(d_c - d_d)) / max(d_c + 0.25, 0.25);

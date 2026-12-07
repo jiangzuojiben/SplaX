@@ -1,7 +1,10 @@
 use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
-use engine_splat::types::{MaterialGpu, SplatGpu, compute_bounds};
+use engine_splat::types::{
+    MaterialGpu, SplatGpu, SplatShData, WorldBuffer, compute_bounds, pack_kind_footprint_mat,
+    unpack_kind_footprint,
+};
 use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
 use glam::Vec3;
 use std::collections::HashMap;
@@ -23,6 +26,8 @@ pub struct SplatAsset {
     pub skin_weights: Vec<([u16; 4], [f32; 4])>,
     /// Optional per-splat sidecar metadata (e.g. TerrainTrail reaction codes cached per chunk).
     pub extra_meta: Vec<u8>,
+    /// Optional sideband quantized SH1-3 view-dependent color coefficients.
+    pub sh: SplatShData,
     pub bounds_min: Vec3,
     pub bounds_max: Vec3,
     pub content_hash: u64,
@@ -265,6 +270,40 @@ impl AssetServer {
                 materials: Vec::new(),
                 skin_weights: Vec::new(),
                 extra_meta: Vec::new(),
+                sh: SplatShData::default(),
+                bounds_min,
+                bounds_max,
+                content_hash: id.0,
+                is_procedural: false,
+            },
+        );
+        id
+    }
+
+    /// Insert a decoded `WorldBuffer` (preserving materials, skin weights, and SH1-3 sideband data).
+    pub fn insert_world_buffer(
+        &mut self,
+        wb: WorldBuffer,
+        source_uri: Option<String>,
+    ) -> AssetId {
+        let id = self.alloc_id();
+        let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
+        if let Some(ref uri) = source_uri {
+            let def_hash = AssetImportOptions::default().cache_hash();
+            self.uri_index.insert(uri.clone(), id);
+            self.uri_opts_index.insert((uri.clone(), def_hash), id);
+        }
+        self.assets.insert(
+            id,
+            SplatAsset {
+                id,
+                name: wb.name,
+                source_uri,
+                splats: wb.splats,
+                materials: wb.materials,
+                skin_weights: wb.skin_weights,
+                extra_meta: Vec::new(),
+                sh: wb.sh,
                 bounds_min,
                 bounds_max,
                 content_hash: id.0,
@@ -298,7 +337,18 @@ impl AssetServer {
         if let Some(&existing) = self.uri_opts_index.get(&key) {
             return Ok(existing);
         }
-        let (wb, _) = load_asset_from_path_with_options(&resolved_path, opts)?;
+        let (mut wb, _) = load_asset_from_path_with_options(&resolved_path, opts)?;
+        // Patch optional `<file>.matslot.bin` sidecar emitted by multi-material offline baking
+        let sidecar_path = std::path::PathBuf::from(format!("{}.matslot.bin", resolved_path.display()));
+        if let Ok(slot_bytes) = std::fs::read(&sidecar_path) {
+            if slot_bytes.len() == wb.splats.len() * 2 {
+                for (sp, ch) in wb.splats.iter_mut().zip(slot_bytes.chunks_exact(2)) {
+                    let slot = u16::from_le_bytes([ch[0], ch[1]]);
+                    let (kind, fp, seed) = unpack_kind_footprint(sp.cov1_kind[3]);
+                    sp.cov1_kind[3] = pack_kind_footprint_mat(kind, fp, seed, slot);
+                }
+            }
+        }
         let id = self.alloc_id();
         let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
         self.uri_opts_index.insert(key, id);
@@ -316,6 +366,7 @@ impl AssetServer {
                 materials: wb.materials,
                 skin_weights: wb.skin_weights,
                 extra_meta: Vec::new(),
+                sh: wb.sh,
                 bounds_min,
                 bounds_max,
                 content_hash: opts_hash ^ id.0,
@@ -391,7 +442,7 @@ impl AssetServer {
                 }
                 let bytes = src.read_bytes(&vfs_uri)?;
                 let mut vfs_opts = opts.sanitized();
-                vfs_opts.byte_source = Some(src);
+                vfs_opts.byte_source = Some(src.clone());
                 vfs_opts.base_uri = parent_uri(&vfs_uri);
                 let path_hint = Path::new(&vfs_uri);
                 let asset_name = path_hint
@@ -404,7 +455,8 @@ impl AssetServer {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let wb = if ext == "ron" || ext == "json" {
+                let src_for_sidecar = src.clone();
+                let mut wb = if ext == "ron" || ext == "json" {
                     let txt = String::from_utf8(bytes)
                         .map_err(|e| format!("Asset '{vfs_uri}' is not valid UTF-8: {e}"))?;
                     let script = if ext == "json" {
@@ -425,6 +477,16 @@ impl AssetServer {
                         crate::codecs::import_splats_from_bytes(&asset_name, &bytes, format, &vfs_opts)?;
                     wb
                 };
+                let sidecar_uri = format!("{vfs_uri}.matslot.bin");
+                if let Ok(slot_bytes) = src_for_sidecar.read_bytes(&sidecar_uri) {
+                    if slot_bytes.len() == wb.splats.len() * 2 {
+                        for (sp, ch) in wb.splats.iter_mut().zip(slot_bytes.chunks_exact(2)) {
+                            let slot = u16::from_le_bytes([ch[0], ch[1]]);
+                            let (kind, fp, seed) = unpack_kind_footprint(sp.cov1_kind[3]);
+                            sp.cov1_kind[3] = pack_kind_footprint_mat(kind, fp, seed, slot);
+                        }
+                    }
+                }
 
                 let id = self.alloc_id();
                 let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
@@ -447,6 +509,7 @@ impl AssetServer {
                         materials: wb.materials,
                         skin_weights: wb.skin_weights,
                         extra_meta: Vec::new(),
+                        sh: wb.sh,
                         bounds_min,
                         bounds_max,
                         content_hash: opts_hash ^ id.0,
@@ -513,6 +576,7 @@ impl AssetServer {
                 materials: Vec::new(),
                 skin_weights: Vec::new(),
                 extra_meta,
+                sh: SplatShData::default(),
                 bounds_min,
                 bounds_max,
                 content_hash,

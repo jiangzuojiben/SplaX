@@ -94,6 +94,14 @@ pub struct LightingUniform {
     pub debug_flags: [u32; 4],
     /// `[split_x, override_roughness, override_metallic, ev_bias]`
     pub debug_params: [f32; 4],
+    /// `[pcss_light_size, min_penumbra_texels, max_penumbra_texels, cookie_enabled]`
+    pub pcss_params: [f32; 4],
+    /// `[right.xyz, cookie_scale_x]` orthonormal to `sun_dir`, rotated by `dir_cookie_rotation_deg`.
+    pub dir_cookie_right: [f32; 4],
+    /// `[up.xyz, cookie_scale_y]` orthonormal to `sun_dir`, rotated by `dir_cookie_rotation_deg`.
+    pub dir_cookie_up: [f32; 4],
+    /// `[scroll_u * time, scroll_v * time, cookie_strength, 0.0]`
+    pub dir_cookie_offset: [f32; 4],
 }
 
 impl Default for LightingUniform {
@@ -475,6 +483,32 @@ pub fn prepare_frame_lighting(
 
     let (debug_flags, debug_params) = settings.debug_config.to_uniform_pair();
 
+    let pcss_light_size = input
+        .pcss_light_size
+        .unwrap_or(settings.lighting.pcss_light_size)
+        .clamp(0.001, 1.0);
+    let pcss_min_tx = settings.lighting.pcss_min_penumbra_texels.clamp(0.25, 32.0);
+    let pcss_max_tx = settings
+        .lighting
+        .pcss_max_penumbra_texels
+        .clamp(pcss_min_tx, 48.0);
+    let cookie_strength = input.dir_cookie_strength.clamp(0.0, 1.0);
+    let cookie_enabled =
+        !input.dir_cookie_uri.trim().is_empty() && cookie_strength > 1e-4;
+
+    // Build orthonormal basis perpendicular to `sun_dir` for world-space light cookie projection.
+    let up_hint = if sun_dir.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
+    let base_right = up_hint.cross(sun_dir).normalize_or_zero();
+    let base_up = sun_dir.cross(base_right).normalize_or_zero();
+    let rot_rad = input.dir_cookie_rotation_deg.to_radians();
+    let (sr, cr) = rot_rad.sin_cos();
+    let cookie_right = (base_right * cr + base_up * sr).normalize_or_zero();
+    let cookie_up = (-base_right * sr + base_up * cr).normalize_or_zero();
+    let cookie_scale_x = input.dir_cookie_scale[0].clamp(-16.0, 16.0);
+    let cookie_scale_y = input.dir_cookie_scale[1].clamp(-16.0, 16.0);
+    let scroll_u = (input.dir_cookie_scroll[0] * input.sim_time).fract();
+    let scroll_v = (input.dir_cookie_scroll[1] * input.sim_time).fract();
+
     let uniform = LightingUniform {
         dir_shadow_vp: [vp0.to_cols_array_2d(), vp1.to_cols_array_2d()],
         dir_shadow_splits: [c0_split, c1_split, texel0, texel1],
@@ -521,6 +555,15 @@ pub fn prepare_frame_lighting(
         sky_ground: ground_lin,
         debug_flags,
         debug_params,
+        pcss_params: [
+            pcss_light_size,
+            pcss_min_tx,
+            pcss_max_tx,
+            if cookie_enabled { 1.0 } else { 0.0 },
+        ],
+        dir_cookie_right: [cookie_right.x, cookie_right.y, cookie_right.z, cookie_scale_x],
+        dir_cookie_up: [cookie_up.x, cookie_up.y, cookie_up.z, cookie_scale_y],
+        dir_cookie_offset: [scroll_u, scroll_v, cookie_strength, 0.0],
     };
 
     let mut hasher = DefaultHasher::new();

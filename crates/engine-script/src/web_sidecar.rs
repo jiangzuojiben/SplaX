@@ -841,6 +841,10 @@ impl LuauRuntime {
                                 .and_then(|x| x.as_u64())
                                 .map(|n| n as u32),
                             ramp_id: v.get("ramp_id").and_then(|x| x.as_u64()).map(|n| n as u32),
+                            mat_slot: v
+                                .get("mat_slot")
+                                .and_then(|x| x.as_u64())
+                                .map(|n| n.min(2047) as u16),
                         });
                     }
                     if !dtos.is_empty() {

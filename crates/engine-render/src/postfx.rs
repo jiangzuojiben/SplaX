@@ -551,6 +551,133 @@ impl PainterlyUniform {
     }
 }
 
+/// 160-byte GPU uniform driving per-splat motion vector projection (`splat_raster.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct TemporalUniform {
+    pub prev_unjittered_vp: [[f32; 4]; 4],
+    pub cur_unjittered_vp: [[f32; 4]; 4],
+    /// `[cur_jitter_x, cur_jitter_y, prev_jitter_x, prev_jitter_y]` in render pixels.
+    pub jitter_params: [f32; 4],
+    /// `[history_valid (0|1), upscaler_mode, frame_index, 0]`
+    pub flags: [u32; 4],
+}
+
+/// 64-byte GPU uniform driving TAA / FSR 1.0 EASU / FSR 2 Temporal / FSR RCAS passes.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct UpscalerUniform {
+    /// `[render_w, render_h, target_w, target_h]`
+    pub dims: [f32; 4],
+    /// `[taa_blend_factor, taa_variance_clamp_gamma, taa_reactive_weight, fsr_rcas_sharpness]`
+    pub params: [f32; 4],
+    /// `[cur_jitter_x / render_w, cur_jitter_y / render_h, prev_jitter_x / render_w, prev_jitter_y / render_h]`
+    pub jitter_uv: [f32; 4],
+    /// `[history_valid (0|1), upscaler_mode, rcas_enabled, frame_index]`
+    pub flags: [u32; 4],
+}
+
+impl UpscalerUniform {
+    pub fn from_settings(
+        post: &PostProcessSettings,
+        render_w: u32,
+        render_h: u32,
+        target_w: u32,
+        target_h: u32,
+        cur_jitter_px: [f32; 2],
+        prev_jitter_px: [f32; 2],
+        history_valid: bool,
+        frame_index: u32,
+    ) -> Self {
+        let rw = render_w.max(1) as f32;
+        let rh = render_h.max(1) as f32;
+        let tw = target_w.max(1) as f32;
+        let th = target_h.max(1) as f32;
+        let rcas_sharp = post.fsr_rcas_sharpness.clamp(0.0, 1.0);
+        Self {
+            dims: [rw, rh, tw, th],
+            params: [
+                post.taa_blend_factor.clamp(0.05, 0.98),
+                post.taa_variance_clamp_gamma.clamp(0.5, 3.0),
+                post.taa_reactive_weight.clamp(0.0, 1.0),
+                rcas_sharp,
+            ],
+            jitter_uv: [
+                cur_jitter_px[0] / rw,
+                cur_jitter_px[1] / rh,
+                prev_jitter_px[0] / rw,
+                prev_jitter_px[1] / rh,
+            ],
+            flags: [
+                if history_valid { 1 } else { 0 },
+                post.upscaler_mode as u32,
+                if rcas_sharp > 1e-4 { 1 } else { 0 },
+                frame_index,
+            ],
+        }
+    }
+}
+
+/// 80-byte GPU uniform driving 3-pass Depth of Field (`dof_coc`, `dof_gather`, `dof_combine`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct DofUniform {
+    /// `[focus_distance, focal_length_m, aperture_f_stop, sensor_height_m]`
+    pub lens_params: [f32; 4],
+    /// `[max_blur_px, bokeh_blades_f32, highlight_boost, near_blur_scale]`
+    pub bokeh_params: [f32; 4],
+    /// `[tilt_center_u, tilt_center_v, cos(angle), sin(angle)]`
+    pub tilt_a: [f32; 4],
+    /// `[tilt_half_band_width, tilt_falloff, tilt_max_blur_px, far_blur_scale]`
+    pub tilt_b: [f32; 4],
+    /// `[target_w, target_h, dof_mode, dof_stage]`
+    pub dims_flags: [u32; 4],
+}
+
+impl DofUniform {
+    pub fn from_settings(post: &PostProcessSettings, target_w: u32, target_h: u32) -> Self {
+        let d = &post.dof;
+        let angle = d.tilt_angle_deg.to_radians();
+        let (sin_a, cos_a) = angle.sin_cos();
+        Self {
+            lens_params: [
+                d.focus_distance.clamp(0.05, 500.0),
+                (d.focal_length_mm * 0.001).clamp(0.008, 0.8),
+                d.aperture_f_stop.clamp(0.7, 32.0),
+                (d.sensor_height_mm * 0.001).clamp(0.004, 0.1),
+            ],
+            bokeh_params: [
+                d.max_blur_radius_px.clamp(1.0, 48.0),
+                if d.bokeh_blades >= 5 {
+                    d.bokeh_blades.min(12) as f32
+                } else {
+                    0.0
+                },
+                d.bokeh_highlight_boost.clamp(0.0, 8.0),
+                d.near_blur_scale.clamp(0.0, 4.0),
+            ],
+            tilt_a: [
+                d.tilt_focus_center[0].clamp(0.0, 1.0),
+                d.tilt_focus_center[1].clamp(0.0, 1.0),
+                cos_a,
+                sin_a,
+            ],
+            tilt_b: [
+                (d.tilt_band_width * 0.5).clamp(0.0, 0.5),
+                d.tilt_falloff.clamp(0.01, 1.0),
+                d.tilt_max_blur_px.clamp(0.0, 48.0),
+                d.far_blur_scale.clamp(0.0, 4.0),
+            ],
+            dims_flags: [
+                target_w.max(1),
+                target_h.max(1),
+                d.mode as u32,
+                d.stage as u32,
+            ],
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -563,6 +690,9 @@ mod tests {
         assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
         assert_eq!(std::mem::size_of::<PainterlyUniform>(), 320);
+        assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
+        assert_eq!(std::mem::size_of::<UpscalerUniform>(), 64);
+        assert_eq!(std::mem::size_of::<DofUniform>(), 80);
     }
 
     #[test]
