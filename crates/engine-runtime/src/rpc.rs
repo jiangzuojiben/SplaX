@@ -212,6 +212,17 @@ impl EngineHost {
             "engine.render_stats" => {
                 let gs = self.renderer.last_graph_stats();
                 let ps = self.renderer.last_pool_stats();
+                let gpu_timings: Vec<serde_json::Value> = self
+                    .renderer
+                    .last_gpu_pass_timings()
+                    .into_iter()
+                    .map(|t| {
+                        serde_json::json!({
+                            "name": t.name,
+                            "gpu_ms": t.gpu_ms,
+                        })
+                    })
+                    .collect();
                 Ok(serde_json::json!({
                     "virtual_size": self.renderer.virtual_size(),
                     "graph_passes_total": gs.total_passes,
@@ -232,6 +243,9 @@ impl EngineHost {
                     "evicted_this_frame": ps.evicted_this_frame,
                     "fps_smooth": self.fps_smooth,
                     "frame_ms": self.frame_ms,
+                    "gpu_timestamps_enabled": self.renderer.gpu_timestamps_enabled(),
+                    "gpu_total_ms": self.renderer.last_gpu_total_ms(),
+                    "gpu_pass_timings": gpu_timings,
                 }))
             }
 

@@ -664,7 +664,14 @@ pub fn prepare_frame_lighting(
         ],
         surfel_cascades,
         surfel_prev_cascades: surfel_cascades,
-        surfel_meta: [1, if frame_index == 0 { 1 } else { 0 }, 0, 0],
+        // Deterministic adaptive stride targeting ~262k representative splats per injection pass
+        // so multi-million-splat showcase scenes saturate the 3x32^3x6 clipmap without atomic contention.
+        surfel_meta: [
+            (total_splats / 262_144).max(1),
+            if frame_index == 0 { 1 } else { 0 },
+            0,
+            0,
+        ],
         rc_gi_params: [
             settings.lighting.ssr_max_roughness.clamp(0.05, 0.75),
             settings.lighting.gi_diffuse_color_boost.clamp(0.5, 2.0),
@@ -675,7 +682,12 @@ pub fn prepare_frame_lighting(
 
     let mut hasher = DefaultHasher::new();
     for job in dir_jobs.iter().chain(local_jobs.iter()) {
-        bytemuck::bytes_of(&job.uniform).hash(&mut hasher);
+        // Static shadow cache signature excludes `counts[3]` (`shadow_time_bits`) so `animate: true`
+        // never invalidates static architecture shadows; shader-animated instances route to the
+        // dynamic shadow overlay pass instead!
+        let mut static_u = job.uniform;
+        static_u.counts[3] = 0;
+        bytemuck::bytes_of(&static_u).hash(&mut hasher);
     }
     let shadow_signature = hasher.finish();
 

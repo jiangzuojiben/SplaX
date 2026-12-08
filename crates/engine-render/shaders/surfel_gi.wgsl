@@ -620,7 +620,8 @@ fn cs_surfel_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cur_den = 0.0;
     if (qw > 0.5) {
         cur_rad = vec3<f32>(qr, qg, qb) / qw;
-        cur_den = clamp((qw / FIXED_SCALE) * 2.2, 0.0, 1.0);
+        let stride_f = f32(max(light_u.surfel_meta.x, 1u));
+        cur_den = clamp((qw / FIXED_SCALE) * 2.2 * stride_f, 0.0, 1.0);
     }
 
     let rad_alpha = select(select(0.85, 1.0, prev_den < 0.02), 1.0, !has_prev);

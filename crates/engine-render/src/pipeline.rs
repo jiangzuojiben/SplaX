@@ -1,6 +1,7 @@
 use crate::bloom_kernel::{BloomKernelData, default_embedded_kernel};
 use crate::custom_graph::{CustomRenderGraphRuntime, HookTexSlots};
 use crate::dynamic_textures::DynamicTexturePool;
+use crate::gpu_profiler::{GpuPassTiming, GpuTimestampProfiler};
 use crate::graph::{
     BindGroupCache, BindGroupCacheStats, ExternalTexture, ExtractedTargets, ExtractionSlot,
     FrameResolutionConfig, GraphStats, LayoutKey, PhysicalBindingKey, PhysicalId,
@@ -885,11 +886,28 @@ struct ShEvalUniform {
     params: [f32; 4],
 }
 
+#[derive(Copy, Clone)]
+struct ShadowMapBundle<'a> {
+    dir_tex: &'a wgpu::Texture,
+    dir_view: &'a wgpu::TextureView,
+    dir_static_tex: &'a wgpu::Texture,
+    dir_static_view: &'a wgpu::TextureView,
+    dir_gen: u64,
+    dir_res: u32,
+    local_tex: &'a wgpu::Texture,
+    local_view: &'a wgpu::TextureView,
+    local_static_tex: &'a wgpu::Texture,
+    local_static_view: &'a wgpu::TextureView,
+}
+
 struct FramePrep {
     cpu_draw_count: Option<(u32, u32)>,
     dir_jobs: Vec<ShadowDrawJob>,
     local_jobs: Vec<ShadowDrawJob>,
     shadow_dirty: bool,
+    shadow_static_dirty: bool,
+    shadow_static_ranges: Vec<std::ops::Range<u32>>,
+    shadow_dynamic_ranges: Vec<std::ops::Range<u32>>,
     run_surfel_gi: bool,
     run_world_rc: bool,
     surfel_ping: bool,
@@ -1439,6 +1457,7 @@ struct StaticPipelines {
     gi_ssr_layout_key: LayoutKey,
     gi_ssr_pipeline: wgpu::RenderPipeline,
     world_rc: WorldRcPipelines,
+    gpu_profiler: GpuTimestampProfiler,
 
     // Phase 4 pipelines (Color Management 32^3 LUT, EV100 Auto-Exposure, FFT Convolution Bloom, 2-Mode Composite)
     combine_lut_bgl: wgpu::BindGroupLayout,
@@ -1628,11 +1647,17 @@ pub struct SplatRenderer {
     dir_shadow_gen: u64,
     dir_shadow_tex: wgpu::Texture,
     dir_shadow_view: wgpu::TextureView,
-    _local_shadow_atlas_tex: wgpu::Texture,
+    dir_shadow_static_tex: wgpu::Texture,
+    dir_shadow_static_view: wgpu::TextureView,
+    local_shadow_atlas_tex: wgpu::Texture,
     local_shadow_atlas_view: wgpu::TextureView,
+    local_shadow_static_tex: wgpu::Texture,
+    local_shadow_static_view: wgpu::TextureView,
     shadow_maps_never_rendered: bool,
     last_shadow_signature: u64,
-    last_shadow_pool_ver: (u64, u64, u64, u64, bool),
+    last_static_shadow_ver: (u64, u64),
+    last_dynamic_shadow_ver: u64,
+    last_had_dynamic_shadows: bool,
     last_shadow_pass_ran: bool,
     surfel_vol_a: SurfelVolumeTex,
     surfel_vol_b: SurfelVolumeTex,
@@ -2145,22 +2170,40 @@ impl SplatRenderer {
             dir_shadow_res * 2,
             dir_shadow_res,
         );
+        let (dir_shadow_static_tex, dir_shadow_static_view) = create_depth_shadow_tex(
+            device,
+            "dir_csm_shadow_static",
+            dir_shadow_res * 2,
+            dir_shadow_res,
+        );
         let (local_shadow_atlas_tex, local_shadow_atlas_view) = create_depth_shadow_tex(
             device,
             "local_shadow_atlas",
             SHADOW_ATLAS_SIZE,
             SHADOW_ATLAS_SIZE,
         );
-        // Clear both shadow depth maps to 1.0 once so sampling before the first shadow draw is well-defined
+        let (local_shadow_static_tex, local_shadow_static_view) = create_depth_shadow_tex(
+            device,
+            "local_shadow_static",
+            SHADOW_ATLAS_SIZE,
+            SHADOW_ATLAS_SIZE,
+        );
+        // Clear both active & static shadow depth maps to 1.0 once so sampling before the first shadow draw is well-defined
         {
             let mut init_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("shadow_init_clear"),
             });
             clear_depth_view(&mut init_enc, &dir_shadow_view, "dir_shadow_init_clear");
+            clear_depth_view(&mut init_enc, &dir_shadow_static_view, "dir_shadow_static_init_clear");
             clear_depth_view(
                 &mut init_enc,
                 &local_shadow_atlas_view,
                 "local_shadow_init_clear",
+            );
+            clear_depth_view(
+                &mut init_enc,
+                &local_shadow_static_view,
+                "local_shadow_static_init_clear",
             );
             queue.submit(Some(init_enc.finish()));
         }
@@ -4802,6 +4845,7 @@ impl SplatRenderer {
                 gi_ssr_layout_key: LayoutKey::next(),
                 gi_ssr_pipeline,
                 world_rc,
+                gpu_profiler: GpuTimestampProfiler::new(device),
                 combine_lut_bgl,
                 combine_lut_layout_key: LayoutKey::next(),
                 combine_lut_pipeline,
@@ -4932,11 +4976,17 @@ impl SplatRenderer {
             dir_shadow_gen: 1,
             dir_shadow_tex,
             dir_shadow_view,
-            _local_shadow_atlas_tex: local_shadow_atlas_tex,
+            dir_shadow_static_tex,
+            dir_shadow_static_view,
+            local_shadow_atlas_tex,
             local_shadow_atlas_view,
+            local_shadow_static_tex,
+            local_shadow_static_view,
             shadow_maps_never_rendered: true,
             last_shadow_signature: 0,
-            last_shadow_pool_ver: (0, 0, 0, 0, false),
+            last_static_shadow_ver: (0, 0),
+            last_dynamic_shadow_ver: 0,
+            last_had_dynamic_shadows: false,
             last_shadow_pass_ran: false,
             surfel_vol_a,
             surfel_vol_b,
@@ -5215,6 +5265,18 @@ impl SplatRenderer {
         &self.last_graph_stats
     }
 
+    pub fn gpu_timestamps_enabled(&self) -> bool {
+        self.res.gpu_profiler.is_enabled()
+    }
+
+    pub fn last_gpu_pass_timings(&self) -> Vec<GpuPassTiming> {
+        self.res.gpu_profiler.last_timings()
+    }
+
+    pub fn last_gpu_total_ms(&self) -> f32 {
+        self.res.gpu_profiler.last_total_ms()
+    }
+
     pub fn last_pool_stats(&self) -> TransientPoolStats {
         self.last_pool_stats
     }
@@ -5312,6 +5374,7 @@ impl SplatRenderer {
             &pool.sort_keys_buf,
             &pool.sort_vals_buf,
             pool.padded_count,
+            Some(&pool.draw_indirect_buf),
         );
         self.bound_pool_generation = pool.generation;
         self.bound_padded_count = pool.padded_count;
@@ -5372,13 +5435,22 @@ impl SplatRenderer {
                 desired_shadow_res * 2,
                 desired_shadow_res,
             );
+            let (static_tex, static_view) = create_depth_shadow_tex(
+                device,
+                "dir_csm_shadow_static",
+                desired_shadow_res * 2,
+                desired_shadow_res,
+            );
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("dir_shadow_resize_clear"),
             });
             clear_depth_view(&mut enc, &view, "dir_shadow_resize_clear");
+            clear_depth_view(&mut enc, &static_view, "dir_shadow_static_resize_clear");
             queue.submit(Some(enc.finish()));
             self.dir_shadow_tex = tex;
             self.dir_shadow_view = view;
+            self.dir_shadow_static_tex = static_tex;
+            self.dir_shadow_static_view = static_view;
             self.dir_shadow_res = desired_shadow_res;
             self.dir_shadow_gen = self.dir_shadow_gen.wrapping_add(1);
             self.shadow_maps_never_rendered = true;
@@ -5614,22 +5686,29 @@ impl SplatRenderer {
             bytemuck::cast_slice(&prepared.shadow_slots[..max_slots]),
         );
 
-        let pool_shadow_ver = (
-            pool.generation,
-            pool.splat_upload_count(),
-            pool.instance_write_count(),
-            pool.material_write_count(),
-            pool.use_live,
-        );
+        let (shadow_static_ranges, shadow_dynamic_ranges) = pool.shadow_partition();
+        let has_dynamic_shadows = !shadow_dynamic_ranges.is_empty();
+        let static_shadow_ver = (pool.generation, pool.static_shadow_ver());
+        let dynamic_shadow_ver = pool.dynamic_shadow_ver();
         let needs_shadows = compare_active
             || (!settings.debug_view.is_gbuffer_only() && !settings.debug_view.is_ao_only());
         let has_shadow_jobs = !prepared.dir_jobs.is_empty() || !prepared.local_jobs.is_empty();
-        let shadow_dirty = needs_shadows
+        let shader_anim_shadow_tick = settings.animate
+            && pool.has_shader_anim_splats()
+            && has_dynamic_shadows
+            && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
+        let shadow_static_dirty = needs_shadows
             && has_shadow_jobs
-            && (pool.use_live
-                || self.shadow_maps_never_rendered
+            && (self.shadow_maps_never_rendered
                 || self.last_shadow_signature != prepared.shadow_signature
-                || self.last_shadow_pool_ver != pool_shadow_ver);
+                || self.last_static_shadow_ver != static_shadow_ver);
+        let shadow_dynamic_dirty = needs_shadows
+            && has_shadow_jobs
+            && (shadow_static_dirty
+                || shader_anim_shadow_tick
+                || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
+                || (self.last_had_dynamic_shadows && !has_dynamic_shadows));
+        let shadow_dirty = shadow_static_dirty || shadow_dynamic_dirty;
 
         if shadow_dirty {
             let mut job_idx = 0usize;
@@ -5644,9 +5723,13 @@ impl SplatRenderer {
                 );
                 job_idx += 1;
             }
-            self.last_shadow_signature = prepared.shadow_signature;
-            self.last_shadow_pool_ver = pool_shadow_ver;
-            self.shadow_maps_never_rendered = false;
+            if shadow_static_dirty {
+                self.last_shadow_signature = prepared.shadow_signature;
+                self.last_static_shadow_ver = static_shadow_ver;
+                self.shadow_maps_never_rendered = false;
+            }
+            self.last_dynamic_shadow_ver = dynamic_shadow_ver;
+            self.last_had_dynamic_shadows = has_dynamic_shadows;
         }
         self.last_shadow_pass_ran = shadow_dirty;
 
@@ -6114,6 +6197,9 @@ impl SplatRenderer {
             dir_jobs: prepared.dir_jobs,
             local_jobs: prepared.local_jobs,
             shadow_dirty,
+            shadow_static_dirty,
+            shadow_static_ranges,
+            shadow_dynamic_ranges,
             run_surfel_gi,
             run_world_rc,
             surfel_ping,
@@ -6376,7 +6462,7 @@ impl SplatRenderer {
                         ctx.encoder
                             .begin_compute_pass(&wgpu::ComputePassDescriptor {
                                 label: Some("project_splats_pass"),
-                                timestamp_writes: None,
+                                timestamp_writes: res.gpu_profiler.compute_writes("project_splats"),
                             });
                     cpass.set_pipeline(&res.project_pipeline);
                     cpass.set_bind_group(0, bg.as_ref(), &[]);
@@ -6486,11 +6572,17 @@ impl SplatRenderer {
                         "radix_sort_pass",
                         RgPassFlags::NONE,
                         |pb| {
-                            pb.read_write_buf(imported.sort_keys)
+                            pb.read_buf(imported.draw_indirect)
+                                .read_write_buf(imported.sort_keys)
                                 .read_write_buf(imported.sort_vals);
                         },
                         move |ctx| {
-                            res.radix_sorter.encode_sort(ctx.encoder, padded_count);
+                            res.radix_sorter.encode_sort(
+                                ctx.encoder,
+                                padded_count,
+                                true,
+                                Some(&res.gpu_profiler),
+                            );
                         },
                     );
                 }
@@ -6696,7 +6788,7 @@ impl SplatRenderer {
                             }),
                         ],
                         depth_stencil_attachment: None,
-                        timestamp_writes: None,
+                        timestamp_writes: res.gpu_profiler.render_writes("splat_gbuffer_mrt"),
                         occlusion_query_set: None,
                     });
 
@@ -6796,7 +6888,7 @@ impl SplatRenderer {
                                 }),
                             ],
                             depth_stencil_attachment: None,
-                            timestamp_writes: None,
+                            timestamp_writes: res.gpu_profiler.render_writes("splat_normal_ewa_accum"),
                             occlusion_query_set: None,
                         });
                         rpass.set_pipeline(&res.normal_ewa_accum_pipeline);
@@ -7161,10 +7253,7 @@ impl SplatRenderer {
     #[allow(clippy::too_many_arguments)]
     fn build_phase3_lighting_and_gi_passes<'a>(
         res: &'a StaticPipelines,
-        dir_shadow_view: &'a wgpu::TextureView,
-        dir_shadow_gen: u64,
-        dir_shadow_res: u32,
-        local_shadow_view: &'a wgpu::TextureView,
+        shadows: ShadowMapBundle<'a>,
         surfel_vol_a: &'a SurfelVolumeTex,
         surfel_vol_b: &'a SurfelVolumeTex,
         wrc_targets: &'a WorldRcTargets,
@@ -7202,18 +7291,18 @@ impl SplatRenderer {
         let dir_shadow_rg = graph.import_texture(
             "dir_csm_shadow_map",
             ExternalTexture::view_only(
-                dir_shadow_view,
+                shadows.dir_view,
                 res.ids.dir_shadow_tex,
-                dir_shadow_res * 2,
-                dir_shadow_res,
+                shadows.dir_res * 2,
+                shadows.dir_res,
                 wgpu::TextureFormat::Depth32Float,
             )
-            .with_generation(dir_shadow_gen),
+            .with_generation(shadows.dir_gen),
         );
         let local_shadow_rg = graph.import_texture(
             "local_shadow_atlas",
             ExternalTexture::view_only(
-                local_shadow_view,
+                shadows.local_view,
                 res.ids.local_shadow_atlas_tex,
                 SHADOW_ATLAS_SIZE,
                 SHADOW_ATLAS_SIZE,
@@ -7287,12 +7376,15 @@ impl SplatRenderer {
             ),
         );
 
-        // ─── Pass 3A: Dirty-Cached Unsorted 3DGS Splat Shadow Maps (CSM + Local Atlas) ──
+        // ─── Pass 3A: Static-Cached + Dynamic-Overlay 3DGS Splat Shadow Maps (CSM + Local Atlas) ──
         if prep.shadow_dirty {
             if let Some(imp) = imported {
                 let dir_jobs = prep.dir_jobs.clone();
                 let local_jobs = prep.local_jobs.clone();
                 let splat_count = prep.splat_count;
+                let shadow_static_dirty = prep.shadow_static_dirty;
+                let static_ranges = prep.shadow_static_ranges.clone();
+                let dynamic_ranges = prep.shadow_dynamic_ranges.clone();
                 graph.add_pass(
                     "shadow_depth_pass",
                     RgPassFlags::NONE,
@@ -7332,98 +7424,236 @@ impl SplatRenderer {
                             },
                         );
 
-                        let mut job_idx = 0u32;
-                        if !dir_jobs.is_empty() && splat_count > 0 {
-                            let mut rpass =
-                                ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("dir_csm_shadow_pass"),
-                                    color_attachments: &[],
-                                    depth_stencil_attachment: Some(
-                                        wgpu::RenderPassDepthStencilAttachment {
-                                            view: ctx.resources.texture_view(dir_shadow_rg),
-                                            depth_ops: Some(wgpu::Operations {
-                                                load: wgpu::LoadOp::Clear(1.0),
-                                                store: wgpu::StoreOp::Store,
-                                            }),
-                                            stencil_ops: None,
-                                        },
-                                    ),
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                });
-                            rpass.set_pipeline(&res.splat_shadow_pipeline);
-                            for job in &dir_jobs {
-                                if (job_idx as usize) >= MAX_SHADOW_JOBS {
-                                    break;
+                        let dir_job_count = dir_jobs.len().min(MAX_SHADOW_JOBS);
+                        let local_job_count = local_jobs
+                            .len()
+                            .min(MAX_SHADOW_JOBS.saturating_sub(dir_job_count));
+
+                        // 1. Static Shadow Bake (only when static geometry/materials or light/CSM frustum changes)
+                        if shadow_static_dirty && splat_count > 0 {
+                            if dir_job_count > 0 {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("dir_csm_shadow_static_pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: shadows.dir_static_view,
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(1.0),
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("dir_csm_shadow_static"),
+                                        occlusion_query_set: None,
+                                    },
+                                );
+                                rpass.set_pipeline(&res.splat_shadow_pipeline);
+                                for (j_i, job) in dir_jobs.iter().take(dir_job_count).enumerate() {
+                                    rpass.set_viewport(
+                                        job.viewport[0],
+                                        job.viewport[1],
+                                        job.viewport[2],
+                                        job.viewport[3],
+                                        0.0,
+                                        1.0,
+                                    );
+                                    rpass.set_scissor_rect(
+                                        job.viewport[0] as u32,
+                                        job.viewport[1] as u32,
+                                        job.viewport[2] as u32,
+                                        job.viewport[3] as u32,
+                                    );
+                                    rpass.set_bind_group(
+                                        0,
+                                        bg.as_ref(),
+                                        &[(j_i as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
+                                    );
+                                    for r in &static_ranges {
+                                        rpass.draw(0..6, r.clone());
+                                    }
                                 }
-                                rpass.set_viewport(
-                                    job.viewport[0],
-                                    job.viewport[1],
-                                    job.viewport[2],
-                                    job.viewport[3],
-                                    0.0,
-                                    1.0,
+                            }
+
+                            if local_job_count > 0 {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("local_atlas_shadow_static_pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: shadows.local_static_view,
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Clear(1.0),
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("local_atlas_shadow_static"),
+                                        occlusion_query_set: None,
+                                    },
                                 );
-                                rpass.set_scissor_rect(
-                                    job.viewport[0] as u32,
-                                    job.viewport[1] as u32,
-                                    job.viewport[2] as u32,
-                                    job.viewport[3] as u32,
-                                );
-                                rpass.set_bind_group(
-                                    0,
-                                    bg.as_ref(),
-                                    &[job_idx * (SHADOW_UNIFORM_STRIDE as u32)],
-                                );
-                                rpass.draw(0..6, 0..splat_count);
-                                job_idx += 1;
+                                rpass.set_pipeline(&res.splat_shadow_pipeline);
+                                for (l_i, job) in
+                                    local_jobs.iter().take(local_job_count).enumerate()
+                                {
+                                    let job_idx = (dir_job_count + l_i) as u32;
+                                    rpass.set_viewport(
+                                        job.viewport[0],
+                                        job.viewport[1],
+                                        job.viewport[2],
+                                        job.viewport[3],
+                                        0.0,
+                                        1.0,
+                                    );
+                                    rpass.set_scissor_rect(
+                                        job.viewport[0] as u32,
+                                        job.viewport[1] as u32,
+                                        job.viewport[2] as u32,
+                                        job.viewport[3] as u32,
+                                    );
+                                    rpass.set_bind_group(
+                                        0,
+                                        bg.as_ref(),
+                                        &[job_idx * (SHADOW_UNIFORM_STRIDE as u32)],
+                                    );
+                                    for r in &static_ranges {
+                                        rpass.draw(0..6, r.clone());
+                                    }
+                                }
                             }
                         }
 
-                        if !local_jobs.is_empty() && splat_count > 0 {
-                            let mut rpass =
-                                ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                                    label: Some("local_atlas_shadow_pass"),
-                                    color_attachments: &[],
-                                    depth_stencil_attachment: Some(
-                                        wgpu::RenderPassDepthStencilAttachment {
-                                            view: ctx.resources.texture_view(local_shadow_rg),
-                                            depth_ops: Some(wgpu::Operations {
-                                                load: wgpu::LoadOp::Clear(1.0),
-                                                store: wgpu::StoreOp::Store,
-                                            }),
-                                            stencil_ops: None,
-                                        },
-                                    ),
-                                    timestamp_writes: None,
-                                    occlusion_query_set: None,
-                                });
-                            rpass.set_pipeline(&res.splat_shadow_pipeline);
-                            for job in &local_jobs {
-                                if (job_idx as usize) >= MAX_SHADOW_JOBS {
-                                    break;
+                        // 2. Hardware GPU depth blit: Static Cache -> Active Shadow Map (~0.08 ms)
+                        if dir_job_count > 0 {
+                            ctx.encoder.copy_texture_to_texture(
+                                shadows.dir_static_tex.as_image_copy(),
+                                shadows.dir_tex.as_image_copy(),
+                                wgpu::Extent3d {
+                                    width: shadows.dir_res * 2,
+                                    height: shadows.dir_res,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+                        if local_job_count > 0 {
+                            ctx.encoder.copy_texture_to_texture(
+                                shadows.local_static_tex.as_image_copy(),
+                                shadows.local_tex.as_image_copy(),
+                                wgpu::Extent3d {
+                                    width: SHADOW_ATLAS_SIZE,
+                                    height: SHADOW_ATLAS_SIZE,
+                                    depth_or_array_layers: 1,
+                                },
+                            );
+                        }
+
+                        // 3. Dynamic Shadow Overlay (`LoadOp::Load` preserves cached static depth!)
+                        if !dynamic_ranges.is_empty() && splat_count > 0 {
+                            if dir_job_count > 0 {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("dir_csm_shadow_dynamic_pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: ctx.resources.texture_view(dir_shadow_rg),
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("dir_csm_shadow_dynamic"),
+                                        occlusion_query_set: None,
+                                    },
+                                );
+                                rpass.set_pipeline(&res.splat_shadow_pipeline);
+                                for (j_i, job) in dir_jobs.iter().take(dir_job_count).enumerate() {
+                                    rpass.set_viewport(
+                                        job.viewport[0],
+                                        job.viewport[1],
+                                        job.viewport[2],
+                                        job.viewport[3],
+                                        0.0,
+                                        1.0,
+                                    );
+                                    rpass.set_scissor_rect(
+                                        job.viewport[0] as u32,
+                                        job.viewport[1] as u32,
+                                        job.viewport[2] as u32,
+                                        job.viewport[3] as u32,
+                                    );
+                                    rpass.set_bind_group(
+                                        0,
+                                        bg.as_ref(),
+                                        &[(j_i as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
+                                    );
+                                    for r in &dynamic_ranges {
+                                        rpass.draw(0..6, r.clone());
+                                    }
                                 }
-                                rpass.set_viewport(
-                                    job.viewport[0],
-                                    job.viewport[1],
-                                    job.viewport[2],
-                                    job.viewport[3],
-                                    0.0,
-                                    1.0,
+                            }
+
+                            if local_job_count > 0 {
+                                let mut rpass = ctx.encoder.begin_render_pass(
+                                    &wgpu::RenderPassDescriptor {
+                                        label: Some("local_atlas_shadow_dynamic_pass"),
+                                        color_attachments: &[],
+                                        depth_stencil_attachment: Some(
+                                            wgpu::RenderPassDepthStencilAttachment {
+                                                view: ctx.resources.texture_view(local_shadow_rg),
+                                                depth_ops: Some(wgpu::Operations {
+                                                    load: wgpu::LoadOp::Load,
+                                                    store: wgpu::StoreOp::Store,
+                                                }),
+                                                stencil_ops: None,
+                                            },
+                                        ),
+                                        timestamp_writes: res
+                                            .gpu_profiler
+                                            .render_writes("local_atlas_shadow_dynamic"),
+                                        occlusion_query_set: None,
+                                    },
                                 );
-                                rpass.set_scissor_rect(
-                                    job.viewport[0] as u32,
-                                    job.viewport[1] as u32,
-                                    job.viewport[2] as u32,
-                                    job.viewport[3] as u32,
-                                );
-                                rpass.set_bind_group(
-                                    0,
-                                    bg.as_ref(),
-                                    &[job_idx * (SHADOW_UNIFORM_STRIDE as u32)],
-                                );
-                                rpass.draw(0..6, 0..splat_count);
-                                job_idx += 1;
+                                rpass.set_pipeline(&res.splat_shadow_pipeline);
+                                for (l_i, job) in
+                                    local_jobs.iter().take(local_job_count).enumerate()
+                                {
+                                    let job_idx = (dir_job_count + l_i) as u32;
+                                    rpass.set_viewport(
+                                        job.viewport[0],
+                                        job.viewport[1],
+                                        job.viewport[2],
+                                        job.viewport[3],
+                                        0.0,
+                                        1.0,
+                                    );
+                                    rpass.set_scissor_rect(
+                                        job.viewport[0] as u32,
+                                        job.viewport[1] as u32,
+                                        job.viewport[2] as u32,
+                                        job.viewport[3] as u32,
+                                    );
+                                    rpass.set_bind_group(
+                                        0,
+                                        bg.as_ref(),
+                                        &[job_idx * (SHADOW_UNIFORM_STRIDE as u32)],
+                                    );
+                                    for r in &dynamic_ranges {
+                                        rpass.draw(0..6, r.clone());
+                                    }
+                                }
                             }
                         }
                     },
@@ -7469,7 +7699,7 @@ impl SplatRenderer {
                             let mut cpass =
                                 ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                     label: Some("surfel_gi_clear"),
-                                    timestamp_writes: None,
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surfel_gi_clear"),
                                 });
                             cpass.set_pipeline(&res.surfel_clear_pipeline);
                             cpass.set_bind_group(0, clear_bg.as_ref(), &[]);
@@ -7525,11 +7755,13 @@ impl SplatRenderer {
                             let mut cpass =
                                 ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                     label: Some("surfel_gi_inject"),
-                                    timestamp_writes: None,
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surfel_gi_inject"),
                                 });
+                            let surfel_stride = (splat_count / 262_144).max(1);
+                            let injected_count = splat_count.div_ceil(surfel_stride);
                             cpass.set_pipeline(&res.surfel_inject_pipeline);
                             cpass.set_bind_group(0, inject_bg.as_ref(), &[]);
-                            cpass.dispatch_workgroups(splat_count.div_ceil(256), 1, 1);
+                            cpass.dispatch_workgroups(injected_count.div_ceil(256), 1, 1);
                         }
 
                         // 3. Resolve atomic sums into mip 0 of `surfel_curr` with cascade reprojection
@@ -7559,7 +7791,7 @@ impl SplatRenderer {
                             let mut cpass =
                                 ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                     label: Some("surfel_gi_resolve"),
-                                    timestamp_writes: None,
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surfel_gi_resolve"),
                                 });
                             cpass.set_pipeline(&res.surfel_resolve_pipeline);
                             cpass.set_bind_group(0, resolve_bg.as_ref(), &[]);
@@ -7594,7 +7826,7 @@ impl SplatRenderer {
                             let mut cpass =
                                 ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                     label: Some("surfel_gi_mipgen"),
-                                    timestamp_writes: None,
+                                    timestamp_writes: res.gpu_profiler.compute_writes("surfel_gi_mipgen"),
                                 });
                             cpass.set_pipeline(&res.surfel_mipgen_pipeline);
                             cpass.set_bind_group(0, mip_bg.as_ref(), &[]);
@@ -7843,7 +8075,7 @@ impl SplatRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: res.gpu_profiler.render_writes("hybrid_ao"),
                     occlusion_query_set: None,
                 });
                 rpass.set_pipeline(&res.hybrid_ao_pipeline);
@@ -8508,7 +8740,7 @@ impl SplatRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: res.gpu_profiler.render_writes("deferred_pbr"),
                     occlusion_query_set: None,
                 });
                 rpass.set_pipeline(&res.deferred_pbr_pipeline);
@@ -8587,7 +8819,7 @@ impl SplatRenderer {
                         let mut cpass =
                             ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                 label: Some("world_rc_c0_mark"),
-                                timestamp_writes: None,
+                                timestamp_writes: res.gpu_profiler.compute_writes("world_rc_c0_mark"),
                             });
                         cpass.set_pipeline(&res.world_rc.mark_pipeline);
                         cpass.set_bind_group(0, mark_bg.as_ref(), &[]);
@@ -8664,7 +8896,11 @@ impl SplatRenderer {
                         let mut cpass =
                             ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                 label: Some("world_rc_dense_cascade"),
-                                timestamp_writes: None,
+                                timestamp_writes: res.gpu_profiler.compute_writes(match c {
+                                    3 => "world_rc_c3",
+                                    2 => "world_rc_c2",
+                                    _ => "world_rc_c1",
+                                }),
                             });
                         cpass.set_pipeline(&res.world_rc.dense_pipeline);
                         cpass.set_bind_group(0, dense_bg.as_ref(), &[]);
@@ -8700,7 +8936,7 @@ impl SplatRenderer {
                         let mut cpass =
                             ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                                 label: Some("world_rc_c0_trace_merge_bake"),
-                                timestamp_writes: None,
+                                timestamp_writes: res.gpu_profiler.compute_writes("world_rc_c0_trace"),
                             });
                         cpass.set_pipeline(&res.world_rc.c0_trace_pipeline);
                         cpass.set_bind_group(0, c0_bg.as_ref(), &[]);
@@ -8802,7 +9038,7 @@ impl SplatRenderer {
                         },
                     })],
                     depth_stencil_attachment: None,
-                    timestamp_writes: None,
+                    timestamp_writes: res.gpu_profiler.render_writes("gi_ssr_composite"),
                     occlusion_query_set: None,
                 });
                 rpass.set_pipeline(&res.gi_ssr_pipeline);
@@ -9142,7 +9378,7 @@ impl SplatRenderer {
                         );
                         let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("volfog_inject_pass"),
-                            timestamp_writes: None,
+                            timestamp_writes: res.gpu_profiler.compute_writes("volfog_inject"),
                         });
                         cpass.set_pipeline(&res.volfog_inject_pipeline);
                         cpass.set_bind_group(0, bg0.as_ref(), &[]);
@@ -9186,7 +9422,7 @@ impl SplatRenderer {
                         );
                         let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                             label: Some("volfog_integrate_pass"),
-                            timestamp_writes: None,
+                            timestamp_writes: res.gpu_profiler.compute_writes("volfog_integrate"),
                         });
                         cpass.set_pipeline(&res.volfog_integrate_pipeline);
                         cpass.set_bind_group(0, bg.as_ref(), &[]);
@@ -11981,10 +12217,18 @@ impl SplatRenderer {
         let custom_graphs = &self.custom_graphs;
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
-        let dir_shadow_view = &self.dir_shadow_view;
-        let dir_shadow_gen = self.dir_shadow_gen;
-        let dir_shadow_res = self.dir_shadow_res;
-        let local_shadow_view = &self.local_shadow_atlas_view;
+        let shadows = ShadowMapBundle {
+            dir_tex: &self.dir_shadow_tex,
+            dir_view: &self.dir_shadow_view,
+            dir_static_tex: &self.dir_shadow_static_tex,
+            dir_static_view: &self.dir_shadow_static_view,
+            dir_gen: self.dir_shadow_gen,
+            dir_res: self.dir_shadow_res,
+            local_tex: &self.local_shadow_atlas_tex,
+            local_view: &self.local_shadow_atlas_view,
+            local_static_tex: &self.local_shadow_static_tex,
+            local_static_view: &self.local_shadow_static_view,
+        };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
         let wrc_targets = &self.wrc_targets;
@@ -11994,7 +12238,7 @@ impl SplatRenderer {
         let out_w_live = vw * settings.pixel_scale.max(1);
         let out_h_live = vh * settings.pixel_scale.max(1);
         graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: dir_shadow_res,
+            shadow_res: shadows.dir_res,
             virtual_w: vw,
             virtual_h: vh,
             output_w: out_w_live,
@@ -12059,10 +12303,7 @@ impl SplatRenderer {
         }
         let mut lighting = Self::build_phase3_lighting_and_gi_passes(
             res,
-            dir_shadow_view,
-            dir_shadow_gen,
-            dir_shadow_res,
-            local_shadow_view,
+            shadows,
             surfel_vol_a,
             surfel_vol_b,
             wrc_targets,
@@ -12163,6 +12404,8 @@ impl SplatRenderer {
             Some((custom_graphs, dyn_tex)),
         );
 
+        self.res.gpu_profiler.mark_submitted();
+        self.res.gpu_profiler.begin_frame(device, queue);
         let exec = graph.execute(
             device,
             queue,
@@ -12171,6 +12414,7 @@ impl SplatRenderer {
             &mut self.bind_cache,
             &mut self.extracted,
         );
+        self.res.gpu_profiler.end_frame(encoder);
         self.last_graph_stats = exec.graph_stats;
         self.last_pool_stats = exec.pool_stats;
         if settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
@@ -12270,10 +12514,18 @@ impl SplatRenderer {
         };
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
-        let dir_shadow_view = &self.dir_shadow_view;
-        let dir_shadow_gen = self.dir_shadow_gen;
-        let dir_shadow_res = self.dir_shadow_res;
-        let local_shadow_view = &self.local_shadow_atlas_view;
+        let shadows = ShadowMapBundle {
+            dir_tex: &self.dir_shadow_tex,
+            dir_view: &self.dir_shadow_view,
+            dir_static_tex: &self.dir_shadow_static_tex,
+            dir_static_view: &self.dir_shadow_static_view,
+            dir_gen: self.dir_shadow_gen,
+            dir_res: self.dir_shadow_res,
+            local_tex: &self.local_shadow_atlas_tex,
+            local_view: &self.local_shadow_atlas_view,
+            local_static_tex: &self.local_shadow_static_tex,
+            local_static_view: &self.local_shadow_static_view,
+        };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
         let wrc_targets = &self.wrc_targets;
@@ -12281,7 +12533,7 @@ impl SplatRenderer {
 
         let mut graph = RenderGraphBuilder::new();
         graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: dir_shadow_res,
+            shadow_res: shadows.dir_res,
             virtual_w: vw,
             virtual_h: vh,
             output_w: vw,
@@ -12314,10 +12566,7 @@ impl SplatRenderer {
         }
         let lighting = Self::build_phase3_lighting_and_gi_passes(
             res,
-            dir_shadow_view,
-            dir_shadow_gen,
-            dir_shadow_res,
-            local_shadow_view,
+            shadows,
             surfel_vol_a,
             surfel_vol_b,
             wrc_targets,
@@ -12444,10 +12693,18 @@ impl SplatRenderer {
         let custom_graphs = &self.custom_graphs;
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
-        let dir_shadow_view = &self.dir_shadow_view;
-        let dir_shadow_gen = self.dir_shadow_gen;
-        let dir_shadow_res = self.dir_shadow_res;
-        let local_shadow_view = &self.local_shadow_atlas_view;
+        let shadows = ShadowMapBundle {
+            dir_tex: &self.dir_shadow_tex,
+            dir_view: &self.dir_shadow_view,
+            dir_static_tex: &self.dir_shadow_static_tex,
+            dir_static_view: &self.dir_shadow_static_view,
+            dir_gen: self.dir_shadow_gen,
+            dir_res: self.dir_shadow_res,
+            local_tex: &self.local_shadow_atlas_tex,
+            local_view: &self.local_shadow_atlas_view,
+            local_static_tex: &self.local_shadow_static_tex,
+            local_static_view: &self.local_shadow_static_view,
+        };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
         let wrc_targets = &self.wrc_targets;
@@ -12455,7 +12712,7 @@ impl SplatRenderer {
 
         let mut graph = RenderGraphBuilder::new();
         graph.blackboard_mut().insert(FrameResolutionConfig {
-            shadow_res: dir_shadow_res,
+            shadow_res: shadows.dir_res,
             virtual_w: vw,
             virtual_h: vh,
             output_w: out_w,
@@ -12520,10 +12777,7 @@ impl SplatRenderer {
         }
         let mut lighting = Self::build_phase3_lighting_and_gi_passes(
             res,
-            dir_shadow_view,
-            dir_shadow_gen,
-            dir_shadow_res,
-            local_shadow_view,
+            shadows,
             surfel_vol_a,
             surfel_vol_b,
             wrc_targets,
@@ -12702,6 +12956,7 @@ impl SplatRenderer {
         pool.encode_snapshot_prev_instances(&mut encoder);
 
         queue.submit(Some(encoder.finish()));
+        self.res.gpu_profiler.mark_submitted();
         let pixels = readback_rgba8_rows(device, &readback, out_h, unpadded_bpr, padded_bpr);
         (out_w, out_h, pixels)
     }
@@ -12763,10 +13018,18 @@ impl SplatRenderer {
         let res = &self.res;
         let mat_buf = &self.retained_materials_buf;
         let mat_ver = self.retained_materials_write_ver;
-        let dir_shadow_view = &self.dir_shadow_view;
-        let dir_shadow_gen = self.dir_shadow_gen;
-        let dir_shadow_res = self.dir_shadow_res;
-        let local_shadow_view = &self.local_shadow_atlas_view;
+        let shadows = ShadowMapBundle {
+            dir_tex: &self.dir_shadow_tex,
+            dir_view: &self.dir_shadow_view,
+            dir_static_tex: &self.dir_shadow_static_tex,
+            dir_static_view: &self.dir_shadow_static_view,
+            dir_gen: self.dir_shadow_gen,
+            dir_res: self.dir_shadow_res,
+            local_tex: &self.local_shadow_atlas_tex,
+            local_view: &self.local_shadow_atlas_view,
+            local_static_tex: &self.local_shadow_static_tex,
+            local_static_view: &self.local_shadow_static_view,
+        };
         let surfel_vol_a = &self.surfel_vol_a;
         let surfel_vol_b = &self.surfel_vol_b;
         let wrc_targets = &self.wrc_targets;
@@ -12776,6 +13039,9 @@ impl SplatRenderer {
             dir_jobs: Vec::new(),
             local_jobs: Vec::new(),
             shadow_dirty: false,
+            shadow_static_dirty: false,
+            shadow_static_ranges: Vec::new(),
+            shadow_dynamic_ranges: Vec::new(),
             run_surfel_gi: false,
             run_world_rc: false,
             surfel_ping: self.surfel_ping,
@@ -12854,10 +13120,7 @@ impl SplatRenderer {
             } else {
                 Self::build_phase3_lighting_and_gi_passes(
                     res,
-                    dir_shadow_view,
-                    dir_shadow_gen,
-                    dir_shadow_res,
-                    local_shadow_view,
+                    shadows,
                     surfel_vol_a,
                     surfel_vol_b,
                     wrc_targets,
@@ -12888,10 +13151,7 @@ impl SplatRenderer {
             } else {
                 Self::build_phase3_lighting_and_gi_passes(
                     res,
-                    dir_shadow_view,
-                    dir_shadow_gen,
-                    dir_shadow_res,
-                    local_shadow_view,
+                    shadows,
                     surfel_vol_a,
                     surfel_vol_b,
                     wrc_targets,
@@ -12922,10 +13182,7 @@ impl SplatRenderer {
             } else {
                 Self::build_phase3_lighting_and_gi_passes(
                     res,
-                    dir_shadow_view,
-                    dir_shadow_gen,
-                    dir_shadow_res,
-                    local_shadow_view,
+                    shadows,
                     surfel_vol_a,
                     surfel_vol_b,
                     wrc_targets,
@@ -12956,10 +13213,7 @@ impl SplatRenderer {
             } else {
                 Self::build_phase3_lighting_and_gi_passes(
                     res,
-                    dir_shadow_view,
-                    dir_shadow_gen,
-                    dir_shadow_res,
-                    local_shadow_view,
+                    shadows,
                     surfel_vol_a,
                     surfel_vol_b,
                     wrc_targets,
@@ -12979,10 +13233,7 @@ impl SplatRenderer {
         } else {
             Self::build_phase3_lighting_and_gi_passes(
                 res,
-                dir_shadow_view,
-                dir_shadow_gen,
-                dir_shadow_res,
-                local_shadow_view,
+                shadows,
                 surfel_vol_a,
                 surfel_vol_b,
                 wrc_targets,
@@ -13084,6 +13335,7 @@ impl SplatRenderer {
         self.last_pool_stats = exec.pool_stats;
 
         queue.submit(Some(encoder.finish()));
+        self.res.gpu_profiler.mark_submitted();
         let pixels = readback_rgba8_rows(device, &readback, out_h, unpadded_bpr, padded_bpr);
         (out_w, out_h, pixels)
     }
@@ -13676,7 +13928,10 @@ fn create_depth_shadow_tex(
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::Depth32Float,
-        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::TEXTURE_BINDING,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+            | wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::COPY_SRC
+            | wgpu::TextureUsages::COPY_DST,
         view_formats: &[],
     });
     let view = tex.create_view(&wgpu::TextureViewDescriptor::default());

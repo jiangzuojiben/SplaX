@@ -1244,6 +1244,26 @@ impl EngineHost {
                 &mut self.pool,
             );
             self.entity_to_instance = meta.entity_to_instance.clone();
+            if self.mpm.particle_count() > 0 {
+                // Mark MPM-owned world-live instances as dynamic shadow casters so static
+                // architecture shadows remain cached while MPM particles cast live overlay shadows.
+                let live_inst_indices: Vec<u32> = self
+                    .pool
+                    .instances_cpu
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, inst)| {
+                        if inst.is_world_space_live() {
+                            Some(i as u32)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for inst_idx in live_inst_indices {
+                    self.pool.mark_instance_dynamic_shadow(inst_idx);
+                }
+            }
             let bindings = meta.skinned_bindings.clone();
             self.upload_skin_bindings(device, queue, &bindings);
             let trail_bindings = meta.terrain_trail_bindings.clone();
@@ -1362,6 +1382,13 @@ impl EngineHost {
                 ];
                 weights_gpu.push(SplatSkinWeightGpu::from_influences(global_idx4, w4));
                 splat_indices.push(b.splat_offset + local_i as u32);
+            }
+            if let Some(&inst_idx) = self
+                .pool
+                .splat_instance_ids_cpu
+                .get(b.splat_offset as usize)
+            {
+                self.pool.mark_instance_dynamic_shadow(inst_idx);
             }
             bone_cursor = bone_cursor.saturating_add(b.bone_count);
         }
@@ -2539,6 +2566,22 @@ impl EngineHost {
         let mut merged_out = ScriptStepOutput::default();
         let eff_cam = self.effective_camera();
         if let Some(mut pw) = self.play_world.take() {
+            let has_script_or_gas = pw
+                .ecs
+                .query::<&engine_ecs::components::ScriptComp>()
+                .iter()
+                .next()
+                .is_some()
+                || pw.ecs.query::<&AbilitySystemComp>().iter().next().is_some()
+                || !self.project.manifest.scripts.autoloads.is_empty()
+                || self.scripts.running_task_count() > 0
+                || !self.pending_clicked_ui_nodes.is_empty();
+            let has_ui_canvas = pw
+                .ecs
+                .query::<&engine_ui::UiCanvasComp>()
+                .iter()
+                .next()
+                .is_some();
             for t in 0..ticks {
                 let step_time = start_t + ((t + 1) as f32) * tick_dt;
                 if let Some((amp, mut rem, dur, freq)) = self.camera_shake {
@@ -2549,24 +2592,30 @@ impl EngineHost {
                         None
                     };
                 }
-                sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
-                self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
+                if has_script_or_gas {
+                    sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
+                }
+                if has_ui_canvas {
+                    self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
+                }
                 let t_in = engine_core::time::Instant::now();
                 self.advance_enhanced_input_tick(tick_dt);
                 self.profiler
                     .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
-                self.push_script_runtime_snapshot(&eff_cam);
-                let t_sc = engine_core::time::Instant::now();
-                let out = self.scripts.step_tick(
-                    &mut pw,
-                    tick_dt,
-                    step_time,
-                    &self.input.pressed,
-                    &self.input.just_pressed,
-                );
-                self.profiler
-                    .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
-                merged_out.extend_from(out);
+                if has_script_or_gas {
+                    self.push_script_runtime_snapshot(&eff_cam);
+                    let t_sc = engine_core::time::Instant::now();
+                    let out = self.scripts.step_tick(
+                        &mut pw,
+                        tick_dt,
+                        step_time,
+                        &self.input.pressed,
+                        &self.input.just_pressed,
+                    );
+                    self.profiler
+                        .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
+                    merged_out.extend_from(out);
+                }
                 if !merged_out.input_actions.is_empty() {
                     let iacts = std::mem::take(&mut merged_out.input_actions);
                     self.apply_script_input_actions(&iacts);
@@ -4548,6 +4597,9 @@ impl EngineHost {
                 false
             };
             let foliage_ran = self.encode_wind_foliage_pass(device, queue, encoder, tick_dt);
+            if skinned || foliage_ran {
+                self.pool.mark_dynamic_shadow_dirty();
+            }
             return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran;
         }
         ran_cpu
@@ -5765,6 +5817,26 @@ impl EngineHost {
                 &mut self.pool,
             );
             self.entity_to_instance = meta.entity_to_instance.clone();
+            if self.mpm.particle_count() > 0 {
+                // Mark MPM-owned world-live instances as dynamic shadow casters so static
+                // architecture shadows remain cached while MPM particles cast live overlay shadows.
+                let live_inst_indices: Vec<u32> = self
+                    .pool
+                    .instances_cpu
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, inst)| {
+                        if inst.is_world_space_live() {
+                            Some(i as u32)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                for inst_idx in live_inst_indices {
+                    self.pool.mark_instance_dynamic_shadow(inst_idx);
+                }
+            }
             let bindings = meta.skinned_bindings.clone();
             self.upload_skin_bindings(device, queue, &bindings);
             for (eid, mats) in live_skin_palettes {
@@ -7220,6 +7292,7 @@ impl EngineHost {
                 debug_mode,
             );
             queue.submit(Some(enc.finish()));
+            self.pool.mark_dynamic_shadow_dirty();
             if ticks > 0 {
                 self.schedule.metrics.physics_runs =
                     self.schedule.metrics.physics_runs.saturating_add(1);
@@ -7292,6 +7365,9 @@ impl EngineHost {
                     self.clock.sim_time,
                     debug_mode,
                 );
+            }
+            if ticks > 0 {
+                self.pool.mark_dynamic_shadow_dirty();
             }
             return ticks > 0;
         }

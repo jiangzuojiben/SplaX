@@ -35,6 +35,12 @@ pub struct DrawIndirectArgs {
 pub struct DualDrawIndirectArgs {
     pub opaque: DrawIndirectArgs,
     pub vol: DrawIndirectArgs,
+    /// Total compacted visible splats (`opaque + vol`) written by `project_splats.wgsl`
+    /// so `GpuRadixSorter` sorts ONLY visible splats via indirect dispatch.
+    pub visible_count: u32,
+    pub _pad0: u32,
+    pub _pad1: u32,
+    pub _pad2: u32,
 }
 
 /// Centralized GPU storage pool shared zero-copy between `engine-physics-mpm` and `engine-render`.
@@ -96,6 +102,18 @@ pub struct GpuSplatPool {
     splat_upload_count: u64,
     instance_write_count: u64,
     material_write_count: u64,
+    /// Static vs Dynamic Shadow Separation state:
+    /// Contiguous `(instance_idx, start_splat, end_splat)` runs for base splats `[0..base_splat_count]`.
+    base_instance_runs: Vec<(u32, u32, u32)>,
+    /// Per-instance flag marking instances whose shadows are rendered in the dynamic overlay pass
+    /// (MPM particles, GPU-skinned characters, moving props in Play mode).
+    dynamic_shadow_instances: Vec<bool>,
+    /// Monotonic version bumped ONLY when static shadow casters/materials/geometry change.
+    static_shadow_ver: u64,
+    /// Monotonic version bumped when dynamic shadow casters move or deform in `live_splats_buf`.
+    dynamic_shadow_ver: u64,
+    /// True if any uploaded base splat carries a non-zero shader `anim_mode` (`(anim_extra.w >> 24) != 0`).
+    has_shader_anim_splats: bool,
 }
 
 impl GpuSplatPool {
@@ -188,6 +206,15 @@ impl GpuSplatPool {
             splat_upload_count: 0,
             instance_write_count: 0,
             material_write_count: 0,
+            base_instance_runs: if initial_count > 0 {
+                vec![(0, 0, initial_count as u32)]
+            } else {
+                Vec::new()
+            },
+            dynamic_shadow_instances: vec![false],
+            static_shadow_ver: 0,
+            dynamic_shadow_ver: 0,
+            has_shader_anim_splats: false,
         }
     }
 
@@ -242,6 +269,84 @@ impl GpuSplatPool {
 
     pub fn material_write_count(&self) -> u64 {
         self.material_write_count
+    }
+
+    pub fn static_shadow_ver(&self) -> u64 {
+        self.static_shadow_ver
+    }
+
+    pub fn dynamic_shadow_ver(&self) -> u64 {
+        self.dynamic_shadow_ver
+    }
+
+    pub fn has_shader_anim_splats(&self) -> bool {
+        self.has_shader_anim_splats
+    }
+
+    /// Promote an instance to the dynamic shadow caster set (excluded from cached static shadow map
+    /// and rendered via fast `LoadOp::Load` overlay each frame it moves/deforms).
+    pub fn mark_instance_dynamic_shadow(&mut self, instance_idx: u32) {
+        let idx = instance_idx as usize;
+        if idx >= self.dynamic_shadow_instances.len() {
+            self.dynamic_shadow_instances.resize(idx + 1, false);
+        }
+        if !self.dynamic_shadow_instances[idx] {
+            self.dynamic_shadow_instances[idx] = true;
+            // Static map must be rebaked once without this instance so it doesn't leave a ghost shadow.
+            self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+        }
+        self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+    }
+
+    /// Signal that dynamic splats in `live_splats_buf` were mutated this frame (MPM / Skinning / Wind).
+    pub fn mark_dynamic_shadow_dirty(&mut self) {
+        self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+    }
+
+    /// Partition `[0..splat_count]` into merged contiguous `(static_ranges, dynamic_ranges)`
+    /// for static-cached + dynamic-overlay shadow rendering.
+    pub fn shadow_partition(&self) -> (Vec<std::ops::Range<u32>>, Vec<std::ops::Range<u32>>) {
+        let mut static_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        let mut dynamic_ranges: Vec<std::ops::Range<u32>> = Vec::new();
+        if self.splat_count == 0 {
+            return (static_ranges, dynamic_ranges);
+        }
+
+        let push_merged = |list: &mut Vec<std::ops::Range<u32>>, start: u32, end: u32| {
+            if start >= end {
+                return;
+            }
+            if let Some(last) = list.last_mut() {
+                if last.end == start {
+                    last.end = end;
+                    return;
+                }
+            }
+            list.push(start..end);
+        };
+
+        if self.base_instance_runs.is_empty() && self.base_splat_count > 0 {
+            push_merged(&mut static_ranges, 0, self.base_splat_count);
+        } else {
+            for &(inst_idx, start, end) in &self.base_instance_runs {
+                let is_dyn = self
+                    .dynamic_shadow_instances
+                    .get(inst_idx as usize)
+                    .copied()
+                    .unwrap_or(false);
+                if is_dyn {
+                    push_merged(&mut dynamic_ranges, start, end);
+                } else {
+                    push_merged(&mut static_ranges, start, end);
+                }
+            }
+        }
+
+        if self.splat_count > self.base_splat_count {
+            push_merged(&mut dynamic_ranges, self.base_splat_count, self.splat_count);
+        }
+
+        (static_ranges, dynamic_ranges)
     }
 
     /// Active splat buffer read by `engine-render::project_splats`.
@@ -354,6 +459,24 @@ impl GpuSplatPool {
 
         self.splat_instance_ids_cpu.clear();
         self.splat_instance_ids_cpu.extend_from_slice(splat_instance_ids);
+        // Rebuild contiguous `(instance_idx, start, end)` runs for Static/Dynamic shadow separation.
+        self.base_instance_runs.clear();
+        if !splat_instance_ids.is_empty() {
+            let mut cur_inst = splat_instance_ids[0];
+            let mut run_start = 0u32;
+            for (i, &iid) in splat_instance_ids.iter().enumerate().skip(1) {
+                if iid != cur_inst {
+                    self.base_instance_runs.push((cur_inst, run_start, i as u32));
+                    cur_inst = iid;
+                    run_start = i as u32;
+                }
+            }
+            self.base_instance_runs
+                .push((cur_inst, run_start, splat_instance_ids.len() as u32));
+        }
+        self.dynamic_shadow_instances.clear();
+        self.dynamic_shadow_instances
+            .resize(instances.len().max(1), false);
         self.upload_instances(device, queue, instances);
         let effective_insts = if instances.is_empty() {
             &[GpuInstance::identity_live(0)][..]
@@ -363,14 +486,25 @@ impl GpuSplatPool {
         queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(effective_insts));
         self.base_instance_count = self.instance_count;
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
 
-        // Scan once on upload for bit-15 volumetric media splats & conservative world AABB
+        // Scan once on upload for bit-15 volumetric media splats, shader-animated splats & conservative world AABB
         let mut any_vol = false;
+        let mut any_shader_anim = false;
         let mut vmin = [f32::INFINITY; 3];
         let mut vmax = [f32::NEG_INFINITY; 3];
         let mut smin = [f32::INFINITY; 3];
         let mut smax = [f32::NEG_INFINITY; 3];
         for (i, s) in splats.iter().enumerate() {
+            let anim_mode = (s.anim_extra[3].to_bits() >> 24) & 0xFF;
+            if anim_mode != 0 {
+                any_shader_anim = true;
+                if let Some(&iid) = splat_instance_ids.get(i) {
+                    if let Some(slot) = self.dynamic_shadow_instances.get_mut(iid as usize) {
+                        *slot = true;
+                    }
+                }
+            }
             let mut wp = [s.pos_density[0], s.pos_density[1], s.pos_density[2]];
             let mut inst_vol = false;
             if let Some(&iid) = splat_instance_ids.get(i) {
@@ -402,6 +536,7 @@ impl GpuSplatPool {
             }
         }
         self.has_vol_tagged_splats = any_vol;
+        self.has_shader_anim_splats = any_shader_anim;
         self.vol_tagged_bounds = if any_vol && vmin[0].is_finite() {
             Some((
                 [vmin[0] - 0.5, vmin[1] - 0.5, vmin[2] - 0.5],
@@ -509,7 +644,11 @@ impl GpuSplatPool {
         queue.write_buffer(&self.instances_buf, 0, bytemuck::cast_slice(effective));
         self.instances_cpu.clear();
         self.instances_cpu.extend_from_slice(effective);
+        if self.dynamic_shadow_instances.len() < effective.len() {
+            self.dynamic_shadow_instances.resize(effective.len(), false);
+        }
         self.instance_write_count = self.instance_write_count.saturating_add(1);
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
     }
 
     /// O(1) single-instance GPU update (96 bytes): zero CPU re-bake, zero splat buffer re-upload!
@@ -523,10 +662,20 @@ impl GpuSplatPool {
         if idx >= self.instances_cpu.len() {
             return false;
         }
+        let changed = bytemuck::bytes_of(&self.instances_cpu[idx]) != bytemuck::bytes_of(&instance);
         self.instances_cpu[idx] = instance;
         let offset = (idx as u64) * std::mem::size_of::<GpuInstance>() as u64;
         queue.write_buffer(&self.instances_buf, offset, bytemuck::bytes_of(&instance));
         self.instance_write_count = self.instance_write_count.saturating_add(1);
+        if changed {
+            if self.use_live {
+                // In Play mode, promote moving props to dynamic shadow overlay once so subsequent
+                // frames never rebake the static architecture shadow map!
+                self.mark_instance_dynamic_shadow(instance_idx);
+            } else {
+                self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+            }
+        }
         true
     }
 
@@ -556,6 +705,7 @@ impl GpuSplatPool {
         self.materials_cpu.clear();
         self.materials_cpu.extend_from_slice(effective);
         self.material_write_count = self.material_write_count.saturating_add(1);
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
     }
 
     /// O(1) single-material GPU update (64 bytes): zero CPU re-bake, zero splat buffer re-upload!
@@ -573,6 +723,7 @@ impl GpuSplatPool {
         let offset = (idx as u64) * std::mem::size_of::<MaterialGpu>() as u64;
         queue.write_buffer(&self.materials_buf, offset, bytemuck::bytes_of(&material));
         self.material_write_count = self.material_write_count.saturating_add(1);
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
         true
     }
 
@@ -828,6 +979,9 @@ impl GpuSplatPool {
         }
         self.instance_count = needed_insts;
         self.instance_write_count = self.instance_write_count.saturating_add(1);
+        if !overlay_instances.is_empty() {
+            self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
+        }
 
         // Update material table tail (preserving base [0..base_m])
         self.materials_cpu.truncate(base_m);
@@ -895,6 +1049,10 @@ impl GpuSplatPool {
                 first_vertex: 0,
                 first_instance: 0,
             },
+            visible_count: 0,
+            _pad0: 0,
+            _pad1: 0,
+            _pad2: 0,
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
     }

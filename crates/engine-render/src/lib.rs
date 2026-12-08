@@ -1,6 +1,7 @@
 pub mod bloom_kernel;
 pub mod custom_graph;
 pub mod dynamic_textures;
+pub mod gpu_profiler;
 pub mod graph;
 pub mod lighting;
 pub mod observability;
