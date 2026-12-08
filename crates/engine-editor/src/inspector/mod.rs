@@ -238,6 +238,7 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "csg_group"
         | "procedural_sdf"
         | "pixel_material"
+        | "material_palette"
         | "splat_paint_layer"
         | "sprite_extrude"
         | "skeleton"
@@ -1136,7 +1137,7 @@ mod tests {
     #[test]
     fn all_50_registered_inspectors_map_to_explicit_categories() {
         let list = components_ui::registered_component_inspectors();
-        assert_eq!(list.len(), 57);
+        assert_eq!(list.len(), 58);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
         for insp in &list {
             let cat = component_category(insp.type_id());
@@ -1150,6 +1151,6 @@ mod tests {
                 cat
             );
         }
-        assert_eq!(counts.values().sum::<usize>(), 57);
+        assert_eq!(counts.values().sum::<usize>(), 58);
     }
 }

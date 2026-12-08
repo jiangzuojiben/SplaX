@@ -144,11 +144,15 @@ impl TextureImage {
         Self::from_image_bytes_resized(bytes, u32::MAX)
     }
 
-    /// Decode any supported raster image format and downscale with triangle filtering if either
-    /// dimension exceeds `max_dim`.
+    /// Decode any supported raster image format (PNG, JPEG, WebP, BMP, or DDS including BC1-BC7)
+    /// and downscale with triangle filtering if either dimension exceeds `max_dim`.
     pub fn from_image_bytes_resized(bytes: &[u8], max_dim: u32) -> Result<Self, String> {
-        let mut img = image::load_from_memory(bytes)
-            .map_err(|e| format!("Failed to decode image texture: {e}"))?;
+        let mut img = if bytes.starts_with(b"DDS ") {
+            decode_dds_to_dynamic_image(bytes)?
+        } else {
+            image::load_from_memory(bytes)
+                .map_err(|e| format!("Failed to decode image texture: {e}"))?
+        };
         let cap = max_dim.max(16);
         if img.width() > cap || img.height() > cap {
             img = img.resize(cap, cap, image::imageops::FilterType::Triangle);
@@ -250,6 +254,10 @@ pub struct MeshPrimitive {
     pub metallic_roughness_texture: Option<TextureBinding>,
     pub metallic_factor: f32,
     pub roughness_factor: f32,
+    /// Optional `KHR_materials_pbrSpecularGlossiness` specular-glossiness texture (RGB = specular, A = gloss).
+    pub specular_glossiness_texture: Option<TextureBinding>,
+    pub specular_factor: [f32; 3],
+    pub glossiness_factor: f32,
     /// Optional ambient occlusion texture (R channel).
     pub occlusion_texture: Option<TextureBinding>,
     pub occlusion_strength: f32,
@@ -669,15 +677,17 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     };
 
-                    // Apply tangent-space normal map perturbation when provided
+                    // Apply tangent-space normal map perturbation when provided (including 2-channel BC5/RG maps)
                     if let Some(ref ntex) = prim.normal_texture {
                         let ns = ntex.sample(uv_0, uv_1);
-                        let ts = Vec3::new(
-                            (ns[0] * 2.0 - 1.0) * nrm_scale,
-                            (ns[1] * 2.0 - 1.0) * nrm_scale,
-                            (ns[2] * 2.0 - 1.0).max(0.05),
-                        )
-                        .normalize_or_zero();
+                        let nx = (ns[0] * 2.0 - 1.0) * nrm_scale;
+                        let ny = (ns[1] * 2.0 - 1.0) * nrm_scale;
+                        let nz = if ns[2] < 0.10 || (ns[2] > 0.985 && (nx * nx + ny * ny) > 0.04) {
+                            (1.0 - nx * nx - ny * ny).max(0.0).sqrt().max(0.05)
+                        } else {
+                            (ns[2] * 2.0 - 1.0).max(0.05)
+                        };
+                        let ts = Vec3::new(nx, ny, nz).normalize_or_zero();
                         if ts.length_squared() > 1e-4 {
                             let (tan_dir, handedness) = if has_tan {
                                 let t0 = prim.tangents[i0];
@@ -725,7 +735,7 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     }
 
-                    // Quantized metallic/roughness material slot lookup
+                    // Quantized metallic/roughness (or Specular-Glossiness converted) material slot lookup
                     let mut local_mat_slot = prim.material_slot;
                     if let (Some(mr_tex), Some(mat_idx), Some(resolver)) = (
                         prim.metallic_roughness_texture.as_ref(),
@@ -735,6 +745,26 @@ pub fn bake_mesh_primitives_with_materials(
                         let mr = mr_tex.sample(uv_0, uv_1);
                         let rough = (mr[1] * rough_factor).clamp(0.0, 1.0);
                         let metal = (mr[2] * metal_factor).clamp(0.0, 1.0);
+                        let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
+                        let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
+                        local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                    } else if let (Some(sg_tex), Some(mat_idx), Some(resolver)) = (
+                        prim.specular_glossiness_texture.as_ref(),
+                        prim.gltf_material_idx,
+                        mr_resolver.as_deref_mut(),
+                    ) {
+                        let sg = sg_tex.sample(uv_0, uv_1);
+                        let gloss = (sg[3] * prim.glossiness_factor).clamp(0.0, 1.0);
+                        let rough = (1.0 - gloss).clamp(0.04, 1.0);
+                        let max_spec = (sg[0] * prim.specular_factor[0])
+                            .max(sg[1] * prim.specular_factor[1])
+                            .max(sg[2] * prim.specular_factor[2])
+                            .clamp(0.0, 1.0);
+                        let metal = if max_spec > 0.20 {
+                            ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
                         let ri = (rough * 3.999).floor().clamp(0.0, 3.0) as u8;
                         let mi = (metal * 3.999).floor().clamp(0.0, 3.0) as u8;
                         local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
@@ -832,6 +862,28 @@ pub fn bake_mesh_primitives_with_materials(
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.skin_weights = skin_weights;
     Ok(wb)
+}
+
+/// Decode mip 0 of a DDS buffer (including DX10 BC1-BC7 compressed textures) into an `image::DynamicImage`.
+fn decode_dds_to_dynamic_image(bytes: &[u8]) -> Result<image::DynamicImage, String> {
+    let mut decoder = dds::Decoder::new(std::io::Cursor::new(bytes))
+        .map_err(|e| format!("Failed to decode DDS header: {e}"))?;
+    let size = decoder.main_size();
+    if size.is_empty() || size.width > 16_384 || size.height > 16_384 {
+        return Err(format!("Invalid DDS dimensions {}x{}", size.width, size.height));
+    }
+    let byte_len = (size.pixels() as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "DDS image byte size overflow".to_string())?;
+    let mut rgba = vec![0u8; byte_len];
+    let view = dds::ImageViewMut::new(&mut rgba, size, dds::ColorFormat::RGBA_U8)
+        .ok_or_else(|| "Failed to allocate DDS ImageViewMut".to_string())?;
+    decoder
+        .read_surface(view)
+        .map_err(|e| format!("Failed to decode DDS surface: {e}"))?;
+    let buf = image::RgbaImage::from_raw(size.width, size.height, rgba)
+        .ok_or_else(|| "Failed to wrap decoded DDS pixels".to_string())?;
+    Ok(image::DynamicImage::ImageRgba8(buf))
 }
 
 #[inline]

@@ -1,0 +1,119 @@
+{
+  "asset": {
+    "version": "2.0",
+    "generator": "SplaX Cornell Box Generator"
+  },
+  "scene": 0,
+  "scenes": [
+    {
+      "nodes": [
+        0
+      ]
+    }
+  ],
+  "nodes": [
+    {
+      "mesh": 0,
+      "name": "CornellBoxBlocks"
+    }
+  ],
+  "meshes": [
+    {
+      "name": "CornellBoxBlocks",
+      "primitives": [
+        {
+          "attributes": {
+            "POSITION": 0,
+            "NORMAL": 1,
+            "TEXCOORD_0": 2
+          },
+          "indices": 3,
+          "material": 0
+        }
+      ]
+    }
+  ],
+  "materials": [
+    {
+      "name": "CornellBoxMatteWhite",
+      "pbrMetallicRoughness": {
+        "baseColorFactor": [
+          0.73,
+          0.73,
+          0.73,
+          1.0
+        ],
+        "metallicFactor": 0.0,
+        "roughnessFactor": 0.9
+      }
+    }
+  ],
+  "buffers": [
+    {
+      "byteLength": 1824,
+      "uri": "data:application/octet-stream;base64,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"
+    }
+  ],
+  "bufferViews": [
+    {
+      "buffer": 0,
+      "byteOffset": 0,
+      "byteLength": 576,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 576,
+      "byteLength": 576,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1152,
+      "byteLength": 384,
+      "target": 34962
+    },
+    {
+      "buffer": 0,
+      "byteOffset": 1536,
+      "byteLength": 288,
+      "target": 34963
+    }
+  ],
+  "accessors": [
+    {
+      "bufferView": 0,
+      "componentType": 5126,
+      "count": 48,
+      "type": "VEC3",
+      "min": [
+        -1.3967191118046056,
+        0.0,
+        -1.3167191118046055
+      ],
+      "max": [
+        1.3567191118046056,
+        2.4,
+        1.1767191118046054
+      ]
+    },
+    {
+      "bufferView": 1,
+      "componentType": 5126,
+      "count": 48,
+      "type": "VEC3"
+    },
+    {
+      "bufferView": 2,
+      "componentType": 5126,
+      "count": 48,
+      "type": "VEC2"
+    },
+    {
+      "bufferView": 3,
+      "componentType": 5125,
+      "count": 72,
+      "type": "SCALAR"
+    }
+  ]
+}

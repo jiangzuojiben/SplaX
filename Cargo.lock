@@ -240,6 +240,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "astc-decode"
+version = "0.3.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2d6058e6202e20b7fa445692ec4b77ca8eb02508091fcd479ea753d9f60e376b"
+
+[[package]]
 name = "async-broadcast"
 version = "0.7.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -877,6 +883,19 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0c87e182de0887fd5361989c677c4e8f5000cd9491d6d563161a8f3a5519fc7f"
 
 [[package]]
+name = "dds"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e917a58e17b27d2f15626c490754ccced7f46592dc5b5f39a3013b89cba5f068"
+dependencies = [
+ "astc-decode",
+ "bitflags 2.13.2",
+ "glam 0.25.0",
+ "resize",
+ "zerocopy",
+]
+
+[[package]]
 name = "dispatch"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1104,10 +1123,10 @@ checksum = "66b7e2430c6dff6a955451e2cfc438f09cea1965a9d6f87f7e3b90decc014099"
 
 [[package]]
 name = "engine-anim"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-curve",
- "glam",
+ "glam 0.29.3",
  "schemars",
  "serde",
  "serde_json",
@@ -1115,16 +1134,17 @@ dependencies = [
 
 [[package]]
 name = "engine-assets"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "bytemuck",
+ "dds",
  "engine-core",
  "engine-destruct",
  "engine-splat",
  "engine-volume",
  "flate2",
- "glam",
+ "glam 0.29.3",
  "image",
  "ron",
  "schemars",
@@ -1134,10 +1154,10 @@ dependencies = [
 
 [[package]]
 name = "engine-audio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cpal",
- "glam",
+ "glam 0.29.3",
  "libloading",
  "log",
  "ron",
@@ -1150,12 +1170,12 @@ dependencies = [
 
 [[package]]
 name = "engine-chemistry"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-gas",
  "engine-terrain",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1164,11 +1184,11 @@ dependencies = [
 
 [[package]]
 name = "engine-cinematics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-curve",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1177,7 +1197,7 @@ dependencies = [
 
 [[package]]
 name = "engine-command"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
@@ -1201,7 +1221,7 @@ dependencies = [
  "engine-vfs",
  "engine-vfx",
  "engine-volume",
- "glam",
+ "glam 0.29.3",
  "schemars",
  "serde",
  "serde_json",
@@ -1209,11 +1229,11 @@ dependencies = [
 
 [[package]]
 name = "engine-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1223,10 +1243,10 @@ dependencies = [
 
 [[package]]
 name = "engine-curve"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1235,10 +1255,10 @@ dependencies = [
 
 [[package]]
 name = "engine-debug"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
- "glam",
+ "glam 0.29.3",
  "log",
  "ron",
  "schemars",
@@ -1248,11 +1268,11 @@ dependencies = [
 
 [[package]]
 name = "engine-destruct"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-splat",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1261,10 +1281,10 @@ dependencies = [
 
 [[package]]
 name = "engine-ecs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
- "glam",
+ "glam 0.29.3",
  "hecs",
  "log",
  "ron",
@@ -1275,7 +1295,7 @@ dependencies = [
 
 [[package]]
 name = "engine-editor"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -1310,7 +1330,7 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "image",
  "log",
  "rfd",
@@ -1322,14 +1342,14 @@ dependencies = [
 
 [[package]]
 name = "engine-gameplay"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-chemistry",
  "engine-core",
  "engine-destruct",
  "engine-splat",
  "engine-terrain",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1338,7 +1358,7 @@ dependencies = [
 
 [[package]]
 name = "engine-gas"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "schemars",
  "serde",
@@ -1347,12 +1367,12 @@ dependencies = [
 
 [[package]]
 name = "engine-gpu"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "engine-core",
  "engine-splat",
- "glam",
+ "glam 0.29.3",
  "log",
  "pollster",
  "wgpu",
@@ -1360,10 +1380,10 @@ dependencies = [
 
 [[package]]
 name = "engine-input"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
- "glam",
+ "glam 0.29.3",
  "libloading",
  "log",
  "ron",
@@ -1374,12 +1394,12 @@ dependencies = [
 
 [[package]]
 name = "engine-pcg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-splat",
  "engine-terrain",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1388,13 +1408,13 @@ dependencies = [
 
 [[package]]
 name = "engine-physics-mpm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "engine-gpu",
  "engine-splat",
  "engine-terrain",
- "glam",
+ "glam 0.29.3",
  "log",
  "serde",
  "wgpu",
@@ -1402,7 +1422,7 @@ dependencies = [
 
 [[package]]
 name = "engine-render"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bitflags 2.13.2",
  "bytemuck",
@@ -1412,7 +1432,7 @@ dependencies = [
  "engine-splat",
  "engine-ui",
  "engine-volume",
- "glam",
+ "glam 0.29.3",
  "image",
  "log",
  "naga",
@@ -1425,7 +1445,7 @@ dependencies = [
 
 [[package]]
 name = "engine-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "crossbeam-channel",
@@ -1457,7 +1477,7 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "image",
  "libloading",
  "log",
@@ -1471,7 +1491,7 @@ dependencies = [
 
 [[package]]
 name = "engine-samples"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
@@ -1494,14 +1514,14 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "ron",
  "serde_json",
 ]
 
 [[package]]
 name = "engine-scene"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-anim",
  "engine-assets",
@@ -1523,7 +1543,7 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1532,7 +1552,7 @@ dependencies = [
 
 [[package]]
 name = "engine-script"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-anim",
  "engine-audio",
@@ -1555,7 +1575,7 @@ dependencies = [
  "engine-vfx",
  "engine-volume",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "js-sys",
  "mlua",
  "ron",
@@ -1566,12 +1586,12 @@ dependencies = [
 
 [[package]]
 name = "engine-splat"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "engine-core",
  "engine-curve",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1580,12 +1600,12 @@ dependencies = [
 
 [[package]]
 name = "engine-terrain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-curve",
  "engine-splat",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1594,7 +1614,7 @@ dependencies = [
 
 [[package]]
 name = "engine-ui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "bytemuck",
@@ -1605,7 +1625,7 @@ dependencies = [
 
 [[package]]
 name = "engine-vfs"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "flate2",
@@ -1618,13 +1638,13 @@ dependencies = [
 
 [[package]]
 name = "engine-vfx"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-curve",
  "engine-splat",
  "engine-wind",
- "glam",
+ "glam 0.29.3",
  "ron",
  "schemars",
  "serde",
@@ -1633,12 +1653,12 @@ dependencies = [
 
 [[package]]
 name = "engine-volume"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
  "engine-core",
  "engine-splat",
- "glam",
+ "glam 0.29.3",
  "schemars",
  "serde",
  "serde_json",
@@ -1646,10 +1666,10 @@ dependencies = [
 
 [[package]]
 name = "engine-wind"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "bytemuck",
- "glam",
+ "glam 0.29.3",
  "schemars",
  "serde",
 ]
@@ -2020,6 +2040,12 @@ dependencies = [
  "log",
  "xml-rs",
 ]
+
+[[package]]
+name = "glam"
+version = "0.25.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "151665d9be52f9bb40fc7966565d39666f2d1e69233571b71b87791c7e0528b3"
 
 [[package]]
 name = "glam"
@@ -3584,6 +3610,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "19b30a45b0cd0bcca8037f3d0dc3421eaf95327a17cad11964fb8179b4fc4832"
 
 [[package]]
+name = "resize"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "71725ecd5e0197b54fe859055b108688472ab6a358f8fbe5cee4a556b1b5bfea"
+dependencies = [
+ "rgb",
+]
+
+[[package]]
 name = "rfd"
 version = "0.15.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3606,6 +3641,12 @@ dependencies = [
  "web-sys",
  "windows-sys 0.59.0",
 ]
+
+[[package]]
+name = "rgb"
+version = "0.8.53"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47b34b781b31e5d73e9fbc8689c70551fd1ade9a19e3e28cfec8580a79290cc4"
 
 [[package]]
 name = "ron"
@@ -3965,7 +4006,7 @@ dependencies = [
 
 [[package]]
 name = "splax"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "engine-anim",
@@ -3999,7 +4040,7 @@ dependencies = [
  "engine-wind",
  "env_logger",
  "flate2",
- "glam",
+ "glam 0.29.3",
  "image",
  "log",
  "ron",
@@ -4012,7 +4053,7 @@ dependencies = [
 
 [[package]]
 name = "splax-player"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-debug",
  "engine-gpu",
@@ -4026,7 +4067,7 @@ dependencies = [
 
 [[package]]
 name = "splax-player-mobile"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "engine-core",
  "engine-debug",
@@ -4041,7 +4082,7 @@ dependencies = [
 
 [[package]]
 name = "splax-player-web"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "engine-core",
@@ -4063,7 +4104,7 @@ dependencies = [
 
 [[package]]
 name = "splax-studio"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -5403,7 +5444,7 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 
 [[package]]
 name = "xtask"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "clap",
  "engine-script",

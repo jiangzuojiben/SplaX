@@ -2032,4 +2032,247 @@ end_header\n".to_vec();
         assert_eq!(raw_wb.splats.len(), 4);
         let _ = MaterialGpu::default();
     }
+
+    #[test]
+    fn dds_bc7_decode_and_resize_succeeds_in_pure_rust() {
+        let w = 32u32;
+        let h = 32u32;
+        let mut pixels = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if x < w / 2 {
+                    pixels[i..i + 4].copy_from_slice(&[240, 90, 30, 255]);
+                } else {
+                    pixels[i..i + 4].copy_from_slice(&[30, 120, 235, 255]);
+                }
+            }
+        }
+        let format = dds::Format::BC7_UNORM;
+        let header = dds::header::Header::new_image(w, h, format);
+        let mut dds_bytes = Vec::new();
+        {
+            let mut encoder = dds::Encoder::new(&mut dds_bytes, format, &header).unwrap();
+            let view =
+                dds::ImageView::new(&pixels, dds::Size::new(w, h), dds::ColorFormat::RGBA_U8)
+                    .unwrap();
+            encoder.write_surface(view).unwrap();
+            encoder.finish().unwrap();
+        }
+        let decoded = mesh_to_splats::TextureImage::from_image_bytes_resized(&dds_bytes, 16)
+            .expect("BC7 DDS must decode and resize cleanly");
+        assert_eq!(decoded.width, 16);
+        assert_eq!(decoded.height, 16);
+        let left_px = decoded.sample_uv(glam::Vec2::new(0.2, 0.5));
+        let right_px = decoded.sample_uv(glam::Vec2::new(0.8, 0.5));
+        assert!(left_px[0] > 0.75 && left_px[2] < 0.30, "left BC7 texel mismatch: {left_px:?}");
+        assert!(right_px[2] > 0.75 && right_px[0] < 0.30, "right BC7 texel mismatch: {right_px:?}");
+    }
+
+    #[test]
+    fn gltf_msft_dds_spec_gloss_clearcoat_and_transmission_decode() {
+        use base64::Engine as _;
+        use engine_splat::types::{unpack_normal_anim, unpack_rgb_ramp};
+        use std::io::Cursor;
+
+        let make_dds_rgba8 = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| -> Vec<u8> {
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            for y in 0..h {
+                for x in 0..w {
+                    let i = ((y * w + x) * 4) as usize;
+                    px[i..i + 4].copy_from_slice(&f(x, y));
+                }
+            }
+            let fmt = dds::Format::BC7_UNORM;
+            let hdr = dds::header::Header::new_image(w, h, fmt);
+            let mut out = Vec::new();
+            let mut enc = dds::Encoder::new(&mut out, fmt, &hdr).unwrap();
+            let view =
+                dds::ImageView::new(&px, dds::Size::new(w, h), dds::ColorFormat::RGBA_U8).unwrap();
+            enc.write_surface(view).unwrap();
+            enc.finish().unwrap();
+            out
+        };
+        let make_png = |w: u32, h: u32, f: &dyn Fn(u32, u32) -> [u8; 4]| -> Vec<u8> {
+            let mut img = image::RgbaImage::new(w, h);
+            for (x, y, p) in img.enumerate_pixels_mut() {
+                *p = image::Rgba(f(x, y));
+            }
+            let mut bytes = Vec::new();
+            image::DynamicImage::ImageRgba8(img)
+                .write_to(&mut Cursor::new(&mut bytes), image::ImageFormat::Png)
+                .unwrap();
+            bytes
+        };
+
+        let diff_dds = make_dds_rgba8(16, 16, &|_, _| [220, 170, 80, 255]);
+        // Left half: shiny metal-like spec (spec ~ 0.95, gloss ~ 0.92); right half: matte dielectric (spec ~ 0.05, gloss ~ 0.15)
+        let sg_dds = make_dds_rgba8(16, 16, &|x, _| {
+            if x < 8 {
+                [242, 242, 242, 235]
+            } else {
+                [12, 12, 12, 38]
+            }
+        });
+        // 2-channel BC5-style normal map (`B = 0`) tilted toward +X
+        let ddna_png = make_png(8, 8, &|_, _| [210, 128, 0, 255]);
+
+        let pos: [[f32; 3]; 8] = [
+            // Quad 0 (SpecGloss): y=0 XZ plane facing +Y
+            [-1.0, 0.0, -1.0],
+            [1.0, 0.0, -1.0],
+            [1.0, 0.0, 1.0],
+            [-1.0, 0.0, 1.0],
+            // Quad 1 (Transmission glass): y=1 XZ plane
+            [-0.5, 1.0, -0.5],
+            [0.5, 1.0, -0.5],
+            [0.5, 1.0, 0.5],
+            [-0.5, 1.0, 0.5],
+        ];
+        let nrm: [[f32; 3]; 8] = [[0.0, 1.0, 0.0]; 8];
+        let uv: [[f32; 2]; 8] = [
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        let idx: [u16; 12] = [0, 2, 1, 0, 3, 2, 4, 6, 5, 4, 7, 6];
+
+        let mut bin = Vec::new();
+        let pos_bytes = bytemuck::cast_slice(&pos);
+        let pos_off = bin.len();
+        bin.extend_from_slice(pos_bytes);
+        let nrm_bytes = bytemuck::cast_slice(&nrm);
+        let nrm_off = bin.len();
+        bin.extend_from_slice(nrm_bytes);
+        let uv_bytes = bytemuck::cast_slice(&uv);
+        let uv_off = bin.len();
+        bin.extend_from_slice(uv_bytes);
+        let idx_bytes = bytemuck::cast_slice(&idx);
+        let idx_off = bin.len();
+        bin.extend_from_slice(idx_bytes);
+
+        let b64 = |b: &[u8]| base64::engine::general_purpose::STANDARD.encode(b);
+        let root = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "extensionsUsed": [
+                "KHR_materials_pbrSpecularGlossiness",
+                "KHR_materials_transmission",
+                "MSFT_texture_dds"
+            ],
+            "buffers": [{
+                "byteLength": bin.len(),
+                "uri": format!("data:application/octet-stream;base64,{}", b64(&bin))
+            }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len() },
+                { "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len() },
+                { "buffer": 0, "byteOffset": uv_off, "byteLength": uv_bytes.len() },
+                { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len() }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 8, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5126, "count": 8, "type": "VEC3" },
+                { "bufferView": 2, "componentType": 5126, "count": 8, "type": "VEC2" },
+                { "bufferView": 3, "componentType": 5123, "count": 12, "type": "SCALAR" }
+            ],
+            "images": [
+                { "uri": "missing_placeholder.png" },
+                { "uri": format!("data:application/octet-stream;base64,{}", b64(&diff_dds)) },
+                { "uri": format!("data:application/octet-stream;base64,{}", b64(&sg_dds)) },
+                { "uri": format!("data:image/png;base64,{}", b64(&ddna_png)) }
+            ],
+            "textures": [
+                { "source": 0, "extensions": { "MSFT_texture_dds": { "source": 1 } } },
+                { "source": 0, "extensions": { "MSFT_texture_dds": { "source": 2 } } },
+                { "source": 3 }
+            ],
+            "materials": [
+                {
+                    "name": "SpecGlossMat",
+                    "normalTexture": { "index": 2 },
+                    "extensions": {
+                        "KHR_materials_pbrSpecularGlossiness": {
+                            "diffuseFactor": [1.0, 1.0, 1.0, 1.0],
+                            "specularFactor": [1.0, 1.0, 1.0],
+                            "glossinessFactor": 1.0,
+                            "diffuseTexture": { "index": 0 },
+                            "specularGlossinessTexture": { "index": 1 }
+                        }
+                    }
+                },
+                {
+                    "name": "GlassMat",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.9, 0.95, 1.0, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.25
+                    },
+                    "extensions": {
+                        "KHR_materials_transmission": { "transmissionFactor": 1.0 }
+                    }
+                }
+            ],
+            "meshes": [{
+                "primitives": [
+                    {
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                        "indices": 3,
+                        "material": 0
+                    },
+                    {
+                        "attributes": { "POSITION": 0, "NORMAL": 1, "TEXCOORD_0": 2 },
+                        "indices": 3,
+                        "material": 1
+                    }
+                ]
+            }],
+            "nodes": [{ "mesh": 0 }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+
+        let json_bytes = serde_json::to_vec(&root).unwrap();
+        let opts = AssetImportOptions {
+            max_splats: 1200,
+            stylize_pixel: true,
+            ..AssetImportOptions::default()
+        };
+        let wb = gltf_codec::decode_gltf("bistro_ext_test.gltf", &json_bytes, &opts)
+            .expect("glTF with MSFT_texture_dds + SpecGloss + Transmission must decode");
+        assert!(!wb.splats.is_empty());
+
+        // Transmission material must map to ClearCoat (shading_model == 2) with low roughness
+        let has_glass_clearcoat = wb.materials.iter().any(|m| {
+            ((m.packed_ext[0] >> 24) & 0xF) == 2
+                && m.pbr_params[1] <= 0.13
+                && (m.packed_ext[1] & 0xFF) >= 204
+        });
+        assert!(has_glass_clearcoat, "Transmission material must produce glossy ClearCoat slot: {:?}", wb.materials);
+
+        // SpecGloss must produce both shiny-metallic and rough-dielectric quantized slots
+        let has_metal_slot = wb.materials.iter().any(|m| m.pbr_params[0] > 0.6 && m.pbr_params[1] < 0.25);
+        let has_matte_slot = wb.materials.iter().any(|m| m.pbr_params[0] < 0.1 && m.pbr_params[1] > 0.6);
+        assert!(has_metal_slot && has_matte_slot, "SpecGloss texture must produce shiny metal & matte slots");
+
+        // 2-channel normal map (`B = 0`) + MSFT_texture_dds warm diffuse color must appear on splats
+        let mut saw_tilted_2ch_n = false;
+        let mut saw_dds_warm = false;
+        for sp in &wb.splats {
+            let (n, _) = unpack_normal_anim(sp.anim_extra[3]);
+            if n.x > 0.25 && n.y > 0.4 {
+                saw_tilted_2ch_n = true;
+            }
+            let (rgb, _) = unpack_rgb_ramp(sp.cov0_color[3]);
+            if rgb[0] > 180 && rgb[2] < 130 {
+                saw_dds_warm = true;
+            }
+        }
+        assert!(saw_tilted_2ch_n, "2-channel normal map (`B=0`) must reconstruct +nz and tilt normal");
+        assert!(saw_dds_warm, "MSFT_texture_dds fallback must supply warm orange-gold diffuse color");
+    }
 }

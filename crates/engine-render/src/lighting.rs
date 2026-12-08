@@ -15,7 +15,19 @@ pub const MAX_LIGHTS_PER_CLUSTER: u32 = 32;
 
 pub const SURFEL_GRID_DIM: u32 = 32;
 pub const SURFEL_GRID_VOXELS: u32 = SURFEL_GRID_DIM * SURFEL_GRID_DIM * SURFEL_GRID_DIM; // 32768
-pub const SURFEL_GRID_MIPS: u32 = 4; // 32 -> 16 -> 8 -> 4
+pub const SURFEL_GRID_MIPS: u32 = 4; // 32 -> 16 -> 8 -> 4 per face/cascade
+pub const SURFEL_CASCADES: u32 = 3;
+pub const SURFEL_FACES: u32 = 6;
+pub const SURFEL_ATLAS_W: u32 = SURFEL_GRID_DIM * 3; // 96
+pub const SURFEL_ATLAS_H: u32 = SURFEL_GRID_DIM * 2; // 64
+pub const SURFEL_ATLAS_D: u32 = SURFEL_GRID_DIM * SURFEL_CASCADES; // 96
+pub const SURFEL_TOTAL_DIRECTED_VOXELS: u32 = SURFEL_CASCADES * SURFEL_FACES * SURFEL_GRID_VOXELS; // 589824
+
+pub const WRC_C0_DIM: u32 = 64;
+pub const WRC_C1_DIM: u32 = 16;
+pub const WRC_C2_DIM: u32 = 8;
+pub const WRC_C3_DIM: u32 = 4;
+pub const WRC_MAX_C0_PROBES: u32 = 32768;
 
 pub const SHADOW_ATLAS_SIZE: u32 = 2048;
 pub const SHADOW_ATLAS_COLS: u32 = 4;
@@ -74,7 +86,7 @@ pub struct LightingUniform {
     pub shadow_tint_voxel: [f32; 4],
     /// `[gtao_radius, gtao_intensity, voxel_ao_intensity, gi_bounce_saturation]`
     pub ao_gi_params: [f32; 4],
-    /// `[surfel_gi_intensity, ssgi_intensity, ssr_intensity, sky_intensity]`
+    /// `[surfel_gi_intensity, reserved_unused, ssr_intensity, sky_intensity]`
     pub gi_weights: [f32; 4],
     /// `[ao_enabled, gi_tier, local_light_count, active_shadow_slots]`
     pub gi_flags: [u32; 4],
@@ -104,6 +116,63 @@ pub struct LightingUniform {
     pub dir_cookie_offset: [f32; 4],
     /// `[far0 - 0.1, far1 - 0.1, (far0 - 0.1) / texel0, (far1 - 0.1) / texel1]` for world-consistent PCSS.
     pub dir_shadow_depth_scale: [f32; 4],
+    /// 3 camera-snapped Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]`.
+    pub surfel_cascades: [[f32; 4]; 3],
+    /// Previous frame 3 Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]` for resolve reprojection.
+    pub surfel_prev_cascades: [[f32; 4]; 3],
+    /// `[stride, reset_flag, 0, 0]`
+    pub surfel_meta: [u32; 4],
+    /// `[ssr_max_roughness, gi_diffuse_color_boost, 0.0, 0.0]`
+    pub rc_gi_params: [f32; 4],
+}
+
+/// 80-byte uniform for World-Space 3D Radiance Cascades (`world_rc.wgsl`, `surfel_gi.wgsl`, `gi_ssr_composite.wgsl`, `volfog_inject.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct WorldRcUniform {
+    /// `[min_x, min_y, min_z, world_size]` of the World RC probe lattice.
+    pub bounds: [f32; 4],
+    /// Previous frame `[min_x, min_y, min_z, world_size]` for `surfel_gi.wgsl` O(1) multi-bounce feedback.
+    pub prev_bounds: [f32; 4],
+    /// Strictly disjoint interval end distances `[t0_end, t1_end, t2_end, t3_end]`.
+    pub intervals: [f32; 4],
+    /// `[cascade_idx (0..3), probe_dim, oct_dim, prev_c1_sh_valid (0|1)]`
+    pub cascade_meta: [u32; 4],
+    /// `[render_w, render_h, max_c0_probes, flags (bit0=rc_active)]`
+    pub screen_meta: [u32; 4],
+}
+
+pub fn snap_world_rc_bounds(focus: Vec3, world_size: f32) -> [f32; 4] {
+    let s1 = (world_size / (WRC_C1_DIM as f32)).max(1e-4);
+    let snapped_center = Vec3::new(
+        (focus.x / s1).round() * s1,
+        (focus.y / s1).round() * s1,
+        (focus.z / s1).round() * s1,
+    );
+    let min_corner = snapped_center - Vec3::splat(world_size * 0.5);
+    [min_corner.x, min_corner.y, min_corner.z, world_size]
+}
+
+pub fn compute_world_rc_intervals(world_size: f32, surfel_cascades: [[f32; 4]; 3]) -> [f32; 4] {
+    let s1 = (world_size / (WRC_C1_DIM as f32)).max(0.25);
+    let v0 = (surfel_cascades[0][3] / (SURFEL_GRID_DIM as f32)).max(0.05);
+    let c2_size = surfel_cascades[2][3].max(16.0);
+    let t0 = (1.85 * s1).max(4.5 * v0);
+    let t1 = (3.2 * t0).max(t0 + 3.0 * s1);
+    let t2 = (3.2 * t1).max(t1 + 6.0 * s1);
+    let t3 = (3.2 * t2).max(c2_size * 0.90);
+    [t0, t1, t2, t3]
+}
+
+fn snap_surfel_cascade(focus: Vec3, world_size: f32) -> [f32; 4] {
+    let vox = (world_size / (SURFEL_GRID_DIM as f32)).max(1e-4);
+    let snapped_center = Vec3::new(
+        (focus.x / vox).round() * vox,
+        (focus.y / vox).round() * vox,
+        (focus.z / vox).round() * vox,
+    );
+    let min_corner = snapped_center - Vec3::splat(world_size * 0.5);
+    [min_corner.x, min_corner.y, min_corner.z, world_size]
 }
 
 impl Default for LightingUniform {
@@ -204,15 +273,23 @@ pub fn prepare_frame_lighting(
     let surfel_size = surfel_half * 2.0;
     let surfel_min = scene_center - Vec3::splat(surfel_half);
 
+    // Cascade 0 centered around camera target (clamped inside scene bounds) with exact voxel-snapped min corners.
+    let focus = camera
+        .target
+        .clamp(scene_center - Vec3::splat(scene_radius), scene_center + Vec3::splat(scene_radius));
+    let c0_size = (scene_radius * 0.65).clamp(6.0, 12.0);
+    let c1_size = (c0_size * 2.25).clamp(13.5, 28.0);
+    let c2_size = (scene_radius * 2.30).max(c1_size * 2.0).clamp(24.0, 80.0);
+    let surfel_cascades = [
+        snap_surfel_cascade(focus, c0_size),
+        snap_surfel_cascade(focus, c1_size),
+        snap_surfel_cascade(scene_center, c2_size),
+    ];
+
     let cascade_res = settings.lighting.shadow_resolution.clamp(256, 2048);
     let cascade_count = input.sun_cascade_count.clamp(1, 2);
     let c0_radius = (scene_radius * 0.72).clamp(2.0, 18.0);
     let c1_radius = (scene_radius * 1.35).max(c0_radius * 1.8);
-
-    // Center cascade 0 on camera target (clamped near scene) for maximum detail near the viewer
-    let focus = camera
-        .target
-        .clamp(scene_center - Vec3::splat(scene_radius), scene_center + Vec3::splat(scene_radius));
     let (vp0, view0, texel0, sx0, far0) =
         build_texel_snapped_ortho_cascade(sun_dir, focus, c0_radius, cascade_res);
     let (vp1, view1, texel1, sx1, far1) =
@@ -548,7 +625,7 @@ pub fn prepare_frame_lighting(
         ],
         gi_weights: [
             settings.lighting.surfel_gi_intensity.clamp(0.0, 3.0),
-            settings.lighting.ssgi_intensity.clamp(0.0, 3.0),
+            0.0,
             settings.lighting.ssr_intensity.clamp(0.0, 2.0),
             settings.lighting.sky_intensity.clamp(0.0, 3.0),
         ],
@@ -585,6 +662,15 @@ pub fn prepare_frame_lighting(
             (far0 - 0.1).max(0.1) / texel0.max(1e-4),
             (far1 - 0.1).max(0.1) / texel1.max(1e-4),
         ],
+        surfel_cascades,
+        surfel_prev_cascades: surfel_cascades,
+        surfel_meta: [1, if frame_index == 0 { 1 } else { 0 }, 0, 0],
+        rc_gi_params: [
+            settings.lighting.ssr_max_roughness.clamp(0.05, 0.75),
+            settings.lighting.gi_diffuse_color_boost.clamp(0.5, 2.0),
+            0.0,
+            0.0,
+        ],
     };
 
     let mut hasher = DefaultHasher::new();
@@ -613,6 +699,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShadowSlotGpu>(), 80);
         assert_eq!(std::mem::size_of::<ShadowPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<LightingUniform>() % 16, 0);
+        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 80);
     }
 
     #[test]

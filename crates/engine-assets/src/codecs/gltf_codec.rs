@@ -473,19 +473,85 @@ impl GltfMaterialTable {
             return slots;
         }
         let pbr = mat.get("pbrMetallicRoughness");
-        let has_mr_tex = pbr
-            .and_then(|p| p.get("metallicRoughnessTexture"))
-            .is_some();
-        let metallic = pbr
-            .and_then(|p| p.get("metallicFactor"))
+        let sg_ext = mat
+            .get("extensions")
+            .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"));
+        let trans_ext = mat
+            .get("extensions")
+            .and_then(|e| e.get("KHR_materials_transmission"));
+        let cc_ext = mat
+            .get("extensions")
+            .and_then(|e| e.get("KHR_materials_clearcoat"));
+
+        let (mut metallic, mut roughness, mut spec_val) = if let Some(pbr) = pbr {
+            let has_mr_tex = pbr.get("metallicRoughnessTexture").is_some();
+            let m = pbr
+                .get("metallicFactor")
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32).clamp(0.0, 1.0))
+                .unwrap_or(if has_mr_tex { 1.0 } else { 0.0 });
+            let r = pbr
+                .get("roughnessFactor")
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32).clamp(0.04, 1.0))
+                .unwrap_or(if has_mr_tex { 1.0 } else { 0.72 });
+            (m, r, 0.5f32)
+        } else if let Some(sg) = sg_ext {
+            let has_sg_tex = sg.get("specularGlossinessTexture").is_some();
+            let gloss = sg
+                .get("glossinessFactor")
+                .and_then(|v| v.as_f64())
+                .map(|v| (v as f32).clamp(0.0, 1.0))
+                .unwrap_or(1.0);
+            let max_spec = sg
+                .get("specularFactor")
+                .and_then(|v| v.as_array())
+                .filter(|a| a.len() >= 3)
+                .map(|a| {
+                    let r = a[0].as_f64().unwrap_or(1.0) as f32;
+                    let g = a[1].as_f64().unwrap_or(1.0) as f32;
+                    let b = a[2].as_f64().unwrap_or(1.0) as f32;
+                    r.max(g).max(b).clamp(0.0, 1.0)
+                })
+                .unwrap_or(1.0);
+            let m = if has_sg_tex || max_spec <= 0.20 {
+                0.0
+            } else {
+                ((max_spec - 0.04) / 0.96).clamp(0.0, 1.0)
+            };
+            let r = if has_sg_tex {
+                0.55
+            } else {
+                (1.0 - gloss).clamp(0.04, 1.0)
+            };
+            (m, r, 0.5f32)
+        } else {
+            (0.0f32, 0.72f32, 0.5f32)
+        };
+
+        let transmission = trans_ext
+            .and_then(|t| t.get("transmissionFactor"))
             .and_then(|v| v.as_f64())
             .map(|v| (v as f32).clamp(0.0, 1.0))
-            .unwrap_or(if has_mr_tex { 1.0 } else { 0.0 });
-        let roughness = pbr
-            .and_then(|p| p.get("roughnessFactor"))
+            .unwrap_or(0.0);
+        let mut clear_coat = cc_ext
+            .and_then(|c| c.get("clearcoatFactor"))
+            .and_then(|v| v.as_f64())
+            .map(|v| (v as f32).clamp(0.0, 1.0))
+            .unwrap_or(0.0);
+        let mut clear_coat_roughness = cc_ext
+            .and_then(|c| c.get("clearcoatRoughnessFactor"))
             .and_then(|v| v.as_f64())
             .map(|v| (v as f32).clamp(0.04, 1.0))
-            .unwrap_or(if has_mr_tex { 1.0 } else { 0.72 });
+            .unwrap_or(0.12);
+
+        if transmission > 0.1 {
+            metallic = 0.0;
+            roughness = roughness.min(0.12);
+            spec_val = 0.9;
+            clear_coat = clear_coat.max(0.85);
+            clear_coat_roughness = clear_coat_roughness.min(0.06);
+        }
 
         let emissive_factor = mat
             .get("emissiveFactor")
@@ -523,6 +589,8 @@ impl GltfMaterialTable {
             0 // Unlit
         } else if double_sided && alpha_mode == "MASK" {
             3 // TwoSidedFoliage
+        } else if clear_coat > 0.01 {
+            2 // ClearCoat
         } else {
             1 // DefaultLit
         };
@@ -552,13 +620,13 @@ impl GltfMaterialTable {
             1.0,
             metallic,
             roughness,
-            0.5,
+            spec_val,
             1.0,
             base_emissive.0,
             base_emissive.1,
             shading_model,
-            0.0,
-            0.1,
+            clear_coat,
+            clear_coat_roughness,
             [255, 180, 140],
             0.5,
             self.footprint,
@@ -583,13 +651,13 @@ impl GltfMaterialTable {
                 1.0,
                 metallic,
                 roughness,
-                0.5,
+                spec_val,
                 1.0,
                 em_rgb,
                 emissive_strength.max(1.0),
                 shading_model,
-                0.0,
-                0.1,
+                clear_coat,
+                clear_coat_roughness,
                 [255, 180, 140],
                 0.5,
                 self.footprint,
@@ -649,6 +717,18 @@ fn collect_referenced_texture_indices(root: &Value) -> HashSet<usize> {
             mark_tex(pbr.get("baseColorTexture"));
             mark_tex(pbr.get("metallicRoughnessTexture"));
         }
+        if let Some(exts) = mat.get("extensions") {
+            if let Some(sg) = exts.get("KHR_materials_pbrSpecularGlossiness") {
+                mark_tex(sg.get("diffuseTexture"));
+                mark_tex(sg.get("specularGlossinessTexture"));
+            }
+            if let Some(cc) = exts.get("KHR_materials_clearcoat") {
+                mark_tex(cc.get("clearcoatTexture"));
+            }
+            if let Some(tr) = exts.get("KHR_materials_transmission") {
+                mark_tex(tr.get("transmissionTexture"));
+            }
+        }
         mark_tex(mat.get("normalTexture"));
         mark_tex(mat.get("occlusionTexture"));
         mark_tex(mat.get("emissiveTexture"));
@@ -671,21 +751,28 @@ fn load_gltf_textures(
 
     let ref_tex = collect_referenced_texture_indices(root);
     let mut ref_images: HashSet<usize> = HashSet::new();
+    let insert_tex_sources = |tex: &Value, dst: &mut HashSet<usize>| {
+        if let Some(img_idx) = tex.get("source").and_then(|v| v.as_u64()) {
+            dst.insert(img_idx as usize);
+        }
+        if let Some(dds_idx) = tex
+            .get("extensions")
+            .and_then(|e| e.get("MSFT_texture_dds"))
+            .and_then(|d| d.get("source"))
+            .and_then(|v| v.as_u64())
+        {
+            dst.insert(dds_idx as usize);
+        }
+    };
     if let Some(t_arr) = tex_arr {
         if ref_tex.is_empty() {
             for tex in t_arr {
-                if let Some(img_idx) = tex.get("source").and_then(|v| v.as_u64()) {
-                    ref_images.insert(img_idx as usize);
-                }
+                insert_tex_sources(tex, &mut ref_images);
             }
         } else {
             for tex_idx in ref_tex {
-                if let Some(img_idx) = t_arr
-                    .get(tex_idx)
-                    .and_then(|t| t.get("source"))
-                    .and_then(|v| v.as_u64())
-                {
-                    ref_images.insert(img_idx as usize);
+                if let Some(tex) = t_arr.get(tex_idx) {
+                    insert_tex_sources(tex, &mut ref_images);
                 }
             }
         }
@@ -723,11 +810,19 @@ fn load_gltf_textures(
         t_arr
             .iter()
             .map(|tex| {
-                let image = tex
+                let primary_img = tex
                     .get("source")
                     .and_then(|v| v.as_u64())
                     .and_then(|img_idx| decoded_images.get(img_idx as usize))
-                    .and_then(|opt| opt.as_ref().map(Arc::clone))?;
+                    .and_then(|opt| opt.as_ref().map(Arc::clone));
+                let image = primary_img.or_else(|| {
+                    tex.get("extensions")
+                        .and_then(|e| e.get("MSFT_texture_dds"))
+                        .and_then(|d| d.get("source"))
+                        .and_then(|v| v.as_u64())
+                        .and_then(|img_idx| decoded_images.get(img_idx as usize))
+                        .and_then(|opt| opt.as_ref().map(Arc::clone))
+                })?;
                 let sampler = tex
                     .get("sampler")
                     .and_then(|v| v.as_u64())
@@ -1286,6 +1381,9 @@ fn decode_gltf_triangle_primitive(
     let mut metallic_roughness_texture: Option<TextureBinding> = None;
     let mut metallic_factor = 1.0f32;
     let mut roughness_factor = 1.0f32;
+    let mut specular_glossiness_texture: Option<TextureBinding> = None;
+    let mut specular_factor = [1.0f32; 3];
+    let mut glossiness_factor = 1.0f32;
     let mut occlusion_texture: Option<TextureBinding> = None;
     let mut occlusion_strength = 1.0f32;
     let mut alpha_mode = AlphaMode::Opaque;
@@ -1320,6 +1418,38 @@ fn decode_gltf_triangle_primitive(
                 }
                 if let Some(rf) = pbr.get("roughnessFactor").and_then(|v| v.as_f64()) {
                     roughness_factor = (rf as f32).clamp(0.04, 1.0);
+                }
+            } else if let Some(sg) = mat
+                .get("extensions")
+                .and_then(|e| e.get("KHR_materials_pbrSpecularGlossiness"))
+            {
+                if let Some(df) = sg.get("diffuseFactor").and_then(|v| v.as_array()) {
+                    if df.len() == 4 {
+                        base_color = [
+                            linear_to_srgb_u8(df[0].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            linear_to_srgb_u8(df[1].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            linear_to_srgb_u8(df[2].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
+                            df[3].as_f64().unwrap_or(1.0) as f32,
+                        ];
+                    }
+                }
+                if let Some(d_tex) = sg.get("diffuseTexture") {
+                    texture = parse_texture_binding(d_tex, textures);
+                }
+                if let Some(sg_tex) = sg.get("specularGlossinessTexture") {
+                    specular_glossiness_texture = parse_texture_binding(sg_tex, textures);
+                }
+                if let Some(sf) = sg.get("specularFactor").and_then(|v| v.as_array()) {
+                    if sf.len() >= 3 {
+                        specular_factor = [
+                            (sf[0].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (sf[1].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (sf[2].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                        ];
+                    }
+                }
+                if let Some(gf) = sg.get("glossinessFactor").and_then(|v| v.as_f64()) {
+                    glossiness_factor = (gf as f32).clamp(0.0, 1.0);
                 }
             }
             if let Some(ntex) = mat.get("normalTexture") {
@@ -1378,6 +1508,9 @@ fn decode_gltf_triangle_primitive(
         metallic_roughness_texture,
         metallic_factor,
         roughness_factor,
+        specular_glossiness_texture,
+        specular_factor,
+        glossiness_factor,
         occlusion_texture,
         occlusion_strength,
         alpha_mode,

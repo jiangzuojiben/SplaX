@@ -207,11 +207,10 @@ pub enum DebugView {
     ShadowCascades = 21,
     LightComplexity = 22,
 
-    // ── Indirect Lighting & GI Breakdown (23..=28) ──
+    // ── Indirect Lighting & GI Breakdown (23..=28; discriminant 26 reserved legacy Ssgi) ──
     IndirectLighting = 23,
     SkyIbl = 24,
     SurfelVct = 25,
-    Ssgi = 26,
     Ssr = 27,
     BentNormals = 28,
 
@@ -228,11 +227,13 @@ pub enum DebugView {
     ShadingModel = 36,
     PbrValidator = 37,
 
-    // ── PostFX, Exposure & Safety (38..=41) ──
+    // ── PostFX, Exposure & Safety (38..=42) ──
     PreTonemapHdr = 38,
     Bloom = 39,
     FalseColorExposure = 40,
     NanInfDetector = 41,
+    #[serde(alias = "ssrc", alias = "ssgi")]
+    WorldRc = 42,
 }
 
 impl DebugView {
@@ -252,7 +253,7 @@ impl DebugView {
         DebugView::Reflections,
         DebugView::SkyIbl,
         DebugView::SurfelVct,
-        DebugView::Ssgi,
+        DebugView::WorldRc,
         DebugView::Ssr,
         DebugView::Ao,
         DebugView::BentNormals,
@@ -297,7 +298,7 @@ impl DebugView {
             | Self::Reflections
             | Self::SkyIbl
             | Self::SurfelVct
-            | Self::Ssgi
+            | Self::WorldRc
             | Self::Ssr
             | Self::Ao
             | Self::BentNormals => DebugViewCategory::IndirectGi,
@@ -342,7 +343,7 @@ impl DebugView {
             Self::Reflections => "Indirect Specular (Reflections)",
             Self::SkyIbl => "Sky IBL Only",
             Self::SurfelVct => "Surfel VCT Bounce",
-            Self::Ssgi => "Hi-Z SSGI Only",
+            Self::WorldRc => "World 3D RC (Radiance Cascades)",
             Self::Ssr => "Hi-Z SSR Only",
             Self::Ao => "Hybrid AO (Voxel + GTAO)",
             Self::BentNormals => "Bent Normals",
@@ -389,7 +390,7 @@ impl DebugView {
             Self::Reflections => "Reflections",
             Self::SkyIbl => "Sky IBL",
             Self::SurfelVct => "Surfel VCT",
-            Self::Ssgi => "SSGI",
+            Self::WorldRc => "World 3D RC",
             Self::Ssr => "SSR",
             Self::Ao => "Hybrid AO",
             Self::BentNormals => "Bent Norm",
@@ -437,7 +438,8 @@ impl DebugView {
             "reflections" | "indirect_specular" | "refl" => Some(Self::Reflections),
             "sky" | "sky_ibl" | "ibl" => Some(Self::SkyIbl),
             "vct" | "surfel_vct" | "surfel" => Some(Self::SurfelVct),
-            "ssgi" => Some(Self::Ssgi),
+            "world_rc" | "world_3d_rc" | "wrc" | "radiance_cascades" | "rc" | "ssrc"
+            | "2.5d_ssrc" | "ssgi" => Some(Self::WorldRc),
             "ssr" => Some(Self::Ssr),
             "ao" | "hybrid_ao" => Some(Self::Ao),
             "bent" | "bent_normals" | "bent_normal" => Some(Self::BentNormals),
@@ -584,9 +586,9 @@ pub struct RenderShowFlags {
     #[serde(default = "default_true")]
     pub surfel_vct: bool,
     #[serde(default = "default_true")]
-    pub ssgi: bool,
-    #[serde(default = "default_true")]
     pub ssr: bool,
+    #[serde(default = "default_true", alias = "ssrc")]
+    pub world_rc: bool,
     #[serde(default = "default_true")]
     pub hybrid_ao: bool,
     #[serde(default = "default_true")]
@@ -604,8 +606,8 @@ impl Default for RenderShowFlags {
             local_lights: true,
             sky_ibl: true,
             surfel_vct: true,
-            ssgi: true,
             ssr: true,
+            world_rc: true,
             hybrid_ao: true,
             emissive: true,
             bloom: true,
@@ -619,13 +621,23 @@ impl RenderShowFlags {
     pub const BIT_LOCAL_LIGHTS: u32 = 1 << 1;
     pub const BIT_SKY_IBL: u32 = 1 << 2;
     pub const BIT_SURFEL_VCT: u32 = 1 << 3;
-    pub const BIT_SSGI: u32 = 1 << 4;
+    // Bit `1 << 4` reserved legacy `SSGI` (keep bit layout intact for GPU shaders).
     pub const BIT_SSR: u32 = 1 << 5;
     pub const BIT_HYBRID_AO: u32 = 1 << 6;
     pub const BIT_EMISSIVE: u32 = 1 << 7;
     pub const BIT_BLOOM: u32 = 1 << 8;
     pub const BIT_VOLUMETRICS: u32 = 1 << 9;
-    pub const ALL_MASK: u32 = 0x3FF;
+    pub const BIT_WORLD_RC: u32 = 1 << 10;
+    pub const ALL_MASK: u32 = Self::BIT_DIRECT_SUN
+        | Self::BIT_LOCAL_LIGHTS
+        | Self::BIT_SKY_IBL
+        | Self::BIT_SURFEL_VCT
+        | Self::BIT_SSR
+        | Self::BIT_HYBRID_AO
+        | Self::BIT_EMISSIVE
+        | Self::BIT_BLOOM
+        | Self::BIT_VOLUMETRICS
+        | Self::BIT_WORLD_RC;
 
     pub fn to_bitmask(self) -> u32 {
         let mut m = 0u32;
@@ -633,12 +645,12 @@ impl RenderShowFlags {
         if self.local_lights { m |= Self::BIT_LOCAL_LIGHTS; }
         if self.sky_ibl { m |= Self::BIT_SKY_IBL; }
         if self.surfel_vct { m |= Self::BIT_SURFEL_VCT; }
-        if self.ssgi { m |= Self::BIT_SSGI; }
         if self.ssr { m |= Self::BIT_SSR; }
         if self.hybrid_ao { m |= Self::BIT_HYBRID_AO; }
         if self.emissive { m |= Self::BIT_EMISSIVE; }
         if self.bloom { m |= Self::BIT_BLOOM; }
         if self.volumetrics { m |= Self::BIT_VOLUMETRICS; }
+        if self.world_rc { m |= Self::BIT_WORLD_RC; }
         m
     }
 
@@ -986,28 +998,35 @@ pub enum GiTier {
     SkyShOnly = 0,
     /// Tier 1 + Tier 2: 3DGS Surfel Radiance Volume + 5-Cone Voxel Cone Tracing (zero noise, multi-bounce).
     SurfelVct = 1,
-    /// Full stack: Sky SH/IBL + Surfel VCT + Virtual Hi-Z SSGI + Hi-Z SSR.
+    /// Full stack: Sky SH/IBL + Anisotropic Surfel Clipmap VCT + World-Space 3D Radiance Cascades + Hi-Z SSR.
     #[default]
-    FullVctSsgiSsr = 2,
+    #[serde(alias = "full_vct_ssgi_ssr", alias = "radiance_cascades")]
+    WorldRcVctSsr = 2,
 }
 
 impl GiTier {
     pub const ALL: [GiTier; 3] = [
         GiTier::SkyShOnly,
         GiTier::SurfelVct,
-        GiTier::FullVctSsgiSsr,
+        GiTier::WorldRcVctSsr,
     ];
 
     pub fn label(self) -> &'static str {
         match self {
             Self::SkyShOnly => "Tier 1: Sky SH + IBL",
-            Self::SurfelVct => "Tier 2: 3DGS Surfel VCT",
-            Self::FullVctSsgiSsr => "Tier 3: VCT + SSGI + SSR",
+            Self::SurfelVct => "Tier 2: Anisotropic Surfel Clipmap VCT",
+            Self::WorldRcVctSsr => "Tier 3: World 3D RC + VCT + SSR",
         }
     }
 }
 
 /// Real-time Shadows, Hybrid AO, and Multi-Tier GI settings (backwards-compatible via `#[serde(default)]`).
+fn default_gi_diffuse_color_boost() -> f32 {
+    1.25
+}
+fn default_ssr_max_roughness() -> f32 {
+    0.45
+}
 fn default_pcss_light_size() -> f32 {
     0.04
 }
@@ -1059,10 +1078,13 @@ pub struct LightingSettings {
     pub voxel_ao_intensity: f32,
     pub gi_tier: GiTier,
     pub surfel_gi_intensity: f32,
-    pub ssgi_intensity: f32,
     pub ssr_intensity: f32,
     pub gi_bounce_saturation: f32,
     pub sky_intensity: f32,
+    #[serde(default = "default_gi_diffuse_color_boost")]
+    pub gi_diffuse_color_boost: f32,
+    #[serde(default = "default_ssr_max_roughness")]
+    pub ssr_max_roughness: f32,
 }
 
 impl Default for LightingSettings {
@@ -1090,12 +1112,13 @@ impl Default for LightingSettings {
             gtao_radius: 0.65,
             gtao_intensity: 0.85,
             voxel_ao_intensity: 0.65,
-            gi_tier: GiTier::FullVctSsgiSsr,
+            gi_tier: GiTier::WorldRcVctSsr,
             surfel_gi_intensity: 1.0,
-            ssgi_intensity: 0.65,
             ssr_intensity: 0.75,
             gi_bounce_saturation: 1.15,
             sky_intensity: 1.0,
+            gi_diffuse_color_boost: default_gi_diffuse_color_boost(),
+            ssr_max_roughness: default_ssr_max_roughness(),
         }
     }
 }
@@ -2607,6 +2630,9 @@ mod tests {
         assert_eq!(DebugView::from_name("indirect"), Some(DebugView::IndirectLighting));
         assert_eq!(DebugView::from_name("sky_ibl"), Some(DebugView::SkyIbl));
         assert_eq!(DebugView::from_name("vct"), Some(DebugView::SurfelVct));
+        assert_eq!(DebugView::from_name("world_rc"), Some(DebugView::WorldRc));
+        assert_eq!(DebugView::from_name("ssrc"), Some(DebugView::WorldRc));
+        assert_eq!(DebugView::from_name("ssgi"), Some(DebugView::WorldRc));
         assert_eq!(DebugView::from_name("lighting_only"), Some(DebugView::LightingOnly));
         assert_eq!(DebugView::from_name("ev"), Some(DebugView::FalseColorExposure));
         assert_eq!(DebugView::from_name("nan"), Some(DebugView::NanInfDetector));
@@ -2615,6 +2641,7 @@ mod tests {
         assert!(cfg.is_default_clean());
         assert_eq!(cfg.show_flags.to_bitmask(), RenderShowFlags::ALL_MASK);
         cfg.show_flags.direct_sun = false;
+        cfg.show_flags.world_rc = false;
         cfg.override_neutral_albedo = true;
         cfg.override_roughness = Some(0.25);
         cfg.compare_mode = DebugCompareMode::SplitScreen;
@@ -2622,10 +2649,33 @@ mod tests {
         assert!(!cfg.is_default_clean());
         let (flags, params) = cfg.to_uniform_pair();
         assert_eq!(flags[0] & RenderShowFlags::BIT_DIRECT_SUN, 0);
+        assert_eq!(flags[0] & RenderShowFlags::BIT_WORLD_RC, 0);
         assert_eq!(flags[1], 0b011);
         assert_eq!(flags[2], DebugCompareMode::SplitScreen as u32);
         assert!((params[0] - 0.62).abs() < 1e-5);
         assert!((params[1] - 0.25).abs() < 1e-5);
         assert_eq!(std::mem::size_of::<RenderDebugUniform>(), 32);
+    }
+
+    #[test]
+    fn legacy_ron_gi_aliases_deserialize_cleanly() {
+        assert_eq!(ron::from_str::<DebugView>("ssrc").unwrap(), DebugView::WorldRc);
+        assert_eq!(ron::from_str::<DebugView>("ssgi").unwrap(), DebugView::WorldRc);
+        assert_eq!(
+            ron::from_str::<GiTier>("full_vct_ssgi_ssr").unwrap(),
+            GiTier::WorldRcVctSsr
+        );
+        assert_eq!(
+            ron::from_str::<GiTier>("radiance_cascades").unwrap(),
+            GiTier::WorldRcVctSsr
+        );
+
+        let flags: RenderShowFlags = ron::from_str("(ssrc: false, ssgi: false)").unwrap();
+        assert!(!flags.world_rc);
+        assert!(flags.direct_sun);
+
+        let lighting: LightingSettings =
+            ron::from_str("(gi_tier: full_vct_ssgi_ssr, ssgi_intensity: 1.05)").unwrap();
+        assert_eq!(lighting.gi_tier, GiTier::WorldRcVctSsr);
     }
 }

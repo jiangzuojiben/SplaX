@@ -47,6 +47,10 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
+    surfel_cascades: array<vec4<f32>, 3>,
+    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_meta: vec4<u32>,
+    rc_gi_params: vec4<f32>,
 };
 
 // Group 0: Uniforms + 7/8 Storage Buffers (strictly <= wgpu Limits::default()!)
@@ -222,37 +226,24 @@ fn sample_volume_at_world(vol: VolumeInstanceGpu, world_pos: vec3<f32>, time: f3
     return vec3<f32>(max(dt.r, 0.0), max(dt.g, 0.0), gi_occ);
 }
 
-// Evaluate Sky L2 SH isotropic ambient for volumetrics (DC band + indoor voxel occlusion)
+// Evaluate Sky L2 SH isotropic ambient for volumetrics (DC band + enclosed 6-face clipmap occlusion)
 fn eval_sky_ambient_vol(world_pos: vec3<f32>) -> vec3<f32> {
     if ((light_u.debug_flags.x & 4u) == 0u || light_u.sky_zenith.w <= 1e-4) {
         return vec3<f32>(0.0);
     }
-    var sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
-    let grid_size = light_u.surfel_bounds.w;
-    if (grid_size > 1e-4) {
-        let uvw = (world_pos - light_u.surfel_bounds.xyz) / grid_size;
-        if (all(uvw >= vec3<f32>(0.0)) && all(uvw <= vec3<f32>(1.0))) {
-            let occ_den = textureSampleLevel(surfel_vol, linear_sampler, uvw, 2.0).a;
-            sky_dc = sky_dc * (1.0 - clamp(occ_den * 0.65, 0.0, 0.85));
-        }
-    }
-    return sky_dc;
+    let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
+    let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.5, light_u.surfel_cascades);
+    return sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
 }
 
-// Sample SplaX 32^3 4-Mip Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
+// Sample 3-Cascade 6-Face Anisotropic Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
 fn eval_surfel_gi_vol(world_pos: vec3<f32>) -> vec3<f32> {
-    let bmin = light_u.surfel_bounds.xyz;
-    let grid_size = light_u.surfel_bounds.w;
-    if (light_u.gi_flags.y == 0u || (light_u.debug_flags.x & 8u) == 0u || grid_size <= 1e-4) {
+    if (light_u.gi_flags.y == 0u || (light_u.debug_flags.x & 8u) == 0u) {
         return vec3<f32>(0.0);
     }
-    let uvw = (world_pos - bmin) / grid_size;
-    if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
-        return vec3<f32>(0.0);
-    }
-    let rad1 = textureSampleLevel(surfel_vol, linear_sampler, uvw, 1.0).rgb;
-    let rad2 = textureSampleLevel(surfel_vol, linear_sampler, uvw, 2.0).rgb;
-    return (rad1 * 0.6 + rad2 * 0.4) * light_u.gi_weights.x;
+    let l1_a = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.0, light_u.surfel_cascades);
+    let l1_b = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 2.0, light_u.surfel_cascades);
+    return (l1_a.irrad_dc * 0.6 + l1_b.irrad_dc * 0.4) * light_u.gi_weights.x;
 }
 
 // Compute 16x9x16 Clustered Froxel index matching `cluster_froxel.wgsl`

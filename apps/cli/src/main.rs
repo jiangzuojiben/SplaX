@@ -1858,7 +1858,8 @@ enum CliPass {
     IndirectLighting,
     SkyIbl,
     SurfelVct,
-    Ssgi,
+    #[value(alias = "ssrc", alias = "ssgi")]
+    WorldRc,
     Ssr,
     BentNormals,
     LightingOnly,
@@ -1905,7 +1906,7 @@ impl From<CliPass> for DebugView {
             CliPass::IndirectLighting => DebugView::IndirectLighting,
             CliPass::SkyIbl => DebugView::SkyIbl,
             CliPass::SurfelVct => DebugView::SurfelVct,
-            CliPass::Ssgi => DebugView::Ssgi,
+            CliPass::WorldRc => DebugView::WorldRc,
             CliPass::Ssr => DebugView::Ssr,
             CliPass::BentNormals => DebugView::BentNormals,
             CliPass::LightingOnly => DebugView::LightingOnly,
@@ -5901,17 +5902,26 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         view_formats: &[],
                     });
                     let view = dummy.create_view(&Default::default());
-                    // Warm frames so auto-exposure, Surfel GI, and any GPU 3D FluidSim plumes converge
+                    // Warm frames so auto-exposure, Surfel Clipmap multi-bounce, World 3D RC temporal history, and 3D FluidSim plumes converge
                     let warm_frames = if has_dynamic_sim {
                         ((*time * 30.0).ceil() as u32).clamp(32, 90)
+                    } else if eff_settings.lighting.gi_tier != engine_core::render_settings::GiTier::SkyShOnly {
+                        8
                     } else {
                         2
                     };
+                    let mut warm_settings = eff_settings.clone();
+                    warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
                     for fi in 0..warm_frames {
                         let sim_t = if has_dynamic_sim {
                             (fi as f32 + 1.0) * (1.0 / 30.0)
                         } else {
                             *time
+                        };
+                        let frame_settings = if fi + 1 < warm_frames {
+                            &warm_settings
+                        } else {
+                            &eff_settings
                         };
                         let mut encoder = gpu.device.create_command_encoder(&Default::default());
                         renderer.encode_frame(
@@ -5922,7 +5932,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                             &pool,
                             &render_splats,
                             &state.camera,
-                            &eff_settings,
+                            frame_settings,
                             sim_t,
                         );
                         gpu.queue.submit(Some(encoder.finish()));
@@ -6089,6 +6099,24 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         *time,
                         eff_settings.volume.use_mip1,
                     ));
+                    if eff_settings.lighting.gi_tier != engine_core::render_settings::GiTier::SkyShOnly {
+                        let mut warm_settings = eff_settings.clone();
+                        warm_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                        warm_settings.debug_config.compare_mode =
+                            engine_core::render_settings::DebugCompareMode::Single;
+                        for _ in 0..7 {
+                            let _ = renderer.render_frame_to_rgba8(
+                                &gpu.device,
+                                &gpu.queue,
+                                &pool,
+                                &render_splats,
+                                &state.camera,
+                                &warm_settings,
+                                *time,
+                                sc,
+                            );
+                        }
+                    }
                     let sheet_preset: DebugSheetPreset = (*sheet_preset).into();
                     let (sw, sh, views) = render_debug_contact_sheet(
                         &gpu.device,

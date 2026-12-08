@@ -40,7 +40,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.5.0"
 edition = "2024"
 authors = ["SplaX Contributors"]
 description = "SplaX — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"
@@ -87,6 +87,7 @@ egui_commonmark = { version = "0.20", default-features = false, features = ["pul
 egui_dock = { version = "0.16", features = ["serde"] }
 pollster = "0.4"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "bmp", "hdr", "exr"] }
+dds = { version = "0.2", default-features = false }
 rfd = "0.15"
 
 # Agent CLI & Localhost JSON-RPC IPC (lean, zero async runtime / zero TLS)

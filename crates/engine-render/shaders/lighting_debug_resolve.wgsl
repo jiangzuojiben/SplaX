@@ -33,6 +33,10 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
+    surfel_cascades: array<vec4<f32>, 3>,
+    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_meta: vec4<u32>,
+    rc_gi_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> style: StyleUniform;
@@ -199,7 +203,7 @@ fn eval_single_debug(uv: vec2<f32>, mode: u32) -> vec3<f32> {
         return tonemap_reinhard(max(val.rgb - dir_s.rgb, vec3<f32>(0.0)));
     }
 
-    // Direct / Indirect / Sky / VCT / SSGI / SSR / LightingOnly / DetailLighting / Emissive -> HDR Reinhard
+    // Direct / Indirect / Sky / VCT / World 3D RC / SSR / LightingOnly / DetailLighting / Emissive -> HDR Reinhard
     return tonemap_reinhard(val.rgb);
 }
 

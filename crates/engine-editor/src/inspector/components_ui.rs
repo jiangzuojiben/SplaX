@@ -9589,9 +9589,9 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 57);
+        assert_eq!(list.len(), 58);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 57, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 58, "all inspector type_ids must be unique");
         assert!(ids.contains("wind_field"));
         assert!(ids.contains("wind_motor"));
         assert!(ids.contains("wind_responder"));
@@ -9617,6 +9617,7 @@ mod tests {
         assert!(ids.contains("virtual_camera"));
         assert!(ids.contains("camera_brain"));
         assert!(ids.contains("sequencer"));
+        assert!(ids.contains("material_palette"));
 
         let bp = EntityBlueprint::default();
         let paint_insp = list.iter().find(|i| i.type_id() == "splat_paint_layer").unwrap();

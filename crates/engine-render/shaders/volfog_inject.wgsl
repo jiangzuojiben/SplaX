@@ -1,4 +1,4 @@
-// Prepended with `common/volume_shadow.wgsl` + `common/volume_sample.wgsl`.
+// Prepended with `common/volume_shadow.wgsl` + `common/volume_sample.wgsl` + `common/world_rc.wgsl`.
 // Phase 4 Global 80x45x64 Froxel Volumetric Fog Injection Pass (`@workgroup_size(8, 8, 4)`):
 // - Perspective Log-Z / Orthographic Linear-Z dual-projection froxel world reconstruction
 // - Height exponential falloff + animated 3D FBM wisp modulation
@@ -44,6 +44,10 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
+    surfel_cascades: array<vec4<f32>, 3>,
+    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_meta: vec4<u32>,
+    rc_gi_params: vec4<f32>,
 };
 
 struct VolFogUniform {
@@ -63,8 +67,9 @@ struct VolFogUniform {
 @group(0) @binding(5) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(6) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(7) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
+@group(0) @binding(8) var<uniform> wrc_u: WorldRcUniform;
 
-// Group 1: 5/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
+// Group 1: 6/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
 @group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp_sampler: sampler_comparison;
 @group(1) @binding(2) var surfel_vol: texture_3d<f32>;
@@ -73,6 +78,7 @@ struct VolFogUniform {
 @group(1) @binding(5) var linear_sampler: sampler;
 @group(1) @binding(6) var out_scatter_3d: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(7) var dir_cookie_tex: texture_2d<f32>;
+@group(1) @binding(8) var wrc_c1_sh: texture_3d<f32>;
 
 fn eval_dir_cookie_fog(world_pos: vec3<f32>) -> vec3<f32> {
     if (light_u.pcss_params.w < 0.5) {
@@ -310,24 +316,35 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Ambient Sky L2 SH (DC) + 32^3 Surfel GI
+    // 3. Ambient Sky L2 SH (DC) + Directional L1 Surfel GI (blended smoothly with World RC C1 SH when active)
     let show_sky = (light_u.debug_flags.x & 4u) != 0u;
     let show_vct = (light_u.debug_flags.x & 8u) != 0u;
     var sky_amb = vec3<f32>(0.0);
     if (show_sky && light_u.sky_zenith.w > 1e-4) {
         sky_amb = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     }
+    let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, wpos, 1.5, light_u.surfel_cascades);
+    var eff_sky_occ = clamp(l1_gi.sky_occ, 0.0, 1.0);
+    var eff_irrad_dc = l1_gi.irrad_dc * light_u.gi_weights.x;
+    var eff_dom_dir = l1_gi.dom_dir;
+
+    let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u;
+    let wrc_cov = select(0.0, wrc_bounds_coverage(wpos, wrc_u.bounds), wrc_active);
+    if (wrc_cov > 0.05 && light_u.gi_flags.y >= 2u) {
+        let rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
+        let rc_dom = rc_sh.sh1.xyz * 0.2126 + rc_sh.sh2.xyz * 0.7152 + rc_sh.sh3.xyz * 0.0722;
+        let rc_dir = select(eff_dom_dir, normalize(rc_dom), dot(rc_dom, rc_dom) > 1e-6);
+        let rc_occ = clamp(1.0 - rc_sh.sh0.w, 0.0, 1.0);
+        eff_sky_occ = mix(eff_sky_occ, rc_occ, wrc_cov);
+        eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, wrc_cov);
+        eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, wrc_cov));
+    }
+
+    sky_amb = sky_amb * (1.0 - eff_sky_occ);
     var surfel_gi = vec3<f32>(0.0);
-    let grid_size = light_u.surfel_bounds.w;
-    if (grid_size > 1e-4) {
-        let suvw = (wpos - light_u.surfel_bounds.xyz) / grid_size;
-        if (all(suvw >= vec3<f32>(0.0)) && all(suvw <= vec3<f32>(1.0))) {
-            let s_rad = textureSampleLevel(surfel_vol, linear_sampler, suvw, 2.0);
-            sky_amb = sky_amb * (1.0 - clamp(s_rad.a * 0.65, 0.0, 0.85));
-            if (show_vct && light_u.gi_flags.y >= 1u) {
-                surfel_gi = s_rad.rgb * light_u.gi_weights.x;
-            }
-        }
+    if (show_vct && light_u.gi_flags.y >= 1u) {
+        let phase_gi = vol_eval_hg(dot(rd, eff_dom_dir), aniso * 0.5);
+        surfel_gi = eff_irrad_dc * mix(0.65, 1.35 * phase_gi * 4.0, clamp(length(eff_dom_dir), 0.0, 1.0));
     }
     in_light = in_light + (sky_amb + surfel_gi) * ambient_int;
 

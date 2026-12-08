@@ -17,6 +17,9 @@ pub enum EditorTab {
     PlaceActors,
     StyleAndPalette,
     WorldSettings,
+    #[serde(alias = "EnvLightMixer", alias = "Environment")]
+    EnvironmentLighting,
+    PostProcess,
     ConsoleAndHistory,
     Profiler,
     RenderDebugger,
@@ -36,8 +39,10 @@ impl EditorTab {
         EditorTab::Inspector,
         EditorTab::PlaceActors,
         EditorTab::ContentBrowser,
-        EditorTab::StyleAndPalette,
         EditorTab::WorldSettings,
+        EditorTab::EnvironmentLighting,
+        EditorTab::PostProcess,
+        EditorTab::StyleAndPalette,
         EditorTab::ConsoleAndHistory,
         EditorTab::Profiler,
         EditorTab::RenderDebugger,
@@ -65,6 +70,8 @@ impl EditorTab {
             EditorTab::PlaceActors => "Place Actors",
             EditorTab::StyleAndPalette => "Style & Palette",
             EditorTab::WorldSettings => "World Settings",
+            EditorTab::EnvironmentLighting => "Env & Light",
+            EditorTab::PostProcess => "Post Process",
             EditorTab::ConsoleAndHistory => "Output Log",
             EditorTab::Profiler => "Profiler",
             EditorTab::RenderDebugger => "Render Debugger",
@@ -88,7 +95,10 @@ impl EditorTab {
             | EditorTab::Inspector
             | EditorTab::PlaceActors
             | EditorTab::ContentBrowser => "Core Level Editor",
-            EditorTab::WorldSettings | EditorTab::StyleAndPalette => "Scene & Lookdev",
+            EditorTab::WorldSettings
+            | EditorTab::EnvironmentLighting
+            | EditorTab::PostProcess
+            | EditorTab::StyleAndPalette => "Scene & Lookdev",
             EditorTab::Sequencer | EditorTab::Timeline => "Cinematics & Animation",
             EditorTab::AudioMixer | EditorTab::InputDebugger => "Audio & Input",
             EditorTab::ConsoleAndHistory | EditorTab::Profiler | EditorTab::RenderDebugger => {
@@ -163,6 +173,8 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                 vec![
                     EditorTab::Inspector,
                     EditorTab::WorldSettings,
+                    EditorTab::EnvironmentLighting,
+                    EditorTab::PostProcess,
                     EditorTab::StyleAndPalette,
                 ],
             );
@@ -174,6 +186,8 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                 vec![
                     EditorTab::Inspector,
                     EditorTab::WorldSettings,
+                    EditorTab::EnvironmentLighting,
+                    EditorTab::PostProcess,
                     EditorTab::StyleAndPalette,
                 ],
             );
@@ -190,7 +204,12 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
             let [_, _details] = s.split_below(
                 right,
                 0.38,
-                vec![EditorTab::Inspector, EditorTab::WorldSettings],
+                vec![
+                    EditorTab::Inspector,
+                    EditorTab::WorldSettings,
+                    EditorTab::EnvironmentLighting,
+                    EditorTab::PostProcess,
+                ],
             );
             let [_, _bottom] = s.split_below(
                 vp,
@@ -208,6 +227,8 @@ pub fn build_preset_dock(preset: WorkspacePreset) -> DockState<EditorTab> {
                 0.74,
                 vec![
                     EditorTab::StyleAndPalette,
+                    EditorTab::EnvironmentLighting,
+                    EditorTab::PostProcess,
                     EditorTab::Inspector,
                     EditorTab::WorldSettings,
                 ],
@@ -261,10 +282,14 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
     let preferred_siblings: &[EditorTab] = match tab {
         EditorTab::Inspector
         | EditorTab::WorldSettings
+        | EditorTab::EnvironmentLighting
+        | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
         | EditorTab::RenderDebugger => &[
             EditorTab::Inspector,
             EditorTab::WorldSettings,
+            EditorTab::EnvironmentLighting,
+            EditorTab::PostProcess,
             EditorTab::StyleAndPalette,
             EditorTab::RenderDebugger,
         ],
@@ -311,6 +336,8 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         EditorTab::Hierarchy
         | EditorTab::Inspector
         | EditorTab::WorldSettings
+        | EditorTab::EnvironmentLighting
+        | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
         | EditorTab::RenderDebugger => {
             surface.split_right(anchor, 0.74, vec![tab]);
@@ -400,11 +427,17 @@ mod tests {
         let default_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
         assert!(is_tab_open(&default_dock, EditorTab::Hierarchy));
         assert!(is_tab_open(&default_dock, EditorTab::Inspector));
+        assert!(is_tab_open(&default_dock, EditorTab::WorldSettings));
+        assert!(is_tab_open(&default_dock, EditorTab::EnvironmentLighting));
+        assert!(is_tab_open(&default_dock, EditorTab::PostProcess));
+        assert!(is_tab_open(&default_dock, EditorTab::StyleAndPalette));
         assert!(!is_tab_open(&default_dock, EditorTab::ContentBrowser));
         save_layout_ron(&default_dock, &tmp).expect("save_layout_ron");
         let loaded = load_layout_ron(&tmp).expect("load_layout_ron");
         assert!(is_tab_open(&loaded, EditorTab::Viewport));
         assert!(is_tab_open(&loaded, EditorTab::Hierarchy));
+        assert!(is_tab_open(&loaded, EditorTab::EnvironmentLighting));
+        assert!(is_tab_open(&loaded, EditorTab::PostProcess));
         let _ = std::fs::remove_file(&tmp);
     }
 }

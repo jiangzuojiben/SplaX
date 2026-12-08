@@ -6,7 +6,7 @@ use engine_core::render_settings::{
     DebugCompareMode, DebugQuadPreset, DebugView, DebugViewCategory, RenderDebugConfig,
     RenderSettings, RenderShowFlags,
 };
-use engine_render::graph::GraphStats;
+use engine_render::graph::{BindGroupCacheStats, GraphStats, TransientPoolStats};
 use std::collections::HashSet;
 
 type CommandVec = Vec<(EngineCommand, Option<String>)>;
@@ -226,6 +226,8 @@ pub fn draw_render_debugger_panel(
     ui: &mut egui::Ui,
     settings: &RenderSettings,
     graph_stats: &GraphStats,
+    pool_stats: TransientPoolStats,
+    bind_cache_stats: BindGroupCacheStats,
     commands_out: &mut CommandVec,
 ) {
     let mut cfg = settings.debug_config.clone();
@@ -335,7 +337,7 @@ pub fn draw_render_debugger_panel(
                         }
                         if ui
                             .small_button("Direct Only")
-                            .on_hover_text("Keep Sun + Local Lights; disable Sky IBL, VCT, SSGI, SSR")
+                            .on_hover_text("Keep Sun + Local Lights; disable Sky IBL, VCT, World 3D RC, SSR")
                             .clicked()
                         {
                             cfg.show_flags = RenderShowFlags {
@@ -343,8 +345,8 @@ pub fn draw_render_debugger_panel(
                                 local_lights: true,
                                 sky_ibl: false,
                                 surfel_vct: false,
-                                ssgi: false,
                                 ssr: false,
+                                world_rc: false,
                                 hybrid_ao: true,
                                 emissive: false,
                                 bloom: cfg.show_flags.bloom,
@@ -354,7 +356,7 @@ pub fn draw_render_debugger_panel(
                         }
                         if ui
                             .small_button("Indirect Only")
-                            .on_hover_text("Disable Sun + Local Lights; keep Sky IBL, VCT, SSGI, SSR")
+                            .on_hover_text("Disable Sun + Local Lights; keep Sky IBL, VCT, World 3D RC, SSR")
                             .clicked()
                         {
                             cfg.show_flags = RenderShowFlags {
@@ -362,8 +364,8 @@ pub fn draw_render_debugger_panel(
                                 local_lights: false,
                                 sky_ibl: true,
                                 surfel_vct: true,
-                                ssgi: true,
                                 ssr: true,
+                                world_rc: true,
                                 hybrid_ao: true,
                                 emissive: false,
                                 bloom: cfg.show_flags.bloom,
@@ -392,7 +394,10 @@ pub fn draw_render_debugger_panel(
                                 .changed();
                             ui.end_row();
                             cfg_changed |= ui
-                                .checkbox(&mut cfg.show_flags.ssgi, "Screen-Space GI")
+                                .checkbox(&mut cfg.show_flags.world_rc, "World 3D RC")
+                                .on_hover_text(
+                                    "Toggle World-Space 3D Radiance Cascades (Surfel Clipmap VCT); when off, skips world_rc_pass and falls back to 5-cone VCT while keeping Hi-Z SSR active",
+                                )
                                 .changed();
                             cfg_changed |= ui
                                 .checkbox(&mut cfg.show_flags.ssr, "Hi-Z SSR")
@@ -465,8 +470,11 @@ pub fn draw_render_debugger_panel(
 
             ui.add_space(4.0);
 
-            // 4. Categorized 42-View Quick Selector
-            egui::CollapsingHeader::new("View Modes (42 Diagnostic Views)")
+            // 4. Categorized Diagnostic View Quick Selector
+            egui::CollapsingHeader::new(format!(
+                "View Modes ({} Diagnostic Views)",
+                DebugView::ALL.len()
+            ))
                 .default_open(true)
                 .show(ui, |ui| {
                     for &cat in DebugViewCategory::ALL {
@@ -499,12 +507,30 @@ pub fn draw_render_debugger_panel(
                     }
                 });
 
-            // 5. RenderGraph Pass Culling Inspector
-            if !graph_stats.live_pass_names.is_empty() || !graph_stats.culled_pass_names.is_empty() {
-                ui.add_space(4.0);
-                egui::CollapsingHeader::new("Active & Culled RenderGraph Passes")
-                    .default_open(false)
-                    .show(ui, |ui| {
+            // 5. RenderGraph Diagnostics (Passes, Transient Pool & BindGroup Cache)
+            ui.add_space(4.0);
+            egui::CollapsingHeader::new("RenderGraph Diagnostics")
+                .default_open(false)
+                .show(ui, |ui| {
+                    ui.small(format!(
+                        "Passes: {} live / {} culled (total {})",
+                        graph_stats.live_passes, graph_stats.culled_passes, graph_stats.total_passes
+                    ));
+                    ui.small(format!(
+                        "Pool: {} tex ({} reused, {} aliased), {} buf",
+                        pool_stats.pooled_textures,
+                        pool_stats.textures_reused_this_frame,
+                        pool_stats.textures_aliased_this_frame,
+                        pool_stats.pooled_buffers
+                    ));
+                    ui.small(format!(
+                        "BindCache: {} entries | {} hits / {} misses",
+                        bind_cache_stats.entries, bind_cache_stats.hits, bind_cache_stats.misses
+                    ));
+                    if !graph_stats.live_pass_names.is_empty()
+                        || !graph_stats.culled_pass_names.is_empty()
+                    {
+                        ui.separator();
                         ui.label(
                             egui::RichText::new(format!(
                                 "Live ({}): {}",
@@ -534,8 +560,8 @@ pub fn draw_render_debugger_panel(
                                 .color(theme::TEXT_MUTED),
                             );
                         }
-                    });
-            }
+                    }
+                });
         });
 
     if cfg_changed {

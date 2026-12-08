@@ -16,7 +16,7 @@ use engine_ecs::components::EntityId;
 use engine_runtime::host::{EngineHost, EngineMode};
 use std::path::PathBuf;
 
-/// Target loaded by an entry in the `Labs (23)` menu and `Ctrl+P` Command Palette.
+/// Target loaded by an entry in the `Labs` menu and `Ctrl+P` Command Palette.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum LabTarget {
     Preset(&'static str),
@@ -32,7 +32,7 @@ impl LabTarget {
     }
 }
 
-/// All 24 built-in Module Lab & Showcase scenes grouped for the `Labs` menu and Command Palette.
+/// All built-in Module Lab & Showcase scenes grouped for the `Labs` menu and Command Palette.
 pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
     (
         "Core & Authoring",
@@ -65,6 +65,14 @@ pub const MODULE_LAB_GROUPS: &[(&str, &[(&str, LabTarget)])] = &[
             (
                 "Intel Sponza Pixel Showcase",
                 LabTarget::SceneUri("res://scenes/sponza_showcase.ron"),
+            ),
+            (
+                "Cornell Box GI Showcase",
+                LabTarget::SceneUri("res://scenes/cornell_box_showcase.ron"),
+            ),
+            (
+                "Lumberyard Bistro Showcase",
+                LabTarget::SceneUri("res://scenes/bistro_showcase.ron"),
             ),
         ],
     ),
@@ -519,8 +527,9 @@ pub fn draw_menu_bar(
             }
         });
 
-        // ── LABS (23) ──
-        ui.menu_button("Labs (23)", |ui| {
+        // ── LABS ──
+        let lab_count: usize = MODULE_LAB_GROUPS.iter().map(|(_, items)| items.len()).sum();
+        ui.menu_button(format!("Labs ({lab_count})"), |ui| {
             ui.set_min_width(230.0);
             for (group_name, items) in MODULE_LAB_GROUPS {
                 ui.menu_button(*group_name, |ui| {

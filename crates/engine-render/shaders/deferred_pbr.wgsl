@@ -58,6 +58,10 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,     // xyz=up basis, w=scale_y
     dir_cookie_offset: vec4<f32>, // xy=scroll_uv, z=strength, w=0
     dir_shadow_depth_scale: vec4<f32>, // [far0-0.1, far1-0.1, (far0-0.1)/texel0, (far1-0.1)/texel1]
+    surfel_cascades: array<vec4<f32>, 3>,
+    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_meta: vec4<u32>,
+    rc_gi_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -394,19 +398,19 @@ fn eval_voxel_soft_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>
     if (strength <= 0.001) {
         return 1.0;
     }
-    let grid_min = light_u.surfel_bounds.xyz;
-    let grid_size = max(light_u.surfel_bounds.w, 1.0);
-    let voxel_sz = grid_size / 32.0;
+    let voxel_sz = surfel_voxel_size(0u, light_u.surfel_cascades);
     var occ = 0.0;
     var dist = voxel_sz * 2.2;
     for (var i = 0; i < 4; i = i + 1) {
         let sp = world_pos + n * (voxel_sz * 1.2) + sun_dir * dist;
-        let uvw = (sp - grid_min) / grid_size;
-        if (any(uvw < vec3<f32>(0.0)) || any(uvw > vec3<f32>(1.0))) {
+        let sel = surfel_select_cascade(sp, light_u.surfel_cascades, 0u);
+        if (sel.w < 0.0) {
             break;
         }
-        let mip = clamp(log2(max(dist / voxel_sz, 1.0)), 0.0, 3.0);
-        let den = textureSampleLevel(surfel_vol, linear_sampler, uvw, mip).a;
+        let c = u32(sel.w + 0.5);
+        let c_vox = surfel_voxel_size(c, light_u.surfel_cascades);
+        let mip = clamp(log2(max(dist / c_vox, 1.0)), 0.0, 2.5);
+        let den = sample_surfel_cascade_aniso(surfel_vol, linear_sampler, sel.xyz, -sun_dir, c, mip).a;
         occ = occ + (1.0 - occ) * den * 0.45;
         dist = dist * 1.75;
     }
