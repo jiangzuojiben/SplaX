@@ -20014,8 +20014,9 @@ mod tests {
         settings.outline_enabled = false;
         settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
         settings.lighting.ao_enabled = true;
-        settings.lighting.gtao_radius = 0.9;
-        settings.lighting.gtao_intensity = 1.25;
+        settings.lighting.ao_radius = 1.25;
+        settings.lighting.ao_intensity = 1.25;
+        settings.lighting.ao_min_floor = 0.25;
         settings.lighting.sky_intensity = 1.0;
         settings.post.bloom_intensity = 0.0;
         settings.post.exposure_mode = ExposureMode::Manual;
@@ -20156,8 +20157,8 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(
-            min_ao + 25 < max_ao,
-            "Contact Bitmask GTAO must darken ground-wall corner relative to open floor: corner_min={min_ao}, open_floor_max={max_ao}"
+            (min_ao as u16) + 20 < (max_ao as u16),
+            "Soft Voxel Cone AO must darken ground-wall corner relative to open floor: corner_min={min_ao}, open_floor_max={max_ao}"
         );
     }
 

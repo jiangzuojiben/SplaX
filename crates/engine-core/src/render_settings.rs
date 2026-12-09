@@ -975,10 +975,11 @@ impl Default for VolumetricFogSettings {
 #[serde(rename_all = "snake_case")]
 pub enum ShadowFilterMode {
     CrispPixelSnapped = 0,
-    #[default]
     BayerDithered = 1,
+    /// Deterministic 16-tap Vogel Disk Soft PCF (zero blue-noise grain) + Voxel Cone Soft Shadow.
+    #[default]
     SmoothPcf = 2,
-    /// Percentage-Closer Soft Shadows (Blocker search -> Contact-hardening variable penumbra -> Rotated Poisson PCF).
+    /// Percentage-Closer Soft Shadows (Blocker search -> Contact-hardening variable penumbra -> Soft Vogel PCF).
     Pcss = 3,
 }
 
@@ -994,8 +995,8 @@ impl ShadowFilterMode {
         match self {
             Self::CrispPixelSnapped => "Crisp Pixel-Snapped",
             Self::BayerDithered => "Bayer 4x4 Dithered",
-            Self::SmoothPcf => "Smooth Static-Noise PCF",
-            Self::Pcss => "PCSS (Contact-Hardening)",
+            Self::SmoothPcf => "Soft Vogel PCF",
+            Self::Pcss => "Soft PCSS",
         }
     }
 }
@@ -1053,6 +1054,15 @@ fn default_dir_cookie_scale() -> [f32; 2] {
 fn default_dir_cookie_strength() -> f32 {
     1.0
 }
+fn default_ao_radius() -> f32 {
+    1.25
+}
+fn default_ao_intensity() -> f32 {
+    0.75
+}
+fn default_ao_min_floor() -> f32 {
+    0.28
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -1063,8 +1073,6 @@ pub struct LightingSettings {
     pub shadow_alpha_cutoff: f32,
     pub shadow_bias: f32,
     pub shadow_normal_bias: f32,
-    pub contact_shadows: bool,
-    pub contact_shadow_length: f32,
     pub voxel_soft_shadow_strength: f32,
     pub shadow_tint: [f32; 3],
     #[serde(default = "default_pcss_light_size")]
@@ -1084,9 +1092,15 @@ pub struct LightingSettings {
     #[serde(default = "default_dir_cookie_strength")]
     pub dir_cookie_strength: f32,
     pub ao_enabled: bool,
-    pub gtao_radius: f32,
-    pub gtao_intensity: f32,
-    pub voxel_ao_intensity: f32,
+    /// World-space cone tracing radius (meters) for Anisotropic Surfel Voxel Cone AO (VCAO).
+    #[serde(default = "default_ao_radius")]
+    pub ao_radius: f32,
+    /// Overall strength of Anisotropic Surfel Voxel Cone AO (VCAO).
+    #[serde(default = "default_ao_intensity")]
+    pub ao_intensity: f32,
+    /// Minimum AO floor preventing dark crevices from crushing into black dots during pixel quantization.
+    #[serde(default = "default_ao_min_floor")]
+    pub ao_min_floor: f32,
     pub gi_tier: GiTier,
     pub surfel_gi_intensity: f32,
     pub ssr_intensity: f32,
@@ -1102,14 +1116,12 @@ impl Default for LightingSettings {
     fn default() -> Self {
         Self {
             shadows_enabled: true,
-            shadow_filter: ShadowFilterMode::BayerDithered,
+            shadow_filter: ShadowFilterMode::SmoothPcf,
             shadow_resolution: 1024,
             shadow_alpha_cutoff: 0.35,
             shadow_bias: 0.0025,
             shadow_normal_bias: 0.045,
-            contact_shadows: true,
-            contact_shadow_length: 0.45,
-            voxel_soft_shadow_strength: 0.35,
+            voxel_soft_shadow_strength: 0.45,
             shadow_tint: [1.0, 1.0, 1.0],
             pcss_light_size: default_pcss_light_size(),
             pcss_min_penumbra_texels: default_pcss_min_penumbra_texels(),
@@ -1120,9 +1132,9 @@ impl Default for LightingSettings {
             dir_cookie_rotation_deg: 0.0,
             dir_cookie_strength: default_dir_cookie_strength(),
             ao_enabled: true,
-            gtao_radius: 0.65,
-            gtao_intensity: 0.85,
-            voxel_ao_intensity: 0.65,
+            ao_radius: default_ao_radius(),
+            ao_intensity: default_ao_intensity(),
+            ao_min_floor: default_ao_min_floor(),
             gi_tier: GiTier::WorldRcVctSsr,
             surfel_gi_intensity: 1.0,
             ssr_intensity: 0.75,

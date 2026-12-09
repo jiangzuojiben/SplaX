@@ -2477,7 +2477,6 @@ pub fn collect_scene_lighting_input(
         sun_cast_shadows: settings.lighting.shadows_enabled,
         sun_shadow_bias: settings.lighting.shadow_bias,
         sun_normal_bias: settings.lighting.shadow_normal_bias,
-        sun_contact_len: settings.lighting.contact_shadow_length,
         sun_cascade_count: 2,
         pcss_light_size: None,
         dir_cookie_uri: settings.lighting.dir_cookie_uri.clone(),
@@ -2492,7 +2491,6 @@ pub fn collect_scene_lighting_input(
         out.sun_cast_shadows = settings.lighting.shadows_enabled && dl.cast_shadows;
         out.sun_shadow_bias = dl.shadow_bias;
         out.sun_normal_bias = dl.normal_bias;
-        out.sun_contact_len = dl.contact_shadow_length;
         out.sun_cascade_count = dl.cascade_count.clamp(1, 2);
         if dl.pcss_light_size.is_some() {
             out.pcss_light_size = dl.pcss_light_size;

@@ -1,9 +1,10 @@
 // Prepended with `common/pbr_brdf.wgsl` + `common/surfel_clipmap.wgsl`.
-// M2 — 32-bit Horizon Visibility Bitmask Contact GTAO + Analytical Bent Normal
-//   - 3 slices x 5 hierarchical Hi-Z steps = 15 samples/dir (no coarse Voxel AO double-occlusion!)
-//   - Finite object thickness so thin overhangs/columns never cast dark halos
-//   - 100% deterministic static spatial blue noise (zero temporal shimmer)
-// Output: `ao_bent_tex` (Rgba16Float: .xyz = World BentNormal, .w = ContactAO).
+// Soft World-Space Anisotropic Surfel Voxel Cone AO (VCAO) + Analytical Bent Normal
+//   - Replaces screen-space 32-bit Bitmask GTAO (which caused depth-staircase black noise on 3DGS splats)
+//   - 5 wide-aperture anisotropic cones over the 4-Cascade 6-Face Surfel Clipmap (hardware trilinear + 4 mips)
+//   - 100% deterministic (zero blue-noise grain, zero temporal shimmer, zero screen-space self-occlusion)
+//   - Soft S-curve rolloff + configurable `ao_min_floor` so pixel quantization never crushes crevices to black dots
+// Output: `ao_bent_tex` (Rgba16Float: .xyz = World BentNormal, .w = SoftVcao).
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -20,7 +21,7 @@ struct LightingUniform {
     shadow_params: vec4<f32>,
     shadow_flags: vec4<u32>,
     shadow_tint_voxel: vec4<f32>,
-    ao_gi_params: vec4<f32>, // x = gtao_radius, y = gtao_intensity, z = voxel_ao_intensity, w = gi_bounce_sat
+    ao_gi_params: vec4<f32>, // x = ao_radius, y = ao_intensity, z = ao_min_floor, w = gi_bounce_sat
     gi_weights: vec4<f32>,
     gi_flags: vec4<u32>,     // x = ao_enabled, y = gi_tier
     cluster_dims: vec4<u32>,
@@ -68,7 +69,7 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
-fn reconstruct_view_pos_ao(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
+fn reconstruct_world_pos_ao(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vw = cam.viewport_focal.x;
     let vh = cam.viewport_focal.y;
     let fx = max(cam.viewport_focal.z, 1e-4);
@@ -76,77 +77,63 @@ fn reconstruct_view_pos_ao(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let ndc_x = uv.x * 2.0 - 1.0;
     let ndc_y = 1.0 - uv.y * 2.0;
     let is_ortho = cam.params.x > 0.5;
+    var view_p: vec3<f32>;
     if (is_ortho) {
-        return vec3<f32>(ndc_x * (0.5 * vw / fx), ndc_y * (0.5 * vh / fy), -linear_depth);
+        view_p = vec3<f32>(ndc_x * (0.5 * vw / fx), ndc_y * (0.5 * vh / fy), -linear_depth);
+    } else {
+        view_p = vec3<f32>((ndc_x * 0.5 * vw / fx) * linear_depth, (ndc_y * 0.5 * vh / fy) * linear_depth, -linear_depth);
     }
-    return vec3<f32>((ndc_x * 0.5 * vw / fx) * linear_depth, (ndc_y * 0.5 * vh / fy) * linear_depth, -linear_depth);
-}
-
-fn view_to_world_dir_ao(v_dir: vec3<f32>) -> vec3<f32> {
     let r = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-    return normalize(transpose(r) * v_dir);
+    let t = cam.view[3].xyz;
+    return transpose(r) * (view_p - t);
 }
 
-// Build bitmask covering bits [b_lo .. b_hi] inclusive inside [0, 31] without undefined shift >= 32
-fn sector_bitmask(b_lo_in: i32, b_hi_in: i32) -> u32 {
-    let b_lo = clamp(b_lo_in, 0, 31);
-    let b_hi = clamp(b_hi_in, 0, 31);
-    if (b_hi < b_lo) {
-        return 0u;
-    }
-    let count = u32(b_hi - b_lo + 1);
-    let base_mask = select((1u << count) - 1u, 0xFFFFFFFFu, count >= 32u);
-    return base_mask << u32(b_lo);
+fn build_onb_ao(n: vec3<f32>) -> mat3x3<f32> {
+    let up = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
+    let t = normalize(cross(up, n));
+    let b = cross(n, t);
+    return mat3x3<f32>(t, b, n);
 }
 
-fn wrap_angle_pi(a_in: f32) -> f32 {
-    return a_in - 2.0 * PI * round(a_in / (2.0 * PI));
-}
+// Short-range wide-aperture anisotropic voxel cone occlusion in [0, 1].
+fn trace_vcao_cone(
+    origin: vec3<f32>,
+    dir: vec3<f32>,
+    local_vox: f32,
+    max_dist: f32
+) -> f32 {
+    let tan_half = 0.58;
+    var dist = local_vox * 0.45;
+    var occ = 0.0;
+    let face_dir = -dir;
 
-// Project horizon span of a finite-thickness sample into [-PI/2, +PI/2] around `n_angle` mapped to [0..31]
-fn add_horizon_sample_bits(
-    delta_v: vec3<f32>,
-    v_view: vec3<f32>,
-    ortho_dir: vec3<f32>,
-    n_angle: f32,
-    world_radius: f32,
-    edge_w: f32,
-    vis_mask_in: u32
-) -> u32 {
-    let dist = length(delta_v);
-    let max_dist = world_radius * 1.35;
-    if (dist <= 1e-4 || dist >= max_dist) {
-        return vis_mask_in;
-    }
-    let thickness = clamp(world_radius * (0.65 + 0.35 * (dist / world_radius)), 0.14, 1.40) * mix(0.45, 1.0, edge_w);
-    let d_front = delta_v / dist;
-    let d_back_raw = delta_v - v_view * thickness;
-    let d_back = d_back_raw / max(length(d_back_raw), 1e-4);
-
-    // Signed elevation angles in [-PI, PI] relative to v_view in the ortho_dir–v_view slice plane
-    let ang_f = atan2(dot(d_front, ortho_dir), dot(d_front, v_view));
-    let ang_b = atan2(dot(d_back, ortho_dir), dot(d_back, v_view));
-
-    let falloff = clamp(1.0 - (dist / max_dist), 0.0, 1.0) * edge_w;
-    if (falloff < 0.08) {
-        return vis_mask_in;
-    }
-
-    let rel_f = wrap_angle_pi(ang_f - n_angle);
-    let delta_ang = wrap_angle_pi(ang_b - ang_f);
-    let rel_b = rel_f + delta_ang;
-
-    let rel_lo = min(rel_f, rel_b);
-    let rel_hi = max(rel_f, rel_b);
-    if (rel_hi <= -PI * 0.5 + 0.02 || rel_lo >= PI * 0.5 - 0.02) {
-        return vis_mask_in;
+    for (var i = 0; i < 6; i = i + 1) {
+        if (occ > 0.96 || dist >= max_dist) {
+            break;
+        }
+        let diam = max(2.0 * dist * tan_half, local_vox);
+        let dt = min(clamp(diam * 0.58, local_vox * 0.48, max_dist * 0.34), max_dist - dist);
+        if (dt <= 1e-4) {
+            break;
+        }
+        let sp = origin + dir * (dist + 0.5 * dt);
+        let s = sample_surfel_smooth_aniso(
+            surfel_vol,
+            linear_sampler,
+            sp,
+            face_dir,
+            diam,
+            light_u.surfel_cascades
+        );
+        let raw_a = clamp(s.a, 0.0, 0.995);
+        let step_occ = 1.0 - pow(max(1.0 - raw_a, 1e-4), 2.6 * (dt / max(diam, local_vox)));
+        // Smooth radial falloff so distant macro geometry does not darken local surfaces harshly
+        let falloff = 1.0 - smoothstep(max_dist * 0.35, max_dist, dist + 0.5 * dt);
+        occ = occ + (1.0 - occ) * step_occ * falloff;
+        dist = dist + dt;
     }
 
-    let u0 = clamp((rel_lo + PI * 0.5) / PI, 0.0, 0.9999);
-    let u1 = clamp((rel_hi + PI * 0.5) / PI, 0.0, 0.9999);
-    let b0 = i32(floor(u0 * 32.0));
-    let b1 = i32(floor(u1 * 32.0));
-    return vis_mask_in | sector_bitmask(b0, b1);
+    return clamp(occ, 0.0, 1.0);
 }
 
 @fragment
@@ -167,103 +154,55 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     if (depth >= 900.0) {
         return vec4<f32>(n_world, 1.0);
     }
+
     let px_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
-    let view_p = reconstruct_view_pos_ao(px_uv, depth);
+    let world_pos = reconstruct_world_pos_ao(px_uv, depth);
+    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
 
-    let world_radius = clamp(light_u.ao_gi_params.x, 0.08, 4.0);
-    let is_ortho = cam.params.x > 0.5;
-    let fx = max(cam.viewport_focal.z, 1e-4);
-    let px_radius_raw = select(world_radius * fx / max(depth, 0.1), world_radius * fx, is_ortho);
-    let px_radius = clamp(px_radius_raw, 3.0, 22.0);
-    let max_mip = clamp(i32(textureNumLevels(hiz_depth)) - 1, 0, 2);
+    let ao_radius = clamp(light_u.ao_gi_params.x, 0.15, 4.0);
+    let max_dist = max(ao_radius, local_vox * 2.5);
+    let origin = world_pos + n_world * (local_vox * 0.45);
 
-    let r_view = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-    let n_view = normalize(r_view * n_world);
-    let v_view = select(normalize(-view_p), vec3<f32>(0.0, 0.0, 1.0), is_ortho);
+    let onb = build_onb_ao(n_world);
+    let t = onb[0];
+    let b = onb[1];
 
-    // 100% deterministic static spatial blue-noise slice rotation (0 temporal jitter!)
-    let bn = textureLoad(blue_noise, px & vec2<i32>(63), 0).r;
-    let bn2 = textureLoad(blue_noise, (px + vec2<i32>(17, 43)) & vec2<i32>(63), 0).r;
-    let base_angle = bn * (PI / 3.0);
-    let step_jitter = fract(bn2 + f32((px.x ^ (px.y * 3)) & 7) * 0.125);
-    let center_group = textureLoad(gbuf_mat_kind, px, 0).y;
+    // 1 normal cone + 6 evenly spaced low-elevation azimuthal cones (60 deg apart, zero directional blind spots)
+    let d0 = n_world;
+    let d1 = normalize(n_world * 0.40 + t * 0.9165);
+    let d2 = normalize(n_world * 0.40 + (t * 0.5 + b * 0.8660254) * 0.9165);
+    let d3 = normalize(n_world * 0.40 + (-t * 0.5 + b * 0.8660254) * 0.9165);
+    let d4 = normalize(n_world * 0.40 - t * 0.9165);
+    let d5 = normalize(n_world * 0.40 + (-t * 0.5 - b * 0.8660254) * 0.9165);
+    let d6 = normalize(n_world * 0.40 + (t * 0.5 - b * 0.8660254) * 0.9165);
 
-    var occ_accum = 0.0;
-    var w_norm_accum = 0.0;
-    var bent_view_acc = vec3<f32>(0.0);
+    let o0 = trace_vcao_cone(origin, d0, local_vox, max_dist);
+    let o1 = trace_vcao_cone(origin, d1, local_vox, max_dist);
+    let o2 = trace_vcao_cone(origin, d2, local_vox, max_dist);
+    let o3 = trace_vcao_cone(origin, d3, local_vox, max_dist);
+    let o4 = trace_vcao_cone(origin, d4, local_vox, max_dist);
+    let o5 = trace_vcao_cone(origin, d5, local_vox, max_dist);
+    let o6 = trace_vcao_cone(origin, d6, local_vox, max_dist);
 
-    // 3 slices x 5 hierarchical Hi-Z steps per half-slice
-    for (var slice = 0; slice < 3; slice = slice + 1) {
-        let phi = base_angle + f32(slice) * (PI / 3.0);
-        let dir_px = vec2<f32>(cos(phi), sin(phi));
-        let slice_dir = vec3<f32>(dir_px.x, -dir_px.y, 0.0);
+    let w_n = 0.22;
+    let w_s = 0.13; // 0.22 + 6 * 0.13 = 1.0
+    let raw_occ = clamp(o0 * w_n + (o1 + o2 + o3 + o4 + o5 + o6) * w_s, 0.0, 1.0);
+    // Gentle concave response preserves soft 90-deg corner grounding while clamping deep crevices at ao_floor
+    let soft_occ = pow(raw_occ, 0.78);
+    let ao_intensity = clamp(light_u.ao_gi_params.y, 0.0, 2.0);
+    let ao_floor = clamp(light_u.ao_gi_params.z, 0.05, 0.90);
+    let final_ao = clamp(1.0 - soft_occ * (0.95 * ao_intensity), ao_floor, 1.0);
 
-        let ortho_dir = normalize(slice_dir - dot(slice_dir, v_view) * v_view);
-        let axis = cross(slice_dir, v_view);
-        let proj_n = n_view - axis * dot(n_view, axis);
-        let proj_n_len = max(length(proj_n), 1e-4);
-        let sign_n = select(-1.0, 1.0, dot(ortho_dir, proj_n) >= 0.0);
-        let cos_n = clamp(dot(proj_n, v_view) / proj_n_len, -1.0, 1.0);
-        let n_angle = sign_n * acos(cos_n);
+    // Smooth analytical Bent Normal from unoccluded cone weights (zero noise!)
+    let bent_raw = d0 * (w_n * (1.0 - o0))
+        + d1 * (w_s * (1.0 - o1))
+        + d2 * (w_s * (1.0 - o2))
+        + d3 * (w_s * (1.0 - o3))
+        + d4 * (w_s * (1.0 - o4))
+        + d5 * (w_s * (1.0 - o5))
+        + d6 * (w_s * (1.0 - o6));
+    let bent_norm = select(n_world, normalize(bent_raw), dot(bent_raw, bent_raw) > 1e-5);
+    let bent_world = normalize(mix(n_world, bent_norm, clamp(soft_occ * 0.85, 0.0, 0.85)));
 
-        var vis_bits: u32 = 0u;
-
-        for (var st = 1; st <= 6; st = st + 1) {
-            let t_norm = (f32(st) - 0.5 + step_jitter * 0.45) / 6.0;
-            // Exponentially distribute taps so near 1-3px contact creases stay crisp
-            let r_px = mix(1.2, px_radius, t_norm * t_norm);
-            let mip = clamp(select(select(0, 1, r_px > 6.5), 2, r_px > 14.0), 0, max_mip);
-            let mip_dims = max(vec2<i32>(textureDimensions(hiz_depth, mip)), vec2<i32>(1));
-            let off_px = dir_px * r_px;
-
-            // +direction sample
-            let sp_p = clamp(vec2<i32>(round(vec2<f32>(px) + off_px)), vec2<i32>(0), dims - vec2<i32>(1));
-            let mpx_p = clamp(vec2<i32>(floor((vec2<f32>(sp_p) + 0.5) / vec2<f32>(dims) * vec2<f32>(mip_dims))), vec2<i32>(0), mip_dims - vec2<i32>(1));
-            let d_p = textureLoad(hiz_depth, mpx_p, mip).x;
-            if (d_p < 900.0) {
-                let uv_p = (vec2<f32>(sp_p) + vec2<f32>(0.5)) / vec2<f32>(dims);
-                let vp_p = reconstruct_view_pos_ao(uv_p, d_p);
-                let grp_p = textureLoad(gbuf_mat_kind, sp_p, 0).y;
-                let edge_w_p = select(0.50, 1.0, grp_p == center_group || length(vp_p - view_p) < world_radius * 0.70);
-                vis_bits = add_horizon_sample_bits(vp_p - view_p, v_view, ortho_dir, n_angle, world_radius, edge_w_p, vis_bits);
-            }
-
-            // -direction sample
-            let sp_n = clamp(vec2<i32>(round(vec2<f32>(px) - off_px)), vec2<i32>(0), dims - vec2<i32>(1));
-            let mpx_n = clamp(vec2<i32>(floor((vec2<f32>(sp_n) + 0.5) / vec2<f32>(dims) * vec2<f32>(mip_dims))), vec2<i32>(0), mip_dims - vec2<i32>(1));
-            let d_n = textureLoad(hiz_depth, mpx_n, mip).x;
-            if (d_n < 900.0) {
-                let uv_n = (vec2<f32>(sp_n) + vec2<f32>(0.5)) / vec2<f32>(dims);
-                let vp_n = reconstruct_view_pos_ao(uv_n, d_n);
-                let grp_n = textureLoad(gbuf_mat_kind, sp_n, 0).y;
-                let edge_w_n = select(0.50, 1.0, grp_n == center_group || length(vp_n - view_p) < world_radius * 0.70);
-                vis_bits = add_horizon_sample_bits(vp_n - view_p, v_view, ortho_dir, n_angle, world_radius, edge_w_n, vis_bits);
-            }
-        }
-
-        // Integrate cosine-weighted unoccluded sectors + reconstruct analytical Bent Normal directly!
-        let proj_n_dir = normalize(proj_n);
-        var slice_vis = 0.0;
-        var slice_max_cos = 0.0;
-        for (var b = 0u; b < 32u; b = b + 1u) {
-            let ang = (n_angle - PI * 0.5) + (f32(b) + 0.5) * (PI / 32.0);
-            let s_dir = ortho_dir * sin(ang) + v_view * cos(ang);
-            let cos_w = max(dot(s_dir, proj_n_dir), 0.0);
-            slice_max_cos = slice_max_cos + cos_w;
-            if ((vis_bits & (1u << b)) == 0u) {
-                slice_vis = slice_vis + cos_w;
-                bent_view_acc = bent_view_acc + s_dir * (cos_w * proj_n_len);
-            }
-        }
-        let slice_norm = select(1.0, slice_vis / max(slice_max_cos, 1e-4), slice_max_cos > 1e-4);
-        occ_accum = occ_accum + proj_n_len * slice_norm;
-        w_norm_accum = w_norm_accum + proj_n_len;
-    }
-
-    let raw_ao = clamp(occ_accum / max(w_norm_accum, 1e-4), 0.0, 1.0);
-    let occ = 1.0 - raw_ao;
-    let strength = clamp(light_u.ao_gi_params.y, 0.0, 2.5);
-    let final_ao = clamp(1.0 - clamp(occ * (0.85 + 0.75 * strength), 0.0, 0.94), 0.06, 1.0);
-    let bent_world = select(n_world, view_to_world_dir_ao(bent_view_acc), dot(bent_view_acc, bent_view_acc) > 1e-5);
     return vec4<f32>(bent_world, final_ao);
 }

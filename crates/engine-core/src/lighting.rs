@@ -85,7 +85,6 @@ pub struct SceneLightingInput {
     pub sun_cast_shadows: bool,
     pub sun_shadow_bias: f32,
     pub sun_normal_bias: f32,
-    pub sun_contact_len: f32,
     pub sun_cascade_count: u8,
     #[serde(default)]
     pub pcss_light_size: Option<f32>,
@@ -113,7 +112,6 @@ impl Default for SceneLightingInput {
             sun_cast_shadows: true,
             sun_shadow_bias: 0.0025,
             sun_normal_bias: 0.045,
-            sun_contact_len: 0.45,
             sun_cascade_count: 2,
             pcss_light_size: None,
             dir_cookie_uri: String::new(),

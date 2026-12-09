@@ -2219,12 +2219,6 @@ impl ComponentInspector for DirectionalLightInspector {
             light_changed |= ui
                 .add(egui::Slider::new(&mut dl.normal_bias, 0.0..=0.25).text("Normal Bias"))
                 .changed();
-            light_changed |= ui
-                .add(
-                    egui::Slider::new(&mut dl.contact_shadow_length, 0.0..=1.5)
-                        .text("Contact Len"),
-                )
-                .changed();
             let mut pcss_override = dl.pcss_light_size.is_some();
             if ui.checkbox(&mut pcss_override, "Override PCSS Light Size").changed() {
                 dl.pcss_light_size = if pcss_override { Some(1.5) } else { None };

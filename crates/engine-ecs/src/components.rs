@@ -391,9 +391,6 @@ fn default_shadow_bias() -> f32 {
 fn default_normal_bias() -> f32 {
     0.045
 }
-fn default_contact_len() -> f32 {
-    0.45
-}
 fn default_cascades() -> u8 {
     2
 }
@@ -420,8 +417,6 @@ pub struct DirectionalLightComp {
     pub shadow_bias: f32,
     #[serde(default = "default_normal_bias")]
     pub normal_bias: f32,
-    #[serde(default = "default_contact_len")]
-    pub contact_shadow_length: f32,
     #[serde(default = "default_cascades")]
     pub cascade_count: u8,
     #[serde(default)]
@@ -448,7 +443,6 @@ impl Default for DirectionalLightComp {
             cast_shadows: true,
             shadow_bias: default_shadow_bias(),
             normal_bias: default_normal_bias(),
-            contact_shadow_length: default_contact_len(),
             cascade_count: default_cascades(),
             cookie_uri: String::new(),
             cookie_scale: default_cookie_scale(),

@@ -1,8 +1,8 @@
 // Prepended with `common/pbr_brdf.wgsl`.
 // Phase 3 Deferred Direct PBR Lighting Pass -> `direct_hdr` (Rgba16Float: .rgb = direct + emissive, .a = sun_shadow_vis).
 // Implements:
-// - B3 Hybrid 3DGS Shadows: 2-Cascade Texel-Snapped CSM (CrispPixelSnapped / BayerDithered / SmoothPCF)
-//   + 6-step Screen-Space Contact Shadows + Voxel Density Transmittance Soft Shadow
+// - B3 Soft 3DGS Shadows: 2-Cascade Texel-Snapped CSM (CrispPixelSnapped / BayerDithered / Soft Vogel PCF / Soft PCSS)
+//   + 6-step Anisotropic Voxel Cone Soft Shadow (zero screen-space Contact Shadow noise!)
 // - A3 3D Clustered Froxel Local Lights: Point, Spot, Rect (UE 5.9 attenuation + SphereHorizonCosWrap + Local Shadow Atlas)
 
 struct CameraUniform {
@@ -243,6 +243,14 @@ const POISSON_16 = array<vec2<f32>, 16>(
     vec2<f32>( 0.14383161, -0.14100790)
 );
 
+// Deterministic Golden-Angle Vogel Disk sample (zero per-pixel blue-noise grain!)
+fn vogel_disk_sample(sample_idx: i32, sample_count: i32, phi: f32) -> vec2<f32> {
+    let golden_angle = 2.39996323;
+    let r = sqrt((f32(sample_idx) + 0.5) / f32(sample_count));
+    let theta = f32(sample_idx) * golden_angle + phi;
+    return vec2<f32>(cos(theta), sin(theta)) * r;
+}
+
 fn sample_dir_cascade(
     cascade_idx: u32,
     world_pos: vec3<f32>,
@@ -254,7 +262,8 @@ fn sample_dir_cascade(
     let texel_world = select(light_u.dir_shadow_splits.z, light_u.dir_shadow_splits.w, cascade_idx > 0u);
     let nol = clamp(dot(n, sun_dir), 0.0, 1.0);
     let slope_scale = clamp(1.0 - nol, 0.0, 1.0);
-    let normal_off = max(light_u.shadow_params.y, texel_world * 1.15) * (0.5 + 1.5 * slope_scale);
+    // Generous slope-adaptive normal & depth bias prevents 3DGS tangent-plane self-shadowing acne
+    let normal_off = max(light_u.shadow_params.y * 1.25, texel_world * 1.65) * (0.65 + 1.65 * slope_scale);
     let biased_pos = world_pos + n * normal_off;
 
     let vp = light_u.dir_shadow_vp[cascade_idx];
@@ -269,10 +278,10 @@ fn sample_dir_cascade(
     let half_w = atlas_dims.x * 0.5;
     let x_base = select(0.0, 0.5, cascade_idx > 0u);
     let atlas_uv = vec2<f32>(x_base + uv.x * 0.5, uv.y);
-    let depth_bias = light_u.shadow_params.x * (1.0 + 2.0 * slope_scale);
+    let depth_bias = light_u.shadow_params.x * (1.25 + 2.5 * slope_scale);
     let cmp_z = clamp(ndc.z - depth_bias, 0.0, 1.0);
 
-    // filter_mode: 0 = CrispPixelSnapped, 1 = BayerDithered, 2 = SmoothPcf, 3 = Pcss
+    // filter_mode: 0 = CrispPixelSnapped, 1 = BayerDithered, 2 = Soft Vogel PCF, 3 = Soft PCSS
     if (filter_mode == 0u) {
         let tx = clamp(
             vec2<i32>(floor(atlas_uv * atlas_dims)),
@@ -288,25 +297,18 @@ fn sample_dir_cascade(
     let u_min = x_base + inv_dims.x;
     let u_max = x_base + 0.5 - inv_dims.x;
 
-    // Static blue-noise per-pixel rotation matrix
-    let bn = textureLoad(blue_noise, px & vec2<i32>(63), 0).r;
-    let ang = bn * 6.2831853;
-    let ca = cos(ang);
-    let sa = sin(ang);
-    let rot = mat2x2<f32>(vec2<f32>(ca, sa), vec2<f32>(-sa, ca));
-
     if (filter_mode == 3u) {
-        // PCSS: world-space blocker search + contact-hardening penumbra consistent across cascades
+        // Soft PCSS: deterministic Vogel blocker search + Gaussian-weighted Vogel PCF (zero blue-noise grain!)
         let tx_min = vec2<i32>(i32(select(0.0, half_w, cascade_idx > 0u)), 0);
         let tx_max = vec2<i32>(i32(select(half_w - 1.0, atlas_dims.x - 1.0, cascade_idx > 0u)), i32(atlas_dims.y - 1.0));
         let light_size = clamp(light_u.pcss_params.x, 0.001, 1.0);
         let depth_range = max(select(light_u.dir_shadow_depth_scale.x, light_u.dir_shadow_depth_scale.y, cascade_idx > 0u), 0.1);
         let depth_to_texels = max(select(light_u.dir_shadow_depth_scale.z, light_u.dir_shadow_depth_scale.w, cascade_idx > 0u), 0.1);
-        let search_texels = clamp(light_size * 0.25 * (half_w / 1024.0) * (depth_to_texels / 32.0 + 64.0), 2.0, 28.0);
+        let search_texels = clamp(light_size * 0.25 * (half_w / 1024.0) * (depth_to_texels / 32.0 + 64.0), 2.5, 24.0);
         var blocker_sum = 0.0;
         var blocker_count = 0u;
         for (var i = 0; i < 12; i = i + 1) {
-            let off = (rot * POISSON_16[i]) * search_texels * inv_dims;
+            let off = vogel_disk_sample(i, 12, 0.35) * search_texels * inv_dims;
             let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
             let stx = clamp(vec2<i32>(floor(suv * atlas_dims)), tx_min, tx_max);
             let d = textureLoad(dir_shadow_map, stx, 0);
@@ -320,101 +322,90 @@ fn sample_dir_cascade(
         }
         let avg_blocker = blocker_sum / f32(blocker_count);
         let blocker_dist_w = max(cmp_z - avg_blocker, 0.0) * depth_range;
-        let min_tx = max(light_u.pcss_params.y, 0.25);
+        let min_tx = max(light_u.pcss_params.y, 1.5);
         let max_tx = max(light_u.pcss_params.z, min_tx);
         let penumbra_tx = clamp((blocker_dist_w * light_size / max(texel_world, 1e-4)), min_tx, max_tx);
         var sum_pcss = 0.0;
+        var w_sum_pcss = 0.0;
         for (var i = 0; i < 16; i = i + 1) {
-            let off = (rot * POISSON_16[i]) * penumbra_tx * inv_dims;
+            let disk = vogel_disk_sample(i, 16, 0.0);
+            let w = exp(-1.6 * dot(disk, disk));
+            let off = disk * penumbra_tx * inv_dims;
             let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
-            sum_pcss = sum_pcss + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z);
+            sum_pcss = sum_pcss + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z) * w;
+            w_sum_pcss = w_sum_pcss + w;
         }
-        return vec2<f32>(sum_pcss / 16.0, 1.0);
+        return vec2<f32>(sum_pcss / max(w_sum_pcss, 1e-4), 1.0);
     }
-
-    let spread = select(1.45, 1.95, filter_mode == 2u);
-
-    var sum = 0.0;
-    for (var i = 0; i < 8; i = i + 1) {
-        let off = (rot * DISC_8[i]) * spread * inv_dims;
-        let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
-        sum = sum + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z);
-    }
-    let pcf = sum * 0.125;
 
     if (filter_mode == 1u) {
-        // Bayer 4x4 dithered crisp pixel-art penumbra!
+        // Bayer 4x4 dithered pixel-art penumbra (deterministic 8-tap disc)
+        var sum_b = 0.0;
+        for (var i = 0; i < 8; i = i + 1) {
+            let off = DISC_8[i] * 1.45 * inv_dims;
+            let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
+            sum_b = sum_b + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z);
+        }
+        let pcf_b = sum_b * 0.125;
         let thresh = bayer4x4(px);
-        let dithered = select(0.0, 1.0, pcf > thresh);
+        let dithered = select(0.0, 1.0, pcf_b > thresh);
         return vec2<f32>(dithered, 1.0);
     }
-    return vec2<f32>(pcf, 1.0);
+
+    // filter_mode == 2u: Deterministic 16-tap Gaussian-Weighted Vogel Disk Soft PCF (zero noise!)
+    let spread = 2.85;
+    var sum = 0.0;
+    var w_sum = 0.0;
+    for (var i = 0; i < 16; i = i + 1) {
+        let disk = vogel_disk_sample(i, 16, 0.0);
+        let w = exp(-1.65 * dot(disk, disk));
+        let off = disk * spread * inv_dims;
+        let suv = vec2<f32>(clamp(atlas_uv.x + off.x, u_min, u_max), clamp(atlas_uv.y + off.y, inv_dims.y, 1.0 - inv_dims.y));
+        sum = sum + textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, suv, cmp_z) * w;
+        w_sum = w_sum + w;
+    }
+    return vec2<f32>(sum / max(w_sum, 1e-4), 1.0);
 }
 
-// B3 Screen-Space Contact Shadow (6-8 short virtual-pixel steps along Sun ray)
-fn eval_contact_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, px: vec2<i32>, dims: vec2<i32>) -> f32 {
-    if (light_u.shadow_flags.w == 0u || light_u.shadow_params.w <= 0.01) {
-        return 1.0;
-    }
-    let ray_len = clamp(light_u.shadow_params.w, 0.05, 1.5);
-    let bn = textureLoad(blue_noise, px & vec2<i32>(63), 0).r;
-    let origin = world_pos + n * 0.02;
-    let step_len = ray_len / 6.0;
-    let thickness = max(ray_len * 0.28, 0.06);
-
-    for (var s = 1; s <= 6; s = s + 1) {
-        let t = (f32(s) - 0.35 + bn * 0.35) * step_len;
-        let sp_w = origin + sun_dir * t;
-        let sp_v = cam.view * vec4<f32>(sp_w, 1.0);
-        let ray_d = -sp_v.z;
-        let clip = cam.proj * sp_v;
-        if (abs(clip.w) < 1e-5) {
-            break;
-        }
-        let ndc = clip.xyz / clip.w;
-        let suv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-        if (suv.x < 0.0 || suv.x > 1.0 || suv.y < 0.0 || suv.y > 1.0) {
-            break;
-        }
-        let spx = clamp(vec2<i32>(floor(suv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
-        if (spx.x == px.x && spx.y == px.y) {
-            continue;
-        }
-        let scene_d = textureLoad(gbuf_depth, spx, 0).r;
-        if (scene_d >= 900.0) {
-            continue;
-        }
-        let delta_d = ray_d - scene_d;
-        if (delta_d > 0.025 && delta_d < thickness) {
-            return 0.0;
-        }
-    }
-    return 1.0;
-}
-
-// B3 Voxel Density Transmittance Soft Shadow (3DGS volumetric soft penumbra)
+// B3 Anisotropic Surfel Voxel Cone Soft Shadow (6-step smooth world-space volumetric penumbra)
 fn eval_voxel_soft_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
-    let strength = light_u.shadow_tint_voxel.w;
+    let strength = clamp(light_u.shadow_tint_voxel.w, 0.0, 1.0);
     if (strength <= 0.001) {
         return 1.0;
     }
-    let voxel_sz = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let origin = world_pos + n * (local_vox * 1.15);
+    let tan_half = 0.24;
+    let max_dist = local_vox * 10.5;
+    var dist = local_vox * 1.10;
     var occ = 0.0;
-    var dist = voxel_sz * 2.2;
-    for (var i = 0; i < 4; i = i + 1) {
-        let sp = world_pos + n * (voxel_sz * 1.2) + sun_dir * dist;
-        let sel = surfel_select_cascade(sp, light_u.surfel_cascades, 0u);
-        if (sel.w < 0.0) {
+
+    for (var i = 0; i < 6; i = i + 1) {
+        if (occ > 0.96 || dist >= max_dist) {
             break;
         }
-        let c = u32(sel.w + 0.5);
-        let c_vox = surfel_voxel_size(c, light_u.surfel_cascades);
-        let mip = clamp(log2(max(dist / c_vox, 1.0)), 0.0, 2.5);
-        let den = sample_surfel_cascade_aniso(surfel_vol, linear_sampler, sel.xyz, -sun_dir, c, mip).a;
-        occ = occ + (1.0 - occ) * den * 0.45;
-        dist = dist * 1.75;
+        let diam = max(2.0 * dist * tan_half, local_vox);
+        let dt = min(clamp(diam * 0.65, local_vox * 0.75, max_dist * 0.34), max_dist - dist);
+        if (dt <= 1e-4) {
+            break;
+        }
+        let sp = origin + sun_dir * (dist + 0.5 * dt);
+        let s = sample_surfel_smooth_aniso(
+            surfel_vol,
+            linear_sampler,
+            sp,
+            -sun_dir,
+            diam,
+            light_u.surfel_cascades
+        );
+        let raw_a = clamp(s.a, 0.0, 0.99);
+        let step_occ = 1.0 - pow(max(1.0 - raw_a, 1e-4), 1.15 * (dt / max(diam, local_vox)));
+        let falloff = 1.0 - smoothstep(max_dist * 0.40, max_dist, dist + 0.5 * dt);
+        occ = occ + (1.0 - occ) * step_occ * falloff;
+        dist = dist + dt;
     }
-    return clamp(1.0 - occ * strength, 0.2, 1.0);
+    let soft_occ = smoothstep(0.05, 0.92, clamp(occ, 0.0, 1.0));
+    return clamp(1.0 - soft_occ * strength, 0.30, 1.0);
 }
 
 fn eval_dir_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, linear_depth: f32, px: vec2<i32>, dims: vec2<i32>) -> f32 {
@@ -437,9 +428,8 @@ fn eval_dir_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>, linea
         vis = r1.x;
     }
 
-    let contact = eval_contact_shadow(world_pos, n, sun_dir, px, dims);
-    let voxel_soft = select(eval_voxel_soft_shadow(world_pos, n, sun_dir), 1.0, filter_mode == 3u);
-    return min(vis, contact) * voxel_soft;
+    let voxel_soft = eval_voxel_soft_shadow(world_pos, n, sun_dir);
+    return vis * voxel_soft;
 }
 
 fn sample_local_shadow_slot(
@@ -454,7 +444,7 @@ fn sample_local_shadow_slot(
         return 1.0;
     }
     let slot = shadow_slots[slot_id];
-    let biased = world_pos + n * max(light_u.shadow_params.y * 1.2, 0.025);
+    let biased = world_pos + n * max(light_u.shadow_params.y * 1.5, 0.04);
     let clip = slot.view_proj * vec4<f32>(biased, 1.0);
     if (clip.w <= 1e-4) {
         return 1.0;
@@ -471,7 +461,7 @@ fn sample_local_shadow_slot(
     }
     let rect = slot.atlas_uv_rect;
     let atlas_uv = rect.xy + uv * rect.zw;
-    let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.5, 0.0, 1.0);
+    let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.85, 0.0, 1.0);
 
     if (filter_mode == 0u) {
         let dims = vec2<f32>(textureDimensions(local_shadow_atlas));
@@ -483,13 +473,18 @@ fn sample_local_shadow_slot(
     let inv_atlas = 1.0 / max(f32(textureDimensions(local_shadow_atlas).x), 256.0);
     let uv_min = rect.xy + vec2<f32>(inv_atlas);
     let uv_max = rect.xy + rect.zw - vec2<f32>(inv_atlas);
+    // Deterministic 8-tap Gaussian-weighted Vogel Disk Soft PCF for smooth local light shadows
     var sum = 0.0;
-    for (var i = 0; i < 4; i = i + 1) {
-        let off = DISC_8[i * 2] * 1.4 * inv_atlas;
+    var w_sum = 0.0;
+    for (var i = 0; i < 8; i = i + 1) {
+        let disk = vogel_disk_sample(i, 8, 0.25);
+        let w = exp(-1.5 * dot(disk, disk));
+        let off = disk * 2.4 * inv_atlas;
         let suv = clamp(atlas_uv + off, uv_min, uv_max);
-        sum = sum + textureSampleCompareLevel(local_shadow_atlas, shadow_cmp_sampler, suv, cmp_z);
+        sum = sum + textureSampleCompareLevel(local_shadow_atlas, shadow_cmp_sampler, suv, cmp_z) * w;
+        w_sum = w_sum + w;
     }
-    let pcf = sum * 0.25;
+    let pcf = sum / max(w_sum, 1e-4);
     if (filter_mode == 1u) {
         return select(0.0, 1.0, pcf > bayer4x4(px));
     }

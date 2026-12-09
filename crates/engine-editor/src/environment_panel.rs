@@ -143,7 +143,7 @@ pub fn draw_environment_panel(
             // ── 2. Shadows & Ambient Occlusion ──
             if show_cat(
                 EnvFilterCategory::ShadowsAndAo,
-                "shadows 3dgs shadow filter pcss penumbra cookie gobo contact shadows voxel soft shadow hybrid ao gtao ambient occlusion",
+                "shadows 3dgs shadow filter pcss pcf penumbra cookie gobo voxel soft shadow voxel cone ao vcao ambient occlusion",
             ) {
                 egui::CollapsingHeader::new("Shadows & Ambient Occlusion")
                     .default_open(true)
@@ -182,9 +182,6 @@ pub fn draw_environment_panel(
                                 )
                                 .changed();
                         }
-                        changed |= ui
-                            .checkbox(&mut l.contact_shadows, "Screen-Space Contact Shadows")
-                            .changed();
                         changed |= ui
                             .add(
                                 egui::Slider::new(&mut l.voxel_soft_shadow_strength, 0.0..=1.0)
@@ -251,18 +248,18 @@ pub fn draw_environment_panel(
                         ui.separator();
                         ui.strong("Ambient Occlusion");
                         changed |= ui
-                            .checkbox(&mut l.ao_enabled, "Hybrid AO (Voxel + GTAO)")
+                            .checkbox(&mut l.ao_enabled, "Voxel Cone AO (Soft VCAO)")
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut l.gtao_radius, 0.1..=2.5).text("GTAO Radius"))
+                            .add(egui::Slider::new(&mut l.ao_radius, 0.2..=3.5).text("AO Radius (m)"))
                             .changed();
                         changed |= ui
-                            .add(egui::Slider::new(&mut l.gtao_intensity, 0.0..=2.0).text("GTAO Int"))
+                            .add(egui::Slider::new(&mut l.ao_intensity, 0.0..=2.0).text("AO Intensity"))
                             .changed();
                         changed |= ui
                             .add(
-                                egui::Slider::new(&mut l.voxel_ao_intensity, 0.0..=2.0)
-                                    .text("Voxel AO Int"),
+                                egui::Slider::new(&mut l.ao_min_floor, 0.1..=0.8)
+                                    .text("AO Min Floor"),
                             )
                             .changed();
 

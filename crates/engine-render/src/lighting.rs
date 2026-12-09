@@ -79,13 +79,13 @@ pub struct LightingUniform {
     pub dir_shadow_vp: [[[f32; 4]; 4]; 2],
     /// `[cascade0_split_depth, cascade1_split_depth, c0_world_texel, c1_world_texel]`
     pub dir_shadow_splits: [f32; 4],
-    /// `[depth_bias, normal_bias, alpha_cutoff, contact_shadow_length]`
+    /// `[depth_bias, normal_bias, alpha_cutoff, 0.0]`
     pub shadow_params: [f32; 4],
-    /// `[shadows_enabled, filter_mode, cascade_count, contact_enabled]`
+    /// `[shadows_enabled, filter_mode, cascade_count, 0]`
     pub shadow_flags: [u32; 4],
     /// `[shadow_tint_lin.rgb, voxel_soft_shadow_strength]`
     pub shadow_tint_voxel: [f32; 4],
-    /// `[gtao_radius, gtao_intensity, voxel_ao_intensity, gi_bounce_saturation]`
+    /// `[ao_radius, ao_intensity, ao_min_floor, gi_bounce_saturation]`
     pub ao_gi_params: [f32; 4],
     /// `[surfel_gi_intensity, reserved_unused, ssr_intensity, sky_intensity]`
     pub gi_weights: [f32; 4],
@@ -692,19 +692,19 @@ pub fn prepare_frame_lighting(
             input.sun_shadow_bias,
             input.sun_normal_bias,
             settings.lighting.shadow_alpha_cutoff,
-            input.sun_contact_len,
+            0.0,
         ],
         shadow_flags: [
             if shadows_on { 1 } else { 0 },
             settings.lighting.shadow_filter as u32,
             cascade_count as u32,
-            if settings.lighting.contact_shadows { 1 } else { 0 },
+            0,
         ],
         shadow_tint_voxel: shadow_tint_lin,
         ao_gi_params: [
-            settings.lighting.gtao_radius.max(0.05),
-            settings.lighting.gtao_intensity.clamp(0.0, 2.0),
-            settings.lighting.voxel_ao_intensity.clamp(0.0, 2.0),
+            settings.lighting.ao_radius.clamp(0.1, 4.0),
+            settings.lighting.ao_intensity.clamp(0.0, 2.0),
+            settings.lighting.ao_min_floor.clamp(0.05, 0.9),
             settings.lighting.gi_bounce_saturation.clamp(0.0, 2.5),
         ],
         gi_weights: [
