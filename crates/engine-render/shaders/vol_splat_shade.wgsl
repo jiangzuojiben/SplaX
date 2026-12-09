@@ -43,8 +43,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };

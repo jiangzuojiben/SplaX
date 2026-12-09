@@ -46,8 +46,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };
@@ -595,5 +595,96 @@ fn cs_wrc_c0_trace_merge_bake(
             out_vec = vec4<f32>(ub * inv_w, 0.0);
         }
         c0_sh_out[slot * 4u + lid.x] = out_vec;
+    }
+}
+
+// ─── Pass 8: Low-Frequency Full-Scene Far World RC (16^3 x 8^2 -> 64x16x16 Geomerics L1 SH) ─
+// Time-sliced along Z: dispatches `(16, 16, z_slice_count)` so only `z_slice_count` Z-slices
+// update per frame (4/16 = 1/4 Hz amortized), writing into `out_c1_sh` (bound to `far_sh_dst`)
+// and temporally blending with `upper_cascade` (bound to `far_sh_prev`) with deadband lock.
+@compute @workgroup_size(8, 8, 1)
+fn cs_wrc_far_update(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    let probe_dim = max(wrc_u.far_meta.w, 1u);
+    let z_start = wrc_u.far_meta.x;
+    let z_count = wrc_u.far_meta.y;
+    if (wg_id.z >= z_count) {
+        return;
+    }
+    let probe = vec3<u32>(wg_id.x, wg_id.y, z_start + wg_id.z);
+    if (any(probe >= vec3<u32>(probe_dim))) {
+        return;
+    }
+    let oct = lid.xy;
+    let local_idx = lid.y * 8u + lid.x;
+
+    let s_far = max(wrc_u.far_bounds.w / f32(probe_dim), 1e-4);
+    let probe_pos = wrc_u.far_bounds.xyz + (vec3<f32>(probe) + vec3<f32>(0.5)) * s_far;
+    let dir = oct_cell_center_dir(oct, 8u);
+    let tan_half = 2.0 / 8.0;
+    let t_end = max(wrc_u.far_bounds.w * 1.10, 48.0);
+
+    let vct_enabled = (light_u.debug_flags.x & 8u) != 0u;
+    let vct_gain = select(0.0, light_u.gi_weights.x, vct_enabled);
+    let trace_res = trace_aniso_surfel_interval(
+        surfel_vol,
+        linear_sampler,
+        probe_pos,
+        dir,
+        0.0,
+        t_end,
+        tan_half,
+        18,
+        light_u.surfel_cascades
+    );
+    let l_loc = trace_res.rgb * vct_gain;
+    let t_loc = trace_res.a;
+    let sky_rad = eval_wrc_sky_radiance(dir);
+    let l_out = max(l_loc + t_loc * sky_rad, vec3<f32>(0.0));
+
+    wg_c1_rad[local_idx] = vec4<f32>(l_out, clamp(t_loc, 0.0, 1.0));
+    workgroupBarrier();
+
+    if (local_idx < 4u) {
+        var l0 = vec3<f32>(0.0);
+        var ur = vec3<f32>(0.0);
+        var ug = vec3<f32>(0.0);
+        var ub = vec3<f32>(0.0);
+        var t_avg = 0.0;
+        var w_sum = 0.0;
+        for (var i = 0u; i < 64u; i = i + 1u) {
+            let o = vec2<u32>(i % 8u, i / 8u);
+            let d_i = oct_cell_center_dir(o, 8u);
+            let w_i = wrc_oct_solid_angle_weight(d_i);
+            let rad_t = wg_c1_rad[i];
+            l0 = l0 + rad_t.rgb * w_i;
+            ur = ur + d_i * (rad_t.r * w_i);
+            ug = ug + d_i * (rad_t.g * w_i);
+            ub = ub + d_i * (rad_t.b * w_i);
+            t_avg = t_avg + rad_t.a * w_i;
+            w_sum = w_sum + w_i;
+        }
+        let inv_w = 1.0 / max(w_sum, 1e-5);
+        var cur_vec = vec4<f32>(l0 * inv_w, clamp(t_avg * inv_w, 0.0, 1.0));
+        if (local_idx == 1u) {
+            cur_vec = vec4<f32>(ur * inv_w, 0.0);
+        } else if (local_idx == 2u) {
+            cur_vec = vec4<f32>(ug * inv_w, 0.0);
+        } else if (local_idx == 3u) {
+            cur_vec = vec4<f32>(ub * inv_w, 0.0);
+        }
+
+        let sh_coord = vec3<i32>(i32(local_idx * probe_dim + probe.x), i32(probe.y), i32(probe.z));
+        let reset = wrc_u.far_meta.z != 0u;
+        var final_vec = cur_vec;
+        if (!reset) {
+            let prev_vec = textureLoad(upper_cascade, sh_coord, 0);
+            let eps = max(abs(prev_vec) * 0.005, vec4<f32>(0.002));
+            let locked = all(abs(cur_vec - prev_vec) <= eps);
+            final_vec = select(mix(prev_vec, cur_vec, 0.85), prev_vec, locked);
+        }
+        textureStore(out_c1_sh, sh_coord, final_vec);
     }
 }

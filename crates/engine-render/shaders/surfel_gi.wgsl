@@ -36,8 +36,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };
@@ -63,10 +63,10 @@ struct GpuInstance {
 };
 
 const SURFEL_DIM: u32 = 32u;
-const SURFEL_CASCADES: u32 = 3u;
+const SURFEL_CASCADES: u32 = 4u;
 const SURFEL_FACES: u32 = 6u;
 const SURFEL_VOXELS_PER_FACE: u32 = 32768u;
-const SURFEL_TOTAL_DIRECTED: u32 = 589824u;
+const SURFEL_TOTAL_DIRECTED: u32 = 786432u;
 const FIXED_SCALE: f32 = 256.0;
 
 @group(0) @binding(0) var<uniform> style: StyleUniform;
@@ -84,6 +84,7 @@ const FIXED_SCALE: f32 = 256.0;
 @group(0) @binding(12) var<storage, read> lights: array<GpuLight>;
 @group(0) @binding(13) var wrc_c1_sh_prev: texture_3d<f32>;
 @group(0) @binding(14) var<uniform> wrc_u: WorldRcUniform;
+@group(0) @binding(15) var wrc_far_sh_prev: texture_3d<f32>;
 
 fn srgb_scalar_to_lin(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -324,9 +325,21 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // Check which cascade covers this splat before doing shading work
-    let primary_sel = surfel_select_cascade(world_pos, light_u.surfel_cascades, 0u);
-    if (primary_sel.w < 0.0) {
+    // Early-out before shadow/RIS/bounce shading if this splat hits no cascade scheduled for update this frame.
+    let update_mask = light_u.surfel_meta.z;
+    var hit_active_cascade = false;
+    for (var c_chk = 0u; c_chk < SURFEL_CASCADES; c_chk = c_chk + 1u) {
+        if ((update_mask & (1u << c_chk)) == 0u) {
+            continue;
+        }
+        let cb_chk = light_u.surfel_cascades[c_chk];
+        let uvw_chk = (world_pos - cb_chk.xyz) / max(cb_chk.w, 1.0);
+        if (all(uvw_chk >= vec3<f32>(0.0)) && all(uvw_chk < vec3<f32>(1.0))) {
+            hit_active_cascade = true;
+            break;
+        }
+    }
+    if (!hit_active_cascade) {
         return;
     }
 
@@ -467,55 +480,76 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                 rc_in = eval_geomerics_l1(sh, n).rgb * rc_feedback_scale;
             }
         }
-        var vct_in = vec3<f32>(0.0);
+        var outer_in = vec3<f32>(0.0);
         if (rc_cov < 0.99) {
-            let max_b_dist = max(light_u.surfel_cascades[1].w * 0.45, 6.0);
-            let up_b = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
-            let t_b = normalize(cross(up_b, n));
-            let b_origin = world_pos + n * (c0_vox * 0.65);
+            let far_valid = (wrc_u.screen_meta.w & 2u) != 0u
+                && wrc_u.far_meta.z == 0u
+                && wrc_u.far_bounds.w > 1e-4;
+            let far_cov = select(0.0, wrc_bounds_coverage_margin(world_pos, wrc_u.far_bounds, 0.04), far_valid);
+            if (far_cov > 0.50) {
+                let far_sh = sample_wrc_sh_front_hemisphere(
+                    wrc_far_sh_prev,
+                    linear_sampler,
+                    world_pos,
+                    n,
+                    wrc_u.far_bounds,
+                    WRC_FAR_DIM
+                );
+                let rc_feedback_scale = 0.72 / max(light_u.gi_weights.x, 1.0);
+                outer_in = eval_geomerics_l1(far_sh, n).rgb * rc_feedback_scale;
+            } else {
+                let local_prev_vox = surfel_local_voxel_size(world_pos, light_u.surfel_prev_cascades);
+                let prev_c0_vox = surfel_voxel_size(0u, light_u.surfel_prev_cascades);
+                let prev_coarse_t = clamp((local_prev_vox / max(prev_c0_vox, 1e-4) - 1.0) * 0.5, 0.0, 1.0);
+                let max_b_dist = max(light_u.surfel_prev_cascades[3].w * 0.45, 12.0);
+                let up_b = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
+                let t_b = normalize(cross(up_b, n));
+                let b_origin = world_pos + n * (local_prev_vox * mix(0.65, 0.95, prev_coarse_t));
+                let b_start = local_prev_vox * mix(0.60, 0.85, prev_coarse_t);
 
-            let c_main = trace_aniso_surfel_cone(
-                surfel_vol_prev,
-                linear_sampler,
-                b_origin,
-                n,
-                c0_vox * 0.60,
-                max_b_dist,
-                0.68,
-                12,
-                light_u.surfel_prev_cascades
-            );
-            let d_side_a = normalize(n * 0.65 + t_b * 0.76);
-            let d_side_b = normalize(n * 0.65 - t_b * 0.76);
-            let s_a = trace_aniso_surfel_cone(
-                surfel_vol_prev,
-                linear_sampler,
-                b_origin,
-                d_side_a,
-                c0_vox * 0.60,
-                max_b_dist * 0.90,
-                0.72,
-                10,
-                light_u.surfel_prev_cascades
-            );
-            let s_b = trace_aniso_surfel_cone(
-                surfel_vol_prev,
-                linear_sampler,
-                b_origin,
-                d_side_b,
-                c0_vox * 0.60,
-                max_b_dist * 0.90,
-                0.72,
-                10,
-                light_u.surfel_prev_cascades
-            );
+                let c_main = trace_aniso_surfel_cone(
+                    surfel_vol_prev,
+                    linear_sampler,
+                    b_origin,
+                    n,
+                    b_start,
+                    max_b_dist,
+                    0.68,
+                    12,
+                    light_u.surfel_prev_cascades
+                );
+                let d_side_a = normalize(n * 0.65 + t_b * 0.76);
+                let d_side_b = normalize(n * 0.65 - t_b * 0.76);
+                let s_a = trace_aniso_surfel_cone(
+                    surfel_vol_prev,
+                    linear_sampler,
+                    b_origin,
+                    d_side_a,
+                    b_start,
+                    max_b_dist * 0.90,
+                    0.72,
+                    10,
+                    light_u.surfel_prev_cascades
+                );
+                let s_b = trace_aniso_surfel_cone(
+                    surfel_vol_prev,
+                    linear_sampler,
+                    b_origin,
+                    d_side_b,
+                    b_start,
+                    max_b_dist * 0.90,
+                    0.72,
+                    10,
+                    light_u.surfel_prev_cascades
+                );
 
-            let bounce_vct = c_main.rgb * 0.44 + (s_a.rgb + s_b.rgb) * 0.28;
-            let avg_occ = clamp(c_main.a * 0.44 + (s_a.a + s_b.a) * 0.28, 0.0, 1.0);
-            let sky_vis = clamp(1.0 - clamp(avg_occ / 0.90, 0.0, 1.0), 0.0, 1.0);
-            vct_in = bounce_vct + eval_sky_sh_diffuse_gi(n) * sky_vis;
+                let bounce_vct = c_main.rgb * 0.44 + (s_a.rgb + s_b.rgb) * 0.28;
+                let avg_occ = clamp(c_main.a * 0.44 + (s_a.a + s_b.a) * 0.28, 0.0, 1.0);
+                let sky_vis = clamp(1.0 - clamp(avg_occ / 0.90, 0.0, 1.0), 0.0, 1.0);
+                outer_in = bounce_vct + eval_sky_sh_diffuse_gi(n) * sky_vis;
+            }
         }
-        indirect_in = mix(vct_in, rc_in, rc_cov);
+        indirect_in = mix(outer_in, rc_in, rc_cov);
     }
 
     var surfel_rad = max(direct_bounce + bounce_albedo * indirect_in + emissive, vec3<f32>(0.0));
@@ -542,6 +576,9 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let abs_n = abs(n);
 
     for (var c = 0u; c < SURFEL_CASCADES; c = c + 1u) {
+        if ((update_mask & (1u << c)) == 0u) {
+            continue;
+        }
         let cb = light_u.surfel_cascades[c];
         let uvw = (world_pos - cb.xyz) / max(cb.w, 1.0);
         if (any(uvw < vec3<f32>(0.0)) || any(uvw >= vec3<f32>(1.0))) {
@@ -590,6 +627,9 @@ fn cs_surfel_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     let row = gid.y / SURFEL_DIM;
     let face = row * 3u + col;
     let cascade = gid.z / SURFEL_DIM;
+    if ((light_u.surfel_meta.z & (1u << cascade)) == 0u) {
+        return;
+    }
     let vx = gid.x % SURFEL_DIM;
     let vy = gid.y % SURFEL_DIM;
     let vz = gid.z % SURFEL_DIM;
@@ -609,7 +649,13 @@ fn cs_surfel_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var prev_rad = vec3<f32>(0.0);
     var prev_den = 0.0;
     var has_prev = !reset && all(prev_uvw >= vec3<f32>(0.01)) && all(prev_uvw <= vec3<f32>(0.99));
-    if (has_prev) {
+    let same_bounds = !reset && all(abs(cb_cur - cb_prev) < vec4<f32>(1e-5));
+    if (same_bounds) {
+        has_prev = true;
+        p_samp = textureLoad(surfel_vol_prev, vec3<i32>(gid), 0);
+        prev_den = clamp(p_samp.a, 0.0, 1.0);
+        prev_rad = select(vec3<f32>(0.0), p_samp.rgb / max(prev_den, 1e-4), prev_den > 1e-4);
+    } else if (has_prev) {
         let p_atlas = surfel_face_atlas_uvw(prev_uvw, face, cascade, 0.0);
         p_samp = textureSampleLevel(surfel_vol_prev, linear_sampler, p_atlas, 0.0);
         prev_den = clamp(p_samp.a, 0.0, 1.0);
@@ -620,8 +666,13 @@ fn cs_surfel_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
     var cur_den = 0.0;
     if (qw > 0.5) {
         cur_rad = vec3<f32>(qr, qg, qb) / qw;
-        let stride_f = f32(max(light_u.surfel_meta.x, 1u));
-        cur_den = clamp((qw / FIXED_SCALE) * 2.2 * stride_f, 0.0, 1.0);
+        // `base_w` in `cs_surfel_inject` already scales by `min(stride, 16u)`, so only apply residual stride > 16
+        // and gently normalize macro (>1m) cascade voxels so stray trim/back-face splats never saturate C2.
+        let stride_u = max(light_u.surfel_meta.x, 1u);
+        let stride_rem = f32(stride_u) / f32(min(stride_u, 16u));
+        let vc = surfel_voxel_size(cascade, light_u.surfel_cascades);
+        let macro_norm = clamp(1.0 / max(vc, 1.0), 0.35, 1.0);
+        cur_den = clamp((qw / FIXED_SCALE) * 2.2 * stride_rem * macro_norm, 0.0, 1.0);
     }
 
     let rad_alpha = select(select(0.85, 1.0, prev_den < 0.02), 1.0, !has_prev);
@@ -653,6 +704,9 @@ fn cs_surfel_mipgen(@builtin(global_invocation_id) gid: vec3<u32>) {
     let forward_pos = (face % 2u) == 0u; // 0,2,4 face +axis -> front sample is index 1
 
     let cascade = gid.z / tile_w;
+    if ((light_u.surfel_meta.z & (1u << cascade)) == 0u) {
+        return;
+    }
     let src_tile = tile_w * 2u;
     let src_min = vec3<i32>(i32(col * src_tile), i32(row * src_tile), i32(cascade * src_tile));
     let src_max = src_min + vec3<i32>(i32(src_tile) - 1);

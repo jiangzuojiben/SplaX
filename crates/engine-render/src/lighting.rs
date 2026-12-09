@@ -16,17 +16,18 @@ pub const MAX_LIGHTS_PER_CLUSTER: u32 = 32;
 pub const SURFEL_GRID_DIM: u32 = 32;
 pub const SURFEL_GRID_VOXELS: u32 = SURFEL_GRID_DIM * SURFEL_GRID_DIM * SURFEL_GRID_DIM; // 32768
 pub const SURFEL_GRID_MIPS: u32 = 4; // 32 -> 16 -> 8 -> 4 per face/cascade
-pub const SURFEL_CASCADES: u32 = 3;
+pub const SURFEL_CASCADES: u32 = 4;
 pub const SURFEL_FACES: u32 = 6;
 pub const SURFEL_ATLAS_W: u32 = SURFEL_GRID_DIM * 3; // 96
 pub const SURFEL_ATLAS_H: u32 = SURFEL_GRID_DIM * 2; // 64
-pub const SURFEL_ATLAS_D: u32 = SURFEL_GRID_DIM * SURFEL_CASCADES; // 96
-pub const SURFEL_TOTAL_DIRECTED_VOXELS: u32 = SURFEL_CASCADES * SURFEL_FACES * SURFEL_GRID_VOXELS; // 589824
+pub const SURFEL_ATLAS_D: u32 = SURFEL_GRID_DIM * SURFEL_CASCADES; // 128 (<= 256 WebGPU 3D limit)
+pub const SURFEL_TOTAL_DIRECTED_VOXELS: u32 = SURFEL_CASCADES * SURFEL_FACES * SURFEL_GRID_VOXELS; // 786432
 
 pub const WRC_C0_DIM: u32 = 64;
 pub const WRC_C1_DIM: u32 = 16;
 pub const WRC_C2_DIM: u32 = 8;
 pub const WRC_C3_DIM: u32 = 4;
+pub const WRC_FAR_DIM: u32 = 16;
 pub const WRC_MAX_C0_PROBES: u32 = 32768;
 
 pub const SHADOW_ATLAS_SIZE: u32 = 2048;
@@ -116,30 +117,84 @@ pub struct LightingUniform {
     pub dir_cookie_offset: [f32; 4],
     /// `[far0 - 0.1, far1 - 0.1, (far0 - 0.1) / texel0, (far1 - 0.1) / texel1]` for world-consistent PCSS.
     pub dir_shadow_depth_scale: [f32; 4],
-    /// 3 camera-snapped Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]`.
-    pub surfel_cascades: [[f32; 4]; 3],
-    /// Previous frame 3 Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]` for resolve reprojection.
-    pub surfel_prev_cascades: [[f32; 4]; 3],
-    /// `[stride, reset_flag, 0, 0]`
+    /// 4 Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]` (C0-C2 camera-snapped, C3 world-locked full scene).
+    pub surfel_cascades: [[f32; 4]; 4],
+    /// Previous frame 4 Clipmap Surfel cascades `[min.x, min.y, min.z, world_size]` for resolve reprojection.
+    pub surfel_prev_cascades: [[f32; 4]; 4],
+    /// `[stride, reset_flag, cascade_update_mask (bits 0..3), inject_phase]`
     pub surfel_meta: [u32; 4],
     /// `[ssr_max_roughness, gi_diffuse_color_boost, 0.0, 0.0]`
     pub rc_gi_params: [f32; 4],
 }
 
-/// 80-byte uniform for World-Space 3D Radiance Cascades (`world_rc.wgsl`, `surfel_gi.wgsl`, `gi_ssr_composite.wgsl`, `volfog_inject.wgsl`).
+/// 112-byte uniform for Dual-Tier World-Space 3D Radiance Cascades (Near RC + Low-Frequency Full-Scene Far RC).
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct WorldRcUniform {
-    /// `[min_x, min_y, min_z, world_size]` of the World RC probe lattice.
+    /// `[min_x, min_y, min_z, world_size]` of the Near World RC probe lattice.
     pub bounds: [f32; 4],
-    /// Previous frame `[min_x, min_y, min_z, world_size]` for `surfel_gi.wgsl` O(1) multi-bounce feedback.
+    /// Previous frame Near World RC bounds for `surfel_gi.wgsl` O(1) multi-bounce feedback.
     pub prev_bounds: [f32; 4],
-    /// Strictly disjoint interval end distances `[t0_end, t1_end, t2_end, t3_end]`.
+    /// Strictly disjoint Near RC interval end distances `[t0_end, t1_end, t2_end, t3_end]`.
     pub intervals: [f32; 4],
     /// `[cascade_idx (0..3), probe_dim, oct_dim, prev_c1_sh_valid (0|1)]`
     pub cascade_meta: [u32; 4],
-    /// `[render_w, render_h, max_c0_probes, flags (bit0=rc_active)]`
+    /// `[render_w, render_h, max_c0_probes, flags (bit0=rc_active, bit1=far_rc_valid)]`
     pub screen_meta: [u32; 4],
+    /// World-locked full-scene Far World RC bounds `[min_x, min_y, min_z, far_world_size]`.
+    pub far_bounds: [f32; 4],
+    /// `[z_slice_start, z_slice_count, far_reset_flag, far_probe_dim (16)]`
+    pub far_meta: [u32; 4],
+}
+
+/// Cached full-scene spatial bounds for world-locked Far Surfel Cascade C3 and Far World RC.
+/// Recomputed only when `scene_bounds_min` / `scene_bounds_max` actually change.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CachedSceneFarBounds {
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub scene_center: Vec3,
+    pub scene_max_axis: f32,
+    pub scene_radius: f32,
+    pub c3_size: f32,
+    pub c3_bounds: [f32; 4],
+    pub far_rc_bounds: [f32; 4],
+}
+
+impl Default for CachedSceneFarBounds {
+    fn default() -> Self {
+        Self::from_aabb([-6.0, -2.0, -6.0], [6.0, 6.0, 6.0])
+    }
+}
+
+impl CachedSceneFarBounds {
+    pub fn from_aabb(bounds_min: [f32; 3], bounds_max: [f32; 3]) -> Self {
+        let bmin = Vec3::from(bounds_min);
+        let bmax = Vec3::from(bounds_max);
+        let scene_center = (bmin + bmax) * 0.5;
+        let raw_extent = (bmax - bmin).max(Vec3::splat(4.0));
+        let scene_max_axis = raw_extent.x.max(raw_extent.y).max(raw_extent.z);
+        let scene_radius = (raw_extent.length() * 0.5).max(2.0);
+
+        let c0_size = (scene_radius * 0.65).clamp(6.0, 12.0);
+        let c1_size = (c0_size * 2.25).clamp(13.5, 28.0);
+        let c2_size = (c1_size * 2.25).clamp(28.0, 64.0);
+        // Uncapped full-scene coverage (+16% margin so all geometry stays strictly inside [0.04, 0.96] UVW)
+        let c3_size = (scene_max_axis * 1.16).max(c2_size * 1.5).max(36.0);
+        let c3_bounds = snap_surfel_cascade(scene_center, c3_size);
+        let far_rc_bounds = snap_world_rc_bounds(scene_center, c3_size);
+
+        Self {
+            bounds_min,
+            bounds_max,
+            scene_center,
+            scene_max_axis,
+            scene_radius,
+            c3_size,
+            c3_bounds,
+            far_rc_bounds,
+        }
+    }
 }
 
 pub fn snap_world_rc_bounds(focus: Vec3, world_size: f32) -> [f32; 4] {
@@ -153,14 +208,41 @@ pub fn snap_world_rc_bounds(focus: Vec3, world_size: f32) -> [f32; 4] {
     [min_corner.x, min_corner.y, min_corner.z, world_size]
 }
 
-pub fn compute_world_rc_intervals(world_size: f32, surfel_cascades: [[f32; 4]; 3]) -> [f32; 4] {
+/// Compute Near World RC bounds with gentle Perspective camera-forward bias on large worlds.
+pub fn compute_near_rc_bounds(
+    camera: &OrbitCamera,
+    far_bounds: &CachedSceneFarBounds,
+    surfel_cascades: [[f32; 4]; 4],
+) -> [f32; 4] {
+    let bmin = Vec3::from(far_bounds.bounds_min);
+    let bmax = Vec3::from(far_bounds.bounds_max);
+    let base_focus = camera.target.clamp(bmin, bmax);
+    let is_large_persp =
+        camera.projection == engine_core::camera::ProjectionMode::Perspective && far_bounds.scene_max_axis > 30.0;
+    let wrc_world_size = if is_large_persp {
+        (surfel_cascades[1][3] * 1.25).clamp(28.0, 36.0)
+    } else {
+        surfel_cascades[1][3].clamp(12.0, 28.0)
+    };
+    let focus = if is_large_persp {
+        let eye = camera.eye_position();
+        let fwd = (camera.target - eye).normalize_or_zero();
+        let fwd_xz = Vec3::new(fwd.x, fwd.y * 0.35, fwd.z).normalize_or_zero();
+        (base_focus + fwd_xz * (wrc_world_size * 0.20)).clamp(bmin, bmax)
+    } else {
+        base_focus
+    };
+    snap_world_rc_bounds(focus, wrc_world_size)
+}
+
+pub fn compute_world_rc_intervals(world_size: f32, surfel_cascades: [[f32; 4]; 4]) -> [f32; 4] {
     let s1 = (world_size / (WRC_C1_DIM as f32)).max(0.25);
     let v0 = (surfel_cascades[0][3] / (SURFEL_GRID_DIM as f32)).max(0.05);
-    let c2_size = surfel_cascades[2][3].max(16.0);
+    let c3_size = surfel_cascades[3][3].max(16.0);
     let t0 = (1.85 * s1).max(4.5 * v0);
     let t1 = (3.2 * t0).max(t0 + 3.0 * s1);
     let t2 = (3.2 * t1).max(t1 + 6.0 * s1);
-    let t3 = (3.2 * t2).max(c2_size * 0.90);
+    let t3 = (3.2 * t2).max(c3_size * 0.90);
     [t0, t1, t2, t3]
 }
 
@@ -263,33 +345,35 @@ pub fn prepare_frame_lighting(
         srgb_f32_to_linear_clamped(settings.sun_color_srgb[2]),
     );
 
-    let bmin = Vec3::from(input.scene_bounds_min);
-    let bmax = Vec3::from(input.scene_bounds_max);
-    let scene_center = (bmin + bmax) * 0.5;
-    let scene_radius = ((bmax - bmin).length() * 0.5).clamp(2.0, 48.0);
+    let far_bounds = CachedSceneFarBounds::from_aabb(input.scene_bounds_min, input.scene_bounds_max);
+    let bmin = Vec3::from(far_bounds.bounds_min);
+    let bmax = Vec3::from(far_bounds.bounds_max);
+    let scene_center = far_bounds.scene_center;
+    let scene_radius = far_bounds.scene_radius;
+    // Keep CSM ortho cascade radii bounded so huge scenes retain crisp shadow texel density
+    let csm_scene_radius = scene_radius.clamp(2.0, 48.0);
 
     // Surfel Radiance Volume bounds: slightly padded cube centered on the scene
-    let surfel_half = (scene_radius * 1.15).clamp(3.0, 32.0);
+    let surfel_half = (csm_scene_radius * 1.15).clamp(3.0, 32.0);
     let surfel_size = surfel_half * 2.0;
     let surfel_min = scene_center - Vec3::splat(surfel_half);
 
-    // Cascade 0 centered around camera target (clamped inside scene bounds) with exact voxel-snapped min corners.
-    let focus = camera
-        .target
-        .clamp(scene_center - Vec3::splat(scene_radius), scene_center + Vec3::splat(scene_radius));
+    // 4-Cascade Surfel Clipmap: C0-C2 camera-snapped (smooth ~2.25x ratio), C3 world-locked full scene!
+    let focus = camera.target.clamp(bmin, bmax);
     let c0_size = (scene_radius * 0.65).clamp(6.0, 12.0);
     let c1_size = (c0_size * 2.25).clamp(13.5, 28.0);
-    let c2_size = (scene_radius * 2.30).max(c1_size * 2.0).clamp(24.0, 80.0);
+    let c2_size = (c1_size * 2.25).clamp(28.0, 64.0);
     let surfel_cascades = [
         snap_surfel_cascade(focus, c0_size),
         snap_surfel_cascade(focus, c1_size),
-        snap_surfel_cascade(scene_center, c2_size),
+        snap_surfel_cascade(focus, c2_size),
+        far_bounds.c3_bounds,
     ];
 
     let cascade_res = settings.lighting.shadow_resolution.clamp(256, 2048);
     let cascade_count = input.sun_cascade_count.clamp(1, 2);
-    let c0_radius = (scene_radius * 0.72).clamp(2.0, 18.0);
-    let c1_radius = (scene_radius * 1.35).max(c0_radius * 1.8);
+    let c0_radius = (csm_scene_radius * 0.72).clamp(2.0, 18.0);
+    let c1_radius = (csm_scene_radius * 1.35).max(c0_radius * 1.8);
     let (vp0, view0, texel0, sx0, far0) =
         build_texel_snapped_ortho_cascade(sun_dir, focus, c0_radius, cascade_res);
     let (vp1, view1, texel1, sx1, far1) =
@@ -669,7 +753,7 @@ pub fn prepare_frame_lighting(
         surfel_meta: [
             (total_splats / 262_144).max(1),
             if frame_index == 0 { 1 } else { 0 },
-            0,
+            0b1111,
             0,
         ],
         rc_gi_params: [
@@ -711,7 +795,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ShadowSlotGpu>(), 80);
         assert_eq!(std::mem::size_of::<ShadowPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<LightingUniform>() % 16, 0);
-        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 80);
+        assert_eq!(std::mem::size_of::<WorldRcUniform>(), 112);
     }
 
     #[test]

@@ -44,8 +44,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };
@@ -79,6 +79,7 @@ struct VolFogUniform {
 @group(1) @binding(6) var out_scatter_3d: texture_storage_3d<rgba16float, write>;
 @group(1) @binding(7) var dir_cookie_tex: texture_2d<f32>;
 @group(1) @binding(8) var wrc_c1_sh: texture_3d<f32>;
+@group(1) @binding(9) var wrc_far_sh: texture_3d<f32>;
 
 fn eval_dir_cookie_fog(world_pos: vec3<f32>) -> vec3<f32> {
     if (light_u.pcss_params.w < 0.5) {
@@ -329,15 +330,29 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     var eff_dom_dir = l1_gi.dom_dir;
 
     let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u;
-    let wrc_cov = select(0.0, wrc_bounds_coverage(wpos, wrc_u.bounds), wrc_active);
-    if (wrc_cov > 0.05 && light_u.gi_flags.y >= 2u) {
-        let rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
+    let far_valid = (wrc_u.screen_meta.w & 2u) != 0u && wrc_u.far_bounds.w > 1e-4;
+    let near_cov = select(0.0, wrc_bounds_coverage(wpos, wrc_u.bounds), wrc_active);
+    let far_cov = select(0.0, wrc_bounds_coverage_margin(wpos, wrc_u.far_bounds, 0.04), wrc_active && far_valid);
+    let total_rc_cov = max(near_cov, far_cov);
+    if (total_rc_cov > 0.05 && light_u.gi_flags.y >= 2u) {
+        var rc_sh = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+        if (near_cov >= 0.99) {
+            rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
+        } else if (near_cov > 1e-4 && far_cov > 1e-4) {
+            let n_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
+            let f_sh = sample_wrc_c1_sh(wrc_far_sh, linear_sampler, wpos, wrc_u.far_bounds);
+            rc_sh = mix_geomerics_l1(f_sh, n_sh, near_cov);
+        } else if (far_cov > 1e-4) {
+            rc_sh = sample_wrc_c1_sh(wrc_far_sh, linear_sampler, wpos, wrc_u.far_bounds);
+        } else {
+            rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
+        }
         let rc_dom = rc_sh.sh1.xyz * 0.2126 + rc_sh.sh2.xyz * 0.7152 + rc_sh.sh3.xyz * 0.0722;
         let rc_dir = select(eff_dom_dir, normalize(rc_dom), dot(rc_dom, rc_dom) > 1e-6);
         let rc_occ = clamp(1.0 - rc_sh.sh0.w, 0.0, 1.0);
-        eff_sky_occ = mix(eff_sky_occ, rc_occ, wrc_cov);
-        eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, wrc_cov);
-        eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, wrc_cov));
+        eff_sky_occ = mix(eff_sky_occ, rc_occ, total_rc_cov);
+        eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, total_rc_cov);
+        eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, total_rc_cov));
     }
 
     sky_amb = sky_amb * (1.0 - eff_sky_occ);

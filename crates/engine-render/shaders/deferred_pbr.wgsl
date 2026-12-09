@@ -58,8 +58,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,     // xyz=up basis, w=scale_y
     dir_cookie_offset: vec4<f32>, // xy=scroll_uv, z=strength, w=0
     dir_shadow_depth_scale: vec4<f32>, // [far0-0.1, far1-0.1, (far0-0.1)/texel0, (far1-0.1)/texel1]
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };
@@ -398,7 +398,7 @@ fn eval_voxel_soft_shadow(world_pos: vec3<f32>, n: vec3<f32>, sun_dir: vec3<f32>
     if (strength <= 0.001) {
         return 1.0;
     }
-    let voxel_sz = surfel_voxel_size(0u, light_u.surfel_cascades);
+    let voxel_sz = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
     var occ = 0.0;
     var dist = voxel_sz * 2.2;
     for (var i = 0; i < 4; i = i + 1) {

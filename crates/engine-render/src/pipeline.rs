@@ -12,11 +12,12 @@ use crate::graph::{
 use crate::textured_surface::{SceneTexturedSurfaceItem, TexturedSurfacePassResources};
 use engine_core::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
 use crate::lighting::{
-    CLUSTER_TOTAL, GpuLight, LightingUniform, MAX_LIGHTS_PER_CLUSTER, SHADOW_ATLAS_SIZE,
-    SURFEL_ATLAS_D, SURFEL_ATLAS_H, SURFEL_ATLAS_W, SURFEL_GRID_MIPS, SURFEL_TOTAL_DIRECTED_VOXELS,
-    ShadowDrawJob, ShadowPassUniform, ShadowSlotGpu, WRC_C0_DIM, WRC_C1_DIM, WRC_C2_DIM,
-    WRC_C3_DIM, WRC_MAX_C0_PROBES, WorldRcUniform, compute_world_rc_intervals,
-    prepare_frame_lighting, snap_world_rc_bounds,
+    CLUSTER_TOTAL, CachedSceneFarBounds, GpuLight, LightingUniform, MAX_LIGHTS_PER_CLUSTER,
+    SHADOW_ATLAS_SIZE, SURFEL_ATLAS_D, SURFEL_ATLAS_H, SURFEL_ATLAS_W, SURFEL_CASCADES,
+    SURFEL_GRID_DIM, SURFEL_GRID_MIPS, SURFEL_TOTAL_DIRECTED_VOXELS, ShadowDrawJob,
+    ShadowPassUniform, ShadowSlotGpu, WRC_C0_DIM, WRC_C1_DIM, WRC_C2_DIM, WRC_C3_DIM,
+    WRC_FAR_DIM, WRC_MAX_C0_PROBES, WorldRcUniform, compute_near_rc_bounds,
+    compute_world_rc_intervals, prepare_frame_lighting,
 };
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, DofUniform,
@@ -448,9 +449,9 @@ impl StaticPhysicalIds {
     }
 }
 
-/// Persistent `96x64x96` (3 cascades x 32^3 x 6 faces) 4-mip `Rgba16Float` 3D texture for Anisotropic Clipmap Surfel Volume.
+/// Persistent `96x64x128` (4 cascades x 32^3 x 6 faces) 4-mip `Rgba16Float` 3D texture for Anisotropic Clipmap Surfel Volume.
 struct SurfelVolumeTex {
-    _tex: wgpu::Texture,
+    tex: wgpu::Texture,
     full_view: wgpu::TextureView,
     mip_views: [wgpu::TextureView; 4],
 }
@@ -468,7 +469,10 @@ impl SurfelVolumeTex {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let full_view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -482,16 +486,17 @@ impl SurfelVolumeTex {
             })
         });
         Self {
-            _tex: tex,
+            tex,
             full_view,
             mip_views,
         }
     }
 }
 
-/// Persistent World-Space 3D Radiance Cascades GPU resources (~6.88 MiB, resolution-independent):
-///   - Dense C3 (128x128x4), C2 (128x128x8), C1 (128x128x16) `Rgba16Float` 3D textures
-///   - Ping-pong C1 Geomerics L1 SH (64x16x16 `Rgba16Float`) for `surfel_gi.wgsl` multi-bounce & fog
+/// Persistent World-Space 3D Radiance Cascades GPU resources (~7.1 MiB, resolution-independent):
+///   - Dense Near C3 (128x128x4), C2 (128x128x8), C1 (128x128x16) `Rgba16Float` 3D textures
+///   - Ping-pong Near C1 Geomerics L1 SH (64x16x16 `Rgba16Float`)
+///   - Ping-pong Full-Scene Far World RC Geomerics L1 SH (64x16x16 `Rgba16Float`, 128 KiB x2, time-sliced Z updates)
 ///   - Sparse C0 (64^3 lock-free indirection -> up to 32,768 probes) + Geomerics L1 SH storage buffer
 struct WorldRcTargets {
     _c3_tex: wgpu::Texture,
@@ -509,6 +514,12 @@ struct WorldRcTargets {
     _c1_sh_b_tex: wgpu::Texture,
     c1_sh_b_view: wgpu::TextureView,
     c1_sh_b_pid: PhysicalId,
+    far_sh_a_tex: wgpu::Texture,
+    far_sh_a_view: wgpu::TextureView,
+    far_sh_a_pid: PhysicalId,
+    far_sh_b_tex: wgpu::Texture,
+    far_sh_b_view: wgpu::TextureView,
+    far_sh_b_pid: PhysicalId,
     _black_dummy_3d_tex: wgpu::Texture,
     black_dummy_3d_view: wgpu::TextureView,
     black_dummy_3d_pid: PhysicalId,
@@ -532,7 +543,10 @@ impl WorldRcTargets {
             sample_count: 1,
             dimension: wgpu::TextureDimension::D3,
             format: wgpu::TextureFormat::Rgba16Float,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::STORAGE_BINDING,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING
+                | wgpu::TextureUsages::STORAGE_BINDING
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
         let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
@@ -547,6 +561,8 @@ impl WorldRcTargets {
         let (c1_tex, c1_view) = Self::create_3d(device, "world_rc_c1", WRC_C1_DIM * 8, WRC_C1_DIM * 8, WRC_C1_DIM);
         let (c1_sh_a_tex, c1_sh_a_view) = Self::create_3d(device, "world_rc_c1_sh_a", WRC_C1_DIM * 4, WRC_C1_DIM, WRC_C1_DIM);
         let (c1_sh_b_tex, c1_sh_b_view) = Self::create_3d(device, "world_rc_c1_sh_b", WRC_C1_DIM * 4, WRC_C1_DIM, WRC_C1_DIM);
+        let (far_sh_a_tex, far_sh_a_view) = Self::create_3d(device, "world_rc_far_sh_a", WRC_FAR_DIM * 4, WRC_FAR_DIM, WRC_FAR_DIM);
+        let (far_sh_b_tex, far_sh_b_view) = Self::create_3d(device, "world_rc_far_sh_b", WRC_FAR_DIM * 4, WRC_FAR_DIM, WRC_FAR_DIM);
 
         let black_dummy_3d_tex = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("world_rc_black_dummy_3d"),
@@ -642,6 +658,12 @@ impl WorldRcTargets {
             _c1_sh_b_tex: c1_sh_b_tex,
             c1_sh_b_view,
             c1_sh_b_pid: PhysicalId::next(),
+            far_sh_a_tex,
+            far_sh_a_view,
+            far_sh_a_pid: PhysicalId::next(),
+            far_sh_b_tex,
+            far_sh_b_view,
+            far_sh_b_pid: PhysicalId::next(),
             _black_dummy_3d_tex: black_dummy_3d_tex,
             black_dummy_3d_view,
             black_dummy_3d_pid: PhysicalId::next(),
@@ -663,6 +685,9 @@ struct WorldRcPipelines {
     dense_bgl: wgpu::BindGroupLayout,
     dense_layout_key: LayoutKey,
     dense_pipeline: wgpu::ComputePipeline,
+    far_bgl: wgpu::BindGroupLayout,
+    far_layout_key: LayoutKey,
+    far_pipeline: wgpu::ComputePipeline,
     c0_trace_bgl: wgpu::BindGroupLayout,
     c0_trace_layout_key: LayoutKey,
     c0_trace_pipeline: wgpu::ComputePipeline,
@@ -775,6 +800,32 @@ fn create_world_rc_pipelines(device: &wgpu::Device, targets: &WorldRcTargets) ->
         cache: None,
     });
 
+    let far_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("wrc_far_bgl"),
+        entries: &[
+            uniform_entry(1, wgpu::ShaderStages::COMPUTE),
+            uniform_entry(2, wgpu::ShaderStages::COMPUTE),
+            uniform_entry(3, wgpu::ShaderStages::COMPUTE),
+            tex_3d_filterable_entry(6, wgpu::ShaderStages::COMPUTE),
+            sampler_filter_entry(7, wgpu::ShaderStages::COMPUTE),
+            tex_3d_filterable_entry(8, wgpu::ShaderStages::COMPUTE),
+            storage_tex_3d_write_entry(10, wgpu::ShaderStages::COMPUTE),
+        ],
+    });
+    let far_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("wrc_far_pl"),
+        bind_group_layouts: &[&far_bgl],
+        push_constant_ranges: &[],
+    });
+    let far_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: Some("wrc_far_pipeline"),
+        layout: Some(&far_pl),
+        module: &shader,
+        entry_point: Some("cs_wrc_far_update"),
+        compilation_options: Default::default(),
+        cache: None,
+    });
+
     let c0_trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
         label: Some("wrc_c0_trace_bgl"),
         entries: &[
@@ -841,6 +892,9 @@ fn create_world_rc_pipelines(device: &wgpu::Device, targets: &WorldRcTargets) ->
         dense_bgl,
         dense_layout_key: LayoutKey::next(),
         dense_pipeline,
+        far_bgl,
+        far_layout_key: LayoutKey::next(),
+        far_pipeline,
         c0_trace_bgl,
         c0_trace_layout_key: LayoutKey::next(),
         c0_trace_pipeline,
@@ -917,9 +971,12 @@ struct FramePrep {
     shadow_static_ranges: Vec<std::ops::Range<u32>>,
     shadow_dynamic_ranges: Vec<std::ops::Range<u32>>,
     run_surfel_gi: bool,
+    surfel_update_mask: u32,
     run_world_rc: bool,
     surfel_ping: bool,
     wrc_ping: bool,
+    wrc_far_ping: bool,
+    far_rc_z_count: u32,
     splat_count: u32,
     cluster_count: u32,
     lut_dirty: bool,
@@ -1690,12 +1747,20 @@ pub struct SplatRenderer {
     surfel_vol_a: SurfelVolumeTex,
     surfel_vol_b: SurfelVolumeTex,
     surfel_ping: bool,
-    prev_surfel_cascades: [[f32; 4]; 3],
+    prev_surfel_cascades: [[f32; 4]; 4],
     surfel_ready: bool,
     wrc_targets: WorldRcTargets,
     wrc_ping: bool,
     prev_wrc_bounds: [f32; 4],
     wrc_ready: bool,
+    wrc_far_ping: bool,
+    wrc_far_ready: bool,
+    wrc_far_slice_cursor: u32,
+    cached_far_bounds: CachedSceneFarBounds,
+    gi_static_frames: u32,
+    gi_burst_frames: u32,
+    last_gi_scene_sig: u64,
+    last_gi_pool_gen: u64,
     frame_counter: u64,
 
     // Phase 4 dirty-cached 32^3 Color LUT, exposure history, & FFT Convolution Bloom kernel state
@@ -3212,6 +3277,7 @@ impl SplatRenderer {
                 storage_entry(12, wgpu::ShaderStages::COMPUTE, true),
                 tex_3d_filterable_entry(13, wgpu::ShaderStages::COMPUTE),
                 uniform_entry(14, wgpu::ShaderStages::COMPUTE),
+                tex_3d_filterable_entry(15, wgpu::ShaderStages::COMPUTE),
             ],
         });
         let surfel_inject_layout =
@@ -3260,6 +3326,7 @@ impl SplatRenderer {
         let surfel_mipgen_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("surfel_mipgen_bgl"),
             entries: &[
+                uniform_entry(1, wgpu::ShaderStages::COMPUTE),
                 tex_3d_filterable_entry(9, wgpu::ShaderStages::COMPUTE),
                 storage_tex_3d_write_entry(11, wgpu::ShaderStages::COMPUTE),
             ],
@@ -3434,6 +3501,7 @@ impl SplatRenderer {
                 storage_entry(16, wgpu::ShaderStages::FRAGMENT, true),
                 storage_entry(17, wgpu::ShaderStages::FRAGMENT, true),
                 uniform_entry(18, wgpu::ShaderStages::FRAGMENT),
+                tex_3d_filterable_entry(19, wgpu::ShaderStages::FRAGMENT),
             ],
         });
         let gi_ssr_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -4526,6 +4594,7 @@ impl SplatRenderer {
                     },
                     tex_2d_filterable_entry(7, wgpu::ShaderStages::COMPUTE),
                     tex_3d_filterable_entry(8, wgpu::ShaderStages::COMPUTE),
+                    tex_3d_filterable_entry(9, wgpu::ShaderStages::COMPUTE),
                 ],
             });
         let volfog_inject_layout =
@@ -5351,12 +5420,20 @@ impl SplatRenderer {
             surfel_vol_a,
             surfel_vol_b,
             surfel_ping: false,
-            prev_surfel_cascades: [[0.0; 4]; 3],
+            prev_surfel_cascades: [[0.0; 4]; 4],
             surfel_ready: false,
             wrc_targets,
             wrc_ping: false,
             prev_wrc_bounds: [0.0; 4],
             wrc_ready: false,
+            wrc_far_ping: false,
+            wrc_far_ready: false,
+            wrc_far_slice_cursor: 0,
+            cached_far_bounds: CachedSceneFarBounds::default(),
+            gi_static_frames: 0,
+            gi_burst_frames: 2,
+            last_gi_scene_sig: 0,
+            last_gi_pool_gen: 0,
             frame_counter: 0,
             lut_never_baked: true,
             last_lut_signature: 0,
@@ -5569,6 +5646,15 @@ impl SplatRenderer {
     /// Update live scene lights (Point, Spot, Rect, SkyLight, Directional shadow params, scene AABB)
     /// prior to `encode_frame` / `render_frame_to_rgba8`.
     pub fn set_scene_lighting(&mut self, input: SceneLightingInput) {
+        if input.scene_bounds_min != self.cached_far_bounds.bounds_min
+            || input.scene_bounds_max != self.cached_far_bounds.bounds_max
+        {
+            self.cached_far_bounds =
+                CachedSceneFarBounds::from_aabb(input.scene_bounds_min, input.scene_bounds_max);
+            self.wrc_far_ready = false;
+            self.gi_burst_frames = self.gi_burst_frames.max(2);
+            self.gi_static_frames = 0;
+        }
         self.scene_lighting = input;
     }
 
@@ -6068,7 +6154,6 @@ impl SplatRenderer {
             prepared.uniform.surfel_prev_cascades = prepared.uniform.surfel_cascades;
             prepared.uniform.surfel_meta[1] = 1;
         }
-        queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&prepared.uniform));
         let max_lights = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
         queue.write_buffer(
             &self.res.lights_buf,
@@ -6171,24 +6256,131 @@ impl SplatRenderer {
             && settings.lighting.gi_tier == GiTier::WorldRcVctSsr
             && settings.debug_config.show_flags.world_rc
             && pool.splat_count > 0;
-        let bmin = glam::Vec3::from(self.scene_lighting.scene_bounds_min);
-        let bmax = glam::Vec3::from(self.scene_lighting.scene_bounds_max);
-        let scene_center = (bmin + bmax) * 0.5;
-        let scene_radius = ((bmax - bmin).length() * 0.5).clamp(2.0, 48.0);
-        let focus = camera.target.clamp(
-            scene_center - glam::Vec3::splat(scene_radius),
-            scene_center + glam::Vec3::splat(scene_radius),
-        );
-        let wrc_world_size = prepared.uniform.surfel_cascades[1][3].clamp(12.0, 32.0);
-        let wrc_bounds = snap_world_rc_bounds(focus, wrc_world_size);
+
+        // Use cached full-scene bounds for world-locked C3 & Far World RC (recomputed only when scene AABB changes).
+        let far_bounds = self.cached_far_bounds;
+        prepared.uniform.surfel_cascades[3] = far_bounds.c3_bounds;
+        if !self.surfel_ready {
+            prepared.uniform.surfel_prev_cascades[3] = far_bounds.c3_bounds;
+        }
+
+        let wrc_bounds = compute_near_rc_bounds(camera, &far_bounds, prepared.uniform.surfel_cascades);
+        let wrc_world_size = wrc_bounds[3];
         let wrc_intervals = compute_world_rc_intervals(wrc_world_size, prepared.uniform.surfel_cascades);
+        let far_rc_bounds = far_bounds.far_rc_bounds;
+
+        // Deterministic GI scene signature for burst warmup & static convergence freeze
+        let gi_scene_sig = {
+            use std::collections::hash_map::DefaultHasher;
+            use std::hash::{Hash, Hasher};
+            let mut h = DefaultHasher::new();
+            bytemuck::bytes_of(&prepared.uniform.sky_sh).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.sky_zenith).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.sky_horizon).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.gi_weights).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.gi_flags).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.ao_gi_params).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.rc_gi_params).hash(&mut h);
+            bytemuck::bytes_of(&prepared.uniform.debug_flags).hash(&mut h);
+            bytemuck::bytes_of(&style_u.sun_relight).hash(&mut h);
+            bytemuck::bytes_of(&style_u.sun_color).hash(&mut h);
+            prepared.shadow_signature.hash(&mut h);
+            static_shadow_ver.hash(&mut h);
+            dynamic_shadow_ver.hash(&mut h);
+            pool.generation.hash(&mut h);
+            for l in prepared.gpu_lights.iter().take(max_lights) {
+                bytemuck::bytes_of(l).hash(&mut h);
+            }
+            h.finish()
+        };
+
+        let pool_gen_changed = self.last_gi_pool_gen != pool.generation;
+        let gi_sig_changed = self.last_gi_scene_sig != gi_scene_sig;
+        let mut cascade_shifted = [false; 4];
+        for c in 0..4usize {
+            let cur = prepared.uniform.surfel_cascades[c];
+            let prv = self.prev_surfel_cascades[c];
+            cascade_shifted[c] = !self.surfel_ready
+                || (0..4).any(|k| (cur[k] - prv[k]).abs() > 1e-4);
+        }
+        let wrc_shifted = !self.wrc_ready
+            || (0..4).any(|k| (wrc_bounds[k] - self.prev_wrc_bounds[k]).abs() > 1e-4);
+        let any_dynamic_gi = has_dynamic_shadows
+            || shader_anim_shadow_tick
+            || shadow_dirty
+            || gi_sig_changed
+            || wrc_shifted
+            || cascade_shifted.iter().any(|&s| s);
+
+        if pool_gen_changed || !self.surfel_ready || !self.wrc_far_ready {
+            self.gi_burst_frames = self.gi_burst_frames.max(2);
+            self.gi_static_frames = 0;
+        } else if any_dynamic_gi {
+            self.gi_static_frames = 0;
+        } else if run_surfel_gi || run_world_rc {
+            self.gi_static_frames = self.gi_static_frames.saturating_add(1);
+        }
+        self.last_gi_scene_sig = gi_scene_sig;
+        self.last_gi_pool_gen = pool.generation;
+
+        // Multi-rate cascade scheduler:
+        // - Warmup/Scene-change burst (2 frames): update all 4 cascades + all 16 Far RC Z-slices
+        // - Static converged (>= 8 static frames): freeze Surfel & Far RC (0.00 ms, bit-exact zero shimmer)
+        // - Active / moving camera / dynamic lights:
+        //     C0: 1x/frame, C1: 1/2 Hz, C2: 1/4 Hz, C3 (full-scene macro): 1/8 Hz (or immediate on bounds shift)
+        //     Far World RC (16^3): time-sliced 4 Z-slices/frame (1/4 Hz full refresh)
+        let is_burst = self.gi_burst_frames > 0;
+        let is_static_frozen = !is_burst && self.gi_static_frames >= 8 && !any_dynamic_gi;
+
+        let surfel_update_mask: u32 = if !run_surfel_gi {
+            0
+        } else if is_burst {
+            0b1111
+        } else if is_static_frozen {
+            0
+        } else {
+            let mut m = 1u32; // C0 every active frame
+            if (frame_idx % 2 == 0) || cascade_shifted[1] {
+                m |= 1u32 << 1;
+            }
+            if (frame_idx % 4 == 0) || cascade_shifted[2] {
+                m |= 1u32 << 2;
+            }
+            if (frame_idx % 8 == 0) || cascade_shifted[3] {
+                m |= 1u32 << 3;
+            }
+            m
+        };
+
+        let (far_rc_z_start, far_rc_z_count, far_rc_reset) = if !run_world_rc {
+            (0u32, 0u32, 0u32)
+        } else if is_burst || !self.wrc_far_ready {
+            (0u32, WRC_FAR_DIM, if !self.wrc_far_ready { 1u32 } else { 0u32 })
+        } else if is_static_frozen {
+            (0u32, 0u32, 0u32)
+        } else {
+            let z_start = self.wrc_far_slice_cursor % WRC_FAR_DIM;
+            let z_count = 4u32.min(WRC_FAR_DIM - z_start);
+            (z_start, z_count, 0u32)
+        };
+
+        if is_burst && (run_surfel_gi || run_world_rc) {
+            self.gi_burst_frames = self.gi_burst_frames.saturating_sub(1);
+        }
+
+        prepared.uniform.surfel_meta[2] = surfel_update_mask;
+        prepared.uniform.surfel_meta[3] = (frame_idx as u32) & 7;
+        queue.write_buffer(&self.res.lighting_buf, 0, bytemuck::bytes_of(&prepared.uniform));
+
         let prev_wrc_valid = if self.wrc_ready { 1u32 } else { 0u32 };
         let prev_wrc_bounds = if self.wrc_ready {
             self.prev_wrc_bounds
         } else {
             wrc_bounds
         };
-        let rc_active_flag = if run_world_rc { 1u32 } else { 0u32 };
+        let far_rc_valid_after = self.wrc_far_ready || (run_world_rc && far_rc_z_count > 0);
+        let rc_active_flag = (if run_world_rc { 1u32 } else { 0u32 })
+            | (if far_rc_valid_after { 2u32 } else { 0u32 });
         for c in 0..4usize {
             let probe_dim = match c {
                 0 => WRC_C0_DIM,
@@ -6203,19 +6395,35 @@ impl SplatRenderer {
                 intervals: wrc_intervals,
                 cascade_meta: [c as u32, probe_dim, oct_dim, prev_wrc_valid],
                 screen_meta: [render_w, render_h, WRC_MAX_C0_PROBES, rc_active_flag],
+                far_bounds: far_rc_bounds,
+                far_meta: [far_rc_z_start, far_rc_z_count, far_rc_reset, WRC_FAR_DIM],
             };
             queue.write_buffer(&self.res.world_rc.u_bufs[c], 0, bytemuck::bytes_of(&wrc_u));
         }
         let wrc_ping = self.wrc_ping;
+        let wrc_far_ping = self.wrc_far_ping;
         if run_world_rc {
             self.wrc_ping = !self.wrc_ping;
             self.prev_wrc_bounds = wrc_bounds;
             self.wrc_ready = true;
+            if far_rc_z_count > 0 {
+                self.wrc_far_ping = !self.wrc_far_ping;
+                self.wrc_far_ready = true;
+                if far_rc_z_count < WRC_FAR_DIM {
+                    self.wrc_far_slice_cursor = (far_rc_z_start + far_rc_z_count) % WRC_FAR_DIM;
+                } else {
+                    self.wrc_far_slice_cursor = 0;
+                }
+            }
         }
         let surfel_ping = self.surfel_ping;
-        if run_surfel_gi {
+        if run_surfel_gi && surfel_update_mask != 0 {
             self.surfel_ping = !self.surfel_ping;
-            self.prev_surfel_cascades = prepared.uniform.surfel_cascades;
+            for c in 0..4usize {
+                if (surfel_update_mask & (1u32 << c)) != 0 || !self.surfel_ready {
+                    self.prev_surfel_cascades[c] = prepared.uniform.surfel_cascades[c];
+                }
+            }
             self.surfel_ready = true;
         }
 
@@ -6624,9 +6832,12 @@ impl SplatRenderer {
             shadow_static_ranges,
             shadow_dynamic_ranges,
             run_surfel_gi,
+            surfel_update_mask,
             run_world_rc,
             surfel_ping,
             wrc_ping,
+            wrc_far_ping,
+            far_rc_z_count,
             splat_count: pool.splat_count,
             cluster_count: pool.cluster_count,
             lut_dirty,
@@ -8459,11 +8670,12 @@ impl SplatRenderer {
                     res.ids.surfel_vol_b,
                 )
             };
-        let (active_surfel_tex, active_surfel_pid) = if prep.run_surfel_gi {
-            (surfel_curr_tex, surfel_curr_pid)
-        } else {
-            (surfel_prev_tex, surfel_prev_pid)
-        };
+        let (active_surfel_tex, active_surfel_pid) =
+            if prep.run_surfel_gi && prep.surfel_update_mask != 0 {
+                (surfel_curr_tex, surfel_curr_pid)
+            } else {
+                (surfel_prev_tex, surfel_prev_pid)
+            };
 
         let surfel_active_rg = graph.import_texture(
             "surfel_radiance_vol",
@@ -8504,6 +8716,49 @@ impl SplatRenderer {
                 wrc_c1_sh_active_pid,
                 WRC_C1_DIM * 4,
                 WRC_C1_DIM,
+                wgpu::TextureFormat::Rgba16Float,
+            ),
+        );
+
+        let (
+            wrc_far_sh_prev_tex,
+            wrc_far_sh_prev_view,
+            wrc_far_sh_prev_pid,
+            wrc_far_sh_curr_tex,
+            wrc_far_sh_curr_view,
+            wrc_far_sh_curr_pid,
+        ) = if prep.wrc_far_ping {
+            (
+                &wrc_targets.far_sh_b_tex,
+                &wrc_targets.far_sh_b_view,
+                wrc_targets.far_sh_b_pid,
+                &wrc_targets.far_sh_a_tex,
+                &wrc_targets.far_sh_a_view,
+                wrc_targets.far_sh_a_pid,
+            )
+        } else {
+            (
+                &wrc_targets.far_sh_a_tex,
+                &wrc_targets.far_sh_a_view,
+                wrc_targets.far_sh_a_pid,
+                &wrc_targets.far_sh_b_tex,
+                &wrc_targets.far_sh_b_view,
+                wrc_targets.far_sh_b_pid,
+            )
+        };
+        let (wrc_far_sh_active_view, wrc_far_sh_active_pid) =
+            if prep.run_world_rc && prep.far_rc_z_count > 0 {
+                (wrc_far_sh_curr_view, wrc_far_sh_curr_pid)
+            } else {
+                (wrc_far_sh_prev_view, wrc_far_sh_prev_pid)
+            };
+        let wrc_far_sh_active_rg = graph.import_texture(
+            "world_rc_far_sh",
+            ExternalTexture::view_only(
+                wrc_far_sh_active_view,
+                wrc_far_sh_active_pid,
+                WRC_FAR_DIM * 4,
+                WRC_FAR_DIM,
                 wgpu::TextureFormat::Rgba16Float,
             ),
         );
@@ -8935,7 +9190,7 @@ impl SplatRenderer {
             }
         }
 
-        // ─── Pass 3B: M1 3DGS Anisotropic Clipmap Surfel Volume (3x32^3x6 = 96x64x96 x 4 mips) ─
+        // ─── Pass 3B: M1 3DGS Anisotropic Clipmap Surfel Volume (4x32^3x6 = 96x64x128 x 4 mips) ─
         if prep.run_surfel_gi {
             if let Some(imp) = imported {
                 let surfel_accum = graph.create_buffer(RgBufferDesc::new(
@@ -8943,6 +9198,7 @@ impl SplatRenderer {
                     (SURFEL_TOTAL_DIRECTED_VOXELS as u64) * 16,
                 ));
                 let splat_count = prep.splat_count;
+                let update_mask = prep.surfel_update_mask;
                 graph.add_pass(
                     "surfel_gi_pass",
                     RgPassFlags::NONE,
@@ -8956,6 +9212,44 @@ impl SplatRenderer {
                             .storage_tex_write(surfel_active_rg);
                     },
                     move |ctx| {
+                        // Static convergence freeze: zero GPU compute/DMA cost while keeping RG topology identical
+                        if update_mask == 0 {
+                            return;
+                        }
+
+                        // Preserve skipped cascades (all 4 mips) verbatim via hardware DMA before writing active ones
+                        if update_mask != ((1u32 << SURFEL_CASCADES) - 1u32) {
+                            for c in 0..SURFEL_CASCADES {
+                                if (update_mask & (1u32 << c)) == 0 {
+                                    for m in 0..SURFEL_GRID_MIPS {
+                                        let w = (SURFEL_ATLAS_W >> m).max(1);
+                                        let h = (SURFEL_ATLAS_H >> m).max(1);
+                                        let d = (SURFEL_GRID_DIM >> m).max(1);
+                                        let z_off = (c as u32) * d;
+                                        ctx.encoder.copy_texture_to_texture(
+                                            wgpu::TexelCopyTextureInfo {
+                                                texture: &surfel_prev_tex.tex,
+                                                mip_level: m,
+                                                origin: wgpu::Origin3d { x: 0, y: 0, z: z_off },
+                                                aspect: wgpu::TextureAspect::All,
+                                            },
+                                            wgpu::TexelCopyTextureInfo {
+                                                texture: &surfel_curr_tex.tex,
+                                                mip_level: m,
+                                                origin: wgpu::Origin3d { x: 0, y: 0, z: z_off },
+                                                aspect: wgpu::TextureAspect::All,
+                                            },
+                                            wgpu::Extent3d {
+                                                width: w,
+                                                height: h,
+                                                depth_or_array_layers: d,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+
                         // 1. Clear atomic accumulation grid
                         let clear_keys = [ctx.resources.buf_binding_key(surfel_accum)];
                         let clear_bg = ctx.bind_cache.get_or_create(
@@ -8984,7 +9278,7 @@ impl SplatRenderer {
                             );
                         }
 
-                        // 2. Stream active splats (including live MPM!) into 32^3 grid with direct sun + prev multi-bounce
+                        // 2. Stream active splats (including live MPM!) into 4-cascade 32^3 grid with direct sun + prev multi-bounce
                         if splat_count > 0 {
                             let inject_keys = [
                                 PhysicalBindingKey::buffer(res.ids.style_buf, 0),
@@ -9001,6 +9295,7 @@ impl SplatRenderer {
                                 PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                                 PhysicalBindingKey::texture(wrc_c1_sh_prev_pid, 0),
                                 PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
+                                PhysicalBindingKey::texture(wrc_far_sh_prev_pid, 0),
                             ];
                             let inject_bg = ctx.bind_cache.get_or_create(
                                 res.surfel_inject_layout_key,
@@ -9023,6 +9318,7 @@ impl SplatRenderer {
                                         &res.lights_buf,
                                         wrc_c1_sh_prev_view,
                                         &res.world_rc.u_bufs[0],
+                                        wrc_far_sh_prev_view,
                                     )
                                 },
                             );
@@ -9076,12 +9372,13 @@ impl SplatRenderer {
                             );
                         }
 
-                        // 4. Downsample directional mips (96x64x96 -> 48x32x48 -> 24x16x24 -> 12x8x12)
+                        // 4. Downsample directional mips (96x64x128 -> 48x32x64 -> 24x16x32 -> 12x8x16)
                         for m in 1..(SURFEL_GRID_MIPS as usize) {
                             let dim_x = (SURFEL_ATLAS_W >> m).max(1);
                             let dim_y = (SURFEL_ATLAS_H >> m).max(1);
                             let dim_z = (SURFEL_ATLAS_D >> m).max(1);
                             let mip_keys = [
+                                PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
                                 PhysicalBindingKey::texture(surfel_curr_pid, 100 + (m as u64 - 1)),
                                 PhysicalBindingKey::texture(surfel_curr_pid, 100 + (m as u64)),
                             ];
@@ -9092,6 +9389,7 @@ impl SplatRenderer {
                                     make_surfel_mipgen_bg(
                                         ctx.device,
                                         &res.surfel_mipgen_bgl,
+                                        &res.lighting_buf,
                                         &surfel_curr_tex.mip_views[m - 1],
                                         &surfel_curr_tex.mip_views[m],
                                     )
@@ -10035,10 +10333,11 @@ impl SplatRenderer {
             );
         }
 
-        // ─── Pass 4B: World-Space 3D Radiance Cascades (Sparse C0 + Dense C1..C3 over Surfel VCT) ─
+        // ─── Pass 4B: World-Space 3D Radiance Cascades (Sparse C0 + Dense C1..C3 + Far RC over Surfel VCT) ─
         if prep.run_world_rc {
             let rw = prep.render_w;
             let rh = prep.render_h;
+            let far_rc_z_count = prep.far_rc_z_count;
             graph.add_pass(
                 "world_rc_pass",
                 RgPassFlags::NONE,
@@ -10047,6 +10346,9 @@ impl SplatRenderer {
                         .sample_tex(gbuf.normal)
                         .sample_tex(surfel_active_rg)
                         .storage_tex_write(wrc_c1_sh_active_rg);
+                    if far_rc_z_count > 0 {
+                        pb.storage_tex_write(wrc_far_sh_active_rg);
+                    }
                 },
                 move |ctx| {
                     // 1. Clear C0 64^3 indirection & atomic counter
@@ -10216,6 +10518,65 @@ impl SplatRenderer {
                         cpass.set_bind_group(0, c0_bg.as_ref(), &[]);
                         cpass.dispatch_workgroups_indirect(&wrc_targets.c0_indirect_buf, 0);
                     }
+
+                    // 8. Low-frequency time-sliced full-scene Far World RC (16^3 x 8^2 -> Geomerics L1 SH)
+                    if far_rc_z_count > 0 {
+                        if far_rc_z_count < WRC_FAR_DIM {
+                            ctx.encoder.copy_texture_to_texture(
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: wrc_far_sh_prev_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::TexelCopyTextureInfo {
+                                    texture: wrc_far_sh_curr_tex,
+                                    mip_level: 0,
+                                    origin: wgpu::Origin3d::ZERO,
+                                    aspect: wgpu::TextureAspect::All,
+                                },
+                                wgpu::Extent3d {
+                                    width: WRC_FAR_DIM * 4,
+                                    height: WRC_FAR_DIM,
+                                    depth_or_array_layers: WRC_FAR_DIM,
+                                },
+                            );
+                        }
+                        let far_keys = [
+                            PhysicalBindingKey::buffer(res.ids.style_buf, 0),
+                            PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
+                            PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
+                            ctx.resources.tex_binding_key(surfel_active_rg),
+                            PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                            PhysicalBindingKey::texture(wrc_far_sh_prev_pid, 0),
+                            PhysicalBindingKey::texture(wrc_far_sh_curr_pid, 100),
+                        ];
+                        let far_bg = ctx.bind_cache.get_or_create(
+                            res.world_rc.far_layout_key,
+                            &far_keys,
+                            || {
+                                make_wrc_far_bg(
+                                    ctx.device,
+                                    &res.world_rc.far_bgl,
+                                    &res.style_buf,
+                                    &res.lighting_buf,
+                                    &res.world_rc.u_bufs[0],
+                                    ctx.resources.texture_view(surfel_active_rg),
+                                    &res.linear_sampler,
+                                    wrc_far_sh_prev_view,
+                                    wrc_far_sh_curr_view,
+                                )
+                            },
+                        );
+                        let mut cpass =
+                            ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                                label: Some("world_rc_far_update"),
+                                timestamp_writes: res.gpu_profiler.compute_writes("world_rc_far"),
+                            });
+                        cpass.set_pipeline(&res.world_rc.far_pipeline);
+                        cpass.set_bind_group(0, far_bg.as_ref(), &[]);
+                        cpass.dispatch_workgroups(WRC_FAR_DIM, WRC_FAR_DIM, far_rc_z_count);
+                    }
                 },
             );
         }
@@ -10250,6 +10611,7 @@ impl SplatRenderer {
                     .sample_tex(hiz_depth)
                     .sample_tex(surfel_active_rg)
                     .sample_tex(wrc_c1_sh_active_rg)
+                    .sample_tex(wrc_far_sh_active_rg)
                     .color_target(scene_hdr);
             },
             move |ctx| {
@@ -10271,6 +10633,7 @@ impl SplatRenderer {
                     PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                     ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
                     PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
+                    ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.gi_ssr_layout_key,
@@ -10298,6 +10661,7 @@ impl SplatRenderer {
                             &wrc_targets.c0_indirection_buf,
                             &wrc_targets.c0_sh_buf,
                             &res.world_rc.u_bufs[0],
+                            ctx.resources.texture_view(wrc_far_sh_active_rg),
                         )
                     },
                 );
@@ -10471,6 +10835,7 @@ impl SplatRenderer {
                         .sample_tex(hiz_depth)
                         .sample_tex(surfel_active_rg)
                         .sample_tex(wrc_c1_sh_active_rg)
+                        .sample_tex(wrc_far_sh_active_rg)
                         .color_target(split_gi);
                 },
                 move |ctx| {
@@ -10492,6 +10857,7 @@ impl SplatRenderer {
                         PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                         ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
                         PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
+                        ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.gi_ssr_layout_key,
@@ -10519,6 +10885,7 @@ impl SplatRenderer {
                                 &wrc_targets.c0_indirection_buf,
                                 &wrc_targets.c0_sh_buf,
                                 &res.world_rc.u_bufs[0],
+                                ctx.resources.texture_view(wrc_far_sh_active_rg),
                             )
                         },
                     );
@@ -10583,6 +10950,7 @@ impl SplatRenderer {
                             .sample_tex(vol_shadow_m0_rg)
                             .sample_tex(vol_shadow_m14_rg)
                             .sample_tex(wrc_c1_sh_active_rg)
+                            .sample_tex(wrc_far_sh_active_rg)
                             .storage_tex_write(volfog_scatter_rg);
                     },
                     move |ctx| {
@@ -10628,6 +10996,7 @@ impl SplatRenderer {
                             ctx.resources.tex_binding_key(volfog_scatter_rg),
                             dir_cookie_key,
                             ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
+                            ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
                         ];
                         let bg1 = ctx.bind_cache.get_or_create(
                             res.volfog_inject_layout1_key,
@@ -10646,6 +11015,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(volfog_scatter_rg)) },
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(dir_cookie_view) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(wrc_c1_sh_active_rg)) },
+                                        wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(wrc_far_sh_active_rg)) },
                                     ],
                                 })
                             },
@@ -13763,6 +14133,13 @@ impl SplatRenderer {
         let saved_wrc_ping = self.wrc_ping;
         let saved_wrc_ready = self.wrc_ready;
         let saved_prev_wrc_bounds = self.prev_wrc_bounds;
+        let saved_wrc_far_ping = self.wrc_far_ping;
+        let saved_wrc_far_ready = self.wrc_far_ready;
+        let saved_wrc_far_cursor = self.wrc_far_slice_cursor;
+        let saved_gi_static = self.gi_static_frames;
+        let saved_gi_burst = self.gi_burst_frames;
+        let saved_gi_sig = self.last_gi_scene_sig;
+        let saved_gi_pool = self.last_gi_pool_gen;
         let mut prep = self.prepare_frame_inputs(
             device,
             queue,
@@ -13783,8 +14160,17 @@ impl SplatRenderer {
         self.wrc_ping = saved_wrc_ping;
         self.wrc_ready = saved_wrc_ready;
         self.prev_wrc_bounds = saved_prev_wrc_bounds;
+        self.wrc_far_ping = saved_wrc_far_ping;
+        self.wrc_far_ready = saved_wrc_far_ready;
+        self.wrc_far_slice_cursor = saved_wrc_far_cursor;
+        self.gi_static_frames = saved_gi_static;
+        self.gi_burst_frames = saved_gi_burst;
+        self.last_gi_scene_sig = saved_gi_sig;
+        self.last_gi_pool_gen = saved_gi_pool;
         prep.run_world_rc = false;
         prep.wrc_ping = saved_wrc_ping;
+        prep.wrc_far_ping = saved_wrc_far_ping;
+        prep.far_rc_z_count = 0;
 
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
@@ -14335,9 +14721,12 @@ impl SplatRenderer {
             shadow_static_ranges: Vec::new(),
             shadow_dynamic_ranges: Vec::new(),
             run_surfel_gi: false,
+            surfel_update_mask: 0,
             run_world_rc: false,
             surfel_ping: self.surfel_ping,
             wrc_ping: self.wrc_ping,
+            wrc_far_ping: self.wrc_far_ping,
+            far_rc_z_count: 0,
             splat_count: self.last_splat_counts.0,
             cluster_count: 0,
             lut_dirty: self.lut_never_baked,
@@ -15449,6 +15838,7 @@ fn make_surfel_inject_bg(
     lights: &wgpu::Buffer,
     wrc_c1_sh_prev: &wgpu::TextureView,
     wrc_u: &wgpu::Buffer,
+    wrc_far_sh_prev: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("surfel_inject_bg"),
@@ -15468,6 +15858,7 @@ fn make_surfel_inject_bg(
             wgpu::BindGroupEntry { binding: 12, resource: lights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(wrc_c1_sh_prev) },
             wgpu::BindGroupEntry { binding: 14, resource: wrc_u.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(wrc_far_sh_prev) },
         ],
     })
 }
@@ -15497,6 +15888,7 @@ fn make_surfel_resolve_bg(
 fn make_surfel_mipgen_bg(
     device: &wgpu::Device,
     bgl: &wgpu::BindGroupLayout,
+    light_u: &wgpu::Buffer,
     src_mip: &wgpu::TextureView,
     dst_mip: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
@@ -15504,6 +15896,7 @@ fn make_surfel_mipgen_bg(
         label: Some("surfel_mipgen_bg"),
         layout: bgl,
         entries: &[
+            wgpu::BindGroupEntry { binding: 1, resource: light_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(src_mip) },
             wgpu::BindGroupEntry { binding: 11, resource: wgpu::BindingResource::TextureView(dst_mip) },
         ],
@@ -15566,6 +15959,7 @@ fn make_gi_ssr_bg(
     wrc_c0_indirection: &wgpu::Buffer,
     wrc_c0_sh: &wgpu::Buffer,
     wrc_u: &wgpu::Buffer,
+    wrc_far_sh: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("gi_ssr_bg"),
@@ -15590,6 +15984,7 @@ fn make_gi_ssr_bg(
             wgpu::BindGroupEntry { binding: 16, resource: wrc_c0_indirection.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 17, resource: wrc_c0_sh.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 18, resource: wrc_u.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(wrc_far_sh) },
         ],
     })
 }
@@ -15646,6 +16041,33 @@ fn make_wrc_dense_bg(
             wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(upper_cascade) },
             wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(out_cascade) },
             wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(out_c1_sh) },
+        ],
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn make_wrc_far_bg(
+    device: &wgpu::Device,
+    bgl: &wgpu::BindGroupLayout,
+    style: &wgpu::Buffer,
+    light_u: &wgpu::Buffer,
+    wrc_u: &wgpu::Buffer,
+    surfel_vol: &wgpu::TextureView,
+    linear_sampler: &wgpu::Sampler,
+    far_sh_prev: &wgpu::TextureView,
+    far_sh_dst: &wgpu::TextureView,
+) -> wgpu::BindGroup {
+    device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("wrc_far_bg"),
+        layout: bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 1, resource: style.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: light_u.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wrc_u.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 6, resource: wgpu::BindingResource::TextureView(surfel_vol) },
+            wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::Sampler(linear_sampler) },
+            wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(far_sh_prev) },
+            wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(far_sh_dst) },
         ],
     })
 }
@@ -20666,6 +21088,242 @@ mod tests {
             ortho_px[c_idx],
             ortho_px[c_idx + 1],
             ortho_px[c_idx + 2]
+        );
+    }
+
+    #[test]
+    fn far_field_gi_large_world_coverage_low_freq_convergence_and_zero_shimmer() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::lighting::SceneSkyLight;
+        use engine_core::palette::builtin_palettes;
+        use engine_core::render_settings::{AnimMode, FootprintShape};
+        use engine_gpu::context::GpuContext;
+        use engine_gpu::splat_pool::GpuSplatPool;
+        use engine_splat::types::{MaterialGpu, SplatGpu};
+        use glam::Vec3;
+
+        let Ok(gpu) = GpuContext::new_headless() else {
+            eprintln!("Skipping Far-Field GI GPU test: no adapter available");
+            return;
+        };
+
+        // Build a 120 m world with a far white facade at X = -48 m (well outside Near RC ~32-36 m!)
+        // covered by a large dark overhang roof & canyon side walls so C3 + Far World RC must occlude sky.
+        let mut splats = Vec::new();
+        let mut push_rect = |origin: Vec3, u_axis: Vec3, v_axis: Vec3, nu: usize, nv: usize, n: Vec3, rgb: [u8; 3], rad: f32| {
+            let cov = [rad * rad, 0.0, 0.0, rad * rad, 0.0, rad * rad];
+            for iv in 0..nv {
+                for iu in 0..nu {
+                    let fu = (iu as f32 + 0.5) / (nu as f32);
+                    let fv = (iv as f32 + 0.5) / (nv as f32);
+                    let pos = origin + u_axis * fu + v_axis * fv;
+                    splats.push(SplatGpu::new(
+                        pos,
+                        1.0,
+                        cov,
+                        rgb,
+                        0,
+                        0,
+                        FootprintShape::SoftGaussian,
+                        0,
+                        n,
+                        AnimMode::Static,
+                        0.0,
+                        0.0,
+                        0.0,
+                    ));
+                }
+            }
+        };
+
+        // Distant white facade at X = -48 m facing +X
+        push_rect(
+            Vec3::new(-48.0, 0.0, -10.0),
+            Vec3::new(0.0, 12.0, 0.0),
+            Vec3::new(0.0, 0.0, 20.0),
+            12,
+            16,
+            Vec3::X,
+            [225, 225, 225],
+            0.95,
+        );
+        // Thick dark canopy roof at Y = 11.5 m covering X in [-54, -26], Z in [-14, 14]
+        push_rect(
+            Vec3::new(-54.0, 11.5, -14.0),
+            Vec3::new(28.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 28.0),
+            14,
+            14,
+            -Vec3::Y,
+            [20, 20, 20],
+            1.4,
+        );
+        // Dark canyon side walls at Z = -11 m and Z = +11 m
+        push_rect(
+            Vec3::new(-54.0, 0.0, -11.0),
+            Vec3::new(28.0, 0.0, 0.0),
+            Vec3::new(0.0, 12.0, 0.0),
+            14,
+            8,
+            Vec3::Z,
+            [25, 25, 25],
+            1.3,
+        );
+        push_rect(
+            Vec3::new(-54.0, 0.0, 11.0),
+            Vec3::new(28.0, 0.0, 0.0),
+            Vec3::new(0.0, 12.0, 0.0),
+            14,
+            8,
+            -Vec3::Z,
+            [25, 25, 25],
+            1.3,
+        );
+        // Ground plaza slab so scene spans X in [-60, +60]
+        push_rect(
+            Vec3::new(-60.0, -0.5, -12.0),
+            Vec3::new(120.0, 0.0, 0.0),
+            Vec3::new(0.0, 0.0, 24.0),
+            24,
+            8,
+            Vec3::Y,
+            [180, 175, 165],
+            1.6,
+        );
+
+        let mut pool = GpuSplatPool::new(&gpu.device, splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &splats);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[MaterialGpu::default()]);
+
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.pixel_scale = 1;
+        settings.bayer_alpha_dither = false;
+        settings.animate = false;
+        settings.outline_enabled = false;
+        settings.lighting.gi_tier = GiTier::WorldRcVctSsr;
+        settings.lighting.sky_intensity = 1.5;
+        settings.post.bloom_enabled = false;
+        settings.debug_view = DebugView::IndirectGi;
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = ProjectionMode::Perspective;
+        camera.target = Vec3::new(0.0, 5.0, 0.0);
+        camera.distance = 8.0;
+        camera.yaw = std::f32::consts::FRAC_PI_2; // eye at (+8, 5, 0) looking straight down -X toward X = -48 m!
+        camera.pitch = 0.0;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            90,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        // 1. Verify CachedSceneFarBounds covers 100% of the 120 m world (uncapped C3 + Far RC)
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-60.0, -1.0, -55.0],
+            scene_bounds_max: [60.0, 25.0, 55.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 1.5,
+                zenith_srgb: [0.15, 0.45, 1.0],
+                horizon_srgb: [0.25, 0.55, 1.0],
+                ground_srgb: [0.05, 0.08, 0.14],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+        assert!(
+            renderer.cached_far_bounds.c3_bounds[3] >= 135.0
+                && renderer.cached_far_bounds.far_rc_bounds[3] >= 135.0,
+            "CachedSceneFarBounds must cover 100% of 120m world with margin: {:?}",
+            renderer.cached_far_bounds
+        );
+
+        // 2. Render 12 static frames -> warmup burst + convergence + static freeze (bit-exact zero shimmer)
+        let mut blue_frames = Vec::new();
+        for _ in 0..13 {
+            let (_, _, px) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                0.0,
+                1,
+            );
+            blue_frames.push(px);
+        }
+        assert_eq!(
+            blue_frames[11], blue_frames[12],
+            "Far-Field GI static convergence freeze must be 100% bit-exact zero-shimmer"
+        );
+        assert!(
+            renderer.gi_static_frames >= 8,
+            "Static freeze counter must engage after 8 static frames: {}",
+            renderer.gi_static_frames
+        );
+        let center_idx = ((45 * 160) + 80) * 4;
+        let blue_r = blue_frames[12][center_idx] as i32;
+        let blue_g = blue_frames[12][center_idx + 1] as i32;
+        let blue_b = blue_frames[12][center_idx + 2] as i32;
+        // Under the dark roof canopy at X = -48 m, Far RC + C3 must strongly occlude the 1.5x blue sky
+        // (unoccluded 1.5x blue sky on white albedo would blow out B near 240-255!)
+        assert!(
+            blue_b < 175,
+            "Distant roofed wall at X=-48m must be occluded by C3 + Far World RC instead of unoccluded sky blow-out: RGB=({blue_r}, {blue_g}, {blue_b})"
+        );
+
+        // 3. Dynamically change sky to bright warm orange -> scheduler must wake up and propagate to X = -48 m!
+        renderer.set_scene_lighting(SceneLightingInput {
+            scene_bounds_min: [-60.0, -1.0, -55.0],
+            scene_bounds_max: [60.0, 25.0, 55.0],
+            sun_cast_shadows: false,
+            sky: SceneSkyLight {
+                enabled: true,
+                intensity: 1.8,
+                zenith_srgb: [1.0, 0.35, 0.08],
+                horizon_srgb: [1.0, 0.45, 0.12],
+                ground_srgb: [0.35, 0.15, 0.05],
+                procedural_atmosphere: false,
+            },
+            ..Default::default()
+        });
+        for _ in 0..12 {
+            let _ = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &camera,
+                &settings,
+                0.0,
+                1,
+            );
+        }
+        let (_, _, warm_px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let warm_r = warm_px[center_idx] as i32;
+        let warm_b = warm_px[center_idx + 2] as i32;
+        assert!(
+            warm_r > blue_r + 12 && warm_r > warm_b + 10,
+            "Low-frequency Far RC + C3 update must propagate lighting changes to X=-48m: blue=({blue_r},{blue_g},{blue_b}) -> warm=({warm_r},{},{warm_b})",
+            warm_px[center_idx + 1]
         );
     }
 }

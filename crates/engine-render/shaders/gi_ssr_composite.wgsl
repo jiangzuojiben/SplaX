@@ -47,8 +47,8 @@ struct LightingUniform {
     dir_cookie_up: vec4<f32>,
     dir_cookie_offset: vec4<f32>,
     dir_shadow_depth_scale: vec4<f32>,
-    surfel_cascades: array<vec4<f32>, 3>,
-    surfel_prev_cascades: array<vec4<f32>, 3>,
+    surfel_cascades: array<vec4<f32>, 4>,
+    surfel_prev_cascades: array<vec4<f32>, 4>,
     surfel_meta: vec4<u32>,
     rc_gi_params: vec4<f32>,
 };
@@ -72,6 +72,7 @@ struct LightingUniform {
 @group(0) @binding(16) var<storage, read> wrc_c0_indirection: array<u32>;
 @group(0) @binding(17) var<storage, read> wrc_c0_sh: array<vec4<f32>>;
 @group(0) @binding(18) var<uniform> wrc_u: WorldRcUniform;
+@group(0) @binding(19) var wrc_far_sh: texture_3d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -167,16 +168,15 @@ fn eval_sky_specular(r_dir: vec3<f32>, roughness: f32) -> vec3<f32> {
     return col * sky_i;
 }
 
-// D2: 3-Cascade 6-Face Anisotropic Surfel Cone Trace
-fn trace_surfel_cone(origin: vec3<f32>, dir: vec3<f32>, aperture: f32, max_steps: i32) -> vec4<f32> {
-    let c0_vox = surfel_voxel_size(0u, light_u.surfel_cascades);
-    let max_d = max(light_u.surfel_cascades[2].w * 0.75, 24.0);
+// D2: 4-Cascade 6-Face Anisotropic Surfel Cone Trace
+fn trace_surfel_cone(origin: vec3<f32>, dir: vec3<f32>, local_vox: f32, aperture: f32, max_steps: i32) -> vec4<f32> {
+    let max_d = max(light_u.surfel_cascades[3].w * 0.75, 24.0);
     return trace_aniso_surfel_cone(
         surfel_vol,
         linear_sampler,
         origin,
         dir,
-        c0_vox * 0.85,
+        local_vox * 0.85,
         max_d,
         aperture,
         max_steps,
@@ -200,7 +200,7 @@ struct WorldRcSample {
     cov: f32,
 };
 
-// Gather Sparse C0 World RC Geomerics L1 SH (front-hemisphere weighted) blended smoothly into Dense C1 SH.
+// Gather Near Sparse C0/Dense C1 World RC Geomerics L1 SH blended seamlessly into Full-Scene Far World RC SH.
 fn gather_world_rc_gi(
     world_pos: vec3<f32>,
     n: vec3<f32>,
@@ -215,73 +215,95 @@ fn gather_world_rc_gi(
     if ((wrc_u.screen_meta.w & 1u) == 0u || wrc_u.bounds.w <= 1e-4) {
         return out;
     }
-    let cov = wrc_bounds_coverage(world_pos, wrc_u.bounds);
-    if (cov <= 1e-4) {
+    let near_cov = wrc_bounds_coverage(world_pos, wrc_u.bounds);
+    let far_valid = (wrc_u.screen_meta.w & 2u) != 0u && wrc_u.far_bounds.w > 1e-4;
+    let far_cov = select(0.0, wrc_bounds_coverage_margin(world_pos, wrc_u.far_bounds, 0.04), far_valid);
+    let total_cov = max(near_cov, far_cov);
+    if (total_cov <= 1e-4) {
         return out;
     }
 
-    let s0 = max(wrc_u.bounds.w / f32(WRC_C0_DIM), 1e-4);
-    let p_q = world_pos + 0.30 * s0 * n + 0.10 * s0 * v;
-    let grid_f = (p_q - wrc_u.bounds.xyz) / s0 - vec3<f32>(0.5);
-    let base = vec3<i32>(floor(grid_f));
-    let frac = clamp(grid_f - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+    var near_sh = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
+    if (near_cov > 1e-4) {
+        let s0 = max(wrc_u.bounds.w / f32(WRC_C0_DIM), 1e-4);
+        let p_q = world_pos + 0.30 * s0 * n + 0.10 * s0 * v;
+        let grid_f = (p_q - wrc_u.bounds.xyz) / s0 - vec3<f32>(0.5);
+        let base = vec3<i32>(floor(grid_f));
+        let frac = clamp(grid_f - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
 
-    var c0_sh0 = vec4<f32>(0.0);
-    var c0_sh1 = vec4<f32>(0.0);
-    var c0_sh2 = vec4<f32>(0.0);
-    var c0_sh3 = vec4<f32>(0.0);
-    var c0_w = 0.0;
+        var c0_sh0 = vec4<f32>(0.0);
+        var c0_sh1 = vec4<f32>(0.0);
+        var c0_sh2 = vec4<f32>(0.0);
+        var c0_sh3 = vec4<f32>(0.0);
+        var c0_w = 0.0;
 
-    if (all(grid_f >= vec3<f32>(-0.5)) && all(grid_f <= vec3<f32>(f32(WRC_C0_DIM) - 0.5))) {
-        let max_c0_probes = min(wrc_u.screen_meta.z, WRC_MAX_C0_PROBES);
-        for (var dz = 0; dz < 2; dz = dz + 1) {
-            let wz = select(1.0 - frac.z, frac.z, dz != 0);
-            for (var dy = 0; dy < 2; dy = dy + 1) {
-                let wy = select(1.0 - frac.y, frac.y, dy != 0);
-                for (var dx = 0; dx < 2; dx = dx + 1) {
-                    let wx = select(1.0 - frac.x, frac.x, dx != 0);
-                    let trilin_w = wx * wy * wz;
-                    if (trilin_w <= 1e-5) {
-                        continue;
-                    }
-                    let c = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(i32(WRC_C0_DIM) - 1));
-                    let corner_pos = wrc_u.bounds.xyz + (vec3<f32>(c) + vec3<f32>(0.5)) * s0;
-                    let w_front = smoothstep(0.02 * s0, 0.25 * s0, dot(corner_pos - world_pos, n));
-                    let pw = trilin_w * w_front;
-                    if (pw <= 1e-5) {
-                        continue;
-                    }
-                    let cell_id = (u32(c.z) * WRC_C0_DIM + u32(c.y)) * WRC_C0_DIM + u32(c.x);
-                    let slot = wrc_c0_indirection[cell_id];
-                    if (slot < max_c0_probes) {
-                        let b = slot * 4u;
-                        c0_sh0 = c0_sh0 + wrc_c0_sh[b + 0u] * pw;
-                        c0_sh1 = c0_sh1 + wrc_c0_sh[b + 1u] * pw;
-                        c0_sh2 = c0_sh2 + wrc_c0_sh[b + 2u] * pw;
-                        c0_sh3 = c0_sh3 + wrc_c0_sh[b + 3u] * pw;
-                        c0_w = c0_w + pw;
+        if (all(grid_f >= vec3<f32>(-0.5)) && all(grid_f <= vec3<f32>(f32(WRC_C0_DIM) - 0.5))) {
+            let max_c0_probes = min(wrc_u.screen_meta.z, WRC_MAX_C0_PROBES);
+            for (var dz = 0; dz < 2; dz = dz + 1) {
+                let wz = select(1.0 - frac.z, frac.z, dz != 0);
+                for (var dy = 0; dy < 2; dy = dy + 1) {
+                    let wy = select(1.0 - frac.y, frac.y, dy != 0);
+                    for (var dx = 0; dx < 2; dx = dx + 1) {
+                        let wx = select(1.0 - frac.x, frac.x, dx != 0);
+                        let trilin_w = wx * wy * wz;
+                        if (trilin_w <= 1e-5) {
+                            continue;
+                        }
+                        let c = clamp(base + vec3<i32>(dx, dy, dz), vec3<i32>(0), vec3<i32>(i32(WRC_C0_DIM) - 1));
+                        let corner_pos = wrc_u.bounds.xyz + (vec3<f32>(c) + vec3<f32>(0.5)) * s0;
+                        let w_front = smoothstep(0.02 * s0, 0.25 * s0, dot(corner_pos - world_pos, n));
+                        let pw = trilin_w * w_front;
+                        if (pw <= 1e-5) {
+                            continue;
+                        }
+                        let cell_id = (u32(c.z) * WRC_C0_DIM + u32(c.y)) * WRC_C0_DIM + u32(c.x);
+                        let slot = wrc_c0_indirection[cell_id];
+                        if (slot < max_c0_probes) {
+                            let b = slot * 4u;
+                            c0_sh0 = c0_sh0 + wrc_c0_sh[b + 0u] * pw;
+                            c0_sh1 = c0_sh1 + wrc_c0_sh[b + 1u] * pw;
+                            c0_sh2 = c0_sh2 + wrc_c0_sh[b + 2u] * pw;
+                            c0_sh3 = c0_sh3 + wrc_c0_sh[b + 3u] * pw;
+                            c0_w = c0_w + pw;
+                        }
                     }
                 }
             }
         }
+
+        if (c0_w > 1e-4) {
+            let inv_c0 = 1.0 / c0_w;
+            near_sh.sh0 = c0_sh0 * inv_c0;
+            near_sh.sh1 = c0_sh1 * inv_c0;
+            near_sh.sh2 = c0_sh2 * inv_c0;
+            near_sh.sh3 = c0_sh3 * inv_c0;
+        } else {
+            near_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, p_q, wrc_u.bounds);
+        }
     }
 
-    var sh_blend: GeomericsL1;
-    if (c0_w > 1e-4) {
-        let inv_c0 = 1.0 / c0_w;
-        sh_blend.sh0 = c0_sh0 * inv_c0;
-        sh_blend.sh1 = c0_sh1 * inv_c0;
-        sh_blend.sh2 = c0_sh2 * inv_c0;
-        sh_blend.sh3 = c0_sh3 * inv_c0;
-    } else {
-        sh_blend = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, p_q, wrc_u.bounds);
+    var sh_blend = near_sh;
+    if (near_cov < 0.999 && far_cov > 1e-4) {
+        let far_sh = sample_wrc_sh_front_hemisphere(
+            wrc_far_sh,
+            linear_sampler,
+            world_pos,
+            n,
+            wrc_u.far_bounds,
+            WRC_FAR_DIM
+        );
+        if (near_cov > 1e-4) {
+            sh_blend = mix_geomerics_l1(far_sh, near_sh, near_cov);
+        } else {
+            sh_blend = far_sh;
+        }
     }
 
     let eval_res = eval_geomerics_l1(sh_blend, bent_n);
     out.sh = sh_blend;
     out.diff_rad = eval_res.rgb;
     out.sky_t = eval_res.w;
-    out.cov = cov;
+    out.cov = total_cov;
     return out;
 }
 
@@ -388,8 +410,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var wrc_only_col = vec3<f32>(0.0);
     var ssr_only_col = vec3<f32>(0.0);
 
-    let voxel_sz = surfel_voxel_size(0u, light_u.surfel_cascades);
-    let cone_origin = world_pos + n * (voxel_sz * 0.65);
+    let c0_vox = surfel_voxel_size(0u, light_u.surfel_cascades);
+    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let coarse_t = clamp((local_vox / max(c0_vox, 1e-4) - 1.0) * 0.5, 0.0, 1.0);
+    let cone_origin = world_pos + n * (local_vox * mix(0.65, 0.95, coarse_t));
 
     // ─── Diffuse GI Gather (Tier 3: World-Space 3D RC C0/C1; Tier 2 / Border Fallback: 5-Cone Aniso Clipmap VCT) ─
     var wrc_sample = WorldRcSample(
@@ -421,11 +445,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d3 = normalize(n * 0.5 + onb[1] * 0.866);
         let d4 = normalize(n * 0.5 - onb[1] * 0.866);
 
-        let c0 = trace_surfel_cone(cone_origin, d0, 0.577, 14);
-        let c1 = trace_surfel_cone(cone_origin, d1, 0.577, 12);
-        let c2 = trace_surfel_cone(cone_origin, d2, 0.577, 12);
-        let c3 = trace_surfel_cone(cone_origin, d3, 0.577, 12);
-        let c4 = trace_surfel_cone(cone_origin, d4, 0.577, 12);
+        let c0 = trace_surfel_cone(cone_origin, d0, local_vox, 0.577, 14);
+        let c1 = trace_surfel_cone(cone_origin, d1, local_vox, 0.577, 12);
+        let c2 = trace_surfel_cone(cone_origin, d2, local_vox, 0.577, 12);
+        let c3 = trace_surfel_cone(cone_origin, d3, local_vox, 0.577, 12);
+        let c4 = trace_surfel_cone(cone_origin, d4, local_vox, 0.577, 12);
 
         let vct_diff = (c0.rgb * 0.28 + (c1.rgb + c2.rgb + c3.rgb + c4.rgb) * 0.18) * light_u.gi_weights.x;
         let vct_occ = clamp(c0.a * 0.28 + (c1.a + c2.a + c3.a + c4.a) * 0.18, 0.0, 1.0);
@@ -450,7 +474,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), rough_rc_spec, wrc_cov);
     } else if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
         let spec_aperture = clamp(mix(0.08, 0.65, eff_rough * eff_rough), 0.08, 0.65);
-        let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, spec_aperture, 12);
+        let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, local_vox, spec_aperture, 12);
         let vct_spec = vct_spec_c.rgb * light_u.gi_weights.x;
         let spec_sky_occ = max(max(vct_sky_occ, wrc_sky_occ), clamp(vct_spec_c.a / 0.90, 0.0, 1.0));
         let vct_or_sky = mix(sky_spec * (1.0 - spec_sky_occ), vct_spec, clamp(vct_spec_c.a, 0.0, 1.0));

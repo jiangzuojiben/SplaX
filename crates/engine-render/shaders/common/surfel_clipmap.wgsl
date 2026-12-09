@@ -1,10 +1,11 @@
-// Shared 3-Cascade x 32^3 x 6-Face Anisotropic Clipmap Surfel Volume helpers.
-// Layout inside single Rgba16Float texture_3d (96 x 64 x 96 x 4 mips, strictly <= 256 WebGPU 3D limit):
+// Shared 4-Cascade x 32^3 x 6-Face Anisotropic Clipmap Surfel Volume helpers.
+// Layout inside single Rgba16Float texture_3d (96 x 64 x 128 x 4 mips, strictly <= 256 WebGPU 3D limit):
 //   Face atlas (3 x 2 in XY): col = face % 3u, row = face / 3u; Face order: +X, -X, +Y, -Y, +Z, -Z
-//   Cascade slices along Z: z_slice = cascade_idx in 0..3
+//   Cascade slices along Z: z_slice = cascade_idx in 0..4 (C0-C2 camera-snapped, C3 world-locked full scene)
 // Stored texels are premultiplied `(radiance * density, density)` for exact hardware trilinear filtering.
 
 const SURFEL_CLIP_DIM: f32 = 32.0;
+const SURFEL_CLIP_CASCADES: u32 = 4u;
 
 const SURFEL_FACE_NORMALS: array<vec3<f32>, 6> = array<vec3<f32>, 6>(
     vec3<f32>(1.0, 0.0, 0.0),
@@ -15,12 +16,36 @@ const SURFEL_FACE_NORMALS: array<vec3<f32>, 6> = array<vec3<f32>, 6>(
     vec3<f32>(0.0, 0.0, -1.0)
 );
 
-fn surfel_voxel_size(cascade: u32, cascades: array<vec4<f32>, 3>) -> f32 {
-    return max(cascades[min(cascade, 2u)].w, 1.0) / SURFEL_CLIP_DIM;
+fn surfel_voxel_size(cascade: u32, cascades: array<vec4<f32>, 4>) -> f32 {
+    return max(cascades[min(cascade, SURFEL_CLIP_CASCADES - 1u)].w, 1.0) / SURFEL_CLIP_DIM;
 }
 
-fn surfel_select_cascade(world_pos: vec3<f32>, cascades: array<vec4<f32>, 3>, min_cascade: u32) -> vec4<f32> {
-    for (var c = min_cascade; c < 3u; c = c + 1u) {
+// Smoothly cascade-blended local voxel size at `world_pos` (falls back to C3 outside all cascades).
+fn surfel_local_voxel_size(world_pos: vec3<f32>, cascades: array<vec4<f32>, 4>) -> f32 {
+    let sel = surfel_select_cascade(world_pos, cascades, 0u);
+    if (sel.w < 0.0) {
+        return surfel_voxel_size(SURFEL_CLIP_CASCADES - 1u, cascades);
+    }
+    let c = u32(sel.w + 0.5);
+    let vox = surfel_voxel_size(c, cascades);
+    if (c + 1u < SURFEL_CLIP_CASCADES) {
+        let uvw = sel.xyz;
+        let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
+        if (edge < 0.12) {
+            let sel_next = surfel_select_cascade(world_pos, cascades, c + 1u);
+            if (sel_next.w >= 0.0) {
+                let cn = u32(sel_next.w + 0.5);
+                let vox_n = surfel_voxel_size(cn, cascades);
+                let blend_t = smoothstep(0.02, 0.12, edge);
+                return mix(vox_n, vox, blend_t);
+            }
+        }
+    }
+    return vox;
+}
+
+fn surfel_select_cascade(world_pos: vec3<f32>, cascades: array<vec4<f32>, 4>, min_cascade: u32) -> vec4<f32> {
+    for (var c = min_cascade; c < SURFEL_CLIP_CASCADES; c = c + 1u) {
         let cb = cascades[c];
         let uvw = (world_pos - cb.xyz) / max(cb.w, 1.0);
         // Leave 0.5-voxel margin inside [0, 1] before spilling to coarser cascade
@@ -40,7 +65,7 @@ fn surfel_face_atlas_uvw(uvw_local: vec3<f32>, face: u32, cascade: u32, mip: f32
     return vec3<f32>(
         (col + cl.x) / 3.0,
         (row + cl.y) / 2.0,
-        (f32(cascade) + cl.z) / 3.0
+        (f32(cascade) + cl.z) / f32(SURFEL_CLIP_CASCADES)
     );
 }
 
@@ -95,7 +120,7 @@ fn sample_surfel_aniso(
     world_pos: vec3<f32>,
     sample_dir: vec3<f32>,
     mip: f32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> vec4<f32> {
     let sel = surfel_select_cascade(world_pos, cascades, 0u);
     if (sel.w < 0.0) {
@@ -112,7 +137,7 @@ fn sample_surfel_smooth_aniso_clamped(
     sample_dir: vec3<f32>,
     diam: f32,
     max_l0_mip: f32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> vec4<f32> {
     let sel = surfel_select_cascade(world_pos, cascades, 0u);
     if (sel.w < 0.0) {
@@ -123,7 +148,7 @@ fn sample_surfel_smooth_aniso_clamped(
     let max_mip = select(3.0, max_l0_mip, c == 0u);
     let mip = clamp(log2(max(diam, vox) / vox), 0.0, max_mip);
     let s0 = sample_surfel_cascade_aniso(vol, samp, sel.xyz, sample_dir, c, mip);
-    if (c < 2u) {
+    if (c + 1u < SURFEL_CLIP_CASCADES) {
         let uvw = sel.xyz;
         let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
         if (edge < 0.12) {
@@ -149,7 +174,7 @@ fn sample_surfel_smooth_aniso(
     world_pos: vec3<f32>,
     sample_dir: vec3<f32>,
     diam: f32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> vec4<f32> {
     return sample_surfel_smooth_aniso_clamped(vol, samp, world_pos, sample_dir, diam, 3.0, cascades);
 }
@@ -164,7 +189,7 @@ fn trace_aniso_surfel_interval(
     t_end: f32,
     tan_half_angle: f32,
     max_steps: i32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> vec4<f32> {
     var t = max(t_start, 0.0);
     if (t >= t_end) {
@@ -214,7 +239,7 @@ fn trace_aniso_surfel_interval(
     return vec4<f32>(max(accum_l, vec3<f32>(0.0)), closed_trans);
 }
 
-// 3-Cascade 6-Face Anisotropic Cone Trace (supports diffuse VCT, specular VCT, fallback, and debug views)
+// 4-Cascade 6-Face Anisotropic Cone Trace (supports diffuse VCT, specular VCT, fallback, and debug views)
 fn trace_aniso_surfel_cone(
     vol: texture_3d<f32>,
     samp: sampler,
@@ -224,11 +249,12 @@ fn trace_aniso_surfel_cone(
     max_dist: f32,
     aperture: f32,
     steps: i32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> vec4<f32> {
     var accum_rad = vec3<f32>(0.0);
     var trans = 1.0;
-    var dist = max(start_dist, surfel_voxel_size(0u, cascades) * 0.35);
+    let origin_vox = surfel_local_voxel_size(origin, cascades);
+    var dist = max(start_dist, origin_vox * 0.35);
     let face_dir = -ray_dir;
     let eff_ap = max(aperture, 0.04);
 
@@ -252,7 +278,7 @@ fn trace_aniso_surfel_cone(
         let mid_sp = origin + ray_dir * (dist + 0.5 * dt);
         let s = sample_surfel_smooth_aniso(vol, samp, mid_sp, face_dir, diam, cascades);
         let raw_a = clamp(s.a, 0.0, 0.999);
-        let eff_a = clamp(1.0 - pow(max(1.0 - raw_a, 1e-4), 2.0 * (dt / max(diam, vox))), 0.0, 1.0);
+        let eff_a = clamp(1.0 - pow(max(1.0 - raw_a, 1e-4), 2.6 * (dt / max(diam, vox))), 0.0, 1.0);
         let unpremul_rad = select(vec3<f32>(0.0), max(s.rgb, vec3<f32>(0.0)) / max(raw_a, 1e-4), raw_a > 1e-4);
 
         accum_rad = accum_rad + trans * unpremul_rad * eff_a;
@@ -260,7 +286,8 @@ fn trace_aniso_surfel_cone(
         dist = dist + dt;
     }
 
-    return vec4<f32>(max(accum_rad, vec3<f32>(0.0)), clamp(1.0 - trans, 0.0, 1.0));
+    let closed_trans = clamp((trans - 0.10) / 0.90, 0.0, 1.0);
+    return vec4<f32>(max(accum_rad, vec3<f32>(0.0)), clamp(1.0 - closed_trans, 0.0, 1.0));
 }
 
 // Sample all 6 faces at world_pos to reconstruct L1 directional GI + volumetric sky occlusion for fog/clouds.
@@ -275,7 +302,7 @@ fn sample_surfel_l1_fog(
     samp: sampler,
     world_pos: vec3<f32>,
     mip: f32,
-    cascades: array<vec4<f32>, 3>
+    cascades: array<vec4<f32>, 4>
 ) -> SurfelFogL1 {
     var out_l1: SurfelFogL1;
     out_l1.irrad_dc = vec3<f32>(0.0);
