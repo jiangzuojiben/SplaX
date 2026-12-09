@@ -3680,10 +3680,11 @@ impl SplatRenderer {
                 bind_group_layouts: &[&pixel_stylize_bgl],
                 push_constant_ranges: &[],
             });
-        let make_resolve_pipe = |label: &str,
-                                 layout: &wgpu::PipelineLayout,
-                                 shader: &wgpu::ShaderModule,
-                                 format: wgpu::TextureFormat| {
+        let make_resolve_pipe_entry = |label: &str,
+                                       layout: &wgpu::PipelineLayout,
+                                       shader: &wgpu::ShaderModule,
+                                       format: wgpu::TextureFormat,
+                                       fs_entry: &str| {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some(label),
                 layout: Some(layout),
@@ -3695,7 +3696,7 @@ impl SplatRenderer {
                 },
                 fragment: Some(wgpu::FragmentState {
                     module: shader,
-                    entry_point: Some("fs_main"),
+                    entry_point: Some(fs_entry),
                     targets: &[Some(wgpu::ColorTargetState {
                         format,
                         blend: None,
@@ -3709,6 +3710,12 @@ impl SplatRenderer {
                 multiview: None,
                 cache: None,
             })
+        };
+        let make_resolve_pipe = |label: &str,
+                                 layout: &wgpu::PipelineLayout,
+                                 shader: &wgpu::ShaderModule,
+                                 format: wgpu::TextureFormat| {
+            make_resolve_pipe_entry(label, layout, shader, format, "fs_main")
         };
         let pixel_stylize_pipeline = make_resolve_pipe(
             "pixel_stylize_pipeline",
@@ -4277,17 +4284,24 @@ impl SplatRenderer {
             bind_group_layouts: &[&debug_resolve_bgl],
             push_constant_ranges: &[],
         });
-        let debug_resolve_pipeline = make_resolve_pipe(
+        let debug_fs_entry = if output_format.is_srgb() {
+            "fs_main_srgb"
+        } else {
+            "fs_main_linear"
+        };
+        let debug_resolve_pipeline = make_resolve_pipe_entry(
             "debug_resolve_output_pipeline",
             &debug_layout,
             &debug_shader,
             output_format,
+            debug_fs_entry,
         );
-        let export_debug_resolve_pipeline = make_resolve_pipe(
+        let export_debug_resolve_pipeline = make_resolve_pipe_entry(
             "debug_resolve_export_pipeline",
             &debug_layout,
             &debug_shader,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            "fs_main_srgb",
         );
 
         // Pass 5c: Unified Lighting/AO/GI/Exposure/Split-Screen/Quad-Overview DebugView Resolve
@@ -4318,17 +4332,19 @@ impl SplatRenderer {
                 bind_group_layouts: &[&lighting_debug_bgl],
                 push_constant_ranges: &[],
             });
-        let lighting_debug_pipeline = make_resolve_pipe(
+        let lighting_debug_pipeline = make_resolve_pipe_entry(
             "lighting_debug_output_pipeline",
             &lighting_debug_layout,
             &lighting_debug_shader,
             output_format,
+            debug_fs_entry,
         );
-        let export_lighting_debug_pipeline = make_resolve_pipe(
+        let export_lighting_debug_pipeline = make_resolve_pipe_entry(
             "lighting_debug_export_pipeline",
             &lighting_debug_layout,
             &lighting_debug_shader,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            "fs_main_srgb",
         );
 
         // ─── Phase 2 Smolder Volume Pipelines (Segment Culling + Adaptive Raymarch) ─
@@ -21325,6 +21341,127 @@ mod tests {
             warm_r > blue_r + 12 && warm_r > warm_b + 10,
             "Low-frequency Far RC + C3 update must propagate lighting changes to X=-48m: blue=({blue_r},{blue_g},{blue_b}) -> warm=({warm_r},{},{warm_b})",
             warm_px[center_idx + 1]
+        );
+    }
+
+    #[test]
+    fn debug_view_normals_exact_srgb_byte_encoding_no_double_gamma() {
+        use engine_core::camera::ProjectionMode;
+        use engine_core::palette::builtin_palettes;
+        use engine_core::render_settings::{
+            ColorManagementSettings, DebugView, DitherMode, ExposureMode, FootprintShape,
+            StylizationPipelineMode, TonemapperKind,
+        };
+        use engine_splat::types::{
+            AnimMode, GpuInstance, MaterialGpu, SplatGpu, covariance_from_quat_scale,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let true_color_pal = builtin_palettes()
+            .into_iter()
+            .find(|p| p.bypass)
+            .expect("True Color palette");
+
+        // Flat horizontal ground plane with exact world normal (0, 1, 0)
+        let cov_xz = covariance_from_quat_scale(glam::Quat::IDENTITY, glam::Vec3::new(1.5, 0.05, 1.5));
+        let splats = vec![SplatGpu::new(
+            glam::Vec3::ZERO,
+            1.0,
+            cov_xz,
+            [200, 200, 200],
+            0,
+            1,
+            FootprintShape::HardDisc,
+            0,
+            glam::Vec3::Y,
+            AnimMode::Static,
+            0.0,
+            0.0,
+            0.0,
+        )];
+        let inst_ids = vec![0u32];
+        let instances = [GpuInstance::identity_live(1).with_material_id(0, false)];
+        let mat_neutral = MaterialGpu::from_params(
+            [200, 200, 200],
+            1.0,
+            0.0,
+            0.5,
+            0.0,
+            1.0,
+            [0.0; 3],
+            0.0,
+            1,
+            0.0,
+            0.1,
+            [255, 255, 255],
+            0.0,
+            FootprintShape::HardDisc,
+            0,
+            0,
+            0,
+            false,
+            true,
+            false,
+        );
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+        pool.upload_materials(&gpu.device, &gpu.queue, &[mat_neutral]);
+
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+        settings.pixel_scale = 1;
+        settings.dither_mode = DitherMode::None;
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        // Intentionally enable tonemapper + bloom to verify Normals debug view bypasses both
+        settings.post.bloom_enabled = true;
+        settings.post.bloom_intensity = 0.8;
+        settings.post.exposure_mode = ExposureMode::Manual;
+        settings.post.exposure_ev100 = 1.5;
+        settings.color = ColorManagementSettings {
+            tonemapper: TonemapperKind::PbrNeutral,
+            ..Default::default()
+        };
+        settings.debug_view = DebugView::Normals;
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = ProjectionMode::Orthographic;
+        camera.target = glam::Vec3::ZERO;
+        camera.distance = 3.0;
+        camera.pitch = 1.2;
+        camera.yaw = 0.0;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            32,
+            32,
+            1,
+            &true_color_pal,
+            &settings,
+        );
+
+        let (_, _, px) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let c = (16 * 32 + 16) * 4;
+        let (r, g, b) = (px[c], px[c + 1], px[c + 2]);
+        assert!(
+            (126..=130).contains(&r) && g >= 253 && (126..=130).contains(&b),
+            "DebugView::Normals for (0,1,0) must output exact sRGB (128, 255, 128) without double-gamma washout, got ({r}, {g}, {b})"
         );
     }
 }
