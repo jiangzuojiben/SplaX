@@ -5,12 +5,69 @@ pub use engine_splat::types::{
     MaterialGpu, SPLAT_KIND_VOLUMETRIC_MEDIA,
 };
 use engine_splat::types::{ProjectedSplat, ShInstanceMetaGpu, SplatGpu, SplatSliceHandle};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 pub const POOL_BLOCK_ALIGN: u32 = 256;
+pub const CLUSTER_SIZE: u32 = 256;
+pub const CLUSTER_FLAG_DYNAMIC: u32 = 1 << 0;
+pub const CLUSTER_FLAG_HAS_VOL: u32 = 1 << 1;
+pub const CLUSTER_FLAG_OPAQUE_ONLY: u32 = 1 << 2;
 pub const INITIAL_INSTANCE_CAPACITY: u32 = 256;
 pub const INITIAL_MATERIAL_CAPACITY: u32 = 256;
 pub const MAX_CPU_SPLAT_PATCH_PER_FRAME: usize = 16_384;
+
+/// 48-byte GPU-Driven spatial cluster descriptor covering up to 256 contiguous splats of a single instance.
+/// Packed tightly so 4.23M splats = 16,543 clusters = 775 KiB (resident in GPU L2 cache).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+pub struct SplatClusterGpu {
+    /// Local-space conservative AABB minimum (inflated by 3-sigma splat ellipsoid radius).
+    pub aabb_min: [f32; 3],
+    /// Maximum local-space 1-sigma ellipsoid radius across splats in this cluster.
+    pub max_scale: f32,
+    /// Local-space conservative AABB maximum (inflated by 3-sigma splat ellipsoid radius).
+    pub aabb_max: [f32; 3],
+    /// Single owning `GpuInstance` index (eliminates per-splat `splat_instance_ids` reads in clustered shaders).
+    pub instance_idx: u32,
+    /// First splat index in `active_splats` (`[first_splat .. first_splat + count)`).
+    pub first_splat: u32,
+    /// Bit-packed metadata:
+    /// - `[0..9]`:   `count` (`1..=256`)
+    /// - `[9..17]`:  `max_opacity_u8` (`0..=255`)
+    /// - `[17..32]`: `flags` (`CLUSTER_FLAG_DYNAMIC | CLUSTER_FLAG_HAS_VOL | CLUSTER_FLAG_OPAQUE_ONLY`)
+    pub count_opacity_flags: u32,
+    /// Conservative local-space bounding sphere radius around `(aabb_min + aabb_max) * 0.5`.
+    pub sphere_radius: f32,
+    /// Stamped per-frame in `visible_clusters_buf` with continuous deterministic LOD budget `K_float` (default `256.0`).
+    pub lod_budget: f32,
+}
+
+impl SplatClusterGpu {
+    #[inline]
+    pub fn pack_meta(count: u32, max_opacity_u8: u32, flags: u32) -> u32 {
+        (count & 0x1FF) | ((max_opacity_u8 & 0xFF) << 9) | ((flags & 0x7FFF) << 17)
+    }
+
+    #[inline]
+    pub fn count(&self) -> u32 {
+        self.count_opacity_flags & 0x1FF
+    }
+
+    #[inline]
+    pub fn max_opacity_u8(&self) -> u32 {
+        (self.count_opacity_flags >> 9) & 0xFF
+    }
+
+    #[inline]
+    pub fn flags(&self) -> u32 {
+        self.count_opacity_flags >> 17
+    }
+
+    #[inline]
+    pub fn set_flag(&mut self, flag: u32) {
+        self.count_opacity_flags |= (flag & 0x7FFF) << 17;
+    }
+}
 
 static NEXT_POOL_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -27,20 +84,21 @@ pub struct DrawIndirectArgs {
     pub first_instance: u32,
 }
 
-/// 32-byte dual draw-indirect layout sharing a single storage buffer (keeps `project_splats` at 8/8!):
-/// - Offset 0:  `opaque` (`first_instance = 0`, `instance_count = opaque_count`)
-/// - Offset 16: `vol`    (`first_instance = opaque_count`, `instance_count = vol_count`)
+/// 80-byte multi-draw indirect + two-phase cluster state sharing a single storage buffer
+/// (keeps `project_splats` at exact 8/8 WebGPU Core storage buffers!):
+/// - Offset 0:  `opaque`           (`first_instance = 0`, sorted translucent splats or all Track A when Early-Z is off)
+/// - Offset 16: `vol`              (`first_instance = opaque.instance_count`, sorted Track B VolumetricMedia splats)
+/// - Offset 32: `opaque_earlyz`    (`first_instance = 0`, total unsorted Track A opaque splats: P1 + P2)
+/// - Offset 48: `opaque_earlyz_p2` (`first_instance = p1_opaque_count`, `instance_count = p2_opaque_count` for Phase 2 depth fill)
+/// - Offset 64: `cluster_state`    (`[p1_clusters, p2_clusters, p1_opaque_count, phase]`)
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
 pub struct DualDrawIndirectArgs {
     pub opaque: DrawIndirectArgs,
     pub vol: DrawIndirectArgs,
-    /// Total compacted visible splats (`opaque + vol`) written by `project_splats.wgsl`
-    /// so `GpuRadixSorter` sorts ONLY visible splats via indirect dispatch.
-    pub visible_count: u32,
-    pub _pad0: u32,
-    pub _pad1: u32,
-    pub _pad2: u32,
+    pub opaque_earlyz: DrawIndirectArgs,
+    pub opaque_earlyz_p2: DrawIndirectArgs,
+    pub cluster_state: [u32; 4],
 }
 
 /// Centralized GPU storage pool shared zero-copy between `engine-physics-mpm` and `engine-render`.
@@ -62,6 +120,14 @@ pub struct GpuSplatPool {
     pub sort_keys_buf: wgpu::Buffer,
     pub sort_vals_buf: wgpu::Buffer,
     pub draw_indirect_buf: wgpu::Buffer,
+    /// GPU-Driven 256-splat cluster metadata (`array<SplatClusterGpu>`, 48 B/cluster).
+    pub clusters_buf: wgpu::Buffer,
+    pub cluster_count: u32,
+    pub base_cluster_count: u32,
+    pub cluster_capacity: u32,
+    pub clusters_cpu: Vec<SplatClusterGpu>,
+    clusters_dirty: AtomicBool,
+    sort_slot_capacity: u32,
     /// Sideband packed quantized `u8` SH1-3 coefficients (`array<u32>`). Dummy 4B buffer when empty.
     pub sh_coeffs_buf: wgpu::Buffer,
     /// Per-instance 16B `ShInstanceMetaGpu` descriptors (`byte_offset`, `degree`, `scale`, `base_splat`).
@@ -148,6 +214,8 @@ impl GpuSplatPool {
                 | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let cluster_capacity = (padded / CLUSTER_SIZE).max(64);
+        let clusters_buf = allocate_clusters_buffer(device, cluster_capacity);
         let sh_coeffs_word_cap = 1u32;
         let sh_coeffs_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_sh_coeffs"),
@@ -178,6 +246,13 @@ impl GpuSplatPool {
             sort_keys_buf: keys,
             sort_vals_buf: vals,
             draw_indirect_buf,
+            clusters_buf,
+            cluster_count: 0,
+            base_cluster_count: 0,
+            cluster_capacity,
+            clusters_cpu: Vec::new(),
+            clusters_dirty: AtomicBool::new(false),
+            sort_slot_capacity: padded,
             sh_coeffs_buf,
             sh_instance_meta_buf,
             sh_splat_count: 0,
@@ -283,6 +358,26 @@ impl GpuSplatPool {
         self.has_shader_anim_splats
     }
 
+    /// Number of key/val slots required for radix sort & cluster-driven projection
+    /// (`>= padded_count` and `>= cluster_count * CLUSTER_SIZE`).
+    pub fn sort_slot_count(&self) -> u32 {
+        self.padded_count
+            .max(self.cluster_count.saturating_mul(CLUSTER_SIZE))
+            .max(POOL_BLOCK_ALIGN)
+    }
+
+    /// Upload any lazily mutated cluster flags (e.g. from `mark_instance_dynamic_shadow`) to GPU.
+    pub fn flush_dirty_clusters(&self, queue: &wgpu::Queue) {
+        if self.clusters_dirty.swap(false, Ordering::AcqRel) && !self.clusters_cpu.is_empty() {
+            write_buffer_chunked(
+                queue,
+                &self.clusters_buf,
+                0,
+                bytemuck::cast_slice(&self.clusters_cpu),
+            );
+        }
+    }
+
     /// Promote an instance to the dynamic shadow caster set (excluded from cached static shadow map
     /// and rendered via fast `LoadOp::Load` overlay each frame it moves/deforms).
     pub fn mark_instance_dynamic_shadow(&mut self, instance_idx: u32) {
@@ -294,6 +389,16 @@ impl GpuSplatPool {
             self.dynamic_shadow_instances[idx] = true;
             // Static map must be rebaked once without this instance so it doesn't leave a ghost shadow.
             self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+            let mut marked_any = false;
+            for c in &mut self.clusters_cpu {
+                if c.instance_idx == instance_idx && (c.flags() & CLUSTER_FLAG_DYNAMIC) == 0 {
+                    c.set_flag(CLUSTER_FLAG_DYNAMIC);
+                    marked_any = true;
+                }
+            }
+            if marked_any {
+                self.clusters_dirty.store(true, Ordering::Release);
+            }
         }
         self.dynamic_shadow_ver = self.dynamic_shadow_ver.saturating_add(1);
     }
@@ -430,6 +535,7 @@ impl GpuSplatPool {
             self.sort_keys_buf = keys;
             self.sort_vals_buf = vals;
             self.capacity_padded = padded;
+            self.sort_slot_capacity = padded;
             self.generation = next_generation();
         }
 
@@ -553,6 +659,41 @@ impl GpuSplatPool {
         } else {
             None
         };
+
+        // Build tight 256-splat GPU-Driven clusters along contiguous per-instance runs.
+        self.clusters_cpu.clear();
+        for &(inst_idx, run_start, run_end) in &self.base_instance_runs {
+            let inst_dyn = self
+                .dynamic_shadow_instances
+                .get(inst_idx as usize)
+                .copied()
+                .unwrap_or(false);
+            let inst_vol = self
+                .instances_cpu
+                .get(inst_idx as usize)
+                .is_some_and(|ins| ins.is_volumetric_media());
+            build_clusters_for_run(
+                splats,
+                inst_idx,
+                run_start,
+                run_end,
+                inst_dyn,
+                inst_vol,
+                &mut self.clusters_cpu,
+            );
+        }
+        self.cluster_count = self.clusters_cpu.len() as u32;
+        self.base_cluster_count = self.cluster_count;
+        self.ensure_cluster_and_sort_capacity(device);
+        if !self.clusters_cpu.is_empty() {
+            write_buffer_chunked(
+                queue,
+                &self.clusters_buf,
+                0,
+                bytemuck::cast_slice(&self.clusters_cpu),
+            );
+        }
+        self.clusters_dirty.store(false, Ordering::Release);
 
         SplatSliceHandle {
             offset: 0,
@@ -768,6 +909,7 @@ impl GpuSplatPool {
         }
         let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
         queue.write_buffer(&self.live_splats_buf, byte_offset, bytemuck::cast_slice(splats));
+        self.clusters_dirty.store(true, Ordering::Release);
         true
     }
 
@@ -800,6 +942,19 @@ impl GpuSplatPool {
             queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
         }
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+        let mut marked_any = false;
+        let p_start = start as u32;
+        let p_end = end as u32;
+        for c in &mut self.clusters_cpu {
+            let c_end = c.first_splat + c.count();
+            if c.first_splat < p_end && c_end > p_start && (c.flags() & CLUSTER_FLAG_DYNAMIC) == 0 {
+                c.set_flag(CLUSTER_FLAG_DYNAMIC);
+                marked_any = true;
+            }
+        }
+        if marked_any {
+            self.clusters_dirty.store(true, Ordering::Release);
+        }
         Ok(count)
     }
 
@@ -899,6 +1054,7 @@ impl GpuSplatPool {
             self.sort_keys_buf = keys;
             self.sort_vals_buf = vals;
             self.capacity_padded = new_cap;
+            self.sort_slot_capacity = new_cap;
             self.generation = next_generation();
         }
 
@@ -1008,6 +1164,45 @@ impl GpuSplatPool {
             );
         }
         self.material_count = needed_mats;
+
+        // Append dynamic overlay clusters after `base_cluster_count` (all marked CLUSTER_FLAG_DYNAMIC).
+        self.clusters_cpu.truncate(self.base_cluster_count as usize);
+        if !overlay_splats.is_empty() {
+            let mut cur_inst = overlay_inst_ids[0];
+            let mut run_start = 0usize;
+            for i in 1..=overlay_splats.len() {
+                let boundary = i == overlay_splats.len() || overlay_inst_ids[i] != cur_inst;
+                if boundary {
+                    let inst_vol = self
+                        .instances_cpu
+                        .get(cur_inst as usize)
+                        .is_some_and(|ins| ins.is_volumetric_media());
+                    build_clusters_for_slice(
+                        &overlay_splats[run_start..i],
+                        cur_inst,
+                        (base_s + run_start) as u32,
+                        true,
+                        inst_vol,
+                        &mut self.clusters_cpu,
+                    );
+                    if i < overlay_splats.len() {
+                        cur_inst = overlay_inst_ids[i];
+                        run_start = i;
+                    }
+                }
+            }
+        }
+        self.cluster_count = self.clusters_cpu.len() as u32;
+        self.ensure_cluster_and_sort_capacity(device);
+        if self.cluster_count > self.base_cluster_count {
+            let off = (self.base_cluster_count as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+            write_buffer_chunked(
+                queue,
+                &self.clusters_buf,
+                off,
+                bytemuck::cast_slice(&self.clusters_cpu[self.base_cluster_count as usize..]),
+            );
+        }
     }
 
     /// Strip any Play-mode dynamic overlay tail and restore `splat_count` / `instance_count` / `material_count`.
@@ -1016,6 +1211,8 @@ impl GpuSplatPool {
         self.padded_count = Self::padded_for(self.base_splat_count as usize);
         self.instance_count = self.base_instance_count.max(1);
         self.material_count = self.base_material_count.max(1);
+        self.cluster_count = self.base_cluster_count;
+        self.clusters_cpu.truncate(self.base_cluster_count as usize);
         self.has_vol_overlay_splats = false;
         self.vol_overlay_bounds = None;
         self.splat_instance_ids_cpu
@@ -1024,6 +1221,37 @@ impl GpuSplatPool {
             .truncate(self.base_instance_count.max(1) as usize);
         self.materials_cpu
             .truncate(self.base_material_count.max(1) as usize);
+    }
+
+    fn ensure_cluster_and_sort_capacity(&mut self, device: &wgpu::Device) {
+        let mut realloc = false;
+        if self.cluster_count > self.cluster_capacity {
+            let new_cap = self.cluster_count.next_power_of_two().max(64);
+            self.clusters_buf = allocate_clusters_buffer(device, new_cap);
+            self.cluster_capacity = new_cap;
+            realloc = true;
+        }
+        let needed_sort_slots = self.sort_slot_count();
+        if needed_sort_slots > self.sort_slot_capacity {
+            let new_slots = needed_sort_slots.next_power_of_two().max(POOL_BLOCK_ALIGN);
+            self.sort_keys_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_sort_keys"),
+                size: (new_slots as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.sort_vals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("pool_sort_vals"),
+                size: (new_slots as u64) * 4,
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.sort_slot_capacity = new_slots;
+            realloc = true;
+        }
+        if realloc {
+            self.generation = next_generation();
+        }
     }
 
     /// Snapshot current `instances_buf` into `prev_instances_buf` on-GPU at end of frame.
@@ -1049,10 +1277,19 @@ impl GpuSplatPool {
                 first_vertex: 0,
                 first_instance: 0,
             },
-            visible_count: 0,
-            _pad0: 0,
-            _pad1: 0,
-            _pad2: 0,
+            opaque_earlyz: DrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            opaque_earlyz_p2: DrawIndirectArgs {
+                vertex_count: 6,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
+            cluster_state: [0, 0, 0, 0],
         };
         queue.write_buffer(&self.draw_indirect_buf, 0, bytemuck::bytes_of(&reset_args));
     }
@@ -1065,6 +1302,123 @@ fn write_buffer_chunked(queue: &wgpu::Queue, buffer: &wgpu::Buffer, offset: u64,
         let end = (pos + CHUNK_BYTES).min(data.len());
         queue.write_buffer(buffer, offset + pos as u64, &data[pos..end]);
         pos = end;
+    }
+}
+
+fn allocate_clusters_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buffer {
+    let cap = capacity.max(1) as u64;
+    device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("pool_splat_clusters"),
+        size: cap * std::mem::size_of::<SplatClusterGpu>() as u64,
+        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+        mapped_at_creation: false,
+    })
+}
+
+fn build_clusters_for_run(
+    all_splats: &[SplatGpu],
+    instance_idx: u32,
+    run_start: u32,
+    run_end: u32,
+    force_dynamic: bool,
+    inst_vol: bool,
+    out: &mut Vec<SplatClusterGpu>,
+) {
+    let start = run_start as usize;
+    let end = (run_end as usize).min(all_splats.len());
+    if start >= end {
+        return;
+    }
+    build_clusters_for_slice(
+        &all_splats[start..end],
+        instance_idx,
+        run_start,
+        force_dynamic,
+        inst_vol,
+        out,
+    );
+}
+
+fn build_clusters_for_slice(
+    slice: &[SplatGpu],
+    instance_idx: u32,
+    first_global_idx: u32,
+    force_dynamic: bool,
+    inst_vol: bool,
+    out: &mut Vec<SplatClusterGpu>,
+) {
+    let mut offset = 0usize;
+    while offset < slice.len() {
+        let len = (slice.len() - offset).min(CLUSTER_SIZE as usize);
+        let chunk = &slice[offset..offset + len];
+        let mut aabb_min = [f32::INFINITY; 3];
+        let mut aabb_max = [f32::NEG_INFINITY; 3];
+        let mut max_scale = 0.0f32;
+        let mut max_opacity = 0.0f32;
+        let mut any_dyn = force_dynamic;
+        let mut any_vol = inst_vol;
+        let mut all_opaque = !inst_vol;
+
+        for s in chunk {
+            let p = [s.pos_density[0], s.pos_density[1], s.pos_density[2]];
+            // Exact upper bound on sqrt(lambda_max) of 3x3 symmetric PSD covariance: sqrt(trace)
+            let trace = (s.cov0_color[0] + s.cov1_kind[0] + s.cov1_kind[2]).max(0.0);
+            let s_rad = trace.sqrt();
+            let inflate = (3.0 * s_rad).max(1e-3);
+            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                for k in 0..3 {
+                    aabb_min[k] = aabb_min[k].min(p[k] - inflate);
+                    aabb_max[k] = aabb_max[k].max(p[k] + inflate);
+                }
+            }
+            max_scale = max_scale.max(s_rad);
+            let op = s.pos_density[3].clamp(0.0, 1.0);
+            max_opacity = max_opacity.max(op);
+            if op < 0.90 {
+                all_opaque = false;
+            }
+            if s.is_volumetric_media() {
+                any_vol = true;
+                all_opaque = false;
+            }
+            let anim_mode = (s.anim_extra[3].to_bits() >> 24) & 0xFF;
+            if anim_mode != 0 {
+                any_dyn = true;
+            }
+        }
+
+        if !aabb_min[0].is_finite() {
+            aabb_min = [0.0; 3];
+            aabb_max = [0.0; 3];
+        }
+        let ex = 0.5 * (aabb_max[0] - aabb_min[0]);
+        let ey = 0.5 * (aabb_max[1] - aabb_min[1]);
+        let ez = 0.5 * (aabb_max[2] - aabb_min[2]);
+        let sphere_radius = (ex * ex + ey * ey + ez * ez).sqrt();
+
+        let mut flags = 0u32;
+        if any_dyn {
+            flags |= CLUSTER_FLAG_DYNAMIC;
+        }
+        if any_vol {
+            flags |= CLUSTER_FLAG_HAS_VOL;
+        }
+        if all_opaque {
+            flags |= CLUSTER_FLAG_OPAQUE_ONLY;
+        }
+        let max_op_u8 = (max_opacity * 255.0).round().clamp(0.0, 255.0) as u32;
+
+        out.push(SplatClusterGpu {
+            aabb_min,
+            max_scale,
+            aabb_max,
+            instance_idx,
+            first_splat: first_global_idx + offset as u32,
+            count_opacity_flags: SplatClusterGpu::pack_meta(len as u32, max_op_u8, flags),
+            sphere_radius,
+            lod_budget: len as f32,
+        });
+        offset += len;
     }
 }
 
@@ -1399,5 +1753,61 @@ mod tests {
             bytemuck::cast_slice::<SplatGpu, u8>(&rb_live),
             "upload_rest must keep rest_splats_buf and live_splats_buf bit-exact via GPU copy"
         );
+    }
+
+    #[test]
+    fn gpu_splat_clusters_split_instances_inflate_bounds_and_track_dynamic_flags() {
+        assert_eq!(std::mem::size_of::<SplatClusterGpu>(), 48);
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        // Instance 0: 300 splats (should produce 2 clusters: 256 + 44)
+        // Instance 1: 50 splats  (should produce 1 cluster: 50)
+        let mut splats = Vec::with_capacity(350);
+        let mut inst_ids = Vec::with_capacity(350);
+        for i in 0..300 {
+            splats.push(make_test_splat(Vec3::new(i as f32 * 0.1, 1.0, 2.0), [200, 120, 80]));
+            inst_ids.push(0);
+        }
+        for i in 0..50 {
+            splats.push(make_test_splat(Vec3::new(10.0 + i as f32 * 0.1, 0.0, 0.0), [80, 200, 120]));
+            inst_ids.push(1);
+        }
+        let instances = [GpuInstance::identity_live(10), GpuInstance::identity_live(20)];
+        pool.upload_rest_instanced(&gpu.device, &gpu.queue, &splats, &inst_ids, &instances);
+
+        assert_eq!(pool.cluster_count, 3);
+        assert_eq!(pool.clusters_cpu[0].instance_idx, 0);
+        assert_eq!(pool.clusters_cpu[0].first_splat, 0);
+        assert_eq!(pool.clusters_cpu[0].count(), 256);
+        assert_eq!(pool.clusters_cpu[1].instance_idx, 0);
+        assert_eq!(pool.clusters_cpu[1].first_splat, 256);
+        assert_eq!(pool.clusters_cpu[1].count(), 44);
+        assert_eq!(pool.clusters_cpu[2].instance_idx, 1);
+        assert_eq!(pool.clusters_cpu[2].first_splat, 300);
+        assert_eq!(pool.clusters_cpu[2].count(), 50);
+        assert!(pool.clusters_cpu[2].aabb_min[0] < 10.0, "AABB must be inflated by 3-sigma splat radius");
+        assert!(pool.clusters_cpu[2].aabb_max[0] > 14.9);
+        assert_eq!(pool.clusters_cpu[0].flags() & CLUSTER_FLAG_DYNAMIC, 0);
+        assert!(pool.sort_slot_count() >= 3 * CLUSTER_SIZE);
+
+        // Promoting instance 1 marks only instance 1's cluster dynamic
+        pool.mark_instance_dynamic_shadow(1);
+        assert_eq!(pool.clusters_cpu[0].flags() & CLUSTER_FLAG_DYNAMIC, 0);
+        assert_ne!(pool.clusters_cpu[2].flags() & CLUSTER_FLAG_DYNAMIC, 0);
+        pool.flush_dirty_clusters(&gpu.queue);
+
+        // Live overlay appends dynamic clusters cleanly and clear_live_overlay restores base count
+        let ov_splats = vec![make_test_splat(Vec3::new(0.0, 5.0, 0.0), [255, 255, 255]); 10];
+        let ov_ids = vec![2u32; 10];
+        let ov_insts = [GpuInstance::identity_live(30)];
+        pool.update_live_overlay(&gpu.device, &gpu.queue, &ov_splats, &ov_ids, &ov_insts);
+        assert_eq!(pool.cluster_count, 4);
+        assert_ne!(pool.clusters_cpu[3].flags() & CLUSTER_FLAG_DYNAMIC, 0);
+        pool.clear_live_overlay();
+        assert_eq!(pool.cluster_count, 3);
     }
 }

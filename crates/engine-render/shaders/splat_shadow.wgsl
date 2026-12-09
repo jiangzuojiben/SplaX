@@ -186,7 +186,8 @@ fn vs_main(
     let disc = sqrt(max(0.0, mid * mid - det));
     let lambda1 = max(1e-4, mid + disc);
     let lambda2 = max(1e-4, mid - disc);
-    let radius_px = clamp(ceil(2.5 * sqrt(lambda1)), 1.0, 64.0);
+    let r1 = clamp(ceil(2.5 * sqrt(lambda1)), 1.0, 64.0);
+    let r2 = clamp(ceil(2.5 * sqrt(lambda2)), 1.0, 64.0);
 
     let eig_theta = 0.5 * atan2(2.0 * b, a - c);
     let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
@@ -195,7 +196,7 @@ fn vs_main(
     let inv_s2 = 1.0 / max(1.8 * sqrt(lambda2), 0.5);
 
     let corner = QUAD_CORNERS[vid];
-    let offset_px = corner * radius_px;
+    let offset_px = eig_v1 * (corner.x * r1) + eig_v2 * (corner.y * r2);
     let ndc_off = vec2<f32>(offset_px.x / (0.5 * vp_px), -offset_px.y / (0.5 * vp_px));
 
     var footprint_u = (meta_bits >> 16u) & 7u;

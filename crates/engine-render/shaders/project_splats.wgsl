@@ -59,10 +59,7 @@ struct DrawIndirectArgs {
 struct DualDrawIndirectArgs {
     opaque: DrawIndirectArgs,
     vol: DrawIndirectArgs,
-    visible_count: atomic<u32>,
-    _pad0: u32,
-    _pad1: u32,
-    _pad2: u32,
+    opaque_earlyz: DrawIndirectArgs,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -93,10 +90,10 @@ fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
     // Positive finite IEEE-754 f32 has sign bit 0, so bitcast<u32>(depth) is strictly monotonic
     // with depth at full 31-bit float precision (~1e-7 relative resolution, independent of near/far).
     // Bitwise NOT reverses order to back-to-front (farther -> smaller key).
-    // Bit 31 partitions Opaque [0..opaque_count) from VolumetricMedia [opaque_count..total),
-    // while clamping to 0x7FFFFFFEu keeps sentinel 0xFFFFFFFFu strictly at the tail.
+    // Bit 31 partitions Track A sorted [0..opaque_count) from VolumetricMedia [opaque_count..total),
+    // clamping to 0x7FFFFFFDu reserves 0xFFFFFFFEu for Opaque-EarlyZ and 0xFFFFFFFFu for culled!
     let depth_bits = bitcast<u32>(max(depth, 1e-6));
-    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFEu);
+    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
     return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
 }
 
@@ -206,7 +203,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (style.counts_debug.w != 0u) {
+    if ((style.counts_debug.w & 1u) != 0u) {
         world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
     }
 
@@ -239,7 +236,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let pixel_snap = cam.params.w > 0.5;
 
     var scale_mult = style.splat_params.x;
-    if (style.counts_debug.w != 0u && anim_mode == 5u) {
+    if ((style.counts_debug.w & 1u) != 0u && anim_mode == 5u) {
         scale_mult *= evaluate_splat_scale_pulse(s.anim_extra, anim_mode, cam.eye_time.w);
     }
     let s2 = scale_mult * scale_mult;
@@ -283,9 +280,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
         return;
     }
-    if (!is_vol_media && style.splat_params.w <= 0.5 && pixel_override == 0u) {
+    let raw_opacity = opacity;
+    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    if (!is_vol_media && !bayer_alpha) {
         let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
         opacity = opacity * mip_comp;
+        // Exact lossless cull: splat_raster discards all fragments with alpha < 0.14
+        if (opacity < 0.14) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
     }
 
     let inv_det = 1.0 / det;
@@ -295,11 +299,28 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let disc = sqrt(max(0.0, mid * mid - det));
     let lambda1 = max(1e-4, mid + disc);
     let lambda2 = max(1e-4, mid - disc);
-    let radius_px = select(
-        clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 96.0),
-        clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0),
-        is_vol_media
-    );
+
+    var eff_footprint = (meta_bits >> 16u) & 7u;
+    if (override_meta) {
+        eff_footprint = (mat.packed_ext.y >> 16u) & 7u;
+    }
+    let override_fp = u32(style.splat_params.y);
+    if (override_fp > 0u && pixel_override == 0u) {
+        eff_footprint = (override_fp - 1u) & 7u;
+    }
+
+    var radius_px = 1.0;
+    if (is_vol_media) {
+        radius_px = clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0);
+    } else if (eff_footprint > 0u) {
+        // HardDisc / SDF footprint atlas discards outside |u_local| > 1.2 (where u_local = d / max(1.85*sqrt(lambda), 0.5))
+        radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
+    } else {
+        // Exact opacity-adaptive Gaussian cutoff matching splat_raster's alpha discard threshold
+        let alpha_min = select(0.135, 0.030, bayer_alpha);
+        let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
+        radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
+    }
 
     let eig_theta = 0.5 * atan2(2.0 * b, a - c);
     let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
@@ -427,8 +448,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         vec4<u32>(inst_idx + 1u, mat_id, pbr_packed, outline_flags)
     );
 
-    // Bit 31 = 0 partitions Opaque surface splats into [0 .. opaque_count)
-    sort_keys[idx] = encode_back_to_front_depth_key(depth, false);
-    sort_vals[idx] = idx;
-    atomicAdd(&draw_indirect.opaque.instance_count, 1u);
+    // Partition Track A: Opaque-EarlyZ (0xFFFFFFFEu, unsorted hardware depth pre-pass) vs
+    // Translucent / legacy sorted (bit 31 = 0, sorted back-to-front in [0..opaque_count)).
+    // Classify using pre-Mip-Splatting `raw_opacity` so sub-pixel AA attenuation on opaque
+    // architectural splats never demotes them into the slow sorted translucent pass.
+    let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
+    let is_opaque_earlyz = earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90);
+    if (is_opaque_earlyz) {
+        sort_keys[idx] = 0xFFFFFFFEu;
+        sort_vals[idx] = idx;
+        atomicAdd(&draw_indirect.opaque_earlyz.instance_count, 1u);
+    } else {
+        sort_keys[idx] = encode_back_to_front_depth_key(depth, false);
+        sort_vals[idx] = idx;
+        atomicAdd(&draw_indirect.opaque.instance_count, 1u);
+    }
 }

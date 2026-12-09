@@ -300,7 +300,7 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let na_bits = bitcast<u32>(s.anim_extra.w);
     let anim_mode = (na_bits >> 24u) & 0xFFu;
-    if (style.counts_debug.w != 0u && anim_mode != 0u) {
+    if ((style.counts_debug.w & 1u) != 0u && anim_mode != 0u) {
         world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, light_u.dir_cookie_offset.w);
     }
 

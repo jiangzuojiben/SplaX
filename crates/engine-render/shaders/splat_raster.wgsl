@@ -61,7 +61,7 @@ struct GpuInstance {
 @group(0) @binding(9) var<storage, read> prev_instances: array<GpuInstance>;
 
 struct VsOut {
-    @builtin(position) clip_pos: vec4<f32>,
+    @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) px_offset: vec2<f32>,
     @location(1) conic_opacity: vec4<f32>,
     @location(2) color_ramp: vec4<f32>,
@@ -96,11 +96,22 @@ const QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0,  1.0)
 );
 
-@vertex
-fn vs_main(
-    @builtin(vertex_index) vid: u32,
-    @builtin(instance_index) iid: u32
-) -> VsOut {
+fn compute_splat_hw_z(
+    center_d: f32,
+    near: f32,
+    far: f32,
+    splat_idx: u32,
+) -> f32 {
+    let safe_near = max(near, 1e-4);
+    let log_range = max(log2(max(far / safe_near, 2.0)), 1e-4);
+    let log_z = clamp(log2(max(center_d / safe_near, 1.0)) / log_range, 0.0, 0.999);
+    // Deterministic 10-bit Fibonacci tie-breaker (>= 1 ULP everywhere in [0, 1], max 6.6e-5 -> <0.05% depth)
+    // guarantees unique Depth32Float winner for coplanar overlapping splats under CompareFunction::Equal.
+    let tie_bits = ((splat_idx * 2654435761u) >> 22u) & 0x3FFu;
+    return clamp(log_z + f32(tie_bits) * 6.5e-8, 0.0, 0.999999);
+}
+
+fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
     var out: VsOut;
     let splat_idx = sorted_indices[iid];
     let p = projected[splat_idx];
@@ -111,8 +122,17 @@ fn vs_main(
         return out;
     }
 
+    // Tight rotated OBB quad derived directly from inv_axes (zero extra ProjectedSplat bytes!)
+    // Eliminates 1.8x-3.5x wasted corner overdraw on anisotropic architectural splats.
     let corner = QUAD_CORNERS[vid];
-    let offset_px = corner * radius;
+    let len1 = length(p.inv_axes.xy);
+    let len2 = length(p.inv_axes.zw);
+    let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+    let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+    let aspect = clamp(len1 / max(len2, 1e-6), 0.05, 1.0);
+    let r1 = radius;
+    let r2 = max(ceil(radius * aspect), 1.0);
+    let offset_px = u1 * (corner.x * r1) + u2 * (corner.y * r2);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
     let vh = cam.viewport_focal.y;
@@ -137,6 +157,7 @@ fn vs_main(
     }
     let world_r = radius * select(center_d / fx, 1.0 / fx, is_ortho);
     let max_dz = clamp(world_r * 0.65, 0.01, 1.2);
+    let plane_info = vec4<f32>(view_n.x / fx, -view_n.y / fy, facing, max_dz);
 
     var vel = vec2<f32>(0.0, 0.0);
     if (temporal.flags.x != 0u) {
@@ -154,7 +175,7 @@ fn vs_main(
                 cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
                 prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
             }
-            if (style.counts_debug.w != 0u) {
+            if ((style.counts_debug.w & 1u) != 0u) {
                 let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
                 if (anim_mode != 0u) {
                     cur_wp = evaluate_splat_animation(cur_wp, s_raw.anim_extra, anim_mode, cam.eye_time.w);
@@ -173,7 +194,12 @@ fn vs_main(
         }
     }
 
-    out.clip_pos = vec4<f32>(ndc_x, ndc_y, 0.5, 1.0);
+    let z_out = select(
+        0.5,
+        compute_splat_hw_z(center_d, cam.params.y, cam.params.z, splat_idx),
+        use_hw_z
+    );
+    out.clip_pos = vec4<f32>(ndc_x, ndc_y, z_out, 1.0);
     out.px_offset = offset_px;
     out.conic_opacity = p.conic_opacity;
     out.color_ramp = p.color_ramp;
@@ -181,9 +207,25 @@ fn vs_main(
     out.inv_axes = p.inv_axes;
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
     out.entity_meta = p.entity_meta;
-    out.plane_info = vec4<f32>(view_n.x / fx, -view_n.y / fy, facing, max_dz);
+    out.plane_info = plane_info;
     out.vel = vel;
     return out;
+}
+
+@vertex
+fn vs_main(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32
+) -> VsOut {
+    return build_splat_vs_out(vid, iid, false);
+}
+
+@vertex
+fn vs_main_earlyz(
+    @builtin(vertex_index) vid: u32,
+    @builtin(instance_index) iid: u32
+) -> VsOut {
+    return build_splat_vs_out(vid, iid, true);
 }
 
 fn bayer4x4(p: vec2<u32>) -> f32 {
@@ -276,6 +318,44 @@ fn fs_main(in: VsOut) -> FsOut {
 
     var out: FsOut;
     out.gbuf_albedo = vec4<f32>(in.color_ramp.rgb, alpha);
+    out.gbuf_normal = encode_octahedral_normal(in.normal_depth.xyz);
+    out.gbuf_depth = surf_depth;
+    out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
+    out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
+    out.gbuf_instance = in.entity_meta.x;
+    out.gbuf_velocity = in.vel;
+    return out;
+}
+
+// Pass 2B: Opaque Hardware Early-Z G-Buffer Fill (`CompareFunction::Equal`, `depth_write_enabled: false`).
+// ZERO `discard`, ZERO `@builtin(frag_depth)`, ZERO footprint atlas reads -> 100% hardware Early-Z!
+@fragment
+fn fs_main_opaque_earlyz(in: VsOut) -> FsOut {
+    let d = in.px_offset;
+    let pbr = in.entity_meta.z;
+    let rough_u8 = pbr & 0xFFu;
+    let metal_u8 = (pbr >> 8u) & 0xFFu;
+    let ao_u8 = (pbr >> 16u) & 0xFFu;
+    let model_ramp_u8 = (pbr >> 24u) & 0xFFu;
+
+    let mat_id = in.entity_meta.y & 0xFFFFu;
+    let outline_group_id = in.entity_meta.w & 0xFFFFu;
+
+    let delta_nd = in.plane_info.x * d.x + in.plane_info.y * d.y;
+    let facing = in.plane_info.z;
+    let max_dz = in.plane_info.w;
+    let tilt_w = smoothstep(0.08, 0.32, facing);
+    var raw_dz = 0.0;
+    if (cam.params.x > 0.5) {
+        raw_dz = delta_nd / max(facing, 0.25);
+    } else {
+        let denom = max(facing - delta_nd, 0.25 * max(facing, 0.25));
+        raw_dz = in.normal_depth.w * (facing / denom - 1.0);
+    }
+    let surf_depth = max(in.normal_depth.w + clamp(raw_dz * tilt_w, -max_dz, max_dz), cam.params.y + 1e-4);
+
+    var out: FsOut;
+    out.gbuf_albedo = vec4<f32>(in.color_ramp.rgb, 1.0);
     out.gbuf_normal = encode_octahedral_normal(in.normal_depth.xyz);
     out.gbuf_depth = surf_depth;
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);

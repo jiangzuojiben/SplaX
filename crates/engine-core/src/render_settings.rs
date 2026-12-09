@@ -102,6 +102,17 @@ pub enum SortMode {
     GpuRadix,
 }
 
+/// Normal-filtering strategy applied after splat G-Buffer rasterization.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalFilterMode {
+    /// O(W×H) screen-space 5×5 joint-bilateral normal filter (same-instance, depth & crease aware).
+    #[default]
+    ScreenBilateral,
+    /// Legacy O(N) object-space additive EWA normal & tangent-plane depth accumulation.
+    ObjectEwa,
+}
+
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -2243,6 +2254,8 @@ fn default_sh_strength() -> f32 {
 pub struct RenderSettings {
     pub pixel_scale: u32,
     pub sort_mode: SortMode,
+    #[serde(default)]
+    pub normal_filter_mode: NormalFilterMode,
     pub splat_scale: f32,
     #[serde(default = "default_sh_max_degree")]
     pub sh_max_degree: u8,
@@ -2295,6 +2308,7 @@ impl Default for RenderSettings {
         Self {
             pixel_scale: 3,
             sort_mode: SortMode::GpuRadix,
+            normal_filter_mode: NormalFilterMode::ScreenBilateral,
             splat_scale: 1.0,
             sh_max_degree: default_sh_max_degree(),
             sh_strength: default_sh_strength(),

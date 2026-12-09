@@ -69,7 +69,20 @@ fn vs_main(
     }
 
     let corner = QUAD_CORNERS[vid];
-    let offset_px = corner * radius;
+    // Tight rotated OBB quad derived directly from projected `inv_axes` (zero extra buffer bytes).
+    let a1 = p.inv_axes.xy;
+    let a2 = p.inv_axes.zw;
+    let len1 = length(a1);
+    let len2 = length(a2);
+    var offset_px = corner * radius;
+    if (len1 > 1e-6 && len2 > 1e-6) {
+        let u1 = a1 / len1;
+        let u2 = a2 / len2;
+        let aspect = clamp(len1 / len2, 0.05, 1.0);
+        let r1 = radius;
+        let r2 = max(ceil(radius * aspect), 1.0);
+        offset_px = u1 * (corner.x * r1) + u2 * (corner.y * r2);
+    }
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
     let vh = cam.viewport_focal.y;

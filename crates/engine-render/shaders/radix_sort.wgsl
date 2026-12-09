@@ -9,15 +9,19 @@
 struct SortPassUniform {
     shift: u32,        // 0u, 8u, 16u, 24u across the 4 LSD passes
     max_elements: u32,
-    _pad0: u32,
+    mode: u32,         // Compaction mode: 0u = sortable (< 0xFFFFFFFEu), 1u = opaque_earlyz (== 0xFFFFFFFEu)
     _pad1: u32,
 };
 
 struct SortMeta {
-    num_elements: u32, // Compacted visible count (0..=capacity)
-    num_blocks: u32,   // ceil(num_elements / 256)
-    hist_len: u32,     // 256 * num_blocks
-    num_chunks: u32,   // ceil(hist_len / 256)
+    num_elements: u32,    // Compacted visible count (0..=capacity)
+    num_blocks: u32,      // ceil(num_elements / 256)
+    hist_len: u32,        // 256 * num_blocks
+    num_chunks: u32,      // ceil(hist_len / 256)
+    src_block_base: u32,  // Starting 256-slot block for indirect clustered compaction
+    src_block_count: u32, // Number of 256-slot blocks for indirect clustered compaction
+    dst_val_base: u32,    // Starting destination offset in vals_out (p1_opaque_count for Phase 2)
+    compact_l2: u32,      // ceil(src_block_count / 256)
 };
 
 @group(0) @binding(0) var<uniform> params: SortPassUniform;
@@ -342,11 +346,23 @@ fn cs_compact_count(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-    let total_n = params.max_elements;
+    let use_indirect = (params.mode & 2u) != 0u;
+    let opaque_only = (params.mode & 1u) != 0u;
+    let total_blocks = select((params.max_elements + 255u) / 256u, sort_meta.src_block_count, use_indirect);
     let block = wg_id.x;
+    if (block >= total_blocks) {
+        return;
+    }
+    let src_base = select(0u, sort_meta.src_block_base, use_indirect);
     let lid = lid_v.x;
-    let gid = block * 256u + lid;
-    let is_vis = select(0u, 1u, gid < total_n && keys_in[gid] != 0xFFFFFFFFu);
+    let gid = (src_base + block) * 256u + lid;
+    let in_bounds = use_indirect || (gid < params.max_elements);
+    let k = select(0xFFFFFFFFu, keys_in[gid], in_bounds);
+    let is_vis = select(
+        select(0u, 1u, k < 0xFFFFFFFEu),
+        select(0u, 1u, k == 0xFFFFFFFEu),
+        opaque_only
+    );
     wg_scan[lid] = is_vis;
     workgroupBarrier();
 
@@ -370,7 +386,8 @@ fn cs_compact_scan_l2(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-    let total_blocks = (params.max_elements + 255u) / 256u;
+    let use_indirect = (params.mode & 2u) != 0u;
+    let total_blocks = select((params.max_elements + 255u) / 256u, sort_meta.src_block_count, use_indirect);
     let l2_chunk = wg_id.x;
     let lid = lid_v.x;
     let gid = l2_chunk * 256u + lid;
@@ -415,7 +432,8 @@ fn cs_compact_add_l2(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-    let total_blocks = (params.max_elements + 255u) / 256u;
+    let use_indirect = (params.mode & 2u) != 0u;
+    let total_blocks = select((params.max_elements + 255u) / 256u, sort_meta.src_block_count, use_indirect);
     let l2_chunk = wg_id.x;
     let gid = l2_chunk * 256u + lid_v.x;
     if (gid < total_blocks) {
@@ -428,17 +446,28 @@ fn cs_compact_scatter(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid_v: vec3<u32>
 ) {
-    let total_n = params.max_elements;
+    let use_indirect = (params.mode & 2u) != 0u;
+    let opaque_only = (params.mode & 1u) != 0u;
+    let total_blocks = select((params.max_elements + 255u) / 256u, sort_meta.src_block_count, use_indirect);
     let block = wg_id.x;
+    if (block >= total_blocks) {
+        return;
+    }
+    let src_base = select(0u, sort_meta.src_block_base, use_indirect);
     let lid = lid_v.x;
-    let gid = block * 256u + lid;
+    let gid = (src_base + block) * 256u + lid;
+    let in_bounds = use_indirect || (gid < params.max_elements);
     var k = 0xFFFFFFFFu;
     var v = 0u;
-    if (gid < total_n) {
+    if (in_bounds) {
         k = keys_in[gid];
         v = vals_in[gid];
     }
-    let is_vis = select(0u, 1u, k != 0xFFFFFFFFu);
+    let is_vis = select(
+        select(0u, 1u, k < 0xFFFFFFFEu),
+        select(0u, 1u, k == 0xFFFFFFFEu),
+        opaque_only
+    );
     wg_scan[lid] = is_vis;
     workgroupBarrier();
 
@@ -469,8 +498,11 @@ fn cs_compact_scatter(
     }
 
     if (is_vis == 1u) {
-        let dst = block_sums[block] + wg_scan[lid];
-        keys_out[dst] = k;
+        let dst_base = select(0u, sort_meta.dst_val_base, use_indirect);
+        let dst = dst_base + block_sums[block] + wg_scan[lid];
+        if (!opaque_only) {
+            keys_out[dst] = k;
+        }
         vals_out[dst] = v;
     }
 }

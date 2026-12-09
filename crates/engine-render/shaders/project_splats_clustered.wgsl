@@ -1,0 +1,483 @@
+// Prepended with `common/pbr_brdf.wgsl` (provides `MaterialGpu` and constants).
+// GPU-Driven Cluster-Indirect Splat Projection + Deterministic In-Cluster Prefix LOD.
+// Dispatched via `dispatch_workgroups_indirect` over ONLY surviving clusters (`p1_clusters` / `p2_clusters`).
+// Keeps exact 8/8 WebGPU Core storage buffers by replacing `splat_instance_ids` with `vis_clusters`!
+
+struct CameraUniform {
+    view: mat4x4<f32>,
+    proj: mat4x4<f32>,
+    view_proj: mat4x4<f32>,
+    eye_time: vec4<f32>,
+    viewport_focal: vec4<f32>,
+    params: vec4<f32>,
+};
+
+struct StyleUniform {
+    splat_params: vec4<f32>,
+    sun_relight: vec4<f32>,
+    bg_ambient: vec4<f32>,
+    post_params: vec4<f32>,
+    outline_color_norm: vec4<f32>,
+    counts_debug: vec4<u32>,
+    sun_color: vec4<f32>,
+};
+
+struct SplatGpu {
+    pos_density: vec4<f32>,
+    cov0_color: vec4<f32>,
+    cov1_kind: vec4<f32>,
+    anim_extra: vec4<f32>,
+};
+
+struct GpuInstance {
+    model: mat4x4<f32>,
+    entity_id_flags: vec4<u32>,
+    tint_material: vec4<f32>,
+};
+
+struct ProjectedSplat {
+    center_depth_radius: vec4<f32>,
+    conic_opacity: vec4<f32>,
+    color_ramp: vec4<f32>,
+    normal_meta: vec4<f32>,
+    inv_axes: vec4<f32>,
+    entity_meta: vec4<u32>,
+};
+
+struct SplatClusterGpu {
+    aabb_min: vec3<f32>,
+    max_scale: f32,
+    aabb_max: vec3<f32>,
+    instance_idx: u32,
+    first_splat: u32,
+    count_opacity_flags: u32,
+    sphere_radius: f32,
+    lod_budget: f32,
+};
+
+struct DrawIndirectArgs {
+    vertex_count: u32,
+    instance_count: atomic<u32>,
+    first_vertex: u32,
+    first_instance: u32,
+};
+
+struct DualDrawIndirectArgs {
+    opaque: DrawIndirectArgs,
+    vol: DrawIndirectArgs,
+    opaque_earlyz: DrawIndirectArgs,
+    opaque_earlyz_p2: DrawIndirectArgs,
+    cluster_state: vec4<u32>, // [p1_clusters, p2_clusters, p1_opaque_count, phase]
+};
+
+@group(0) @binding(0) var<uniform> cam: CameraUniform;
+@group(0) @binding(1) var<uniform> style: StyleUniform;
+// Exact 8/8 WebGPU Core storage buffers:
+@group(0) @binding(2) var<storage, read> raw_splats: array<SplatGpu>;
+@group(0) @binding(3) var<storage, read_write> projected: array<ProjectedSplat>;
+@group(0) @binding(4) var<storage, read_write> sort_keys: array<u32>;
+@group(0) @binding(5) var<storage, read_write> sort_vals: array<u32>;
+@group(0) @binding(6) var<storage, read_write> draw_indirect: DualDrawIndirectArgs;
+@group(0) @binding(7) var<storage, read> instances: array<GpuInstance>;
+@group(0) @binding(8) var<storage, read> vis_clusters: array<SplatClusterGpu>;
+@group(0) @binding(9) var<storage, read> materials: array<MaterialGpu>;
+
+fn srgb_to_linear_scalar(s: f32) -> f32 {
+    if (s <= 0.04045) {
+        return s / 12.92;
+    }
+    return pow((s + 0.055) / 1.055, 2.4);
+}
+
+fn unpack_snorm8(byte_val: u32) -> f32 {
+    let signed_val = i32(byte_val << 24u) >> 24;
+    return clamp(f32(signed_val) / 127.0, -1.0, 1.0);
+}
+
+fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
+    let depth_bits = bitcast<u32>(max(depth, 1e-6));
+    let inv_depth_31 = min((~depth_bits) & 0x7FFFFFFFu, 0x7FFFFFFDu);
+    return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
+}
+
+@compute @workgroup_size(256)
+fn cs_project_clusters(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let phase = draw_indirect.cluster_state.w;
+    let base_cluster = select(0u, draw_indirect.cluster_state.x, phase != 0u);
+    let c_slot = base_cluster + wg_id.x;
+    let lid = lid_v.x;
+    let slot = c_slot * 256u + lid;
+
+    sort_keys[slot] = 0xFFFFFFFFu;
+    sort_vals[slot] = 0u;
+
+    let cluster = vis_clusters[c_slot];
+    let count = cluster.count_opacity_flags & 0x1FFu;
+    if (lid >= count) {
+        return;
+    }
+
+    let idx = cluster.first_splat + lid;
+    if (idx >= style.counts_debug.x) {
+        return;
+    }
+
+    // Phase 4B: Deterministic In-Cluster Van-der-Corput Prefix LOD (reverseBits on Morton index -> uniform 3D stratification!)
+    let lod_k = cluster.lod_budget;
+    var lod_scale_boost = 1.0;
+    if (lod_k < f32(count) - 0.5) {
+        let rank = reverseBits(lid) >> 24u;
+        if (f32(rank) >= lod_k) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let fade = clamp(lod_k - f32(rank), 0.0, 1.0);
+        lod_scale_boost = clamp(sqrt(f32(count) / max(lod_k, 1.0)), 1.0, 2.5) * smoothstep(0.0, 1.0, fade);
+        if (lod_scale_boost < 0.05) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+    }
+
+    let s = raw_splats[idx];
+    let inst_idx = cluster.instance_idx;
+    let inst = instances[inst_idx];
+    let inst_flags = inst.entity_id_flags.z;
+    if ((inst_flags & 1u) == 0u) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    var meta_bits = bitcast<u32>(s.cov1_kind.w);
+    var mat_id = inst.entity_id_flags.w;
+    if ((inst_flags & 16u) != 0u) {
+        let local_slot = ((meta_bits >> 19u) & 0x1Fu) | (((meta_bits >> 26u) & 0x3Fu) << 5u);
+        mat_id = mat_id + local_slot;
+    }
+    let mat_len = arrayLength(&materials);
+    if (mat_id >= mat_len) {
+        mat_id = 0u;
+    }
+    let mat = materials[mat_id];
+    let mat_flags = (mat.packed_ext.x >> 30u) & 0x3u;
+    let mat_ext_flags = (mat.packed_ext.z >> 16u) & 0xFFFFu;
+    let override_meta = (mat_ext_flags & 1u) != 0u;
+    let pixel_override = mat_flags & 1u;
+    let mat_tint_override = (mat_flags & 2u) != 0u;
+    let shading_model = unpack_material_shading_model(mat) & 0xFu;
+
+    let has_vol_kind_bit = (meta_bits & SPLAT_KIND_VOLUMETRIC_MEDIA_BIT) != 0u;
+    let is_vol_media = has_vol_kind_bit
+        || ((inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0u)
+        || (shading_model == SHADING_VOLUMETRIC_MEDIA);
+
+    var opacity = s.pos_density.w;
+    if (is_vol_media) {
+        let mat_dens = select(1.0, max(mat.base_color_opacity.w, 0.0), shading_model == SHADING_VOLUMETRIC_MEDIA);
+        opacity = clamp(opacity * mat_dens, 0.0, 64.0);
+        if ((inst_flags & 8u) != 0u) {
+            opacity = clamp(opacity * inst.tint_material.w, 0.0, 64.0);
+        }
+    } else if ((inst_flags & 8u) != 0u) {
+        opacity = clamp(opacity * inst.tint_material.w, 0.0, 1.0);
+    } else if (override_meta) {
+        opacity = clamp(mat.base_color_opacity.w, 0.0, 1.0);
+    }
+    if (!(opacity > 0.001)) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let normal_anim_bits = bitcast<u32>(s.anim_extra.w);
+    let anim_mode = (normal_anim_bits >> 24u) & 0xFFu;
+    var normal = vec3<f32>(0.0, 1.0, 0.0);
+    if (!is_vol_media) {
+        let nx = unpack_snorm8(normal_anim_bits & 0xFFu);
+        let ny = unpack_snorm8((normal_anim_bits >> 8u) & 0xFFu);
+        let nz = unpack_snorm8((normal_anim_bits >> 16u) & 0xFFu);
+        normal = vec3<f32>(nx, ny, nz);
+        if (dot(normal, normal) < 1e-4) {
+            normal = vec3<f32>(0.0, 1.0, 0.0);
+        } else {
+            normal = normalize(normal);
+        }
+    }
+
+    let is_world_live = (inst_flags & 2u) != 0u;
+    var world_pos = s.pos_density.xyz;
+    let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+    if (!is_world_live) {
+        world_pos = (inst.model * vec4<f32>(world_pos, 1.0)).xyz;
+        if (!is_vol_media) {
+            let cof0 = cross(a_mat[1], a_mat[2]);
+            let cof1 = cross(a_mat[2], a_mat[0]);
+            let cof2 = cross(a_mat[0], a_mat[1]);
+            let det_a = dot(a_mat[0], cof0);
+            var wn: vec3<f32>;
+            if (abs(det_a) > 1e-12) {
+                wn = (mat3x3<f32>(cof0, cof1, cof2) * normal) / det_a;
+            } else {
+                wn = a_mat * normal;
+            }
+            if (dot(wn, wn) > 1e-12) {
+                normal = normalize(wn);
+            } else {
+                normal = vec3<f32>(0.0, 1.0, 0.0);
+            }
+        }
+    }
+
+    if ((style.counts_debug.w & 1u) != 0u) {
+        world_pos = evaluate_splat_animation(world_pos, s.anim_extra, anim_mode, cam.eye_time.w);
+    }
+
+    let view_pos = cam.view * vec4<f32>(world_pos, 1.0);
+    let depth = -view_pos.z;
+    let near = cam.params.y;
+    let far = cam.params.z;
+    if (!(depth > near && depth < far)) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let clip = cam.proj * view_pos;
+    if (abs(clip.w) < 1e-6) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let ndc = clip.xyz / clip.w;
+    let ndc_lim = select(1.35, 1.85, is_vol_media);
+    if (ndc.x < -ndc_lim || ndc.x > ndc_lim || ndc.y < -ndc_lim || ndc.y > ndc_lim || ndc.z < 0.0 || ndc.z > 1.0) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let vw = cam.viewport_focal.x;
+    let vh = cam.viewport_focal.y;
+    let fx = cam.viewport_focal.z;
+    let fy = cam.viewport_focal.w;
+    let is_ortho = cam.params.x > 0.5;
+    let pixel_snap = cam.params.w > 0.5;
+
+    var scale_mult = style.splat_params.x * lod_scale_boost;
+    if ((style.counts_debug.w & 1u) != 0u && anim_mode == 5u) {
+        scale_mult *= evaluate_splat_scale_pulse(s.anim_extra, anim_mode, cam.eye_time.w);
+    }
+    let s2 = scale_mult * scale_mult;
+
+    var sigma = mat3x3<f32>(
+        vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
+        vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
+        vec3<f32>(s.cov0_color.z, s.cov1_kind.y,  s.cov1_kind.z)
+    );
+    if (!is_world_live) {
+        sigma = a_mat * sigma * transpose(a_mat);
+    }
+    sigma = sigma * s2;
+
+    let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let cov_view = w_rot * sigma * transpose(w_rot);
+
+    var j0: vec3<f32>;
+    var j1: vec3<f32>;
+    if (is_ortho) {
+        j0 = vec3<f32>(fx, 0.0, 0.0);
+        j1 = vec3<f32>(0.0, -fy, 0.0);
+    } else {
+        let inv_z = 1.0 / depth;
+        let lim_x = 1.3 * (0.5 * vw / max(fx, 1e-4));
+        let lim_y = 1.3 * (0.5 * vh / max(fy, 1e-4));
+        let tx = clamp(view_pos.x * inv_z, -lim_x, lim_x);
+        let ty = clamp(view_pos.y * inv_z, -lim_y, lim_y);
+        j0 = vec3<f32>(fx * inv_z, 0.0, fx * tx * inv_z);
+        j1 = vec3<f32>(0.0, -fy * inv_z, -fy * ty * inv_z);
+    }
+
+    let a0 = dot(j0, cov_view * j0);
+    let b = dot(j0, cov_view * j1);
+    let c0 = dot(j1, cov_view * j1);
+    let det_raw = max(a0 * c0 - b * b, 0.0);
+    let a = a0 + 0.3;
+    let c = c0 + 0.3;
+    let det = a * c - b * b;
+    if (det <= 1e-6) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+    let raw_opacity = opacity;
+    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    if (!is_vol_media && !bayer_alpha) {
+        let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
+        opacity = opacity * mip_comp;
+        if (opacity < 0.14) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+    }
+
+    let inv_det = 1.0 / det;
+    let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
+
+    let mid = 0.5 * (a + c);
+    let disc = sqrt(max(0.0, mid * mid - det));
+    let lambda1 = max(1e-4, mid + disc);
+    let lambda2 = max(1e-4, mid - disc);
+
+    var eff_footprint = (meta_bits >> 16u) & 7u;
+    if (override_meta) {
+        eff_footprint = (mat.packed_ext.y >> 16u) & 7u;
+    }
+    let override_fp = u32(style.splat_params.y);
+    if (override_fp > 0u && pixel_override == 0u) {
+        eff_footprint = (override_fp - 1u) & 7u;
+    }
+
+    var radius_px = 1.0;
+    if (is_vol_media) {
+        radius_px = clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0);
+    } else if (eff_footprint > 0u) {
+        radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
+    } else {
+        let alpha_min = select(0.135, 0.030, bayer_alpha);
+        let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
+        radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
+    }
+
+    let eig_theta = 0.5 * atan2(2.0 * b, a - c);
+    let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
+    let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
+
+    let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
+    let inv_s2 = 1.0 / max(1.85 * sqrt(lambda2), 0.5);
+    let inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
+
+    var center_px = vec2<f32>(
+        (ndc.x * 0.5 + 0.5) * vw,
+        (0.5 - ndc.y * 0.5) * vh
+    );
+    if (pixel_snap) {
+        center_px = floor(center_px) + vec2<f32>(0.5, 0.5);
+    }
+
+    if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
+        center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+
+    let col_bits = bitcast<u32>(s.cov0_color.w);
+    var r = srgb_to_linear_scalar(f32(col_bits & 0xFFu) / 255.0);
+    var g = srgb_to_linear_scalar(f32((col_bits >> 8u) & 0xFFu) / 255.0);
+    var b_col = srgb_to_linear_scalar(f32((col_bits >> 16u) & 0xFFu) / 255.0);
+    var ramp_u = (col_bits >> 24u) & 0xFu;
+
+    var outline_group_u = meta_bits & 0xFFFFu;
+    var footprint_u = (meta_bits >> 16u) & 7u;
+    let seed_row = (meta_bits >> 24u) & 3u;
+
+    if (override_meta) {
+        outline_group_u = mat.packed_ext.z & 0xFFFFu;
+        footprint_u = (mat.packed_ext.y >> 16u) & 7u;
+        let ov_ramp = (mat.packed_ext.y >> 20u) & 0xFu;
+        if (ov_ramp > 0u || (inst_flags & 8u) == 0u) {
+            ramp_u = ov_ramp;
+        }
+    }
+    if ((inst_flags & 4u) != 0u) {
+        r = inst.tint_material.x;
+        g = inst.tint_material.y;
+        b_col = inst.tint_material.z;
+    } else if (mat_tint_override) {
+        r = mat.base_color_opacity.x;
+        g = mat.base_color_opacity.y;
+        b_col = mat.base_color_opacity.z;
+    }
+
+    if (is_vol_media) {
+        let m00 = cov_view[0].x + 1e-5;
+        let m01 = cov_view[0].y;
+        let m02 = cov_view[0].z;
+        let m11 = cov_view[1].y + 1e-5;
+        let m12 = cov_view[1].z;
+        let m22 = cov_view[2].z + 1e-5;
+        let c00 = m11 * m22 - m12 * m12;
+        let c01 = m02 * m12 - m01 * m22;
+        let c02 = m01 * m12 - m02 * m11;
+        let c11 = m00 * m22 - m02 * m02;
+        let c12 = m01 * m02 - m00 * m12;
+        let c22 = m00 * m11 - m01 * m01;
+        let det3 = m00 * c00 + m01 * c01 + m02 * c02;
+        let inv_det3 = 1.0 / max(det3, 1e-10);
+        let p00 = c00 * inv_det3;
+        let p01 = c01 * inv_det3;
+        let p02 = c02 * inv_det3;
+        let p11 = c11 * inv_det3;
+        let p12 = c12 * inv_det3;
+        let p22 = c22 * inv_det3;
+
+        var temp_norm = 0.0;
+        var phase_g_u8 = 128u;
+        var absorb_u8 = 0u;
+        if (has_vol_kind_bit) {
+            temp_norm = f32(normal_anim_bits & 0xFFu) / 255.0;
+            phase_g_u8 = (normal_anim_bits >> 8u) & 0xFFu;
+            absorb_u8 = (normal_anim_bits >> 16u) & 0xFFu;
+        }
+        let packed_vol_meta = absorb_u8 | (phase_g_u8 << 8u) | (seed_row << 16u) | ((idx & 0x3FFFu) << 18u);
+        let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
+        let outline_flags = ((outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | PROJ_FLAG_VOLUMETRIC_MEDIA);
+
+        projected[idx] = ProjectedSplat(
+            vec4<f32>(center_px.x, center_px.y, depth, radius_px),
+            vec4<f32>(p00, p01, p02, opacity),
+            vec4<f32>(r, g, b_col, temp_norm),
+            vec4<f32>(world_pos.x, world_pos.y, world_pos.z, bitcast<f32>(packed_vol_meta)),
+            vec4<f32>(p11, p12, p22, f32(idx)),
+            vec4<u32>(inst_idx + 1u, mat_id, 0u, outline_flags)
+        );
+
+        sort_keys[slot] = encode_back_to_front_depth_key(depth, true);
+        sort_vals[slot] = idx;
+        atomicAdd(&draw_indirect.vol.instance_count, 1u);
+        return;
+    }
+
+    let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (seed_row << 24u);
+
+    let rough_u8 = u32(round(clamp(mat.pbr_params.y, 0.04, 1.0) * 255.0)) & 0xFFu;
+    let metal_u8 = u32(round(clamp(mat.pbr_params.x, 0.0, 1.0) * 255.0)) & 0xFFu;
+    let ao_u8 = u32(round(clamp(mat.pbr_params.w, 0.0, 1.0) * 255.0)) & 0xFFu;
+    let palette_mode = unpack_material_palette_mode(mat) & 0x3u;
+    let model_ramp_u8 = shading_model | ((ramp_u & 0xFu) << 4u);
+    let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
+    let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
+    let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
+    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag;
+
+    projected[idx] = ProjectedSplat(
+        vec4<f32>(center_px.x, center_px.y, depth, radius_px),
+        vec4<f32>(conic.x, conic.y, conic.z, opacity),
+        vec4<f32>(r, g, b_col, f32(ramp_u)),
+        vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
+        inv_axes,
+        vec4<u32>(inst_idx + 1u, mat_id, pbr_packed, outline_flags)
+    );
+
+    let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;
+    let is_opaque_earlyz = earlyz_enabled && (bayer_alpha || raw_opacity >= 0.90);
+    if (is_opaque_earlyz) {
+        sort_keys[slot] = 0xFFFFFFFEu;
+        sort_vals[slot] = idx;
+        atomicAdd(&draw_indirect.opaque_earlyz.instance_count, 1u);
+        if (phase != 0u) {
+            atomicAdd(&draw_indirect.opaque_earlyz_p2.instance_count, 1u);
+        }
+    } else {
+        sort_keys[slot] = encode_back_to_front_depth_key(depth, false);
+        sort_vals[slot] = idx;
+        atomicAdd(&draw_indirect.opaque.instance_count, 1u);
+    }
+}

@@ -1,4 +1,5 @@
 pub mod bloom_kernel;
+pub mod cluster_cull;
 pub mod custom_graph;
 pub mod dynamic_textures;
 pub mod gpu_profiler;
