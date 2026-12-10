@@ -6,6 +6,9 @@ use engine_ecs::world::GameWorld;
 use engine_splat::sdf::{
     CsgOp, eval_shape_with_modifiers, smooth_intersect, smooth_min, smooth_sub, world_to_local,
 };
+use engine_splat::proc_generators::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
+};
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{WorldBuffer, unpack_kind_footprint, unpack_normal_anim};
 use engine_terrain::TerrainComp;
@@ -483,7 +486,11 @@ pub fn raycast_world_with_assets(
             continue;
         };
         let is_splat_cloud = world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
-            || world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
+            || world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+            || world.ecs.get::<&VegetationComp>(e).is_ok()
+            || world.ecs.get::<&GeoFormComp>(e).is_ok()
+            || world.ecs.get::<&ArchBuildComp>(e).is_ok()
+            || world.ecs.get::<&CableAndClothComp>(e).is_ok();
         if !is_splat_cloud {
             continue;
         }

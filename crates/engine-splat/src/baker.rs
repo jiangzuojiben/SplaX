@@ -1,13 +1,22 @@
+use crate::interval::CompiledCsgScene;
 use crate::scene_script::{ParticleVolume, SceneScript, SolidNode};
-use crate::sdf::{
-    CsgOp, SdfShape, bounds_with_modifiers, eval_shape_with_modifiers, smooth_intersect,
-    smooth_min, smooth_sub, world_to_local,
-};
+use crate::sdf::{CsgOp, SdfShape, bounds_with_modifiers};
 use crate::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis, tangent_basis,
 };
 use glam::Vec3;
 use std::collections::HashMap;
+
+/// Telemetry reported by `bake_scene_script_with_stats` for brick-pruning diagnostics.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BakeBrickStats {
+    pub macro_bricks_total: usize,
+    pub macro_bricks_culled: usize,
+    pub fine_bricks_total: usize,
+    pub fine_bricks_culled: usize,
+    pub active_fine_bricks: usize,
+    pub avg_nodes_per_active_brick: f32,
+}
 
 #[derive(Clone, Copy)]
 struct SurfaceSample {
@@ -115,106 +124,6 @@ impl FastRng {
     }
 }
 
-#[derive(Clone, Copy)]
-struct EvalHit {
-    dist: f32,
-    node_idx: usize,
-    blend_color: Vec3,
-}
-
-fn eval_solid(node: &SolidNode, p: Vec3) -> f32 {
-    let (local, min_scale) = world_to_local(p, Vec3::from(node.pos), node.rot_deg, node.scale);
-    eval_shape_with_modifiers(&node.shape, &node.modifiers, local) * min_scale
-}
-
-fn eval_scene(solids: &[SolidNode], p: Vec3) -> EvalHit {
-    let mut dist = f32::INFINITY;
-    let mut node_idx = 0usize;
-    let mut blend_color = Vec3::ONE;
-
-    for (i, node) in solids.iter().enumerate() {
-        let d = eval_solid(node, p);
-        let c = Vec3::new(
-            node.color[0] as f32 / 255.0,
-            node.color[1] as f32 / 255.0,
-            node.color[2] as f32 / 255.0,
-        );
-        if i == 0 {
-            dist = d;
-            node_idx = 0;
-            blend_color = c;
-            continue;
-        }
-        match node.op {
-            CsgOp::Union => {
-                if d < dist {
-                    dist = d;
-                    node_idx = i;
-                    blend_color = c;
-                }
-            }
-            CsgOp::Subtract => {
-                let neg = -d;
-                if neg > dist {
-                    dist = neg;
-                    // Keep carved surface tint from cutter if closer
-                    if neg.abs() < 0.05 {
-                        node_idx = i;
-                        blend_color = c;
-                    }
-                }
-            }
-            CsgOp::Intersect => {
-                if d > dist {
-                    dist = d;
-                    node_idx = i;
-                    blend_color = c;
-                }
-            }
-            CsgOp::SmoothUnion { k } => {
-                let (sd, t) = smooth_min(dist, d, k);
-                dist = sd;
-                blend_color = blend_color.lerp(c, t);
-                if t > 0.5 {
-                    node_idx = i;
-                }
-            }
-            CsgOp::SmoothSubtract { k } => {
-                let sd = smooth_sub(dist, d, k);
-                if (sd - dist).abs() > 1e-4 {
-                    dist = sd;
-                }
-            }
-            CsgOp::SmoothIntersect { k } => {
-                let (sd, t) = smooth_intersect(dist, d, k);
-                dist = sd;
-                blend_color = blend_color.lerp(c, t);
-                if t > 0.5 {
-                    node_idx = i;
-                }
-            }
-        }
-    }
-
-    EvalHit {
-        dist,
-        node_idx,
-        blend_color,
-    }
-}
-
-fn estimate_gradient(solids: &[SolidNode], p: Vec3, eps: f32) -> Vec3 {
-    let inv_2e = 0.5 / eps.max(1e-5);
-    let dx = (eval_scene(solids, p + Vec3::X * eps).dist - eval_scene(solids, p - Vec3::X * eps).dist) * inv_2e;
-    let dy = (eval_scene(solids, p + Vec3::Y * eps).dist - eval_scene(solids, p - Vec3::Y * eps).dist) * inv_2e;
-    let dz = (eval_scene(solids, p + Vec3::Z * eps).dist - eval_scene(solids, p - Vec3::Z * eps).dist) * inv_2e;
-    Vec3::new(dx, dy, dz)
-}
-
-fn estimate_normal(solids: &[SolidNode], p: Vec3, eps: f32) -> Vec3 {
-    estimate_gradient(solids, p, eps).normalize_or_zero()
-}
-
 fn scene_aabb(solids: &[SolidNode], pad: f32) -> (Vec3, Vec3) {
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
@@ -238,11 +147,24 @@ fn scene_aabb(solids: &[SolidNode], pad: f32) -> (Vec3, Vec3) {
 
 /// Bake a declarative `SceneScript` (SDF CSG solids + particle emitters) into a 64B-per-splat `WorldBuffer`.
 pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> WorldBuffer {
+    bake_scene_script_with_stats(script, res_override).0
+}
+
+/// Bake a declarative `SceneScript` using two-level (`32^3 -> 8^3`) interval-arithmetic brick culling,
+/// per-brick CSG expression tape pruning, and deterministic multi-threaded brick sampling.
+pub fn bake_scene_script_with_stats(
+    script: &SceneScript,
+    res_override: Option<f32>,
+) -> (WorldBuffer, BakeBrickStats) {
     let res = res_override.unwrap_or(script.default_res).clamp(0.035, 0.45);
     let mut splats = Vec::with_capacity(16_384);
     let mut rng = FastRng::new(0x1337_CAFE);
+    let mut stats = BakeBrickStats::default();
 
     if !script.solids.is_empty() {
+        let compiled = CompiledCsgScene::compile(&script.solids);
+        let full_tape: Vec<usize> = (0..compiled.solids.len()).collect();
+
         let (bmin, bmax) = scene_aabb(&script.solids, res * 2.0);
         let nx = (((bmax.x - bmin.x) / res).ceil() as usize).clamp(1, 220);
         let ny = (((bmax.y - bmin.y) / res).ceil() as usize).clamp(1, 220);
@@ -250,61 +172,255 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
 
         let shell_band = res * 0.85;
         let grad_eps = (res * 0.25).max(1e-3);
-        let mut raw_samples: Vec<SurfaceSample> = Vec::with_capacity(16_384);
-        let mut order_idx: u32 = 0;
+        let newton_pad = Vec3::splat(res * 3.0 + grad_eps);
 
-        for iz in 0..=nz {
-            let wz = bmin.z + iz as f32 * res;
-            for iy in 0..=ny {
-                let wy = bmin.y + iy as f32 * res;
-                for ix in 0..=nx {
-                    let wx = bmin.x + ix as f32 * res;
-                    let p0 = Vec3::new(wx, wy, wz);
-                    let hit0 = eval_scene(&script.solids, p0);
-                    if hit0.dist.abs() > shell_band {
+        const MACRO_STEP: usize = 32;
+        const BRICK_STEP: usize = 8;
+
+        struct ActiveBrick {
+            ix0: usize,
+            ix1: usize,
+            iy0: usize,
+            iy1: usize,
+            iz0: usize,
+            iz1: usize,
+            tape: Vec<usize>,
+        }
+
+        let mut active_bricks: Vec<ActiveBrick> = Vec::new();
+        let mut macro_tape: Vec<usize> = Vec::with_capacity(compiled.solids.len());
+        let mut cell_scratch: Vec<usize> = Vec::with_capacity(compiled.solids.len());
+        let mut sum_active_nodes = 0usize;
+
+        // Level 0 (32^3 macro bricks) -> Level 1 (8^3 fine bricks) conservative interval pruning
+        let mut mz = 0usize;
+        while mz <= nz {
+            let mz1 = (mz + MACRO_STEP - 1).min(nz);
+            let mut my = 0usize;
+            while my <= ny {
+                let my1 = (my + MACRO_STEP - 1).min(ny);
+                let mut mx = 0usize;
+                while mx <= nx {
+                    let mx1 = (mx + MACRO_STEP - 1).min(nx);
+                    stats.macro_bricks_total += 1;
+
+                    let macro_min = bmin + Vec3::new(mx as f32, my as f32, mz as f32) * res;
+                    let macro_max = bmin + Vec3::new(mx1 as f32, my1 as f32, mz1 as f32) * res;
+                    // Reject macro brick cleanly using un-padded voxel AABB
+                    let macro_cell_iv = compiled.prune_tape_for_box(
+                        macro_min,
+                        macro_max,
+                        &full_tape,
+                        &mut cell_scratch,
+                    );
+                    if macro_cell_iv.lo > shell_band || macro_cell_iv.hi < -shell_band {
+                        stats.macro_bricks_culled += 1;
+                        mx += MACRO_STEP;
                         continue;
                     }
 
-                    // Project voxel sample directly onto the SDF zero isosurface via 3 gradient-compensated Newton steps
-                    let mut p = p0;
-                    let mut hit = hit0;
-                    let mut last_grad_len = 1.0f32;
-                    for _ in 0..3 {
-                        let g = estimate_gradient(&script.solids, p, grad_eps);
-                        let g_len = g.length();
-                        if !g_len.is_finite() || g_len < 1e-4 {
-                            break;
+                    // Build Newton-padded macro tape so child bricks can prune safely from it
+                    let _ = compiled.prune_tape_for_box(
+                        macro_min - newton_pad,
+                        macro_max + newton_pad,
+                        &full_tape,
+                        &mut macro_tape,
+                    );
+
+                    // Subdivide surviving macro brick into 8^3 fine sampling bricks
+                    let mut bz = mz;
+                    while bz <= mz1 {
+                        let bz1 = (bz + BRICK_STEP - 1).min(mz1);
+                        let mut by = my;
+                        while by <= my1 {
+                            let by1 = (by + BRICK_STEP - 1).min(my1);
+                            let mut bx = mx;
+                            while bx <= mx1 {
+                                let bx1 = (bx + BRICK_STEP - 1).min(mx1);
+                                stats.fine_bricks_total += 1;
+
+                                let fmin = bmin + Vec3::new(bx as f32, by as f32, bz as f32) * res;
+                                let fmax =
+                                    bmin + Vec3::new(bx1 as f32, by1 as f32, bz1 as f32) * res;
+                                let fine_iv = compiled.prune_tape_for_box(
+                                    fmin,
+                                    fmax,
+                                    &macro_tape,
+                                    &mut cell_scratch,
+                                );
+                                if fine_iv.lo > shell_band || fine_iv.hi < -shell_band {
+                                    stats.fine_bricks_culled += 1;
+                                    bx += BRICK_STEP;
+                                    continue;
+                                }
+
+                                let mut brick_tape = Vec::with_capacity(macro_tape.len().min(8));
+                                let _ = compiled.prune_tape_for_box(
+                                    fmin - newton_pad,
+                                    fmax + newton_pad,
+                                    &macro_tape,
+                                    &mut brick_tape,
+                                );
+                                if !brick_tape.is_empty() {
+                                    sum_active_nodes += brick_tape.len();
+                                    active_bricks.push(ActiveBrick {
+                                        ix0: bx,
+                                        ix1: bx1,
+                                        iy0: by,
+                                        iy1: by1,
+                                        iz0: bz,
+                                        iz1: bz1,
+                                        tape: brick_tape,
+                                    });
+                                }
+                                bx += BRICK_STEP;
+                            }
+                            by += BRICK_STEP;
                         }
-                        last_grad_len = g_len.max(0.15);
-                        let n = g / g_len;
-                        let d_geom = hit.dist / last_grad_len;
-                        let step = d_geom.clamp(-res * 0.9, res * 0.9);
-                        p -= n * step;
-                        hit = eval_scene(&script.solids, p);
-                        if (hit.dist / last_grad_len).abs() < res * 0.05 {
-                            break;
-                        }
+                        bz += BRICK_STEP;
                     }
-
-                    let final_geom_dist = hit.dist / last_grad_len.max(0.15);
-                    if !final_geom_dist.is_finite() || final_geom_dist.abs() > res * 0.45 {
-                        continue;
-                    }
-
-                    let n = estimate_normal(&script.solids, p, grad_eps);
-                    let normal = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
-                    let init_abs_dist = (hit0.dist / last_grad_len.max(0.15)).abs();
-
-                    raw_samples.push(SurfaceSample {
-                        pos: p,
-                        normal,
-                        blend_color: hit.blend_color,
-                        node_idx: hit.node_idx,
-                        init_abs_dist,
-                        order_idx,
-                    });
-                    order_idx = order_idx.wrapping_add(1);
+                    mx += MACRO_STEP;
                 }
+                my += MACRO_STEP;
+            }
+            mz += MACRO_STEP;
+        }
+
+        stats.active_fine_bricks = active_bricks.len();
+        stats.avg_nodes_per_active_brick = if active_bricks.is_empty() {
+            0.0
+        } else {
+            sum_active_nodes as f32 / active_bricks.len() as f32
+        };
+
+        let stride_x = nx + 1;
+        let stride_xy = stride_x * (ny + 1);
+        let sample_brick = |brick: &ActiveBrick, out: &mut Vec<SurfaceSample>| {
+            let tape = &brick.tape;
+            for iz in brick.iz0..=brick.iz1 {
+                let wz = bmin.z + iz as f32 * res;
+                let z_off = iz * stride_xy;
+                for iy in brick.iy0..=brick.iy1 {
+                    let wy = bmin.y + iy as f32 * res;
+                    let yz_off = z_off + iy * stride_x;
+                    for ix in brick.ix0..=brick.ix1 {
+                        let wx = bmin.x + ix as f32 * res;
+                        let p0 = Vec3::new(wx, wy, wz);
+                        let hit0 = compiled.eval_tape(tape, p0);
+                        if hit0.dist.abs() > shell_band {
+                            continue;
+                        }
+
+                        // Project voxel sample directly onto the SDF zero isosurface via 3 Newton steps
+                        let mut p = p0;
+                        let mut hit = hit0;
+                        let mut last_grad_len = 1.0f32;
+                        for _ in 0..3 {
+                            let g = compiled.estimate_gradient_tape(tape, p, grad_eps);
+                            let g_len = g.length();
+                            if !g_len.is_finite() || g_len < 1e-4 {
+                                break;
+                            }
+                            last_grad_len = g_len.max(0.15);
+                            let n = g / g_len;
+                            let d_geom = hit.dist / last_grad_len;
+                            let step = d_geom.clamp(-res * 0.9, res * 0.9);
+                            p -= n * step;
+                            hit = compiled.eval_tape(tape, p);
+                            if (hit.dist / last_grad_len).abs() < res * 0.05 {
+                                break;
+                            }
+                        }
+
+                        let final_geom_dist = hit.dist / last_grad_len.max(0.15);
+                        if !final_geom_dist.is_finite() || final_geom_dist.abs() > res * 0.45 {
+                            continue;
+                        }
+
+                        let n = compiled.estimate_normal_tape(tape, p, grad_eps);
+                        let normal = if n.length_squared() > 1e-4 { n } else { Vec3::Y };
+                        let init_abs_dist = (hit0.dist / last_grad_len.max(0.15)).abs();
+                        let base_order = (yz_off + ix) as u32;
+
+                        out.push(SurfaceSample {
+                            pos: p,
+                            normal,
+                            blend_color: hit.blend_color,
+                            node_idx: hit.node_idx,
+                            init_abs_dist,
+                            order_idx: base_order.saturating_mul(2),
+                        });
+
+                        // Adaptive crease candidate: probe normal divergence along tangent basis
+                        // and emit a sharp-edge ridge candidate BEFORE spatial deduplication!
+                        let (bt1, bt2) = tangent_basis(normal);
+                        let probe = (res * 0.48).max(grad_eps * 1.25);
+                        let nt1 = compiled.estimate_normal_tape(tape, p + bt1 * probe, grad_eps);
+                        let nt2 = compiled.estimate_normal_tape(tape, p + bt2 * probe, grad_eps);
+                        let d1 = if nt1.length_squared() > 1e-4 { normal.dot(nt1).clamp(-1.0, 1.0) } else { 1.0 };
+                        let d2 = if nt2.length_squared() > 1e-4 { normal.dot(nt2).clamp(-1.0, 1.0) } else { 1.0 };
+                        if 1.0 - d1.min(d2) > 0.35 {
+                            let ridge_dir = if d1 < d2 { bt1 } else { bt2 };
+                            let mut p_sub = p + ridge_dir * (res * 0.42);
+                            let h_sub = compiled.eval_tape(tape, p_sub);
+                            let d_sub = h_sub.dist / last_grad_len.max(0.15);
+                            if d_sub.is_finite() && d_sub.abs() < res * 0.6 {
+                                p_sub -= normal * d_sub;
+                                let n_sub = compiled.estimate_normal_tape(tape, p_sub, grad_eps);
+                                let n_sub = if n_sub.length_squared() > 1e-4 { n_sub } else { normal };
+                                out.push(SurfaceSample {
+                                    pos: p_sub,
+                                    normal: n_sub,
+                                    blend_color: h_sub.blend_color,
+                                    node_idx: h_sub.node_idx,
+                                    init_abs_dist: init_abs_dist + res * 0.25,
+                                    order_idx: base_order.saturating_mul(2).saturating_add(1),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        };
+
+        // Deterministic parallel brick sampling on native multi-core CPUs (sequential on wasm32 or tiny scenes)
+        let mut raw_samples: Vec<SurfaceSample> = Vec::with_capacity(16_384);
+        #[cfg(not(target_arch = "wasm32"))]
+        let worker_count = if active_bricks.len() >= 16 {
+            std::thread::available_parallelism()
+                .map(|n| n.get().clamp(1, 8))
+                .unwrap_or(1)
+        } else {
+            1
+        };
+        #[cfg(target_arch = "wasm32")]
+        let worker_count = 1usize;
+
+        if worker_count <= 1 {
+            for brick in &active_bricks {
+                sample_brick(brick, &mut raw_samples);
+            }
+        } else {
+            let chunk_len = active_bricks.len().div_ceil(worker_count);
+            let mut per_worker: Vec<Vec<SurfaceSample>> =
+                (0..worker_count).map(|_| Vec::new()).collect();
+            std::thread::scope(|s| {
+                for (w_idx, out_buf) in per_worker.iter_mut().enumerate() {
+                    let start = w_idx * chunk_len;
+                    if start >= active_bricks.len() {
+                        continue;
+                    }
+                    let end = (start + chunk_len).min(active_bricks.len());
+                    let slice = &active_bricks[start..end];
+                    s.spawn(move || {
+                        for brick in slice {
+                            sample_brick(brick, out_buf);
+                        }
+                    });
+                }
+            });
+            for mut buf in per_worker {
+                raw_samples.append(&mut buf);
             }
         }
 
@@ -312,6 +428,7 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
         // `normal_dot > 0.55` preserves 60° HexPrism edges, 90° corners, and thin two-sided walls).
         let deduped = deduplicate_surface_samples(raw_samples, res * 0.55, 0.55);
         splats.reserve(deduped.len());
+        let mut jitter_tape: Vec<usize> = Vec::with_capacity(compiled.solids.len().min(8));
 
         for sample in deduped {
             let mut p = sample.pos;
@@ -320,14 +437,20 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
             let (mut t1, mut t2) = tangent_basis(normal);
 
             // Tangential organic jitter to eliminate moire grids
+            let jpad = Vec3::splat(res * 1.5 + grad_eps);
+            let _ = compiled.prune_tape_for_box(p - jpad, p + jpad, &full_tape, &mut jitter_tape);
+            let use_tape = if jitter_tape.is_empty() {
+                &full_tape[..]
+            } else {
+                &jitter_tape[..]
+            };
             if node.jitter > 0.0 {
                 let j1 = rng.range(-0.5, 0.5) * res * node.jitter;
                 let j2 = rng.range(-0.5, 0.5) * res * node.jitter;
                 p += t1 * j1 + t2 * j2;
-                // Re-snap gently to surface and refresh analytical surface normal + tangent frame
-                let hd = eval_scene(&script.solids, p).dist;
+                let hd = compiled.eval_tape(use_tape, p).dist;
                 p -= normal * hd;
-                let n_re = estimate_normal(&script.solids, p, grad_eps);
+                let n_re = compiled.estimate_normal_tape(use_tape, p, grad_eps);
                 if n_re.length_squared() > 1e-4 {
                     normal = n_re;
                     let basis = tangent_basis(normal);
@@ -336,23 +459,61 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
                 }
             }
 
+            // Ink Studio Adaptive Curvature / Bevel / Crease SDF Baking:
+            // Probe neighbor normals along `(t1, t2)` at `probe = res * 0.48` to measure local curvature.
+            let probe = (res * 0.48).max(grad_eps * 1.25);
+            let n_t1 = compiled.estimate_normal_tape(use_tape, p + t1 * probe, grad_eps);
+            let n_t2 = compiled.estimate_normal_tape(use_tape, p + t2 * probe, grad_eps);
+            let dot1 = if n_t1.length_squared() > 1e-4 {
+                normal.dot(n_t1).clamp(-1.0, 1.0)
+            } else {
+                1.0
+            };
+            let dot2 = if n_t2.length_squared() > 1e-4 {
+                normal.dot(n_t2).clamp(-1.0, 1.0)
+            } else {
+                1.0
+            };
+            let curvature = (1.0 - dot1.min(dot2)).clamp(0.0, 1.0);
+            // Tighten disc footprint on sharp edges/bevels/creases so CSG seams & 3D text stay razor-sharp!
+            let curv_tighten = 1.0 / (1.0 + 0.45 * curvature);
+
+            // Optional `FacetedSurface` ridge darkening along inter-facet creases
+            let ridge_darken_amt = node
+                .modifiers
+                .iter()
+                .find_map(|m| match *m {
+                    crate::sdf::SdfModifier::FacetedSurface { ridge_darken, .. } => {
+                        Some(ridge_darken.clamp(0.0, 0.85))
+                    }
+                    _ => None,
+                })
+                .unwrap_or(0.0);
+            let ridge_mul = if ridge_darken_amt > 1e-4 && curvature > 0.12 {
+                (1.0 - ridge_darken_amt * ((curvature - 0.12) * 2.2).clamp(0.0, 1.0)).clamp(0.2, 1.0)
+            } else {
+                1.0
+            };
+
             // Slight organic brightness modulation for rich pixel-art texture
             let noise = if node.color_noise > 0.0 {
                 1.0 + rng.range(-node.color_noise, node.color_noise)
             } else {
                 1.0
             };
-            let col = (sample.blend_color * noise).clamp(Vec3::ZERO, Vec3::ONE);
+            let col = (sample.blend_color * noise * ridge_mul).clamp(Vec3::ZERO, Vec3::ONE);
             let rgb = [
                 (col.x * 255.0).round() as u8,
                 (col.y * 255.0).round() as u8,
                 (col.z * 255.0).round() as u8,
             ];
 
-            // Tangent-aligned flattened surfel covariance
-            let sigma_t = res * node.splat_scale * rng.range(0.92, 1.08);
-            let sigma_n = (sigma_t * node.anisotropy.clamp(0.12, 1.0)).max(res * 0.12);
-            let cov = covariance_from_basis(t1, t2, normal, sigma_t, sigma_t, sigma_n);
+            // Tangent-aligned flattened surfel covariance (anisotropically tightened along sharp curvature axis!)
+            let base_sigma = res * node.splat_scale * rng.range(0.92, 1.08);
+            let sigma_t1 = (base_sigma / (1.0 + 0.55 * (1.0 - dot1).clamp(0.0, 1.0))).max(res * 0.25);
+            let sigma_t2 = (base_sigma / (1.0 + 0.55 * (1.0 - dot2).clamp(0.0, 1.0))).max(res * 0.25);
+            let sigma_n = (base_sigma * curv_tighten * node.anisotropy.clamp(0.12, 1.0)).max(res * 0.10);
+            let cov = covariance_from_basis(t1, t2, normal, sigma_t1, sigma_t2, sigma_n);
 
             let phase = rng.range(0.0, std::f32::consts::TAU)
                 + (p.x * 0.7 + p.z * 0.5 + p.y * 0.3);
@@ -391,7 +552,7 @@ pub fn bake_scene_script(script: &SceneScript, res_override: Option<f32>) -> Wor
     let mut world = WorldBuffer::from_splats(script.name.clone(), splats);
     world.background = script.background;
     world.default_palette = script.default_palette.clone();
-    world
+    (world, stats)
 }
 
 fn emit_particles(em: &ParticleVolume, out: &mut Vec<SplatGpu>) {
@@ -477,7 +638,12 @@ pub fn bake_spline_sweep_direct(
         let tangent = sp.tangent_vec();
         let normal = sp.normal_vec();
         let binormal = sp.binormal_vec();
-        let ring2d = sweep.profile.sample_ring_2d(sp.radius, sp.width, radial_segs);
+        let t_norm = if rings.len() > 1 {
+            ri as f32 / (rings.len() - 1) as f32
+        } else {
+            0.0
+        };
+        let ring2d = sweep.sample_ring_2d_at_t(t_norm, sp.radius, sp.width);
         let ring_n = ring2d.len().max(1);
         let approx_perim = match &sweep.profile {
             engine_curve::SweepProfile::Circle => std::f32::consts::TAU * sp.radius.max(0.02),
@@ -1235,5 +1401,215 @@ mod tests {
         }
         assert!(front_count >= 50, "front wall should stay populated (got {front_count})");
         assert!(back_count >= 50, "opposing back wall must not be culled (got {back_count})");
+    }
+
+    #[test]
+    fn bake_floating_island_brick_pruning_stats_and_determinism() {
+        let script = preset_floating_island();
+        let solid_count = script.solids.len();
+        let (w1, stats) = bake_scene_script_with_stats(&script, Some(0.10));
+        let (w2, _) = bake_scene_script_with_stats(&script, Some(0.10));
+        assert_eq!(
+            bytemuck::cast_slice::<SplatGpu, u8>(&w1.splats),
+            bytemuck::cast_slice::<SplatGpu, u8>(&w2.splats),
+            "Multi-threaded brick baking must be 100% deterministic"
+        );
+        let fine_cull_pct = if stats.fine_bricks_total > 0 {
+            100.0 * stats.fine_bricks_culled as f32 / stats.fine_bricks_total as f32
+        } else {
+            0.0
+        };
+        eprintln!(
+            "Floating Island ({solid_count} solids, res=0.10): splats={}, macro={}/{} culled, fine={}/{} culled ({fine_cull_pct:.1}%), active_bricks={}, avg_nodes/brick={:.2}",
+            w1.splats.len(),
+            stats.macro_bricks_culled,
+            stats.macro_bricks_total,
+            stats.fine_bricks_culled,
+            stats.fine_bricks_total,
+            stats.active_fine_bricks,
+            stats.avg_nodes_per_active_brick
+        );
+        assert!(
+            stats.macro_bricks_culled + stats.fine_bricks_culled > 0
+                && stats.fine_bricks_culled * 100 >= stats.fine_bricks_total * 70,
+            "Interval brick pruning must cull >=70% of fine bricks: {stats:?}"
+        );
+        assert!(
+            stats.avg_nodes_per_active_brick < solid_count as f32,
+            "Per-brick CSG tape pruning must shrink active node count: avg={:.2} vs total={solid_count}",
+            stats.avg_nodes_per_active_brick
+        );
+    }
+
+    #[test]
+    fn phase2_text_extrude_voxel_surface_faceted_and_multi_profile_loft() {
+        use crate::components::PixelMaterialComp;
+        use crate::sdf::{SdfModifier, VoxelSurfaceStyle};
+        use crate::text_sdf::TextAlign;
+        use engine_curve::{ControlPoint, ProfileStation, Spline3D, SplineSweepComp, SweepProfile};
+
+        let make_solid = |name: &str, shape: SdfShape, color: [u8; 3], modifiers: Vec<SdfModifier>| SolidNode {
+            name: name.into(),
+            shape,
+            op: CsgOp::Union,
+            pos: [0.0, 0.0, 0.0],
+            rot_deg: [0.0, 0.0, 0.0],
+            scale: [1.0, 1.0, 1.0],
+            color,
+            ramp_id: 0,
+            kind_id: 1,
+            footprint: FootprintShape::Square,
+            density: 0.99,
+            anisotropy: 0.25,
+            splat_scale: 0.95,
+            jitter: 0.0,
+            color_noise: 0.0,
+            anim_mode: AnimMode::Static,
+            anim_speed: 0.0,
+            anim_range: 0.0,
+            modifiers,
+        };
+
+        // 1. Builtin vector TextExtrude SDF baking
+        let text_script = SceneScript {
+            name: "phase2_text".into(),
+            default_res: 0.055,
+            default_palette: None,
+            background: [0.08, 0.09, 0.13],
+            solids: vec![make_solid(
+                "text",
+                SdfShape::TextExtrude {
+                    text: "SPLAX".into(),
+                    font_path: None,
+                    size: 1.0,
+                    depth: 0.25,
+                    bevel: 0.03,
+                    letter_spacing: 0.08,
+                    align: TextAlign::Center,
+                },
+                [235, 185, 72],
+                Vec::new(),
+            )],
+            emitters: Vec::new(),
+        };
+        let text_world = bake_scene_script(&text_script, Some(0.055));
+        assert!(
+            text_world.splats.len() >= 120,
+            "TextExtrude must bake rich 3D lettering splats, got {}",
+            text_world.splats.len()
+        );
+        for s in &text_world.splats {
+            let p = s.position();
+            assert!(p.x.is_finite() && p.y.is_finite() && p.z.is_finite());
+        }
+
+        // 2. VoxelSurface modifier (Cubes)
+        let vox_script = SceneScript {
+            name: "phase2_vox".into(),
+            default_res: 0.055,
+            default_palette: None,
+            background: [0.08, 0.09, 0.13],
+            solids: vec![make_solid(
+                "vox",
+                SdfShape::Sphere { radius: 0.85 },
+                [90, 190, 140],
+                vec![SdfModifier::VoxelSurface {
+                    cell_size: 0.18,
+                    bevel: 0.02,
+                    style: VoxelSurfaceStyle::Cubes,
+                }],
+            )],
+            emitters: Vec::new(),
+        };
+        let vox_world = bake_scene_script(&vox_script, Some(0.055));
+        assert!(
+            vox_world.splats.len() >= 150,
+            "VoxelSurface modifier must bake quantized voxel blocks, got {}",
+            vox_world.splats.len()
+        );
+
+        // 3. FacetedSurface modifier (K.facets.fromSdf)
+        let facet_script = SceneScript {
+            name: "phase2_facet".into(),
+            default_res: 0.055,
+            default_palette: None,
+            background: [0.08, 0.09, 0.13],
+            solids: vec![make_solid(
+                "facet",
+                SdfShape::Sphere { radius: 0.8 },
+                [140, 165, 220],
+                vec![SdfModifier::FacetedSurface {
+                    facet_size: 0.35,
+                    angular_quant_deg: 24.0,
+                    ridge_darken: 0.2,
+                }],
+            )],
+            emitters: Vec::new(),
+        };
+        let facet_world = bake_scene_script(&facet_script, Some(0.055));
+        assert!(
+            facet_world.splats.len() >= 120,
+            "FacetedSurface modifier must bake planar faceted splats, got {}",
+            facet_world.splats.len()
+        );
+
+        // 4. Multi-profile SplineSweepComp lofting
+        let spline = Spline3D {
+            points: vec![
+                ControlPoint::at([0.0, 0.0, 0.0]),
+                ControlPoint::at([0.0, 0.8, 0.3]),
+                ControlPoint::at([0.0, 1.6, 0.0]),
+            ],
+            closed: false,
+            ..Default::default()
+        };
+        let sweep = SplineSweepComp {
+            profile: SweepProfile::Circle,
+            stations: vec![
+                ProfileStation {
+                    t: 0.0,
+                    profile: SweepProfile::RoundedRect {
+                        aspect: 1.0,
+                        corner_radius: 0.15,
+                    },
+                    scale: [1.0, 1.0],
+                    twist_deg: 0.0,
+                },
+                ProfileStation {
+                    t: 0.5,
+                    profile: SweepProfile::Circle,
+                    scale: [0.85, 0.85],
+                    twist_deg: 45.0,
+                },
+                ProfileStation {
+                    t: 1.0,
+                    profile: SweepProfile::Polygon2D {
+                        verts: vec![
+                            [0.0, 1.0],
+                            [0.95, 0.31],
+                            [0.59, -0.81],
+                            [-0.59, -0.81],
+                            [-0.95, 0.31],
+                        ],
+                    },
+                    scale: [1.05, 1.05],
+                    twist_deg: 90.0,
+                },
+            ],
+            ring_step: 0.08,
+            radial_segments: 12,
+            cap_ends: true,
+            ..Default::default()
+        };
+        let mat = PixelMaterialComp {
+            color: [215, 115, 90],
+            ..Default::default()
+        };
+        let loft_splats = bake_spline_sweep_direct(&spline, &sweep, &mat, 1);
+        assert!(
+            loft_splats.len() >= 100,
+            "Multi-profile SplineSweepComp lofting must bake splats, got {}",
+            loft_splats.len()
+        );
     }
 }

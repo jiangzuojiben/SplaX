@@ -3063,6 +3063,65 @@ fn validate_paint_op(op: &engine_splat::paint::PaintOp) -> Result<(), String> {
             }
             Ok(())
         }
+        PaintOp::ProceduralPattern {
+            scale,
+            opacity,
+            anisotropy_boost,
+            ..
+        } => {
+            if !scale.is_finite() || *scale <= 0.0 || !opacity.is_finite() || !anisotropy_boost.is_finite() {
+                return Err("Invalid ProceduralPattern parameters".to_string());
+            }
+            Ok(())
+        }
+        PaintOp::FlowDirection {
+            dabs,
+            stroke_dir,
+            anisotropy,
+            strength,
+        } => {
+            if dabs.is_empty()
+                || !stroke_dir.iter().all(|v| v.is_finite())
+                || !anisotropy.is_finite()
+                || !strength.is_finite()
+            {
+                return Err("Invalid FlowDirection parameters".to_string());
+            }
+            Ok(())
+        }
+        PaintOp::CropSlice {
+            aabb_min,
+            aabb_max,
+            plane_origin,
+            plane_normal,
+            ..
+        } => {
+            if !aabb_min.iter().all(|v| v.is_finite())
+                || !aabb_max.iter().all(|v| v.is_finite())
+                || !plane_origin.iter().all(|v| v.is_finite())
+                || !plane_normal.iter().all(|v| v.is_finite())
+            {
+                return Err("Invalid CropSlice parameters".to_string());
+            }
+            Ok(())
+        }
+        PaintOp::SculptDisplace {
+            center,
+            radius,
+            delta,
+            strength,
+            ..
+        } => {
+            if !center.iter().all(|v| v.is_finite())
+                || !delta.iter().all(|v| v.is_finite())
+                || !radius.is_finite()
+                || *radius <= 0.0
+                || !strength.is_finite()
+            {
+                return Err("Invalid SculptDisplace parameters".to_string());
+            }
+            Ok(())
+        }
     }
 }
 
@@ -3221,6 +3280,18 @@ fn command_label(cmd: &EngineCommand) -> String {
             }
             engine_splat::paint::PaintOp::SurfaceCoat { .. } => {
                 format!("Surface Coat on #{}", entity.0)
+            }
+            engine_splat::paint::PaintOp::ProceduralPattern { preset, .. } => {
+                format!("Surface Pattern ({}) on #{}", preset.label(), entity.0)
+            }
+            engine_splat::paint::PaintOp::FlowDirection { .. } => {
+                format!("Flow Brush on #{}", entity.0)
+            }
+            engine_splat::paint::PaintOp::CropSlice { .. } => {
+                format!("Crop/Slice on #{}", entity.0)
+            }
+            engine_splat::paint::PaintOp::SculptDisplace { kind, .. } => {
+                format!("Splat Sculpt ({kind:?}) on #{}", entity.0)
             }
         },
         EngineCommand::SplatPaintClear { entity } => {

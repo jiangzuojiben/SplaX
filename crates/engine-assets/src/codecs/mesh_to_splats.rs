@@ -7,6 +7,7 @@ use engine_splat::types::{
     pack_kind_footprint_mat, tangent_basis,
 };
 use glam::{Mat3, Vec2, Vec3};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// UV texture wrap mode mapping glTF 2.0 `sampler.wrapS` / `wrapT`.
@@ -250,6 +251,8 @@ pub struct MeshPrimitive {
     pub normal_scale: f32,
     /// Optional emissive mask/color texture (`emissiveTexture`).
     pub emissive_texture: Option<TextureBinding>,
+    /// Linear emissive factor multiplying `emissive_texture` (defaults to `[1.0; 3]` if all zero).
+    pub emissive_factor: [f32; 3],
     /// Optional glTF metallic-roughness texture (G = roughness, B = metallic).
     pub metallic_roughness_texture: Option<TextureBinding>,
     pub metallic_factor: f32,
@@ -258,6 +261,12 @@ pub struct MeshPrimitive {
     pub specular_glossiness_texture: Option<TextureBinding>,
     pub specular_factor: [f32; 3],
     pub glossiness_factor: f32,
+    /// Optional `KHR_materials_clearcoat` clearcoat intensity texture (R channel).
+    pub clearcoat_texture: Option<TextureBinding>,
+    pub clearcoat_factor: f32,
+    /// Optional `KHR_materials_transmission` transmission texture (R channel).
+    pub transmission_texture: Option<TextureBinding>,
+    pub transmission_factor: f32,
     /// Optional ambient occlusion texture (R channel).
     pub occlusion_texture: Option<TextureBinding>,
     pub occlusion_strength: f32,
@@ -360,6 +369,102 @@ pub fn bake_mesh_primitives_to_splats(
     bake_mesh_primitives_with_materials(name, primitives, opts, None)
 }
 
+/// Quantize a 3D position into an integer grid cell for topological edge adjacency detection.
+#[inline]
+fn quantize_edge_pos(p: Vec3, inv_step: f32) -> [i64; 3] {
+    [
+        (p.x * inv_step).round() as i64,
+        (p.y * inv_step).round() as i64,
+        (p.z * inv_step).round() as i64,
+    ]
+}
+
+#[inline]
+fn ordered_edge_key(a: [i64; 3], b: [i64; 3]) -> ([i64; 3], [i64; 3]) {
+    if a <= b { (a, b) } else { (b, a) }
+}
+
+/// Detect hard dihedral creases (> 35°) and naked silhouette boundaries across a primitive's triangles.
+/// Returns a per-triangle `Vec<bool>` matching `0..(prim.indices.len() / 3)`.
+fn detect_primitive_crease_triangles(prim: &MeshPrimitive, inv_step: f32) -> Vec<bool> {
+    let tri_count = prim.indices.len() / 3;
+    if tri_count == 0 {
+        return Vec::new();
+    }
+    // Map undirected quantized edge -> (first_face_normal, incidence_count, is_hard_crease)
+    let mut edges: HashMap<([i64; 3], [i64; 3]), (Vec3, u32, bool)> =
+        HashMap::with_capacity(tri_count.min(200_000) * 2);
+    const CREASE_COS: f32 = 0.819152; // cos(35 deg)
+
+    for t in 0..tri_count {
+        let i0 = prim.indices[t * 3] as usize;
+        let i1 = prim.indices[t * 3 + 1] as usize;
+        let i2 = prim.indices[t * 3 + 2] as usize;
+        if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+            continue;
+        }
+        let p0 = prim.positions[i0];
+        let p1 = prim.positions[i1];
+        let p2 = prim.positions[i2];
+        if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+            continue;
+        }
+        let fnrm = (p1 - p0).cross(p2 - p0).normalize_or_zero();
+        if fnrm.length_squared() < 1e-6 {
+            continue;
+        }
+        let q0 = quantize_edge_pos(p0, inv_step);
+        let q1 = quantize_edge_pos(p1, inv_step);
+        let q2 = quantize_edge_pos(p2, inv_step);
+        for (a, b) in [(q0, q1), (q1, q2), (q2, q0)] {
+            if a == b {
+                continue;
+            }
+            let key = ordered_edge_key(a, b);
+            edges
+                .entry(key)
+                .and_modify(|(n_first, count, crease)| {
+                    *count += 1;
+                    if n_first.dot(fnrm) < CREASE_COS {
+                        *crease = true;
+                    }
+                })
+                .or_insert((fnrm, 1, false));
+        }
+    }
+
+    let mut flags = vec![false; tri_count];
+    for t in 0..tri_count {
+        let i0 = prim.indices[t * 3] as usize;
+        let i1 = prim.indices[t * 3 + 1] as usize;
+        let i2 = prim.indices[t * 3 + 2] as usize;
+        if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+            continue;
+        }
+        let p0 = prim.positions[i0];
+        let p1 = prim.positions[i1];
+        let p2 = prim.positions[i2];
+        if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+            continue;
+        }
+        let q0 = quantize_edge_pos(p0, inv_step);
+        let q1 = quantize_edge_pos(p1, inv_step);
+        let q2 = quantize_edge_pos(p2, inv_step);
+        for (a, b) in [(q0, q1), (q1, q2), (q2, q0)] {
+            if a == b {
+                continue;
+            }
+            if let Some(&(_, count, crease)) = edges.get(&ordered_edge_key(a, b)) {
+                if count == 1 || crease {
+                    flags[t] = true;
+                    break;
+                }
+            }
+        }
+    }
+    flags
+}
+
 /// Bake `MeshPrimitive`s with optional lazy `MrMaterialSlotResolver` for per-splat `metallicRoughnessTexture` quantization.
 pub fn bake_mesh_primitives_with_materials(
     name: impl Into<String>,
@@ -369,19 +474,51 @@ pub fn bake_mesh_primitives_with_materials(
 ) -> Result<WorldBuffer, String> {
     let s_opts = opts.sanitized();
 
-    // Pass 1: Compute total surface area, curvature-adaptive importance weight, and AABB.
+    // Pass 0: Fast AABB pre-pass to calibrate edge-quantization epsilon for hard-crease detection.
+    let mut pre_bmin = Vec3::splat(f32::INFINITY);
+    let mut pre_bmax = Vec3::splat(f32::NEG_INFINITY);
+    let mut total_tri_est = 0usize;
+    for prim in primitives {
+        total_tri_est += prim.indices.len() / 3;
+        for &p in &prim.positions {
+            if p.is_finite() {
+                pre_bmin = pre_bmin.min(p);
+                pre_bmax = pre_bmax.max(p);
+            }
+        }
+    }
+    let pre_diag = if pre_bmin.is_finite() && pre_bmax.is_finite() {
+        (pre_bmax - pre_bmin).length().max(0.05)
+    } else {
+        1.0
+    };
+    let inv_edge_step = 1.0 / (pre_diag * 1e-4).max(1e-5);
+    // Run dihedral hard-crease & naked-boundary detection when adaptive detail is active
+    // and triangle count is within interactive budget (<= 500k tris).
+    let crease_flags: Vec<Vec<bool>> = if s_opts.adaptive_detail > 0.0 && total_tri_est <= 500_000 {
+        primitives
+            .iter()
+            .map(|p| detect_primitive_crease_triangles(p, inv_edge_step))
+            .collect()
+    } else {
+        primitives.iter().map(|_| Vec::new()).collect()
+    };
+
+    // Pass 1: Compute total surface area, curvature+crease importance weight, masked weight, and AABB.
     let mut total_area = 0.0f64;
     let mut total_weight = 0.0f64;
+    let mut masked_total_weight = 0.0f64;
     let mut bmin = Vec3::splat(f32::INFINITY);
     let mut bmax = Vec3::splat(f32::NEG_INFINITY);
     let mut total_tris = 0usize;
     let mut total_double_slots = 0usize;
 
-    for prim in primitives {
+    for (prim_idx, prim) in primitives.iter().enumerate() {
         let tri_count = prim.indices.len() / 3;
         let has_nrm = prim.normals.len() == prim.positions.len();
         let is_double = s_opts.bake_double_sided && prim.double_sided;
         let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
+        let p_creases = &crease_flags[prim_idx];
         for t in 0..tri_count {
             let i0 = prim.indices[t * 3] as usize;
             let i1 = prim.indices[t * 3 + 1] as usize;
@@ -412,11 +549,19 @@ pub fn bake_mesh_primitives_with_materials(
                 } else {
                     0.0
                 };
+                let is_crease = p_creases.get(t).copied().unwrap_or(false);
+                let crease_add = if is_crease { 0.75 * (s_opts.adaptive_detail as f64) } else { 0.0 };
                 let mask_boost = if is_mask { 1.45 } else { 1.0 };
                 let ds_mult = if is_double { 2.0 } else { 1.0 };
-                let w = area * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64)) * mask_boost * ds_mult;
+                let w = area
+                    * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64) + crease_add)
+                    * mask_boost
+                    * ds_mult;
                 total_area += area;
                 total_weight += w;
+                if is_mask {
+                    masked_total_weight += w;
+                }
                 total_tris += 1;
                 total_double_slots += if is_double { 2 } else { 1 };
             }
@@ -449,6 +594,7 @@ pub fn bake_mesh_primitives_with_materials(
         FootprintShape::SoftGaussian
     };
     let tangent_scale_factor = if s_opts.stylize_pixel { 0.68 } else { 0.78 };
+    let max_aspect = if s_opts.stylize_pixel { 2.5f32 } else { 4.0f32 };
 
     // R2 quasi-random 2D sequence constants for uniform triangle sampling
     const G: f64 = 1.324717957244746;
@@ -470,8 +616,14 @@ pub fn bake_mesh_primitives_with_materials(
     let has_any_masked = primitives
         .iter()
         .any(|p| p.alpha_mode == AlphaMode::Mask && p.texture.is_some());
-    let max_passes = if has_any_masked { 3 } else { 1 };
+    let max_passes = if has_any_masked && masked_total_weight > 1e-12 {
+        3
+    } else {
+        1
+    };
     let mut sample_idx = 0u64;
+    // Dedicated budget (up to 12% of max_splats) to protect sharp creases / thin silhouettes on dense meshes.
+    let mut crease_rescue_budget = (max_splats / 8).max(32);
 
     for pass_idx in 0..max_passes {
         if splats.len() >= desired_total || splats.len() >= max_splats {
@@ -484,7 +636,7 @@ pub fn bake_mesh_primitives_with_materials(
             total_weight / (desired_total.max(1) as f64)
         } else {
             let remaining = (desired_total.saturating_sub(splats.len())).max(1);
-            total_weight / (remaining as f64)
+            masked_total_weight / (remaining as f64)
         };
         let mut weight_remainder = 0.0f64;
 
@@ -501,6 +653,7 @@ pub fn bake_mesh_primitives_with_materials(
             let has_skin = prim.joints.len() == prim.positions.len()
                 && prim.weights.len() == prim.positions.len()
                 && !prim.joints.is_empty();
+            let p_creases = &crease_flags[prim_idx];
             let nrm_scale = if prim.normal_scale.is_finite() && prim.normal_scale > 0.0 {
                 prim.normal_scale
             } else {
@@ -523,6 +676,14 @@ pub fn bake_mesh_primitives_with_materials(
                 prim.roughness_factor.clamp(0.04, 1.0)
             } else {
                 1.0
+            };
+            let em_fac = if prim.emissive_factor[0] > 0.0
+                || prim.emissive_factor[1] > 0.0
+                || prim.emissive_factor[2] > 0.0
+            {
+                prim.emissive_factor
+            } else {
+                [1.0, 1.0, 1.0]
             };
 
             for t in 0..tri_count {
@@ -568,9 +729,14 @@ pub fn bake_mesh_primitives_with_materials(
                 } else {
                     0.0
                 };
+                let is_crease = p_creases.get(t).copied().unwrap_or(false);
+                let crease_add = if is_crease { 0.75 * (s_opts.adaptive_detail as f64) } else { 0.0 };
                 let mask_boost = if is_mask { 1.45 } else { 1.0 };
                 let ds_mult = if is_double { 2.0 } else { 1.0 };
-                let w = area * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64)) * mask_boost * ds_mult;
+                let w = area
+                    * (1.0 + (s_opts.adaptive_detail as f64) * (curv as f64) + crease_add)
+                    * mask_boost
+                    * ds_mult;
 
                 weight_remainder += w;
                 let slots_needed = (weight_remainder / target_weight_per_splat).floor() as usize;
@@ -579,6 +745,15 @@ pub fn bake_mesh_primitives_with_materials(
                     && total_double_slots <= max_splats
                     && splats.len() < max_splats
                 {
+                    weight_remainder = (weight_remainder - target_weight_per_splat).max(0.0);
+                    (1usize, true)
+                } else if slots_needed == 0
+                    && pass_idx == 0
+                    && is_crease
+                    && crease_rescue_budget > 0
+                    && splats.len() < max_splats
+                {
+                    crease_rescue_budget -= 1;
                     weight_remainder = (weight_remainder - target_weight_per_splat).max(0.0);
                     (1usize, true)
                 } else {
@@ -593,6 +768,31 @@ pub fn bake_mesh_primitives_with_materials(
                 if emit_samples == 0 {
                     continue;
                 }
+
+                // Triangle longest-edge geometry for anisotropic ellipse fitting.
+                let e01 = p1 - p0;
+                let e12 = p2 - p1;
+                let e20 = p0 - p2;
+                let l01 = e01.length_squared();
+                let l12 = e12.length_squared();
+                let l20 = e20.length_squared();
+                let (long_edge, long_len) = if l01 >= l12 && l01 >= l20 {
+                    (e01, l01.sqrt())
+                } else if l12 >= l20 {
+                    (e12, l12.sqrt())
+                } else {
+                    (e20, l20.sqrt())
+                };
+                let tri_altitude = if long_len > 1e-6 {
+                    (2.0 * area as f32 / long_len).max(1e-5)
+                } else {
+                    1e-5
+                };
+                let tri_aspect = if s_opts.anisotropic_fit && long_len > 1e-6 {
+                    (long_len / tri_altitude).sqrt().clamp(1.0, max_aspect)
+                } else {
+                    1.0
+                };
 
                 let raw_local_res = if forced_one {
                     (area.sqrt() as f32).clamp(0.001, effective_res * 0.85)
@@ -647,8 +847,8 @@ pub fn bake_mesh_primitives_with_materials(
                     let uv_0 = uv0 * b0 + uv1 * b1 + uv2 * b2;
                     let uv_1 = uv1_0 * b0 + uv1_1 * b1 + uv1_2 * b2;
 
-                    // Alpha & base albedo sample first (skip masked-out texels early before normal map math!)
-                    let mut col = [
+                    // Linear-space PBR base albedo * vertex color * sRGB-decoded baseColorTexture.
+                    let mut col_lin = [
                         (c0[0] * b0 + c1[0] * b1 + c2[0] * b2) * prim.base_color[0],
                         (c0[1] * b0 + c1[1] * b1 + c2[1] * b2) * prim.base_color[1],
                         (c0[2] * b0 + c1[2] * b1 + c2[2] * b2) * prim.base_color[2],
@@ -656,26 +856,33 @@ pub fn bake_mesh_primitives_with_materials(
                     ];
                     if let Some(ref tex) = prim.texture {
                         let tc = tex.sample(uv_0, uv_1);
-                        for i in 0..4 {
-                            col[i] *= tc[i];
-                        }
+                        col_lin[0] *= srgb_f32_to_linear(tc[0]);
+                        col_lin[1] *= srgb_f32_to_linear(tc[1]);
+                        col_lin[2] *= srgb_f32_to_linear(tc[2]);
+                        col_lin[3] *= tc[3];
                     }
 
-                    let splat_opacity = match prim.alpha_mode {
+                    let mut splat_opacity = match prim.alpha_mode {
                         AlphaMode::Opaque => 1.0,
                         AlphaMode::Mask => {
-                            if col[3] < alpha_cutoff {
+                            if col_lin[3] < alpha_cutoff {
                                 continue;
                             }
                             1.0
                         }
                         AlphaMode::Blend => {
-                            if col[3] < 0.05 {
+                            if col_lin[3] < 0.05 {
                                 continue;
                             }
-                            col[3].clamp(0.05, 1.0)
+                            col_lin[3].clamp(0.05, 1.0)
                         }
                     };
+                    if let Some(ref ttex) = prim.transmission_texture {
+                        let tr = (ttex.sample(uv_0, uv_1)[0] * prim.transmission_factor).clamp(0.0, 1.0);
+                        if tr > 0.01 {
+                            splat_opacity = (splat_opacity * (1.0 - tr * 0.85)).clamp(0.12, 1.0);
+                        }
+                    }
 
                     // Apply tangent-space normal map perturbation when provided (including 2-channel BC5/RG maps)
                     if let Some(ref ntex) = prim.normal_texture {
@@ -723,15 +930,14 @@ pub fn bake_mesh_primitives_with_materials(
                         }
                     }
 
-                    // Apply ambient occlusion texture (baked cleanly into albedo in linear space)
+                    // Apply ambient occlusion texture directly in linear space!
                     if let Some(ref otex) = prim.occlusion_texture {
                         let occ = otex.sample(uv_0, uv_1)[0].clamp(0.0, 1.0);
                         let ao_mul = (1.0 + occ_strength * (occ - 1.0)).clamp(0.0, 1.0);
                         if ao_mul < 0.999 {
-                            for ch in 0..3 {
-                                let lin = srgb_f32_to_linear(col[ch]) * ao_mul;
-                                col[ch] = linear_to_srgb_f32(lin);
-                            }
+                            col_lin[0] *= ao_mul;
+                            col_lin[1] *= ao_mul;
+                            col_lin[2] *= ao_mul;
                         }
                     }
 
@@ -770,23 +976,45 @@ pub fn bake_mesh_primitives_with_materials(
                         local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
                     }
 
+                    // Continuous linear-space emissive blending (eliminates harsh threshold artifacts).
                     if let Some(ref etex) = prim.emissive_texture {
                         let ec = etex.sample(uv_0, uv_1);
-                        let peak = ec[0].max(ec[1]).max(ec[2]);
-                        if peak > 0.08 {
-                            if let Some(em_slot) = prim.emissive_material_slot {
-                                local_mat_slot = em_slot;
+                        let er = srgb_f32_to_linear(ec[0]) * em_fac[0];
+                        let eg = srgb_f32_to_linear(ec[1]) * em_fac[1];
+                        let eb = srgb_f32_to_linear(ec[2]) * em_fac[2];
+                        let em_lum = 0.2126 * er + 0.7152 * eg + 0.0722 * eb;
+                        if em_lum > 0.015 {
+                            if em_lum > 0.05 {
+                                if let Some(em_slot) = prim.emissive_material_slot {
+                                    local_mat_slot = em_slot;
+                                }
                             }
-                            col[0] = col[0].max(ec[0]);
-                            col[1] = col[1].max(ec[1]);
-                            col[2] = col[2].max(ec[2]);
+                            col_lin[0] = (col_lin[0] + er).min(1.0);
+                            col_lin[1] = (col_lin[1] + eg).min(1.0);
+                            col_lin[2] = (col_lin[2] + eb).min(1.0);
+                        }
+                    }
+
+                    // Optional clearcoat micro-sheen hint when a clearcoat texture modulates roughness.
+                    if let Some(ref cctex) = prim.clearcoat_texture {
+                        let cc = (cctex.sample(uv_0, uv_1)[0] * prim.clearcoat_factor).clamp(0.0, 1.0);
+                        if cc > 0.5 && prim.metallic_roughness_texture.is_none() {
+                            if let (Some(mat_idx), Some(resolver)) =
+                                (prim.gltf_material_idx, mr_resolver.as_deref_mut())
+                            {
+                                let mi = (metal_factor * 3.999).floor().clamp(0.0, 3.0) as u8;
+                                let ri = ((rough_factor * (1.0 - 0.35 * cc)) * 3.999)
+                                    .floor()
+                                    .clamp(0.0, 3.0) as u8;
+                                local_mat_slot = resolver.resolve_mr_slot(mat_idx, mi, ri);
+                            }
                         }
                     }
 
                     let rgb = [
-                        (col[0].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (col[1].clamp(0.0, 1.0) * 255.0).round() as u8,
-                        (col[2].clamp(0.0, 1.0) * 255.0).round() as u8,
+                        linear_to_srgb_u8(col_lin[0]),
+                        linear_to_srgb_u8(col_lin[1]),
+                        linear_to_srgb_u8(col_lin[2]),
                     ];
                     let kind_id = ((prim_idx % 250) + 1) as u16;
 
@@ -797,15 +1025,26 @@ pub fn bake_mesh_primitives_with_materials(
                         if splats_vec.len() >= max_splats {
                             return;
                         }
-                        let (t1, t2) = tangent_basis(n_e);
-                        let cov = covariance_from_basis(
-                            t1,
-                            t2,
-                            n_e,
-                            tri_radius_tangent,
-                            tri_radius_tangent,
-                            tri_radius_normal,
-                        );
+                        let (t1, t2, r1, r2) = if s_opts.anisotropic_fit && tri_aspect > 1.05 {
+                            let proj = long_edge - n_e * long_edge.dot(n_e);
+                            let t1_dir = proj.normalize_or_zero();
+                            if t1_dir.length_squared() > 1e-4 {
+                                let t2_dir = n_e.cross(t1_dir).normalize_or_zero();
+                                let sqrt_a = tri_aspect.sqrt();
+                                let s1 = (tri_radius_tangent * sqrt_a)
+                                    .min(long_len * 0.65)
+                                    .max(1e-4);
+                                let s2 = (tri_radius_tangent / sqrt_a).max(1e-4);
+                                (t1_dir, t2_dir, s1, s2)
+                            } else {
+                                let (a, b) = tangent_basis(n_e);
+                                (a, b, tri_radius_tangent, tri_radius_tangent)
+                            }
+                        } else {
+                            let (a, b) = tangent_basis(n_e);
+                            (a, b, tri_radius_tangent, tri_radius_tangent)
+                        };
+                        let cov = covariance_from_basis(t1, t2, n_e, r1, r2, tri_radius_normal);
                         let seed = (splats_vec.len() & 0xFF) as u8;
                         let mut sp = SplatGpu::new(
                             pos_e,
@@ -887,7 +1126,7 @@ fn decode_dds_to_dynamic_image(bytes: &[u8]) -> Result<image::DynamicImage, Stri
 }
 
 #[inline]
-fn srgb_f32_to_linear(s: f32) -> f32 {
+pub fn srgb_f32_to_linear(s: f32) -> f32 {
     let c = s.clamp(0.0, 1.0);
     if c <= 0.04045 {
         c / 12.92
@@ -897,7 +1136,7 @@ fn srgb_f32_to_linear(s: f32) -> f32 {
 }
 
 #[inline]
-fn linear_to_srgb_f32(l: f32) -> f32 {
+pub fn linear_to_srgb_f32(l: f32) -> f32 {
     let c = l.clamp(0.0, 1.0);
     if c <= 0.0031308 {
         c * 12.92

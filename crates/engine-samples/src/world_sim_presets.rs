@@ -237,7 +237,7 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
     let mut metal_pillar = DestructibleVoxelComp::new(
         VoxelRecipe::Custom {
             dims: metal_dims,
-            cells: metal_vol.cells,
+            cells: metal_vol.to_dense_cells(),
         },
         0.16,
     );
@@ -269,7 +269,7 @@ pub fn preset_chemistry_destruct_lab() -> GameWorld {
     let mut glass_screen = DestructibleVoxelComp::new(
         VoxelRecipe::Custom {
             dims: glass_dims,
-            cells: glass_vol.cells,
+            cells: glass_vol.to_dense_cells(),
         },
         0.16,
     );

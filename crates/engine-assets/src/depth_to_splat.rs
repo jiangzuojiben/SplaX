@@ -1,0 +1,189 @@
+//! Ink Studio `depth`-inspired RGB + Depth Map -> 3D Gaussian Splat reconstruction.
+//!
+//! Supports 8-bit & 16-bit grayscale PNG/JPEG/WebP depth maps paired with RGB albedo images.
+//! Performs perspective (or orthographic) back-projection, depth-discontinuity flying-pixel culling,
+//! central-difference surface normal estimation, and footprint-adaptive Gaussian covariance fitting.
+
+use engine_splat::types::{
+    AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis, tangent_basis,
+};
+use glam::Vec3;
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+/// Parameters controlling RGB-D image back-projection into 3D splats.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct DepthImportOptions {
+    /// Vertical perspective field-of-view in degrees (default `50.0`). Set `<= 0.0` for orthographic relief!
+    pub fov_y_deg: f32,
+    /// Near depth plane in meters (default `0.4`).
+    pub near: f32,
+    /// Far depth plane in meters (default `6.0`).
+    pub far: f32,
+    /// If true, bright pixels (`1.0`) are NEAR and dark pixels (`0.0`) are FAR (standard AI depth maps like Depth Anything / MiDaS; default `true`).
+    pub invert_depth: bool,
+    /// Pixel sampling stride (`1` = every pixel, `2` = every 2nd pixel; default `2`).
+    pub stride: u32,
+    /// Skip splats whose neighbor depth jump exceeds `discontinuity_threshold * (far - near)` (eliminates flying pixels; default `0.08`).
+    pub discontinuity_threshold: f32,
+    /// Apply SplaX crisp pixel-art `HardDisc` footprint (default `true`).
+    pub stylize_pixel: bool,
+}
+
+impl Default for DepthImportOptions {
+    fn default() -> Self {
+        Self {
+            fov_y_deg: 50.0,
+            near: 0.4,
+            far: 6.0,
+            invert_depth: true,
+            stride: 2,
+            discontinuity_threshold: 0.08,
+            stylize_pixel: true,
+        }
+    }
+}
+
+/// Decode an RGB image + Depth map image into a 3D `WorldBuffer` of oriented surface splats.
+pub fn decode_depth_rgbd_to_splats(
+    name: impl Into<String>,
+    rgb_bytes: &[u8],
+    depth_bytes: &[u8],
+    opts: &DepthImportOptions,
+) -> Result<WorldBuffer, String> {
+    let rgb_img = image::load_from_memory(rgb_bytes)
+        .map_err(|e| format!("Failed to decode RGB image: {e}"))?
+        .to_rgba8();
+    let depth_dyn = image::load_from_memory(depth_bytes)
+        .map_err(|e| format!("Failed to decode Depth map image: {e}"))?;
+
+    let w = rgb_img.width();
+    let h = rgb_img.height();
+    if w < 2 || h < 2 {
+        return Err("RGB image too small for depth reconstruction".to_string());
+    }
+
+    // Resize depth map if dimensions differ from RGB; preserve 16-bit precision when available!
+    let depth_resized = if depth_dyn.width() != w || depth_dyn.height() != h {
+        depth_dyn.resize_exact(w, h, image::imageops::FilterType::Triangle)
+    } else {
+        depth_dyn
+    };
+    let depth_luma16 = depth_resized.to_luma16();
+
+    let near = opts.near.clamp(0.05, 100.0);
+    let far = opts.far.max(near + 0.05).min(500.0);
+    let depth_span = far - near;
+    let stride = opts.stride.clamp(1, 32) as usize;
+    let disc_limit = (opts.discontinuity_threshold.clamp(0.005, 1.0)) * depth_span;
+    let ortho = opts.fov_y_deg <= 0.1;
+    let fy = if ortho {
+        1.0
+    } else {
+        (h as f32 * 0.5) / (opts.fov_y_deg.clamp(10.0, 140.0).to_radians() * 0.5).tan()
+    };
+    let cx = w as f32 * 0.5;
+    let cy = h as f32 * 0.5;
+
+    let sample_z = |x: u32, y: u32| -> f32 {
+        let v = depth_luma16.get_pixel(x.min(w - 1), y.min(h - 1)).0[0] as f32 / 65535.0;
+        let t = if opts.invert_depth { 1.0 - v } else { v };
+        near + t * depth_span
+    };
+
+    let unproject = |x: u32, y: u32, z: f32| -> Vec3 {
+        if ortho {
+            let scale = 2.0 / (h as f32);
+            Vec3::new((x as f32 - cx) * scale, (cy - y as f32) * scale, -z)
+        } else {
+            Vec3::new((x as f32 - cx) * z / fy, (cy - y as f32) * z / fy, -z)
+        }
+    };
+
+    let footprint = if opts.stylize_pixel {
+        FootprintShape::HardDisc
+    } else {
+        FootprintShape::SoftGaussian
+    };
+    let est = ((w as usize / stride) + 1) * ((h as usize / stride) + 1);
+    let mut splats = Vec::with_capacity(est.min(500_000));
+    let step_u = stride as u32;
+
+    for y in (0..h).step_by(stride) {
+        for x in (0..w).step_by(stride) {
+            let px = rgb_img.get_pixel(x, y).0;
+            if px[3] < 20 {
+                continue;
+            }
+            let z = sample_z(x, y);
+            let zl = sample_z(x.saturating_sub(step_u), y);
+            let zr = sample_z((x + step_u).min(w - 1), y);
+            let zu = sample_z(x, y.saturating_sub(step_u));
+            let zd = sample_z(x, (y + step_u).min(h - 1));
+
+            // Discontinuity guard: skip flying pixels sitting on steep occlusion cliffs!
+            let max_jump = (z - zl)
+                .abs()
+                .max((z - zr).abs())
+                .max((z - zu).abs())
+                .max((z - zd).abs());
+            if max_jump > disc_limit {
+                continue;
+            }
+
+            let p = unproject(x, y, z);
+            let pl = unproject(x.saturating_sub(step_u), y, zl);
+            let pr = unproject((x + step_u).min(w - 1), y, zr);
+            let pu = unproject(x, y.saturating_sub(step_u), zu);
+            let pd = unproject(x, (y + step_u).min(h - 1), zd);
+
+            let dx_v = pr - pl;
+            let dy_v = pu - pd;
+            let mut n = dx_v.cross(dy_v).normalize_or_zero();
+            if n.length_squared() < 1e-4 {
+                n = Vec3::Z;
+            } else if n.z < 0.0 {
+                n = -n;
+            }
+
+            let pixel_world_sz = if ortho {
+                (2.0 / h as f32) * (stride as f32)
+            } else {
+                (z / fy) * (stride as f32)
+            };
+            let sigma_t = (pixel_world_sz * 0.72).clamp(0.002, 0.5);
+            let sigma_n = (sigma_t * 0.25).clamp(0.001, 0.15);
+            let (t1, t2) = tangent_basis(n);
+            let cov = covariance_from_basis(t1, t2, n, sigma_t, sigma_t, sigma_n);
+
+            splats.push(SplatGpu::new(
+                p,
+                (px[3] as f32 / 255.0).clamp(0.05, 1.0),
+                cov,
+                [px[0], px[1], px[2]],
+                0,
+                1,
+                footprint,
+                ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xFF) as u8,
+                n,
+                AnimMode::Static,
+                0.0,
+                0.0,
+                0.0,
+            ));
+        }
+    }
+
+    if splats.is_empty() {
+        return Err("Depth reconstruction produced 0 valid splats".to_string());
+    }
+    // Center around origin for ergonomic scene placement
+    let (bmin, bmax) = engine_splat::types::compute_bounds(&splats);
+    let center = (bmin + bmax) * 0.5;
+    for s in &mut splats {
+        s.pos_density[0] -= center.x;
+        s.pos_density[1] -= center.y;
+        s.pos_density[2] -= center.z;
+    }
+    Ok(WorldBuffer::from_splats(name, splats))
+}

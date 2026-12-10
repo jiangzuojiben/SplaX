@@ -3040,3 +3040,353 @@ pub fn preset_terrain_valley() -> GameWorld {
     world.rebuild_children_and_transforms();
     world
 }
+
+/// Phase 1–4 Ink Studio Modeling & Procedural Showcase:
+/// Combines 3D Extruded Text (`SPLAX`), `VoxelSurface` Orb, `FacetedSurface` Gem,
+/// Procedural `VegetationComp` (Billow Tree + Conifer Pine + Climbing Vine),
+/// `GeoFormComp` (Layered Rock + Crystal Cluster),
+/// `ArchBuildComp` (Stone Arch + Stairs),
+/// and `CableAndClothComp` (Bistro Light String + Striped Café Awning + Banner).
+pub fn preset_modeling_showcase() -> GameWorld {
+    use engine_ecs::world::EntityBlueprint;
+    use engine_splat::proc_generators::{
+        ArchBuildComp, ArchKind, CableAndClothComp, CableClothKind, CanopyStyle, GeoFormComp,
+        GeoFormKind, VegetationComp, VegetationKind,
+    };
+    use engine_splat::sdf::VoxelSurfaceStyle;
+    use engine_splat::text_sdf::TextAlign;
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let mut world = GameWorld::new(SceneMeta {
+        name: "SplaX Ink-Inspired Modeling & Procedural Showcase".to_string(),
+        default_res: 0.08,
+        default_palette: Some("vintage_sunlit".to_string()),
+        background: [0.16, 0.24, 0.36],
+    });
+
+    // Ground courtyard platform
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "CourtyardPlaza".into(),
+        transform: Transform { pos: [0.0, -0.22, 0.0], ..Default::default() },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::RoundBox { half_extents: [6.8, 0.22, 5.2], radius: 0.05 },
+            op: CsgOp::Union,
+            res_override: Some(0.14),
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [148, 138, 122],
+            color_alt: Some([126, 118, 106]),
+            color_noise: 0.08,
+            footprint: FootprintShape::Square,
+            roughness: 0.82,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 1. Center Archway + Stairs (ArchBuildComp / K.build)
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "HeroStoneArch".into(),
+            transform: Transform { pos: [0.0, 0.0, -1.6], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("arch_build", &ArchBuildComp {
+            kind: ArchKind::Arch,
+            width: 3.4,
+            height: 3.5,
+            depth: 0.72,
+            segments: 11,
+            thickness: 0.48,
+            primary_color: [204, 186, 158],
+            trim_color: [152, 136, 118],
+            splat_res: 0.075,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "EntranceStairs".into(),
+            transform: Transform { pos: [0.0, 0.0, -0.35], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("arch_build", &ArchBuildComp {
+            kind: ArchKind::Stairs,
+            width: 2.4,
+            height: 0.72,
+            depth: 1.5,
+            segments: 5,
+            primary_color: [182, 168, 148],
+            trim_color: [138, 126, 112],
+            splat_res: 0.075,
+            ..Default::default()
+        }),
+    );
+
+    // 2. 3D Extruded "SPLAX" Signboard hovering above the archway (TextExtrude)
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "SignText3D".into(),
+        transform: Transform { pos: [0.0, 4.15, -1.55], ..Default::default() },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::TextExtrude {
+                text: "SPLAX".into(),
+                font_path: None,
+                size: 0.92,
+                depth: 0.22,
+                bevel: 0.03,
+                letter_spacing: 0.08,
+                align: TextAlign::Center,
+            },
+            op: CsgOp::Union,
+            res_override: Some(0.055),
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [248, 198, 72],
+            metallic: 0.65,
+            roughness: 0.28,
+            footprint: FootprintShape::Square,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // 3. Bistro Light String & Striped Café Awning + Banner (CableAndClothComp / K.xpbd)
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "BistroLightString".into(),
+            transform: Transform { pos: [0.0, 0.0, 0.8], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("cable_cloth", &CableAndClothComp {
+            kind: CableClothKind::LightString,
+            start_pos: [-4.2, 3.1, -0.6],
+            end_pos: [4.2, 3.1, -0.6],
+            sag: 0.68,
+            segments: 24,
+            bulb_count: 9,
+            bulb_emissive: 1.4,
+            accent_color: [255, 224, 128],
+            splat_res: 0.055,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CafeAwning".into(),
+            transform: Transform { pos: [-3.4, 2.2, -1.3], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("cable_cloth", &CableAndClothComp {
+            kind: CableClothKind::Awning,
+            cloth_width: 2.3,
+            cloth_height: 1.25,
+            primary_color: [194, 48, 52],
+            accent_color: [246, 238, 224],
+            splat_res: 0.06,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CourtyardBanner".into(),
+            transform: Transform { pos: [1.65, 2.75, -1.2], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("cable_cloth", &CableAndClothComp {
+            kind: CableClothKind::Banner,
+            cloth_width: 0.72,
+            cloth_height: 1.65,
+            primary_color: [52, 82, 158],
+            accent_color: [242, 196, 68],
+            splat_res: 0.055,
+            ..Default::default()
+        }),
+    );
+
+    // 4. Stylized Billow Tree, Conifer Pine & Climbing Vine (VegetationComp / K.grow)
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "BillowTree".into(),
+            transform: Transform { pos: [-4.1, 0.0, 1.35], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("vegetation", &VegetationComp {
+            kind: VegetationKind::Tree,
+            canopy_style: CanopyStyle::BillowCloud,
+            height: 3.6,
+            canopy_radius: 1.55,
+            seed: 42,
+            splat_res: 0.08,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "PineTree".into(),
+            transform: Transform { pos: [4.2, 0.0, -1.9], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("vegetation", &VegetationComp {
+            kind: VegetationKind::Tree,
+            canopy_style: CanopyStyle::ConiferTiers,
+            height: 4.1,
+            canopy_radius: 1.35,
+            leaf_color: [44, 102, 58],
+            leaf_tip_color: [96, 162, 92],
+            seed: 19,
+            splat_res: 0.08,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "ArchVine".into(),
+            transform: Transform { pos: [-1.45, 0.0, -1.25], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("vegetation", &VegetationComp {
+            kind: VegetationKind::SurfaceVine,
+            height: 2.8,
+            canopy_radius: 0.55,
+            seed: 7,
+            splat_res: 0.065,
+            ..Default::default()
+        }),
+    );
+
+    // 5. Geological Cluster: Crystal Cluster + Layered Rock (GeoFormComp)
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "QuartzCrystals".into(),
+            transform: Transform { pos: [3.4, 0.0, 1.4], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("geo_form", &GeoFormComp {
+            kind: GeoFormKind::CrystalCluster,
+            size: [1.5, 1.9, 1.5],
+            primary_color: [72, 168, 236],
+            secondary_color: [204, 242, 255],
+            seed: 55,
+            splat_res: 0.065,
+            ..Default::default()
+        }),
+    );
+    let _ = world.spawn_blueprint(
+        EntityBlueprint {
+            name: "StratifiedRock".into(),
+            transform: Transform { pos: [-2.1, 0.0, 2.3], ..Default::default() },
+            ..Default::default()
+        }
+        .with_comp("geo_form", &GeoFormComp {
+            kind: GeoFormKind::LayeredRock,
+            size: [1.7, 1.1, 1.4],
+            snow_cap: 0.35,
+            seed: 108,
+            splat_res: 0.07,
+            ..Default::default()
+        }),
+    );
+
+    // 6. VoxelSurface Orb & FacetedSurface Gem on foreground pedestals (Phase 2.1 Modifiers)
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "VoxelSurfaceOrb".into(),
+        transform: Transform { pos: [-1.45, 0.72, 1.35], ..Default::default() },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::Sphere { radius: 0.68 },
+            modifiers: vec![SdfModifier::VoxelSurface {
+                cell_size: 0.16,
+                bevel: 0.018,
+                style: VoxelSurfaceStyle::Cubes,
+            }],
+            op: CsgOp::Union,
+            res_override: Some(0.055),
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [96, 204, 148],
+            footprint: FootprintShape::Square,
+            roughness: 0.45,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "FacetedSurfaceGem".into(),
+        transform: Transform { pos: [1.45, 0.72, 1.35], ..Default::default() },
+        sdf: Some(ProceduralSdfComp {
+            shape: SdfShape::Sphere { radius: 0.68 },
+            modifiers: vec![SdfModifier::FacetedSurface {
+                facet_size: 0.30,
+                angular_quant_deg: 24.0,
+                ridge_darken: 0.25,
+            }],
+            op: CsgOp::Union,
+            res_override: Some(0.055),
+            ..Default::default()
+        }),
+        material: Some(PixelMaterialComp {
+            color: [226, 118, 168],
+            metallic: 0.25,
+            roughness: 0.24,
+            footprint: FootprintShape::Square,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    // Sun + Sky + Warm LightString Point Light + Camera
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "SunLight".into(),
+        transform: Transform { rot_deg: [-42.0, 38.0, 0.0], ..Default::default() },
+        directional_light: Some(DirectionalLightComp {
+            color: [1.0, 0.94, 0.82],
+            intensity: 1.25,
+            ambient: 0.24,
+            cast_shadows: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "SkyLight".into(),
+        sky_light: Some(SkyLightComp {
+            intensity: 0.78,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "FestoonWarmGlow".into(),
+        transform: Transform { pos: [0.0, 2.5, 0.4], ..Default::default() },
+        point_light: Some(PointLightComp {
+            color: [1.0, 0.80, 0.42],
+            intensity: 12.0,
+            radius: 10.0,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    spawn_sample(&mut world, SampleBlueprint {
+        name: "MainCamera".into(),
+        transform: Transform {
+            pos: [0.0, 4.6, 10.8],
+            rot_deg: [-16.0, 0.0, 0.0],
+            scale: [1.0; 3],
+        },
+        camera: Some(CameraComp {
+            projection: engine_core::camera::ProjectionMode::Perspective,
+            fov_y_deg: 42.0,
+            near: 0.1,
+            far: 120.0,
+            focus_distance: 11.2,
+            is_primary: true,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+
+    world.rebuild_children_and_transforms();
+    world
+}

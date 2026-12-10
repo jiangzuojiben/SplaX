@@ -59,6 +59,47 @@ pub enum SdfShape {
         #[serde(default)]
         cap_ends: bool,
     },
+    /// Ink Studio `typography`-inspired 3D beveled text extrusion (TTF/OTF via `ab_glyph` or built-in vector font).
+    TextExtrude {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        font_path: Option<String>,
+        #[serde(default = "default_text_size")]
+        size: f32,
+        #[serde(default = "default_text_depth")]
+        depth: f32,
+        #[serde(default = "default_text_bevel")]
+        bevel: f32,
+        #[serde(default)]
+        letter_spacing: f32,
+        #[serde(default)]
+        align: crate::text_sdf::TextAlign,
+    },
+}
+
+fn default_text_size() -> f32 {
+    0.8
+}
+fn default_text_depth() -> f32 {
+    0.22
+}
+fn default_text_bevel() -> f32 {
+    0.025
+}
+
+/// Discretization geometry style for `SdfModifier::VoxelSurface` (Ink Studio `voxel.surface`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum VoxelSurfaceStyle {
+    /// Full 3D cubic voxel shell with optional edge bevel.
+    #[default]
+    Cubes,
+    /// XZ-quantized vertical basalt/voxel columns with continuous Y height.
+    Columns,
+    /// Y-quantized horizontal terraced slabs/steps with continuous XZ contours.
+    Slabs,
+    /// Z-quantized 2.5D carved bas-relief layers.
+    Relief,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, Default)]
@@ -122,6 +163,40 @@ pub enum SdfModifier {
         #[serde(default)]
         seed: u32,
     },
+    /// Ink Studio `voxel.surface` discretization (Cubes / Columns / Slabs / Relief) with zero internal seams.
+    VoxelSurface {
+        #[serde(default)]
+        style: VoxelSurfaceStyle,
+        #[serde(default = "default_voxel_cell")]
+        cell_size: f32,
+        #[serde(default = "default_voxel_bevel")]
+        bevel: f32,
+    },
+    /// Ink Studio `K.facets.fromSdf` low-poly hard planar facet carving & ridge shading.
+    FacetedSurface {
+        #[serde(default = "default_facet_size")]
+        facet_size: f32,
+        #[serde(default = "default_facet_deg")]
+        angular_quant_deg: f32,
+        #[serde(default = "default_ridge_darken")]
+        ridge_darken: f32,
+    },
+}
+
+fn default_voxel_cell() -> f32 {
+    0.16
+}
+fn default_voxel_bevel() -> f32 {
+    0.015
+}
+fn default_facet_size() -> f32 {
+    0.28
+}
+fn default_facet_deg() -> f32 {
+    30.0
+}
+fn default_ridge_darken() -> f32 {
+    0.18
 }
 
 fn default_octaves() -> u8 {
@@ -315,6 +390,24 @@ impl SdfShape {
                 profile,
                 cap_ends,
             } => eval_spline_sweep(p, spline, profile, *cap_ends),
+            SdfShape::TextExtrude {
+                text,
+                font_path,
+                size,
+                depth,
+                bevel,
+                letter_spacing,
+                align,
+            } => crate::text_sdf::eval_text_extrude_sdf(
+                p,
+                text,
+                font_path.as_deref(),
+                *size,
+                *depth,
+                *bevel,
+                *letter_spacing,
+                *align,
+            ),
         }
     }
 
@@ -443,6 +536,23 @@ impl SdfShape {
                 }
                 lut.bounds_min.abs().max(lut.bounds_max.abs()).max(Vec3::splat(0.1))
             }
+            SdfShape::TextExtrude {
+                text,
+                font_path,
+                size,
+                depth,
+                bevel,
+                letter_spacing,
+                align,
+            } => crate::text_sdf::text_extrude_bounds(
+                text,
+                font_path.as_deref(),
+                *size,
+                *depth,
+                *bevel,
+                *letter_spacing,
+                *align,
+            ),
         }
     }
 }
@@ -949,13 +1059,15 @@ pub fn eval_shape_with_modifiers(shape: &SdfShape, modifiers: &[SdfModifier], p_
             }
             SdfModifier::OnionShell { .. }
             | SdfModifier::Round { .. }
-            | SdfModifier::DisplaceNoise { .. } => {}
+            | SdfModifier::DisplaceNoise { .. }
+            | SdfModifier::VoxelSurface { .. }
+            | SdfModifier::FacetedSurface { .. } => {}
         }
     }
 
     let mut d = shape.distance(p) * scale_comp;
 
-    // Apply post-distance modifiers in forward order
+    // Apply post-distance & discretization modifiers in forward order
     for m in mods {
         match *m {
             SdfModifier::Round { radius } => {
@@ -975,6 +1087,147 @@ pub fn eval_shape_with_modifiers(shape: &SdfShape, modifiers: &[SdfModifier], p_
                 let freq = safe_pos(frequency.abs(), 0.05, 32.0, 1.0);
                 if amp > 1e-5 {
                     d += amp * fbm_noise_3d(p_in * freq, octaves, seed);
+                }
+            }
+            SdfModifier::VoxelSurface {
+                style,
+                cell_size,
+                bevel,
+            } => {
+                let c = safe_pos(cell_size, 0.02, 4.0, 0.16);
+                let h = c * 0.5;
+                let bv = safe_pos(bevel, 0.0, h * 0.45, 0.015);
+                let eval_base = |q: Vec3| -> f32 { shape.distance(q) * scale_comp };
+                d = match style {
+                    VoxelSurfaceStyle::Cubes => {
+                        let cell_c = ((p / c).floor() + Vec3::splat(0.5)) * c;
+                        let dc = eval_base(cell_c);
+                        let rel = p - cell_c;
+                        if dc <= 0.0 {
+                            // Only expose faces bordering an empty neighbor cell (zero internal seam walls!)
+                            let mut fd = [-1.0e4f32; 3];
+                            let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
+                            let mut any_exposed = false;
+                            for a in 0..3 {
+                                let sgn = if rel[a] >= 0.0 { 1.0 } else { -1.0 };
+                                if eval_base(cell_c + dirs[a] * (sgn * c)) > 0.0 {
+                                    fd[a] = rel[a].abs() - (h - bv);
+                                    any_exposed = true;
+                                }
+                            }
+                            if any_exposed {
+                                let v = Vec3::from(fd);
+                                v.max(Vec3::ZERO).length() + v.x.max(v.y.max(v.z)).min(0.0) - bv
+                            } else {
+                                d.min(-h)
+                            }
+                        } else {
+                            // Empty cell: compute exact distance to nearest solid neighbor face when adjacent
+                            let mut min_out = dc;
+                            let dirs = [Vec3::X, Vec3::Y, Vec3::Z];
+                            for a in 0..3 {
+                                let sgn = if rel[a] >= 0.0 { 1.0 } else { -1.0 };
+                                let nb = cell_c + dirs[a] * (sgn * c);
+                                if eval_base(nb) <= 0.0 {
+                                    let q_nb = (p - nb).abs() - Vec3::splat(h - bv);
+                                    let d_nb = q_nb.max(Vec3::ZERO).length()
+                                        + q_nb.x.max(q_nb.y.max(q_nb.z)).min(0.0)
+                                        - bv;
+                                    min_out = min_out.min(d_nb);
+                                }
+                            }
+                            min_out.max(0.001)
+                        }
+                    }
+                    VoxelSurfaceStyle::Columns => {
+                        // Discretize XZ into columns, keep smooth continuous Y
+                        let cx = ((p.x / c).floor() + 0.5) * c;
+                        let cz = ((p.z / c).floor() + 0.5) * c;
+                        let col_p = Vec3::new(cx, p.y, cz);
+                        let dc = eval_base(col_p);
+                        let rx = p.x - cx;
+                        let rz = p.z - cz;
+                        if dc <= 0.0 {
+                            let mut fx = -1.0e4f32;
+                            let mut fz = -1.0e4f32;
+                            let sx = if rx >= 0.0 { 1.0 } else { -1.0 };
+                            let sz = if rz >= 0.0 { 1.0 } else { -1.0 };
+                            if eval_base(Vec3::new(cx + sx * c, p.y, cz)) > 0.0 {
+                                fx = rx.abs() - (h - bv);
+                            }
+                            if eval_base(Vec3::new(cx, p.y, cz + sz * c)) > 0.0 {
+                                fz = rz.abs() - (h - bv);
+                            }
+                            let side = Vec2::new(fx, fz).max(Vec2::ZERO).length()
+                                + fx.max(fz).min(0.0)
+                                - bv;
+                            side.max(dc)
+                        } else {
+                            dc
+                        }
+                    }
+                    VoxelSurfaceStyle::Slabs => {
+                        // Terraced horizontal slabs along Y
+                        let cy = ((p.y / c).floor() + 0.5) * c;
+                        let slab_d = eval_base(Vec3::new(p.x, cy, p.z));
+                        let ry = p.y - cy;
+                        let sy = if ry >= 0.0 { 1.0 } else { -1.0 };
+                        if slab_d <= 0.0 && eval_base(Vec3::new(p.x, cy + sy * c, p.z)) > 0.0 {
+                            let fy = ry.abs() - (h - bv);
+                            Vec2::new(slab_d, fy).max(Vec2::ZERO).length()
+                                + slab_d.max(fy).min(0.0)
+                                - bv
+                        } else {
+                            slab_d
+                        }
+                    }
+                    VoxelSurfaceStyle::Relief => {
+                        // Stepped bas-relief terraces along Z
+                        let cz = ((p.z / c).floor() + 0.5) * c;
+                        let rel_d = eval_base(Vec3::new(p.x, p.y, cz));
+                        let rz = p.z - cz;
+                        let sz = if rz >= 0.0 { 1.0 } else { -1.0 };
+                        if rel_d <= 0.0 && eval_base(Vec3::new(p.x, p.y, cz + sz * c)) > 0.0 {
+                            let fz = rz.abs() - (h - bv);
+                            Vec2::new(rel_d, fz).max(Vec2::ZERO).length()
+                                + rel_d.max(fz).min(0.0)
+                                - bv
+                        } else {
+                            rel_d
+                        }
+                    }
+                };
+            }
+            SdfModifier::FacetedSurface {
+                facet_size,
+                angular_quant_deg,
+                ..
+            } => {
+                // Ink Studio `K.facets.fromSdf`: carve crisp planar facets on a cell grid!
+                let fs = safe_pos(facet_size, 0.04, 4.0, 0.28);
+                let step_rad = safe_pos(angular_quant_deg, 5.0, 90.0, 30.0).to_radians();
+                let cell = ((p / fs).floor() + Vec3::splat(0.5)) * fs;
+                let dc = shape.distance(cell) * scale_comp;
+                // Only facet near the surface shell to stay fast & exact deep inside/outside.
+                if dc.abs() < fs * 1.5 {
+                    let e = (fs * 0.15).max(1e-3);
+                    let gx = shape.distance(cell + Vec3::X * e) - shape.distance(cell - Vec3::X * e);
+                    let gy = shape.distance(cell + Vec3::Y * e) - shape.distance(cell - Vec3::Y * e);
+                    let gz = shape.distance(cell + Vec3::Z * e) - shape.distance(cell - Vec3::Z * e);
+                    let n_raw = Vec3::new(gx, gy, gz).normalize_or_zero();
+                    if n_raw.length_squared() > 1e-4 {
+                        // Quantize spherical normal angles (azimuth + elevation) to discrete planar facets
+                        let elev = n_raw.y.clamp(-1.0, 1.0).asin();
+                        let azim = n_raw.z.atan2(n_raw.x);
+                        let q_elev = (elev / step_rad).round() * step_rad;
+                        let q_azim = (azim / step_rad).round() * step_rad;
+                        let (se, ce) = q_elev.sin_cos();
+                        let (sa, ca) = q_azim.sin_cos();
+                        let n_q = Vec3::new(ce * ca, se, ce * sa).normalize();
+                        let d_plane = dc + (p - cell).dot(n_q);
+                        // Intersect smoothly with underlying solid so thin features stay bounded
+                        d = d.max(d_plane - fs * 0.08);
+                    }
                 }
             }
             _ => {}
@@ -1092,6 +1345,12 @@ pub fn bounds_with_modifiers(shape: &SdfShape, modifiers: &[SdfModifier]) -> Vec
             }
             SdfModifier::DisplaceNoise { amplitude, .. } => {
                 ext += Vec3::splat(safe_pos(amplitude.abs(), 0.0, 2.0, 0.0));
+            }
+            SdfModifier::VoxelSurface { cell_size, .. } => {
+                ext += Vec3::splat(safe_pos(cell_size, 0.02, 4.0, 0.16));
+            }
+            SdfModifier::FacetedSurface { facet_size, .. } => {
+                ext += Vec3::splat(safe_pos(facet_size, 0.04, 4.0, 0.28) * 0.5);
             }
         }
     }

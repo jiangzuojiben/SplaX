@@ -386,7 +386,7 @@ pub fn decode_vox_to_destructible(
 
     let recipe = VoxelRecipe::Custom {
         dims: vol.dims,
-        cells: vol.cells.clone(),
+        cells: vol.to_dense_cells(),
     };
     let mut comp = DestructibleVoxelComp::new(recipe, vs);
     comp.anchor_policy = AnchorPolicy::BottomLayer;

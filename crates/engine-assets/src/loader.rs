@@ -38,13 +38,13 @@ pub fn load_asset_from_path_with_options(
             world.source_path = Some(path.to_path_buf());
             Ok((world, Some(script)))
         }
-        _ if AssetFormat::from_path(path).is_some() => {
+        _ if AssetFormat::from_path(path).is_some() || ext == "fbx" => {
             let (mut world, _) = import_splats_from_path(path, opts)?;
             world.source_path = Some(path.to_path_buf());
             Ok((world, None))
         }
         _ => Err(format!(
-            "Unsupported file extension '.{ext}'. Supported: .ron, .json, .glb, .gltf, .obj, .vox, .spz, .gsz, .compressed.ply, .ply, .splat, .bin"
+            "Unsupported file extension '.{ext}'. Supported: .ron, .json, .glb, .gltf, .obj, .stl, .vox, .spz, .gsz, .compressed.ply, .ply, .splat, .bin, .spxg2, .fbx"
         )),
     }
 }
@@ -276,6 +276,9 @@ pub fn parse_ink_raw_bytes(name: impl Into<String>, bytes: &[u8]) -> Result<Worl
             return Err("Gzip .bin bundle exceeds 512 MB safety cap".to_string());
         }
         return parse_spxg_payload(name, &decompressed);
+    }
+    if crate::spxg_v2::is_spxg_v2_bytes(bytes) {
+        return crate::spxg_v2::decode_spxg_v2_full_leaf_world(name, bytes);
     }
     if bytes.starts_with(&SPXG_MAGIC) {
         return parse_spxg_payload(name, bytes);

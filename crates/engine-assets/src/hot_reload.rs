@@ -1,15 +1,19 @@
 use engine_core::time::Instant;
 use engine_splat::scene_script::SceneScript;
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime};
 
-/// Lightweight polling hot-reload watcher for JSON/RON scene scripts.
+/// Lightweight polling hot-reload watcher for JSON/RON scene scripts AND external 3D/Splat asset files.
 pub struct SceneHotReloader {
     pub path: Option<PathBuf>,
     pub enabled: bool,
     last_modified: Option<SystemTime>,
     last_poll: Instant,
     poll_interval: Duration,
+    /// Optional watched external asset files (`uri -> (resolved_path, last_mtime)`) for live re-import.
+    watched_assets: HashMap<String, (PathBuf, Option<SystemTime>)>,
+    last_asset_poll: Instant,
     pub last_status: String,
 }
 
@@ -21,6 +25,8 @@ impl SceneHotReloader {
             last_modified: None,
             last_poll: Instant::now(),
             poll_interval: Duration::from_millis(250),
+            watched_assets: HashMap::new(),
+            last_asset_poll: Instant::now(),
             last_status: "Idle".to_string(),
         }
     }
@@ -39,7 +45,59 @@ impl SceneHotReloader {
     pub fn clear(&mut self) {
         self.path = None;
         self.last_modified = None;
+        self.watched_assets.clear();
         self.last_status = "Idle".to_string();
+    }
+
+    /// Register an external 3D/Splat asset URI & resolved disk path for automatic mtime change detection.
+    pub fn watch_asset(&mut self, uri: impl Into<String>, path: PathBuf) {
+        let uri_str = uri.into();
+        if self.watched_assets.contains_key(&uri_str) {
+            return;
+        }
+        let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
+        self.watched_assets.insert(uri_str, (path, mtime));
+    }
+
+    /// Replace the full set of watched external assets (preserving existing known mtimes for unchanged URIs).
+    pub fn sync_watched_assets(&mut self, assets: &[(String, PathBuf)]) {
+        let mut next = HashMap::with_capacity(assets.len());
+        for (uri, path) in assets {
+            if let Some(prev) = self.watched_assets.get(uri) {
+                if prev.0 == *path {
+                    next.insert(uri.clone(), prev.clone());
+                    continue;
+                }
+            }
+            let mtime = std::fs::metadata(path).and_then(|m| m.modified()).ok();
+            next.insert(uri.clone(), (path.clone(), mtime));
+        }
+        self.watched_assets = next;
+    }
+
+    /// Poll watched external asset files and return any `(uri, path)` entries whose mtime changed on disk.
+    pub fn poll_changed_assets(&mut self) -> Vec<(String, PathBuf)> {
+        if !self.enabled || self.watched_assets.is_empty() {
+            return Vec::new();
+        }
+        if self.last_asset_poll.elapsed() < self.poll_interval {
+            return Vec::new();
+        }
+        self.last_asset_poll = Instant::now();
+        let mut changed = Vec::new();
+        for (uri, (path, last_mtime)) in &mut self.watched_assets {
+            let Ok(mtime) = std::fs::metadata(path.as_path()).and_then(|m| m.modified()) else {
+                continue;
+            };
+            if *last_mtime != Some(mtime) {
+                *last_mtime = Some(mtime);
+                changed.push((uri.clone(), path.clone()));
+            }
+        }
+        if !changed.is_empty() {
+            self.last_status = format!("Asset changed ({} file(s))", changed.len());
+        }
+        changed
     }
 
     /// Return the watched path whenever its modification timestamp changes (works for both

@@ -503,6 +503,10 @@ pub struct SkeletonComp {
     pub ik_targets: Vec<TwoBoneIkTarget>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aim_constraints: Vec<AimConstraint>,
+    /// Optional explicit per-bone inverse bind matrices imported from glTF 2.0 `skins[].inverseBindMatrices`
+    /// (column-major 4x4). When empty, inverse bind poses are derived automatically from `rig.bones` rest poses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub authored_inv_bind_poses: Vec<[f32; 16]>,
 
     // ── Transient runtime evaluation cache (stripped on serde, isolated in Play snapshots) ──
     #[serde(skip)]
@@ -537,6 +541,7 @@ impl Default for SkeletonComp {
             show_gizmos: true,
             ik_targets: Vec::new(),
             aim_constraints: Vec::new(),
+            authored_inv_bind_poses: Vec::new(),
             local_poses: Vec::new(),
             world_bones: Vec::new(),
             skin_matrices: Vec::new(),
@@ -560,7 +565,17 @@ impl SkeletonComp {
             return;
         }
         self.local_poses = self.rig.rest_poses();
-        let (_, inv_bind) = self.rig.compute_bind_and_inverse_bind();
+        let inv_bind = if self.authored_inv_bind_poses.len() == n {
+            self.authored_inv_bind_poses
+                .iter()
+                .map(|cols| {
+                    let m = Mat4::from_cols_array(cols);
+                    if m.is_finite() { m } else { Mat4::IDENTITY }
+                })
+                .collect()
+        } else {
+            self.rig.compute_bind_and_inverse_bind().1
+        };
         self.inv_bind_poses = inv_bind;
         let (world, skin) =
             self.rig

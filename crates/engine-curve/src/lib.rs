@@ -9,8 +9,8 @@ pub mod curve1d;
 pub mod spline3d;
 
 pub use components::{
-    SplineComp, SplineFollowerComp, SplineFollowerRuntime, SplineLoopMode, SplineSweepComp,
-    SweepProfile,
+    ProfileStation, SplineComp, SplineFollowerComp, SplineFollowerRuntime, SplineLoopMode,
+    SplineSweepComp, SweepProfile,
 };
 pub use curve1d::{
     ColorGradient, Curve1D, CurveKey, Easing, GradientBlendMode, GradientStop, KeyInterp,

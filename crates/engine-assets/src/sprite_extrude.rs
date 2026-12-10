@@ -133,7 +133,7 @@ pub fn sprite_extrude_to_destructible(
 
     let recipe = VoxelRecipe::Custom {
         dims: vol.dims,
-        cells: vol.cells.clone(),
+        cells: vol.to_dense_cells(),
     };
     let mut dv = DestructibleVoxelComp::new(recipe, vs);
     dv.anchor_policy = AnchorPolicy::BottomLayer;

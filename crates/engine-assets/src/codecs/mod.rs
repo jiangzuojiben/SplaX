@@ -1,16 +1,18 @@
 pub mod compressed_ply;
+pub mod fbx_bridge;
 pub mod gltf_codec;
 pub mod mesh_to_splats;
 pub mod obj_codec;
 pub mod ply_codec;
 pub mod spz_codec;
+pub mod stl_codec;
 pub mod vox_codec;
 
 use engine_splat::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, compute_bounds, covariance_from_quat_scale,
     decompose_covariance_jacobi,
 };
-use glam::{Mat3, Quat, Vec3};
+use glam::{Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
@@ -27,9 +29,11 @@ pub enum AssetFormat {
     Spz,
     DotSplat,
     InkRaw,
+    SpxgV2,
     Glb,
     Gltf,
     Obj,
+    Stl,
     Vox,
 }
 
@@ -59,10 +63,12 @@ impl AssetFormat {
             }
             "spz" | "gsz" => Some(AssetFormat::Spz),
             "splat" | "dot-splat" | "dot_splat" => Some(AssetFormat::DotSplat),
-            "bin" | "f32" | "ink" | "raw" => Some(AssetFormat::InkRaw),
+            "bin" | "f32" | "ink" | "raw" | "spxg" => Some(AssetFormat::InkRaw),
+            "spxg2" | "spxg_v2" | "spxg-v2" => Some(AssetFormat::SpxgV2),
             "glb" => Some(AssetFormat::Glb),
             "gltf" => Some(AssetFormat::Gltf),
             "obj" => Some(AssetFormat::Obj),
+            "stl" => Some(AssetFormat::Stl),
             "vox" => Some(AssetFormat::Vox),
             _ => None,
         }
@@ -75,24 +81,82 @@ impl AssetFormat {
             AssetFormat::Spz => "spz",
             AssetFormat::DotSplat => "splat",
             AssetFormat::InkRaw => "bin",
+            AssetFormat::SpxgV2 => "spxg2",
             AssetFormat::Glb => "glb",
             AssetFormat::Gltf => "gltf",
             AssetFormat::Obj => "obj",
+            AssetFormat::Stl => "stl",
             AssetFormat::Vox => "vox",
         }
     }
 
     pub fn label(self) -> &'static str {
         match self {
-            AssetFormat::Ply => "3DGS PLY",
+            AssetFormat::Ply => "3DGS / Mesh PLY",
             AssetFormat::CompressedPly => "PlayCanvas Compressed PLY",
             AssetFormat::Spz => "Niantic SPZ",
             AssetFormat::DotSplat => "Antimatter15 .splat",
             AssetFormat::InkRaw => "SplaX/Ink 64B Raw",
+            AssetFormat::SpxgV2 => "SplaX SPXG v2 Streamable",
             AssetFormat::Glb => "glTF 2.0 Binary (.glb)",
             AssetFormat::Gltf => "glTF 2.0 (.gltf)",
             AssetFormat::Obj => "Wavefront OBJ",
+            AssetFormat::Stl => "STL Triangle Mesh (.stl)",
             AssetFormat::Vox => "MagicaVoxel VOX",
+        }
+    }
+}
+
+/// Pivot recentering policy applied after decoding an external 3D asset.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PivotMode {
+    /// Keep the asset's authored local origin untouched.
+    #[default]
+    KeepOrigin,
+    /// Shift the asset so its bounding box center sits at `(0, 0, 0)`.
+    Center,
+    /// Shift the asset so its horizontal center sits at `(0, _, 0)` and its bottom sits at `y = 0`.
+    BottomCenter,
+}
+
+/// Source up-axis override for CAD / DCC exports (e.g. Blender/Z-up STL/OBJ/FBX).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum UpAxis {
+    /// Keep the codec's native convention (`Y-up` for glTF/OBJ/STL/VOX, `OpenCV` for 3DGS PLY/SPZ).
+    #[default]
+    Auto,
+    /// Asset is already Y-up.
+    YUp,
+    /// Asset is Z-up (rotates `-90°` around X so `+Z` becomes `+Y`).
+    ZUp,
+}
+
+/// Structured diagnostics produced when importing or previewing an external 3D asset.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ImportDiagnostics {
+    pub splat_count: usize,
+    pub material_count: usize,
+    pub bone_count: usize,
+    pub animation_count: usize,
+    pub sh_degree: u8,
+    pub bounds_min: [f32; 3],
+    pub bounds_max: [f32; 3],
+    pub warnings: Vec<String>,
+}
+
+impl ImportDiagnostics {
+    pub fn from_world(wb: &WorldBuffer) -> Self {
+        Self {
+            splat_count: wb.splats.len(),
+            material_count: wb.materials.len(),
+            bone_count: wb.skeleton.as_ref().map(|s| s.bones.len()).unwrap_or(0),
+            animation_count: wb.animations.len(),
+            sh_degree: wb.sh.degree,
+            bounds_min: wb.bounds_min.to_array(),
+            bounds_max: wb.bounds_max.to_array(),
+            warnings: wb.import_warnings.clone(),
         }
     }
 }
@@ -101,10 +165,10 @@ impl AssetFormat {
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CoordSystem {
-    /// Automatic per-format default: `OpenCvYDown` for PLY/.splat/SPZ, `SplaxYUp` for glTF/OBJ/VOX.
+    /// Automatic per-format default: `OpenCvYDown` for PLY/.splat/SPZ, `SplaxYUp` for glTF/OBJ/STL/VOX.
     #[default]
     Auto,
-    /// Right-handed Y-up, -Z forward (SplaX / glTF / OBJ).
+    /// Right-handed Y-up, -Z forward (SplaX / glTF / OBJ / STL).
     SplaxYUp,
     /// Right-handed Y-down, +Z forward (COLMAP / 3DGS PLY / Scaniverse SPZ).
     OpenCvYDown,
@@ -120,8 +184,10 @@ impl CoordSystem {
                 AssetFormat::Glb
                 | AssetFormat::Gltf
                 | AssetFormat::Obj
+                | AssetFormat::Stl
                 | AssetFormat::Vox
-                | AssetFormat::InkRaw => CoordSystem::SplaxYUp,
+                | AssetFormat::InkRaw
+                | AssetFormat::SpxgV2 => CoordSystem::SplaxYUp,
             },
             other => other,
         }
@@ -136,6 +202,8 @@ pub enum GltfExportMode {
     /// vertex colors + PBR material so Blender / Unity / Godot / OS viewers render out-of-the-box.
     #[default]
     TriangleMesh,
+    /// Reconstruct a watertight single-shell triangle mesh via Surface Nets (ideal for SDF/CSG/Voxel & DCC import!).
+    SurfaceNetsMesh,
     /// Export ratified Khronos `KHR_gaussian_splatting` `POINTS` primitive with `COLOR_0` fallback.
     GaussianSplat,
     /// Export `KHR_gaussian_splatting` + `KHR_gaussian_splatting_compression_spz` (embedded SPZ v3 stream).
@@ -169,6 +237,21 @@ pub struct AssetImportOptions {
     /// Assign distinct `outline_group_id` per glTF material for sharper pixel outlines (default `true`).
     #[serde(default = "default_true")]
     pub material_outline_groups: bool,
+    /// Uniform scale multiplier applied after import (e.g. `0.01` for cm-authored assets; default `1.0`).
+    #[serde(default = "default_unit_scale")]
+    pub unit_scale: f32,
+    /// Optional target maximum AABB extent (e.g. `Some(2.0)` normalizes any asset to fit a 2m cube).
+    #[serde(default)]
+    pub normalize_extent: Option<f32>,
+    /// Pivot recentering mode applied after decoding (`KeepOrigin`, `Center`, `BottomCenter`).
+    #[serde(default)]
+    pub pivot_mode: PivotMode,
+    /// Source up-axis override (`Auto`, `YUp`, `ZUp` rotates `-90°` around X).
+    #[serde(default)]
+    pub up_axis: UpAxis,
+    /// Fit anisotropic ellipse covariance aligned to triangle longest edges (default `true`).
+    #[serde(default = "default_true")]
+    pub anisotropic_fit: bool,
     /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
     #[serde(skip)]
     pub base_dir: Option<std::path::PathBuf>,
@@ -191,6 +274,11 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("adaptive_detail", &self.adaptive_detail)
             .field("bake_double_sided", &self.bake_double_sided)
             .field("material_outline_groups", &self.material_outline_groups)
+            .field("unit_scale", &self.unit_scale)
+            .field("normalize_extent", &self.normalize_extent)
+            .field("pivot_mode", &self.pivot_mode)
+            .field("up_axis", &self.up_axis)
+            .field("anisotropic_fit", &self.anisotropic_fit)
             .field("base_dir", &self.base_dir)
             .field("has_byte_source", &self.byte_source.is_some())
             .field("base_uri", &self.base_uri)
@@ -208,6 +296,11 @@ impl PartialEq for AssetImportOptions {
             && self.adaptive_detail == other.adaptive_detail
             && self.bake_double_sided == other.bake_double_sided
             && self.material_outline_groups == other.material_outline_groups
+            && self.unit_scale == other.unit_scale
+            && self.normalize_extent == other.normalize_extent
+            && self.pivot_mode == other.pivot_mode
+            && self.up_axis == other.up_axis
+            && self.anisotropic_fit == other.anisotropic_fit
             && self.base_dir == other.base_dir
             && self.base_uri == other.base_uri
     }
@@ -220,6 +313,9 @@ fn default_max_texture_dim() -> u32 {
     1024
 }
 fn default_adaptive_detail() -> f32 {
+    1.0
+}
+fn default_unit_scale() -> f32 {
     1.0
 }
 fn default_true() -> bool {
@@ -237,6 +333,11 @@ impl Default for AssetImportOptions {
             adaptive_detail: default_adaptive_detail(),
             bake_double_sided: true,
             material_outline_groups: true,
+            unit_scale: default_unit_scale(),
+            normalize_extent: None,
+            pivot_mode: PivotMode::KeepOrigin,
+            up_axis: UpAxis::Auto,
+            anisotropic_fit: true,
             base_dir: None,
             byte_source: None,
             base_uri: None,
@@ -265,6 +366,21 @@ impl AssetImportOptions {
             },
             bake_double_sided: self.bake_double_sided,
             material_outline_groups: self.material_outline_groups,
+            unit_scale: if self.unit_scale.is_finite() && self.unit_scale > 0.0 {
+                self.unit_scale.clamp(0.0001, 1000.0)
+            } else {
+                1.0
+            },
+            normalize_extent: self.normalize_extent.and_then(|v| {
+                if v.is_finite() && v > 0.0 {
+                    Some(v.clamp(0.05, 1000.0))
+                } else {
+                    None
+                }
+            }),
+            pivot_mode: self.pivot_mode,
+            up_axis: self.up_axis,
+            anisotropic_fit: self.anisotropic_fit,
             base_dir: self.base_dir.clone(),
             byte_source: self.byte_source.clone(),
             base_uri: self.base_uri.clone(),
@@ -331,6 +447,28 @@ impl AssetImportOptions {
         mix(&mut h, s.adaptive_detail.to_bits() as u64);
         mix(&mut h, u64::from(s.bake_double_sided));
         mix(&mut h, u64::from(s.material_outline_groups));
+        mix(&mut h, s.unit_scale.to_bits() as u64);
+        mix(
+            &mut h,
+            s.normalize_extent.map(|v| v.to_bits() as u64).unwrap_or(0),
+        );
+        mix(
+            &mut h,
+            match s.pivot_mode {
+                PivotMode::KeepOrigin => 0,
+                PivotMode::Center => 1,
+                PivotMode::BottomCenter => 2,
+            },
+        );
+        mix(
+            &mut h,
+            match s.up_axis {
+                UpAxis::Auto => 0,
+                UpAxis::YUp => 1,
+                UpAxis::ZUp => 2,
+            },
+        );
+        mix(&mut h, u64::from(s.anisotropic_fit));
         h
     }
 }
@@ -535,16 +673,110 @@ pub fn splat_to_gaussian(s: &SplatGpu, coord: CoordSystem) -> (Vec3, Vec3, Quat,
     (pos, scale, quat, rgb, op)
 }
 
+/// Apply post-decode up-axis rotation, uniform scale / target extent normalization, and pivot recentering
+/// cleanly to splats, bounds, and any attached skeleton.
+pub fn apply_import_normalization(wb: &mut WorldBuffer, opts: &AssetImportOptions) {
+    let s = opts.sanitized();
+    let do_z_up = s.up_axis == UpAxis::ZUp;
+    let has_scale = (s.unit_scale - 1.0).abs() > 1e-5;
+    let has_norm = s.normalize_extent.is_some();
+    let has_pivot = s.pivot_mode != PivotMode::KeepOrigin;
+    if !do_z_up && !has_scale && !has_norm && !has_pivot {
+        return;
+    }
+
+    let rot = if do_z_up {
+        Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2)
+    } else {
+        Mat4::IDENTITY
+    };
+    let mut pre_xf = Mat4::from_scale(Vec3::splat(s.unit_scale)) * rot;
+
+    if let Some(target_ext) = s.normalize_extent {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for sp in &wb.splats {
+            let p = pre_xf.transform_point3(sp.position());
+            if p.is_finite() {
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
+        let max_ext = (bmax - bmin).max_element();
+        if max_ext.is_finite() && max_ext > 1e-5 {
+            pre_xf = Mat4::from_scale(Vec3::splat(target_ext / max_ext)) * pre_xf;
+        }
+    }
+
+    let mut shift = Vec3::ZERO;
+    if has_pivot {
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        for sp in &wb.splats {
+            let p = pre_xf.transform_point3(sp.position());
+            if p.is_finite() {
+                bmin = bmin.min(p);
+                bmax = bmax.max(p);
+            }
+        }
+        if bmin.is_finite() && bmax.is_finite() {
+            let center = (bmin + bmax) * 0.5;
+            shift = match s.pivot_mode {
+                PivotMode::KeepOrigin => Vec3::ZERO,
+                PivotMode::Center => -center,
+                PivotMode::BottomCenter => Vec3::new(-center.x, -bmin.y, -center.z),
+            };
+        }
+    }
+
+    let total_xf = Mat4::from_translation(shift) * pre_xf;
+    for sp in &mut wb.splats {
+        *sp = sp.transformed(total_xf);
+    }
+    if let Some(ref mut skel) = wb.skeleton {
+        let inv_xf = total_xf.inverse();
+        let (ts, tr, tt) = total_xf.to_scale_rotation_translation();
+        for bone in &mut skel.bones {
+            bone.inverse_bind_matrix = bone.inverse_bind_matrix * inv_xf;
+            if bone.parent.is_none() {
+                bone.rest_translation = total_xf.transform_point3(bone.rest_translation);
+                bone.rest_rotation = (tr * bone.rest_rotation).normalize();
+                bone.rest_scale *= ts;
+            }
+        }
+        let _ = tt;
+    }
+    let (bmin, bmax) = compute_bounds(&wb.splats);
+    wb.bounds_min = bmin;
+    wb.bounds_max = bmax;
+}
+
 /// Import any supported external 3D or 3DGS file from disk into a `WorldBuffer`.
 pub fn import_splats_from_path(
     path: &Path,
     opts: &AssetImportOptions,
 ) -> Result<(WorldBuffer, AssetFormat), String> {
+    let ext_lower = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if ext_lower == "fbx" {
+        let mut resolved_opts = opts.sanitized();
+        if resolved_opts.base_dir.is_none() {
+            resolved_opts.base_dir = path.parent().map(|p| p.to_path_buf());
+        }
+        let mut wb = fbx_bridge::import_fbx_via_bridge(path, &resolved_opts)?;
+        apply_import_normalization(&mut wb, &resolved_opts);
+        wb.source_path = Some(path.to_path_buf());
+        return Ok((wb, AssetFormat::Glb));
+    }
+
     let bytes = std::fs::read(path)
         .map_err(|e| format!("Failed to read asset '{}': {e}", path.display()))?;
     let mut format = AssetFormat::from_path(path).ok_or_else(|| {
         format!(
-            "Unsupported 3D asset extension on '{}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .glb, .gltf, .obj, .vox",
+            "Unsupported 3D asset extension on '{}'. Supported: .ply, .compressed.ply, .spz, .splat, .bin, .spxg2, .glb, .gltf, .obj, .stl, .vox, .fbx",
             path.display()
         )
     })?;
@@ -570,7 +802,7 @@ pub fn import_splats_from_bytes(
     opts: &AssetImportOptions,
 ) -> Result<(WorldBuffer, AssetFormat), String> {
     let s_opts = opts.sanitized();
-    match format {
+    let (mut wb, actual_fmt) = match format {
         AssetFormat::Ply | AssetFormat::CompressedPly => {
             if compressed_ply::is_compressed_ply(bytes) {
                 let wb = compressed_ply::decode_compressed_ply(
@@ -578,14 +810,17 @@ pub fn import_splats_from_bytes(
                     bytes,
                     s_opts.coord_system.resolve_for(AssetFormat::CompressedPly),
                 )?;
-                Ok((wb, AssetFormat::CompressedPly))
+                (wb, AssetFormat::CompressedPly)
+            } else if ply_codec::is_mesh_ply(bytes) {
+                let wb = ply_codec::decode_mesh_ply(name, bytes, &s_opts)?;
+                (wb, AssetFormat::Ply)
             } else {
                 let wb = ply_codec::decode_3dgs_ply(
                     name,
                     bytes,
                     s_opts.coord_system.resolve_for(AssetFormat::Ply),
                 )?;
-                Ok((wb, AssetFormat::Ply))
+                (wb, AssetFormat::Ply)
             }
         }
         AssetFormat::Spz => {
@@ -594,7 +829,7 @@ pub fn import_splats_from_bytes(
                 bytes,
                 s_opts.coord_system.resolve_for(AssetFormat::Spz),
             )?;
-            Ok((wb, AssetFormat::Spz))
+            (wb, AssetFormat::Spz)
         }
         AssetFormat::DotSplat => {
             let wb = ply_codec::decode_dot_splat(
@@ -602,29 +837,44 @@ pub fn import_splats_from_bytes(
                 bytes,
                 s_opts.coord_system.resolve_for(AssetFormat::DotSplat),
             )?;
-            Ok((wb, AssetFormat::DotSplat))
+            (wb, AssetFormat::DotSplat)
         }
         AssetFormat::InkRaw => {
-            let wb = crate::loader::parse_ink_raw_bytes(name, bytes)?;
-            Ok((wb, AssetFormat::InkRaw))
+            if crate::spxg_v2::is_spxg_v2_bytes(bytes) {
+                let wb = crate::spxg_v2::decode_spxg_v2_full_leaf_world(name, bytes)?;
+                (wb, AssetFormat::SpxgV2)
+            } else {
+                let wb = crate::loader::parse_ink_raw_bytes(name, bytes)?;
+                (wb, AssetFormat::InkRaw)
+            }
+        }
+        AssetFormat::SpxgV2 => {
+            let wb = crate::spxg_v2::decode_spxg_v2_full_leaf_world(name, bytes)?;
+            (wb, AssetFormat::SpxgV2)
         }
         AssetFormat::Glb => {
             let wb = gltf_codec::decode_glb(name, bytes, &s_opts)?;
-            Ok((wb, AssetFormat::Glb))
+            (wb, AssetFormat::Glb)
         }
         AssetFormat::Gltf => {
             let wb = gltf_codec::decode_gltf(name, bytes, &s_opts)?;
-            Ok((wb, AssetFormat::Gltf))
+            (wb, AssetFormat::Gltf)
         }
         AssetFormat::Obj => {
             let wb = obj_codec::decode_obj(name, bytes, &s_opts)?;
-            Ok((wb, AssetFormat::Obj))
+            (wb, AssetFormat::Obj)
+        }
+        AssetFormat::Stl => {
+            let wb = stl_codec::decode_stl(name, bytes, &s_opts)?;
+            (wb, AssetFormat::Stl)
         }
         AssetFormat::Vox => {
             let wb = vox_codec::decode_vox_to_splats(name, bytes, &s_opts)?;
-            Ok((wb, AssetFormat::Vox))
+            (wb, AssetFormat::Vox)
         }
-    }
+    };
+    apply_import_normalization(&mut wb, &s_opts);
+    Ok((wb, actual_fmt))
 }
 
 /// Export a slice of `SplatGpu` into bytes in the requested standard 3D or compressed 3DGS format.
@@ -650,14 +900,23 @@ pub fn export_splats_to_bytes(
         ),
         AssetFormat::DotSplat => Ok(ply_codec::encode_dot_splat(splats, coord)),
         AssetFormat::InkRaw => Ok(bytemuck::cast_slice(splats).to_vec()),
+        AssetFormat::SpxgV2 => {
+            let wb = WorldBuffer::from_splats("SpxgV2Export", splats.to_vec());
+            let (bytes, _) = crate::spxg_v2::encode_spxg_v2_from_world(
+                &wb,
+                engine_splat::chunk_lod::ChunkLodConfig::default(),
+            )?;
+            Ok(bytes)
+        }
         AssetFormat::Glb => gltf_codec::encode_glb(splats, opts),
         AssetFormat::Gltf => gltf_codec::encode_gltf_embedded(splats, opts),
         AssetFormat::Obj => Ok(obj_codec::encode_obj(splats, coord)),
+        AssetFormat::Stl => Ok(stl_codec::encode_stl(splats, coord)),
         AssetFormat::Vox => vox_codec::encode_splats_to_vox(splats, opts.vox_voxel_size),
     }
 }
 
-/// Export a full `WorldBuffer` (preserving embedded `materials` & SH1-3 sideband when supported).
+/// Export a full `WorldBuffer` (preserving embedded `materials`, SH1-3 & skinning sidebands when supported).
 pub fn export_world_buffer_to_bytes(
     world: &WorldBuffer,
     opts: &AssetExportOptions,
@@ -670,6 +929,13 @@ pub fn export_world_buffer_to_bytes(
         .then_some(&world.sh);
     match opts.format {
         AssetFormat::InkRaw => crate::loader::encode_spxg_bundle(world, opts.morton_sort),
+        AssetFormat::SpxgV2 => {
+            let (bytes, _) = crate::spxg_v2::encode_spxg_v2_from_world(
+                world,
+                engine_splat::chunk_lod::ChunkLodConfig::default(),
+            )?;
+            Ok(bytes)
+        }
         AssetFormat::Spz => spz_codec::encode_spz_with_sh(
             &world.splats,
             sh_opt,
@@ -2274,5 +2540,384 @@ end_header\n".to_vec();
         }
         assert!(saw_tilted_2ch_n, "2-channel normal map (`B=0`) must reconstruct +nz and tilt normal");
         assert!(saw_dds_warm, "MSFT_texture_dds fallback must supply warm orange-gold diffuse color");
+    }
+
+    #[test]
+    fn phase1_stl_ascii_binary_mesh_ply_and_normalization_roundtrip() {
+        // 1. ASCII STL cube face -> splats -> Binary STL roundtrip
+        let ascii_stl = "solid test_tri\n\
+            facet normal 0 0 1\n\
+              outer loop\n\
+                vertex 0 0 0\n\
+                vertex 2 0 0\n\
+                vertex 0 2 0\n\
+              endloop\n\
+            endfacet\n\
+            endsolid test_tri\n";
+        let (wb_stl, fmt) = import_splats_from_bytes(
+            "tri.stl",
+            ascii_stl.as_bytes(),
+            AssetFormat::Stl,
+            &AssetImportOptions {
+                pivot_mode: PivotMode::BottomCenter,
+                up_axis: UpAxis::ZUp,
+                normalize_extent: Some(4.0),
+                ..AssetImportOptions::default()
+            },
+        )
+        .expect("ASCII STL must decode");
+        assert_eq!(fmt, AssetFormat::Stl);
+        assert!(!wb_stl.splats.is_empty());
+        // BottomCenter places min.y near 0 and max extent near 4.0!
+        assert!(wb_stl.bounds_min.y.abs() < 0.05, "min_y={}", wb_stl.bounds_min.y);
+        let ext = (wb_stl.bounds_max - wb_stl.bounds_min).max_element();
+        assert!((ext - 4.0).abs() < 0.15, "normalized extent expected ~4.0, got {ext}");
+
+        let bin_stl = export_splats_to_bytes(
+            &wb_stl.splats,
+            &AssetExportOptions {
+                format: AssetFormat::Stl,
+                ..AssetExportOptions::default()
+            },
+        )
+        .expect("Binary STL export must succeed");
+        assert!(bin_stl.len() >= 84 + 50);
+        let (wb_bin, _) = import_splats_from_bytes(
+            "out.stl",
+            &bin_stl,
+            AssetFormat::Stl,
+            &AssetImportOptions::default(),
+        )
+        .expect("Binary STL re-import must succeed");
+        assert!(!wb_bin.splats.is_empty());
+
+        // 2. Mesh PLY (with `element face` & `property list`) auto-detected and baked!
+        let mesh_ply = "ply\n\
+            format ascii 1.0\n\
+            element vertex 4\n\
+            property float x\n\
+            property float y\n\
+            property float z\n\
+            property uchar red\n\
+            property uchar green\n\
+            property uchar blue\n\
+            element face 2\n\
+            property list uchar int vertex_indices\n\
+            end_header\n\
+            0 0 0 255 60 60\n\
+            1 0 0 255 60 60\n\
+            1 1 0 255 60 60\n\
+            0 1 0 255 60 60\n\
+            3 0 1 2\n\
+            3 0 2 3\n";
+        assert!(ply_codec::is_mesh_ply(mesh_ply.as_bytes()));
+        let (wb_mply, fmt_mply) = import_splats_from_bytes(
+            "quad_mesh.ply",
+            mesh_ply.as_bytes(),
+            AssetFormat::Ply,
+            &AssetImportOptions::default(),
+        )
+        .expect("Mesh PLY must auto-detect and bake");
+        assert_eq!(fmt_mply, AssetFormat::Ply);
+        assert!(wb_mply.splats.len() > 8, "Mesh PLY must surface-sample > 8 splats, got {}", wb_mply.splats.len());
+        let (rgb, _) = unpack_rgb_ramp(wb_mply.splats[0].cov0_color[3]);
+        assert!(rgb[0] > 230 && rgb[1] < 90, "Mesh PLY red vertex color expected, got {rgb:?}");
+    }
+
+    #[test]
+    fn phase1_linear_pbr_anisotropic_fit_and_gltf_skeleton_animation() {
+        use base64::Engine as _;
+
+        // 1. Verify linear PBR color multiplication: linear baseColorFactor=0.5 * sRGB tex(188 ≈ 0.5 lin) -> 0.25 lin ≈ sRGB 137!
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([188, 188, 188, 255]));
+            let mut cur = std::io::Cursor::new(&mut png_bytes);
+            img.write_to(&mut cur, image::ImageFormat::Png).unwrap();
+        }
+        let tex_img = mesh_to_splats::TextureImage::from_png_bytes(&png_bytes).unwrap();
+        let prim = mesh_to_splats::MeshPrimitive {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(4.0, 0.0, 0.0), // elongated 4:0.4 triangle -> anisotropic covariance!
+                Vec3::new(0.0, 0.4, 0.0),
+            ],
+            normals: vec![Vec3::Z; 3],
+            uvs: vec![glam::Vec2::ZERO, glam::Vec2::X, glam::Vec2::Y],
+            indices: vec![0, 1, 2],
+            base_color: [0.5, 0.5, 0.5, 1.0],
+            texture: Some(mesh_to_splats::TextureBinding::from_image(tex_img)),
+            ..Default::default()
+        };
+        let wb = mesh_to_splats::bake_mesh_primitives_to_splats(
+            "lin_aniso",
+            &[prim],
+            &AssetImportOptions {
+                anisotropic_fit: true,
+                stylize_pixel: false,
+                res: Some(0.15),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let (rgb, _) = unpack_rgb_ramp(wb.splats[0].cov0_color[3]);
+        // Exact linear product 0.5 * 0.5028 = 0.2514 -> sRGB ~ 137 (old double-sRGB bug yielded ~94!)
+        assert!(
+            (rgb[0] as i32 - 137).abs() <= 4,
+            "Linear PBR color expected ~137, got {}",
+            rgb[0]
+        );
+        // Check anisotropic covariance along X vs Y
+        let (_, sc) = decompose_covariance_jacobi(wb.splats[0].cov3d());
+        let max_s = sc.max_element();
+        let mid_s = (sc.x + sc.y + sc.z) - max_s - sc.min_element();
+        assert!(
+            max_s / mid_s.max(1e-5) > 1.3,
+            "Anisotropic ellipse must elongate along longest edge: sc={sc:?}"
+        );
+
+        // 2. glTF 2.0 `skins[]` + `animations[]` (`LINEAR` rotation) + `TRIANGLE_STRIP`
+        let positions: [[f32; 3]; 4] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [1.0, 1.0, 0.0],
+        ];
+        let joints: [[u16; 4]; 4] = [[0, 0, 0, 0], [0, 0, 0, 0], [1, 0, 0, 0], [1, 0, 0, 0]];
+        let weights: [[f32; 4]; 4] = [[1.0, 0.0, 0.0, 0.0]; 4];
+        let ibms: [[f32; 16]; 2] = [
+            Mat4::IDENTITY.to_cols_array(),
+            Mat4::from_translation(Vec3::new(0.0, -0.5, 0.0)).to_cols_array(),
+        ];
+        let times: [f32; 2] = [0.0, 1.0];
+        let rots: [[f32; 4]; 2] = [
+            Quat::IDENTITY.to_array(),
+            Quat::from_rotation_z(std::f32::consts::FRAC_PI_4).to_array(),
+        ];
+        let mut bin = Vec::new();
+        let push_bytes = |b: &mut Vec<u8>, s: &[u8]| -> (usize, usize) {
+            let off = b.len();
+            b.extend_from_slice(s);
+            while b.len() % 4 != 0 {
+                b.push(0);
+            }
+            (off, s.len())
+        };
+        let (p_off, p_len) = push_bytes(&mut bin, bytemuck::cast_slice(&positions));
+        let (j_off, j_len) = push_bytes(&mut bin, bytemuck::cast_slice(&joints));
+        let (w_off, w_len) = push_bytes(&mut bin, bytemuck::cast_slice(&weights));
+        let (i_off, i_len) = push_bytes(&mut bin, bytemuck::cast_slice(&ibms));
+        let (t_off, t_len) = push_bytes(&mut bin, bytemuck::cast_slice(&times));
+        let (r_off, r_len) = push_bytes(&mut bin, bytemuck::cast_slice(&rots));
+        let uri = format!(
+            "data:application/octet-stream;base64,{}",
+            base64::engine::general_purpose::STANDARD.encode(&bin)
+        );
+        let root = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "buffers": [{ "uri": uri, "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": p_off, "byteLength": p_len },
+                { "buffer": 0, "byteOffset": j_off, "byteLength": j_len },
+                { "buffer": 0, "byteOffset": w_off, "byteLength": w_len },
+                { "buffer": 0, "byteOffset": i_off, "byteLength": i_len },
+                { "buffer": 0, "byteOffset": t_off, "byteLength": t_len },
+                { "buffer": 0, "byteOffset": r_off, "byteLength": r_len }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 4, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 4, "type": "VEC4" },
+                { "bufferView": 2, "componentType": 5126, "count": 4, "type": "VEC4" },
+                { "bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4" },
+                { "bufferView": 4, "componentType": 5126, "count": 2, "type": "SCALAR" },
+                { "bufferView": 5, "componentType": 5126, "count": 2, "type": "VEC4" }
+            ],
+            "meshes": [{
+                "primitives": [{
+                    "mode": 5, // TRIANGLE_STRIP
+                    "attributes": { "POSITION": 0, "JOINTS_0": 1, "WEIGHTS_0": 2 }
+                }]
+            }],
+            "nodes": [
+                { "name": "RootMesh", "mesh": 0, "skin": 0, "children": [1] },
+                { "name": "Hips", "translation": [0.0, 0.0, 0.0], "children": [2] },
+                { "name": "Spine", "translation": [0.0, 0.5, 0.0] }
+            ],
+            "skins": [{
+                "name": "HeroRig",
+                "joints": [1, 2],
+                "inverseBindMatrices": 3
+            }],
+            "animations": [{
+                "name": "Wave",
+                "samplers": [{ "input": 4, "output": 5, "interpolation": "LINEAR" }],
+                "channels": [{ "sampler": 0, "target": { "node": 2, "path": "rotation" } }]
+            }],
+            "scenes": [{ "nodes": [0] }],
+            "scene": 0
+        });
+        let gltf_bytes = serde_json::to_vec(&root).unwrap();
+        let wb_rig = gltf_codec::decode_gltf("hero.gltf", &gltf_bytes, &AssetImportOptions::default())
+            .expect("Skinned TRIANGLE_STRIP glTF must decode");
+        assert!(!wb_rig.splats.is_empty());
+        assert_eq!(wb_rig.skin_weights.len(), wb_rig.splats.len());
+        let skel = wb_rig.skeleton.as_ref().expect("Skeleton must be extracted");
+        assert_eq!(skel.name, "HeroRig");
+        assert_eq!(skel.bones.len(), 2);
+        assert_eq!(skel.bones[0].name, "Hips");
+        assert_eq!(skel.bones[1].name, "Spine");
+        assert_eq!(skel.bones[1].parent, Some(0));
+        assert_eq!(wb_rig.animations.len(), 1);
+        assert_eq!(wb_rig.animations[0].name, "Wave");
+        assert_eq!(wb_rig.animations[0].tracks.len(), 1);
+        assert_eq!(wb_rig.animations[0].tracks[0].rotation_keys.len(), 2);
+
+        // 3. SPXG v2 roundtrip preserving SH1 + skin_weights!
+        let mut wb_spxg = wb_rig.clone();
+        let sh_bytes = vec![145u8; wb_spxg.splats.len() * 9];
+        wb_spxg.sh = engine_splat::types::SplatShData {
+            degree: 1,
+            scale: 0.75,
+            coeffs_u8: sh_bytes,
+        };
+        let spxg2_bytes = export_world_buffer_to_bytes(
+            &wb_spxg,
+            &AssetExportOptions {
+                format: AssetFormat::SpxgV2,
+                ..Default::default()
+            },
+        )
+        .expect("SPXG v2 export with SH + skin_weights must succeed");
+        let (wb_rt, fmt_rt) = import_splats_from_bytes(
+            "hero.spxg2",
+            &spxg2_bytes,
+            AssetFormat::SpxgV2,
+            &AssetImportOptions::default(),
+        )
+        .expect("SPXG v2 decode with SH + skin_weights must succeed");
+        assert_eq!(fmt_rt, AssetFormat::SpxgV2);
+        assert_eq!(wb_rt.splats.len(), wb_spxg.splats.len());
+        assert_eq!(wb_rt.sh.degree, 1);
+        assert_eq!(wb_rt.sh.splat_count(), wb_rt.splats.len());
+        assert_eq!(wb_rt.skin_weights.len(), wb_rt.splats.len());
+    }
+
+    #[test]
+    fn phase2_surface_nets_mesh_ops_depth_rgbd_and_aseprite_flipbook() {
+        // 1. Surface Nets watertight sphere extraction + topology health + bevel + plane slice & cap + GLB export!
+        let sn = crate::mesh_ops::extract_surface_nets_from_sdf(
+            Vec3::splat(-0.6),
+            Vec3::splat(0.6),
+            crate::mesh_ops::SurfaceNetsConfig {
+                resolution: 0.10,
+                max_grid_dim: 48,
+                newton_iters: 2,
+                smooth_normals: true,
+            },
+            |p| p.length() - 0.45,
+            |_| [0.8, 0.3, 0.2, 1.0],
+        )
+        .expect("Surface Nets sphere must succeed");
+        let topo = crate::mesh_ops::check_topology_health(&sn);
+        assert!(topo.is_watertight, "Surface Nets sphere must be watertight: {topo:?}");
+        assert_eq!(topo.euler_characteristic, 2, "Closed sphere Euler V-E+F must equal 2, got {}", topo.euler_characteristic);
+
+        // Plane slice + cap keeps mesh closed (boundary_edges == 0)
+        let sliced = crate::mesh_ops::plane_slice_and_cap(&sn, Vec3::ZERO, Vec3::Y, true);
+        let sliced_topo = crate::mesh_ops::check_topology_health(&sliced);
+        assert!(sliced_topo.triangle_count > 20);
+        assert_eq!(sliced_topo.boundary_edges, 0, "Capped hemisphere slice must have 0 boundary edges: {sliced_topo:?}");
+
+        // Bevel hard edges on cube-like Surface Nets mesh
+        let cube_sn = crate::mesh_ops::extract_surface_nets_from_sdf(
+            Vec3::splat(-0.6),
+            Vec3::splat(0.6),
+            crate::mesh_ops::SurfaceNetsConfig {
+                resolution: 0.15,
+                max_grid_dim: 32,
+                newton_iters: 1,
+                smooth_normals: false,
+            },
+            |p| {
+                let q = p.abs() - Vec3::splat(0.4);
+                q.max(Vec3::ZERO).length() + q.x.max(q.y.max(q.z)).min(0.0)
+            },
+            |_| [0.5, 0.7, 0.9, 1.0],
+        )
+        .unwrap();
+        let beveled = crate::mesh_ops::bevel_hard_edges(&cube_sn, 35.0, 0.12);
+        assert!(beveled.indices.len() >= cube_sn.indices.len());
+        let glb = gltf_codec::encode_mesh_buffers_to_glb(&sn).expect("Surface Nets GLB export");
+        assert_eq!(&glb[0..4], b"glTF");
+
+        // 2. Depth RGB-D -> 3D splats with discontinuity culling
+        let mut rgb_png = Vec::new();
+        let mut depth_png = Vec::new();
+        {
+            let rgb_img = image::RgbaImage::from_pixel(16, 16, image::Rgba([80, 190, 240, 255]));
+            rgb_img
+                .write_to(&mut std::io::Cursor::new(&mut rgb_png), image::ImageFormat::Png)
+                .unwrap();
+            let mut d_img = image::GrayImage::new(16, 16);
+            for y in 0..16 {
+                for x in 0..16 {
+                    // Smooth ramp on left, abrupt cliff on right x >= 12
+                    let v = if x < 12 { 180 + (x as u8) * 3 } else { 20 };
+                    d_img.put_pixel(x, y, image::Luma([v]));
+                }
+            }
+            d_img
+                .write_to(&mut std::io::Cursor::new(&mut depth_png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let wb_depth = crate::depth_to_splat::decode_depth_rgbd_to_splats(
+            "rgbd_test",
+            &rgb_png,
+            &depth_png,
+            &crate::depth_to_splat::DepthImportOptions {
+                stride: 1,
+                ..Default::default()
+            },
+        )
+        .expect("RGB-D depth decode must succeed");
+        // Discontinuity guard must cull cliff border pixels so count < 256 while retaining smooth planes
+        assert!(wb_depth.splats.len() > 100 && wb_depth.splats.len() < 256, "got {}", wb_depth.splats.len());
+
+        // 3. Aseprite JSON + PNG sprite sheet flipbook decode
+        let mut sheet_png = Vec::new();
+        {
+            let mut img = image::RgbaImage::new(16, 8);
+            for y in 1..7 {
+                for x in 1..7 {
+                    img.put_pixel(x, y, image::Rgba([255, 100, 60, 255]));
+                    img.put_pixel(x + 8, y, image::Rgba([60, 220, 120, 255]));
+                }
+            }
+            img.write_to(&mut std::io::Cursor::new(&mut sheet_png), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let ase_json = serde_json::json!({
+            "frames": [
+                { "filename": "hero 0.ase", "frame": { "x": 0, "y": 0, "w": 8, "h": 8 }, "duration": 100 },
+                { "filename": "hero 1.ase", "frame": { "x": 8, "y": 0, "w": 8, "h": 8 }, "duration": 120 }
+            ],
+            "meta": {
+                "frameTags": [
+                    { "name": "Idle", "from": 0, "to": 1, "direction": "forward" }
+                ]
+            }
+        });
+        let flip = crate::aseprite_codec::decode_aseprite_flipbook(
+            "Hero",
+            &serde_json::to_vec(&ase_json).unwrap(),
+            &sheet_png,
+            0.08,
+            engine_splat::sprite_extrude::SpriteExtrudeProfile::Flat { depth_layers: 2 },
+        )
+        .expect("Aseprite flipbook decode must succeed");
+        assert_eq!(flip.frames.len(), 2);
+        assert_eq!(flip.tags.len(), 1);
+        assert_eq!(flip.tags[0].name, "Idle");
+        assert!(!flip.frames[0].splats.is_empty() && !flip.frames[1].splats.is_empty());
     }
 }

@@ -364,6 +364,8 @@ fn build_from_sdf(
     voxel_size: f32,
     anchor_policy: AnchorPolicy,
 ) -> VoxelVolume {
+    use engine_splat::interval::{Interval3, eval_shape_interval};
+
     let dims = sanitize_dims(dims);
     let mut vol = VoxelVolume::new_empty(dims, voxel_size, anchor_policy);
     if !material.is_solid() {
@@ -372,17 +374,53 @@ fn build_from_sdf(
 
     let center_y = 0.5 * dims[1] as f32 * voxel_size;
     let origin_offset = Vec3::new(0.0, center_y, 0.0);
+    const BRICK: u32 = 8;
 
-    for z in 0..dims[2] {
-        for y in 0..dims[1] {
-            for x in 0..dims[0] {
-                let p_sdf = vol.voxel_center_local(x, y, z) - origin_offset;
-                let d = shape.distance(p_sdf);
-                if d.is_finite() && d <= 0.0 {
-                    vol.set(x, y, z, material);
+    let mut bz = 0u32;
+    while bz < dims[2] {
+        let bz1 = (bz + BRICK).min(dims[2]);
+        let mut by = 0u32;
+        while by < dims[1] {
+            let by1 = (by + BRICK).min(dims[1]);
+            let mut bx = 0u32;
+            while bx < dims[0] {
+                let bx1 = (bx + BRICK).min(dims[0]);
+                let p_min = vol.voxel_center_local(bx, by, bz) - origin_offset;
+                let p_max = vol.voxel_center_local(bx1 - 1, by1 - 1, bz1 - 1) - origin_offset;
+                let iv = eval_shape_interval(shape, Interval3::from_aabb(p_min, p_max));
+                if iv.lo > 0.0 {
+                    // Entire 8^3 brick strictly outside SDF -> skip 512 evaluations!
+                    bx += BRICK;
+                    continue;
                 }
+                if iv.hi <= 0.0 {
+                    // Entire 8^3 brick strictly inside SDF -> fill directly without evaluating!
+                    for z in bz..bz1 {
+                        for y in by..by1 {
+                            for x in bx..bx1 {
+                                vol.set(x, y, z, material);
+                            }
+                        }
+                    }
+                    bx += BRICK;
+                    continue;
+                }
+                for z in bz..bz1 {
+                    for y in by..by1 {
+                        for x in bx..bx1 {
+                            let p_sdf = vol.voxel_center_local(x, y, z) - origin_offset;
+                            let d = shape.distance(p_sdf);
+                            if d.is_finite() && d <= 0.0 {
+                                vol.set(x, y, z, material);
+                            }
+                        }
+                    }
+                }
+                bx += BRICK;
             }
+            by += BRICK;
         }
+        bz += BRICK;
     }
 
     vol

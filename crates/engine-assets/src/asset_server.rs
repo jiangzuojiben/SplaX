@@ -2,8 +2,8 @@ use crate::codecs::AssetImportOptions;
 use crate::loader::load_asset_from_path_with_options;
 use engine_core::render_settings::AssetId;
 use engine_splat::types::{
-    MaterialGpu, SplatGpu, SplatShData, WorldBuffer, compute_bounds, pack_kind_footprint_mat,
-    unpack_kind_footprint,
+    ImportedAnimClip, ImportedSkeleton, MaterialGpu, SplatGpu, SplatShData, WorldBuffer,
+    compute_bounds, pack_kind_footprint_mat, unpack_kind_footprint,
 };
 use engine_volume::{VolumeAsset, VolumeBakeConfig, VolumePresetKind, bake_preset_volume};
 use glam::Vec3;
@@ -24,6 +24,12 @@ pub struct SplatAsset {
     pub materials: Vec<MaterialGpu>,
     /// Optional per-splat 4-bone skinning weights imported from glTF/GLB (`JOINTS_0`/`WEIGHTS_0`).
     pub skin_weights: Vec<([u16; 4], [f32; 4])>,
+    /// Optional imported skeleton hierarchy (glTF 2.0 `skins[]`).
+    pub skeleton: Option<ImportedSkeleton>,
+    /// Optional imported skeletal animation clips (glTF 2.0 `animations[]`).
+    pub animations: Vec<ImportedAnimClip>,
+    /// Non-fatal diagnostic warnings captured during import.
+    pub import_warnings: Vec<String>,
     /// Optional per-splat sidecar metadata (e.g. TerrainTrail reaction codes cached per chunk).
     pub extra_meta: Vec<u8>,
     /// Optional sideband quantized SH1-3 view-dependent color coefficients.
@@ -269,6 +275,9 @@ impl AssetServer {
                 splats,
                 materials: Vec::new(),
                 skin_weights: Vec::new(),
+                skeleton: None,
+                animations: Vec::new(),
+                import_warnings: Vec::new(),
                 extra_meta: Vec::new(),
                 sh: SplatShData::default(),
                 bounds_min,
@@ -302,6 +311,9 @@ impl AssetServer {
                 splats: wb.splats,
                 materials: wb.materials,
                 skin_weights: wb.skin_weights,
+                skeleton: wb.skeleton,
+                animations: wb.animations,
+                import_warnings: wb.import_warnings,
                 extra_meta: Vec::new(),
                 sh: wb.sh,
                 bounds_min,
@@ -365,6 +377,9 @@ impl AssetServer {
                 splats: wb.splats,
                 materials: wb.materials,
                 skin_weights: wb.skin_weights,
+                skeleton: wb.skeleton,
+                animations: wb.animations,
+                import_warnings: wb.import_warnings,
                 extra_meta: Vec::new(),
                 sh: wb.sh,
                 bounds_min,
@@ -508,6 +523,9 @@ impl AssetServer {
                         splats: wb.splats,
                         materials: wb.materials,
                         skin_weights: wb.skin_weights,
+                        skeleton: wb.skeleton,
+                        animations: wb.animations,
+                        import_warnings: wb.import_warnings,
                         extra_meta: Vec::new(),
                         sh: wb.sh,
                         bounds_min,
@@ -575,6 +593,9 @@ impl AssetServer {
                 splats,
                 materials: Vec::new(),
                 skin_weights: Vec::new(),
+                skeleton: None,
+                animations: Vec::new(),
+                import_warnings: Vec::new(),
                 extra_meta,
                 sh: SplatShData::default(),
                 bounds_min,
@@ -584,6 +605,60 @@ impl AssetServer {
             },
         );
         id
+    }
+
+    /// Invalidate all cached variants of an external asset URI (e.g. for live Re-import or disk hot-reload).
+    /// Returns the removed `AssetId`s so callers can evict matching GPU pool handles.
+    pub fn invalidate_uri(&mut self, uri: &str) -> Vec<AssetId> {
+        let trimmed = uri.trim();
+        let resolved = self.resolve_uri_path(trimmed);
+        let norm_rel = normalize_uri_with_base(&resolved, self.base_dir.as_deref());
+        let norm_abs = normalize_uri(&resolved);
+        let norm_slash = trimmed.replace('\\', "/");
+
+        let matches_target = |candidate: &str| -> bool {
+            candidate == trimmed
+                || candidate == norm_rel
+                || candidate == norm_abs
+                || candidate == norm_slash
+        };
+
+        let mut removed_ids: Vec<AssetId> = Vec::new();
+        self.uri_opts_index.retain(|(k_uri, _), &mut id| {
+            if matches_target(k_uri) {
+                if !removed_ids.contains(&id) {
+                    removed_ids.push(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        self.uri_index.retain(|k_uri, &mut id| {
+            if matches_target(k_uri) {
+                if !removed_ids.contains(&id) {
+                    removed_ids.push(id);
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for id in &removed_ids {
+            self.assets.remove(id);
+        }
+        self.volume_uri_cache.retain(|k_uri, _| !matches_target(k_uri));
+        removed_ids
+    }
+
+    /// Force-reload an external asset URI from disk/VFS with the specified `AssetImportOptions`.
+    pub fn reload_uri(
+        &mut self,
+        uri: &str,
+        opts: &AssetImportOptions,
+    ) -> Result<AssetId, String> {
+        let _ = self.invalidate_uri(uri);
+        self.ensure_uri_loaded_with_options(uri, opts)
     }
 
     /// Load and cache a `.cvol` Smolder sparse volume asset from disk (deduplicated by URI).

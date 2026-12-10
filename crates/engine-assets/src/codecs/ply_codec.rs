@@ -518,3 +518,448 @@ pub fn decode_dot_splat(
     }
     Ok(WorldBuffer::from_splats(name, splats))
 }
+
+/// Detect whether a `.ply` byte buffer represents a polygon triangle mesh (`element face N > 0`
+/// without 3DGS Gaussian attributes `f_dc_0`/`scale_0`).
+pub fn is_mesh_ply(bytes: &[u8]) -> bool {
+    let Ok((header_end, _)) = find_ply_header_end(bytes) else {
+        return false;
+    };
+    let Ok(header) = std::str::from_utf8(&bytes[..header_end]) else {
+        return false;
+    };
+    let mut face_count = 0usize;
+    let mut has_gs_prop = false;
+    for line in header.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() >= 3 && parts[0] == "element" && parts[1] == "face" {
+            face_count = parts[2].parse::<usize>().unwrap_or(0);
+        } else if parts.len() >= 3 && parts[0] == "property" {
+            let prop_name = parts.last().copied().unwrap_or("");
+            if prop_name == "f_dc_0" || prop_name == "scale_0" || prop_name == "rot_0" {
+                has_gs_prop = true;
+            }
+        }
+    }
+    face_count > 0 && !has_gs_prop
+}
+
+/// Decode a polygon mesh `.ply` (`ascii` or `binary_little_endian`, supporting vertex normals,
+/// vertex colors, and arbitrary `property list <count_ty> <idx_ty> vertex_indices` faces)
+/// into surface splats via `mesh_to_splats`.
+pub fn decode_mesh_ply(
+    name: impl Into<String>,
+    bytes: &[u8],
+    opts: &crate::codecs::AssetImportOptions,
+) -> Result<WorldBuffer, String> {
+    use crate::codecs::mesh_to_splats::{
+        MeshPrimitive, bake_mesh_primitives_to_splats, srgb_f32_to_linear,
+    };
+
+    let (header_end, data_start) = find_ply_header_end(bytes)?;
+    let header = std::str::from_utf8(&bytes[..header_end])
+        .map_err(|e| format!("Invalid UTF-8 mesh PLY header: {e}"))?;
+
+    #[derive(Copy, Clone, PartialEq, Eq)]
+    enum Fmt {
+        Unknown,
+        BinaryLe,
+        Ascii,
+    }
+    #[derive(Clone)]
+    enum FaceProp {
+        List { count_ty: String, idx_ty: String, is_vertex_indices: bool },
+        Scalar { size: usize },
+    }
+    #[derive(Clone)]
+    struct ElemDef {
+        name: String,
+        count: usize,
+        props: Vec<(String, String)>, // (type, name) for scalar props
+        face_props: Vec<FaceProp>,
+    }
+
+    let mut fmt = Fmt::Unknown;
+    let mut elems: Vec<ElemDef> = Vec::new();
+    for line in header.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.is_empty() {
+            continue;
+        }
+        match parts[0] {
+            "format" if parts.len() >= 2 => {
+                fmt = match parts[1] {
+                    "binary_little_endian" => Fmt::BinaryLe,
+                    "ascii" => Fmt::Ascii,
+                    _ => Fmt::Unknown,
+                };
+            }
+            "element" if parts.len() >= 3 => {
+                let count = parts[2]
+                    .parse::<usize>()
+                    .map_err(|e| format!("Bad mesh PLY element count: {e}"))?;
+                elems.push(ElemDef {
+                    name: parts[1].to_string(),
+                    count,
+                    props: Vec::new(),
+                    face_props: Vec::new(),
+                });
+            }
+            "property" if parts.len() >= 3 => {
+                let Some(cur) = elems.last_mut() else {
+                    continue;
+                };
+                if parts[1] == "list" && parts.len() >= 5 {
+                    let pname = parts[4];
+                    cur.face_props.push(FaceProp::List {
+                        count_ty: parts[2].to_string(),
+                        idx_ty: parts[3].to_string(),
+                        is_vertex_indices: pname == "vertex_indices" || pname == "vertex_index",
+                    });
+                } else {
+                    let sz = ply_type_size(parts[1])?;
+                    cur.props.push((parts[1].to_string(), parts[2].to_string()));
+                    cur.face_props.push(FaceProp::Scalar { size: sz });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if fmt == Fmt::Unknown {
+        return Err("Only ascii and binary_little_endian mesh .ply files are supported".to_string());
+    }
+
+    // Mesh PLYs follow standard Y-up right-handed convention unless explicitly overridden.
+    let coord = match opts.coord_system {
+        CoordSystem::Auto => CoordSystem::SplaxYUp,
+        other => other,
+    };
+
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut colors: Vec<[f32; 4]> = Vec::new();
+    let mut indices: Vec<u32> = Vec::new();
+    let mut has_normals = false;
+    let mut has_colors = false;
+
+    let payload = &bytes[data_start..];
+
+    if fmt == Fmt::Ascii {
+        let text = std::str::from_utf8(payload)
+            .map_err(|e| format!("Invalid UTF-8 ASCII mesh PLY body: {e}"))?;
+        let mut lines = text.lines().filter(|l| !l.trim().is_empty());
+
+        for elem in &elems {
+            if elem.name == "vertex" {
+                if elem.count > MAX_IMPORT_SPLATS {
+                    return Err(format!("Mesh PLY vertex count {} exceeds cap", elem.count));
+                }
+                let mut col_map: HashMap<&str, (usize, &str)> = HashMap::new();
+                for (ci, (ty, pn)) in elem.props.iter().enumerate() {
+                    col_map.insert(pn.as_str(), (ci, ty.as_str()));
+                }
+                let cx = col_map.get("x").map(|t| t.0).ok_or("Mesh PLY missing 'x'")?;
+                let cy = col_map.get("y").map(|t| t.0).ok_or("Mesh PLY missing 'y'")?;
+                let cz = col_map.get("z").map(|t| t.0).ok_or("Mesh PLY missing 'z'")?;
+                let cnx = col_map.get("nx").map(|t| t.0);
+                let cny = col_map.get("ny").map(|t| t.0);
+                let cnz = col_map.get("nz").map(|t| t.0);
+                let cr = col_map.get("red").or_else(|| col_map.get("r")).copied();
+                let cg = col_map.get("green").or_else(|| col_map.get("g")).copied();
+                let cb = col_map.get("blue").or_else(|| col_map.get("b")).copied();
+                let ca = col_map.get("alpha").or_else(|| col_map.get("a")).copied();
+                has_normals = cnx.is_some() && cny.is_some() && cnz.is_some();
+                has_colors = cr.is_some() && cg.is_some() && cb.is_some();
+
+                positions.reserve(elem.count);
+                if has_normals {
+                    normals.reserve(elem.count);
+                }
+                if has_colors {
+                    colors.reserve(elem.count);
+                }
+                for _ in 0..elem.count {
+                    let Some(line) = lines.next() else { break };
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    let gf = |c: usize| -> f32 {
+                        toks.get(c).and_then(|s| s.parse::<f32>().ok()).unwrap_or(0.0)
+                    };
+                    positions.push(convert_pos(Vec3::new(gf(cx), gf(cy), gf(cz)), coord));
+                    if has_normals {
+                        normals.push(
+                            convert_pos(
+                                Vec3::new(gf(cnx.unwrap()), gf(cny.unwrap()), gf(cnz.unwrap())),
+                                coord,
+                            )
+                            .normalize_or_zero(),
+                        );
+                    }
+                    if let (Some((ir, tr)), Some((ig, tg)), Some((ib, tb))) = (cr, cg, cb) {
+                        let norm_c = |idx: usize, ty: &str| -> f32 {
+                            let v = gf(idx);
+                            if ty.contains("float") || ty.contains("double") {
+                                v.clamp(0.0, 1.0)
+                            } else {
+                                (v / 255.0).clamp(0.0, 1.0)
+                            }
+                        };
+                        let a = ca.map(|(ia, ta)| norm_c(ia, ta)).unwrap_or(1.0);
+                        colors.push([
+                            srgb_f32_to_linear(norm_c(ir, tr)),
+                            srgb_f32_to_linear(norm_c(ig, tg)),
+                            srgb_f32_to_linear(norm_c(ib, tb)),
+                            a,
+                        ]);
+                    }
+                }
+            } else if elem.name == "face" {
+                let list_prop_pos = elem
+                    .face_props
+                    .iter()
+                    .position(|p| matches!(p, FaceProp::List { is_vertex_indices: true, .. }))
+                    .unwrap_or(0);
+                indices.reserve(elem.count.saturating_mul(3).min(MAX_IMPORT_SPLATS * 3));
+                for _ in 0..elem.count {
+                    let Some(line) = lines.next() else { break };
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    if toks.len() <= list_prop_pos {
+                        continue;
+                    }
+                    let n_verts = toks[list_prop_pos].parse::<usize>().unwrap_or(0);
+                    if n_verts < 3 || list_prop_pos + 1 + n_verts > toks.len() {
+                        continue;
+                    }
+                    let v0 = toks[list_prop_pos + 1].parse::<u32>().unwrap_or(0);
+                    for k in 1..(n_verts - 1) {
+                        let v1 = toks[list_prop_pos + 1 + k].parse::<u32>().unwrap_or(0);
+                        let v2 = toks[list_prop_pos + 2 + k].parse::<u32>().unwrap_or(0);
+                        indices.push(v0);
+                        indices.push(v1);
+                        indices.push(v2);
+                    }
+                }
+            } else {
+                for _ in 0..elem.count {
+                    let _ = lines.next();
+                }
+            }
+        }
+    } else {
+        // Binary little-endian mesh PLY
+        let mut cursor = 0usize;
+        let read_scalar_f32 = |buf: &[u8], off: usize, ty: &str| -> Result<(f32, usize), String> {
+            let sz = ply_type_size(ty)?;
+            if off + sz > buf.len() {
+                return Err("Truncated binary mesh PLY vertex/scalar payload".to_string());
+            }
+            let val = match ty {
+                "float" | "float32" => f32::from_le_bytes(buf[off..off + 4].try_into().unwrap()),
+                "double" | "float64" => {
+                    f64::from_le_bytes(buf[off..off + 8].try_into().unwrap()) as f32
+                }
+                "uchar" | "uint8" => buf[off] as f32,
+                "char" | "int8" => (buf[off] as i8) as f32,
+                "ushort" | "uint16" => {
+                    u16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f32
+                }
+                "short" | "int16" => {
+                    i16::from_le_bytes(buf[off..off + 2].try_into().unwrap()) as f32
+                }
+                "uint" | "uint32" => {
+                    u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f32
+                }
+                "int" | "int32" => {
+                    i32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as f32
+                }
+                _ => 0.0,
+            };
+            Ok((val, sz))
+        };
+        let read_uint = |buf: &[u8], off: &mut usize, ty: &str| -> Result<u32, String> {
+            let sz = ply_type_size(ty)?;
+            if *off + sz > buf.len() {
+                return Err("Truncated binary mesh PLY face list payload".to_string());
+            }
+            let v = match ty {
+                "uchar" | "uint8" => buf[*off] as u32,
+                "char" | "int8" => (buf[*off] as i8).max(0) as u32,
+                "ushort" | "uint16" => {
+                    u16::from_le_bytes(buf[*off..*off + 2].try_into().unwrap()) as u32
+                }
+                "short" | "int16" => {
+                    i16::from_le_bytes(buf[*off..*off + 2].try_into().unwrap()).max(0) as u32
+                }
+                "uint" | "uint32" => u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()),
+                "int" | "int32" => {
+                    i32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap()).max(0) as u32
+                }
+                _ => return Err(format!("Unsupported PLY list integer type '{ty}'")),
+            };
+            *off += sz;
+            Ok(v)
+        };
+
+        for elem in &elems {
+            if elem.name == "vertex" {
+                if elem.count > MAX_IMPORT_SPLATS {
+                    return Err(format!("Mesh PLY vertex count {} exceeds cap", elem.count));
+                }
+                let mut layout: Vec<(String, String, usize, usize)> = Vec::new();
+                let mut v_stride = 0usize;
+                for (ty, pn) in &elem.props {
+                    let sz = ply_type_size(ty)?;
+                    layout.push((pn.clone(), ty.clone(), v_stride, sz));
+                    v_stride += sz;
+                }
+                let needed = elem
+                    .count
+                    .checked_mul(v_stride)
+                    .and_then(|n| cursor.checked_add(n))
+                    .ok_or("Binary mesh PLY vertex overflow")?;
+                if needed > payload.len() {
+                    return Err("Truncated binary mesh PLY vertex block".to_string());
+                }
+                let find = |k: &str| -> Option<(usize, &str)> {
+                    layout
+                        .iter()
+                        .find(|(n, _, _, _)| n == k)
+                        .map(|(_, ty, off, _)| (*off, ty.as_str()))
+                };
+                let (ox, tx) = find("x").ok_or("Binary mesh PLY missing 'x'")?;
+                let (oy, ty_y) = find("y").ok_or("Binary mesh PLY missing 'y'")?;
+                let (oz, tz) = find("z").ok_or("Binary mesh PLY missing 'z'")?;
+                let fnx = find("nx");
+                let fny = find("ny");
+                let fnz = find("nz");
+                let fr = find("red").or_else(|| find("r"));
+                let fg = find("green").or_else(|| find("g"));
+                let fb = find("blue").or_else(|| find("b"));
+                let fa = find("alpha").or_else(|| find("a"));
+                has_normals = fnx.is_some() && fny.is_some() && fnz.is_some();
+                has_colors = fr.is_some() && fg.is_some() && fb.is_some();
+
+                positions.reserve(elem.count);
+                if has_normals {
+                    normals.reserve(elem.count);
+                }
+                if has_colors {
+                    colors.reserve(elem.count);
+                }
+                for i in 0..elem.count {
+                    let base = cursor + i * v_stride;
+                    let x = read_scalar_f32(payload, base + ox, tx)?.0;
+                    let y = read_scalar_f32(payload, base + oy, ty_y)?.0;
+                    let z = read_scalar_f32(payload, base + oz, tz)?.0;
+                    positions.push(convert_pos(Vec3::new(x, y, z), coord));
+                    if let (Some((onx, tnx)), Some((ony, tny)), Some((onz, tnz))) = (fnx, fny, fnz)
+                    {
+                        let nx = read_scalar_f32(payload, base + onx, tnx)?.0;
+                        let ny = read_scalar_f32(payload, base + ony, tny)?.0;
+                        let nz = read_scalar_f32(payload, base + onz, tnz)?.0;
+                        normals.push(convert_pos(Vec3::new(nx, ny, nz), coord).normalize_or_zero());
+                    }
+                    if let (Some((or, tr)), Some((og, tg)), Some((ob, tb))) = (fr, fg, fb) {
+                        let norm_c = |off: usize, ty: &str| -> Result<f32, String> {
+                            let v = read_scalar_f32(payload, base + off, ty)?.0;
+                            if ty.contains("float") || ty.contains("double") {
+                                Ok(v.clamp(0.0, 1.0))
+                            } else {
+                                Ok((v / 255.0).clamp(0.0, 1.0))
+                            }
+                        };
+                        let a = if let Some((oa, ta)) = fa {
+                            norm_c(oa, ta)?
+                        } else {
+                            1.0
+                        };
+                        colors.push([
+                            srgb_f32_to_linear(norm_c(or, tr)?),
+                            srgb_f32_to_linear(norm_c(og, tg)?),
+                            srgb_f32_to_linear(norm_c(ob, tb)?),
+                            a,
+                        ]);
+                    }
+                }
+                cursor = needed;
+            } else if elem.name == "face" {
+                indices.reserve(elem.count.saturating_mul(3).min(MAX_IMPORT_SPLATS * 3));
+                let mut fverts: Vec<u32> = Vec::with_capacity(8);
+                for _ in 0..elem.count {
+                    for fp in &elem.face_props {
+                        match fp {
+                            FaceProp::Scalar { size } => {
+                                cursor = cursor.checked_add(*size).ok_or("Face offset overflow")?;
+                            }
+                            FaceProp::List {
+                                count_ty,
+                                idx_ty,
+                                is_vertex_indices,
+                            } => {
+                                let cnt = read_uint(payload, &mut cursor, count_ty)? as usize;
+                                if *is_vertex_indices {
+                                    fverts.clear();
+                                    for _ in 0..cnt {
+                                        fverts.push(read_uint(payload, &mut cursor, idx_ty)?);
+                                    }
+                                    if fverts.len() >= 3 {
+                                        for k in 1..(fverts.len() - 1) {
+                                            indices.push(fverts[0]);
+                                            indices.push(fverts[k]);
+                                            indices.push(fverts[k + 1]);
+                                        }
+                                    }
+                                } else {
+                                    let isz = ply_type_size(idx_ty)?;
+                                    cursor = cursor
+                                        .checked_add(cnt * isz)
+                                        .ok_or("Face list skip overflow")?;
+                                }
+                            }
+                        }
+                    }
+                }
+            } else {
+                // Skip unknown non-vertex/non-face elements
+                for _ in 0..elem.count {
+                    for fp in &elem.face_props {
+                        match fp {
+                            FaceProp::Scalar { size } => {
+                                cursor = cursor.checked_add(*size).ok_or("PLY skip overflow")?;
+                            }
+                            FaceProp::List {
+                                count_ty, idx_ty, ..
+                            } => {
+                                let cnt = read_uint(payload, &mut cursor, count_ty)? as usize;
+                                let isz = ply_type_size(idx_ty)?;
+                                cursor = cursor
+                                    .checked_add(cnt * isz)
+                                    .ok_or("PLY list skip overflow")?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if positions.is_empty() || indices.len() < 3 {
+        return Err("Mesh PLY contains zero valid triangles".to_string());
+    }
+
+    let prim = MeshPrimitive {
+        positions,
+        normals: if has_normals { normals } else { Vec::new() },
+        colors: if has_colors { colors } else { Vec::new() },
+        indices,
+        base_color: if has_colors {
+            [1.0, 1.0, 1.0, 1.0]
+        } else {
+            [0.78, 0.80, 0.82, 1.0]
+        },
+        metallic_factor: 0.0,
+        roughness_factor: 0.55,
+        ..MeshPrimitive::default()
+    };
+    bake_mesh_primitives_to_splats(name, &[prim], opts)
+}

@@ -123,6 +123,7 @@ pub fn preset_curve_spline_lab() -> GameWorld {
                 radial_segments: 12,
                 cap_ends: true,
                 enabled: true,
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [68, 198, 108],
@@ -186,6 +187,7 @@ pub fn preset_curve_spline_lab() -> GameWorld {
                 radial_segments: 12,
                 cap_ends: true,
                 enabled: true,
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [214, 148, 72],
@@ -242,6 +244,7 @@ pub fn preset_curve_spline_lab() -> GameWorld {
                 radial_segments: 12,
                 cap_ends: true,
                 enabled: true,
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [72, 206, 248],
@@ -296,6 +299,7 @@ pub fn preset_curve_spline_lab() -> GameWorld {
                 radial_segments: 12,
                 cap_ends: true,
                 enabled: true,
+                ..Default::default()
             }),
             material: Some(PixelMaterialComp {
                 color: [230, 86, 98],

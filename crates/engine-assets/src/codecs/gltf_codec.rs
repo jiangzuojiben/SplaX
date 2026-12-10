@@ -2,9 +2,9 @@
 //! `KHR_gaussian_splatting_compression_spz`, and standard PBR `TRIANGLES` mesh support.
 
 use crate::codecs::mesh_to_splats::{
-    AlphaMode, MeshPrimitive, MrMaterialSlotResolver, TextureBinding, TextureImage, TextureWrap,
-    UvTransform, bake_mesh_primitives_with_materials, linear_to_srgb_u8, splats_to_export_mesh,
-    srgb_u8_to_linear,
+    AlphaMode, ExportedMeshBuffers, MeshPrimitive, MrMaterialSlotResolver, TextureBinding,
+    TextureImage, TextureWrap, UvTransform, bake_mesh_primitives_with_materials, linear_to_srgb_u8,
+    splats_to_export_mesh, srgb_u8_to_linear,
 };
 use crate::codecs::spz_codec::{decode_spz, encode_spz};
 use crate::codecs::{
@@ -12,7 +12,10 @@ use crate::codecs::{
     splat_from_gaussian, splat_to_gaussian,
 };
 use base64::Engine as _;
-use engine_splat::types::{FootprintShape, MaterialGpu, SplatGpu, WorldBuffer};
+use engine_splat::types::{
+    FootprintShape, ImportedAnimClip, ImportedAnimInterp, ImportedBone, ImportedBoneTrack,
+    ImportedSkeleton, MaterialGpu, SplatGpu, SplatShData, WorldBuffer,
+};
 use glam::{Mat4, Quat, Vec2, Vec3};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
@@ -199,6 +202,8 @@ fn decode_gltf_document(
     }
 
     let mut direct_splats: Vec<SplatGpu> = Vec::new();
+    let mut direct_sh_f32: Vec<f32> = Vec::new();
+    let mut direct_sh_degree: u8 = 0;
     let mut mesh_primitives: Vec<MeshPrimitive> = Vec::new();
 
     for (mesh_idx, world_m) in mesh_instances {
@@ -228,6 +233,13 @@ fn decode_gltf_document(
                             "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
                         ));
                     }
+                    if direct_splats.is_empty() && wb.sh.degree > 0 && wb.sh.splat_count() == wb.splats.len() {
+                        direct_sh_degree = wb.sh.degree;
+                        direct_sh_f32.reserve(wb.sh.coeffs_u8.len());
+                        for &b in &wb.sh.coeffs_u8 {
+                            direct_sh_f32.push(SplatShData::dequantize_coeff(b, wb.sh.scale));
+                        }
+                    }
                     for s in wb.splats {
                         direct_splats.push(s.transformed(world_m));
                     }
@@ -251,7 +263,7 @@ fn decode_gltf_document(
                 .unwrap_or(false);
 
             if has_gs_ext || has_gs_attrs {
-                let parsed = decode_gltf_gaussian_primitive(
+                let (parsed, prim_sh_deg, prim_sh_vals) = decode_gltf_gaussian_primitive(
                     prim,
                     &buffers,
                     &buffer_views,
@@ -263,15 +275,27 @@ fn decode_gltf_document(
                         "glTF total Gaussian splat count exceeds safety cap {MAX_IMPORT_SPLATS}"
                     ));
                 }
+                if prim_sh_deg > 0 {
+                    if direct_splats.is_empty() {
+                        direct_sh_degree = prim_sh_deg;
+                        direct_sh_f32.extend(prim_sh_vals);
+                    } else if direct_sh_degree == prim_sh_deg {
+                        direct_sh_f32.extend(prim_sh_vals);
+                    }
+                } else if direct_sh_degree > 0 {
+                    let k3 = SplatShData::coeffs_per_splat(direct_sh_degree) * 3;
+                    direct_sh_f32.resize(direct_sh_f32.len() + parsed.len() * k3, 0.0);
+                }
                 direct_splats.extend(parsed);
                 continue;
             }
 
-            // 3. Standard TRIANGLES (mode == 4 or omitted)
+            // 3. TRIANGLES (4), TRIANGLE_STRIP (5), TRIANGLE_FAN (6), LINES (1/2/3), POINTS (0)
             let mode = prim.get("mode").and_then(|v| v.as_u64()).unwrap_or(4);
-            if mode == 4 {
+            if matches!(mode, 1 | 2 | 3 | 4 | 5 | 6) {
                 if let Some(mp) = decode_gltf_triangle_primitive(
                     prim,
+                    mode,
                     &buffers,
                     &buffer_views,
                     &accessors,
@@ -284,7 +308,7 @@ fn decode_gltf_document(
                 }
             } else if mode == 0 {
                 // Plain POINTS fallback (no KHR_gaussian_splatting): import as small colored splats
-                let parsed = decode_gltf_gaussian_primitive(
+                let (parsed, _, _) = decode_gltf_gaussian_primitive(
                     prim,
                     &buffers,
                     &buffer_views,
@@ -322,10 +346,37 @@ fn decode_gltf_document(
         return Err("glTF/GLB contained no importable Gaussian splats or triangle meshes".to_string());
     }
     let mut wb = WorldBuffer::from_splats(name_str, direct_splats);
+    if direct_sh_degree > 0
+        && direct_sh_f32.len() == wb.splats.len() * SplatShData::coeffs_per_splat(direct_sh_degree) * 3
+    {
+        let max_abs = direct_sh_f32.iter().fold(1.0f32, |m, &v| m.max(v.abs()));
+        wb.sh = SplatShData {
+            degree: direct_sh_degree,
+            scale: max_abs,
+            coeffs_u8: direct_sh_f32
+                .iter()
+                .map(|&v| SplatShData::quantize_coeff(v, max_abs))
+                .collect(),
+        };
+    }
     if mat_table.has_explicit_materials {
         wb.materials = mat_table.materials;
     }
+    if mat_table.merged_overflow_count > 0 {
+        wb.import_warnings.push(format!(
+            "glTF material table reached 2047-slot GPU limit; merged {} extra material variants to nearest PBR match",
+            mat_table.merged_overflow_count
+        ));
+    }
     wb.skin_weights = skin_weights;
+
+    // 4. Parse glTF 2.0 `skins[]` and `animations[]` into `wb.skeleton` + `wb.animations`!
+    let (skeleton, node_to_bone) = parse_gltf_primary_skin(root, &nodes, &buffers, &buffer_views, &accessors);
+    if let Some(skel) = skeleton {
+        let clips = parse_gltf_animations(root, &node_to_bone, &buffers, &buffer_views, &accessors);
+        wb.skeleton = Some(skel);
+        wb.animations = clips;
+    }
     Ok(wb)
 }
 
@@ -427,6 +478,7 @@ struct GltfMaterialTable {
     has_explicit_materials: bool,
     footprint: FootprintShape,
     material_outline_groups: bool,
+    merged_overflow_count: usize,
 }
 
 impl GltfMaterialTable {
@@ -460,7 +512,34 @@ impl GltfMaterialTable {
             has_explicit_materials: false,
             footprint,
             material_outline_groups,
+            merged_overflow_count: 0,
         }
+    }
+
+    /// Find the closest existing material slot by `(metallic, roughness, shading_model, emissive)`
+    /// when the 11-bit GPU material table (2047 slots) is full.
+    fn find_nearest_slot(&self, target: &MaterialGpu) -> u16 {
+        let target_sm = (target.packed_ext[0] >> 24) & 0xF;
+        let mut best_slot = 0u16;
+        let mut best_dist = f32::INFINITY;
+        for (i, m) in self.materials.iter().enumerate() {
+            let dm = m.pbr_params[0] - target.pbr_params[0];
+            let dr = m.pbr_params[1] - target.pbr_params[1];
+            let de0 = m.emissive_sss[0] - target.emissive_sss[0];
+            let de1 = m.emissive_sss[1] - target.emissive_sss[1];
+            let de2 = m.emissive_sss[2] - target.emissive_sss[2];
+            let sm_pen = if ((m.packed_ext[0] >> 24) & 0xF) != target_sm {
+                2.0
+            } else {
+                0.0
+            };
+            let dist = dm * dm + dr * dr + 0.5 * (de0 * de0 + de1 * de1 + de2 * de2) + sm_pen;
+            if dist < best_dist {
+                best_dist = dist;
+                best_slot = i as u16;
+            }
+        }
+        best_slot
     }
 
     fn resolve_or_insert(
@@ -610,12 +689,7 @@ impl GltfMaterialTable {
             ([0.0, 0.0, 0.0], 0.0)
         };
 
-        // Cap at 11-bit local_mat_slot max (2047)
-        if self.materials.len() >= 2047 {
-            return (0, None);
-        }
-        let base_slot = self.materials.len() as u16;
-        self.materials.push(MaterialGpu::from_params(
+        let candidate_base = MaterialGpu::from_params(
             [255, 255, 255],
             1.0,
             metallic,
@@ -636,17 +710,25 @@ impl GltfMaterialTable {
             false,
             false,
             false,
-        ));
+        );
+        // Cap at 11-bit local_mat_slot max (2047) with nearest-neighbor fallback instead of silent slot 0.
+        let base_slot = if self.materials.len() >= 2047 {
+            self.merged_overflow_count += 1;
+            self.find_nearest_slot(&candidate_base)
+        } else {
+            let s = self.materials.len() as u16;
+            self.materials.push(candidate_base);
+            s
+        };
         self.has_explicit_materials = true;
 
-        let em_slot = if has_emissive_texture && self.materials.len() < 2047 {
+        let em_slot = if has_emissive_texture {
             let em_rgb = if em_peak > 1e-4 {
                 emissive_factor
             } else {
                 [1.0, 1.0, 1.0]
             };
-            let slot = self.materials.len() as u16;
-            self.materials.push(MaterialGpu::from_params(
+            let candidate_em = MaterialGpu::from_params(
                 [255, 255, 255],
                 1.0,
                 metallic,
@@ -667,8 +749,15 @@ impl GltfMaterialTable {
                 false,
                 false,
                 false,
-            ));
-            Some(slot)
+            );
+            if self.materials.len() < 2047 {
+                let slot = self.materials.len() as u16;
+                self.materials.push(candidate_em);
+                Some(slot)
+            } else {
+                self.merged_overflow_count += 1;
+                Some(self.find_nearest_slot(&candidate_em))
+            }
         } else {
             None
         };
@@ -687,16 +776,19 @@ impl MrMaterialSlotResolver for GltfMaterialTable {
         let Some(&(base_slot, _)) = self.index_map.get(&gltf_mat_idx) else {
             return 0;
         };
-        if self.materials.len() >= 2047 {
-            return base_slot;
-        }
         const METAL_BINS: [f32; 4] = [0.0, 0.33, 0.67, 0.98];
         const ROUGH_BINS: [f32; 4] = [0.08, 0.35, 0.65, 0.92];
         let mut mat = self.materials[base_slot as usize];
         mat.pbr_params[0] = METAL_BINS[key.1 as usize];
         mat.pbr_params[1] = ROUGH_BINS[key.2 as usize];
-        let slot = self.materials.len() as u16;
-        self.materials.push(mat);
+        let slot = if self.materials.len() >= 2047 {
+            self.merged_overflow_count += 1;
+            self.find_nearest_slot(&mat)
+        } else {
+            let s = self.materials.len() as u16;
+            self.materials.push(mat);
+            s
+        };
         self.mr_cache.insert(key, slot);
         slot
     }
@@ -763,6 +855,14 @@ fn load_gltf_textures(
         {
             dst.insert(dds_idx as usize);
         }
+        if let Some(webp_idx) = tex
+            .get("extensions")
+            .and_then(|e| e.get("EXT_texture_webp"))
+            .and_then(|d| d.get("source"))
+            .and_then(|v| v.as_u64())
+        {
+            dst.insert(webp_idx as usize);
+        }
     };
     if let Some(t_arr) = tex_arr {
         if ref_tex.is_empty() {
@@ -815,14 +915,23 @@ fn load_gltf_textures(
                     .and_then(|v| v.as_u64())
                     .and_then(|img_idx| decoded_images.get(img_idx as usize))
                     .and_then(|opt| opt.as_ref().map(Arc::clone));
-                let image = primary_img.or_else(|| {
-                    tex.get("extensions")
-                        .and_then(|e| e.get("MSFT_texture_dds"))
-                        .and_then(|d| d.get("source"))
-                        .and_then(|v| v.as_u64())
-                        .and_then(|img_idx| decoded_images.get(img_idx as usize))
-                        .and_then(|opt| opt.as_ref().map(Arc::clone))
-                })?;
+                let image = primary_img
+                    .or_else(|| {
+                        tex.get("extensions")
+                            .and_then(|e| e.get("EXT_texture_webp"))
+                            .and_then(|d| d.get("source"))
+                            .and_then(|v| v.as_u64())
+                            .and_then(|img_idx| decoded_images.get(img_idx as usize))
+                            .and_then(|opt| opt.as_ref().map(Arc::clone))
+                    })
+                    .or_else(|| {
+                        tex.get("extensions")
+                            .and_then(|e| e.get("MSFT_texture_dds"))
+                            .and_then(|d| d.get("source"))
+                            .and_then(|v| v.as_u64())
+                            .and_then(|img_idx| decoded_images.get(img_idx as usize))
+                            .and_then(|opt| opt.as_ref().map(Arc::clone))
+                    })?;
                 let sampler = tex
                     .get("sampler")
                     .and_then(|v| v.as_u64())
@@ -1092,7 +1201,7 @@ fn decode_gltf_gaussian_primitive(
     buffer_views: &[Value],
     accessors: &[Value],
     world_m: Mat4,
-) -> Result<Vec<SplatGpu>, String> {
+) -> Result<(Vec<SplatGpu>, u8, Vec<f32>), String> {
     let attrs = prim
         .get("attributes")
         .and_then(|v| v.as_object())
@@ -1129,6 +1238,37 @@ fn decode_gltf_gaussian_primitive(
         .map(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i))
         .transpose()?;
 
+    // Read optional KHR_gaussian_splatting SH_DEGREE_1..3 coefficients.
+    let mut sh_coef_vecs: Vec<Vec<[f32; 3]>> = Vec::new();
+    let mut sh_degree: u8 = 0;
+    let degree_specs: [(u8, usize); 3] = [(1, 3), (2, 5), (3, 7)];
+    for (deg, count_for_deg) in degree_specs {
+        let mut level_vecs: Vec<Vec<[f32; 3]>> = Vec::with_capacity(count_for_deg);
+        let mut ok_level = true;
+        for m in 0..count_for_deg {
+            let k1 = format!("KHR_gaussian_splatting:SH_DEGREE_{deg}_COEF_{m}");
+            let k2 = format!("_SH_DEGREE_{deg}_COEF_{m}");
+            if let Some(acc_i) = get_attr(&[k1.as_str(), k2.as_str()]) {
+                if let Ok(v) = read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, acc_i) {
+                    if v.len() == n {
+                        level_vecs.push(v);
+                        continue;
+                    }
+                }
+            }
+            ok_level = false;
+            break;
+        }
+        if ok_level {
+            sh_coef_vecs.extend(level_vecs);
+            sh_degree = deg;
+        } else {
+            break;
+        }
+    }
+
+    let sh_k = sh_coef_vecs.len();
+    let mut sh_f32 = Vec::with_capacity(if sh_degree > 0 { n * sh_k * 3 } else { 0 });
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
         let pos = Vec3::from(positions[i]);
@@ -1171,6 +1311,15 @@ fn decode_gltf_gaussian_primitive(
             [210, 210, 210]
         };
 
+        if sh_degree > 0 {
+            for cvec in &sh_coef_vecs {
+                let c = cvec[i];
+                sh_f32.push(c[0]);
+                sh_f32.push(c[1]);
+                sh_f32.push(c[2]);
+            }
+        }
+
         let s = splat_from_gaussian(
             pos,
             scale,
@@ -1182,7 +1331,7 @@ fn decode_gltf_gaussian_primitive(
         );
         out.push(s.transformed(world_m));
     }
-    Ok(out)
+    Ok((out, sh_degree, sh_f32))
 }
 
 fn read_accessor_u16_vecs<const N: usize>(
@@ -1268,8 +1417,10 @@ fn read_accessor_u16_vecs<const N: usize>(
     Ok(out)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decode_gltf_triangle_primitive(
     prim: &Value,
+    mode: u64,
     buffers: &[Vec<u8>],
     buffer_views: &[Value],
     accessors: &[Value],
@@ -1295,11 +1446,11 @@ fn decode_gltf_triangle_primitive(
     } else {
         a_mat
     };
-    let positions: Vec<Vec3> = raw_pos
+    let mut positions: Vec<Vec3> = raw_pos
         .iter()
         .map(|p| world_m.transform_point3(Vec3::from(*p)))
         .collect();
-    let normals: Vec<Vec3> = attrs
+    let mut normals: Vec<Vec3> = attrs
         .get("NORMAL")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, i as usize).ok())
@@ -1309,7 +1460,7 @@ fn decode_gltf_triangle_primitive(
                 .collect()
         })
         .unwrap_or_default();
-    let tangents: Vec<[f32; 4]> = attrs
+    let mut tangents: Vec<[f32; 4]> = attrs
         .get("TANGENT")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
@@ -1323,19 +1474,20 @@ fn decode_gltf_triangle_primitive(
                 .collect()
         })
         .unwrap_or_default();
-    let uvs: Vec<Vec2> = attrs
+    let mut uvs: Vec<Vec2> = attrs
         .get("TEXCOORD_0")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_f32_vecs::<2>(buffers, buffer_views, accessors, i as usize).ok())
         .map(|us| us.iter().map(|u| Vec2::new(u[0], u[1])).collect())
         .unwrap_or_default();
-    let uvs1: Vec<Vec2> = attrs
+    let mut uvs1: Vec<Vec2> = attrs
         .get("TEXCOORD_1")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_f32_vecs::<2>(buffers, buffer_views, accessors, i as usize).ok())
         .map(|us| us.iter().map(|u| Vec2::new(u[0], u[1])).collect())
         .unwrap_or_default();
-    let colors: Vec<[f32; 4]> = attrs
+    // Keep COLOR_0 in linear RGB space (glTF 2.0 spec) so mesh_to_splats multiplies linearly!
+    let mut colors: Vec<[f32; 4]> = attrs
         .get("COLOR_0")
         .and_then(|v| v.as_u64())
         .and_then(|i| {
@@ -1346,49 +1498,187 @@ fn decode_gltf_triangle_primitive(
                 .unwrap_or("VEC4");
             let mut cs = read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok()?;
             for c in &mut cs {
-                c[0] = linear_to_srgb_u8(c[0]) as f32 / 255.0;
-                c[1] = linear_to_srgb_u8(c[1]) as f32 / 255.0;
-                c[2] = linear_to_srgb_u8(c[2]) as f32 / 255.0;
+                c[0] = c[0].clamp(0.0, 1.0);
+                c[1] = c[1].clamp(0.0, 1.0);
+                c[2] = c[2].clamp(0.0, 1.0);
                 if acc_type == "VEC3" {
                     c[3] = 1.0;
+                } else {
+                    c[3] = c[3].clamp(0.0, 1.0);
                 }
             }
             Some(cs)
         })
         .unwrap_or_default();
-    let joints: Vec<[u16; 4]> = attrs
+    let mut joints: Vec<[u16; 4]> = attrs
         .get("JOINTS_0")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_u16_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
         .unwrap_or_default();
-    let weights: Vec<[f32; 4]> = attrs
+    let mut weights: Vec<[f32; 4]> = attrs
         .get("WEIGHTS_0")
         .and_then(|v| v.as_u64())
         .and_then(|i| read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, i as usize).ok())
         .unwrap_or_default();
 
-    let indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
+    let raw_indices: Vec<u32> = if let Some(idx_acc) = prim.get("indices").and_then(|v| v.as_u64()) {
         read_accessor_indices(buffers, buffer_views, accessors, idx_acc as usize)?
     } else {
         (0..positions.len() as u32).collect()
     };
+
+    // Expand TRIANGLE_STRIP (5), TRIANGLE_FAN (6), and LINES (1/2/3) into standard TRIANGLES!
+    let indices: Vec<u32> = match mode {
+        4 => raw_indices,
+        5 => {
+            // TRIANGLE_STRIP with alternating winding
+            let mut tri_idx = Vec::with_capacity(raw_indices.len().saturating_sub(2) * 3);
+            for i in 0..raw_indices.len().saturating_sub(2) {
+                let (a, b, c) = if i % 2 == 0 {
+                    (raw_indices[i], raw_indices[i + 1], raw_indices[i + 2])
+                } else {
+                    (raw_indices[i + 1], raw_indices[i], raw_indices[i + 2])
+                };
+                if a != b && b != c && c != a {
+                    tri_idx.push(a);
+                    tri_idx.push(b);
+                    tri_idx.push(c);
+                }
+            }
+            tri_idx
+        }
+        6 => {
+            // TRIANGLE_FAN
+            let mut tri_idx = Vec::with_capacity(raw_indices.len().saturating_sub(2) * 3);
+            if raw_indices.len() >= 3 {
+                let root_v = raw_indices[0];
+                for i in 1..(raw_indices.len() - 1) {
+                    let b = raw_indices[i];
+                    let c = raw_indices[i + 1];
+                    if root_v != b && b != c && c != root_v {
+                        tri_idx.push(root_v);
+                        tri_idx.push(b);
+                        tri_idx.push(c);
+                    }
+                }
+            }
+            tri_idx
+        }
+        1 | 2 | 3 => {
+            // LINES (1), LINE_LOOP (2), LINE_STRIP (3) -> thin crossed-ribbon triangles
+            let mut segs: Vec<(u32, u32)> = Vec::new();
+            match mode {
+                1 => {
+                    for pair in raw_indices.chunks_exact(2) {
+                        segs.push((pair[0], pair[1]));
+                    }
+                }
+                2 => {
+                    for i in 0..raw_indices.len() {
+                        let a = raw_indices[i];
+                        let b = raw_indices[(i + 1) % raw_indices.len()];
+                        if raw_indices.len() >= 2 {
+                            segs.push((a, b));
+                        }
+                    }
+                }
+                3 => {
+                    for i in 0..raw_indices.len().saturating_sub(1) {
+                        segs.push((raw_indices[i], raw_indices[i + 1]));
+                    }
+                }
+                _ => {}
+            }
+            if segs.is_empty() {
+                return Ok(None);
+            }
+            let mut bmin = Vec3::splat(f32::INFINITY);
+            let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+            for &p in &positions {
+                if p.is_finite() {
+                    bmin = bmin.min(p);
+                    bmax = bmax.max(p);
+                }
+            }
+            let r = ((bmax - bmin).length() * 0.004).clamp(0.002, 0.05);
+            let mut rib_pos = Vec::with_capacity(segs.len() * 4);
+            let mut rib_nrm = Vec::with_capacity(segs.len() * 4);
+            let mut rib_col = Vec::with_capacity(if colors.len() == positions.len() {
+                segs.len() * 4
+            } else {
+                0
+            });
+            let mut rib_idx = Vec::with_capacity(segs.len() * 6);
+            let has_c = colors.len() == positions.len();
+            for (ia, ib) in segs {
+                let (ua, ub) = (ia as usize, ib as usize);
+                if ua >= positions.len() || ub >= positions.len() {
+                    continue;
+                }
+                let pa = positions[ua];
+                let pb = positions[ub];
+                let dir = (pb - pa).normalize_or_zero();
+                if dir.length_squared() < 1e-6 {
+                    continue;
+                }
+                let ref_up = if dir.y.abs() < 0.9 { Vec3::Y } else { Vec3::X };
+                let side = dir.cross(ref_up).normalize_or_zero() * r;
+                let n = side.cross(dir).normalize_or_zero();
+                let base = rib_pos.len() as u32;
+                rib_pos.push(pa - side);
+                rib_pos.push(pa + side);
+                rib_pos.push(pb + side);
+                rib_pos.push(pb - side);
+                for _ in 0..4 {
+                    rib_nrm.push(n);
+                }
+                if has_c {
+                    let ca = colors[ua];
+                    let cb = colors[ub];
+                    rib_col.push(ca);
+                    rib_col.push(ca);
+                    rib_col.push(cb);
+                    rib_col.push(cb);
+                }
+                rib_idx.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+            }
+            positions = rib_pos;
+            normals = rib_nrm;
+            tangents.clear();
+            uvs.clear();
+            uvs1.clear();
+            colors = rib_col;
+            joints.clear();
+            weights.clear();
+            rib_idx
+        }
+        _ => return Ok(None),
+    };
+    if indices.len() < 3 {
+        return Ok(None);
+    }
 
     let mut base_color = [1.0f32; 4];
     let mut texture: Option<TextureBinding> = None;
     let mut normal_texture: Option<TextureBinding> = None;
     let mut normal_scale = 1.0f32;
     let mut emissive_texture: Option<TextureBinding> = None;
+    let mut emissive_factor = [0.0f32; 3];
     let mut metallic_roughness_texture: Option<TextureBinding> = None;
     let mut metallic_factor = 1.0f32;
     let mut roughness_factor = 1.0f32;
     let mut specular_glossiness_texture: Option<TextureBinding> = None;
     let mut specular_factor = [1.0f32; 3];
     let mut glossiness_factor = 1.0f32;
+    let mut clearcoat_texture: Option<TextureBinding> = None;
+    let mut clearcoat_factor = 0.0f32;
+    let mut transmission_texture: Option<TextureBinding> = None;
+    let mut transmission_factor = 0.0f32;
     let mut occlusion_texture: Option<TextureBinding> = None;
     let mut occlusion_strength = 1.0f32;
     let mut alpha_mode = AlphaMode::Opaque;
     let mut alpha_cutoff = 0.5f32;
-    let mut double_sided = false;
+    let mut double_sided = matches!(mode, 1 | 2 | 3);
     let mut gltf_material_idx: Option<usize> = None;
     let mut material_slot: u16 = 0;
     let mut emissive_material_slot: Option<u16> = None;
@@ -1399,11 +1689,12 @@ fn decode_gltf_triangle_primitive(
             if let Some(pbr) = mat.get("pbrMetallicRoughness") {
                 if let Some(bcf) = pbr.get("baseColorFactor").and_then(|v| v.as_array()) {
                     if bcf.len() == 4 {
+                        // Keep glTF 2.0 baseColorFactor in linear RGB space!
                         base_color = [
-                            linear_to_srgb_u8(bcf[0].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            linear_to_srgb_u8(bcf[1].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            linear_to_srgb_u8(bcf[2].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            bcf[3].as_f64().unwrap_or(1.0) as f32,
+                            (bcf[0].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (bcf[1].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (bcf[2].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (bcf[3].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
                         ];
                     }
                 }
@@ -1426,10 +1717,10 @@ fn decode_gltf_triangle_primitive(
                 if let Some(df) = sg.get("diffuseFactor").and_then(|v| v.as_array()) {
                     if df.len() == 4 {
                         base_color = [
-                            linear_to_srgb_u8(df[0].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            linear_to_srgb_u8(df[1].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            linear_to_srgb_u8(df[2].as_f64().unwrap_or(1.0) as f32) as f32 / 255.0,
-                            df[3].as_f64().unwrap_or(1.0) as f32,
+                            (df[0].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (df[1].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (df[2].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
+                            (df[3].as_f64().unwrap_or(1.0) as f32).clamp(0.0, 1.0),
                         ];
                     }
                 }
@@ -1452,6 +1743,28 @@ fn decode_gltf_triangle_primitive(
                     glossiness_factor = (gf as f32).clamp(0.0, 1.0);
                 }
             }
+            if let Some(exts) = mat.get("extensions") {
+                if let Some(cc) = exts.get("KHR_materials_clearcoat") {
+                    clearcoat_factor = cc
+                        .get("clearcoatFactor")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    if let Some(cc_tex) = cc.get("clearcoatTexture") {
+                        clearcoat_texture = parse_texture_binding(cc_tex, textures);
+                    }
+                }
+                if let Some(tr) = exts.get("KHR_materials_transmission") {
+                    transmission_factor = tr
+                        .get("transmissionFactor")
+                        .and_then(|v| v.as_f64())
+                        .map(|v| (v as f32).clamp(0.0, 1.0))
+                        .unwrap_or(0.0);
+                    if let Some(tr_tex) = tr.get("transmissionTexture") {
+                        transmission_texture = parse_texture_binding(tr_tex, textures);
+                    }
+                }
+            }
             if let Some(ntex) = mat.get("normalTexture") {
                 normal_texture = parse_texture_binding(ntex, textures);
                 if let Some(sc) = ntex.get("scale").and_then(|v| v.as_f64()) {
@@ -1467,6 +1780,15 @@ fn decode_gltf_triangle_primitive(
             if let Some(etex) = mat.get("emissiveTexture") {
                 emissive_texture = parse_texture_binding(etex, textures);
             }
+            if let Some(ef) = mat.get("emissiveFactor").and_then(|v| v.as_array()) {
+                if ef.len() == 3 {
+                    emissive_factor = [
+                        (ef[0].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                        (ef[1].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                        (ef[2].as_f64().unwrap_or(0.0) as f32).max(0.0),
+                    ];
+                }
+            }
             alpha_mode = match mat.get("alphaMode").and_then(|v| v.as_str()).unwrap_or("OPAQUE") {
                 "MASK" => AlphaMode::Mask,
                 "BLEND" => AlphaMode::Blend,
@@ -1475,10 +1797,11 @@ fn decode_gltf_triangle_primitive(
             if let Some(ac) = mat.get("alphaCutoff").and_then(|v| v.as_f64()) {
                 alpha_cutoff = (ac as f32).clamp(0.01, 0.99);
             }
-            double_sided = mat
-                .get("doubleSided")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            double_sided = double_sided
+                || mat
+                    .get("doubleSided")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
 
             let (slot, em_slot) = mat_table.resolve_or_insert(
                 m_idx,
@@ -1505,12 +1828,17 @@ fn decode_gltf_triangle_primitive(
         normal_texture,
         normal_scale,
         emissive_texture,
+        emissive_factor,
         metallic_roughness_texture,
         metallic_factor,
         roughness_factor,
         specular_glossiness_texture,
         specular_factor,
         glossiness_factor,
+        clearcoat_texture,
+        clearcoat_factor,
+        transmission_texture,
+        transmission_factor,
         occlusion_texture,
         occlusion_strength,
         alpha_mode,
@@ -1520,6 +1848,434 @@ fn decode_gltf_triangle_primitive(
         material_slot,
         emissive_material_slot,
     }))
+}
+
+/// Read a glTF `MAT4` f32 accessor (16 column-major floats per entry, used for `inverseBindMatrices`).
+fn read_accessor_mat4s(
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+    acc_idx: usize,
+) -> Result<Vec<Mat4>, String> {
+    let acc = accessors
+        .get(acc_idx)
+        .ok_or_else(|| format!("glTF MAT4 accessor[{acc_idx}] out of bounds"))?;
+    let count = acc
+        .get("count")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF MAT4 accessor missing count")? as usize;
+    if count > 4096 {
+        return Err(format!("glTF skin bone count {count} exceeds cap 4096"));
+    }
+    let bv_idx = acc
+        .get("bufferView")
+        .and_then(|v| v.as_u64())
+        .ok_or("glTF MAT4 accessor missing bufferView")? as usize;
+    let bv = buffer_views
+        .get(bv_idx)
+        .ok_or_else(|| format!("glTF bufferView[{bv_idx}] out of bounds"))?;
+    let slice = get_buffer_view_slice(buffers, buffer_views, bv_idx)?;
+    let acc_off = acc.get("byteOffset").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+    let stride = bv
+        .get("byteStride")
+        .and_then(|v| v.as_u64())
+        .map(|s| s as usize)
+        .unwrap_or(64)
+        .max(64);
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let base = acc_off + i * stride;
+        if base + 64 > slice.len() {
+            return Err("glTF MAT4 accessor payload truncated".to_string());
+        }
+        let mut cols = [0.0f32; 16];
+        for (k, dst) in cols.iter_mut().enumerate() {
+            let off = base + k * 4;
+            *dst = f32::from_le_bytes(slice[off..off + 4].try_into().unwrap());
+        }
+        let m = Mat4::from_cols_array(&cols);
+        out.push(if m.is_finite() { m } else { Mat4::IDENTITY });
+    }
+    Ok(out)
+}
+
+/// Extract TRS `(translation, rotation, scale)` from a glTF node (supporting both TRS and `matrix`).
+fn parse_gltf_node_trs(node: &Value) -> (Vec3, Quat, Vec3) {
+    if node.get("matrix").is_some() {
+        let m = parse_gltf_node_matrix(node);
+        let (s, r, t) = m.to_scale_rotation_translation();
+        return (t, crate::codecs::safe_normalize_quat(r), s);
+    }
+    let t = node
+        .get("translation")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ZERO);
+    let r = node
+        .get("rotation")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 4)
+        .map(|a| {
+            crate::codecs::safe_normalize_quat(Quat::from_xyzw(
+                a[0].as_f64().unwrap_or(0.0) as f32,
+                a[1].as_f64().unwrap_or(0.0) as f32,
+                a[2].as_f64().unwrap_or(0.0) as f32,
+                a[3].as_f64().unwrap_or(1.0) as f32,
+            ))
+        })
+        .unwrap_or(Quat::IDENTITY);
+    let s = node
+        .get("scale")
+        .and_then(|v| v.as_array())
+        .filter(|a| a.len() == 3)
+        .map(|a| {
+            Vec3::new(
+                a[0].as_f64().unwrap_or(1.0) as f32,
+                a[1].as_f64().unwrap_or(1.0) as f32,
+                a[2].as_f64().unwrap_or(1.0) as f32,
+            )
+        })
+        .unwrap_or(Vec3::ONE);
+    (t, r, s)
+}
+
+/// Parse glTF 2.0 `skins[0]` into an `ImportedSkeleton` and a `gltf_node_idx -> bone_idx` lookup map.
+fn parse_gltf_primary_skin(
+    root: &Value,
+    nodes: &[Value],
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+) -> (Option<ImportedSkeleton>, HashMap<usize, usize>) {
+    let mut node_to_bone: HashMap<usize, usize> = HashMap::new();
+    let Some(skin) = root
+        .get("skins")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    else {
+        return (None, node_to_bone);
+    };
+    let Some(joints_arr) = skin.get("joints").and_then(|v| v.as_array()) else {
+        return (None, node_to_bone);
+    };
+    if joints_arr.is_empty() {
+        return (None, node_to_bone);
+    }
+
+    let joint_nodes: Vec<usize> = joints_arr
+        .iter()
+        .filter_map(|v| v.as_u64().map(|u| u as usize))
+        .collect();
+    if joint_nodes.is_empty() {
+        return (None, node_to_bone);
+    }
+    for (bone_idx, &node_idx) in joint_nodes.iter().enumerate() {
+        node_to_bone.insert(node_idx, bone_idx);
+    }
+
+    // Build parent node lookup from glTF scene graph `node.children`.
+    let mut node_parent: HashMap<usize, usize> = HashMap::new();
+    for (parent_idx, node) in nodes.iter().enumerate() {
+        if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
+            for ch in children {
+                if let Some(ci) = ch.as_u64() {
+                    node_parent.insert(ci as usize, parent_idx);
+                }
+            }
+        }
+    }
+
+    let ibms = skin
+        .get("inverseBindMatrices")
+        .and_then(|v| v.as_u64())
+        .and_then(|acc_i| read_accessor_mat4s(buffers, buffer_views, accessors, acc_i as usize).ok())
+        .unwrap_or_default();
+
+    let mut bones = Vec::with_capacity(joint_nodes.len());
+    for (bone_idx, &node_idx) in joint_nodes.iter().enumerate() {
+        let node = nodes.get(node_idx);
+        let bone_name = node
+            .and_then(|n| n.get("name"))
+            .and_then(|v| v.as_str())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Bone_{bone_idx}"));
+        let (rest_translation, rest_rotation, rest_scale) = node
+            .map(parse_gltf_node_trs)
+            .unwrap_or((Vec3::ZERO, Quat::IDENTITY, Vec3::ONE));
+        // Walk up ancestors until we find another joint in this skin (handles non-joint helper nodes).
+        let mut parent_bone = None;
+        let mut walk = node_parent.get(&node_idx).copied();
+        let mut hops = 0u32;
+        while let Some(p_node) = walk {
+            if hops > 64 {
+                break;
+            }
+            hops += 1;
+            if let Some(&p_bone) = node_to_bone.get(&p_node) {
+                if p_bone != bone_idx {
+                    parent_bone = Some(p_bone);
+                }
+                break;
+            }
+            walk = node_parent.get(&p_node).copied();
+        }
+        let inverse_bind_matrix = ibms.get(bone_idx).copied().unwrap_or(Mat4::IDENTITY);
+        bones.push(ImportedBone {
+            name: bone_name,
+            parent: parent_bone,
+            rest_translation,
+            rest_rotation,
+            rest_scale,
+            inverse_bind_matrix,
+        });
+    }
+
+    let skel_name = skin
+        .get("name")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ImportedSkeleton")
+        .to_string();
+    (
+        Some(ImportedSkeleton {
+            name: skel_name,
+            bones,
+        }),
+        node_to_bone,
+    )
+}
+
+/// Parse glTF 2.0 `animations[]` TRS tracks bound to joints in `node_to_bone`.
+fn parse_gltf_animations(
+    root: &Value,
+    node_to_bone: &HashMap<usize, usize>,
+    buffers: &[Vec<u8>],
+    buffer_views: &[Value],
+    accessors: &[Value],
+) -> Vec<ImportedAnimClip> {
+    let Some(anims) = root.get("animations").and_then(|v| v.as_array()) else {
+        return Vec::new();
+    };
+    let mut clips = Vec::with_capacity(anims.len());
+
+    for (clip_idx, anim) in anims.iter().enumerate() {
+        let Some(channels) = anim.get("channels").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let Some(samplers) = anim.get("samplers").and_then(|v| v.as_array()) else {
+            continue;
+        };
+        let clip_name = anim
+            .get("name")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| format!("Clip_{clip_idx}"));
+
+        let mut tracks_by_bone: HashMap<usize, ImportedBoneTrack> = HashMap::new();
+        let mut max_time = 0.0f32;
+
+        for ch in channels {
+            let Some(target) = ch.get("target") else {
+                continue;
+            };
+            let Some(node_idx) = target.get("node").and_then(|v| v.as_u64()).map(|u| u as usize) else {
+                continue;
+            };
+            let Some(&bone_idx) = node_to_bone.get(&node_idx) else {
+                continue;
+            };
+            let Some(path) = target.get("path").and_then(|v| v.as_str()) else {
+                continue;
+            };
+            let Some(sampler_idx) = ch.get("sampler").and_then(|v| v.as_u64()).map(|u| u as usize) else {
+                continue;
+            };
+            let Some(sampler) = samplers.get(sampler_idx) else {
+                continue;
+            };
+            let Some(in_acc) = sampler.get("input").and_then(|v| v.as_u64()).map(|u| u as usize) else {
+                continue;
+            };
+            let Some(out_acc) = sampler.get("output").and_then(|v| v.as_u64()).map(|u| u as usize) else {
+                continue;
+            };
+            let interp = match sampler
+                .get("interpolation")
+                .and_then(|v| v.as_str())
+                .unwrap_or("LINEAR")
+            {
+                "STEP" => ImportedAnimInterp::Step,
+                "CUBICSPLINE" => ImportedAnimInterp::CubicSpline,
+                _ => ImportedAnimInterp::Linear,
+            };
+            let Ok(times_raw) = read_accessor_f32_vecs::<1>(buffers, buffer_views, accessors, in_acc) else {
+                continue;
+            };
+            if times_raw.is_empty() {
+                continue;
+            }
+            for t in &times_raw {
+                if t[0].is_finite() {
+                    max_time = max_time.max(t[0]);
+                }
+            }
+            let is_cubic = interp == ImportedAnimInterp::CubicSpline;
+            let track = tracks_by_bone.entry(bone_idx).or_insert_with(|| ImportedBoneTrack {
+                bone_index: bone_idx,
+                ..ImportedBoneTrack::default()
+            });
+
+            match path {
+                "translation" => {
+                    if let Ok(vals) = read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, out_acc) {
+                        track.translation_interp = interp;
+                        track.translation_keys.clear();
+                        for (k, t) in times_raw.iter().enumerate() {
+                            let val_idx = if is_cubic { k * 3 + 1 } else { k };
+                            if let Some(v) = vals.get(val_idx) {
+                                track.translation_keys.push((t[0], Vec3::from(*v)));
+                            }
+                        }
+                    }
+                }
+                "rotation" => {
+                    if let Ok(vals) = read_accessor_f32_vecs::<4>(buffers, buffer_views, accessors, out_acc) {
+                        track.rotation_interp = interp;
+                        track.rotation_keys.clear();
+                        for (k, t) in times_raw.iter().enumerate() {
+                            let val_idx = if is_cubic { k * 3 + 1 } else { k };
+                            if let Some(q) = vals.get(val_idx) {
+                                let qn = crate::codecs::safe_normalize_quat(Quat::from_xyzw(
+                                    q[0], q[1], q[2], q[3],
+                                ));
+                                track.rotation_keys.push((t[0], qn));
+                            }
+                        }
+                    }
+                }
+                "scale" => {
+                    if let Ok(vals) = read_accessor_f32_vecs::<3>(buffers, buffer_views, accessors, out_acc) {
+                        track.scale_interp = interp;
+                        track.scale_keys.clear();
+                        for (k, t) in times_raw.iter().enumerate() {
+                            let val_idx = if is_cubic { k * 3 + 1 } else { k };
+                            if let Some(v) = vals.get(val_idx) {
+                                track.scale_keys.push((t[0], Vec3::from(*v)));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if !tracks_by_bone.is_empty() {
+            let mut tracks: Vec<ImportedBoneTrack> = tracks_by_bone.into_values().collect();
+            tracks.sort_by_key(|t| t.bone_index);
+            clips.push(ImportedAnimClip {
+                name: clip_name,
+                duration: max_time.max(0.01),
+                tracks,
+            });
+        }
+    }
+    clips
+}
+
+/// Encode an arbitrary `ExportedMeshBuffers` (e.g. Surface Nets watertight reconstruction) directly into `.glb`.
+pub fn encode_mesh_buffers_to_glb(mesh: &ExportedMeshBuffers) -> Result<Vec<u8>, String> {
+    if mesh.positions.is_empty() || mesh.indices.len() < 3 {
+        return Err("Cannot encode empty mesh to GLB".to_string());
+    }
+    let mut bin: Vec<u8> = Vec::new();
+    let pad4 = |buf: &mut Vec<u8>| {
+        while !buf.len().is_multiple_of(4) {
+            buf.push(0);
+        }
+    };
+    let pos_off = 0usize;
+    let pos_bytes: &[u8] = bytemuck::cast_slice(&mesh.positions);
+    bin.extend_from_slice(pos_bytes);
+    pad4(&mut bin);
+
+    let nrm_off = bin.len();
+    let nrm_bytes: &[u8] = bytemuck::cast_slice(&mesh.normals);
+    bin.extend_from_slice(nrm_bytes);
+    pad4(&mut bin);
+
+    let col_off = bin.len();
+    let col_bytes: &[u8] = bytemuck::cast_slice(&mesh.colors_rgba);
+    bin.extend_from_slice(col_bytes);
+    pad4(&mut bin);
+
+    let idx_off = bin.len();
+    let idx_bytes: &[u8] = bytemuck::cast_slice(&mesh.indices);
+    bin.extend_from_slice(idx_bytes);
+    pad4(&mut bin);
+
+    let root = json!({
+        "asset": { "version": "2.0", "generator": "SplaX Engine SurfaceNets GLB" },
+        "scene": 0,
+        "scenes": [{ "nodes": [0] }],
+        "nodes": [{ "mesh": 0, "name": "SplaXSurfaceMesh" }],
+        "materials": [{
+            "name": "SplaXVertexColorPBR",
+            "pbrMetallicRoughness": {
+                "baseColorFactor": [1.0, 1.0, 1.0, 1.0],
+                "metallicFactor": 0.05,
+                "roughnessFactor": 0.65
+            }
+        }],
+        "meshes": [{
+            "name": "SplaXSurfaceMesh",
+            "primitives": [{
+                "attributes": { "POSITION": 0, "NORMAL": 1, "COLOR_0": 2 },
+                "indices": 3,
+                "mode": 4,
+                "material": 0
+            }]
+        }],
+        "buffers": [{ "byteLength": bin.len() }],
+        "bufferViews": [
+            { "buffer": 0, "byteOffset": pos_off, "byteLength": pos_bytes.len(), "target": 34962 },
+            { "buffer": 0, "byteOffset": nrm_off, "byteLength": nrm_bytes.len(), "target": 34962 },
+            { "buffer": 0, "byteOffset": col_off, "byteLength": col_bytes.len(), "target": 34962 },
+            { "buffer": 0, "byteOffset": idx_off, "byteLength": idx_bytes.len(), "target": 34963 }
+        ],
+        "accessors": [
+            {
+                "bufferView": 0, "componentType": 5126, "count": mesh.positions.len(), "type": "VEC3",
+                "min": mesh.min_pos, "max": mesh.max_pos
+            },
+            { "bufferView": 1, "componentType": 5126, "count": mesh.normals.len(), "type": "VEC3" },
+            { "bufferView": 2, "componentType": 5126, "count": mesh.colors_rgba.len(), "type": "VEC4" },
+            { "bufferView": 3, "componentType": 5125, "count": mesh.indices.len(), "type": "SCALAR" }
+        ]
+    });
+
+    let mut json_bytes = serde_json::to_vec(&root).map_err(|e| format!("GLB JSON error: {e}"))?;
+    while !json_bytes.len().is_multiple_of(4) {
+        json_bytes.push(b' ');
+    }
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&GLB_MAGIC.to_le_bytes());
+    out.extend_from_slice(&GLB_VERSION_2.to_le_bytes());
+    out.extend_from_slice(&(total_len as u32).to_le_bytes());
+    out.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_JSON.to_le_bytes());
+    out.extend_from_slice(&json_bytes);
+    out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    out.extend_from_slice(&CHUNK_BIN.to_le_bytes());
+    out.extend_from_slice(&bin);
+    Ok(out)
 }
 
 /// Build glTF JSON + raw BIN payload for any of the 3 export modes.
@@ -1535,8 +2291,16 @@ fn build_gltf_json_and_bin(
     };
 
     match opts.gltf_mode {
-        GltfExportMode::TriangleMesh => {
-            let mesh = splats_to_export_mesh(splats, CoordSystem::SplaxYUp);
+        GltfExportMode::TriangleMesh | GltfExportMode::SurfaceNetsMesh => {
+            let mesh = if opts.gltf_mode == GltfExportMode::SurfaceNetsMesh {
+                crate::mesh_ops::extract_surface_nets_from_splats(
+                    splats,
+                    crate::mesh_ops::SurfaceNetsConfig::default(),
+                )
+                .unwrap_or_else(|_| splats_to_export_mesh(splats, CoordSystem::SplaxYUp))
+            } else {
+                splats_to_export_mesh(splats, CoordSystem::SplaxYUp)
+            };
             let pos_off = 0usize;
             let pos_bytes: &[u8] = bytemuck::cast_slice(&mesh.positions);
             bin.extend_from_slice(pos_bytes);

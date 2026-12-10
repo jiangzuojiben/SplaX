@@ -1146,10 +1146,12 @@ dependencies = [
  "flate2",
  "glam 0.29.3",
  "image",
+ "lz4_flex",
  "ron",
  "schemars",
  "serde",
  "serde_json",
+ "web-time",
 ]
 
 [[package]]
@@ -1588,6 +1590,7 @@ dependencies = [
 name = "engine-splat"
 version = "0.5.0"
 dependencies = [
+ "ab_glyph",
  "bytemuck",
  "engine-core",
  "engine-curve",
@@ -2607,6 +2610,12 @@ checksum = "76ae337c644bbf86a8d8e9ce3ee023311833d41741baf5e51acc31b37843aba1"
 dependencies = [
  "cc",
 ]
+
+[[package]]
+name = "lz4_flex"
+version = "0.11.7"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "13591d77a9b6d941f7e6fcade7f9dfd9e801308752bde50c0a9bb5852778c22c"
 
 [[package]]
 name = "mach2"

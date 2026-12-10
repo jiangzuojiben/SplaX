@@ -17,6 +17,10 @@ use engine_splat::paint::{
 };
 use engine_splat::scene_script::{SceneScript, SolidNode};
 use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::proc_generators::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp, bake_arch_build,
+    bake_cable_and_cloth, bake_geo_form, bake_vegetation,
+};
 use engine_splat::sprite_extrude::{SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::types::{
     GpuInstance, MaterialGpu, ShInstanceMetaGpu, SplatGpu, WorldBuffer, compute_bounds,
@@ -437,17 +441,215 @@ pub fn expand_prefab_refs_in_world(world: &mut GameWorld, vfs: &dyn Vfs) -> Resu
     Ok(spawned_count)
 }
 
-/// Build `AssetImportOptions` from an entity's `SplatAssetRefComp` settings.
+/// Build `AssetImportOptions` from an entity's persisted `SplatAssetRefComp` settings.
 pub fn import_options_from_asset_ref(
     aref: &SplatAssetRefComp,
 ) -> engine_assets::codecs::AssetImportOptions {
+    use engine_assets::codecs::{CoordSystem, PivotMode, UpAxis};
     let mut opts = engine_assets::codecs::AssetImportOptions::default();
     opts.res = aref.import_res;
     if let Some(cap) = aref.max_splats {
         opts.max_splats = cap;
     }
     opts.stylize_pixel = aref.stylize_pixel;
+    if let Some(ref cs) = aref.coord_system {
+        opts.coord_system = match cs.as_str() {
+            "splax_y_up" | "yup" => CoordSystem::SplaxYUp,
+            "opencv_y_down" | "opencv" => CoordSystem::OpenCvYDown,
+            _ => CoordSystem::Auto,
+        };
+    }
+    if let Some(td) = aref.max_texture_dim {
+        opts.max_texture_dim = td;
+    }
+    if let Some(ad) = aref.adaptive_detail {
+        opts.adaptive_detail = ad;
+    }
+    if let Some(ds) = aref.bake_double_sided {
+        opts.bake_double_sided = ds;
+    }
+    if let Some(og) = aref.material_outline_groups {
+        opts.material_outline_groups = og;
+    }
+    if let Some(us) = aref.unit_scale {
+        opts.unit_scale = us;
+    }
+    opts.normalize_extent = aref.normalize_extent;
+    if let Some(ref pm) = aref.pivot_mode {
+        opts.pivot_mode = match pm.as_str() {
+            "center" => PivotMode::Center,
+            "bottom_center" => PivotMode::BottomCenter,
+            _ => PivotMode::KeepOrigin,
+        };
+    }
+    if let Some(ref ua) = aref.up_axis {
+        opts.up_axis = match ua.as_str() {
+            "y_up" => UpAxis::YUp,
+            "z_up" => UpAxis::ZUp,
+            _ => UpAxis::Auto,
+        };
+    }
+    if let Some(af) = aref.anisotropic_fit {
+        opts.anisotropic_fit = af;
+    }
     opts
+}
+
+/// Construct a persistent `SplatAssetRefComp` storing all non-default `AssetImportOptions`.
+pub fn splat_asset_ref_from_import_options(
+    asset: engine_core::render_settings::AssetId,
+    source_uri: Option<String>,
+    opts: &engine_assets::codecs::AssetImportOptions,
+) -> SplatAssetRefComp {
+    use engine_assets::codecs::{CoordSystem, PivotMode, UpAxis};
+    let s = opts.sanitized();
+    let def = engine_assets::codecs::AssetImportOptions::default();
+    SplatAssetRefComp {
+        asset,
+        source_uri,
+        import_res: s.res,
+        max_splats: Some(s.max_splats),
+        stylize_pixel: s.stylize_pixel,
+        coord_system: (s.coord_system != CoordSystem::Auto).then(|| match s.coord_system {
+            CoordSystem::SplaxYUp => "splax_y_up".to_string(),
+            CoordSystem::OpenCvYDown => "opencv_y_down".to_string(),
+            CoordSystem::Auto => "auto".to_string(),
+        }),
+        max_texture_dim: (s.max_texture_dim != def.max_texture_dim).then_some(s.max_texture_dim),
+        adaptive_detail: ((s.adaptive_detail - def.adaptive_detail).abs() > 1e-4)
+            .then_some(s.adaptive_detail),
+        bake_double_sided: (s.bake_double_sided != def.bake_double_sided)
+            .then_some(s.bake_double_sided),
+        material_outline_groups: (s.material_outline_groups != def.material_outline_groups)
+            .then_some(s.material_outline_groups),
+        unit_scale: ((s.unit_scale - 1.0).abs() > 1e-4).then_some(s.unit_scale),
+        normalize_extent: s.normalize_extent,
+        pivot_mode: (s.pivot_mode != PivotMode::KeepOrigin).then(|| match s.pivot_mode {
+            PivotMode::Center => "center".to_string(),
+            PivotMode::BottomCenter => "bottom_center".to_string(),
+            PivotMode::KeepOrigin => "keep_origin".to_string(),
+        }),
+        up_axis: (s.up_axis != UpAxis::Auto).then(|| match s.up_axis {
+            UpAxis::YUp => "y_up".to_string(),
+            UpAxis::ZUp => "z_up".to_string(),
+            UpAxis::Auto => "auto".to_string(),
+        }),
+        anisotropic_fit: (s.anisotropic_fit != def.anisotropic_fit).then_some(s.anisotropic_fit),
+    }
+}
+
+/// Convert an imported glTF 2.0 `ImportedSkeleton` + `ImportedAnimClip[]` into native ECS
+/// `SkeletonComp` (with GPU skinning + exact `inverseBindMatrices`) and optional `AnimPlayerComp`.
+pub fn imported_skeleton_to_components(
+    skel: &engine_splat::types::ImportedSkeleton,
+    anims: &[engine_splat::types::ImportedAnimClip],
+    has_skin_weights: bool,
+) -> (
+    engine_anim::skeleton::SkeletonComp,
+    Option<engine_anim::player::AnimPlayerComp>,
+) {
+    use engine_anim::clip::{AnimClip, BoneTrack, Easing, Keyframe};
+    use engine_anim::player::AnimPlayerComp;
+    use engine_anim::skeleton::{BoneDef, SkeletonComp, SkeletonRig, quat_to_euler_deg};
+    use engine_splat::types::ImportedAnimInterp;
+
+    let bones: Vec<BoneDef> = skel
+        .bones
+        .iter()
+        .map(|b| BoneDef {
+            name: b.name.clone(),
+            parent: b.parent,
+            rest_pos: b.rest_translation.to_array(),
+            rest_rot_deg: quat_to_euler_deg(b.rest_rotation),
+            rest_scale: b.rest_scale.to_array(),
+            bound_entity_name: None,
+            spring: None,
+        })
+        .collect();
+    let authored_inv_bind_poses: Vec<[f32; 16]> = skel
+        .bones
+        .iter()
+        .map(|b| b.inverse_bind_matrix.to_cols_array())
+        .collect();
+
+    let skel_comp = SkeletonComp {
+        rig: SkeletonRig {
+            name: skel.name.clone(),
+            bones,
+            sockets: Vec::new(),
+            weight_zones: Vec::new(),
+        },
+        skinned: has_skin_weights,
+        show_gizmos: false,
+        authored_inv_bind_poses,
+        ..Default::default()
+    };
+
+    let map_easing = |interp: ImportedAnimInterp| -> Easing {
+        match interp {
+            ImportedAnimInterp::Step => Easing::Step,
+            ImportedAnimInterp::Linear => Easing::Linear,
+            ImportedAnimInterp::CubicSpline => Easing::EaseInOut,
+        }
+    };
+
+    let mut clips: Vec<AnimClip> = Vec::with_capacity(anims.len());
+    for ac in anims {
+        let mut tracks: Vec<BoneTrack> = Vec::with_capacity(ac.tracks.len());
+        for tr in &ac.tracks {
+            let Some(bone) = skel.bones.get(tr.bone_index) else {
+                continue;
+            };
+            let mut keyframes: Vec<Keyframe> = Vec::new();
+            let pos_ease = map_easing(tr.translation_interp);
+            for &(t, p) in &tr.translation_keys {
+                keyframes.push(Keyframe::pos(t, p.to_array(), pos_ease));
+            }
+            let rot_ease = map_easing(tr.rotation_interp);
+            for &(t, q) in &tr.rotation_keys {
+                keyframes.push(Keyframe::rot(t, quat_to_euler_deg(q), rot_ease));
+            }
+            let sc_ease = map_easing(tr.scale_interp);
+            for &(t, s) in &tr.scale_keys {
+                keyframes.push(Keyframe::trs(t, None, None, Some(s.to_array()), sc_ease));
+            }
+            keyframes.sort_by(|a, b| a.time.total_cmp(&b.time));
+            if !keyframes.is_empty() {
+                tracks.push(BoneTrack {
+                    bone_name: bone.name.clone(),
+                    keyframes,
+                });
+            }
+        }
+        if !tracks.is_empty() {
+            clips.push(AnimClip {
+                name: ac.name.clone(),
+                duration: ac.duration.max(0.01),
+                looping: true,
+                quantize_fps: None,
+                tracks,
+                notifies: Vec::new(),
+            });
+        }
+    }
+
+    let player = if !clips.is_empty() {
+        let default_clip = Some(clips[0].name.clone());
+        Some(AnimPlayerComp {
+            enabled: true,
+            playing: true,
+            speed: 1.0,
+            quantize_fps: None,
+            smooth_root_motion: true,
+            clips,
+            default_clip,
+            ..Default::default()
+        })
+    } else {
+        None
+    };
+
+    (skel_comp, player)
 }
 
 /// Create a first-class ECS `GameWorld` containing an imported external 3D / 3DGS asset
@@ -464,7 +666,7 @@ pub fn world_from_external_splat_file(
 }
 
 /// Create a first-class ECS `GameWorld` from any supported external 3D or compressed 3DGS file
-/// (`.glb`, `.gltf`, `.obj`, `.vox`, `.spz`, `.compressed.ply`, `.ply`, `.splat`, `.bin`) with
+/// (`.glb`, `.gltf`, `.obj`, `.stl`, `.vox`, `.spz`, `.compressed.ply`, `.ply`, `.splat`, `.bin`, `.spxg2`, `.fbx`) with
 /// explicit `AssetImportOptions`.
 pub fn world_from_external_splat_file_with_options(
     path: &Path,
@@ -472,13 +674,18 @@ pub fn world_from_external_splat_file_with_options(
     opts: &engine_assets::codecs::AssetImportOptions,
 ) -> Result<GameWorld, String> {
     let asset_id = assets.load_file_with_options(path, opts)?;
-    let name = assets
+    let (name, uri, skel_opt, anims_clone, has_skin) = assets
         .get(asset_id)
-        .map(|a| a.name.clone())
-        .unwrap_or_else(|| "ImportedAsset".to_string());
-    let uri = assets
-        .get(asset_id)
-        .and_then(|a| a.source_uri.clone());
+        .map(|a| {
+            (
+                a.name.clone(),
+                a.source_uri.clone(),
+                a.skeleton.clone(),
+                a.animations.clone(),
+                !a.skin_weights.is_empty(),
+            )
+        })
+        .unwrap_or_else(|| ("ImportedAsset".to_string(), None, None, Vec::new(), false));
 
     let fmt = engine_assets::codecs::AssetFormat::from_path(path);
     let is_stylized_mesh = matches!(
@@ -487,6 +694,7 @@ pub fn world_from_external_splat_file_with_options(
             engine_assets::codecs::AssetFormat::Glb
                 | engine_assets::codecs::AssetFormat::Gltf
                 | engine_assets::codecs::AssetFormat::Obj
+                | engine_assets::codecs::AssetFormat::Stl
                 | engine_assets::codecs::AssetFormat::Vox
         )
     ) && opts.stylize_pixel;
@@ -498,41 +706,41 @@ pub fn world_from_external_splat_file_with_options(
         default_palette: Some("Endesga-32".to_string()),
         background: [0.09, 0.12, 0.21],
     });
-    world.spawn_blueprint(
-        EntityBlueprint {
-            name,
-            active: true,
-            tags: vec!["imported".to_string(), "splat_asset".to_string()],
-            transform: Transform::default(),
+    let mut bp = EntityBlueprint {
+        name,
+        active: true,
+        tags: vec!["imported".to_string(), "splat_asset".to_string()],
+        transform: Transform::default(),
+        ..Default::default()
+    }
+    .with_comp(
+        "splat_asset",
+        &splat_asset_ref_from_import_options(asset_id, uri, opts),
+    )
+    .with_comp(
+        "material",
+        &PixelMaterialComp {
+            color: [255, 255, 255],
+            ramp_id: 0,
+            footprint: if is_stylized_mesh {
+                FootprintShape::HardDisc
+            } else {
+                FootprintShape::SoftGaussian
+            },
+            opacity: 1.0,
+            outline_group_id: 1,
+            tint_override: false,
             ..Default::default()
-        }
-        .with_comp(
-            "splat_asset",
-            &SplatAssetRefComp {
-                asset: asset_id,
-                source_uri: uri,
-                import_res: opts.res,
-                max_splats: Some(opts.max_splats),
-                stylize_pixel: opts.stylize_pixel,
-            },
-        )
-        .with_comp(
-            "material",
-            &PixelMaterialComp {
-                color: [255, 255, 255],
-                ramp_id: 0,
-                footprint: if is_stylized_mesh {
-                    FootprintShape::HardDisc
-                } else {
-                    FootprintShape::SoftGaussian
-                },
-                opacity: 1.0,
-                outline_group_id: 1,
-                tint_override: false,
-                ..Default::default()
-            },
-        ),
+        },
     );
+    if let Some(skel) = skel_opt {
+        let (skel_comp, player_opt) = imported_skeleton_to_components(&skel, &anims_clone, has_skin);
+        bp = bp.with_comp("skeleton", &skel_comp);
+        if let Some(player) = player_opt {
+            bp = bp.with_comp("anim_player", &player);
+        }
+    }
+    world.spawn_blueprint(bp);
     Ok(world)
 }
 
@@ -1020,6 +1228,11 @@ fn resolve_entity_base_local_asset_opts(
                 if let Ok(pj) = serde_json::to_string(&sweep.profile) {
                     pj.hash(&mut hasher);
                 }
+                if !sweep.stations.is_empty() {
+                    if let Ok(sj) = serde_json::to_string(&sweep.stations) {
+                        sj.hash(&mut hasher);
+                    }
+                }
                 hash_mat(&mut hasher, &m);
                 let hash = hasher.finish();
                 let sweep_cloned = (*sweep).clone();
@@ -1035,6 +1248,60 @@ fn resolve_entity_base_local_asset_opts(
                 return Some((aid, global, None, false, 1));
             }
         }
+    }
+
+    // 4c. Phase 3 Procedural Nature, Geological, Architecture & XPBD Cable/Cloth Generators
+    if let Ok(veg) = world.ecs.get::<&VegetationComp>(e) {
+        let mut hasher = DefaultHasher::new();
+        hash_str(&mut hasher, "proc_vegetation_v1");
+        if let Ok(j) = serde_json::to_string(&*veg) {
+            j.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let veg_cloned = (*veg).clone();
+        let aid = assets.get_or_bake_procedural(hash, format!("Vegetation_{name}"), move || {
+            bake_vegetation(&veg_cloned, 1)
+        });
+        return Some((aid, global, None, false, 1));
+    }
+    if let Ok(geo) = world.ecs.get::<&GeoFormComp>(e) {
+        let mut hasher = DefaultHasher::new();
+        hash_str(&mut hasher, "proc_geo_form_v1");
+        if let Ok(j) = serde_json::to_string(&*geo) {
+            j.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let geo_cloned = (*geo).clone();
+        let aid = assets.get_or_bake_procedural(hash, format!("GeoForm_{name}"), move || {
+            bake_geo_form(&geo_cloned, 1)
+        });
+        return Some((aid, global, None, false, 1));
+    }
+    if let Ok(arch) = world.ecs.get::<&ArchBuildComp>(e) {
+        let mut hasher = DefaultHasher::new();
+        hash_str(&mut hasher, "proc_arch_build_v1");
+        if let Ok(j) = serde_json::to_string(&*arch) {
+            j.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let arch_cloned = (*arch).clone();
+        let aid = assets.get_or_bake_procedural(hash, format!("ArchBuild_{name}"), move || {
+            bake_arch_build(&arch_cloned, 1)
+        });
+        return Some((aid, global, None, false, 1));
+    }
+    if let Ok(cc) = world.ecs.get::<&CableAndClothComp>(e) {
+        let mut hasher = DefaultHasher::new();
+        hash_str(&mut hasher, "proc_cable_cloth_v1");
+        if let Ok(j) = serde_json::to_string(&*cc) {
+            j.hash(&mut hasher);
+        }
+        let hash = hasher.finish();
+        let cc_cloned = (*cc).clone();
+        let aid = assets.get_or_bake_procedural(hash, format!("CableCloth_{name}"), move || {
+            bake_cable_and_cloth(&cc_cloned, 1)
+        });
+        return Some((aid, global, None, false, 1));
     }
 
     // 5. ParticleVolumeComp: baked in local space centered at origin -> ZERO re-bake on Transform move!
@@ -1769,6 +2036,10 @@ pub fn build_entity_material_gpu(
     let is_terrain = world.ecs.get::<&TerrainComp>(e).is_ok();
     let is_destruct = world.ecs.get::<&DestructibleVoxelComp>(e).is_ok();
     let is_sprite = world.ecs.get::<&SpriteExtrudeComp>(e).is_ok();
+    let is_proc_gen = world.ecs.get::<&VegetationComp>(e).is_ok()
+        || world.ecs.get::<&GeoFormComp>(e).is_ok()
+        || world.ecs.get::<&ArchBuildComp>(e).is_ok()
+        || world.ecs.get::<&CableAndClothComp>(e).is_ok();
     let own_active_paint = world
         .ecs
         .get::<&SplatPaintLayerComp>(e)
@@ -1795,13 +2066,14 @@ pub fn build_entity_material_gpu(
         if is_terrain
             || is_destruct
             || is_sprite
+            || is_proc_gen
             || has_active_paint
             || (is_external && world.ecs.get::<&PixelMaterialComp>(e).is_err())
         {
             // Preserve per-splat baked/painted footprints, ramps, outlines, opacity, and RGB.
             gpu.packed_ext[2] &= 0xFFFF;
         }
-        if is_sprite || has_active_paint {
+        if is_sprite || is_proc_gen || has_active_paint {
             // Clear MAT_FLAG_TINT_OVERRIDE so per-pixel sprite colors & painted RGB shine through!
             gpu.packed_ext[0] &= !(1u32 << 31);
         }
@@ -1929,6 +2201,10 @@ pub fn build_entity_gpu_instance_with_mat(
         && world.ecs.get::<&CsgGroupComp>(e).is_err()
         && world.ecs.get::<&ProceduralSdfComp>(e).is_err()
         && world.ecs.get::<&SpriteExtrudeComp>(e).is_err()
+        && world.ecs.get::<&VegetationComp>(e).is_err()
+        && world.ecs.get::<&GeoFormComp>(e).is_err()
+        && world.ecs.get::<&ArchBuildComp>(e).is_err()
+        && world.ecs.get::<&CableAndClothComp>(e).is_err()
     {
         global = Mat4::from_translation(global.transform_point3(Vec3::ZERO));
     }

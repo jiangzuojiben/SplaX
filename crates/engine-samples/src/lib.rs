@@ -24,8 +24,8 @@ pub use gameplay_preset::preset_gameplay_arena;
 pub use infra_debug_preset::{INFRA_DEBUG_PROBE_LUAU, preset_infra_debug_lab};
 pub use living_world_preset::living_world_preset_world;
 pub use presets::{
-    preset_anim_showcase, preset_authoring_showcase, preset_gas_arena, preset_mpm_playground,
-    preset_terrain_valley,
+    preset_anim_showcase, preset_authoring_showcase, preset_gas_arena, preset_modeling_showcase,
+    preset_mpm_playground, preset_terrain_valley,
 };
 pub use render_physics_presets::preset_mpm_stress_lab;
 pub use ui_input_preset::{
@@ -43,6 +43,7 @@ use engine_splat::baker::{
 /// Canonical list of optional showcase preset names (strictly outside the closed-source runtime core!).
 pub const BUILTIN_PRESETS: &[&str] = &[
     "audio_showcase",
+    "modeling_showcase",
     "gameplay_arena",
     "authoring_showcase",
     "living_world",
@@ -77,6 +78,9 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         }
         "authoring_showcase" | "authoring-showcase" | "authoring" | "ink_showcase" => {
             return Some(preset_authoring_showcase());
+        }
+        "modeling_showcase" | "modeling-showcase" | "modeling" => {
+            return Some(preset_modeling_showcase());
         }
         "living_world" | "living-world" | "living" => {
             return Some(living_world_preset_world());

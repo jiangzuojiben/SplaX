@@ -153,6 +153,26 @@ pub struct SplatAssetRefComp {
     pub max_splats: Option<u32>,
     #[serde(default = "default_stylize_pixel")]
     pub stylize_pixel: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coord_system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_texture_dim: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adaptive_detail: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bake_double_sided: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_outline_groups: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normalize_extent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub up_axis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anisotropic_fit: Option<bool>,
 }
 
 impl Default for SplatAssetRefComp {
@@ -163,6 +183,16 @@ impl Default for SplatAssetRefComp {
             import_res: None,
             max_splats: None,
             stylize_pixel: true,
+            coord_system: None,
+            max_texture_dim: None,
+            adaptive_detail: None,
+            bake_double_sided: None,
+            material_outline_groups: None,
+            unit_scale: None,
+            normalize_extent: None,
+            pivot_mode: None,
+            up_axis: None,
+            anisotropic_fit: None,
         }
     }
 }

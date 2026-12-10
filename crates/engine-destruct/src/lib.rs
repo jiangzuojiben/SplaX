@@ -151,11 +151,7 @@ mod tests {
             0.20,
         );
         let orig = bridge.ensure_volume().clone();
-        let initial_stone: usize = orig
-            .cells
-            .iter()
-            .filter(|&&c| VoxelMaterialKind::from_u8(c) == VoxelMaterialKind::Stone)
-            .count();
+        let initial_stone: usize = orig.count_material(VoxelMaterialKind::Stone);
         assert!(initial_stone > 0);
 
         // Burn across the left wood deck joint & right wood deck joint so the central wood span
@@ -175,10 +171,7 @@ mod tests {
 
         let after_stone: usize = bridge
             .ensure_volume()
-            .cells
-            .iter()
-            .filter(|&&c| VoxelMaterialKind::from_u8(c) == VoxelMaterialKind::Stone)
-            .count();
+            .count_material(VoxelMaterialKind::Stone);
         assert_eq!(
             after_stone, initial_stone,
             "fireproof Stone abutments must survive 100% intact"
@@ -258,16 +251,13 @@ mod tests {
         let mut comp = DestructibleVoxelComp::new(
             VoxelRecipe::Custom {
                 dims,
-                cells: vol.cells.clone(),
+                cells: vol.to_dense_cells(),
             },
             0.20,
         );
         let initial_metal: usize = comp
             .ensure_volume()
-            .cells
-            .iter()
-            .filter(|&&c| VoxelMaterialKind::from_u8(c) == VoxelMaterialKind::Metal)
-            .count();
+            .count_material(VoxelMaterialKind::Metal);
 
         // Weak blast (power 1.6) next to Metal + Wood + Glass:
         // Breaks Wood (1.0) and Glass (0.45) cleanly, leaves Metal (4.5) 100% intact!
@@ -276,10 +266,7 @@ mod tests {
 
         let after_metal: usize = comp
             .ensure_volume()
-            .cells
-            .iter()
-            .filter(|&&c| VoxelMaterialKind::from_u8(c) == VoxelMaterialKind::Metal)
-            .count();
+            .count_material(VoxelMaterialKind::Metal);
         assert_eq!(after_metal, initial_metal, "weak blast must not damage Metal");
         assert!(res.removed_count > 0);
         assert_eq!(
@@ -323,7 +310,7 @@ mod tests {
                     for y in 0..5 {
                         v.set(1, y, 1, VoxelMaterialKind::Wood);
                     }
-                    v.cells
+                    v.to_dense_cells()
                 },
             },
             0.2,
@@ -355,7 +342,7 @@ mod tests {
         let mut comp = DestructibleVoxelComp::new(
             VoxelRecipe::Custom {
                 dims,
-                cells: vol.cells,
+                cells: vol.to_dense_cells(),
             },
             0.20,
         );
@@ -515,12 +502,30 @@ mod tests {
         let zero_vol = VoxelVolume {
             dims: [0, 0, 0],
             voxel_size: 0.2,
-            cells: Vec::new(),
+            bricks: std::collections::BTreeMap::new(),
             anchor_policy: AnchorPolicy::BottomLayer,
-            exposed_damage_mask: Vec::new(),
         };
         assert!(zero_vol.raycast_local(Vec3::ZERO, Vec3::Z, 5.0).is_none());
         assert_eq!(zero_vol.compute_mass_and_com(), (0.0, Vec3::ZERO));
+
+        // Phase 4A: 128³ sparse 8³-brick storage uses zero memory for empty bricks + XYZ Mirror sculpt!
+        let mut sparse_vol = VoxelVolume::new_empty([128, 128, 128], 0.1, AnchorPolicy::BottomLayer);
+        assert_eq!(sparse_vol.active_brick_count(), 0);
+        let added = sparse_vol.sculpt_sphere(
+            Vec3::new(1.5, 2.0, 0.5),
+            0.35,
+            VoxelMaterialKind::Stone,
+            false,
+            [true, false, false],
+        );
+        assert!(added > 20, "mirrored sphere sculpt must add voxels");
+        assert!(
+            sparse_vol.active_brick_count() <= 16,
+            "128³ sparse volume must only allocate touched 8³ bricks, got {}",
+            sparse_vol.active_brick_count()
+        );
+        let box_added = sparse_vol.sculpt_box_fill([0, 0, 0], [3, 3, 3], VoxelMaterialKind::Brick);
+        assert_eq!(box_added, 64);
 
         // JsonSchema generation must succeed for ECS & RPC types.
         let comp_schema = schemars::schema_for!(DestructibleVoxelComp);

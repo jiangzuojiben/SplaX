@@ -936,6 +936,53 @@ pub struct ShInstanceMetaGpu {
     pub base_splat: u32,
 }
 
+/// Interpolation mode for imported skeletal animation keyframes (glTF 2.0).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ImportedAnimInterp {
+    Step,
+    #[default]
+    Linear,
+    CubicSpline,
+}
+
+/// Single bone in an imported skeletal rig (e.g. glTF 2.0 `skins[]`).
+#[derive(Clone, Debug)]
+pub struct ImportedBone {
+    pub name: String,
+    pub parent: Option<usize>,
+    pub rest_translation: Vec3,
+    pub rest_rotation: Quat,
+    pub rest_scale: Vec3,
+    pub inverse_bind_matrix: Mat4,
+}
+
+/// Imported skeleton hierarchy attached to a skinned `WorldBuffer`.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedSkeleton {
+    pub name: String,
+    pub bones: Vec<ImportedBone>,
+}
+
+/// Per-bone TRS keyframe track imported from glTF 2.0 `animations[]`.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedBoneTrack {
+    pub bone_index: usize,
+    pub translation_keys: Vec<(f32, Vec3)>,
+    pub rotation_keys: Vec<(f32, Quat)>,
+    pub scale_keys: Vec<(f32, Vec3)>,
+    pub translation_interp: ImportedAnimInterp,
+    pub rotation_interp: ImportedAnimInterp,
+    pub scale_interp: ImportedAnimInterp,
+}
+
+/// Imported skeletal animation clip attached to a `WorldBuffer`.
+#[derive(Clone, Debug, Default)]
+pub struct ImportedAnimClip {
+    pub name: String,
+    pub duration: f32,
+    pub tracks: Vec<ImportedBoneTrack>,
+}
+
 /// Baked or loaded scene buffer ready for GPU upload.
 #[derive(Clone, Debug)]
 pub struct WorldBuffer {
@@ -947,6 +994,12 @@ pub struct WorldBuffer {
     /// Optional per-splat 4-bone Linear Blend Skinning weights (`([joint; 4], [weight; 4])`),
     /// length 0 or equal to `splats.len()` (populated by skinned glTF/GLB imports).
     pub skin_weights: Vec<([u16; 4], [f32; 4])>,
+    /// Optional imported skeleton rig (glTF 2.0 `skins[]`).
+    pub skeleton: Option<ImportedSkeleton>,
+    /// Optional imported skeletal animation clips (glTF 2.0 `animations[]`).
+    pub animations: Vec<ImportedAnimClip>,
+    /// Non-fatal diagnostic warnings recorded during import (e.g. material slot merging, missing sidecar).
+    pub import_warnings: Vec<String>,
     /// Optional sideband quantized SH1-3 view-dependent color coefficients.
     pub sh: SplatShData,
     pub bounds_min: Vec3,
@@ -964,6 +1017,9 @@ impl WorldBuffer {
             splats,
             materials: Vec::new(),
             skin_weights: Vec::new(),
+            skeleton: None,
+            animations: Vec::new(),
+            import_warnings: Vec::new(),
             sh: SplatShData::default(),
             bounds_min,
             bounds_max,

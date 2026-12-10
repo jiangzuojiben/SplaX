@@ -14,6 +14,9 @@ use engine_gas::AbilitySystemComp;
 use engine_pcg::PcgWorldComp;
 use engine_splat::components::{MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp};
 use engine_splat::paint::SplatPaintLayerComp;
+use engine_splat::proc_generators::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
+};
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
 use engine_wind::{WindFieldComp, WindMotorComp, WindResponderComp};
@@ -59,6 +62,46 @@ impl EnginePlugin for SplatPlugin {
                 "SpriteExtrude",
                 "Authoring",
                 "🖼",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<VegetationComp>::new(
+                "vegetation",
+                "Vegetation",
+                "Procedural",
+                "🌿",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<GeoFormComp>::new(
+                "geo_form",
+                "GeoForm",
+                "Procedural",
+                "🪨",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<ArchBuildComp>::new(
+                "arch_build",
+                "ArchBuild",
+                "Procedural",
+                "🏛",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<CableAndClothComp>::new(
+                "cable_cloth",
+                "CableAndCloth",
+                "Procedural",
+                "🪢",
             )
             .with_asset_rebuild(true)
             .with_spatial_visual(true),
