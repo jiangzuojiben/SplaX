@@ -1,6 +1,6 @@
 # SplaX Engine Architecture & Decoupling Guide
 
-SplaX is organized as a strict **36-member Cargo workspace** enforcing acyclic layering, headless testability, and hard isolation between core engine systems, Luau scripting, Studio authoring tools, and shipping game players.
+SplaX is organized as a strict **37-member Cargo workspace** enforcing acyclic layering, headless testability, and hard isolation between core engine systems, Luau scripting, Studio authoring tools, and shipping game players.
 
 ---
 
@@ -10,7 +10,7 @@ SplaX is organized as a strict **36-member Cargo workspace** enforcing acyclic l
 | :--- | :--- | :--- |
 | **L0 — Math & Core Types** | `engine-core` | Pure Rust + `glam` / `bytemuck` / `serde` / `schemars`. Zero `wgpu`, `egui`, `mlua`, `ureq`. |
 | **L1 — Headless Subsystems (18)** | `engine-ecs` (Fan-Out = 1: ONLY `engine-core`), `engine-vfs`, `engine-splat`, `engine-volume`, `engine-wind`, `engine-terrain`, `engine-pcg`, `engine-chemistry`, `engine-anim`, `engine-gas`, `engine-destruct`, `engine-gameplay`, `engine-audio`, `engine-ui`, `engine-input`, `engine-debug`, `engine-curve`, `engine-vfx`, `engine-cinematics` | Pure CPU data & simulation. Strictly **0 `wgpu`**, **0 `egui`**, **0 `mlua`**, **0 `engine-script`**, **0 `ureq`**. `engine-curve`, `engine-vfx`, `engine-cinematics`, `engine-debug`, and `engine-input` additionally maintain **0 `engine-ecs`** so they remain embeddable anywhere. |
-| **L2 — Scene, Assets, Command & GPU (7)** | `engine-scene`, `engine-assets`, `engine-command`, `engine-samples`, `engine-gpu`, `engine-physics-mpm`, `engine-render` | Composes L1 components into Schema v1 `SceneDoc`, asset codecs, Undo/Redo `CommandBus`, and WebGPU compute/render pipelines. Strictly **0 `engine-script`**, **0 `mlua`**, **0 `egui`**. |
+| **L2 — Scene, Pipeline, Assets, Command & GPU (8)** | `engine-scene`, `engine-pipeline`, `engine-assets`, `engine-command`, `engine-samples`, `engine-gpu`, `engine-physics-mpm`, `engine-render` | Composes L1 components into Schema v1 `SceneDoc`, declarative spatial layout solving & deterministic verification (`engine-scene`), pure-Rust/WASM 6-stage agentic modeling harness & 3-tier memory (`engine-pipeline`), asset codecs, Undo/Redo `CommandBus`, and WebGPU compute/render pipelines. Strictly **0 `engine-script`**, **0 `mlua`**, **0 `egui`**. |
 | **L2.5 — Optional Scripting Layer (1)** | `engine-script` | Sandboxed Luau VM (`mlua-native` C++20 vendored Luau OR `web-luau-sidecar` browser WASM bridge). Depends ONLY on L0/L1 data crates; **0 `wgpu`**, **0 `egui`**, **0 `engine-gpu`**, **0 `engine-render`**, **0 `engine-runtime`**, **0 `engine-editor`**, **0 `engine-samples`**. |
 | **L3 — Runtime Orchestration (1)** | `engine-runtime` | `EngineHost` (`Edit ↔ Play ↔ Pause ↔ Step ↔ Stop`), subsystem bridges, and optional `native-ipc` / `native-plugins` / `scripting` features. Zero `egui` deps. |
 | **L4 — Editor, CLI & Players (6)** | `engine-editor`, `apps/studio` (`splax-studio`), `apps/cli` (`splax`), `tools/xtask`, `apps/player` (`splax-player`), `apps/player-web` (`splax-player-web`), `apps/player-mobile` (`splax-player-mobile`) | All 3 shipping players (`player`, `player-web`, `player-mobile`) have **0 `egui`**, **0 `engine-editor`**, **0 `engine-samples`**, and **0 `ureq`**. |
@@ -21,7 +21,7 @@ SplaX is organized as a strict **36-member Cargo workspace** enforcing acyclic l
 
 SplaX enforces **unidirectional, data-only decoupling** between core engine systems and user game logic:
 
-1. **Zero Reverse Coupling**: None of the 27 engine crates beneath `engine-runtime` import `engine-script` or `mlua`.
+1. **Zero Reverse Coupling**: None of the 28 engine crates beneath `engine-runtime` import `engine-script` or `mlua`.
 2. **Optional Compile-Time Scripting (`feature = "scripting"`)**:
    - `crates/engine-runtime/Cargo.toml` declares `engine-script = { optional = true }` behind feature `scripting` (enabled by `default`, `mlua-native`, and `web-luau-sidecar`).
    - Compiling `cargo check -p engine-runtime --no-default-features` routes `crate::script_shim` to a zero-dependency null backend, proving **zero `engine-script` and zero `mlua`** anywhere in the pure-Rust engine dependency graph.

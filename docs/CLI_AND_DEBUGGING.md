@@ -71,3 +71,36 @@ All 42 `DebugView` modes are accessible via:
 - **LogHub (`user://logs/splax.jsonl`)**: Structured JSONL logs with category filtering, deduplicated `splax log summary`, and `splax log assert` CI checks.
 - **Built-in CVars**: `log.level`, `log.file_enabled`, `r.debug_view`, `r.pixel_scale`, `r.style_preset`, `debug.draw`, `prof.enabled`, `sim.pause`.
 - **Profiler & Trace Export**: Live per-stage microsecond breakdown (`Input`, `ScriptAndGas`, `Gameplay`, `Render`) with Chrome Tracing JSON export (`splax debug trace-export`).
+
+---
+
+## 5. Agentic 3D Modeling CLI, Read-Only Visual Inspectors & Stdio MCP
+
+Grounded in `arXiv:2611.01860v1` (see [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) and [API_REFERENCE.md](./API_REFERENCE.md#9-agentic-3d-建模管线stdio-mcp-server-与三层记忆接口)), SplaX provides dedicated read-only observers, a declarative spatial layout solver, a 6-family deterministic scene verifier, a 6-stage stateful pipeline harness, and a standard Stdio MCP Server:
+
+```powershell
+# 1. Compact structural SceneStateGraph & 6-check deterministic verification
+splax --preset modeling_showcase inspect state-graph
+splax --preset modeling_showcase verify --checks all
+
+# 2. Read-only visual inspection (zero MainCamera mutation)
+splax --preset modeling_showcase inspect entity-sheet --entity HeroStoneArch --out arch_4view.png --isolate
+splax --preset modeling_showcase inspect id-map --out scene_id_map.png --width 720 --height 420
+splax --preset modeling_showcase inspect health
+splax inspect compare --before before.png --after after.png --out diff_triptych.png
+
+# 3. Declarative relational layout solving (automatically respects human locks in .splax/runs/active.json)
+splax --scene my_scene.ron --in-place layout solve --constraints constraints.json --locked 1,2
+
+# 4. Stateful 6-stage pipeline harness, human locks, spatial pins & 3-tier memory
+splax pipeline init --goal "Mediterranean stone archway courtyard" --req "Hero arch grounded"
+splax pipeline lock-entity 2
+splax pipeline pin-add --entity 2 --note "Check keystone bevel alignment"
+splax pipeline memory-search --query "floating support"
+
+# 5. Model-agnostic Stdio MCP Server (14 tools + 2 resources; live Studio or offline headless)
+splax --attach auto mcp serve
+splax --scene my_scene.ron mcp serve
+```
+
+In SplaX Studio, open **`Window → Developer & Diagnostics → Agent Pipeline`** (or press `Ctrl+P` → `Agent Pipeline`) for live human-agent co-authoring: 6-stage progress stepper, 1-click deterministic Verifier with click-to-select issue focus, 🔒 Human Entity Locks, 📌 Spatial Feedback Pins, Checkpoint/Rollback-to-Best, and 3-tier memory search.
