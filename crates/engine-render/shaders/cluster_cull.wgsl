@@ -69,6 +69,7 @@ struct CullMetaDispatch {
 
 const CLUSTER_FLAG_DYNAMIC: u32 = 1u;
 const CLUSTER_FLAG_HAS_VOL: u32 = 2u;
+const CLUSTER_FLAG_SUBDIVIDED: u32 = 8u;
 
 var<workgroup> wg_scan: array<u32, 256>;
 var<workgroup> wg_vis_bits: array<u32, 256>;
@@ -225,11 +226,12 @@ fn cs_cluster_cull_eval(
         let cflags = c.count_opacity_flags >> 17u;
         let is_dyn = (cflags & CLUSTER_FLAG_DYNAMIC) != 0u;
         let has_vol = (cflags & CLUSTER_FLAG_HAS_VOL) != 0u;
+        let is_subdivided = (cflags & CLUSTER_FLAG_SUBDIVIDED) != 0u;
 
         let inst_len = arrayLength(&instances);
         let inst_valid = c.instance_idx < inst_len;
         let inst = instances[select(0u, c.instance_idx, inst_valid)];
-        let inst_active = inst_valid && ((inst.entity_id_flags.z & 1u) != 0u);
+        let inst_active = inst_valid && ((inst.entity_id_flags.z & 1u) != 0u) && !is_subdivided;
 
         if (phase == 0u) {
             var eval_word = 0u;

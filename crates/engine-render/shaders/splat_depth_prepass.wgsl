@@ -44,7 +44,7 @@ struct VsOut {
     @location(1) conic_opacity: vec4<f32>,
     @location(2) inv_axes: vec4<f32>,
     @location(3) @interpolate(flat) meta_bits: u32,
-    @location(4) @interpolate(flat) pixel_override: u32,
+    @location(4) @interpolate(flat) flags_bits: u32,
 };
 
 const QUAD_CORNERS = array<vec2<f32>, 6>(
@@ -89,10 +89,9 @@ fn vs_main(
     let len2 = length(p.inv_axes.zw);
     let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
     let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
-    let aspect = clamp(len1 / max(len2, 1e-6), 0.05, 1.0);
-    let r1 = radius;
-    let r2 = max(ceil(radius * aspect), 1.0);
-    let offset_px = u1 * (corner.x * r1) + u2 * (corner.y * r2);
+    let analytic_cell = (p.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
+    let radii = compute_splat_obb_radii(radius, p.inv_axes, analytic_cell);
+    let offset_px = u1 * (corner.x * radii.x) + u2 * (corner.y * radii.y);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
     let vh = cam.viewport_focal.y;
@@ -106,7 +105,7 @@ fn vs_main(
     out.conic_opacity = p.conic_opacity;
     out.inv_axes = p.inv_axes;
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
-    out.pixel_override = (p.entity_meta.w >> 18u) & 1u;
+    out.flags_bits = p.entity_meta.w;
     return out;
 }
 
@@ -129,18 +128,34 @@ fn fs_main(in: VsOut) {
 
     var footprint_id = (in.meta_bits >> 16u) & 7u;
     let seed = (in.meta_bits >> 24u) & 0xFFu;
+    let pixel_override = (in.flags_bits >> 18u) & 1u;
+    let analytic_cell = (in.flags_bits & PROJ_FLAG_ANALYTIC_CELL) != 0u;
     let override_fp = u32(style.splat_params.y);
-    if (override_fp > 0u && in.pixel_override == 0u) {
+    if (override_fp > 0u && pixel_override == 0u) {
         footprint_id = (override_fp - 1u) & 7u;
     }
 
     var alpha = 0.0;
     if (footprint_id == 0u) {
-        let power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
-        if (power < -4.2) {
-            discard;
+        if (analytic_cell) {
+            let len1 = length(in.inv_axes.xy);
+            let len2 = length(in.inv_axes.zw);
+            let u1 = select(vec2<f32>(1.0, 0.0), in.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+            let u2 = select(vec2<f32>(0.0, 1.0), in.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+            let s1 = 1.0 / max(1.85 * len1, 1e-4);
+            let s2 = 1.0 / max(1.85 * len2, 1e-4);
+            let cov = eval_elongated_gaussian_cell_cov(d, u1, u2, s1, s2);
+            if (cov <= 1e-3) {
+                discard;
+            }
+            alpha = opacity * cov;
+        } else {
+            let power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
+            if (power < -4.2) {
+                discard;
+            }
+            alpha = opacity * exp(power);
         }
-        alpha = opacity * exp(power);
     } else {
         let u_local = vec2<f32>(
             dot(d, in.inv_axes.xy),
@@ -157,17 +172,19 @@ fn fs_main(in: VsOut) {
         let sdf_d = (enc_d - 0.5) * 2.0;
 
         let softness = max(style.splat_params.z, 0.01);
-        let cov = 1.0 - smoothstep(-softness, softness, sdf_d);
+        let fw = fwidth(sdf_d);
+        let aa_w = max(softness, fw * 0.75);
+        let cov = 1.0 - smoothstep(-aa_w, aa_w, sdf_d);
         alpha = opacity * cov;
     }
 
-    let bayer_alpha = style.splat_params.w > 0.5 || in.pixel_override != 0u;
+    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
     if (bayer_alpha) {
         let px = vec2<u32>(in.clip_pos.xy);
         if (alpha < bayer4x4(px)) {
             discard;
         }
-    } else if (alpha < 0.14) {
+    } else if (alpha < select(0.14, 0.10, analytic_cell)) {
         discard;
     }
 }

@@ -119,7 +119,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/sponza/baked/sponza_main.bin",
+                    "source_uri": "assets/sponza/baked/sponza_main.spxg2",
                     "stylize_pixel": true,
                 },
                 "material": {
@@ -152,7 +152,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/sponza/baked/sponza_curtains.bin",
+                    "source_uri": "assets/sponza/baked/sponza_curtains.spxg2",
                     "stylize_pixel": true,
                 },
             },
@@ -170,7 +170,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/sponza/baked/sponza_ivy.bin",
+                    "source_uri": "assets/sponza/baked/sponza_ivy.spxg2",
                     "stylize_pixel": true,
                 },
             },
@@ -188,7 +188,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/sponza/baked/sponza_trees.bin",
+                    "source_uri": "assets/sponza/baked/sponza_trees.spxg2",
                     "stylize_pixel": true,
                 },
             },
@@ -206,7 +206,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/sponza/baked/sponza_candles.bin",
+                    "source_uri": "assets/sponza/baked/sponza_candles.spxg2",
                     "stylize_pixel": true,
                 },
             },

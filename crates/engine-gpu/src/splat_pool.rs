@@ -12,6 +12,14 @@ pub const CLUSTER_SIZE: u32 = 256;
 pub const CLUSTER_FLAG_DYNAMIC: u32 = 1 << 0;
 pub const CLUSTER_FLAG_HAS_VOL: u32 = 1 << 1;
 pub const CLUSTER_FLAG_OPAQUE_ONLY: u32 = 1 << 2;
+/// M5: Parent LOD chunk whose children are now resident — skipped by `cluster_cull` & `shadow_cluster_cull`.
+pub const CLUSTER_FLAG_SUBDIVIDED: u32 = 1 << 3;
+/// M5: Splats inside this 256-splat cluster are sorted by descending boundary/silhouette importance
+/// (`rank = lid` instead of `reverseBits(lid) >> 24` during continuous prefix LOD).
+pub const CLUSTER_FLAG_BOUNDARY_ORDERED: u32 = 1 << 4;
+/// Scenes with `>= 65,536` splats (>= 4 MiB) defer allocating `live_splats_buf` until Play/MPM/Skinning
+/// actually mutates live splats, saving 271 MB VRAM on Bistro (4.23M) and 251 MB on Sponza (3.92M)!
+pub const LAZY_LIVE_SPLAT_THRESHOLD: u32 = 65_536;
 pub const INITIAL_INSTANCE_CAPACITY: u32 = 256;
 pub const INITIAL_MATERIAL_CAPACITY: u32 = 256;
 pub const MAX_CPU_SPLAT_PATCH_PER_FRAME: usize = 16_384;
@@ -147,6 +155,9 @@ pub struct GpuSplatPool {
     pub material_capacity: u32,
     pub base_material_count: u32,
     pub use_live: bool,
+    /// True when `live_splats_buf` is allocated at full `capacity_padded` size; false when holding
+    /// a tiny 64-byte dummy buffer for static/Edit-mode scenes (saves 271 MB VRAM on Bistro!).
+    live_allocated: bool,
     /// Incremented whenever buffers reallocate OR active buffer toggles (`rest` <-> `live`),
     /// signaling downstream passes to refresh their cached BindGroups.
     pub generation: u64,
@@ -202,7 +213,9 @@ impl GpuSplatPool {
 
     pub fn new(device: &wgpu::Device, initial_count: usize) -> Self {
         let padded = Self::padded_for(initial_count);
-        let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
+        let alloc_live = padded < LAZY_LIVE_SPLAT_THRESHOLD;
+        let (rest, live, inst_ids, proj, keys, vals) =
+            allocate_buffers(device, padded, alloc_live);
         let instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
         let prev_instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
         let materials_buf = allocate_materials_buffer(device, INITIAL_MATERIAL_CAPACITY);
@@ -269,6 +282,7 @@ impl GpuSplatPool {
             material_capacity: INITIAL_MATERIAL_CAPACITY,
             base_material_count: 1,
             use_live: false,
+            live_allocated: alloc_live,
             generation: next_generation(),
             instances_cpu: vec![GpuInstance::identity_live(0)],
             materials_cpu: vec![MaterialGpu::default()],
@@ -456,11 +470,61 @@ impl GpuSplatPool {
 
     /// Active splat buffer read by `engine-render::project_splats`.
     pub fn active_splats_buf(&self) -> &wgpu::Buffer {
-        if self.use_live {
+        if self.use_live && self.live_allocated {
             &self.live_splats_buf
         } else {
             &self.rest_splats_buf
         }
+    }
+
+    /// True if `live_splats_buf` is allocated at full pool capacity (false for static large scenes).
+    pub fn is_live_allocated(&self) -> bool {
+        self.live_allocated
+    }
+
+    /// Ensure `live_splats_buf` is allocated at full `capacity_padded` size and initialized from
+    /// `rest_splats_buf[0..base_splat_count]` before Play / MPM / Skinning / Wind / Trails / Chemistry.
+    pub fn ensure_live_allocated(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let needed_bytes =
+            (self.capacity_padded.max(POOL_BLOCK_ALIGN) as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        if self.live_allocated && self.live_splats_buf.size() >= needed_bytes {
+            return;
+        }
+        let live = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_live_splats"),
+            size: needed_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let copy_bytes = (self.base_splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        if copy_bytes > 0 {
+            let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("pool_lazy_live_init"),
+            });
+            enc.copy_buffer_to_buffer(&self.rest_splats_buf, 0, &live, 0, copy_bytes);
+            queue.submit(Some(enc.finish()));
+        }
+        self.live_splats_buf = live;
+        self.live_allocated = true;
+        self.generation = next_generation();
+    }
+
+    /// Approximate total GPU VRAM bytes currently owned by `GpuSplatPool` storage buffers.
+    pub fn vram_bytes_estimate(&self) -> u64 {
+        self.rest_splats_buf.size()
+            + self.live_splats_buf.size()
+            + self.splat_instance_ids_buf.size()
+            + self.instances_buf.size()
+            + self.prev_instances_buf.size()
+            + self.materials_buf.size()
+            + self.projected_buf.size()
+            + self.sort_keys_buf.size()
+            + self.sort_vals_buf.size()
+            + self.clusters_buf.size()
+            + self.sh_coeffs_buf.size()
+            + self.sh_instance_meta_buf.size()
     }
 
     /// Switch whether the renderer reads `live_splats_buf` (Play mode) or `rest_splats_buf` (Edit mode).
@@ -527,9 +591,12 @@ impl GpuSplatPool {
 
         let reallocated = padded > self.capacity_padded;
         if reallocated {
-            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, padded);
+            let alloc_live = self.use_live || padded < LAZY_LIVE_SPLAT_THRESHOLD;
+            let (rest, live, inst_ids, proj, keys, vals) =
+                allocate_buffers(device, padded, alloc_live);
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.live_allocated = alloc_live;
             self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
             self.sort_keys_buf = keys;
@@ -548,7 +615,7 @@ impl GpuSplatPool {
                 0,
                 bytemuck::cast_slice(splat_instance_ids),
             );
-            if !self.use_live || reallocated {
+            if self.live_allocated && (!self.use_live || reallocated) {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("pool_rest_to_live_init"),
                 });
@@ -886,7 +953,7 @@ impl GpuSplatPool {
         let byte_offset = (start_idx as u64) * std::mem::size_of::<SplatGpu>() as u64;
         let bytes = bytemuck::cast_slice(splats);
         queue.write_buffer(&self.rest_splats_buf, byte_offset, bytes);
-        if !self.use_live {
+        if !self.use_live && self.live_allocated {
             queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
         }
         true
@@ -900,7 +967,7 @@ impl GpuSplatPool {
         start_idx: usize,
         splats: &[SplatGpu],
     ) -> bool {
-        if splats.is_empty() {
+        if splats.is_empty() || !self.live_allocated {
             return false;
         }
         let end = start_idx.saturating_add(splats.len());
@@ -935,11 +1002,13 @@ impl GpuSplatPool {
         }
         let byte_offset = (start as u64) * (std::mem::size_of::<SplatGpu>() as u64);
         let bytes = bytemuck::cast_slice(&splats[..count]);
-        if self.use_live {
+        if self.use_live && self.live_allocated {
             queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
         } else {
             queue.write_buffer(&self.rest_splats_buf, byte_offset, bytes);
-            queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
+            if self.live_allocated {
+                queue.write_buffer(&self.live_splats_buf, byte_offset, bytes);
+            }
         }
         self.splat_upload_count = self.splat_upload_count.saturating_add(1);
         let mut marked_any = false;
@@ -961,6 +1030,9 @@ impl GpuSplatPool {
     /// GPU-side zero-stall copy from `rest_splats_buf` into `live_splats_buf` on Play / Reset.
     /// Copies only `[0..base_splat_count]` so any dynamic Play-mode VFX overlay tail is preserved.
     pub fn copy_rest_to_live(&self, encoder: &mut wgpu::CommandEncoder) {
+        if !self.live_allocated {
+            return;
+        }
         let byte_len = (self.base_splat_count as u64) * std::mem::size_of::<SplatGpu>() as u64;
         if byte_len > 0 {
             encoder.copy_buffer_to_buffer(
@@ -971,6 +1043,318 @@ impl GpuSplatPool {
                 byte_len,
             );
         }
+    }
+
+    /// M5: Pre-allocate `GpuSplatPool` for an `SPXG v2` coarse-first streaming asset and upload ONLY
+    /// its coarse root chunks (`[0..coarse_splats.len())`) for instant Time-To-First-Frame (TTFF).
+    /// Keeps `live_splats_buf` lazily unallocated until Play/MPM/Skinning activates.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_streaming_coarse_pool(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        total_splat_capacity: u32,
+        total_cluster_capacity: u32,
+        coarse_splats: &[SplatGpu],
+        coarse_chunk_sizes: &[u16],
+        instances: &[GpuInstance],
+        materials: &[MaterialGpu],
+        boundary_ordered: bool,
+    ) {
+        self.init_streaming_coarse_pool_multi(
+            device,
+            queue,
+            total_splat_capacity,
+            total_cluster_capacity,
+            coarse_splats,
+            &vec![0u32; coarse_splats.len()],
+            &coarse_chunk_sizes.iter().map(|&sz| (0u32, sz)).collect::<Vec<_>>(),
+            instances,
+            materials,
+            None,
+            boundary_ordered,
+        );
+    }
+
+    /// M5: Multi-entity `SPXG v2` coarse-first streaming pool initializer (supports 1..N entities such
+    /// as Bistro's single asset or Sponza's 5 assets). Pre-allocates all storage buffers once for the
+    /// full LOD hierarchy capacity (keeping `live_splats_buf` lazily unallocated -> saving 271 MB VRAM
+    /// on Bistro / 251 MB on Sponza!), uploads ONLY coarse root chunks for instant TTFF, and locks
+    /// full-scene world bounds immediately from Frame 0.
+    #[allow(clippy::too_many_arguments)]
+    pub fn init_streaming_coarse_pool_multi(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        total_splat_capacity: u32,
+        total_cluster_capacity: u32,
+        coarse_splats: &[SplatGpu],
+        coarse_splat_inst_ids: &[u32],
+        coarse_chunk_specs: &[(u32, u16)],
+        instances: &[GpuInstance],
+        materials: &[MaterialGpu],
+        scene_bounds: Option<([f32; 3], [f32; 3])>,
+        boundary_ordered: bool,
+    ) {
+        debug_assert_eq!(coarse_splats.len(), coarse_splat_inst_ids.len());
+        let max_cap = Self::max_splat_capacity(device);
+        let cap_target = total_splat_capacity
+            .max(total_cluster_capacity.saturating_mul(CLUSTER_SIZE))
+            .max(coarse_splats.len() as u32)
+            .min(if max_cap > 0 { max_cap } else { u32::MAX });
+        let padded_cap = Self::padded_for(cap_target as usize);
+        let alloc_live = self.use_live || padded_cap < LAZY_LIVE_SPLAT_THRESHOLD;
+
+        if padded_cap > self.capacity_padded || self.live_allocated != alloc_live {
+            let (rest, live, inst_ids, proj, keys, vals) =
+                allocate_buffers(device, padded_cap, alloc_live);
+            self.rest_splats_buf = rest;
+            self.live_splats_buf = live;
+            self.live_allocated = alloc_live;
+            self.splat_instance_ids_buf = inst_ids;
+            self.projected_buf = proj;
+            self.sort_keys_buf = keys;
+            self.sort_vals_buf = vals;
+            self.capacity_padded = padded_cap;
+            self.sort_slot_capacity = padded_cap;
+            self.generation = next_generation();
+        }
+
+        self.sh_splat_count = 0;
+        let init_len = coarse_splats.len().min(self.capacity_padded as usize);
+        let coarse_slice = &coarse_splats[..init_len];
+        let inst_ids = &coarse_splat_inst_ids[..init_len];
+        if !coarse_slice.is_empty() {
+            let bytes = bytemuck::cast_slice(coarse_slice);
+            write_buffer_chunked(queue, &self.rest_splats_buf, 0, bytes);
+            write_buffer_chunked(
+                queue,
+                &self.splat_instance_ids_buf,
+                0,
+                bytemuck::cast_slice(inst_ids),
+            );
+            if self.live_allocated {
+                let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                    label: Some("pool_streaming_coarse_live_copy"),
+                });
+                enc.copy_buffer_to_buffer(
+                    &self.rest_splats_buf,
+                    0,
+                    &self.live_splats_buf,
+                    0,
+                    bytes.len() as u64,
+                );
+                queue.submit(Some(enc.finish()));
+            }
+        }
+
+        self.splat_count = init_len as u32;
+        self.base_splat_count = init_len as u32;
+        self.padded_count = Self::padded_for(init_len);
+        self.splat_instance_ids_cpu.clear();
+        self.splat_instance_ids_cpu.extend_from_slice(inst_ids);
+        self.base_instance_runs.clear();
+        if !inst_ids.is_empty() {
+            let mut cur_inst = inst_ids[0];
+            let mut run_start = 0u32;
+            for (i, &iid) in inst_ids.iter().enumerate().skip(1) {
+                if iid != cur_inst {
+                    self.base_instance_runs.push((cur_inst, run_start, i as u32));
+                    cur_inst = iid;
+                    run_start = i as u32;
+                }
+            }
+            self.base_instance_runs.push((cur_inst, run_start, inst_ids.len() as u32));
+        }
+        self.dynamic_shadow_instances.clear();
+        self.dynamic_shadow_instances.resize(instances.len().max(1), false);
+        self.upload_instances(device, queue, instances);
+        let eff_insts = if instances.is_empty() {
+            &[GpuInstance::identity_live(0)][..]
+        } else {
+            instances
+        };
+        queue.write_buffer(&self.prev_instances_buf, 0, bytemuck::cast_slice(eff_insts));
+        self.base_instance_count = self.instance_count;
+        if !materials.is_empty() {
+            self.upload_materials(device, queue, materials);
+            self.base_material_count = self.material_count;
+        }
+        self.has_vol_tagged_splats = false;
+        self.vol_tagged_bounds = None;
+        self.has_shader_anim_splats = false;
+        self.scene_splat_bounds = scene_bounds;
+
+        self.clusters_cpu.clear();
+        let mut off = 0usize;
+        for &(inst_idx, csz) in coarse_chunk_specs {
+            let len = (csz as usize).min(init_len.saturating_sub(off));
+            if len == 0 {
+                break;
+            }
+            let prev_len = self.clusters_cpu.len();
+            let inst_vol = self
+                .instances_cpu
+                .get(inst_idx as usize)
+                .is_some_and(|ins| ins.is_volumetric_media());
+            build_clusters_for_slice(
+                &coarse_slice[off..off + len],
+                inst_idx,
+                off as u32,
+                false,
+                inst_vol,
+                &mut self.clusters_cpu,
+            );
+            if boundary_ordered {
+                for c in &mut self.clusters_cpu[prev_len..] {
+                    c.set_flag(CLUSTER_FLAG_BOUNDARY_ORDERED);
+                }
+            }
+            off += len;
+        }
+        self.cluster_count = self.clusters_cpu.len() as u32;
+        self.base_cluster_count = self.cluster_count;
+        let want_cluster_cap = total_cluster_capacity.max(self.cluster_count).max(64);
+        if want_cluster_cap > self.cluster_capacity {
+            self.cluster_capacity = want_cluster_cap.next_power_of_two();
+            self.clusters_buf = allocate_clusters_buffer(device, self.cluster_capacity);
+            self.generation = next_generation();
+        }
+        if !self.clusters_cpu.is_empty() {
+            write_buffer_chunked(
+                queue,
+                &self.clusters_buf,
+                0,
+                bytemuck::cast_slice(&self.clusters_cpu),
+            );
+        }
+        self.clusters_dirty.store(false, Ordering::Release);
+        self.splat_upload_count = self.splat_upload_count.saturating_add(1);
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
+    }
+
+    /// M5: Incrementally upload a batch of streamed fine-LOD chunks without reallocating buffers,
+    /// and atomically set `CLUSTER_FLAG_SUBDIVIDED` on completed parent clusters (zero holes, zero
+    /// duplicate parent+child overdraw!). Returns `(added_splats, first_new_cluster_idx)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_streamed_chunks_indexed(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        chunk_sizes: &[u16],
+        instance_idx: u32,
+        subdivided_parent_clusters: &[u32],
+        boundary_ordered: bool,
+    ) -> (usize, u32) {
+        let first_new = self.clusters_cpu.len() as u32;
+        let added = self.append_streamed_chunks(
+            device,
+            queue,
+            splats,
+            chunk_sizes,
+            instance_idx,
+            subdivided_parent_clusters,
+            boundary_ordered,
+        );
+        (added, first_new)
+    }
+
+    /// M5: Incrementally upload a batch of streamed fine-LOD chunks without reallocating buffers,
+    /// and atomically set `CLUSTER_FLAG_SUBDIVIDED` on completed parent clusters (zero holes, zero
+    /// duplicate parent+child overdraw!).
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_streamed_chunks(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        splats: &[SplatGpu],
+        chunk_sizes: &[u16],
+        instance_idx: u32,
+        subdivided_parent_clusters: &[u32],
+        boundary_ordered: bool,
+    ) -> usize {
+        let base_s = self.base_splat_count as usize;
+        let avail = (self.capacity_padded as usize).saturating_sub(base_s);
+        let add_n = splats.len().min(avail);
+        if add_n == 0 {
+            return 0;
+        }
+        let slice = &splats[..add_n];
+        let splat_byte_off = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
+        let id_byte_off = (base_s as u64) * std::mem::size_of::<u32>() as u64;
+        let inst_ids = vec![instance_idx; add_n];
+        write_buffer_chunked(queue, &self.rest_splats_buf, splat_byte_off, bytemuck::cast_slice(slice));
+        write_buffer_chunked(queue, &self.splat_instance_ids_buf, id_byte_off, bytemuck::cast_slice(&inst_ids));
+        if self.live_allocated {
+            write_buffer_chunked(queue, &self.live_splats_buf, splat_byte_off, bytemuck::cast_slice(slice));
+        }
+
+        self.splat_instance_ids_cpu.truncate(base_s);
+        self.splat_instance_ids_cpu.extend_from_slice(&inst_ids);
+        self.base_splat_count = (base_s + add_n) as u32;
+        self.splat_count = self.splat_count.max(self.base_splat_count);
+        self.padded_count = Self::padded_for(self.splat_count as usize);
+
+        let first_new_cluster = self.clusters_cpu.len();
+        let mut off = 0usize;
+        for &csz in chunk_sizes {
+            let len = (csz as usize).min(add_n.saturating_sub(off));
+            if len == 0 {
+                break;
+            }
+            let prev_len = self.clusters_cpu.len();
+            build_clusters_for_slice(
+                &slice[off..off + len],
+                instance_idx,
+                (base_s + off) as u32,
+                false,
+                false,
+                &mut self.clusters_cpu,
+            );
+            if boundary_ordered {
+                for c in &mut self.clusters_cpu[prev_len..] {
+                    c.set_flag(CLUSTER_FLAG_BOUNDARY_ORDERED);
+                }
+            }
+            off += len;
+        }
+        // Atomically mark every completed parent cluster as SUBDIVIDED so GPU cullers skip it!
+        for &parent_cid in subdivided_parent_clusters {
+            if let Some(p) = self.clusters_cpu.get_mut(parent_cid as usize) {
+                p.set_flag(CLUSTER_FLAG_SUBDIVIDED);
+            }
+        }
+
+        self.cluster_count = self.clusters_cpu.len() as u32;
+        self.base_cluster_count = self.cluster_count;
+        self.ensure_cluster_and_sort_capacity(device);
+
+        // Upload new tail clusters + updated parent clusters
+        if !subdivided_parent_clusters.is_empty() {
+            for &parent_cid in subdivided_parent_clusters {
+                if let Some(p) = self.clusters_cpu.get(parent_cid as usize) {
+                    let p_off = (parent_cid as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+                    queue.write_buffer(&self.clusters_buf, p_off, bytemuck::bytes_of(p));
+                }
+            }
+        }
+        if self.clusters_cpu.len() > first_new_cluster {
+            let tail_off = (first_new_cluster as u64) * std::mem::size_of::<SplatClusterGpu>() as u64;
+            write_buffer_chunked(
+                queue,
+                &self.clusters_buf,
+                tail_off,
+                bytemuck::cast_slice(&self.clusters_cpu[first_new_cluster..]),
+            );
+        }
+        self.clusters_dirty.store(false, Ordering::Release);
+        add_n
+    }
+
+    /// Explicitly trigger a static CSM shadow refresh (e.g. on SPXG v2 streaming milestones / completion).
+    pub fn mark_static_shadow_dirty(&mut self) {
+        self.static_shadow_ver = self.static_shadow_ver.saturating_add(1);
     }
 
     /// Append or replace Play-mode dynamic overlay splats (e.g. Pixel-GS Cue VFX particle bursts)
@@ -1028,6 +1412,7 @@ impl GpuSplatPool {
         let total_splats = base_s + overlay_splats.len();
         let total_padded = Self::padded_for(total_splats);
 
+        self.ensure_live_allocated(device, queue);
         if total_padded > self.capacity_padded {
             let grown = total_padded.max(self.capacity_padded.saturating_add(1024));
             let new_cap = if max_cap > 0 {
@@ -1035,7 +1420,7 @@ impl GpuSplatPool {
             } else {
                 grown
             };
-            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap);
+            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap, true);
             if base_s > 0 {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("pool_overlay_grow_copy"),
@@ -1049,6 +1434,7 @@ impl GpuSplatPool {
             }
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.live_allocated = true;
             self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
             self.sort_keys_buf = keys;
@@ -1456,6 +1842,7 @@ fn allocate_instances_buffer(device: &wgpu::Device, capacity: u32) -> wgpu::Buff
 fn allocate_buffers(
     device: &wgpu::Device,
     padded_n: u32,
+    alloc_live: bool,
 ) -> (
     wgpu::Buffer,
     wgpu::Buffer,
@@ -1477,8 +1864,12 @@ fn allocate_buffers(
         mapped_at_creation: false,
     });
     let live = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("pool_live_splats"),
-        size: splat_bytes,
+        label: Some(if alloc_live {
+            "pool_live_splats"
+        } else {
+            "pool_live_splats_lazy_stub"
+        }),
+        size: if alloc_live { splat_bytes } else { 64 },
         usage: splat_usage,
         mapped_at_creation: false,
     });
@@ -1809,5 +2200,90 @@ mod tests {
         assert_ne!(pool.clusters_cpu[3].flags() & CLUSTER_FLAG_DYNAMIC, 0);
         pool.clear_live_overlay();
         assert_eq!(pool.cluster_count, 3);
+    }
+
+    #[test]
+    fn lazy_live_buffer_saves_vram_and_streaming_subdivision_is_atomic() {
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // 1. Large static upload (>= LAZY_LIVE_SPLAT_THRESHOLD) keeps live_splats_buf lazy (64 B stub)
+        let n_large = (LAZY_LIVE_SPLAT_THRESHOLD + 512) as usize;
+        let large_splats = vec![make_test_splat(Vec3::new(1.0, 2.0, 3.0), [200, 180, 160]); n_large];
+        let mut pool = GpuSplatPool::new(&gpu.device, 16);
+        pool.upload_rest(&gpu.device, &gpu.queue, &large_splats);
+        assert!(
+            !pool.is_live_allocated(),
+            "large static scenes must keep live_splats_buf lazily unallocated"
+        );
+        let vram_lazy = pool.vram_bytes_estimate();
+
+        // Activating Play / MPM allocates live_splats_buf on demand and copies rest -> live bit-exact
+        pool.ensure_live_allocated(&gpu.device, &gpu.queue);
+        assert!(pool.is_live_allocated());
+        let vram_live = pool.vram_bytes_estimate();
+        assert!(
+            vram_live > vram_lazy + (n_large as u64 * 64) - 1024,
+            "lazy allocation must save full live_splats_buf VRAM ({vram_lazy} vs {vram_live})"
+        );
+        let rb_live = readback_splats(&gpu.device, &gpu.queue, &pool.live_splats_buf, 16);
+        assert_eq!(rb_live[0].position(), Vec3::new(1.0, 2.0, 3.0));
+
+        // 2. Coarse-first progressive streaming upload + atomic CLUSTER_FLAG_SUBDIVIDED handoff
+        let mut stream_pool = GpuSplatPool::new(&gpu.device, 16);
+        let coarse = vec![make_test_splat(Vec3::ZERO, [120, 140, 160]); 256];
+        let insts = [GpuInstance::identity_live(1)];
+        let mats = [MaterialGpu::default()];
+        stream_pool.init_streaming_coarse_pool(
+            &gpu.device,
+            &gpu.queue,
+            1280,
+            8,
+            &coarse,
+            &[256],
+            &insts,
+            &mats,
+            true,
+        );
+        let gen_after_coarse = stream_pool.generation;
+        assert_eq!(stream_pool.base_splat_count, 256);
+        assert_eq!(stream_pool.cluster_count, 1);
+        assert_ne!(
+            stream_pool.clusters_cpu[0].flags() & CLUSTER_FLAG_BOUNDARY_ORDERED,
+            0
+        );
+        assert_eq!(
+            stream_pool.clusters_cpu[0].flags() & CLUSTER_FLAG_SUBDIVIDED,
+            0
+        );
+
+        let fine = vec![make_test_splat(Vec3::new(0.5, 0.5, 0.5), [220, 100, 80]); 1024];
+        let added = stream_pool.append_streamed_chunks(
+            &gpu.device,
+            &gpu.queue,
+            &fine,
+            &[256, 256, 256, 256],
+            0,
+            &[0], // atomically subdivide coarse root cluster 0!
+            true,
+        );
+        assert_eq!(added, 1024);
+        assert_eq!(stream_pool.generation, gen_after_coarse, "streaming append must NOT reallocate buffers");
+        assert_eq!(stream_pool.base_splat_count, 1280);
+        assert_eq!(stream_pool.cluster_count, 5);
+        assert_ne!(
+            stream_pool.clusters_cpu[0].flags() & CLUSTER_FLAG_SUBDIVIDED,
+            0,
+            "parent cluster 0 must be atomically marked SUBDIVIDED once all 4 children arrive"
+        );
+        for cid in 1..5 {
+            assert_eq!(stream_pool.clusters_cpu[cid].flags() & CLUSTER_FLAG_SUBDIVIDED, 0);
+            assert_ne!(
+                stream_pool.clusters_cpu[cid].flags() & CLUSTER_FLAG_BOUNDARY_ORDERED,
+                0
+            );
+        }
     }
 }

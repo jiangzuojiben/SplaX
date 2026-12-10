@@ -81,10 +81,12 @@ fn vs_main(
     }
 
     // Texel-Locked Deterministic Shadow LOD (area-preserving boost, zero camera dependence -> zero swimming!)
+    // Boundary-ordered SPXG v2 clusters (`CLUSTER_FLAG_BOUNDARY_ORDERED`, bit 4) preserve silhouettes first.
     let lod_k = cluster.lod_budget;
     var lod_scale_boost = 1.0;
     if (lod_k < f32(count) - 0.5) {
-        let rank = reverseBits(lid) >> 24u;
+        let is_boundary_ordered = ((cluster.count_opacity_flags >> 17u) & 16u) != 0u;
+        let rank = select(reverseBits(lid) >> 24u, lid, is_boundary_ordered);
         if (f32(rank) >= lod_k) {
             out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
             return out;

@@ -23,9 +23,9 @@ struct StyleUniform {
 };
 
 struct PaletteUniform {
-    header: vec4<u32>, // x = color_count, y = bypass, z = use_color_ramps
-    rgb_linear: array<vec4<f32>, 64>,
-    oklab: array<vec4<f32>, 64>,
+    header: vec4<u32>, // x = color_count (<=254), y = bypass, z = use_color_ramps
+    rgb_linear: array<vec4<f32>, 256>,
+    oklab: array<vec4<f32>, 256>,
     ramps: array<vec4<u32>, 8>,
 };
 
@@ -53,6 +53,10 @@ struct FinalCompositeUniform {
 @group(0) @binding(13) var color_lut_3d: texture_3d<f32>;
 @group(0) @binding(14) var linear_sampler: sampler;
 @group(0) @binding(15) var bloom_tex: texture_2d<f32>;
+@group(0) @binding(16) var palette_shortlist_lut: texture_3d<u32>;
+@group(0) @binding(17) var gbuf_instance: texture_2d<u32>;
+@group(0) @binding(18) var edge_vote_color: texture_2d<f32>;
+@group(0) @binding(19) var edge_vote_meta: texture_2d<u32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -195,22 +199,91 @@ fn sample_dither(px: vec2<i32>, mode: u32) -> f32 {
     }
 }
 
-fn match_palette_oklab(linear_rgb: vec3<f32>, dither_l: f32) -> vec3<f32> {
-    var lab = linear_to_oklab(max(linear_rgb, vec3<f32>(0.0)));
-    lab.x = clamp(lab.x + dither_l, 0.0, 1.0);
+fn linear_to_srgb_ch(c: f32) -> f32 {
+    let x = clamp(c, 0.0, 1.0);
+    return select(1.055 * pow(x, 1.0 / 2.4) - 0.055, x * 12.92, x <= 0.0031308);
+}
 
-    let count = palette.header.x;
-    var best_idx = 0u;
-    var best_dist = 1e9;
-    for (var i = 0u; i < count; i = i + 1u) {
-        let diff = lab - palette.oklab[i].xyz;
-        let d = dot(diff, diff);
-        if (d < best_dist) {
-            best_dist = d;
-            best_idx = i;
+fn linear_to_srgb_exact(c: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_ch(c.r),
+        linear_to_srgb_ch(c.g),
+        linear_to_srgb_ch(c.b)
+    );
+}
+
+fn match_palette_shortlist(linear_rgb: vec3<f32>, dither_val: f32, dither_strength: f32) -> vec3<f32> {
+    let lin = max(linear_rgb, vec3<f32>(0.0));
+    let srgb = linear_to_srgb_exact(lin);
+    let cell = vec3<i32>(clamp(floor(srgb * 32.0), vec3<f32>(0.0), vec3<f32>(31.0)));
+    let sl = textureLoad(palette_shortlist_lut, cell, 0);
+
+    // Single-owner interior cell fast path: zero OKLab conversion or distance math.
+    if (sl.y == 255u) {
+        return palette.rgb_linear[sl.x].rgb;
+    }
+
+    let lab = linear_to_oklab(lin);
+    var best0_idx = sl.x;
+    var best0_d2 = 1e9;
+    var best1_idx = sl.x;
+    var best1_d2 = 1e9;
+
+    if (sl.w == 254u) {
+        // Rare >4 Voronoi candidate overflow cell -> exact full-palette scan (100% bit-exact)
+        let count = palette.header.x;
+        for (var i = 0u; i < count; i = i + 1u) {
+            let diff = lab - palette.oklab[i].xyz;
+            let d2 = dot(diff, diff);
+            if (d2 < best0_d2) {
+                best1_d2 = best0_d2;
+                best1_idx = best0_idx;
+                best0_d2 = d2;
+                best0_idx = i;
+            } else if (d2 < best1_d2) {
+                best1_d2 = d2;
+                best1_idx = i;
+            }
+        }
+    } else {
+        // Exact O(1) scan over the 2..4 mathematically reachable Voronoi candidates
+        let cands = array<u32, 4>(sl.x, sl.y, sl.z, sl.w);
+        for (var k = 0u; k < 4u; k = k + 1u) {
+            let idx = cands[k];
+            if (idx >= 254u) {
+                break;
+            }
+            let diff = lab - palette.oklab[idx].xyz;
+            let d2 = dot(diff, diff);
+            if (d2 < best0_d2) {
+                best1_d2 = best0_d2;
+                best1_idx = best0_idx;
+                best0_d2 = d2;
+                best0_idx = idx;
+            } else if (d2 < best1_d2) {
+                best1_d2 = d2;
+                best1_idx = idx;
+            }
         }
     }
-    return palette.rgb_linear[best_idx].rgb;
+
+    // Exact OKLab Top-2 Candidate-Pair Projection Ordered Dithering:
+    // Because `best0_idx` is closest, projection `t` onto `(c1 - c0)` lies in `[0, 0.5]`.
+    // At Voronoi midpoint `t = 0.5` -> exact 50/50 mix; at exact swatch `t = 0` -> 0% dither.
+    if (dither_strength > 1e-4 && best1_idx != best0_idx) {
+        let c0 = palette.oklab[best0_idx].xyz;
+        let c1 = palette.oklab[best1_idx].xyz;
+        let seg = c1 - c0;
+        let seg_len2 = dot(seg, seg);
+        if (seg_len2 > 1e-6) {
+            let t = clamp(dot(lab - c0, seg) / seg_len2, 0.0, 0.5);
+            let t_band = 0.5 - (0.5 - t) / max(dither_strength, 1e-4);
+            let u = clamp(dither_val + 0.5, 0.0, 0.9999);
+            let chosen = select(best0_idx, best1_idx, t_band > u);
+            return palette.rgb_linear[chosen].rgb;
+        }
+    }
+    return palette.rgb_linear[best0_idx].rgb;
 }
 
 fn ramp_color_lookup(ramp_id: u32, shade: f32, dither: f32, dither_strength: f32) -> vec3<f32> {
@@ -229,6 +302,7 @@ fn is_internal_outline_pixel(
     px: vec2<i32>,
     dims: vec2<i32>,
     my_kind: u32,
+    my_inst: u32,
     outline_depth_thresh: f32,
     outline_norm_thresh: f32
 ) -> bool {
@@ -240,9 +314,10 @@ fn is_internal_outline_pixel(
             continue;
         }
         let n_mk = textureLoad(gbuf_mat_kind, np, 0).xy;
+        let n_inst = textureLoad(gbuf_instance, np, 0).r;
         let n_depth = textureLoad(gbuf_depth, np, 0).r;
         let closer_neighbor = n_depth + 0.02 < my_depth;
-        if (n_mk.y != my_kind && closer_neighbor) {
+        if ((n_mk.y != my_kind || (my_inst != 0u && n_inst != my_inst)) && closer_neighbor) {
             return true;
         }
         if ((my_depth - n_depth) > outline_depth_thresh * max(min(my_depth, n_depth) * 0.25, 0.5)) {
@@ -274,7 +349,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         hdr_exposed = hdr_exposed + max(bloom_hdr, vec3<f32>(0.0));
     }
     let alb_a = textureLoad(gbuf_albedo, px, 0);
-    let is_fg = alb_a.a >= 0.08;
+    let ev_meta = textureLoad(edge_vote_meta, px, 0).r;
+    let ev_active = (ev_meta & 1u) != 0u;
+    let ev_fg_votes = (ev_meta >> 1u) & 7u;
+    let ev_mode = (ev_meta >> 5u) & 3u;
+    // M4 Pixel-Art discrete majority vote: require >=2/4 sub-pixel votes on visible edges to prevent 1-SPP speck pop!
+    var is_fg = alb_a.a >= 0.08;
+    if (ev_active && ev_mode == 1u) {
+        is_fg = ev_fg_votes >= 2u;
+    }
     let has_pix_vol = (!is_fg) && (scene_sample.a >= 0.06);
 
     let outline_on = style.post_params.z > 0.5;
@@ -291,7 +374,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         if (outline_on && scene_sample.a < 0.35) {
             for (var i = 0; i < 4; i = i + 1) {
                 let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
-                if (textureLoad(gbuf_albedo, np, 0).a >= 0.20) {
+                let n_ev = textureLoad(edge_vote_meta, np, 0).r;
+                let n_ev_mode = (n_ev >> 5u) & 3u;
+                let n_fg_solid = select(
+                    textureLoad(gbuf_albedo, np, 0).a >= 0.20,
+                    ((n_ev >> 1u) & 7u) >= 2u,
+                    (n_ev & 1u) != 0u && n_ev_mode == 1u
+                );
+                if (n_fg_solid) {
                     var edge_col = style.outline_color_norm.rgb;
                     let n_mk = textureLoad(gbuf_mat_kind, np, 0).xy;
                     let n_mid = select(0u, n_mk.x, n_mk.x < mat_len);
@@ -310,24 +400,79 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                             edge_col = decode_lit_edge_color(n_meta);
                         }
                     }
+                    // Smooth mode (`ev_mode == 2`): anti-alias outer silhouette ink using 4x sub-pixel coverage!
+                    if (ev_active && ev_mode == 2u) {
+                        let sdr_bg_aa = sample_color_lut_3d(hdr_exposed);
+                        let n_cov = max(textureLoad(edge_vote_color, np, 0).a, f32((n_ev >> 1u) & 7u) * 0.25);
+                        let aa_w = clamp(n_cov, 0.25, 1.0);
+                        return vec4<f32>(mix(sdr_bg_aa, edge_col, aa_w), 1.0);
+                    }
                     return vec4<f32>(edge_col, 1.0);
                 }
             }
         }
         let sdr_bg = sample_color_lut_3d(hdr_exposed);
+        // Smooth mode (`ev_mode == 2`): recover partial sub-pixel silhouette splat coverage over background,
+        // sampling the nearest shaded foreground neighbor's HDR lighting so shadows & GI match seamlessly!
+        if (ev_active && ev_mode == 2u && ev_fg_votes > 0u) {
+            let ev_col = textureLoad(edge_vote_color, px, 0);
+            var fg_hdr = ev_col.rgb;
+            var best_d = 1e9;
+            for (var i = 0; i < 4; i = i + 1) {
+                let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
+                let n_alb = textureLoad(gbuf_albedo, np, 0);
+                if (n_alb.a >= 0.08) {
+                    let n_d = textureLoad(gbuf_depth, np, 0).r;
+                    if (n_d < best_d) {
+                        best_d = n_d;
+                        let n_hdr = textureLoad(scene_hdr, np, 0).rgb;
+                        let lum_ratio = clamp(
+                            dot(ev_col.rgb, vec3<f32>(0.2126, 0.7152, 0.0722))
+                                / max(dot(n_alb.rgb, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.04),
+                            0.5,
+                            1.5
+                        );
+                        fg_hdr = n_hdr * lum_ratio;
+                    }
+                }
+            }
+            let fg_sdr = sample_color_lut_3d(max(fg_hdr * exp_mult, vec3<f32>(0.0)));
+            let aa_cov = clamp(ev_col.a, 0.0, 1.0);
+            return vec4<f32>(mix(sdr_bg, fg_sdr, aa_cov), 1.0);
+        }
         if (has_pix_vol) {
             if (palette.header.y != 0u) {
                 return vec4<f32>(max(sdr_bg + vec3<f32>(dither_val * dither_strength * 0.04), vec3<f32>(0.0)), 1.0);
             }
-            return vec4<f32>(match_palette_oklab(sdr_bg, dither_val * dither_strength * 0.13), 1.0);
+            return vec4<f32>(match_palette_shortlist(sdr_bg, dither_val, dither_strength), 1.0);
         }
         return vec4<f32>(sdr_bg, 1.0);
     }
 
     let mat_kind = textureLoad(gbuf_mat_kind, px, 0).xy;
+    let my_inst = textureLoad(gbuf_instance, px, 0).r;
 
     // ─── StylizedHdrToPixel (32^3 LUT -> Dither + Ramp/OKLab + 1px Outlines) ──
     var sdr_lit = sample_color_lut_3d(hdr_exposed);
+    // If M4 Pixel-Art majority vote promoted a 1-SPP background pixel to foreground (ev_fg_votes >= 2),
+    // borrow shaded HDR lighting from the nearest foreground cardinal neighbor (fallback to voted albedo).
+    if (ev_active && ev_mode == 1u && alb_a.a < 0.08 && ev_fg_votes >= 2u) {
+        let ev_col = textureLoad(edge_vote_color, px, 0);
+        var promoted_hdr = ev_col.rgb;
+        var best_d = 1e9;
+        for (var i = 0; i < 4; i = i + 1) {
+            let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
+            let n_alb = textureLoad(gbuf_albedo, np, 0);
+            if (n_alb.a >= 0.08) {
+                let n_d = textureLoad(gbuf_depth, np, 0).r;
+                if (n_d < best_d) {
+                    best_d = n_d;
+                    promoted_hdr = textureLoad(scene_hdr, np, 0).rgb;
+                }
+            }
+        }
+        sdr_lit = sample_color_lut_3d(max(promoted_hdr * exp_mult, vec3<f32>(0.0)));
+    }
     let pbr_u = textureLoad(gbuf_pbr, px, 0);
     let ramp_id = (pbr_u.a >> 4u) & 0xFu;
 
@@ -390,17 +535,45 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let shade = clamp(pow(lit_lum, 0.55), 0.0, 0.999);
         resolved = ramp_color_lookup(ramp_id, shade, eff_dither, eff_dither_strength);
     } else {
-        resolved = match_palette_oklab(sdr_lit, eff_dither * eff_dither_strength * 0.13);
+        resolved = match_palette_shortlist(sdr_lit, eff_dither, eff_dither_strength);
     }
 
-    if (outline_on && is_internal_outline_pixel(px, dims, mat_kind.y, outline_depth_thresh, outline_norm_thresh)) {
+    // Smooth mode (`ev_mode == 2`): ONLY blend genuine outer foreground-vs-sky silhouette pixels
+    // (those actually bordering a background neighbor!) using the real neighboring sky HDR radiance!
+    if (ev_active && ev_mode == 2u && ev_fg_votes < 4u && ev_fg_votes > 0u) {
+        var has_bg_nb = false;
+        var bg_hdr_sum = vec3<f32>(0.0);
+        var bg_nb_cnt = 0.0;
+        for (var i = 0; i < 4; i = i + 1) {
+            let np = clamp(px + CARDINAL_OFFSETS[i], vec2<i32>(0), dims - vec2<i32>(1));
+            if (textureLoad(gbuf_albedo, np, 0).a < 0.08) {
+                has_bg_nb = true;
+                bg_hdr_sum = bg_hdr_sum + textureLoad(scene_hdr, np, 0).rgb;
+                bg_nb_cnt = bg_nb_cnt + 1.0;
+            }
+        }
+        if (has_bg_nb) {
+            let ev_cov = clamp(textureLoad(edge_vote_color, px, 0).a, 0.0, 1.0);
+            let bg_sdr = sample_color_lut_3d(max((bg_hdr_sum / max(bg_nb_cnt, 1.0)) * exp_mult, vec3<f32>(0.0)));
+            resolved = mix(bg_sdr, resolved, ev_cov);
+        }
+    }
+
+    if (outline_on && is_internal_outline_pixel(px, dims, mat_kind.y, my_inst, outline_depth_thresh, outline_norm_thresh)) {
+        var ink_col = style.outline_color_norm.rgb;
         if (mat_lit_edge_mode == 2u) {
-            resolved = decode_lit_edge_color(pix_meta);
+            ink_col = decode_lit_edge_color(pix_meta);
         } else if (mat_lit_edge_mode == 1u && dot(decode_octahedral_normal(textureLoad(gbuf_normal, px, 0).xy), style.sun_relight.xyz) > 0.05) {
-            resolved = decode_lit_edge_color(pix_meta);
+            ink_col = decode_lit_edge_color(pix_meta);
         } else {
             let tinted_ink = mix(style.outline_color_norm.rgb, resolved * 0.25, 0.25);
-            resolved = select(match_palette_oklab(tinted_ink, 0.0), tinted_ink, force_true_color);
+            ink_col = select(match_palette_shortlist(tinted_ink, 0.0, 0.0), tinted_ink, force_true_color);
+        }
+        if (ev_active && ev_mode == 2u) {
+            let edge_w = select(0.55, 0.90, (ev_meta & (1u << 4u)) != 0u);
+            resolved = mix(resolved, ink_col, edge_w);
+        } else {
+            resolved = ink_col;
         }
     }
 

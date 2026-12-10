@@ -125,11 +125,15 @@ fn cs_project_clusters(
         return;
     }
 
-    // Phase 4B: Deterministic In-Cluster Van-der-Corput Prefix LOD (reverseBits on Morton index -> uniform 3D stratification!)
+    // Phase 4B + M5: Deterministic In-Cluster Prefix LOD:
+    // - Boundary-ordered SPXG v2 clusters (`CLUSTER_FLAG_BOUNDARY_ORDERED`, bit 4) preserve
+    //   outer silhouettes & high-contrast creases first via direct importance rank `lid`.
+    // - Legacy Morton clusters use Van-der-Corput `reverseBits(lid) >> 24u` stratification.
     let lod_k = cluster.lod_budget;
     var lod_scale_boost = 1.0;
     if (lod_k < f32(count) - 0.5) {
-        let rank = reverseBits(lid) >> 24u;
+        let is_boundary_ordered = ((cluster.count_opacity_flags >> 17u) & 16u) != 0u;
+        let rank = select(reverseBits(lid) >> 24u, lid, is_boundary_ordered);
         if (f32(rank) >= lod_k) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
             return;
@@ -300,31 +304,6 @@ fn cs_project_clusters(
     let b = dot(j0, cov_view * j1);
     let c0 = dot(j1, cov_view * j1);
     let det_raw = max(a0 * c0 - b * b, 0.0);
-    let a = a0 + 0.3;
-    let c = c0 + 0.3;
-    let det = a * c - b * b;
-    if (det <= 1e-6) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
-    let raw_opacity = opacity;
-    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
-    if (!is_vol_media && !bayer_alpha) {
-        let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
-        opacity = opacity * mip_comp;
-        if (opacity < 0.14) {
-            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
-        }
-    }
-
-    let inv_det = 1.0 / det;
-    let conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
-
-    let mid = 0.5 * (a + c);
-    let disc = sqrt(max(0.0, mid * mid - det));
-    let lambda1 = max(1e-4, mid + disc);
-    let lambda2 = max(1e-4, mid - disc);
 
     var eff_footprint = (meta_bits >> 16u) & 7u;
     if (override_meta) {
@@ -335,24 +314,87 @@ fn cs_project_clusters(
         eff_footprint = (override_fp - 1u) & 7u;
     }
 
+    let mid_raw = 0.5 * (a0 + c0);
+    let disc_raw = sqrt(max(0.0, mid_raw * mid_raw - det_raw));
+    let s1_raw = sqrt(max(1e-6, mid_raw + disc_raw));
+    let s2_raw = sqrt(max(1e-6, mid_raw - disc_raw));
+
+    let raw_opacity = opacity;
+    let bayer_alpha = style.splat_params.w > 0.5 || pixel_override != 0u;
+    let analytic_cell = (!is_vol_media) && (eff_footprint == 0u) && (s2_raw < 0.65);
+
+    var conic = vec3<f32>(0.0);
     var radius_px = 1.0;
-    if (is_vol_media) {
-        radius_px = clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0);
-    } else if (eff_footprint > 0u) {
-        radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
+    var inv_axes = vec4<f32>(1.0, 0.0, 0.0, 1.0);
+
+    if (analytic_cell) {
+        let peak_cov = min(1.0, 2.5066283 * s2_raw) * min(1.0, 2.5066283 * s1_raw);
+        let eff_peak = raw_opacity * peak_cov;
+        let cull_min = select(0.10, 0.025, bayer_alpha);
+        if (eff_peak < cull_min) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        let eig_theta = 0.5 * atan2(2.0 * b, a0 - c0);
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c0 > a0), abs(b) <= 1e-6 && abs(a0 - c0) <= 1e-6);
+        let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
+
+        let inv_s1 = 1.0 / max(1.85 * s1_raw, 1e-3);
+        let inv_s2 = 1.0 / max(1.85 * s2_raw, 1e-3);
+        inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
+
+        let alpha_min = select(0.10, 0.025, bayer_alpha);
+        let sigma_cut = clamp(sqrt(2.0 * log(max(eff_peak / alpha_min, 1.0))), 0.75, 3.0);
+        radius_px = clamp(ceil(sigma_cut * s1_raw + 0.71), 1.0, 96.0);
+
+        let a_fb = a0 + 0.08333333;
+        let c_fb = c0 + 0.08333333;
+        let inv_det_fb = 1.0 / max(a_fb * c_fb - b * b, 1e-6);
+        conic = vec3<f32>(c_fb * inv_det_fb, -b * inv_det_fb, a_fb * inv_det_fb);
     } else {
-        let alpha_min = select(0.135, 0.030, bayer_alpha);
-        let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
-        radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
+        let lowpass_var = select(0.3, 0.08333333, (!is_vol_media) && (eff_footprint == 0u));
+        let a = a0 + lowpass_var;
+        let c = c0 + lowpass_var;
+        let det = a * c - b * b;
+        if (det <= 1e-6) {
+            projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+            return;
+        }
+        if (!is_vol_media && !bayer_alpha) {
+            let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
+            opacity = opacity * mip_comp;
+            if (opacity < 0.14) {
+                projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+                return;
+            }
+        }
+
+        let inv_det = 1.0 / det;
+        conic = vec3<f32>(c * inv_det, -b * inv_det, a * inv_det);
+
+        let mid = 0.5 * (a + c);
+        let disc = sqrt(max(0.0, mid * mid - det));
+        let lambda1 = max(1e-4, mid + disc);
+        let lambda2 = max(1e-4, mid - disc);
+
+        if (is_vol_media) {
+            radius_px = clamp(ceil(3.0 * sqrt(lambda1)), 1.0, 256.0);
+        } else if (eff_footprint > 0u) {
+            radius_px = clamp(ceil(1.22 * max(1.85 * sqrt(lambda1), 0.5)), 1.0, 96.0);
+        } else {
+            let alpha_min = select(0.135, 0.030, bayer_alpha);
+            let sigma_cut = clamp(sqrt(2.0 * log(max(opacity / alpha_min, 1.0))), 0.65, 3.0);
+            radius_px = clamp(ceil(sigma_cut * sqrt(lambda1)), 1.0, 96.0);
+        }
+
+        let eig_theta = 0.5 * atan2(2.0 * b, a - c);
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
+        let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
+
+        let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
+        let inv_s2 = 1.0 / max(1.85 * sqrt(lambda2), 0.5);
+        inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
     }
-
-    let eig_theta = 0.5 * atan2(2.0 * b, a - c);
-    let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
-    let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
-
-    let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
-    let inv_s2 = 1.0 / max(1.85 * sqrt(lambda2), 0.5);
-    let inv_axes = vec4<f32>(eig_v1 * inv_s1, eig_v2 * inv_s2);
 
     var center_px = vec2<f32>(
         (ndc.x * 0.5 + 0.5) * vw,
@@ -455,7 +497,8 @@ fn cs_project_clusters(
     let pbr_packed = rough_u8 | (metal_u8 << 8u) | (ao_u8 << 16u) | (model_ramp_u8 << 24u);
     let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
-    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag;
+    let analytic_flag = select(0u, 1u << 21u, analytic_cell);
+    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag | analytic_flag;
 
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),

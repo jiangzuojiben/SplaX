@@ -2262,6 +2262,36 @@ fn default_sh_strength() -> f32 {
     1.0
 }
 
+/// Edge-only 2×2 supersampling & majority voting mode applied exclusively to visible silhouette/ID/depth edges.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum EdgeSupersampleMode {
+    Off,
+    #[default]
+    Auto,
+    EdgeVote2x2,
+    EdgeCoverage2x2,
+}
+
+impl EdgeSupersampleMode {
+    /// Resolve `Auto` into discrete majority vote for Pixel Art (`pixel_scale > 1`)
+    /// or fractional 4× coverage AA for Smooth (`pixel_scale == 1`).
+    pub fn resolve(self, pixel_scale: u32) -> u32 {
+        match self {
+            Self::Off => 0,
+            Self::Auto => {
+                if pixel_scale > 1 {
+                    1
+                } else {
+                    2
+                }
+            }
+            Self::EdgeVote2x2 => 1,
+            Self::EdgeCoverage2x2 => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettings {
     pub pixel_scale: u32,
@@ -2283,6 +2313,8 @@ pub struct RenderSettings {
     pub outline_depth_thresh: f32,
     pub outline_normal_thresh: f32,
     pub outline_color_srgb: [f32; 3],
+    #[serde(default)]
+    pub edge_supersample: EdgeSupersampleMode,
     pub sun_azimuth_deg: f32,
     pub sun_elevation_deg: f32,
     #[serde(default = "default_sun_color")]
@@ -2334,6 +2366,7 @@ impl Default for RenderSettings {
             outline_depth_thresh: 0.55,
             outline_normal_thresh: -1.0,
             outline_color_srgb: [0.08, 0.06, 0.12],
+            edge_supersample: EdgeSupersampleMode::Auto,
             sun_azimuth_deg: 38.0,
             sun_elevation_deg: 54.0,
             sun_color_srgb: default_sun_color(),

@@ -51,6 +51,7 @@ struct DrawIndirectArgs {
 @group(0) @binding(7) var<storage, read_write> draw_indirect: DrawIndirectArgs;
 
 const CLUSTER_FLAG_DYNAMIC: u32 = 1u;
+const CLUSTER_FLAG_SUBDIVIDED: u32 = 8u;
 
 var<workgroup> wg_scan: array<u32, 256>;
 
@@ -74,8 +75,9 @@ fn cs_shadow_cull_eval(
         let max_op = f32((c.count_opacity_flags >> 9u) & 0xFFu) / 255.0;
         let cflags = c.count_opacity_flags >> 17u;
         let is_dyn = (cflags & CLUSTER_FLAG_DYNAMIC) != 0u;
+        let is_subdivided = (cflags & CLUSTER_FLAG_SUBDIVIDED) != 0u;
 
-        let mode_ok = (mode == 0u) || (mode == 1u && !is_dyn) || (mode == 2u && is_dyn);
+        let mode_ok = !is_subdivided && ((mode == 0u) || (mode == 1u && !is_dyn) || (mode == 2u && is_dyn));
         let inst_len = arrayLength(&instances);
         let inst_valid = c.instance_idx < inst_len;
         let inst = instances[select(0u, c.instance_idx, inst_valid)];

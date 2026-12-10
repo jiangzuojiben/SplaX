@@ -117,7 +117,7 @@
             "components": {
                 "splat_asset": {
                     "asset": 0,
-                    "source_uri": "assets/bistro/baked/bistro_full.bin",
+                    "source_uri": "assets/bistro/baked/bistro_full.spxg2",
                     "stylize_pixel": true,
                 },
                 "material": {

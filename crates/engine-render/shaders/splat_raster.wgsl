@@ -129,10 +129,9 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
     let len2 = length(p.inv_axes.zw);
     let u1 = select(vec2<f32>(1.0, 0.0), p.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
     let u2 = select(vec2<f32>(0.0, 1.0), p.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
-    let aspect = clamp(len1 / max(len2, 1e-6), 0.05, 1.0);
-    let r1 = radius;
-    let r2 = max(ceil(radius * aspect), 1.0);
-    let offset_px = u1 * (corner.x * r1) + u2 * (corner.y * r2);
+    let analytic_cell = (p.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
+    let radii = compute_splat_obb_radii(radius, p.inv_axes, analytic_cell);
+    let offset_px = u1 * (corner.x * radii.x) + u2 * (corner.y * radii.y);
     let px = p.center_depth_radius.xy + offset_px;
     let vw = cam.viewport_focal.x;
     let vh = cam.viewport_focal.y;
@@ -248,6 +247,7 @@ fn fs_main(in: VsOut) -> FsOut {
     var footprint_id = (in.meta_bits >> 16u) & 7u;
     let seed = (in.meta_bits >> 24u) & 0xFFu;
     let pixel_override = (in.entity_meta.w >> 18u) & 1u;
+    let analytic_cell = (in.entity_meta.w & PROJ_FLAG_ANALYTIC_CELL) != 0u;
 
     let override_fp = u32(style.splat_params.y);
     if (override_fp > 0u && pixel_override == 0u) {
@@ -256,11 +256,25 @@ fn fs_main(in: VsOut) -> FsOut {
 
     var alpha = 0.0;
     if (footprint_id == 0u) {
-        let power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
-        if (power < -4.2) {
-            discard;
+        if (analytic_cell) {
+            let len1 = length(in.inv_axes.xy);
+            let len2 = length(in.inv_axes.zw);
+            let u1 = select(vec2<f32>(1.0, 0.0), in.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
+            let u2 = select(vec2<f32>(0.0, 1.0), in.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
+            let s1 = 1.0 / max(1.85 * len1, 1e-4);
+            let s2 = 1.0 / max(1.85 * len2, 1e-4);
+            let cov = eval_elongated_gaussian_cell_cov(d, u1, u2, s1, s2);
+            if (cov <= 1e-3) {
+                discard;
+            }
+            alpha = opacity * cov;
+        } else {
+            let power = -0.5 * (conic.x * d.x * d.x + 2.0 * conic.y * d.x * d.y + conic.z * d.y * d.y);
+            if (power < -4.2) {
+                discard;
+            }
+            alpha = opacity * exp(power);
         }
-        alpha = opacity * exp(power);
     } else {
         let u_local = vec2<f32>(
             dot(d, in.inv_axes.xy),
@@ -277,7 +291,9 @@ fn fs_main(in: VsOut) -> FsOut {
         let sdf_d = (enc_d - 0.5) * 2.0;
 
         let softness = max(style.splat_params.z, 0.01);
-        let cov = 1.0 - smoothstep(-softness, softness, sdf_d);
+        let fw = fwidth(sdf_d);
+        let aa_w = max(softness, fw * 0.75);
+        let cov = 1.0 - smoothstep(-aa_w, aa_w, sdf_d);
         alpha = opacity * cov;
     }
 
@@ -288,7 +304,7 @@ fn fs_main(in: VsOut) -> FsOut {
             discard;
         }
         alpha = 1.0;
-    } else if (alpha < 0.14) {
+    } else if (alpha < select(0.14, 0.10, analytic_cell)) {
         // Raised G-Buffer tail cutoff prevents faint SoftGaussian fringes from overwriting discrete normals/depth/material_id
         discard;
     }
