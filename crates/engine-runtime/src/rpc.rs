@@ -105,6 +105,12 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.scene_save", "Save active scene to .ron or .json (Schema v1)", "object"),
         ("engine.camera_set", "Update OrbitCamera fields via CameraPatch", "object"),
         ("engine.style_set", "Patch RenderSettings fields via RenderSettingsPatch", "object"),
+        ("engine.state_graph", "Build compact LLM-friendly SceneStateGraph with world AABBs, sockets, and inferred relations", "object"),
+        ("engine.verify_scene", "Run deterministic multi-level geometric, support, clearance, connectivity & scale verification", "object"),
+        ("engine.layout_solve", "Solve relational spatial constraints (OnTopOf/SnapSocket/FlushAgainst/MinClearance/Spline) respecting human locks", "object"),
+        ("engine.inspect_entity_sheet", "Render read-only 2x2 FRONT/RIGHT/TOP/ISO multi-view sheet framed around a target entity without mutating MainCamera", "object"),
+        ("engine.inspect_id_map", "Render color-coded Entity-ID labeled visual grounding PNG + JSON legend", "object"),
+        ("engine.inspect_health", "Analyze Final + NanInfDetector renders for exposure clipping and NaN/Inf health", "object"),
     ];
 
     let methods: Vec<serde_json::Value> = method_specs
@@ -194,6 +200,12 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.scene_save",
     "engine.camera_set",
     "engine.style_set",
+    "engine.state_graph",
+    "engine.verify_scene",
+    "engine.layout_solve",
+    "engine.inspect_entity_sheet",
+    "engine.inspect_id_map",
+    "engine.inspect_health",
 ];
 
 impl EngineHost {
@@ -1951,6 +1963,265 @@ impl EngineHost {
                     }
                     None => Err((-32602, "No sequence URI or SequencerComp found to validate".into())),
                 }
+            }
+
+            "engine.state_graph" => {
+                let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                let sg = engine_scene::verifier::build_scene_state_graph(
+                    world,
+                    &mut self.state.assets,
+                );
+                Ok(serde_json::to_value(sg).unwrap_or_default())
+            }
+
+            "engine.verify_scene" => (|| {
+                let cfg: engine_scene::verifier::VerificationConfig = if params.is_null() {
+                    Default::default()
+                } else {
+                    serde_json::from_value(params)
+                        .map_err(|e| (-32602, format!("Invalid verify_scene params: {e}")))?
+                };
+                let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                let report = engine_scene::verifier::verify_scene(
+                    world,
+                    &mut self.state.assets,
+                    &cfg,
+                );
+                Ok(serde_json::to_value(report).unwrap_or_default())
+            })(),
+
+            "engine.layout_solve" => (|| {
+                #[derive(serde::Deserialize)]
+                struct LayoutSolveReq {
+                    constraints: Vec<engine_scene::layout_solver::SpatialConstraint>,
+                    #[serde(default)]
+                    locked_entities: Vec<u64>,
+                    #[serde(default = "def_iters")]
+                    max_iterations: usize,
+                }
+                fn def_iters() -> usize {
+                    8
+                }
+                let req: LayoutSolveReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid layout_solve params: {e}")))?;
+                let locked: std::collections::HashSet<EntityId> =
+                    req.locked_entities.into_iter().map(EntityId).collect();
+                let out = {
+                    let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                    engine_scene::layout_solver::solve_spatial_constraints(
+                        world,
+                        &mut self.state.assets,
+                        &req.constraints,
+                        &locked,
+                        req.max_iterations,
+                    )
+                };
+                let mut applied_count = 0usize;
+                for (eid, patch) in out.patches {
+                    self.execute_command(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        EngineCommand::PatchEntity { id: eid, patch },
+                        None,
+                    )
+                    .map_err(|e| (-32000, format!("Failed applying layout patch for #{}: {e}", eid.0)))?;
+                    applied_count += 1;
+                }
+                Ok(serde_json::json!({
+                    "applied_patches": applied_count,
+                    "report": out.report,
+                }))
+            })(),
+
+            "engine.inspect_entity_sheet" => (|| {
+                self.flush_pending_gpu_state(device, queue);
+                #[derive(serde::Deserialize)]
+                struct SheetReq {
+                    entity: serde_json::Value,
+                    out: PathBuf,
+                    #[serde(default = "def_tw")]
+                    tile_width: u32,
+                    #[serde(default = "def_th")]
+                    tile_height: u32,
+                }
+                fn def_tw() -> u32 { 320 }
+                fn def_th() -> u32 { 240 }
+                let req: SheetReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid inspect_entity_sheet params: {e}")))?;
+                let default_res = self.active_world().meta.default_res;
+                let target_id = if let Some(id) = req.entity.as_u64() {
+                    Some(EntityId(id))
+                } else if let Some(name) = req.entity.as_str() {
+                    if let Ok(id) = name.parse::<u64>() {
+                        Some(EntityId(id))
+                    } else {
+                        engine_scene::layout_solver::EntityRef::Name(name.to_string())
+                            .resolve(self.active_world())
+                    }
+                } else {
+                    None
+                };
+                let (label, bmin, bmax) = if let Some(eid) = target_id {
+                    let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                    let name = world
+                        .hecs_entity(eid)
+                        .and_then(|e| {
+                            world
+                                .ecs
+                                .get::<&engine_ecs::components::Name>(e)
+                                .ok()
+                                .map(|n| n.0.clone())
+                        })
+                        .unwrap_or_else(|| format!("E{}", eid.0));
+                    let (mn, mx, _) = engine_scene::layout_solver::compute_entity_world_aabb(
+                        world,
+                        &mut self.state.assets,
+                        eid,
+                        default_res,
+                    )
+                    .ok_or_else(|| (-32602, format!("Entity #{} has no spatial bounds", eid.0)))?;
+                    (name.to_ascii_uppercase(), mn, mx)
+                } else {
+                    return Err((-32602, "Target entity not found".into()));
+                };
+                let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                let (sw, sh) = engine_render::observability::render_labeled_multiview_sheet(
+                    device,
+                    queue,
+                    &mut self.renderer,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    bmin,
+                    bmax,
+                    &label,
+                    &eff_settings,
+                    req.tile_width,
+                    req.tile_height,
+                    self.elapsed_anim,
+                    &req.out,
+                )
+                .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "output": req.out.display().to_string(),
+                    "entity": label,
+                    "bounds_min": bmin.to_array(),
+                    "bounds_max": bmax.to_array(),
+                    "width": sw,
+                    "height": sh,
+                }))
+            })(),
+
+            "engine.inspect_id_map" => (|| {
+                self.flush_pending_gpu_state(device, queue);
+                #[derive(serde::Deserialize)]
+                struct IdMapReq {
+                    out: PathBuf,
+                    #[serde(default = "def_w")]
+                    width: u32,
+                    #[serde(default = "def_h")]
+                    height: u32,
+                }
+                fn def_w() -> u32 { 640 }
+                fn def_h() -> u32 { 360 }
+                let req: IdMapReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid inspect_id_map params: {e}")))?;
+                let default_res = self.active_world().meta.default_res;
+                let eids: Vec<EntityId> = self.active_world().entity_ids().to_vec();
+                let mut entities: Vec<(u64, String, glam::Vec3, glam::Vec3)> = Vec::new();
+                {
+                    let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                    for eid in eids {
+                        let Some((mn, mx, _)) = engine_scene::layout_solver::compute_entity_world_aabb(
+                            world,
+                            &mut self.state.assets,
+                            eid,
+                            default_res,
+                        ) else {
+                            continue;
+                        };
+                        let name = world
+                            .hecs_entity(eid)
+                            .and_then(|e| {
+                                world
+                                    .ecs
+                                    .get::<&engine_ecs::components::Name>(e)
+                                    .ok()
+                                    .map(|n| n.0.clone())
+                            })
+                            .unwrap_or_else(|| format!("Entity_{}", eid.0));
+                        entities.push((eid.0, name, mn, mx));
+                    }
+                }
+                let eff_cam = self.effective_camera();
+                let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                let (rw, rh, legend) = engine_render::observability::render_entity_id_overlay_map(
+                    device,
+                    queue,
+                    &mut self.renderer,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    &entities,
+                    req.width,
+                    req.height,
+                    self.elapsed_anim,
+                    &req.out,
+                )
+                .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "output": req.out.display().to_string(),
+                    "width": rw,
+                    "height": rh,
+                    "legend": legend,
+                }))
+            })(),
+
+            "engine.inspect_health" => {
+                self.flush_pending_gpu_state(device, queue);
+                let width = params.get("width").and_then(|v| v.as_u64()).unwrap_or(480) as u32;
+                let height = params.get("height").and_then(|v| v.as_u64()).unwrap_or(270) as u32;
+                let eff_cam = self.effective_camera();
+                let mut eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                self.renderer.ensure_virtual_size(
+                    device,
+                    width.max(96),
+                    height.max(64),
+                    eff_settings.pixel_scale,
+                );
+                eff_settings.debug_view = engine_render::settings::DebugView::Final;
+                let (rw, rh, final_rgba) = self.renderer.render_frame_to_rgba8(
+                    device,
+                    queue,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    self.elapsed_anim,
+                    eff_settings.pixel_scale,
+                );
+                eff_settings.debug_view = engine_render::settings::DebugView::NanInfDetector;
+                let (_, _, nan_rgba) = self.renderer.render_frame_to_rgba8(
+                    device,
+                    queue,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    self.elapsed_anim,
+                    eff_settings.pixel_scale,
+                );
+                let report = engine_render::observability::analyze_rgba_render_health(
+                    rw,
+                    rh,
+                    &final_rgba,
+                    Some(&nan_rgba),
+                );
+                Ok(serde_json::to_value(report).unwrap_or_default())
             }
 
             _ => return None,

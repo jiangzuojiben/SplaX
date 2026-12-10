@@ -25,6 +25,7 @@ engine-gameplay.workspace = true
 engine-audio = { workspace = true, features = ["waapi"] }
 engine-ecs.workspace = true
 engine-scene.workspace = true
+engine-pipeline.workspace = true
 engine-samples.workspace = true
 engine-assets.workspace = true
 engine-command.workspace = true

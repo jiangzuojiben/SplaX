@@ -1,0 +1,14 @@
+[package]
+name = "engine-pipeline"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+engine-core.workspace = true
+engine-ecs.workspace = true
+engine-scene.workspace = true
+engine-assets.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+ron.workspace = true
+schemars.workspace = true

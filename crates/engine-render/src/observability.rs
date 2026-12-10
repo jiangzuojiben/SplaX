@@ -725,4 +725,405 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn agentic_triptych_and_render_health_analysis_work_deterministically() {
+        let dir = std::env::temp_dir().join("splax_agent_inspect_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let a_path = dir.join("before.png");
+        let b_path = dir.join("after.png");
+        let tri_path = dir.join("triptych.png");
+
+        let w = 64u32;
+        let h = 48u32;
+        let mut a = vec![80u8; (w * h * 4) as usize];
+        let mut b = vec![80u8; (w * h * 4) as usize];
+        for i in 0..(w * h) as usize {
+            a[i * 4 + 3] = 255;
+            b[i * 4 + 3] = 255;
+            if i % 5 == 0 {
+                b[i * 4] = 220;
+            }
+        }
+        save_rgba8_png(&a_path, w, h, &a).unwrap();
+        save_rgba8_png(&b_path, w, h, &b).unwrap();
+
+        let (tw, th, diff) = compose_before_after_diff_triptych(&a_path, &b_path, &tri_path).unwrap();
+        assert_eq!((tw, th), (w * 3 + 4, h));
+        assert!(tri_path.exists());
+        assert!(diff.changed_pixels > 0 && diff.rmse > 0.0);
+
+        let health = analyze_rgba_render_health(w, h, &b, Some(&a));
+        assert!(health.healthy);
+        assert!(health.mean_luma > 0.1 && health.mean_luma < 0.9);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+// ============================================================================
+// Agentic Read-Only Visual Inspection Toolkit (`arXiv:2611.01860v1` VIGA / Seek-CAD / FirePlace)
+// ============================================================================
+
+/// Read-only 2x2 labeled multiview contact sheet (`FRONT`, `RIGHT`, `TOP`, `ISO`) framed tightly
+/// around `target_min..=target_max` without mutating the scene's `MainCamera`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_labeled_multiview_sheet(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SplatRenderer,
+    pool: &GpuSplatPool,
+    cpu_splats: &[SplatGpu],
+    target_min: glam::Vec3,
+    target_max: glam::Vec3,
+    subject_label: &str,
+    settings: &RenderSettings,
+    tile_w: u32,
+    tile_h: u32,
+    elapsed_time: f32,
+    out_path: &Path,
+) -> Result<(u32, u32), String> {
+    let tile_w = tile_w.max(96);
+    let tile_h = tile_h.max(96);
+    let mut s = settings.clone();
+    s.debug_view = DebugView::Final;
+    s.debug_config.compare_mode = crate::settings::DebugCompareMode::Single;
+
+    renderer.ensure_virtual_size(device, tile_w, tile_h, s.pixel_scale);
+    let (vw, vh) = renderer.virtual_size();
+    let cell_w = vw * s.pixel_scale.max(1);
+    let cell_h = vh * s.pixel_scale.max(1);
+
+    let center = (target_min + target_max) * 0.5;
+    let ext = (target_max - target_min).max(glam::Vec3::splat(0.25));
+    let radius = (ext.length() * 0.5).max(0.25);
+    let dist = (radius * 2.55).clamp(0.8, 180.0);
+
+    let dim_tag = format!("{} {:.1}X{:.1}X{:.1}M", subject_label, ext.x, ext.y, ext.z);
+    let views: [(&str, f32, f32); 4] = [
+        ("FRONT", 0.0, 0.12),
+        ("RIGHT", std::f32::consts::FRAC_PI_2, 0.12),
+        ("TOP", 0.0, 1.38),
+        (&dim_tag, 0.72, 0.42),
+    ];
+
+    let gap = 2u32;
+    let sheet_w = cell_w * 2 + gap;
+    let sheet_h = cell_h * 2 + gap;
+    let mut sheet = vec![28u8; (sheet_w * sheet_h * 4) as usize];
+    for a in sheet.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+
+    for (idx, (label, yaw, pitch)) in views.iter().enumerate() {
+        let cam = OrbitCamera {
+            target: center,
+            yaw: *yaw,
+            pitch: *pitch,
+            roll_rad: 0.0,
+            distance: dist,
+            fov_y_deg: 40.0,
+            ortho_half_height: radius * 1.25,
+            near: (dist * 0.01).clamp(0.05, 0.5),
+            far: (dist * 8.0).max(200.0),
+            projection: engine_core::camera::ProjectionMode::Perspective,
+            pixel_snap: false,
+            auto_turntable: false,
+            turntable_speed: 0.0,
+        };
+        let (rw, rh, rgba) = renderer.render_frame_to_rgba8(
+            device,
+            queue,
+            pool,
+            cpu_splats,
+            &cam,
+            &s,
+            elapsed_time,
+            s.pixel_scale,
+        );
+        let col = (idx as u32) % 2;
+        let row = (idx as u32) / 2;
+        let ox = col * (cell_w + gap);
+        let oy = row * (cell_h + gap);
+        let copy_w = rw.min(cell_w);
+        let copy_h = rh.min(cell_h);
+        for y in 0..copy_h {
+            let src = (y * rw * 4) as usize;
+            let dst = (((oy + y) * sheet_w + ox) * 4) as usize;
+            sheet[dst..dst + (copy_w * 4) as usize].copy_from_slice(&rgba[src..src + (copy_w * 4) as usize]);
+        }
+        stamp_tile_label(&mut sheet, sheet_w, sheet_h, ox, oy, cell_w, label);
+    }
+
+    save_rgba8_png(out_path, sheet_w, sheet_h, &sheet)?;
+    Ok((sheet_w, sheet_h))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct EntityIdLegendEntry {
+    pub id: u64,
+    pub name: String,
+    pub color_hex: String,
+    pub world_center: [f32; 3],
+    pub world_size: [f32; 3],
+    pub screen_xy: Option<[u32; 2]>,
+}
+
+/// Render a FirePlace-inspired color-coded Entity-ID labeled visual grounding PNG + JSON legend.
+/// Stamped `#ID` badges appear directly at each visible entity's projected centroid on the rendered frame.
+#[allow(clippy::too_many_arguments)]
+pub fn render_entity_id_overlay_map(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    renderer: &mut SplatRenderer,
+    pool: &GpuSplatPool,
+    cpu_splats: &[SplatGpu],
+    camera: &OrbitCamera,
+    settings: &RenderSettings,
+    entities: &[(u64, String, glam::Vec3, glam::Vec3)],
+    width: u32,
+    height: u32,
+    elapsed_time: f32,
+    out_path: &Path,
+) -> Result<(u32, u32, Vec<EntityIdLegendEntry>), String> {
+    let mut s = settings.clone();
+    s.debug_view = DebugView::Final;
+    s.debug_config.compare_mode = crate::settings::DebugCompareMode::Single;
+    renderer.ensure_virtual_size(device, width.max(128), height.max(96), s.pixel_scale);
+    let (rw, rh, mut rgba) = renderer.render_frame_to_rgba8(
+        device,
+        queue,
+        pool,
+        cpu_splats,
+        camera,
+        &s,
+        elapsed_time,
+        s.pixel_scale,
+    );
+
+    let mut legend = Vec::with_capacity(entities.len());
+    for &(id, ref name, bmin, bmax) in entities {
+        let center = (bmin + bmax) * 0.5;
+        let size = (bmax - bmin).max(glam::Vec3::ZERO);
+        let hue_hash = id.wrapping_mul(2_654_435_761) & 0xFFFFFF;
+        let r = ((hue_hash >> 16) & 0xFF) as u8 | 0x48;
+        let g = ((hue_hash >> 8) & 0xFF) as u8 | 0x48;
+        let b = (hue_hash & 0xFF) as u8 | 0x48;
+        let screen_xy = if let Some((uv, _depth)) = camera.world_to_screen_uv(center, rw, rh) {
+            if uv.x >= 0.01 && uv.x <= 0.99 && uv.y >= 0.01 && uv.y <= 0.99 {
+                let px = ((uv.x * rw as f32).round() as u32).min(rw.saturating_sub(1));
+                let py = ((uv.y * rh as f32).round() as u32).min(rh.saturating_sub(1));
+                let tag = format!("#{id}");
+                let bx = px.saturating_sub(14).min(rw.saturating_sub(36));
+                let by = py.saturating_sub(8).min(rh.saturating_sub(18));
+                // Draw crisp entity-colored marker swatch immediately to the left of the #ID label
+                let sx0 = bx.saturating_sub(6);
+                let sy0 = by + 4;
+                for dy in 0..10u32 {
+                    for dx in 0..6u32 {
+                        let gx = sx0 + dx;
+                        let gy = sy0 + dy;
+                        if gx < rw && gy < rh {
+                            let idx = ((gy * rw + gx) * 4) as usize;
+                            rgba[idx] = r;
+                            rgba[idx + 1] = g;
+                            rgba[idx + 2] = b;
+                            rgba[idx + 3] = 255;
+                        }
+                    }
+                }
+                stamp_tile_label(&mut rgba, rw, rh, bx, by, rw.saturating_sub(bx).max(36), &tag);
+                Some([px, py])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        legend.push(EntityIdLegendEntry {
+            id,
+            name: name.clone(),
+            color_hex: format!("#{r:02X}{g:02X}{b:02X}"),
+            world_center: center.to_array(),
+            world_size: size.to_array(),
+            screen_xy,
+        });
+    }
+
+    save_rgba8_png(out_path, rw, rh, &rgba)?;
+    Ok((rw, rh, legend))
+}
+
+/// Stitch `before_path` | `after_path` | amplified `DIFF` into one labeled 3-panel comparison PNG.
+pub fn compose_before_after_diff_triptych(
+    before_path: &Path,
+    after_path: &Path,
+    out_path: &Path,
+) -> Result<(u32, u32, DiffReport), String> {
+    let img_a = image::open(before_path)
+        .map_err(|e| format!("Failed reading '{}': {e}", before_path.display()))?
+        .to_rgba8();
+    let img_b = image::open(after_path)
+        .map_err(|e| format!("Failed reading '{}': {e}", after_path.display()))?
+        .to_rgba8();
+    let (w, h) = img_a.dimensions();
+    let img_b = if img_b.dimensions() != (w, h) {
+        image::imageops::resize(&img_b, w, h, image::imageops::FilterType::Nearest)
+    } else {
+        img_b
+    };
+
+    let raw_a = img_a.as_raw();
+    let raw_b = img_b.as_raw();
+    let total = (w as u64) * (h as u64);
+    let mut sum_sq = 0.0f64;
+    let mut max_delta = 0u8;
+    let mut changed = 0u64;
+    let mut min_x = w;
+    let mut min_y = h;
+    let mut max_x = 0u32;
+    let mut max_y = 0u32;
+    let mut diff_buf = vec![0u8; (w * h * 4) as usize];
+
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let dr = raw_a[idx].abs_diff(raw_b[idx]);
+            let dg = raw_a[idx + 1].abs_diff(raw_b[idx + 1]);
+            let db = raw_a[idx + 2].abs_diff(raw_b[idx + 2]);
+            let dm = dr.max(dg).max(db);
+            max_delta = max_delta.max(dm);
+            if dm > 2 {
+                changed += 1;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+            sum_sq += ((dr as f64 / 255.0).powi(2)
+                + (dg as f64 / 255.0).powi(2)
+                + (db as f64 / 255.0).powi(2))
+                / 3.0;
+            diff_buf[idx] = dr.saturating_mul(4);
+            diff_buf[idx + 1] = dg.saturating_mul(4);
+            diff_buf[idx + 2] = db.saturating_mul(4);
+            diff_buf[idx + 3] = 255;
+        }
+    }
+
+    let rmse = (sum_sq / total.max(1) as f64).sqrt();
+    let psnr_db = if rmse > 1e-9 {
+        20.0 * (1.0 / rmse).log10()
+    } else {
+        99.0
+    };
+    let report = DiffReport {
+        width: w,
+        height: h,
+        rmse,
+        psnr_db,
+        max_channel_delta: max_delta,
+        changed_pixels: changed,
+        total_pixels: total,
+        changed_pct: 100.0 * changed as f64 / total.max(1) as f64,
+        bbox_changed: if changed > 0 {
+            Some([min_x, min_y, max_x, max_y])
+        } else {
+            None
+        },
+        passed: true,
+    };
+
+    let gap = 2u32;
+    let sw = w * 3 + gap * 2;
+    let sh = h;
+    let mut sheet = vec![28u8; (sw * sh * 4) as usize];
+    for a in sheet.iter_mut().skip(3).step_by(4) {
+        *a = 255;
+    }
+    let diff_tag = format!("DIFF RMSE {:.3}", rmse);
+    let panels: [(&[u8], &str); 3] = [
+        (raw_a, "BEFORE"),
+        (raw_b, "AFTER"),
+        (&diff_buf, &diff_tag),
+    ];
+    for (pi, (src, label)) in panels.iter().enumerate() {
+        let ox = (pi as u32) * (w + gap);
+        for y in 0..h {
+            let s_off = (y * w * 4) as usize;
+            let d_off = ((y * sw + ox) * 4) as usize;
+            sheet[d_off..d_off + (w * 4) as usize].copy_from_slice(&src[s_off..s_off + (w * 4) as usize]);
+        }
+        stamp_tile_label(&mut sheet, sw, sh, ox, 0, w, label);
+    }
+
+    save_rgba8_png(out_path, sw, sh, &sheet)?;
+    Ok((sw, sh, report))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct RenderHealthReport {
+    pub width: u32,
+    pub height: u32,
+    pub mean_luma: f32,
+    pub overexposed_pct: f32,
+    pub underexposed_pct: f32,
+    pub nan_alert_pixels: u64,
+    pub healthy: bool,
+    pub diagnosis: String,
+}
+
+/// Evaluate rendered frame exposure & optional `NanInfDetector` buffer for visual sanity checks.
+pub fn analyze_rgba_render_health(
+    width: u32,
+    height: u32,
+    final_rgba: &[u8],
+    nan_detector_rgba: Option<&[u8]>,
+) -> RenderHealthReport {
+    let total = ((width as u64) * (height as u64)).max(1);
+    let mut luma_sum = 0.0f64;
+    let mut over = 0u64;
+    let mut under = 0u64;
+    for px in final_rgba.chunks_exact(4) {
+        let luma = (0.2126 * px[0] as f64 + 0.7152 * px[1] as f64 + 0.0722 * px[2] as f64) / 255.0;
+        luma_sum += luma;
+        if px[0] >= 252 && px[1] >= 252 && px[2] >= 252 {
+            over += 1;
+        }
+        if luma < 0.02 {
+            under += 1;
+        }
+    }
+    let mut nan_px = 0u64;
+    if let Some(nan_buf) = nan_detector_rgba {
+        // NanInfDetector highlights NaN/Inf in bright magenta (R>220, G<40, B>220)
+        for px in nan_buf.chunks_exact(4) {
+            if px[0] > 220 && px[1] < 40 && px[2] > 220 {
+                nan_px += 1;
+            }
+        }
+    }
+    let mean_luma = (luma_sum / total as f64) as f32;
+    let overexposed_pct = (100.0 * over as f64 / total as f64) as f32;
+    let underexposed_pct = (100.0 * under as f64 / total as f64) as f32;
+    let healthy = nan_px == 0 && mean_luma > 0.03 && mean_luma < 0.96 && overexposed_pct < 35.0;
+    let diagnosis = if healthy {
+        format!("Render healthy (mean_luma={mean_luma:.2}, over={overexposed_pct:.1}%, nan=0)")
+    } else if nan_px > 0 {
+        format!("FAIL: {nan_px} NaN/Inf pixels detected in frame!")
+    } else if mean_luma <= 0.03 {
+        format!("FAIL: Frame appears black/underexposed (mean_luma={mean_luma:.3})")
+    } else {
+        format!("WARN: Frame overexposed (mean_luma={mean_luma:.2}, over={overexposed_pct:.1}%)")
+    };
+    RenderHealthReport {
+        width,
+        height,
+        mean_luma,
+        overexposed_pct,
+        underexposed_pct,
+        nan_alert_pixels: nan_px,
+        healthy,
+        diagnosis,
+    }
 }

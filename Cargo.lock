@@ -1320,6 +1320,7 @@ dependencies = [
  "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
+ "engine-pipeline",
  "engine-render",
  "engine-runtime",
  "engine-samples",
@@ -1420,6 +1421,20 @@ dependencies = [
  "log",
  "serde",
  "wgpu",
+]
+
+[[package]]
+name = "engine-pipeline"
+version = "0.5.0"
+dependencies = [
+ "engine-assets",
+ "engine-core",
+ "engine-ecs",
+ "engine-scene",
+ "ron",
+ "schemars",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -4035,6 +4050,7 @@ dependencies = [
  "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
+ "engine-pipeline",
  "engine-render",
  "engine-runtime",
  "engine-samples",

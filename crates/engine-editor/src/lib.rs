@@ -1,4 +1,5 @@
 pub mod actor_catalog;
+pub mod agent_pipeline_panel;
 pub mod asset_preview;
 pub mod audio_panel;
 pub mod content_browser;

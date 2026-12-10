@@ -1,0 +1,1030 @@
+//! Agent-Native 3D Modeling CLI Subcommands:
+//! - `splax layout solve` (Declarative spatial constraint solver respecting human locks)
+//! - `splax verify` (Multi-level deterministic verifier + optional session regression guard)
+//! - `splax inspect state-graph | entity-sheet | id-map | compare | health` (Read-only visual & structural inspection)
+//! - `splax pipeline ...` (6-stage harness, human entity locks, spatial pins, Best-of-K branches, 3-tier memory)
+
+use crate::rpc_client::RpcClient;
+use crate::{CliErr, load_offline_state};
+use clap::{Args, Subcommand};
+use engine_assets::asset_server::AssetServer;
+use engine_command::bus::{CommandBus, EngineState};
+use engine_command::command::{CommandSource, EngineCommand};
+use engine_ecs::components::{EntityId, Name};
+use engine_gpu::context::GpuContext;
+use engine_gpu::splat_pool::GpuSplatPool;
+use engine_pipeline::{
+    DiagnosticLesson, ModelingRecipe, PipelineSession, PipelineStage, append_lesson, save_recipe,
+    search_memory,
+};
+use engine_render::observability::{
+    analyze_rgba_render_health, compose_before_after_diff_triptych, render_entity_id_overlay_map,
+    render_labeled_multiview_sheet,
+};
+use engine_render::pipeline::SplatRenderer;
+use engine_render::settings::DebugView;
+use engine_scene::layout_solver::{
+    EntityRef, SpatialConstraint, compute_entity_world_aabb, solve_spatial_constraints,
+};
+use engine_scene::scene_doc::{
+    SceneDoc, assemble_scene_instances, collect_scene_lighting_input,
+    resolve_effective_render_settings, resolve_primary_camera,
+};
+use engine_scene::verifier::{
+    VerificationConfig, VerifyCheckKind, build_scene_state_graph, verify_scene,
+};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Subcommand)]
+pub enum LayoutAction {
+    /// Solve declarative spatial constraints (OnTopOf, GroundSnap, SnapSocket, FlushAgainst, MinClearance, KeepInsideBounds, DistributeAlongSpline)
+    Solve {
+        /// JSON array of SpatialConstraint objects, or path to a .json file containing them
+        #[arg(long)]
+        constraints: String,
+        /// Comma-separated EntityIds locked against movement (automatically merged with active pipeline locks)
+        #[arg(long)]
+        locked: Option<String>,
+        /// Maximum Gauss-Seidel relaxation iterations
+        #[arg(long, default_value_t = 8)]
+        iterations: usize,
+    },
+}
+
+#[derive(Args)]
+pub struct VerifyArgs {
+    /// Preset or comma-separated checks: fast | all | geometry,support,clearance,connectivity,scale,physics
+    #[arg(long, default_value = "fast")]
+    pub checks: String,
+    /// Maximum vertical gap above support before flagging as floating (meters)
+    #[arg(long, default_value_t = 0.15)]
+    pub float_tol: f32,
+    /// Maximum solid AABB penetration depth before flagging as interpenetration (meters)
+    #[arg(long, default_value_t = 0.08)]
+    pub max_pen: f32,
+    /// Optional checkpoint label to record into the active `.splax/runs/active.json` pipeline session
+    #[arg(long)]
+    pub record_checkpoint: Option<String>,
+    /// Optional render path associated with the recorded verification snapshot
+    #[arg(long)]
+    pub render_path: Option<String>,
+    /// Maximum allowed score regression before triggering rollback recommendation
+    #[arg(long, default_value_t = 5.0)]
+    pub max_regression: f32,
+}
+
+#[derive(Subcommand)]
+pub enum InspectAction {
+    /// Emit compact LLM-friendly SceneStateGraph (entities, transforms, world AABBs, sockets, inferred relations)
+    StateGraph,
+    /// Render a read-only 2x2 FRONT/RIGHT/TOP/ISO multi-view sheet tightly framed around an entity (never mutates MainCamera)
+    EntitySheet {
+        /// Entity ID or exact entity Name
+        #[arg(long)]
+        entity: String,
+        /// Output PNG path
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 320)]
+        tile_w: u32,
+        #[arg(long, default_value_t = 240)]
+        tile_h: u32,
+        /// Isolate the target entity (hide unrelated geometry during read-only inspection in offline mode)
+        #[arg(long)]
+        isolate: bool,
+    },
+    /// Render a FirePlace-inspired color-coded Entity-ID overlay PNG with stamped #ID badges + JSON legend
+    IdMap {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        #[arg(long, default_value_t = 360)]
+        height: u32,
+    },
+    /// Compose a labeled BEFORE | AFTER | DIFF 3-panel visual comparison triptych + RMSE report
+    Compare {
+        #[arg(long)]
+        before: PathBuf,
+        #[arg(long)]
+        after: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Run automated RenderHealth check (Final luminance / exposure clipping + NanInfDetector pixel audit)
+    Health {
+        #[arg(long, default_value_t = 480)]
+        width: u32,
+        #[arg(long, default_value_t = 270)]
+        height: u32,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum PipelineAction {
+    /// Initialize a new 6-stage agentic modeling session under `.splax/runs/<run_id>/session.json`
+    Init {
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long, default_value = "smooth_3dgs")]
+        style: String,
+        /// Repeatable modeling requirements (e.g. --req "Hero arch grounded" --req "Clear courtyard path")
+        #[arg(long = "req")]
+        requirements: Vec<String>,
+    },
+    /// Inspect the active (or specified) pipeline session state, stage, locks, pins, and history
+    Status {
+        #[arg(long)]
+        run_id: Option<String>,
+    },
+    /// Advance to the next stage (or jump to an explicit stage: intake|blockout|geometry|lookdev|verify|finalize)
+    Advance {
+        #[arg(long)]
+        stage: Option<String>,
+    },
+    /// Lock an EntityId so neither layout solver nor agent edits may move/delete it
+    LockEntity { id: u64 },
+    /// Unlock a previously locked EntityId
+    UnlockEntity { id: u64 },
+    /// Add a human spatial feedback pin to the active session
+    PinAdd {
+        #[arg(long)]
+        note: String,
+        #[arg(long)]
+        entity: Option<u64>,
+        #[arg(long)]
+        entity_name: Option<String>,
+        #[arg(long, default_value = "0,0,0", allow_hyphen_values = true)]
+        pos: String,
+    },
+    /// Mark a human spatial feedback pin as resolved
+    PinResolve {
+        pin_id: u64,
+        #[arg(long, default_value_t = true)]
+        resolved: bool,
+    },
+    /// Record a Best-of-K candidate branch evaluation in the active session
+    BranchRecord {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        base: String,
+        #[arg(long)]
+        score: f32,
+        #[arg(long)]
+        passed: bool,
+        #[arg(long)]
+        render: Option<String>,
+        #[arg(long, default_value = "")]
+        note: String,
+    },
+    /// Select the highest-scoring passing Best-of-K candidate branch
+    BranchSelect,
+    /// Save an entity (or whole scene) as a verified reusable ModelingRecipe in `.splax/memory/recipes/`
+    MemorySaveRecipe {
+        #[arg(long)]
+        name: String,
+        #[arg(long)]
+        summary: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+        #[arg(long)]
+        entity: Option<String>,
+        #[arg(long, default_value_t = 95.0)]
+        score: f32,
+    },
+    /// Append a reusable DiagnosticLesson to `.splax/memory/lessons.jsonl`
+    MemoryAddLesson {
+        #[arg(long)]
+        symptom: String,
+        #[arg(long)]
+        root_cause: String,
+        #[arg(long)]
+        fix: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+    },
+    /// Search verified procedural recipes & diagnostic lessons in `.splax/memory/`
+    MemorySearch {
+        #[arg(long)]
+        query: String,
+        #[arg(long, default_value_t = 5)]
+        limit: usize,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum McpAction {
+    /// Start the SplaX JSON-RPC 2.0 Stdio MCP server for external AI modeling agents
+    Serve,
+}
+
+fn workspace_root(project: Option<&Path>) -> PathBuf {
+    if let Some(p) = project {
+        return p.to_path_buf();
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+fn parse_csv_u64(raw: &str) -> Result<Vec<u64>, CliErr> {
+    let mut out = Vec::new();
+    for part in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+        let id = part
+            .parse::<u64>()
+            .map_err(|_| CliErr::validation(format!("Invalid EntityId '{part}'")))?;
+        out.push(id);
+    }
+    Ok(out)
+}
+
+fn parse_v3(s: &str) -> Result<[f32; 3], CliErr> {
+    let parts: Vec<f32> = s
+        .split(',')
+        .map(|p| p.trim().parse::<f32>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|_| CliErr::validation(format!("Invalid vec3 '{s}'")))?;
+    if parts.len() != 3 || !parts.iter().all(|v| v.is_finite()) {
+        return Err(CliErr::validation(format!("Invalid vec3 '{s}'")));
+    }
+    Ok([parts[0], parts[1], parts[2]])
+}
+
+pub fn parse_verify_config(args: &VerifyArgs) -> Result<VerificationConfig, CliErr> {
+    let mut cfg = VerificationConfig::default();
+    cfg.float_tolerance_m = args.float_tol.max(0.01);
+    cfg.max_penetration_m = args.max_pen.max(0.005);
+
+    let mode = args.checks.trim().to_ascii_lowercase();
+    if mode == "fast" || mode.is_empty() {
+        cfg.checks = vec![
+            VerifyCheckKind::Geometry,
+            VerifyCheckKind::Support,
+            VerifyCheckKind::Clearance,
+            VerifyCheckKind::Connectivity,
+            VerifyCheckKind::ScaleProportion,
+        ];
+    } else if mode == "all" {
+        cfg.checks = vec![
+            VerifyCheckKind::Geometry,
+            VerifyCheckKind::Support,
+            VerifyCheckKind::Clearance,
+            VerifyCheckKind::Connectivity,
+            VerifyCheckKind::ScaleProportion,
+            VerifyCheckKind::PhysicsStability,
+        ];
+    } else {
+        let mut checks = Vec::new();
+        for tok in mode.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let k = match tok {
+                "geometry" | "geom" => VerifyCheckKind::Geometry,
+                "support" | "ground" => VerifyCheckKind::Support,
+                "clearance" | "overlap" => VerifyCheckKind::Clearance,
+                "connectivity" | "connect" => VerifyCheckKind::Connectivity,
+                "scale" | "scale_proportion" => VerifyCheckKind::ScaleProportion,
+                "physics" | "physics_stability" => VerifyCheckKind::PhysicsStability,
+                other => {
+                    return Err(CliErr::validation(format!(
+                        "Unknown verify check '{other}'. Valid: fast, all, geometry, support, clearance, connectivity, scale, physics"
+                    )));
+                }
+            };
+            if !checks.contains(&k) {
+                checks.push(k);
+            }
+        }
+        cfg.checks = checks;
+    }
+    Ok(cfg)
+}
+
+fn load_constraints_arg(raw: &str) -> Result<Vec<SpatialConstraint>, CliErr> {
+    let trimmed = raw.trim();
+    let json_text = if trimmed.starts_with('[') || trimmed.starts_with('{') {
+        trimmed.to_string()
+    } else {
+        let p = Path::new(trimmed);
+        std::fs::read_to_string(p).map_err(|e| {
+            CliErr::validation(format!("Failed reading constraints file '{}': {e}", p.display()))
+        })?
+    };
+    if json_text.trim_start().starts_with('{') {
+        let one: SpatialConstraint = serde_json::from_str(&json_text)
+            .map_err(|e| CliErr::validation(format!("Invalid SpatialConstraint JSON: {e}")))?;
+        Ok(vec![one])
+    } else {
+        serde_json::from_str(&json_text)
+            .map_err(|e| CliErr::validation(format!("Invalid SpatialConstraint array JSON: {e}")))
+    }
+}
+
+fn collect_effective_locks(workspace: &Path, explicit_locked: Option<&str>) -> Result<Vec<u64>, CliErr> {
+    let mut set: HashSet<u64> = HashSet::new();
+    if let Ok(Some(sess)) = PipelineSession::load_active(workspace) {
+        for id in sess.spec.locked_entities {
+            set.insert(id);
+        }
+    }
+    if let Some(raw) = explicit_locked {
+        for id in parse_csv_u64(raw)? {
+            set.insert(id);
+        }
+    }
+    let mut out: Vec<u64> = set.into_iter().collect();
+    out.sort_unstable();
+    Ok(out)
+}
+
+fn resolve_entity_ref_str(world: &engine_ecs::world::GameWorld, raw: &str) -> Option<EntityId> {
+    if let Ok(id) = raw.trim().parse::<u64>() {
+        EntityRef::Id(id).resolve(world)
+    } else {
+        EntityRef::Name(raw.trim().to_string()).resolve(world)
+    }
+}
+
+fn build_offline_gpu_bundle(
+    state: &mut EngineState,
+    width: u32,
+    height: u32,
+) -> Result<(GpuContext, SplatRenderer, GpuSplatPool, Vec<engine_splat::types::SplatGpu>, engine_render::settings::RenderSettings), CliErr> {
+    let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
+    let mut assets = AssetServer::new();
+    let assembled = assemble_scene_instances(&state.world, &mut assets, None);
+    let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len().max(1));
+    pool.upload_rest_instanced(
+        &gpu.device,
+        &gpu.queue,
+        &assembled.local_splats,
+        &assembled.splat_instance_ids,
+        &assembled.instances,
+    );
+    pool.upload_materials(&gpu.device, &gpu.queue, &assembled.materials);
+    state.set_scene_metrics(
+        assembled.bounds_min,
+        assembled.bounds_max,
+        assembled.local_splats.len(),
+    );
+    if let Some((scene_cam, _)) = resolve_primary_camera(&state.world, &state.camera) {
+        state.camera = scene_cam;
+    } else {
+        state
+            .camera
+            .frame_bounds(state.scene_center(), state.scene_radius());
+    }
+    let eff_settings = resolve_effective_render_settings(&state.world, &state.settings);
+    let sc = eff_settings.pixel_scale.clamp(1, 8);
+    let mut renderer = SplatRenderer::new(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        width.max(96),
+        height.max(64),
+        sc,
+        state.active_palette(),
+        &eff_settings,
+    );
+    renderer.set_scene_lighting(collect_scene_lighting_input(
+        &state.world,
+        assembled.bounds_min,
+        assembled.bounds_max,
+        &eff_settings,
+    ));
+    renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
+        &state.world,
+        &mut assets,
+        0.0,
+        eff_settings.volume.use_mip1,
+    ));
+    Ok((gpu, renderer, pool, assembled.local_splats, eff_settings))
+}
+
+// ── Live RPC Handlers ────────────────────────────────────────────────────────
+
+pub fn run_layout_live(
+    rpc: &RpcClient,
+    action: &LayoutAction,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    match action {
+        LayoutAction::Solve {
+            constraints,
+            locked,
+            iterations,
+        } => {
+            let list = load_constraints_arg(constraints)?;
+            let locked_ids = collect_effective_locks(&ws, locked.as_deref())?;
+            rpc.call(
+                "engine.layout_solve",
+                json!({
+                    "constraints": list,
+                    "locked_entities": locked_ids,
+                    "max_iterations": iterations,
+                }),
+            )
+            .map_err(CliErr::from_rpc)
+        }
+    }
+}
+
+pub fn run_verify_live(
+    rpc: &RpcClient,
+    args: &VerifyArgs,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let cfg = parse_verify_config(args)?;
+    let val = rpc
+        .call("engine.verify_scene", serde_json::to_value(&cfg).unwrap_or_default())
+        .map_err(CliErr::from_rpc)?;
+    if let Some(ref ckpt) = args.record_checkpoint {
+        let ws = workspace_root(project);
+        if let Ok(Some(mut sess)) = PipelineSession::load_active(&ws) {
+            if let Ok(rep) = serde_json::from_value(val.clone()) {
+                let guard = sess.record_verification_and_guard(
+                    ckpt,
+                    rep,
+                    args.render_path.clone(),
+                    "CLI live verify",
+                    args.max_regression,
+                );
+                let _ = sess.save_to_workspace(&ws, true);
+                return Ok(json!({
+                    "report": val,
+                    "regression_guard": guard,
+                }));
+            }
+        }
+    }
+    Ok(val)
+}
+
+pub fn run_inspect_live(rpc: &RpcClient, action: &InspectAction) -> Result<Value, CliErr> {
+    match action {
+        InspectAction::StateGraph => rpc
+            .call("engine.state_graph", json!({}))
+            .map_err(CliErr::from_rpc),
+        InspectAction::EntitySheet {
+            entity,
+            out,
+            tile_w,
+            tile_h,
+            ..
+        } => rpc
+            .call(
+                "engine.inspect_entity_sheet",
+                json!({
+                    "entity": entity,
+                    "out": out.display().to_string(),
+                    "tile_width": tile_w,
+                    "tile_height": tile_h,
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        InspectAction::IdMap { out, width, height } => rpc
+            .call(
+                "engine.inspect_id_map",
+                json!({
+                    "out": out.display().to_string(),
+                    "width": width,
+                    "height": height,
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        InspectAction::Compare { before, after, out } => {
+            let (w, h, diff) = compose_before_after_diff_triptych(before, after, out)
+                .map_err(CliErr::internal)?;
+            Ok(json!({
+                "output": out.display().to_string(),
+                "width": w,
+                "height": h,
+                "diff": diff,
+            }))
+        }
+        InspectAction::Health { width, height } => rpc
+            .call("engine.inspect_health", json!({ "width": width, "height": height }))
+            .map_err(CliErr::from_rpc),
+    }
+}
+
+// ── Offline Headless Handlers ────────────────────────────────────────────────
+
+pub fn run_layout_offline(
+    action: &LayoutAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    in_place: bool,
+    out: Option<&Path>,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    let mut state = load_offline_state(scene, preset)?;
+    let mut bus = CommandBus::new();
+    match action {
+        LayoutAction::Solve {
+            constraints,
+            locked,
+            iterations,
+        } => {
+            let list = load_constraints_arg(constraints)?;
+            let locked_ids: HashSet<EntityId> = collect_effective_locks(&ws, locked.as_deref())?
+                .into_iter()
+                .map(EntityId)
+                .collect();
+            let solved = solve_spatial_constraints(
+                &state.world,
+                &mut state.assets,
+                &list,
+                &locked_ids,
+                *iterations,
+            );
+            let applied = solved.patches.len();
+            for (eid, patch) in solved.patches {
+                bus.execute(
+                    &mut state,
+                    CommandSource::Cli,
+                    EngineCommand::PatchEntity { id: eid, patch },
+                    None,
+                )
+                .map_err(CliErr::internal)?;
+            }
+            let saved = save_offline_if_needed(&state, scene, in_place, out)?;
+            Ok(json!({
+                "applied_patches": applied,
+                "saved_to": saved,
+                "report": solved.report,
+            }))
+        }
+    }
+}
+
+pub fn run_verify_offline(
+    args: &VerifyArgs,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let mut state = load_offline_state(scene, preset)?;
+    let cfg = parse_verify_config(args)?;
+    let report = verify_scene(&state.world, &mut state.assets, &cfg);
+    let rep_val = serde_json::to_value(&report).unwrap_or_default();
+    if let Some(ref ckpt) = args.record_checkpoint {
+        let ws = workspace_root(project);
+        if let Ok(Some(mut sess)) = PipelineSession::load_active(&ws) {
+            let guard = sess.record_verification_and_guard(
+                ckpt,
+                report,
+                args.render_path.clone(),
+                "CLI offline verify",
+                args.max_regression,
+            );
+            let _ = sess.save_to_workspace(&ws, true);
+            return Ok(json!({
+                "report": rep_val,
+                "regression_guard": guard,
+            }));
+        }
+    }
+    Ok(rep_val)
+}
+
+pub fn run_inspect_offline(
+    action: &InspectAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+) -> Result<Value, CliErr> {
+    match action {
+        InspectAction::Compare { before, after, out } => {
+            let (w, h, diff) = compose_before_after_diff_triptych(before, after, out)
+                .map_err(CliErr::internal)?;
+            Ok(json!({
+                "output": out.display().to_string(),
+                "width": w,
+                "height": h,
+                "diff": diff,
+            }))
+        }
+        InspectAction::StateGraph => {
+            let mut state = load_offline_state(scene, preset)?;
+            let sg = build_scene_state_graph(&state.world, &mut state.assets);
+            Ok(serde_json::to_value(sg).unwrap_or_default())
+        }
+        InspectAction::EntitySheet {
+            entity,
+            out,
+            tile_w,
+            tile_h,
+            isolate,
+        } => {
+            let mut state = load_offline_state(scene, preset)?;
+            let default_res = state.world.meta.default_res;
+            let eid = resolve_entity_ref_str(&state.world, entity)
+                .ok_or_else(|| CliErr::not_found(format!("Entity '{entity}' not found")))?;
+            let label = state
+                .world
+                .hecs_entity(eid)
+                .and_then(|e| state.world.ecs.get::<&Name>(e).ok().map(|n| n.0.clone()))
+                .unwrap_or_else(|| format!("E{}", eid.0))
+                .to_ascii_uppercase();
+            let (bmin, bmax, _) =
+                compute_entity_world_aabb(&state.world, &mut state.assets, eid, default_res)
+                    .ok_or_else(|| {
+                        CliErr::validation(format!("Entity '{}' (#{}) has no renderable splat bounds", entity, eid.0))
+                    })?;
+
+            // Optional read-only isolation on the transient offline clone (preserves lights/sky/environment)
+            if *isolate {
+                let ids: Vec<EntityId> = state.world.entity_ids().to_vec();
+                for other in ids {
+                    if other == eid || state.world.is_same_or_descendant(other, eid) {
+                        continue;
+                    }
+                    let keep = state.world.hecs_entity(other).map(|e| {
+                        state.world.ecs.get::<&engine_ecs::components::DirectionalLightComp>(e).is_ok()
+                            || state.world.ecs.get::<&engine_ecs::components::SkyLightComp>(e).is_ok()
+                            || state.world.ecs.get::<&engine_ecs::components::PointLightComp>(e).is_ok()
+                            || state.world.ecs.get::<&engine_ecs::components::SpotLightComp>(e).is_ok()
+                            || state.world.ecs.get::<&engine_ecs::components::RectLightComp>(e).is_ok()
+                    }).unwrap_or(false);
+                    if !keep {
+                        let _ = state.world.despawn(other);
+                    }
+                }
+                state.world.rebuild_children_and_transforms();
+            }
+
+            let (gpu, mut renderer, pool, splats, eff_settings) =
+                build_offline_gpu_bundle(&mut state, *tile_w, *tile_h)?;
+            let (sw, sh) = render_labeled_multiview_sheet(
+                &gpu.device,
+                &gpu.queue,
+                &mut renderer,
+                &pool,
+                &splats,
+                bmin,
+                bmax,
+                &label,
+                &eff_settings,
+                *tile_w,
+                *tile_h,
+                0.0,
+                out,
+            )
+            .map_err(CliErr::internal)?;
+            Ok(json!({
+                "output": out.display().to_string(),
+                "entity": label,
+                "entity_id": eid.0,
+                "isolated": isolate,
+                "bounds_min": bmin.to_array(),
+                "bounds_max": bmax.to_array(),
+                "width": sw,
+                "height": sh,
+            }))
+        }
+        InspectAction::IdMap { out, width, height } => {
+            let mut state = load_offline_state(scene, preset)?;
+            let default_res = state.world.meta.default_res;
+            let eids: Vec<EntityId> = state.world.entity_ids().to_vec();
+            let mut entities = Vec::new();
+            for eid in eids {
+                let Some((mn, mx, _)) =
+                    compute_entity_world_aabb(&state.world, &mut state.assets, eid, default_res)
+                else {
+                    continue;
+                };
+                let name = state
+                    .world
+                    .hecs_entity(eid)
+                    .and_then(|e| state.world.ecs.get::<&Name>(e).ok().map(|n| n.0.clone()))
+                    .unwrap_or_else(|| format!("Entity_{}", eid.0));
+                entities.push((eid.0, name, mn, mx));
+            }
+            let (gpu, mut renderer, pool, splats, eff_settings) =
+                build_offline_gpu_bundle(&mut state, *width, *height)?;
+            let (rw, rh, legend) = render_entity_id_overlay_map(
+                &gpu.device,
+                &gpu.queue,
+                &mut renderer,
+                &pool,
+                &splats,
+                &state.camera,
+                &eff_settings,
+                &entities,
+                *width,
+                *height,
+                0.0,
+                out,
+            )
+            .map_err(CliErr::internal)?;
+            Ok(json!({
+                "output": out.display().to_string(),
+                "width": rw,
+                "height": rh,
+                "legend": legend,
+            }))
+        }
+        InspectAction::Health { width, height } => {
+            let mut state = load_offline_state(scene, preset)?;
+            let (gpu, mut renderer, pool, splats, mut eff_settings) =
+                build_offline_gpu_bundle(&mut state, *width, *height)?;
+            renderer.ensure_virtual_size(
+                &gpu.device,
+                (*width).max(96),
+                (*height).max(64),
+                eff_settings.pixel_scale,
+            );
+            eff_settings.debug_view = DebugView::Final;
+            let (rw, rh, final_rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &state.camera,
+                &eff_settings,
+                0.0,
+                eff_settings.pixel_scale,
+            );
+            eff_settings.debug_view = DebugView::NanInfDetector;
+            let (_, _, nan_rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &state.camera,
+                &eff_settings,
+                0.0,
+                eff_settings.pixel_scale,
+            );
+            let report = analyze_rgba_render_health(rw, rh, &final_rgba, Some(&nan_rgba));
+            Ok(serde_json::to_value(report).unwrap_or_default())
+        }
+    }
+}
+
+// ── Pipeline Harness & 3-Tier Memory CLI Handlers ────────────────────────────
+
+pub fn run_pipeline(
+    action: &PipelineAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    match action {
+        PipelineAction::Init {
+            goal,
+            run_id,
+            style,
+            requirements,
+        } => {
+            let id = run_id.clone().unwrap_or_else(|| {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("run_{ts}")
+            });
+            let mut sess = PipelineSession::new(id, goal);
+            sess.spec.style_preset = style.clone();
+            for (idx, desc) in requirements.iter().enumerate() {
+                sess.add_requirement(format!("req_{}", idx + 1), desc, Vec::new());
+            }
+            let path = sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({
+                "session_file": path.display().to_string(),
+                "session": sess,
+            }))
+        }
+        PipelineAction::Status { run_id } => {
+            let sess = if let Some(id) = run_id {
+                Some(PipelineSession::load_by_id(&ws, id).map_err(CliErr::not_found)?)
+            } else {
+                PipelineSession::load_active(&ws).map_err(CliErr::internal)?
+            };
+            Ok(json!({
+                "active": sess.is_some(),
+                "session": sess,
+            }))
+        }
+        PipelineAction::Advance { stage } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session. Run `splax pipeline init` first."))?;
+            let target = match stage {
+                Some(s) => Some(PipelineStage::parse_str(s).ok_or_else(|| {
+                    CliErr::validation(format!(
+                        "Unknown stage '{s}'. Valid: intake, blockout, geometry, lookdev, verify, finalize"
+                    ))
+                })?),
+                None => None,
+            };
+            let new_stage = sess.advance_stage(target);
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({
+                "run_id": sess.spec.run_id,
+                "current_stage": new_stage,
+                "stage_label": new_stage.label(),
+            }))
+        }
+        PipelineAction::LockEntity { id } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            let changed = sess.lock_entity(*id);
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({
+                "entity_id": id,
+                "locked": true,
+                "changed": changed,
+                "locked_entities": sess.spec.locked_entities,
+            }))
+        }
+        PipelineAction::UnlockEntity { id } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            let changed = sess.unlock_entity(*id);
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({
+                "entity_id": id,
+                "locked": false,
+                "changed": changed,
+                "locked_entities": sess.spec.locked_entities,
+            }))
+        }
+        PipelineAction::PinAdd {
+            note,
+            entity,
+            entity_name,
+            pos,
+        } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            let wp = parse_v3(pos)?;
+            let pin = sess.add_spatial_pin(wp, *entity, entity_name.clone(), note);
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(serde_json::to_value(pin).unwrap_or_default())
+        }
+        PipelineAction::PinResolve { pin_id, resolved } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            if !sess.resolve_spatial_pin(*pin_id, *resolved) {
+                return Err(CliErr::not_found(format!("Spatial pin #{pin_id} not found")));
+            }
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "pin_id": pin_id, "resolved": resolved }))
+        }
+        PipelineAction::BranchRecord {
+            name,
+            base,
+            score,
+            passed,
+            render,
+            note,
+        } => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            sess.record_branch(name, base, *score, *passed, render.clone(), note);
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "branches": sess.branches }))
+        }
+        PipelineAction::BranchSelect => {
+            let mut sess = PipelineSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active pipeline session."))?;
+            let winner = sess
+                .select_best_branch()
+                .ok_or_else(|| CliErr::not_found("No candidate branches recorded yet"))?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "selected": winner }))
+        }
+        PipelineAction::MemorySaveRecipe {
+            name,
+            summary,
+            tags,
+            entity,
+            score,
+        } => {
+            let state = load_offline_state(scene, preset)?;
+            let doc = SceneDoc::from_world(&state.world);
+            let entities = if let Some(target) = entity {
+                let eid = resolve_entity_ref_str(&state.world, target)
+                    .ok_or_else(|| CliErr::not_found(format!("Entity '{target}' not found")))?;
+                let target_name = state
+                    .world
+                    .hecs_entity(eid)
+                    .and_then(|e| state.world.ecs.get::<&Name>(e).ok().map(|n| n.0.clone()))
+                    .unwrap_or_default();
+                doc.entities
+                    .into_iter()
+                    .filter(|b| b.name == target_name)
+                    .collect()
+            } else {
+                doc.entities
+            };
+            let tag_list: Vec<String> = tags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let recipe = ModelingRecipe {
+                id: name.clone(),
+                name: name.clone(),
+                tags: tag_list,
+                summary: summary.clone(),
+                entities,
+                constraints: Vec::new(),
+                verified_score: *score,
+                created_at_secs: now,
+            };
+            let path = save_recipe(&ws, recipe).map_err(CliErr::internal)?;
+            Ok(json!({
+                "saved_to": path.display().to_string(),
+                "name": name,
+            }))
+        }
+        PipelineAction::MemoryAddLesson {
+            symptom,
+            root_cause,
+            fix,
+            tags,
+        } => {
+            let tag_list: Vec<String> = tags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            let lesson = DiagnosticLesson {
+                id: format!("lesson_{ts}"),
+                symptom: symptom.clone(),
+                check_kind: None,
+                root_cause: root_cause.clone(),
+                fix_strategy: fix.clone(),
+                tags: tag_list,
+            };
+            let path = append_lesson(&ws, &lesson).map_err(CliErr::internal)?;
+            Ok(json!({
+                "saved_to": path.display().to_string(),
+                "lesson": lesson,
+            }))
+        }
+        PipelineAction::MemorySearch { query, limit } => {
+            let res = search_memory(&ws, query, *limit).map_err(CliErr::internal)?;
+            Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+    }
+}
+
+fn save_offline_if_needed(
+    state: &EngineState,
+    scene: Option<&Path>,
+    in_place: bool,
+    out: Option<&Path>,
+) -> Result<Option<String>, CliErr> {
+    let target = if let Some(p) = out {
+        Some(p)
+    } else if in_place {
+        scene
+    } else {
+        None
+    };
+    let Some(path) = target else {
+        return Ok(None);
+    };
+    let doc = SceneDoc::from_world_with_settings(
+        &state.world,
+        Some(state.settings.clone()),
+        Some(state.camera.clone()),
+    );
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    match ext.as_str() {
+        "json" => doc.save_json(path).map_err(CliErr::internal)?,
+        "ron" => doc.save_ron(path).map_err(CliErr::internal)?,
+        _ => {
+            return Err(CliErr::validation(format!(
+                "Expected .ron or .json output path, got '{}'",
+                path.display()
+            )));
+        }
+    }
+    Ok(Some(path.display().to_string()))
+}

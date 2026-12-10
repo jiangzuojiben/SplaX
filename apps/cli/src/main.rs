@@ -1,5 +1,7 @@
+mod agent_cmds;
 mod build_cmds;
 mod debug_cmds;
+mod mcp_server;
 mod project_cmds;
 mod rpc_client;
 mod sdk_cmds;
@@ -304,6 +306,28 @@ enum Commands {
     Wind {
         #[command(subcommand)]
         action: wind_cmds::WindAction,
+    },
+    /// Declarative relational spatial layout solver (OnTopOf, GroundSnap, SnapSocket, FlushAgainst, MinClearance, Spline)
+    Layout {
+        #[command(subcommand)]
+        action: agent_cmds::LayoutAction,
+    },
+    /// Multi-level deterministic 3D scene verifier (Geometry, Support, Clearance, Connectivity, Scale, optional Physics)
+    Verify(agent_cmds::VerifyArgs),
+    /// Read-only visual & structural inspection for Modeling Agents (state-graph, 4-view entity-sheet, id-map, compare, health)
+    Inspect {
+        #[command(subcommand)]
+        action: agent_cmds::InspectAction,
+    },
+    /// 6-stage agentic 3D modeling pipeline harness, human entity locks, spatial pins, Best-of-K branches & 3-tier memory
+    Pipeline {
+        #[command(subcommand)]
+        action: agent_cmds::PipelineAction,
+    },
+    /// Model-agnostic JSON-RPC 2.0 Stdio MCP server for external AI 3D modeling agents (`splax mcp serve`)
+    Mcp {
+        #[command(subcommand)]
+        action: agent_cmds::McpAction,
     },
     /// Voxel-backed structural destruction: inspect integrity, carve spheres, detonate blasts & reset damage
     Destruct {
@@ -2534,6 +2558,27 @@ fn run_cli() -> i32 {
         }
     };
 
+    if let Commands::Mcp {
+        action: agent_cmds::McpAction::Serve,
+    } = &cli.command
+    {
+        let ctx = mcp_server::McpServerContext::new(
+            cli.attach.clone(),
+            cli.token.clone(),
+            cli.scene.clone(),
+            cli.preset.clone(),
+            cli.project.clone(),
+            cli.timeout_ms,
+        );
+        return match mcp_server::run_mcp_stdio_server(ctx) {
+            Ok(()) => exit_code::OK,
+            Err(e) => {
+                eprintln!("[{}] {}", e.tag, e.message);
+                e.code
+            }
+        };
+    }
+
     let (mode_label, res) = if let Some(ref target) = cli.attach {
         match RpcClient::resolve(
             target,
@@ -2637,6 +2682,18 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Spline { action } => spline_cmds::run_spline_live(&rpc, action),
         Commands::Vfx { action } => vfx_cmds::run_vfx_live(&rpc, action),
         Commands::Wind { action } => wind_cmds::run_wind_live(&rpc, action),
+        Commands::Layout { action } => {
+            agent_cmds::run_layout_live(&rpc, action, cli.project.as_deref())
+        }
+        Commands::Verify(args) => agent_cmds::run_verify_live(&rpc, args, cli.project.as_deref()),
+        Commands::Inspect { action } => agent_cmds::run_inspect_live(&rpc, action),
+        Commands::Pipeline { action } => agent_cmds::run_pipeline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+        ),
+        Commands::Mcp { .. } => unreachable!("handled before CLI envelope dispatch"),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
@@ -4509,6 +4566,30 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Wind { action } => {
             wind_cmds::run_wind_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
         }
+        Commands::Layout { action } => agent_cmds::run_layout_offline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.in_place,
+            cli.out.as_deref(),
+            cli.project.as_deref(),
+        ),
+        Commands::Verify(args) => agent_cmds::run_verify_offline(
+            args,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+        ),
+        Commands::Inspect { action } => {
+            agent_cmds::run_inspect_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
+        }
+        Commands::Pipeline { action } => agent_cmds::run_pipeline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+        ),
+        Commands::Mcp { .. } => unreachable!("handled before CLI envelope dispatch"),
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
         Commands::Cam { action } => {
             cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())

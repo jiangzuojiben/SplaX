@@ -132,6 +132,7 @@ return M
                 cap_ends: true,
                 enabled: true,
                 spline_entity_id: None,
+                stations: Vec::new(),
             },
         )
         .with_comp(
@@ -174,6 +175,7 @@ return M
                 cap_ends: true,
                 enabled: true,
                 spline_entity_id: None,
+                stations: Vec::new(),
             },
         )
         .with_comp(

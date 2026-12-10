@@ -22,6 +22,7 @@ members = [
     "crates/engine-debug",
     "crates/engine-ecs",
     "crates/engine-scene",
+    "crates/engine-pipeline",
     "crates/engine-samples",
     "crates/engine-assets",
     "crates/engine-command",
@@ -121,6 +122,7 @@ engine-input = { path = "crates/engine-input" }
 engine-debug = { path = "crates/engine-debug" }
 engine-ecs = { path = "crates/engine-ecs" }
 engine-scene = { path = "crates/engine-scene" }
+engine-pipeline = { path = "crates/engine-pipeline" }
 engine-samples = { path = "crates/engine-samples" }
 engine-assets = { path = "crates/engine-assets" }
 engine-command = { path = "crates/engine-command" }

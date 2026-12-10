@@ -23,6 +23,7 @@ pub enum EditorTab {
     ConsoleAndHistory,
     Profiler,
     RenderDebugger,
+    AgentPipeline,
     Timeline,
     Sequencer,
     AudioMixer,
@@ -46,6 +47,7 @@ impl EditorTab {
         EditorTab::ConsoleAndHistory,
         EditorTab::Profiler,
         EditorTab::RenderDebugger,
+        EditorTab::AgentPipeline,
         EditorTab::Timeline,
         EditorTab::Sequencer,
         EditorTab::AudioMixer,
@@ -75,6 +77,7 @@ impl EditorTab {
             EditorTab::ConsoleAndHistory => "Output Log",
             EditorTab::Profiler => "Profiler",
             EditorTab::RenderDebugger => "Render Debugger",
+            EditorTab::AgentPipeline => "Agent Pipeline",
             EditorTab::Timeline => "Anim Timeline",
             EditorTab::Sequencer => "Sequencer",
             EditorTab::AudioMixer => "Audio Mixer",
@@ -101,7 +104,10 @@ impl EditorTab {
             | EditorTab::StyleAndPalette => "Scene & Lookdev",
             EditorTab::Sequencer | EditorTab::Timeline => "Cinematics & Animation",
             EditorTab::AudioMixer | EditorTab::InputDebugger => "Audio & Input",
-            EditorTab::ConsoleAndHistory | EditorTab::Profiler | EditorTab::RenderDebugger => {
+            EditorTab::ConsoleAndHistory
+            | EditorTab::Profiler
+            | EditorTab::RenderDebugger
+            | EditorTab::AgentPipeline => {
                 "Developer & Diagnostics"
             }
         }
@@ -285,13 +291,15 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::EnvironmentLighting
         | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
-        | EditorTab::RenderDebugger => &[
+        | EditorTab::RenderDebugger
+        | EditorTab::AgentPipeline => &[
             EditorTab::Inspector,
             EditorTab::WorldSettings,
             EditorTab::EnvironmentLighting,
             EditorTab::PostProcess,
             EditorTab::StyleAndPalette,
             EditorTab::RenderDebugger,
+            EditorTab::AgentPipeline,
         ],
         EditorTab::Hierarchy => &[EditorTab::PlaceActors],
         EditorTab::PlaceActors => &[EditorTab::Hierarchy],
@@ -339,7 +347,8 @@ pub fn focus_or_open_tab(dock: &mut DockState<EditorTab>, tab: EditorTab) {
         | EditorTab::EnvironmentLighting
         | EditorTab::PostProcess
         | EditorTab::StyleAndPalette
-        | EditorTab::RenderDebugger => {
+        | EditorTab::RenderDebugger
+        | EditorTab::AgentPipeline => {
             surface.split_right(anchor, 0.74, vec![tab]);
         }
         EditorTab::Viewport => {
