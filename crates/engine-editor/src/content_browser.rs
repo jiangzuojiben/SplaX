@@ -571,8 +571,8 @@ pub fn draw_content_browser(
                         .add_filter(
                             "SplaX Assets",
                             &[
-                                "glb", "gltf", "obj", "vox", "spz", "ply", "splat", "wav", "ogg",
-                                "mp3", "flac", "png",
+                                "glb", "gltf", "obj", "stl", "vox", "spz", "ply", "splat", "spxg2",
+                                "fbx", "wav", "ogg", "mp3", "flac", "png",
                             ],
                         )
                         .pick_file()
@@ -1787,6 +1787,81 @@ pub fn import_file_into_folder(src: &Path, dest_dir: &Path) -> Result<PathBuf, S
         .ok_or_else(|| "Invalid source file".to_string())?;
     let dst = dest_dir.join(fname);
     std::fs::copy(src, &dst).map_err(|e| e.to_string())?;
+
+    // Copy companion sidecar resources for multi-file formats (`.gltf` -> `.bin` + images; `.obj` -> `.mtl` + maps).
+    if let Some(src_dir) = src.parent() {
+        let ext = src
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        let copy_rel = |rel: &str| {
+            let clean = rel.trim().replace('\\', "/");
+            if clean.is_empty()
+                || clean.starts_with("data:")
+                || clean.starts_with("http://")
+                || clean.starts_with("https://")
+                || clean.contains("..")
+            {
+                return;
+            }
+            let sp = src_dir.join(&clean);
+            if sp.is_file() {
+                let dp = dest_dir.join(&clean);
+                if let Some(p) = dp.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let _ = std::fs::copy(&sp, &dp);
+            }
+        };
+        if ext == "gltf" {
+            if let Ok(bytes) = std::fs::read(src) {
+                if let Ok(root) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                    for key in ["buffers", "images"] {
+                        if let Some(arr) = root.get(key).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(uri) = item.get("uri").and_then(|v| v.as_str()) {
+                                    copy_rel(uri);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        } else if ext == "obj" {
+            if let Ok(text) = std::fs::read_to_string(src) {
+                for raw in text.lines() {
+                    let line = raw.split('#').next().unwrap_or("").trim();
+                    if let Some(mtl_rel) = line.strip_prefix("mtllib").map(|s| s.trim()) {
+                        copy_rel(mtl_rel);
+                        let mtl_src = src_dir.join(mtl_rel);
+                        let mtl_sub = mtl_rel
+                            .replace('\\', "/")
+                            .rsplit_once('/')
+                            .map(|(d, _)| d.to_string())
+                            .unwrap_or_default();
+                        if let Ok(mtl_txt) = std::fs::read_to_string(&mtl_src) {
+                            for mraw in mtl_txt.lines() {
+                                let mline = mraw.split('#').next().unwrap_or("").trim();
+                                let mut parts = mline.split_whitespace();
+                                let Some(tag) = parts.next() else { continue };
+                                if tag.starts_with("map_") || tag == "bump" || tag == "norm" {
+                                    if let Some(tex) = parts.last() {
+                                        let rel_tex = if mtl_sub.is_empty() {
+                                            tex.to_string()
+                                        } else {
+                                            format!("{mtl_sub}/{}", tex.trim_start_matches("./"))
+                                        };
+                                        copy_rel(&rel_tex);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     Ok(dst)
 }
 

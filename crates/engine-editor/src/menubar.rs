@@ -255,7 +255,10 @@ pub fn draw_menu_bar(
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(
                         "3D & 3DGS Assets",
-                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
+                        &[
+                            "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
+                            "bin", "spxg2", "fbx",
+                        ],
                     )
                     .pick_file()
                 {
@@ -286,6 +289,8 @@ pub fn draw_menu_bar(
                 ui.separator();
                 let scene_name = host.state.world.meta.name.clone();
                 let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
+                    ("SplaX SPXG v2 Streamable (.spxg2)", AssetFormat::SpxgV2, None, "spxg2", "SPXG v2 (.spxg2)"),
+                    ("glTF Binary — Surface Nets Watertight Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::SurfaceNetsMesh), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
@@ -294,6 +299,7 @@ pub fn draw_menu_bar(
                     ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
                     ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
                     ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
+                    ("STL Triangle Mesh (.stl)", AssetFormat::Stl, None, "stl", "Binary STL (.stl)"),
                     ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
                     ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
                     ("SplaX / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),

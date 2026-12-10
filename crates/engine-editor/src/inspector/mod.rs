@@ -113,6 +113,8 @@ pub struct InspectorUiState {
     /// `(path, entity_filter, explicit_format, explicit_gltf_mode)`.
     pub pending_export_asset:
         Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, Option<GltfExportMode>)>,
+    /// Optional URI to live-invalidate & re-import from disk (emitted by `SplatAssetRefInspector`).
+    pub pending_reimport_uri: Option<String>,
     /// Optional non-fatal status/error message emitted by inspector file actions.
     pub pending_status_message: Option<String>,
     /// Live search filter for currently displayed component cards in Details.
@@ -241,6 +243,10 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "material_palette"
         | "splat_paint_layer"
         | "sprite_extrude"
+        | "vegetation"
+        | "geo_form"
+        | "arch_build"
+        | "cable_cloth"
         | "skeleton"
         | "anim_player"
         | "bone_socket"
@@ -1137,7 +1143,7 @@ mod tests {
     #[test]
     fn all_50_registered_inspectors_map_to_explicit_categories() {
         let list = components_ui::registered_component_inspectors();
-        assert_eq!(list.len(), 58);
+        assert_eq!(list.len(), 62);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
         for insp in &list {
             let cat = component_category(insp.type_id());
@@ -1151,6 +1157,6 @@ mod tests {
                 cat
             );
         }
-        assert_eq!(counts.values().sum::<usize>(), 58);
+        assert_eq!(counts.values().sum::<usize>(), 62);
     }
 }

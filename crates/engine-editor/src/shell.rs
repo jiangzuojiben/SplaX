@@ -9,7 +9,7 @@ use crate::debug_panel::{
     DebugPanelUiState, draw_enhanced_console_panel, draw_profiler_debug_panel,
 };
 use crate::environment_panel::{EnvironmentPanelState, draw_environment_panel};
-use crate::gizmos::{GizmoSystem, GizmoVisibility};
+use crate::gizmos::{GizmoMode, GizmoSystem, GizmoVisibility};
 use crate::icons::{self, IconKind};
 use crate::input_panel::{InputPanelUiState, draw_input_panel};
 use crate::inspector::{InspectorUiState, draw_entity_inspector};
@@ -105,6 +105,7 @@ pub struct EditorFrameOutput {
     pub commands: Vec<(EngineCommand, Option<String>)>,
     pub open_file: Option<PathBuf>,
     pub import_3d_asset: Option<PathBuf>,
+    pub confirmed_import: Option<crate::import_dialog::ConfirmedAssetImport>,
     pub export_3d_asset: Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, GltfExportMode)>,
     pub status_message_override: Option<String>,
     pub save_ron: Option<PathBuf>,
@@ -112,6 +113,8 @@ pub struct EditorFrameOutput {
     pub quick_save_scene: bool,
     pub save_prefab: Option<(EntityId, PathBuf)>,
     pub spawn_prefab_at: Option<(String, [f32; 3])>,
+    pub create_csg_group: Option<(Vec<EntityId>, CsgOp)>,
+    pub freeze_to_spxg2: Option<EntityId>,
     pub init_export_presets: bool,
     pub run_build_target: Option<String>,
     pub reload_scripts: bool,
@@ -165,6 +168,7 @@ pub struct EditorShell {
     pub command_palette_query: String,
     pub show_shortcuts_modal: bool,
     pub saved_gizmo_visibility: Option<GizmoVisibility>,
+    pub import_dialog: crate::import_dialog::ImportDialogState,
 }
 
 impl EditorShell {
@@ -206,7 +210,13 @@ impl EditorShell {
             command_palette_query: String::new(),
             show_shortcuts_modal: false,
             saved_gizmo_visibility: None,
+            import_dialog: crate::import_dialog::ImportDialogState::default(),
         }
+    }
+
+    /// Open the interactive Studio 3D/3DGS Import modal for `path` without wiping the active scene.
+    pub fn open_import_dialog(&mut self, path: PathBuf) {
+        self.import_dialog.open_for_path(path);
     }
 
     pub fn open_asset_in_viewer(&mut self, rel_path: String) {
@@ -417,24 +427,44 @@ impl EditorShell {
         let is_playing = host.mode.is_playing();
 
         // Ctrl+Space (UE5 Content Drawer) and Ctrl+P (Command Palette) work cleanly unless typing in a text field
-        let (ctrl_space, ctrl_p, ctrl_s, ctrl_z, ctrl_y, ctrl_d, key_f, key_f2, key_del, key_g, key_esc) =
-            ctx.input(|i| {
-                let ctrl = i.modifiers.ctrl || i.modifiers.command;
-                (
-                    ctrl && i.key_pressed(egui::Key::Space),
-                    ctrl && i.key_pressed(egui::Key::P),
-                    ctrl && i.key_pressed(egui::Key::S),
-                    ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
-                    (ctrl && i.key_pressed(egui::Key::Y))
-                        || (ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
-                    ctrl && i.key_pressed(egui::Key::D),
-                    !ctrl && i.key_pressed(egui::Key::F),
-                    i.key_pressed(egui::Key::F2),
-                    i.key_pressed(egui::Key::Delete),
-                    !ctrl && i.key_pressed(egui::Key::G),
-                    i.key_pressed(egui::Key::Escape),
-                )
-            });
+        let (
+            ctrl_space,
+            ctrl_p,
+            ctrl_s,
+            ctrl_z,
+            ctrl_y,
+            ctrl_d,
+            key_f,
+            key_f2,
+            key_del,
+            key_g,
+            key_esc,
+            key_w,
+            key_e,
+            key_r,
+            key_x,
+        ) = ctx.input(|i| {
+            let ctrl = i.modifiers.ctrl || i.modifiers.command;
+            let no_mod = !ctrl && !i.modifiers.alt;
+            (
+                ctrl && i.key_pressed(egui::Key::Space),
+                ctrl && i.key_pressed(egui::Key::P),
+                ctrl && i.key_pressed(egui::Key::S),
+                ctrl && !i.modifiers.shift && i.key_pressed(egui::Key::Z),
+                (ctrl && i.key_pressed(egui::Key::Y))
+                    || (ctrl && i.modifiers.shift && i.key_pressed(egui::Key::Z)),
+                ctrl && i.key_pressed(egui::Key::D),
+                no_mod && i.key_pressed(egui::Key::F),
+                i.key_pressed(egui::Key::F2),
+                i.key_pressed(egui::Key::Delete),
+                no_mod && i.key_pressed(egui::Key::G),
+                i.key_pressed(egui::Key::Escape),
+                no_mod && i.key_pressed(egui::Key::W),
+                no_mod && i.key_pressed(egui::Key::E),
+                no_mod && i.key_pressed(egui::Key::R),
+                no_mod && i.key_pressed(egui::Key::X),
+            )
+        });
 
         if key_esc && !wants_kb {
             if self.command_palette_open {
@@ -494,6 +524,18 @@ impl EditorShell {
             }
             if key_g {
                 self.toggle_game_view();
+            }
+            if key_w {
+                self.gizmos.mode = GizmoMode::Translate;
+            }
+            if key_e {
+                self.gizmos.mode = GizmoMode::Rotate;
+            }
+            if key_r {
+                self.gizmos.mode = GizmoMode::Scale;
+            }
+            if key_x {
+                self.gizmos.space = self.gizmos.space.toggle();
             }
         }
     }
@@ -1041,6 +1083,13 @@ impl EditorShell {
             focus_or_open_tab(&mut self.dock_state, tab);
         }
 
+        if let Some(path) = out.import_3d_asset.take() {
+            self.import_dialog.open_for_path(path);
+        }
+        if let Some(confirmed) = self.import_dialog.show(ctx) {
+            out.confirmed_import = Some(confirmed);
+        }
+
         // Clear Content Browser drag payload at end of frame once pointer is released
         if self.content_browser.dragged_asset_uri.is_some()
             && !ctx.input(|i| i.pointer.any_down())
@@ -1181,16 +1230,32 @@ impl EditorShell {
                 self.reset_scene_state();
             }
         }
-        if let Some(path) = out.import_3d_asset {
-            let import_opts = AssetImportOptions::default();
+        if let Some(confirmed) = out.confirmed_import {
+            let mut import_path = confirmed.path.clone();
+            if confirmed.also_pack_spxg2 && !confirmed.as_destructible {
+                let packed_path = import_path.with_extension("spxg2");
+                if let Ok((wb, _)) =
+                    engine_assets::codecs::import_splats_from_path(&import_path, &confirmed.options)
+                {
+                    if engine_assets::spxg_v2::save_spxg_v2(
+                        &packed_path,
+                        &wb,
+                        engine_splat::chunk_lod::ChunkLodConfig::default(),
+                    )
+                    .is_ok()
+                    {
+                        import_path = packed_path;
+                    }
+                }
+            }
             match host.import_asset_into_scene(
                 device,
                 queue,
                 CommandSource::Ui,
-                &path,
-                None,
-                false,
-                &import_opts,
+                &import_path,
+                Some(confirmed.entity_name),
+                confirmed.as_destructible,
+                &confirmed.options,
                 Transform::default(),
             ) {
                 Ok((eid, name, count, fmt)) => {
@@ -1206,6 +1271,11 @@ impl EditorShell {
                 Err(err) => {
                     host.status_message = err;
                 }
+            }
+        }
+        if let Some(uri) = self.inspector_ui.pending_reimport_uri.take() {
+            if let Err(err) = host.reimport_asset_uri(device, queue, &uri) {
+                host.status_message = format!("Re-import error: {err}");
             }
         }
         if let Some((path, entity_opt, explicit_fmt, gltf_mode)) = out.export_3d_asset {
@@ -1380,6 +1450,138 @@ impl EditorShell {
                         );
                     }
                     Err(e) => host.status_message = e,
+                }
+            }
+        }
+        if let Some((ids, op)) = out.create_csg_group {
+            if ids.len() >= 2 {
+                // Compute centroid of selected entities for clean group origin
+                let mut sum = glam::Vec3::ZERO;
+                let mut cnt = 0.0f32;
+                for &cid in &ids {
+                    if let Some(bp) = host.state.world.export_blueprint(cid) {
+                        sum += glam::Vec3::from(bp.transform.pos);
+                        cnt += 1.0;
+                    }
+                }
+                let center = if cnt > 0.0 { sum / cnt } else { glam::Vec3::ZERO };
+                let group_bp = EntityBlueprint {
+                    name: format!("CSG_{op:?}_Group"),
+                    transform: Transform {
+                        pos: center.to_array(),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                }
+                .with_comp("csg_group", &engine_ecs::components::CsgGroupComp::default());
+                if let Ok(rec) = host.execute_command(
+                    device,
+                    queue,
+                    CommandSource::Ui,
+                    EngineCommand::SpawnEntity { blueprint: group_bp },
+                    None,
+                ) {
+                    if let Some(gid) = rec.affected_entity {
+                        for (idx, &cid) in ids.iter().enumerate() {
+                            if let Some(bp) = host.state.world.export_blueprint(cid) {
+                                let mut tr = bp.transform;
+                                tr.pos = (glam::Vec3::from(tr.pos) - center).to_array();
+                                let mut patch = engine_ecs::world::EntityPatch {
+                                    parent: Some(Some(gid)),
+                                    transform: Some(tr),
+                                    ..Default::default()
+                                };
+                                if idx > 0 {
+                                    if let Some(mut sdf) = bp.get_comp::<ProceduralSdfComp>("sdf") {
+                                        sdf.op = op;
+                                        patch.set_comp("sdf", &sdf);
+                                    }
+                                }
+                                let _ = host.execute_command(
+                                    device,
+                                    queue,
+                                    CommandSource::Ui,
+                                    EngineCommand::PatchEntity { id: cid, patch },
+                                    None,
+                                );
+                            }
+                        }
+                        self.selected_entity = Some(gid);
+                        self.outliner_ui.multi_selected = vec![gid];
+                        host.status_message = format!("Created CSG {op:?} Group (#{}) from {} entities", gid.0, ids.len());
+                    }
+                }
+            }
+        }
+        if let Some(eid) = out.freeze_to_spxg2 {
+            if let Some(bp) = host.state.world.export_blueprint(eid) {
+                let wb = engine_scene::scene_doc::collect_world_export_splats(
+                    &host.state.world,
+                    &mut host.state.assets,
+                    Some(eid),
+                    None,
+                );
+                if wb.splats.is_empty() {
+                    host.status_message = format!("Freeze skipped: '{}' has 0 splats", bp.name);
+                } else {
+                    let safe_name: String = bp
+                        .name
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' })
+                        .collect();
+                    let file_name = format!("frozen_{safe_name}_{}.spxg2", eid.0);
+                    let target_path = if let Some(root) = host.project.vfs.project_root() {
+                        let dir = root.join(&host.project.manifest.paths.assets).join("frozen");
+                        let _ = std::fs::create_dir_all(&dir);
+                        dir.join(&file_name)
+                    } else {
+                        std::env::temp_dir().join(&file_name)
+                    };
+                    let exp_opts = engine_assets::codecs::AssetExportOptions {
+                        format: AssetFormat::SpxgV2,
+                        ..Default::default()
+                    };
+                    match engine_assets::codecs::export_world_buffer_to_path(&target_path, &wb, &exp_opts) {
+                        Ok(stats) => {
+                            let uri = host
+                                .project
+                                .vfs
+                                .project_root()
+                                .and_then(|r| target_path.strip_prefix(r).ok())
+                                .map(|rel| format!("res://{}", rel.to_string_lossy().replace('\\', "/")))
+                                .unwrap_or_else(|| target_path.display().to_string());
+                            let mut patch = engine_ecs::world::EntityPatch::default();
+                            patch.set_comp(
+                                "splat_asset",
+                                &engine_ecs::components::SplatAssetRefComp {
+                                    source_uri: Some(uri.clone()),
+                                    ..Default::default()
+                                },
+                            );
+                            for rm in ["sdf", "csg_group", "vegetation", "geo_form", "arch_build", "cable_cloth", "sprite_extrude"] {
+                                if bp.has_comp(rm) {
+                                    patch.remove_comp(rm);
+                                }
+                            }
+                            patch.transform = Some(Transform::default());
+                            let _ = host.execute_command(
+                                device,
+                                queue,
+                                CommandSource::Ui,
+                                EngineCommand::PatchEntity { id: eid, patch },
+                                None,
+                            );
+                            self.content_browser.dirty_rescan = true;
+                            host.status_message = format!(
+                                "Frozen '{}' -> {} ({} splats, {:.1} KB)",
+                                bp.name,
+                                uri,
+                                stats.splat_count,
+                                stats.file_bytes as f32 / 1024.0
+                            );
+                        }
+                        Err(e) => host.status_message = format!("Freeze to .spxg2 failed: {e}"),
+                    }
                 }
             }
         }
@@ -2030,6 +2232,42 @@ impl StudioTabViewer<'_> {
 
             ui.separator();
 
+            // W / E / R Transform Gizmo Mode + World/Local Space + Grid/Angle Snap
+            for (mode, short, tip) in [
+                (GizmoMode::Translate, "W", "Translate Gizmo (W) — XYZ axes + XY/XZ/YZ planes"),
+                (GizmoMode::Rotate, "E", "Rotate Gizmo (E) — XYZ rings + angle arc"),
+                (GizmoMode::Scale, "R", "Scale Gizmo (R) — XYZ handles + uniform center"),
+            ] {
+                if ui
+                    .selectable_label(self.gizmos.mode == mode, short)
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.gizmos.mode = mode;
+                }
+            }
+            if ui
+                .button(self.gizmos.space.label())
+                .on_hover_text("Toggle Transform Gizmo Space: World / Local (X)")
+                .clicked()
+            {
+                self.gizmos.space = self.gizmos.space.toggle();
+            }
+            if ui
+                .selectable_label(self.gizmos.snap.enabled, "🧲 Snap")
+                .on_hover_text(format!(
+                    "Toggle Grid ({:.2}m) / Angle ({:.0}°) / Scale ({:.2}) Snap (or hold Ctrl while dragging)",
+                    self.gizmos.snap.grid_step,
+                    self.gizmos.snap.angle_step_deg,
+                    self.gizmos.snap.scale_step
+                ))
+                .clicked()
+            {
+                self.gizmos.snap.enabled = !self.gizmos.snap.enabled;
+            }
+
+            ui.separator();
+
             if ui
                 .button(self.gizmos.visibility.label())
                 .on_hover_text("Cycle 3D Viewport Component Gizmos (Off / Selected / All)")
@@ -2527,6 +2765,12 @@ transform: Transform {
                 },
                 None,
             ));
+        }
+        if let Some(csg) = actions.create_csg_group {
+            self.out.create_csg_group = Some(csg);
+        }
+        if let Some(eid) = actions.freeze_to_spxg2 {
+            self.out.freeze_to_spxg2 = Some(eid);
         }
         if let Some(eid) = actions.save_prefab_entity {
             if let Some(bp) = self.host.state.world.export_blueprint(eid) {

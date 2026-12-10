@@ -17,8 +17,13 @@ use engine_ecs::components::{
 };
 use engine_ecs::world::EntityBlueprint;
 use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
-use engine_splat::sdf::{CsgOp, SdfShape};
+use engine_splat::proc_generators::{
+    ArchBuildComp, ArchKind, CableAndClothComp, CableClothKind, CanopyStyle, GeoFormComp,
+    GeoFormKind, VegetationComp, VegetationKind,
+};
+use engine_splat::sdf::{CsgOp, SdfModifier, SdfShape, VoxelSurfaceStyle};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
+use engine_splat::text_sdf::TextAlign;
 use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::TerrainComp;
 use engine_vfx::VfxEmitterComp;
@@ -28,6 +33,7 @@ use engine_wind::{WindFieldComp, WindMotorComp};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ActorCategory {
     Basic,
+    ProceduralWorld,
     Lights,
     Volumes,
     PhysicsAndDestruct,
@@ -39,6 +45,7 @@ pub enum ActorCategory {
 impl ActorCategory {
     pub const ALL: &'static [ActorCategory] = &[
         ActorCategory::Basic,
+        ActorCategory::ProceduralWorld,
         ActorCategory::Lights,
         ActorCategory::Volumes,
         ActorCategory::PhysicsAndDestruct,
@@ -50,6 +57,7 @@ impl ActorCategory {
     pub fn label(self) -> &'static str {
         match self {
             Self::Basic => "Basic & Shapes",
+            Self::ProceduralWorld => "Nature, Arch & Cables",
             Self::Lights => "Lights & Sky",
             Self::Volumes => "Volumes & Weather",
             Self::PhysicsAndDestruct => "Physics & Destructibles",
@@ -62,6 +70,7 @@ impl ActorCategory {
     pub fn icon(self) -> IconKind {
         match self {
             Self::Basic => IconKind::Cube,
+            Self::ProceduralWorld => IconKind::Terrain,
             Self::Lights => IconKind::Light,
             Self::Volumes => IconKind::Volume,
             Self::PhysicsAndDestruct => IconKind::Physics,
@@ -74,6 +83,7 @@ impl ActorCategory {
     pub fn color(self) -> Color32 {
         match self {
             Self::Basic => theme::CAT_MESH,
+            Self::ProceduralWorld => theme::CAT_TERRAIN,
             Self::Lights => theme::CAT_LIGHT,
             Self::Volumes => theme::CAT_TERRAIN,
             Self::PhysicsAndDestruct => theme::CAT_PHYSICS,
@@ -96,6 +106,484 @@ pub struct ActorTemplate {
 /// Complete catalog of spawnable Studio Actors (all 28 legacy actors + Spline/VFX/VCam/Sequencer).
 pub fn actor_catalog() -> &'static [ActorTemplate] {
     static CATALOG: &[ActorTemplate] = &[
+        // ── Basic & Shapes (Static SDF Primitives + Text3D + Terrain + Sprite) ──
+        ActorTemplate {
+            id: "sdf_box",
+            label: "SDF Box",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "Static analytic Rounded Box SDF solid",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Box_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.5, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::RoundBox { half_extents: [0.5, 0.5, 0.5], radius: 0.04 },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [188, 174, 152], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_sphere",
+            label: "SDF Sphere",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "Static analytic Sphere SDF solid",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Sphere_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.6 },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [130, 185, 225], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_cylinder",
+            label: "SDF Cylinder",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "Static analytic Cylinder SDF solid",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Cylinder_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.7, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Cylinder { radius: 0.45, half_height: 0.7 },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [180, 145, 115], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_torus",
+            label: "SDF Torus",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "Static analytic Torus SDF solid",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Torus_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Torus { major_radius: 0.6, minor_radius: 0.2 },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [224, 168, 86], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_text3d",
+            label: "3D Text (Extruded)",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "Extruded 3D SDF lettering with bevel & TTF/OTF font support",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Text3D_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.8, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::TextExtrude {
+                        text: "SPLAX".into(),
+                        font_path: None,
+                        size: 1.0,
+                        depth: 0.24,
+                        bevel: 0.03,
+                        letter_spacing: 0.08,
+                        align: TextAlign::Center,
+                    },
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [242, 198, 82], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_voxel_sphere",
+            label: "Voxelized SDF Orb",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "SDF Sphere with Ink Studio VoxelSurface modifier (Cubes)",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("VoxelOrb_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.8, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.8 },
+                    modifiers: vec![SdfModifier::VoxelSurface {
+                        cell_size: 0.18,
+                        bevel: 0.02,
+                        style: VoxelSurfaceStyle::Cubes,
+                    }],
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [108, 206, 152], ..Default::default() })
+            },
+        },
+        ActorTemplate {
+            id: "sdf_faceted_gem",
+            label: "Faceted SDF Gem",
+            category: ActorCategory::Basic,
+            icon: IconKind::Cube,
+            tooltip: "SDF Octahedron/Sphere with FacetedSurface planar chiseled modifier",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("FacetedGem_{}", n + 1),
+                    parent,
+                    transform: Transform { pos: [0.0, 0.8, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("sdf", &ProceduralSdfComp {
+                    shape: SdfShape::Sphere { radius: 0.75 },
+                    modifiers: vec![SdfModifier::FacetedSurface {
+                        facet_size: 0.32,
+                        angular_quant_deg: 24.0,
+                        ridge_darken: 0.22,
+                    }],
+                    op: CsgOp::Union,
+                    ..Default::default()
+                })
+                .with_comp("material", &PixelMaterialComp { color: [118, 178, 245], ..Default::default() })
+            },
+        },
+        // ── Nature, Arch & Cables (Phase 3 Procedural Generators) ──
+        ActorTemplate {
+            id: "proc_tree_billow",
+            label: "Stylized Tree (Billow)",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Terrain,
+            tooltip: "Procedural L-system tree with fluffy billow canopy & wind sway",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Tree_{}", n + 1),
+                    parent,
+                    tags: vec!["vegetation".into(), "tree".into()],
+                    ..Default::default()
+                }
+                .with_comp("vegetation", &VegetationComp {
+                    kind: VegetationKind::Tree,
+                    canopy_style: CanopyStyle::BillowCloud,
+                    seed: (n as u32).wrapping_mul(17) + 42,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_tree_conifer",
+            label: "Conifer Pine Tree",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Terrain,
+            tooltip: "Tiered conifer pine tree with drooping boughs",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Pine_{}", n + 1),
+                    parent,
+                    tags: vec!["vegetation".into(), "pine".into()],
+                    ..Default::default()
+                }
+                .with_comp("vegetation", &VegetationComp {
+                    kind: VegetationKind::Tree,
+                    canopy_style: CanopyStyle::ConiferTiers,
+                    height: 4.2,
+                    leaf_color: [42, 92, 54],
+                    leaf_tip_color: [86, 148, 88],
+                    seed: (n as u32).wrapping_mul(23) + 19,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_tree_palm",
+            label: "Palm Tree",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Terrain,
+            tooltip: "Curved ringed palm trunk with arched feather fronds",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Palm_{}", n + 1),
+                    parent,
+                    tags: vec!["vegetation".into(), "palm".into()],
+                    ..Default::default()
+                }
+                .with_comp("vegetation", &VegetationComp {
+                    kind: VegetationKind::Tree,
+                    canopy_style: CanopyStyle::PalmFronds,
+                    height: 4.0,
+                    trunk_radius: 0.16,
+                    canopy_radius: 1.5,
+                    seed: (n as u32).wrapping_mul(31) + 7,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_surface_vine",
+            label: "Climbing Surface Vine",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Terrain,
+            tooltip: "K.grow meandering creeping ivy tendrils with alternating leaves",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Vine_{}", n + 1),
+                    parent,
+                    tags: vec!["vegetation".into(), "vine".into()],
+                    ..Default::default()
+                }
+                .with_comp("vegetation", &VegetationComp {
+                    kind: VegetationKind::SurfaceVine,
+                    height: 3.0,
+                    canopy_radius: 1.0,
+                    seed: (n as u32).wrapping_mul(13) + 5,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_layered_rock",
+            label: "Layered Rock",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "Stratified sedimentary rock formation with optional snow cap",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Rock_{}", n + 1),
+                    parent,
+                    tags: vec!["geo".into(), "rock".into()],
+                    ..Default::default()
+                }
+                .with_comp("geo_form", &GeoFormComp {
+                    kind: GeoFormKind::LayeredRock,
+                    seed: (n as u32).wrapping_mul(29) + 108,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_basalt_columns",
+            label: "Basalt Columns",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "Hexagonal stepped volcanic basalt column cluster",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Basalt_{}", n + 1),
+                    parent,
+                    tags: vec!["geo".into(), "basalt".into()],
+                    ..Default::default()
+                }
+                .with_comp("geo_form", &GeoFormComp {
+                    kind: GeoFormKind::BasaltColumns,
+                    primary_color: [68, 72, 82],
+                    secondary_color: [108, 114, 126],
+                    size: [2.2, 2.0, 2.2],
+                    seed: (n as u32).wrapping_mul(11) + 77,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_crystal_cluster",
+            label: "Crystal Cluster",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "Radial faceted hexagonal quartz crystal cluster",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Crystal_{}", n + 1),
+                    parent,
+                    tags: vec!["geo".into(), "crystal".into()],
+                    ..Default::default()
+                }
+                .with_comp("geo_form", &GeoFormComp {
+                    kind: GeoFormKind::CrystalCluster,
+                    primary_color: [86, 174, 232],
+                    secondary_color: [194, 236, 255],
+                    size: [1.4, 1.8, 1.4],
+                    seed: (n as u32).wrapping_mul(19) + 55,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_arch_stone",
+            label: "Modular Stone Arch",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.build masonry arch with piers, imposts, voussoirs & keystone sockets",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Arch_{}", n + 1),
+                    parent,
+                    tags: vec!["arch".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Arch,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_arch_stairs",
+            label: "Modular Stone Stairs",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.build parametric stepped staircase with nosing trim",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Stairs_{}", n + 1),
+                    parent,
+                    tags: vec!["arch".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Stairs,
+                    width: 2.0,
+                    height: 1.8,
+                    depth: 2.4,
+                    segments: 8,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_arch_pillar",
+            label: "Modular Pillar",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.build classical plinth + tapered shaft + abacus capital",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Pillar_{}", n + 1),
+                    parent,
+                    tags: vec!["arch".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Pillar,
+                    width: 0.9,
+                    height: 3.2,
+                    depth: 0.9,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_arch_wall",
+            label: "Masonry Wall",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.build running-bond ashlar masonry wall with relief & coping cap",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Wall_{}", n + 1),
+                    parent,
+                    tags: vec!["arch".into()],
+                    ..Default::default()
+                }
+                .with_comp("arch_build", &ArchBuildComp {
+                    kind: ArchKind::Wall,
+                    width: 3.2,
+                    height: 2.4,
+                    depth: 0.45,
+                    segments: 7,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_bistro_lights",
+            label: "Bistro Light String",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Light,
+            tooltip: "K.xpbd hanging catenary festoon wire with warm glowing bulbs",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("LightString_{}", n + 1),
+                    parent,
+                    tags: vec!["cable".into(), "lights".into()],
+                    ..Default::default()
+                }
+                .with_comp("cable_cloth", &CableAndClothComp {
+                    kind: CableClothKind::LightString,
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_cafe_awning",
+            label: "Striped Café Awning",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.xpbd sloped striped café canopy with scalloped valance",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Awning_{}", n + 1),
+                    parent,
+                    tags: vec!["cloth".into(), "awning".into()],
+                    transform: Transform { pos: [0.0, 2.2, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("cable_cloth", &CableAndClothComp {
+                    kind: CableClothKind::Awning,
+                    cloth_width: 2.6,
+                    cloth_height: 1.4,
+                    primary_color: [188, 42, 46],
+                    accent_color: [244, 236, 222],
+                    ..Default::default()
+                })
+            },
+        },
+        ActorTemplate {
+            id: "proc_banner",
+            label: "Hanging Banner",
+            category: ActorCategory::ProceduralWorld,
+            icon: IconKind::Cube,
+            tooltip: "K.xpbd swallowtail hanging cloth banner with crossbar",
+            build: |n, parent| {
+                EntityBlueprint {
+                    name: format!("Banner_{}", n + 1),
+                    parent,
+                    tags: vec!["cloth".into(), "banner".into()],
+                    transform: Transform { pos: [0.0, 2.6, 0.0], ..Default::default() },
+                    ..Default::default()
+                }
+                .with_comp("cable_cloth", &CableAndClothComp {
+                    kind: CableClothKind::Banner,
+                    cloth_width: 1.0,
+                    cloth_height: 2.0,
+                    primary_color: [56, 76, 148],
+                    accent_color: [236, 194, 72],
+                    ..Default::default()
+                })
+            },
+        },
         // ── Basic & Shapes ──
         ActorTemplate {
             id: "empty",

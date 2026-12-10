@@ -103,6 +103,10 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(VideoSourceInspector),
         Box::new(CustomRenderPassInspector),
         Box::new(DynamicSplatInspector),
+        Box::new(VegetationInspector),
+        Box::new(GeoFormInspector),
+        Box::new(ArchBuildInspector),
+        Box::new(CableAndClothInspector),
     ]
 }
 
@@ -281,13 +285,16 @@ impl ComponentInspector for SplatAssetRefInspector {
         ui.horizontal(|ui| {
             if ui
                 .button("📂 Browse 3D / 3DGS...")
-                .on_hover_text("Attach .glb, .gltf, .obj, .vox, .spz, .compressed.ply, .ply, .splat, or .bin")
+                .on_hover_text("Attach .glb, .gltf, .obj, .stl, .vox, .spz, .compressed.ply, .ply, .splat, .bin, .spxg2, or .fbx")
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
                     .add_filter(
                         "3D & 3DGS Assets",
-                        &["glb", "gltf", "obj", "vox", "spz", "gsz", "ply", "splat", "bin"],
+                        &[
+                            "glb", "gltf", "obj", "stl", "vox", "spz", "gsz", "ply", "splat",
+                            "bin", "spxg2", "fbx",
+                        ],
                     )
                     .pick_file()
                 {
@@ -297,9 +304,20 @@ impl ComponentInspector for SplatAssetRefInspector {
                     discrete = true;
                 }
             }
+            if let Some(ref uri) = sa.source_uri {
+                if ui
+                    .button("🔄 Re-import")
+                    .on_hover_text("Invalidate cache and reload this asset from disk with current import settings")
+                    .clicked()
+                {
+                    ui_state.pending_reimport_uri = Some(uri.clone());
+                }
+            }
             ui.menu_button("💾 Export ▾", |ui| {
                 use engine_assets::codecs::{AssetFormat, GltfExportMode};
                 let choices: &[(&str, AssetFormat, Option<GltfExportMode>, &str, &str)] = &[
+                    ("SplaX SPXG v2 Streamable (.spxg2)", AssetFormat::SpxgV2, None, "spxg2", "SPXG v2 (.spxg2)"),
+                    ("glTF Binary — Surface Nets Watertight Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::SurfaceNetsMesh), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — Triangle Mesh (.glb)", AssetFormat::Glb, Some(GltfExportMode::TriangleMesh), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — KHR_gaussian_splatting (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplat), "glb", "glTF Binary (.glb)"),
                     ("glTF Binary — KHR_gs + SPZ v3 (.glb)", AssetFormat::Glb, Some(GltfExportMode::GaussianSplatSpz), "glb", "glTF Binary (.glb)"),
@@ -308,6 +326,7 @@ impl ComponentInspector for SplatAssetRefInspector {
                     ("Standard 3DGS PLY (.ply)", AssetFormat::Ply, None, "ply", "3DGS PLY (.ply)"),
                     ("Antimatter15 Splat (.splat)", AssetFormat::DotSplat, None, "splat", "Splat (.splat)"),
                     ("Wavefront OBJ (.obj)", AssetFormat::Obj, None, "obj", "Wavefront OBJ (.obj)"),
+                    ("STL Triangle Mesh (.stl)", AssetFormat::Stl, None, "stl", "Binary STL (.stl)"),
                     ("MagicaVoxel VOX (.vox)", AssetFormat::Vox, None, "vox", "MagicaVoxel (.vox)"),
                     ("glTF JSON (.gltf)", AssetFormat::Gltf, None, "gltf", "glTF JSON (.gltf)"),
                     ("SplaX / Ink Raw (.bin)", AssetFormat::InkRaw, None, "bin", "Raw 64B (.bin)"),
@@ -392,6 +411,61 @@ impl ComponentInspector for SplatAssetRefInspector {
             changed = true;
             discrete = true;
         }
+        let mut aniso = sa.anisotropic_fit.unwrap_or(true);
+        if ui
+            .checkbox(&mut aniso, "Anisotropic Ellipse Fit")
+            .on_hover_text("Align Gaussian covariance along triangle longest edges for crisper silhouettes")
+            .changed()
+        {
+            sa.anisotropic_fit = Some(aniso);
+            sa.asset = engine_core::render_settings::AssetId::INVALID;
+            changed = true;
+            discrete = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Unit Scale");
+            let mut us = sa.unit_scale.unwrap_or(1.0);
+            if ui
+                .add(egui::DragValue::new(&mut us).speed(0.01).range(0.001..=100.0).fixed_decimals(3))
+                .changed()
+            {
+                sa.unit_scale = if (us - 1.0).abs() > 1e-4 { Some(us) } else { None };
+                sa.asset = engine_core::render_settings::AssetId::INVALID;
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Pivot");
+            let cur_piv = sa
+                .pivot_mode
+                .as_deref()
+                .unwrap_or("keep_origin")
+                .to_string();
+            for (key, lbl) in [
+                ("keep_origin", "Origin"),
+                ("center", "Center"),
+                ("bottom_center", "Bottom"),
+            ] {
+                if ui.selectable_label(cur_piv == key, lbl).clicked() {
+                    sa.pivot_mode = if key == "keep_origin" { None } else { Some(key.to_string()) };
+                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    changed = true;
+                    discrete = true;
+                }
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Up Axis");
+            let cur_up = sa.up_axis.as_deref().unwrap_or("auto").to_string();
+            for (key, lbl) in [("auto", "Auto"), ("y_up", "Y-Up"), ("z_up", "Z-Up")] {
+                if ui.selectable_label(cur_up == key, lbl).clicked() {
+                    sa.up_axis = if key == "auto" { None } else { Some(key.to_string()) };
+                    sa.asset = engine_core::render_settings::AssetId::INVALID;
+                    changed = true;
+                    discrete = true;
+                }
+            }
+        });
 
         if changed {
             let mut patch = EntityPatch::default().with_set("splat_asset", &sa);
@@ -541,6 +615,8 @@ impl ComponentInspector for ProceduralSdfInspector {
                     "SplineTube",
                     "LatheProfile",
                     "ExtrudePolygon",
+                    "SplineSweep",
+                    "TextExtrude",
                 ] {
                     if ui
                         .selectable_label(cur_shape_name == name, name)
@@ -612,6 +688,24 @@ impl ComponentInspector for ProceduralSdfInspector {
                                     [0.46, 0.58],
                                     [0.34, 0.58],
                                 ],
+                            },
+                            "SplineSweep" => SdfShape::SplineSweep {
+                                spline: engine_curve::Spline3D::from_points(
+                                    engine_curve::CurveKind::CatmullRom,
+                                    false,
+                                    [[-0.8, 0.0, 0.0], [0.0, 0.5, 0.25], [0.8, 0.0, 0.0]],
+                                ),
+                                profile: engine_curve::SweepProfile::Circle,
+                                cap_ends: true,
+                            },
+                            "TextExtrude" => SdfShape::TextExtrude {
+                                text: "SPLAX".to_string(),
+                                font_path: None,
+                                size: 0.8,
+                                depth: 0.22,
+                                bevel: 0.025,
+                                letter_spacing: 0.0,
+                                align: engine_splat::text_sdf::TextAlign::Center,
                             },
                             _ => SdfShape::ExtrudePolygon {
                                 points: vec![
@@ -812,6 +906,15 @@ impl ComponentInspector for ProceduralSdfInspector {
                 }
             }
             SdfShape::LatheProfile { points } => {
+                if crate::profile_canvas::draw_profile_canvas_2d(
+                    ui,
+                    ("lathe_canvas", id.0),
+                    points,
+                    crate::profile_canvas::ProfileCanvasMode::LatheHalfProfile,
+                    1.2,
+                ) {
+                    changed = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Goblet").clicked() {
                         *points = vec![
@@ -889,6 +992,15 @@ impl ComponentInspector for ProceduralSdfInspector {
                 changed |= ui
                     .add(egui::Slider::new(bevel, 0.0..=0.5).text("Bevel"))
                     .changed();
+                if crate::profile_canvas::draw_profile_canvas_2d(
+                    ui,
+                    ("poly_canvas", id.0),
+                    points,
+                    crate::profile_canvas::ProfileCanvasMode::ClosedPolygon,
+                    1.0,
+                ) {
+                    changed = true;
+                }
                 ui.horizontal_wrapped(|ui| {
                     if ui.small_button("Star").clicked() {
                         *points = vec![
@@ -972,6 +1084,66 @@ impl ComponentInspector for ProceduralSdfInspector {
                     spline.points.len(),
                     spline.kind
                 ));
+            }
+            SdfShape::TextExtrude {
+                text,
+                font_path,
+                size,
+                depth,
+                bevel,
+                letter_spacing,
+                align,
+            } => {
+                ui.horizontal(|ui| {
+                    ui.label("Text:");
+                    if ui.text_edit_singleline(text).changed() {
+                        changed = true;
+                        discrete = true;
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Font:");
+                    let mut fp_str = font_path.clone().unwrap_or_default();
+                    if ui.text_edit_singleline(&mut fp_str).changed() {
+                        *font_path = if fp_str.trim().is_empty() {
+                            None
+                        } else {
+                            Some(fp_str)
+                        };
+                        changed = true;
+                        discrete = true;
+                    }
+                    if ui.small_button("📂").on_hover_text("Pick .ttf/.otf font").clicked() {
+                        if let Some(p) = rfd::FileDialog::new()
+                            .add_filter("Font", &["ttf", "otf"])
+                            .pick_file()
+                        {
+                            *font_path = Some(p.display().to_string());
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
+                changed |= ui.add(egui::Slider::new(size, 0.1..=6.0).text("Size")).changed();
+                changed |= ui.add(egui::Slider::new(depth, 0.02..=2.0).text("Depth")).changed();
+                changed |= ui.add(egui::Slider::new(bevel, 0.0..=0.2).text("Bevel")).changed();
+                changed |= ui
+                    .add(egui::Slider::new(letter_spacing, -0.2..=0.8).text("Spacing"))
+                    .changed();
+                ui.horizontal(|ui| {
+                    ui.label("Align:");
+                    for (a, lbl) in [
+                        (engine_splat::text_sdf::TextAlign::Left, "Left"),
+                        (engine_splat::text_sdf::TextAlign::Center, "Center"),
+                        (engine_splat::text_sdf::TextAlign::Right, "Right"),
+                    ] {
+                        if ui.selectable_label(*align == a, lbl).clicked() {
+                            *align = a;
+                            changed = true;
+                            discrete = true;
+                        }
+                    }
+                });
             }
         }
 
@@ -1075,6 +1247,22 @@ impl ComponentInspector for ProceduralSdfInspector {
                                 frequency: 3.5,
                                 octaves: 3,
                                 seed: 42,
+                            },
+                        ),
+                        (
+                            "VoxelSurface (Ink Voxel)",
+                            SdfModifier::VoxelSurface {
+                                style: engine_splat::sdf::VoxelSurfaceStyle::Cubes,
+                                cell_size: 0.16,
+                                bevel: 0.015,
+                            },
+                        ),
+                        (
+                            "FacetedSurface (Low-Poly)",
+                            SdfModifier::FacetedSurface {
+                                facet_size: 0.28,
+                                angular_quant_deg: 30.0,
+                                ridge_darken: 0.18,
                             },
                         ),
                     ];
@@ -1217,6 +1405,51 @@ impl ComponentInspector for ProceduralSdfInspector {
                                 .add(egui::DragValue::new(seed).prefix("Seed:"))
                                 .changed();
                         });
+                    }
+                    SdfModifier::VoxelSurface {
+                        style,
+                        cell_size,
+                        bevel,
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.label("Style:");
+                            for (st, lbl) in [
+                                (engine_splat::sdf::VoxelSurfaceStyle::Cubes, "Cubes"),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Columns, "Columns"),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Slabs, "Slabs"),
+                                (engine_splat::sdf::VoxelSurfaceStyle::Relief, "Relief"),
+                            ] {
+                                if ui.selectable_label(*style == st, lbl).clicked() {
+                                    *style = st;
+                                    changed = true;
+                                    discrete = true;
+                                }
+                            }
+                        });
+                        changed |= ui
+                            .add(egui::Slider::new(cell_size, 0.04..=1.0).text("Cell Size"))
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(bevel, 0.0..=0.15).text("Bevel"))
+                            .changed();
+                    }
+                    SdfModifier::FacetedSurface {
+                        facet_size,
+                        angular_quant_deg,
+                        ridge_darken,
+                    } => {
+                        changed |= ui
+                            .add(egui::Slider::new(facet_size, 0.06..=1.5).text("Facet Size"))
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(angular_quant_deg, 10.0..=60.0)
+                                    .text("Angle Quant °"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(egui::Slider::new(ridge_darken, 0.0..=0.6).text("Ridge Darken"))
+                            .changed();
                     }
                 }
             });
@@ -5040,6 +5273,83 @@ impl ComponentInspector for SplatPaintLayerInspector {
             }
         });
 
+        ui.horizontal_wrapped(|ui| {
+            ui.add_enabled_ui(!is_playing, |ui| {
+                ui.menu_button("🧱 K.surface Pattern", |ui| {
+                    for &preset in engine_splat::paint::SurfacePatternPreset::ALL {
+                        if ui.button(preset.label()).clicked() {
+                            let (c1, c2, aniso) = match preset {
+                                engine_splat::paint::SurfacePatternPreset::MasonryBrick => ([158, 86, 68], [202, 194, 182], 0.0),
+                                engine_splat::paint::SurfacePatternPreset::RoofTiles => ([168, 76, 54], [108, 46, 36], 0.0),
+                                engine_splat::paint::SurfacePatternPreset::WoodGrain => ([136, 92, 58], [92, 58, 34], 0.9),
+                                engine_splat::paint::SurfacePatternPreset::BrushedMetal => ([178, 186, 198], [134, 142, 156], 1.4),
+                                engine_splat::paint::SurfacePatternPreset::CreviceMoss => ([64, 128, 52], [114, 168, 72], 0.0),
+                                engine_splat::paint::SurfacePatternPreset::ClothStitch => ([156, 58, 66], [224, 210, 188], 0.0),
+                                engine_splat::paint::SurfacePatternPreset::CombedFur => ([152, 114, 82], [198, 162, 122], 1.6),
+                            };
+                            ui_state.pending_extra_commands.push((
+                                EngineCommand::SplatPaintStroke {
+                                    entity: id,
+                                    op: PaintOp::ProceduralPattern {
+                                        preset,
+                                        scale: 2.2,
+                                        primary_color: c1,
+                                        secondary_color: c2,
+                                        opacity: 0.92,
+                                        anisotropy_boost: aniso,
+                                        seed: 17,
+                                        material_slot: None,
+                                    },
+                                },
+                                None,
+                            ));
+                            ui.close_menu();
+                        }
+                    }
+                });
+                if ui
+                    .small_button("✂ Plane Slice")
+                    .on_hover_text("Add non-destructive horizontal half-space plane slice (keeps Y >= 0)")
+                    .clicked()
+                {
+                    ui_state.pending_extra_commands.push((
+                        EngineCommand::SplatPaintStroke {
+                            entity: id,
+                            op: PaintOp::CropSlice {
+                                use_aabb: false,
+                                aabb_min: [-2.0, -2.0, -2.0],
+                                aabb_max: [2.0, 2.0, 2.0],
+                                use_plane: true,
+                                plane_origin: [0.0, 0.0, 0.0],
+                                plane_normal: [0.0, 1.0, 0.0],
+                            },
+                        },
+                        None,
+                    ));
+                }
+                if ui
+                    .small_button("📦 Crop AABB")
+                    .on_hover_text("Add non-destructive local bounding-box crop [-1.5..1.5]")
+                    .clicked()
+                {
+                    ui_state.pending_extra_commands.push((
+                        EngineCommand::SplatPaintStroke {
+                            entity: id,
+                            op: PaintOp::CropSlice {
+                                use_aabb: true,
+                                aabb_min: [-1.5, -1.5, -1.5],
+                                aabb_max: [1.5, 1.5, 1.5],
+                                use_plane: false,
+                                plane_origin: [0.0, 0.0, 0.0],
+                                plane_normal: [0.0, 1.0, 0.0],
+                            },
+                        },
+                        None,
+                    ));
+                }
+            });
+        });
+
         let mut remove_op: Option<usize> = None;
         egui::CollapsingHeader::new(format!("Paint Operations ({})", layer.ops.len()))
             .id_salt(("paint_ops", id.0))
@@ -5073,6 +5383,18 @@ impl ComponentInspector for SplatPaintLayerInspector {
                             material_slot,
                             ..
                         } => format!("SurfaceCoat (dot>={min_dot:.2}, slot={material_slot:?})"),
+                        PaintOp::ProceduralPattern { preset, scale, .. } => {
+                            format!("K.surface {} (scale={scale:.1})", preset.label())
+                        }
+                        PaintOp::FlowDirection { dabs, anisotropy, .. } => {
+                            format!("S.brush Flow ({} dabs, aniso={anisotropy:.1})", dabs.len())
+                        }
+                        PaintOp::CropSlice { use_aabb, use_plane, .. } => {
+                            format!("CropSlice (aabb={use_aabb}, plane={use_plane})")
+                        }
+                        PaintOp::SculptDisplace { kind, radius, .. } => {
+                            format!("SplatSculpt ({kind:?}, r={radius:.2})")
+                        }
                     };
                     ui.horizontal(|ui| {
                         ui.small(format!("#{}: {summary}", i + 1));
@@ -5841,6 +6163,7 @@ fn sdf_shape_label(s: &SdfShape) -> &'static str {
         SdfShape::LatheProfile { .. } => "LatheProfile",
         SdfShape::ExtrudePolygon { .. } => "ExtrudePolygon",
         SdfShape::SplineSweep { .. } => "SplineSweep",
+        SdfShape::TextExtrude { .. } => "TextExtrude",
     }
 }
 
@@ -5866,6 +6189,8 @@ fn sdf_modifier_label(m: &SdfModifier) -> &'static str {
         SdfModifier::RepeatFinite { .. } => "RepeatFinite",
         SdfModifier::RadialArray { .. } => "RadialArray",
         SdfModifier::DisplaceNoise { .. } => "DisplaceNoise",
+        SdfModifier::VoxelSurface { .. } => "VoxelSurface",
+        SdfModifier::FacetedSurface { .. } => "FacetedSurface",
     }
 }
 
@@ -9575,6 +9900,366 @@ impl ComponentInspector for DynamicSplatInspector {
     }
 }
 
+// ─────────────────────────── Phase 3: Procedural Nature, Arch & Cable/Cloth ───────────────────────────
+
+struct VegetationInspector;
+
+impl ComponentInspector for VegetationInspector {
+    fn type_id(&self) -> &'static str {
+        "vegetation"
+    }
+    fn title(&self) -> &'static str {
+        "Procedural Vegetation"
+    }
+    fn icon(&self) -> &'static str {
+        "🌿"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("vegetation")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("vegetation", &engine_splat::VegetationComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("vegetation")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        use engine_splat::{CanopyStyle, VegetationComp, VegetationKind};
+        let Some(mut veg) = bp.get_comp::<VegetationComp>("vegetation") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(("veg_kind", id.0))
+                .selected_text(format!("{:?}", veg.kind))
+                .show_ui(ui, |ui| {
+                    for k in [
+                        VegetationKind::Tree,
+                        VegetationKind::Bush,
+                        VegetationKind::GrassTuft,
+                        VegetationKind::Fern,
+                        VegetationKind::Flower,
+                        VegetationKind::SurfaceVine,
+                    ] {
+                        changed |= ui.selectable_value(&mut veg.kind, k, format!("{k:?}")).changed();
+                    }
+                });
+        });
+        if veg.kind == VegetationKind::Tree {
+            ui.horizontal(|ui| {
+                ui.label("Canopy:");
+                egui::ComboBox::from_id_salt(("veg_canopy", id.0))
+                    .selected_text(format!("{:?}", veg.canopy_style))
+                    .show_ui(ui, |ui| {
+                        for s in [
+                            CanopyStyle::BillowCloud,
+                            CanopyStyle::ConiferTiers,
+                            CanopyStyle::WeepingWillow,
+                            CanopyStyle::PalmFronds,
+                        ] {
+                            changed |= ui.selectable_value(&mut veg.canopy_style, s, format!("{s:?}")).changed();
+                        }
+                    });
+            });
+        }
+        changed |= ui.add(egui::Slider::new(&mut veg.height, 0.3..=16.0).text("Height")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.trunk_radius, 0.02..=1.2).text("Trunk R")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.canopy_radius, 0.2..=8.0).text("Canopy R")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.branch_levels, 1..=4).text("Branches")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.leaf_density, 0.2..=2.5).text("Leaf Density")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.wind_weight, 0.0..=0.5).text("Wind Sway")).changed();
+        changed |= ui.add(egui::Slider::new(&mut veg.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        ui.horizontal(|ui| {
+            ui.label("Seed:");
+            changed |= ui.add(egui::DragValue::new(&mut veg.seed)).changed();
+            if ui.small_button("🎲").clicked() {
+                veg.seed = veg.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                changed = true;
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Bark:");
+            changed |= ui.color_edit_button_srgb(&mut veg.bark_color).changed();
+            ui.label("Leaf:");
+            changed |= ui.color_edit_button_srgb(&mut veg.leaf_color).changed();
+            ui.label("Tip:");
+            changed |= ui.color_edit_button_srgb(&mut veg.leaf_tip_color).changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("vegetation", &veg)),
+                coalesce_key: Some(format!("vegetation:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct GeoFormInspector;
+
+impl ComponentInspector for GeoFormInspector {
+    fn type_id(&self) -> &'static str {
+        "geo_form"
+    }
+    fn title(&self) -> &'static str {
+        "Geological Form"
+    }
+    fn icon(&self) -> &'static str {
+        "🪨"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("geo_form")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("geo_form", &engine_splat::GeoFormComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("geo_form")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        use engine_splat::{GeoFormComp, GeoFormKind};
+        let Some(mut geo) = bp.get_comp::<GeoFormComp>("geo_form") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(("geo_kind", id.0))
+                .selected_text(format!("{:?}", geo.kind))
+                .show_ui(ui, |ui| {
+                    for k in [
+                        GeoFormKind::LayeredRock,
+                        GeoFormKind::Boulder,
+                        GeoFormKind::BasaltColumns,
+                        GeoFormKind::Stalactite,
+                        GeoFormKind::Icicle,
+                        GeoFormKind::CrystalCluster,
+                        GeoFormKind::SnowDrift,
+                        GeoFormKind::Frost,
+                    ] {
+                        changed |= ui.selectable_value(&mut geo.kind, k, format!("{k:?}")).changed();
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
+            ui.label("Size:");
+            changed |= drag_vec3(ui, &mut geo.size, 0.05);
+        });
+        changed |= ui.add(egui::Slider::new(&mut geo.strata_count, 1..=14).text("Strata / Shards")).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.detail_noise, 0.0..=0.8).text("Noise")).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.facet_sharpness, 0.0..=1.0).text("Facet")).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.snow_cap, 0.0..=1.0).text("Snow Cap")).changed();
+        changed |= ui.add(egui::Slider::new(&mut geo.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        ui.horizontal(|ui| {
+            ui.label("Seed:");
+            changed |= ui.add(egui::DragValue::new(&mut geo.seed)).changed();
+            ui.label("Primary:");
+            changed |= ui.color_edit_button_srgb(&mut geo.primary_color).changed();
+            ui.label("Secondary:");
+            changed |= ui.color_edit_button_srgb(&mut geo.secondary_color).changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("geo_form", &geo)),
+                coalesce_key: Some(format!("geo_form:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct ArchBuildInspector;
+
+impl ComponentInspector for ArchBuildInspector {
+    fn type_id(&self) -> &'static str {
+        "arch_build"
+    }
+    fn title(&self) -> &'static str {
+        "Modular Architecture"
+    }
+    fn icon(&self) -> &'static str {
+        "🏛"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("arch_build")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("arch_build", &engine_splat::ArchBuildComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("arch_build")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        use engine_splat::{ArchBuildComp, ArchKind};
+        let Some(mut arch) = bp.get_comp::<ArchBuildComp>("arch_build") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(("arch_kind", id.0))
+                .selected_text(format!("{:?}", arch.kind))
+                .show_ui(ui, |ui| {
+                    for k in [
+                        ArchKind::Stairs,
+                        ArchKind::Arch,
+                        ArchKind::Pillar,
+                        ArchKind::Fence,
+                        ArchKind::Roof,
+                        ArchKind::PipeRun,
+                        ArchKind::Wall,
+                    ] {
+                        changed |= ui.selectable_value(&mut arch.kind, k, format!("{k:?}")).changed();
+                    }
+                });
+        });
+        changed |= ui.add(egui::Slider::new(&mut arch.width, 0.3..=16.0).text("Width")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.height, 0.3..=16.0).text("Height")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.depth, 0.12..=12.0).text("Depth")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.segments, 2..=28).text("Segments")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.thickness, 0.06..=2.0).text("Thickness")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.relief_depth, 0.0..=0.15).text("Relief")).changed();
+        changed |= ui.add(egui::Slider::new(&mut arch.splat_res, 0.03..=0.25).text("Splat Res")).changed();
+        ui.horizontal(|ui| {
+            ui.label("Body:");
+            changed |= ui.color_edit_button_srgb(&mut arch.primary_color).changed();
+            ui.label("Trim:");
+            changed |= ui.color_edit_button_srgb(&mut arch.trim_color).changed();
+        });
+        let sockets = arch.compute_sockets();
+        ui.small(format!(
+            "K.build Sockets ({}): {}",
+            sockets.len(),
+            sockets.iter().map(|s| s.name.as_str()).collect::<Vec<_>>().join(", ")
+        ));
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("arch_build", &arch)),
+                coalesce_key: Some(format!("arch_build:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct CableAndClothInspector;
+
+impl ComponentInspector for CableAndClothInspector {
+    fn type_id(&self) -> &'static str {
+        "cable_cloth"
+    }
+    fn title(&self) -> &'static str {
+        "Cable & Cloth (XPBD)"
+    }
+    fn icon(&self) -> &'static str {
+        "🪢"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("cable_cloth")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("cable_cloth", &engine_splat::CableAndClothComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("cable_cloth")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        use engine_splat::{CableAndClothComp, CableClothKind};
+        let Some(mut cc) = bp.get_comp::<CableAndClothComp>("cable_cloth") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            ui.label("Kind:");
+            egui::ComboBox::from_id_salt(("cc_kind", id.0))
+                .selected_text(format!("{:?}", cc.kind))
+                .show_ui(ui, |ui| {
+                    for k in [
+                        CableClothKind::HangingRope,
+                        CableClothKind::LightString,
+                        CableClothKind::Chain,
+                        CableClothKind::Banner,
+                        CableClothKind::Awning,
+                        CableClothKind::Cape,
+                    ] {
+                        changed |= ui.selectable_value(&mut cc.kind, k, format!("{k:?}")).changed();
+                    }
+                });
+        });
+        if matches!(
+            cc.kind,
+            CableClothKind::HangingRope | CableClothKind::LightString | CableClothKind::Chain
+        ) {
+            ui.horizontal(|ui| {
+                ui.label("Start:");
+                changed |= drag_vec3(ui, &mut cc.start_pos, 0.05);
+            });
+            ui.horizontal(|ui| {
+                ui.label("End:");
+                changed |= drag_vec3(ui, &mut cc.end_pos, 0.05);
+            });
+            changed |= ui.add(egui::Slider::new(&mut cc.radius, 0.01..=0.20).text("Radius")).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.segments, 4..=64).text("Segments")).changed();
+            if cc.kind == CableClothKind::LightString {
+                changed |= ui.add(egui::Slider::new(&mut cc.bulb_count, 1..=24).text("Bulbs")).changed();
+                changed |= ui.add(egui::Slider::new(&mut cc.bulb_emissive, 0.0..=2.0).text("Glow")).changed();
+            }
+        } else {
+            changed |= ui.add(egui::Slider::new(&mut cc.cloth_width, 0.3..=8.0).text("Width")).changed();
+            changed |= ui.add(egui::Slider::new(&mut cc.cloth_height, 0.3..=8.0).text("Height")).changed();
+        }
+        changed |= ui.add(egui::Slider::new(&mut cc.sag, 0.0..=4.0).text("Sag / Billow")).changed();
+        changed |= ui.add(egui::Slider::new(&mut cc.wind_sway, 0.0..=0.4).text("Wind Sway")).changed();
+        changed |= ui.add(egui::Slider::new(&mut cc.splat_res, 0.025..=0.20).text("Splat Res")).changed();
+        ui.horizontal(|ui| {
+            ui.label("Primary:");
+            changed |= ui.color_edit_button_srgb(&mut cc.primary_color).changed();
+            ui.label("Accent:");
+            changed |= ui.color_edit_button_srgb(&mut cc.accent_color).changed();
+        });
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("cable_cloth", &cc)),
+                coalesce_key: Some(format!("cable_cloth:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -9583,9 +10268,13 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 58);
+        assert_eq!(list.len(), 62);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 58, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 62, "all inspector type_ids must be unique");
+        assert!(ids.contains("vegetation"));
+        assert!(ids.contains("geo_form"));
+        assert!(ids.contains("arch_build"));
+        assert!(ids.contains("cable_cloth"));
         assert!(ids.contains("wind_field"));
         assert!(ids.contains("wind_motor"));
         assert!(ids.contains("wind_responder"));

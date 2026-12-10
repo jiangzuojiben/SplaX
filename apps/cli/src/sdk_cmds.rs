@@ -326,9 +326,11 @@ fn asset_ext_for_format(fmt: AssetFormat) -> &'static str {
         AssetFormat::Ply => "ply",
         AssetFormat::DotSplat => "splat",
         AssetFormat::InkRaw => "bin",
+        AssetFormat::SpxgV2 => "spxg2",
         AssetFormat::Glb => "glb",
         AssetFormat::Gltf => "gltf",
         AssetFormat::Obj => "obj",
+        AssetFormat::Stl => "stl",
         AssetFormat::Vox => "vox",
     }
 }

@@ -176,13 +176,32 @@ impl StudioState {
             WindowEvent::Focused(false) => self.host.input.clear_all(),
             WindowEvent::ModifiersChanged(m) => self.modifiers = m.state(),
             WindowEvent::DroppedFile(path) => {
-                if let Err(err) = self.host.load_file(&self.gpu.device, &self.gpu.queue, path) {
-                    self.host.status_message = err;
-                } else {
-                    self.editor.reset_scene_state();
-                    if let Some(ref mut ipc) = self.ipc {
-                        ipc.update_scene_name(&self.host.state.world.meta.name);
+                let ext = path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                if ext == "ron" || ext == "json" {
+                    if let Err(err) = self.host.load_file(&self.gpu.device, &self.gpu.queue, path) {
+                        self.host.status_message = err;
+                    } else {
+                        self.editor.reset_scene_state();
+                        if let Some(ref mut ipc) = self.ipc {
+                            ipc.update_scene_name(&self.host.state.world.meta.name);
+                        }
                     }
+                } else if matches!(
+                    ext.as_str(),
+                    "glb" | "gltf" | "obj" | "stl" | "vox" | "ply" | "spz" | "gsz" | "splat"
+                        | "bin" | "spxg2" | "fbx"
+                ) {
+                    // Open interactive Import Dialog instead of wiping the active scene!
+                    self.editor.open_import_dialog(path.clone());
+                } else {
+                    self.host.status_message = format!(
+                        "Dropped unsupported file '{}' (drop .ron/.json to open scene, or 3D/3DGS model to import)",
+                        path.display()
+                    );
                 }
             }
             WindowEvent::KeyboardInput {

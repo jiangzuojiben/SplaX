@@ -60,6 +60,10 @@ pub struct OutlinerUiState {
     pub place_category: Option<ActorCategory>,
     pub place_search: String,
     pub quick_add_search: String,
+    /// Multi-selection set (`Ctrl`/`Shift`-click) for batch CSG Boolean grouping & operations.
+    pub multi_selected: Vec<EntityId>,
+    /// Entity currently being dragged in the Outliner for drag-reparenting.
+    pub dragged_entity: Option<EntityId>,
 }
 
 impl Default for OutlinerUiState {
@@ -71,6 +75,8 @@ impl Default for OutlinerUiState {
             place_category: None,
             place_search: String::new(),
             quick_add_search: String::new(),
+            multi_selected: Vec::new(),
+            dragged_entity: None,
         }
     }
 }
@@ -81,6 +87,8 @@ pub struct OutlinerActions {
     pub save_prefab_entity: Option<EntityId>,
     pub focus_selected: bool,
     pub attach_script_uri: Option<(EntityId, String)>,
+    pub create_csg_group: Option<(Vec<EntityId>, engine_splat::sdf::CsgOp)>,
+    pub freeze_to_spxg2: Option<EntityId>,
 }
 
 /// Classify an entity for its primary Outliner icon, accent color, and short badge.
@@ -114,6 +122,14 @@ pub fn entity_visual_badge(ent: &EntitySummary) -> (IconKind, Color32, &'static 
         (IconKind::Input, theme::CAT_INPUT, "UI")
     } else if has("script") || has("ability_system") {
         (IconKind::Script, theme::CAT_SCRIPT, "LUAU")
+    } else if has("vegetation") {
+        (IconKind::Terrain, theme::CAT_TERRAIN, "VEG")
+    } else if has("geo_form") {
+        (IconKind::Cube, theme::CAT_TERRAIN, "GEO")
+    } else if has("arch_build") {
+        (IconKind::Cube, theme::CAT_MESH, "ARCH")
+    } else if has("cable_cloth") {
+        (IconKind::Spline, theme::CAT_VFX, "CABLE")
     } else if has("sdf") || has("splat_asset") || has("sprite_extrude") {
         (IconKind::Cube, theme::CAT_MESH, "MESH")
     } else {
@@ -130,7 +146,15 @@ fn matches_type_filter(ent: &EntitySummary, filter: OutlinerTypeFilter) -> bool 
         }
         OutlinerTypeFilter::Cameras => has("camera") || has("virtual_camera") || has("camera_brain"),
         OutlinerTypeFilter::Geometry => {
-            has("sdf") || has("splat_asset") || has("sprite_extrude") || has("terrain") || has("volume")
+            has("sdf")
+                || has("splat_asset")
+                || has("sprite_extrude")
+                || has("terrain")
+                || has("volume")
+                || has("vegetation")
+                || has("geo_form")
+                || has("arch_build")
+                || has("cable_cloth")
         }
         OutlinerTypeFilter::Physics => {
             has("mpm_body") || has("cloth") || has("destructible_voxel") || has("force_field") || has("environment_field")
@@ -194,6 +218,64 @@ pub fn draw_world_outliner(
             .on_hover_text("Quick Add Actor");
         });
     });
+
+    // Keep multi_selected pruned to live entities and synced with primary selected_entity
+    let live_ids: HashSet<EntityId> = host.active_world().entity_ids().iter().copied().collect();
+    state.multi_selected.retain(|id| live_ids.contains(id));
+    if let Some(sel) = *selected_entity {
+        if state.multi_selected.is_empty() && live_ids.contains(&sel) {
+            state.multi_selected.push(sel);
+        }
+    } else {
+        state.multi_selected.clear();
+    }
+
+    // Multi-Select Boolean CSG Group Toolbar (appears when 2+ entities are selected via Ctrl/Shift+Click)
+    if state.multi_selected.len() >= 2 && !is_playing {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("{} selected:", state.multi_selected.len()))
+                    .size(11.0)
+                    .strong()
+                    .color(theme::ACCENT_BLUE),
+            );
+            if ui
+                .small_button("⊕ CSG Union")
+                .on_hover_text("Group selected SDF entities into a 1-click CSG Union container")
+                .clicked()
+            {
+                actions.create_csg_group =
+                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Union));
+            }
+            if ui
+                .small_button("⊖ CSG Sub")
+                .on_hover_text("Group selected entities with second+ subtracting from first")
+                .clicked()
+            {
+                actions.create_csg_group =
+                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Subtract));
+            }
+            if ui
+                .small_button("⊗ CSG Intersect")
+                .on_hover_text("Group selected entities with CSG Intersection")
+                .clicked()
+            {
+                actions.create_csg_group =
+                    Some((state.multi_selected.clone(), engine_splat::sdf::CsgOp::Intersect));
+            }
+            if ui.small_button("×").on_hover_text("Clear multi-selection").clicked() {
+                state.multi_selected.clear();
+                if let Some(sel) = *selected_entity {
+                    state.multi_selected.push(sel);
+                }
+            }
+        });
+    }
+
+    // Clear stale drag if pointer released anywhere
+    if ui.input(|i| !i.pointer.any_down() && !i.pointer.any_released()) {
+        state.dragged_entity = None;
+    }
 
     // Subtle column header bar (like UE5 Outliner: Item Label | Type)
     let hdr_rect = ui.allocate_space(vec2(ui.available_width(), 18.0)).1;
@@ -333,12 +415,25 @@ fn draw_outliner_node(
     };
     let has_children = children_map.get(&id).map(|v| !v.is_empty()).unwrap_or(false);
     let is_collapsed = !filtering && collapsed_nodes.contains(&id);
-    let is_selected = *selected_entity == Some(id);
+    let is_primary_selected = *selected_entity == Some(id);
+    let is_multi_selected = state.multi_selected.contains(&id);
+    let is_selected = is_primary_selected || is_multi_selected;
     let (icon, accent, badge) = entity_visual_badge(ent);
 
     let row_h = 22.0;
     let avail_w = ui.available_width();
-    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click());
+    let (row_rect, row_resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click_and_drag());
+
+    // Begin Outliner entity drag for drag-reparenting
+    if !is_playing && row_resp.drag_started() {
+        state.dragged_entity = Some(id);
+    }
+    let entity_drop_hover = !is_playing
+        && state
+            .dragged_entity
+            .map(|src| src != id && !host.active_world().is_same_or_descendant(id, src))
+            .unwrap_or(false)
+        && row_resp.hovered();
 
     // Check if user is hovering a dragged `.luau` script over this entity
     let dragging_script = dragged_asset_uri
@@ -346,7 +441,7 @@ fn draw_outliner_node(
         .unwrap_or(false);
     let script_drop_hover = dragging_script && row_resp.hovered() && !is_playing;
 
-    let bg = if script_drop_hover {
+    let bg = if script_drop_hover || entity_drop_hover {
         Color32::from_rgb(76, 42, 128)
     } else if is_selected {
         theme::ACCENT_BLUE_DIM
@@ -366,6 +461,28 @@ fn draw_outliner_node(
             CornerRadius::ZERO,
             theme::ACCENT_BLUE,
         );
+    }
+    if entity_drop_hover {
+        ui.painter().rect_stroke(
+            row_rect,
+            CornerRadius::same(2),
+            Stroke::new(1.2, theme::ACCENT_BLUE),
+            egui::StrokeKind::Inside,
+        );
+        if ui.input(|i| i.pointer.any_released()) {
+            if let Some(src) = state.dragged_entity.take() {
+                commands_out.push((
+                    EngineCommand::PatchEntity {
+                        id: src,
+                        patch: EntityPatch {
+                            parent: Some(Some(id)),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+            }
+        }
     }
     if script_drop_hover {
         ui.painter().rect_stroke(
@@ -465,7 +582,21 @@ fn draw_outliner_node(
                 .sense(Sense::click()),
         );
         if label_resp.clicked() || row_resp.clicked() {
-            *selected_entity = Some(id);
+            let multi_mod = child_ui.input(|i| i.modifiers.ctrl || i.modifiers.command || i.modifiers.shift);
+            if multi_mod {
+                if let Some(pos) = state.multi_selected.iter().position(|&x| x == id) {
+                    if state.multi_selected.len() > 1 {
+                        state.multi_selected.remove(pos);
+                    }
+                } else {
+                    state.multi_selected.push(id);
+                }
+                *selected_entity = Some(id);
+            } else {
+                state.multi_selected.clear();
+                state.multi_selected.push(id);
+                *selected_entity = Some(id);
+            }
         }
         if label_resp.double_clicked() && !is_playing {
             state.renaming = Some((id, ent.name.clone()));
@@ -550,6 +681,27 @@ fn draw_outliner_node(
                     },
                     None,
                 ));
+                ui.close_menu();
+            }
+            if ent.parent.is_some() && ui.button("Unparent to Root").clicked() {
+                commands_out.push((
+                    EngineCommand::PatchEntity {
+                        id,
+                        patch: EntityPatch {
+                            parent: Some(None),
+                            ..Default::default()
+                        },
+                    },
+                    None,
+                ));
+                ui.close_menu();
+            }
+            if ui
+                .button("❄ Freeze to .spxg2 Asset")
+                .on_hover_text("Bake this procedural/CSG entity into a lightweight streaming .spxg2 asset")
+                .clicked()
+            {
+                actions.freeze_to_spxg2 = Some(id);
                 ui.close_menu();
             }
             if ui.button("Save as Prefab...").clicked() {

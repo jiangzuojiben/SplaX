@@ -33,7 +33,7 @@ use engine_command::command::{
 use engine_command::schema::try_dump_schema;
 use project_cmds::InitTemplate;
 use engine_destruct::DestructibleVoxelComp;
-use engine_ecs::components::{EntityId, GlobalTransform, SplatAssetRefComp, Transform};
+use engine_ecs::components::{EntityId, GlobalTransform, Transform};
 use engine_gameplay::{
     CharacterControllerComp, CharacterStepInput, NavGoal, step_character_controller,
 };
@@ -1714,6 +1714,40 @@ enum AssetAction {
         adaptive_detail: Option<f32>,
         #[arg(long)]
         no_double_sided: bool,
+        #[arg(long, default_value_t = 1.0)]
+        unit_scale: f32,
+        #[arg(long)]
+        normalize_extent: Option<f32>,
+        #[arg(long, default_value = "keep_origin")]
+        pivot_mode: String,
+        #[arg(long, default_value = "auto")]
+        up_axis: String,
+        #[arg(long)]
+        no_anisotropic: bool,
+    },
+    /// Batch-convert all supported 3D / 3DGS files in a directory into a target format (e.g. .spxg2 or .spz).
+    BatchConvert {
+        input_dir: PathBuf,
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "spxg2")]
+        format: String,
+        #[arg(long)]
+        recursive: bool,
+        #[arg(long)]
+        res: Option<f32>,
+        #[arg(long)]
+        max_splats: Option<u32>,
+        #[arg(long)]
+        no_stylize: bool,
+        #[arg(long, default_value_t = 1.0)]
+        unit_scale: f32,
+        #[arg(long)]
+        normalize_extent: Option<f32>,
+        #[arg(long, default_value = "keep_origin")]
+        pivot_mode: String,
+        #[arg(long, default_value = "auto")]
+        up_axis: String,
     },
     /// Import an external 3D / 3DGS asset into a scene (offline --scene/--out or live --attach auto).
     Import {
@@ -1757,6 +1791,16 @@ enum AssetAction {
         #[arg(long)]
         res: Option<f32>,
     },
+    /// Pack any 3DGS asset (.bin/.spz/.ply/.splat) into boundary-aware coarse-first `SPXG v2` LZ4 container.
+    PackSpxgV2 {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 2)]
+        max_levels: u8,
+        #[arg(long)]
+        bench_stream: bool,
+    },
     /// Run a Luau script's `on_ready` headlessly over a DynamicSplatComp stub and export `.spz`/`.splat`/`.ply` directly
     BakeScript {
         /// Path to a `.luau` script file or project script module name
@@ -1768,6 +1812,69 @@ enum AssetAction {
         /// DynamicSplat capacity allocated to the stub entity during baking
         #[arg(long, default_value_t = 65_536)]
         entity_capacity: u32,
+    },
+    /// Convert an RGB image + grayscale 8/16-bit depth map into an oriented 3D splat asset (.spxg2/.spz/.ply/.glb)
+    ImportDepth {
+        /// Path to the RGB color image (PNG/JPEG/WebP)
+        #[arg(long)]
+        rgb: PathBuf,
+        /// Path to the grayscale 8-bit or 16-bit depth image (PNG/JPEG/WebP)
+        #[arg(long)]
+        depth: PathBuf,
+        /// Output 3DGS / 3D file path
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 256)]
+        max_dim: u32,
+        #[arg(long, default_value_t = 0.25)]
+        near_depth: f32,
+        #[arg(long, default_value_t = 6.0)]
+        far_depth: f32,
+        #[arg(long, default_value_t = 55.0)]
+        fov_y_deg: f32,
+        #[arg(long)]
+        invert_depth: bool,
+    },
+    /// Import an Aseprite JSON + PNG sprite sheet into extruded 3D splat flipbook frames
+    ImportAseprite {
+        /// Path to the Aseprite `.json` metadata file (Array or Hash format)
+        #[arg(long)]
+        json: PathBuf,
+        /// Path to the Aseprite `.png` sprite sheet
+        #[arg(long)]
+        png: PathBuf,
+        /// Output directory where per-frame `.spxg2` (or `--format`) files + manifest are written
+        #[arg(long)]
+        out_dir: PathBuf,
+        #[arg(long, default_value = "spxg2")]
+        format: String,
+        #[arg(long, default_value_t = 0.05)]
+        pixel_size: f32,
+        #[arg(long, default_value_t = 0.14)]
+        depth: f32,
+    },
+    /// Reconstruct a watertight Surface Nets mesh (`.glb`/`.obj`/`.stl`) from any `.ron`/`.json`/3DGS/3D input with optional weld, bevel, and plane-slice+cap
+    ReconstructMesh {
+        input: PathBuf,
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 0.08)]
+        res: f32,
+        /// Weld duplicate vertices within epsilon (0 disables)
+        #[arg(long, default_value_t = 0.0)]
+        weld: f32,
+        /// Bevel hard edges steeper than this dihedral angle in degrees (0 disables)
+        #[arg(long, default_value_t = 0.0)]
+        bevel_deg: f32,
+        /// Bevel inset width in world units
+        #[arg(long, default_value_t = 0.015)]
+        bevel_width: f32,
+        /// Optional horizontal plane slice Y (keeps y <= slice_y)
+        #[arg(long, allow_hyphen_values = true)]
+        slice_y: Option<f32>,
+        /// Cap the cut cross-section when `--slice-y` is specified
+        #[arg(long, default_value_t = true, action = clap::ArgAction::Set)]
+        cap: bool,
     },
 }
 
@@ -4118,7 +4225,12 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             }
             AssetAction::Stats { .. }
             | AssetAction::Convert { .. }
-            | AssetAction::BakeScript { .. } => dispatch_offline(cli),
+            | AssetAction::BatchConvert { .. }
+            | AssetAction::PackSpxgV2 { .. }
+            | AssetAction::BakeScript { .. }
+            | AssetAction::ImportDepth { .. }
+            | AssetAction::ImportAseprite { .. }
+            | AssetAction::ReconstructMesh { .. } => dispatch_offline(cli),
         },
         Commands::Init { .. }
         | Commands::Doctor { .. }
@@ -4595,6 +4707,81 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         },
 
         Commands::Asset { action } => match action {
+            AssetAction::PackSpxgV2 {
+                input,
+                out,
+                max_levels,
+                bench_stream,
+            } => {
+                if !input.exists() {
+                    return Err(CliErr::not_found(format!(
+                        "Input asset not found: {}",
+                        input.display()
+                    )));
+                }
+                let t_load = std::time::Instant::now();
+                let opts = AssetImportOptions::default();
+                let (wb, _) = engine_assets::loader::load_asset_from_path_with_options(input, &opts)
+                    .map_err(CliErr::validation)?;
+                let load_input_ms = t_load.elapsed().as_secs_f32() * 1000.0;
+                let cfg = engine_splat::chunk_lod::ChunkLodConfig {
+                    max_levels: (*max_levels).min(4),
+                    ..Default::default()
+                };
+                let stats = engine_assets::spxg_v2::save_spxg_v2(out, &wb, cfg)
+                    .map_err(CliErr::internal)?;
+
+                let mut res = serde_json::json!({
+                    "input": input.display().to_string(),
+                    "out": out.display().to_string(),
+                    "load_input_ms": load_input_ms,
+                    "leaf_splats": stats.leaf_splat_count,
+                    "total_splats_all_lods": stats.total_splats_all_lods,
+                    "coarse_splats": stats.coarse_splat_count,
+                    "coarse_ratio_pct": (stats.coarse_splat_count as f64 / stats.leaf_splat_count.max(1) as f64) * 100.0,
+                    "total_chunks": stats.total_chunks,
+                    "coarse_chunks": stats.coarse_chunk_count,
+                    "pages": stats.page_count,
+                    "coarse_pages": stats.coarse_page_count,
+                    "max_lod": stats.max_lod,
+                    "file_bytes": stats.file_bytes,
+                    "coarse_payload_bytes": stats.coarse_payload_bytes,
+                    "build_lod_ms": stats.build_lod_ms,
+                    "compress_ms": stats.compress_ms,
+                });
+
+                if *bench_stream {
+                    let t_full = std::time::Instant::now();
+                    let raw_bytes = std::fs::read(out)
+                        .map_err(|e| CliErr::internal(format!("Failed to read SPXG v2: {e}")))?;
+                    let _full_wb = engine_assets::spxg_v2::decode_spxg_v2_full_leaf_world("bench", &raw_bytes)
+                        .map_err(CliErr::internal)?;
+                    let full_parallel_lz4_ms = t_full.elapsed().as_secs_f32() * 1000.0;
+
+                    let t_stream = std::time::Instant::now();
+                    let mut streamer = engine_assets::spxg_v2::SpxgV2Streamer::open_path(out, glam::Vec3::ZERO)
+                        .map_err(CliErr::internal)?;
+                    let ttff_ms = streamer.ttff_ms;
+                    let mut total_subdivided = 0usize;
+                    while !streamer.is_complete() {
+                        let batches = streamer.poll_ready_pages(32);
+                        for b in batches {
+                            total_subdivided += b.newly_subdivided_parents.len();
+                        }
+                        if !streamer.is_complete() {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                    }
+                    let full_stream_ms = t_stream.elapsed().as_secs_f32() * 1000.0;
+                    res["stream_bench"] = serde_json::json!({
+                        "ttff_ms": ttff_ms,
+                        "full_stream_ms": full_stream_ms,
+                        "full_parallel_lz4_ms": full_parallel_lz4_ms,
+                        "subdivided_parents": total_subdivided,
+                    });
+                }
+                Ok(res)
+            }
             AssetAction::BakeScript {
                 script,
                 out,
@@ -4676,6 +4863,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 max_tex_dim,
                 adaptive_detail,
                 no_double_sided,
+                unit_scale,
+                normalize_extent,
+                pivot_mode,
+                up_axis,
+                no_anisotropic,
             } => {
                 if !input.exists() {
                     return Err(CliErr::not_found(format!(
@@ -4714,6 +4906,19 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         imp_opts.adaptive_detail = det;
                     }
                     imp_opts.bake_double_sided = !*no_double_sided;
+                    imp_opts.unit_scale = *unit_scale;
+                    imp_opts.normalize_extent = *normalize_extent;
+                    imp_opts.pivot_mode = match pivot_mode.to_ascii_lowercase().as_str() {
+                        "center" => engine_assets::codecs::PivotMode::Center,
+                        "bottom_center" | "bottom" => engine_assets::codecs::PivotMode::BottomCenter,
+                        _ => engine_assets::codecs::PivotMode::KeepOrigin,
+                    };
+                    imp_opts.up_axis = match up_axis.to_ascii_lowercase().as_str() {
+                        "y_up" | "yup" => engine_assets::codecs::UpAxis::YUp,
+                        "z_up" | "zup" => engine_assets::codecs::UpAxis::ZUp,
+                        _ => engine_assets::codecs::UpAxis::Auto,
+                    };
+                    imp_opts.anisotropic_fit = !*no_anisotropic;
                     let (wb, _) =
                         import_splats_from_path(input, &imp_opts).map_err(CliErr::validation)?;
                     wb
@@ -4732,6 +4937,314 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 let stats = export_world_buffer_to_path(out, &wb, &exp_opts)
                     .map_err(CliErr::internal)?;
                 Ok(serde_json::to_value(stats).unwrap())
+            }
+            AssetAction::BatchConvert {
+                input_dir,
+                out_dir,
+                format,
+                recursive,
+                res,
+                max_splats,
+                no_stylize,
+                unit_scale,
+                normalize_extent,
+                pivot_mode,
+                up_axis,
+            } => {
+                if !input_dir.is_dir() {
+                    return Err(CliErr::not_found(format!(
+                        "Input directory not found: {}",
+                        input_dir.display()
+                    )));
+                }
+                let out_fmt = AssetFormat::from_str_name(format).ok_or_else(|| {
+                    CliErr::validation(format!(
+                        "Unsupported --format '{format}' (expected spxg2, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox, bin)"
+                    ))
+                })?;
+                std::fs::create_dir_all(out_dir)
+                    .map_err(|e| CliErr::internal(format!("Create out_dir failed: {e}")))?;
+
+                let mut files: Vec<PathBuf> = Vec::new();
+                fn collect_dir(dir: &Path, recursive: bool, out: &mut Vec<PathBuf>) {
+                    let Ok(rd) = std::fs::read_dir(dir) else { return };
+                    for entry in rd.flatten() {
+                        let p = entry.path();
+                        if p.is_dir() {
+                            if recursive {
+                                collect_dir(&p, true, out);
+                            }
+                        } else if AssetFormat::from_path(&p).is_some()
+                            || p.extension()
+                                .and_then(|s| s.to_str())
+                                .map(|e| e.eq_ignore_ascii_case("fbx"))
+                                .unwrap_or(false)
+                        {
+                            out.push(p);
+                        }
+                    }
+                }
+                collect_dir(input_dir, *recursive, &mut files);
+                files.sort();
+
+                let mut imp_opts = AssetImportOptions::default();
+                imp_opts.res = *res;
+                if let Some(cap) = *max_splats {
+                    imp_opts.max_splats = cap;
+                }
+                imp_opts.stylize_pixel = !*no_stylize;
+                imp_opts.unit_scale = *unit_scale;
+                imp_opts.normalize_extent = *normalize_extent;
+                imp_opts.pivot_mode = match pivot_mode.to_ascii_lowercase().as_str() {
+                    "center" => engine_assets::codecs::PivotMode::Center,
+                    "bottom_center" | "bottom" => engine_assets::codecs::PivotMode::BottomCenter,
+                    _ => engine_assets::codecs::PivotMode::KeepOrigin,
+                };
+                imp_opts.up_axis = match up_axis.to_ascii_lowercase().as_str() {
+                    "y_up" | "yup" => engine_assets::codecs::UpAxis::YUp,
+                    "z_up" | "zup" => engine_assets::codecs::UpAxis::ZUp,
+                    _ => engine_assets::codecs::UpAxis::Auto,
+                };
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    ..AssetExportOptions::default()
+                };
+
+                let mut converted = Vec::new();
+                let mut failed = Vec::new();
+                for src in &files {
+                    let rel = src.strip_prefix(input_dir).unwrap_or(src);
+                    let mut dst = out_dir.join(rel);
+                    dst.set_extension(out_fmt.extension());
+                    match import_splats_from_path(src, &imp_opts)
+                        .and_then(|(wb, _)| export_world_buffer_to_path(&dst, &wb, &exp_opts))
+                    {
+                        Ok(stats) => converted.push(serde_json::json!({
+                            "input": src.display().to_string(),
+                            "output": dst.display().to_string(),
+                            "splat_count": stats.splat_count,
+                            "file_bytes": stats.file_bytes,
+                        })),
+                        Err(e) => failed.push(serde_json::json!({
+                            "input": src.display().to_string(),
+                            "error": e,
+                        })),
+                    }
+                }
+                Ok(serde_json::json!({
+                    "input_dir": input_dir.display().to_string(),
+                    "out_dir": out_dir.display().to_string(),
+                    "format": out_fmt.extension(),
+                    "total_found": files.len(),
+                    "converted_count": converted.len(),
+                    "failed_count": failed.len(),
+                    "converted": converted,
+                    "failed": failed,
+                }))
+            }
+            AssetAction::ImportDepth {
+                rgb,
+                depth,
+                out,
+                max_dim,
+                near_depth,
+                far_depth,
+                fov_y_deg,
+                invert_depth,
+            } => {
+                let rgb_bytes = std::fs::read(rgb)
+                    .map_err(|e| CliErr::internal(format!("Failed to read RGB '{}': {e}", rgb.display())))?;
+                let depth_bytes = std::fs::read(depth)
+                    .map_err(|e| CliErr::internal(format!("Failed to read depth '{}': {e}", depth.display())))?;
+                let stride = if *max_dim > 0 {
+                    image::image_dimensions(rgb)
+                        .map(|(w, h)| (w.max(h) / (*max_dim).max(16)).max(1))
+                        .unwrap_or(2)
+                } else {
+                    2
+                };
+                let opts = engine_assets::depth_to_splat::DepthImportOptions {
+                    fov_y_deg: *fov_y_deg,
+                    near: *near_depth,
+                    far: *far_depth,
+                    invert_depth: *invert_depth,
+                    stride,
+                    ..Default::default()
+                };
+                let name = rgb
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("depth_rgbd");
+                let wb = engine_assets::depth_to_splat::decode_depth_rgbd_to_splats(
+                    name,
+                    &rgb_bytes,
+                    &depth_bytes,
+                    &opts,
+                )
+                .map_err(CliErr::validation)?;
+                let out_fmt = resolve_cli_export_format(None, out)?;
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    ..AssetExportOptions::default()
+                };
+                let stats = export_world_buffer_to_path(out, &wb, &exp_opts)
+                    .map_err(CliErr::validation)?;
+                Ok(serde_json::json!({
+                    "rgb": rgb.display().to_string(),
+                    "depth": depth.display().to_string(),
+                    "out": out.display().to_string(),
+                    "stride": stride,
+                    "splat_count": stats.splat_count,
+                    "file_bytes": stats.file_bytes,
+                }))
+            }
+            AssetAction::ImportAseprite {
+                json,
+                png,
+                out_dir,
+                format,
+                pixel_size,
+                depth,
+            } => {
+                let json_bytes = std::fs::read(json)
+                    .map_err(|e| CliErr::internal(format!("Failed to read Aseprite JSON '{}': {e}", json.display())))?;
+                let png_bytes = std::fs::read(png)
+                    .map_err(|e| CliErr::internal(format!("Failed to read Aseprite PNG '{}': {e}", png.display())))?;
+                let name = png
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("aseprite_flipbook");
+                let depth_layers = ((*depth / (*pixel_size).max(0.01)).round() as u8).clamp(1, 16);
+                let profile = engine_splat::sprite_extrude::SpriteExtrudeProfile::Beveled {
+                    depth_layers,
+                    bevel_layers: (depth_layers / 4).min(2),
+                };
+                let flipbook = engine_assets::aseprite_codec::decode_aseprite_flipbook(
+                    name,
+                    &json_bytes,
+                    &png_bytes,
+                    *pixel_size,
+                    profile,
+                )
+                .map_err(CliErr::validation)?;
+                let out_fmt = AssetFormat::from_str_name(format)
+                    .ok_or_else(|| CliErr::validation(format!("Unknown --format '{format}'")))?;
+                std::fs::create_dir_all(out_dir)
+                    .map_err(|e| CliErr::internal(format!("Failed to create '{}': {e}", out_dir.display())))?;
+                let exp_opts = AssetExportOptions {
+                    format: out_fmt,
+                    ..AssetExportOptions::default()
+                };
+                let mut frame_entries = Vec::with_capacity(flipbook.frames.len());
+                for (idx, wb) in flipbook.frames.iter().enumerate() {
+                    let meta = flipbook.frame_meta.get(idx);
+                    let frame_path = out_dir.join(format!("{name}_frame_{idx:03}.{}", out_fmt.extension()));
+                    let stats = export_world_buffer_to_path(&frame_path, wb, &exp_opts)
+                        .map_err(CliErr::validation)?;
+                    frame_entries.push(serde_json::json!({
+                        "index": idx,
+                        "name": meta.map(|m| m.name.as_str()).unwrap_or(""),
+                        "duration_ms": meta.map(|m| m.duration_ms).unwrap_or(100),
+                        "file": frame_path.display().to_string(),
+                        "splat_count": stats.splat_count,
+                        "file_bytes": stats.file_bytes,
+                    }));
+                }
+                Ok(serde_json::json!({
+                    "name": flipbook.name,
+                    "out_dir": out_dir.display().to_string(),
+                    "frame_count": frame_entries.len(),
+                    "tags": flipbook.tags,
+                    "frames": frame_entries,
+                }))
+            }
+            AssetAction::ReconstructMesh {
+                input,
+                out,
+                res,
+                weld,
+                bevel_deg,
+                bevel_width,
+                slice_y,
+                cap,
+            } => {
+                let ext = input
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut mesh = if ext == "ron" || ext == "json" {
+                    let mut state = load_offline_state(Some(input), None)?;
+                    let wb = collect_world_export_splats(
+                        &state.world,
+                        &mut state.assets,
+                        None,
+                        Some(*res),
+                    );
+                    engine_assets::mesh_ops::extract_surface_nets_from_splats(
+                        &wb.splats,
+                        engine_assets::mesh_ops::SurfaceNetsConfig {
+                            resolution: *res,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(CliErr::validation)?
+                } else {
+                    let imp_opts = AssetImportOptions {
+                        res: Some(*res),
+                        ..AssetImportOptions::default()
+                    };
+                    let (wb, _) = import_splats_from_path(input, &imp_opts)
+                        .map_err(CliErr::validation)?;
+                    engine_assets::mesh_ops::extract_surface_nets_from_splats(
+                        &wb.splats,
+                        engine_assets::mesh_ops::SurfaceNetsConfig {
+                            resolution: *res,
+                            ..Default::default()
+                        },
+                    )
+                    .map_err(CliErr::validation)?
+                };
+                if *weld > 0.0 {
+                    mesh = engine_assets::mesh_ops::weld_vertices(&mesh, *weld);
+                }
+                if *bevel_deg > 0.0 {
+                    mesh = engine_assets::mesh_ops::bevel_hard_edges(&mesh, *bevel_deg, *bevel_width);
+                }
+                if let Some(sy) = *slice_y {
+                    mesh = engine_assets::mesh_ops::plane_slice_and_cap(
+                        &mesh,
+                        glam::Vec3::new(0.0, sy, 0.0),
+                        glam::Vec3::NEG_Y,
+                        *cap,
+                    );
+                }
+                let report = engine_assets::mesh_ops::check_topology_health(&mesh);
+                if let Some(parent) = out.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                let out_ext = out
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("glb")
+                    .to_ascii_lowercase();
+                let bytes = match out_ext.as_str() {
+                    "obj" => engine_assets::codecs::obj_codec::encode_mesh_buffers_to_obj(&mesh),
+                    "stl" => engine_assets::codecs::stl_codec::encode_mesh_buffers_to_stl(&mesh),
+                    _ => engine_assets::codecs::gltf_codec::encode_mesh_buffers_to_glb(&mesh)
+                        .map_err(CliErr::validation)?,
+                };
+                std::fs::write(out, &bytes)
+                    .map_err(|e| CliErr::internal(format!("Failed to write '{}': {e}", out.display())))?;
+                Ok(serde_json::json!({
+                    "input": input.display().to_string(),
+                    "out": out.display().to_string(),
+                    "format": out_ext,
+                    "file_bytes": bytes.len(),
+                    "topology": report,
+                }))
             }
             AssetAction::Import {
                 input,
@@ -4811,51 +5324,77 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .assets
                         .load_file_with_options(input, &imp_opts)
                         .map_err(CliErr::validation)?;
-                    let (cnt, uri) = state
+                    let (cnt, uri, skel_opt, anims_clone, has_skin) = state
                         .assets
                         .get(aid)
-                        .map(|a| (a.splats.len(), a.source_uri.clone()))
-                        .unwrap_or((0, Some(input.to_string_lossy().replace('\\', "/"))));
+                        .map(|a| {
+                            (
+                                a.splats.len(),
+                                a.source_uri.clone(),
+                                a.skeleton.clone(),
+                                a.animations.clone(),
+                                !a.skin_weights.is_empty(),
+                            )
+                        })
+                        .unwrap_or((
+                            0,
+                            Some(input.to_string_lossy().replace('\\', "/")),
+                            None,
+                            Vec::new(),
+                            false,
+                        ));
                     let is_stylized_mesh = matches!(
                         fmt,
-                        AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Obj | AssetFormat::Vox
+                        AssetFormat::Glb
+                            | AssetFormat::Gltf
+                            | AssetFormat::Obj
+                            | AssetFormat::Stl
+                            | AssetFormat::Vox
                     ) && imp_opts.stylize_pixel;
-                    (
-                        EntityBlueprint {
-                            name: entity_name.clone(),
-                            active: true,
-                            tags: vec!["imported".to_string(), "splat_asset".to_string()],
-                            transform: tr,
-                            ..Default::default()
-                        }
-                        .with_comp(
-                            "splat_asset",
-                            &SplatAssetRefComp {
-                                asset: aid,
-                                source_uri: uri,
-                                import_res: imp_opts.res,
-                                max_splats: Some(imp_opts.max_splats),
-                                stylize_pixel: imp_opts.stylize_pixel,
-                            },
-                        )
-                        .with_comp(
-                            "material",
-                            &PixelMaterialComp {
-                                color: [255, 255, 255],
-                                ramp_id: 0,
-                                footprint: if is_stylized_mesh {
-                                    engine_core::render_settings::FootprintShape::HardDisc
-                                } else {
-                                    engine_core::render_settings::FootprintShape::SoftGaussian
-                                },
-                                opacity: 1.0,
-                                outline_group_id: 1,
-                                tint_override: false,
-                                ..Default::default()
-                            },
+                    let mut bp = EntityBlueprint {
+                        name: entity_name.clone(),
+                        active: true,
+                        tags: vec!["imported".to_string(), "splat_asset".to_string()],
+                        transform: tr,
+                        ..Default::default()
+                    }
+                    .with_comp(
+                        "splat_asset",
+                        &engine_scene::scene_doc::splat_asset_ref_from_import_options(
+                            aid,
+                            uri,
+                            &imp_opts,
                         ),
-                        cnt,
                     )
+                    .with_comp(
+                        "material",
+                        &PixelMaterialComp {
+                            color: [255, 255, 255],
+                            ramp_id: 0,
+                            footprint: if is_stylized_mesh {
+                                engine_core::render_settings::FootprintShape::HardDisc
+                            } else {
+                                engine_core::render_settings::FootprintShape::SoftGaussian
+                            },
+                            opacity: 1.0,
+                            outline_group_id: 1,
+                            tint_override: false,
+                            ..Default::default()
+                        },
+                    );
+                    if let Some(skel) = skel_opt {
+                        let (skel_comp, player_opt) =
+                            engine_scene::scene_doc::imported_skeleton_to_components(
+                                &skel,
+                                &anims_clone,
+                                has_skin,
+                            );
+                        bp = bp.with_comp("skeleton", &skel_comp);
+                        if let Some(player) = player_opt {
+                            bp = bp.with_comp("anim_player", &player);
+                        }
+                    }
+                    (bp, cnt)
                 };
                 let (receipt, _) = bus
                     .execute(
@@ -12902,8 +13441,11 @@ fn parse_cli_gltf_mode(s: &str) -> Result<GltfExportMode, CliErr> {
         "gaussian-spz" | "gaussian_splat_spz" | "spz" | "khr_spz" => {
             Ok(GltfExportMode::GaussianSplatSpz)
         }
+        "surface-nets" | "surface_nets" | "surfacenets" | "watertight" => {
+            Ok(GltfExportMode::SurfaceNetsMesh)
+        }
         other => Err(CliErr::validation(format!(
-            "Invalid --gltf-mode '{other}' (expected: mesh, gaussian, or gaussian-spz)"
+            "Invalid --gltf-mode '{other}' (expected: mesh, surface-nets, gaussian, or gaussian-spz)"
         ))),
     }
 }

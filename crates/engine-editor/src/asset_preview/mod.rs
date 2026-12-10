@@ -590,7 +590,7 @@ pub fn decode_payload_for_path(vfs: &dyn Vfs, rel_path: &str, size_bytes: u64) -
 
     match kind {
         AssetKind::Image => decode_image_payload(&bytes, rel_path),
-        AssetKind::Mesh3D => decode_mesh3d_payload(&bytes, rel_path),
+        AssetKind::Mesh3D => decode_mesh3d_payload(vfs, &bytes, rel_path),
         AssetKind::Prefab => decode_prefab_payload(&bytes, rel_path),
         AssetKind::Scene => decode_scene_payload(&bytes, rel_path),
         AssetKind::Script => match String::from_utf8(bytes) {
@@ -677,7 +677,7 @@ fn decode_image_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
     }
 }
 
-fn decode_mesh3d_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
+fn decode_mesh3d_payload(vfs: &dyn Vfs, bytes: &[u8], rel_path: &str) -> PreviewPayload {
     let lower = rel_path.to_ascii_lowercase();
     if lower.ends_with(".cvol") {
         return match TurntableModel::from_cvol_bytes(bytes) {
@@ -689,7 +689,12 @@ fn decode_mesh3d_payload(bytes: &[u8], rel_path: &str) -> PreviewPayload {
         return PreviewPayload::Error(format!("Unsupported 3D asset extension: {rel_path}"));
     };
     let name = rel_path.rsplit('/').next().unwrap_or(rel_path);
-    match import_splats_from_bytes(name, bytes, fmt, &AssetImportOptions::default()) {
+    let mut opts = AssetImportOptions::default();
+    let uri = format!("res://{rel_path}");
+    opts.base_dir = vfs
+        .resolve_native_path(&uri)
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()));
+    match import_splats_from_bytes(name, bytes, fmt, &opts) {
         Ok((wb, resolved_fmt)) => {
             let model = TurntableModel::from_world_buffer(&wb, resolved_fmt.label());
             PreviewPayload::Mesh3D(Mesh3DPreviewData::new(model))
@@ -1027,7 +1032,7 @@ fn decode_grid_thumb(
             GridThumb::None
         }
         AssetKind::Mesh3D => {
-            if let PreviewPayload::Mesh3D(m) = decode_mesh3d_payload(&bytes, rel_path) {
+            if let PreviewPayload::Mesh3D(m) = decode_mesh3d_payload(vfs, &bytes, rel_path) {
                 let color_img =
                     rasterize_turntable(&m.model, &TurntableCamera::thumbnail_default(), 88, 88);
                 let handle = ctx.load_texture(

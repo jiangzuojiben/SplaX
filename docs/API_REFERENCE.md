@@ -1,6 +1,6 @@
-# SplaX Engine v0.3.0 接口参考文档 (API Reference)
+# SplaX Engine v0.5.0 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.3.0`  
+> **适用版本**：SplaX Engine `v0.5.0`（涵盖 `v0.4.0` 与 `v0.5.0` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -11,7 +11,7 @@
 1. [概览与接口分层](#1-概览与接口分层)
 2. [Luau 脚本 SDK (`ctx.*`)](#2-luau-脚本-sdk-ctx)
 3. [声明式 RenderGraph (`.rgraph.ron`) 与渲染设置接口](#3-声明式-rendergraph-rgraphron-与渲染设置接口)
-4. [ECS 场景 Schema v1 与 56 个注册组件](#4-ecs-场景-schema-v1-与-56-个注册组件)
+4. [ECS 场景 Schema v1 与 57 个注册组件](#4-ecs-场景-schema-v1-与-57-个注册组件)
 5. [JSON-RPC 2.0 / OpenRPC 1.3.2 实时控制接口](#5-json-rpc-20--openrpc-132-实时控制接口)
 6. [类型化命令与查询总线 (`engine-command`)](#6-类型化命令与查询总线-engine-command)
 7. [`splax` CLI 与 `cargo xtask` 命令接口](#7-splax-cli-与-cargo-xtask-命令接口)
@@ -21,17 +21,23 @@
 
 ## 1. 概览与接口分层
 
-SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)** 与 **风格化渲染管线** 构建的双模引擎（Studio 编辑器 + Player 运行时 + Headless CLI），对外暴露七大核心接口面：
+SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D Radiance Cascades 全局光照** 与 **正交风格化渲染管线** 构建的双模引擎（Studio 编辑器 + Player 运行时 + Headless CLI），对外暴露七大核心接口面：
 
 | 接口层 | 目标使用者 | 载体 / 协议 | 权威源码位置 |
 | --- | --- | --- | --- |
 | **Luau 脚本 SDK** | 游戏逻辑、UI、粒子/着色控制、编辑器扩展 | 沙箱 Luau VM (`ctx.*` / 32 个命名空间) | [`scripts/types/splax.d.luau`](../scripts/types/splax.d.luau) |
-| **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、光影切换 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-core/src/render_ext.rs`](../crates/engine-core/src/render_ext.rs) |
-| **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) |
-| **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、自动化测试、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
+| **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、物理光照与 GI 调优 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-core/src/render_settings.rs`](../crates/engine-core/src/render_settings.rs) · [`render_ext.rs`](../crates/engine-core/src/render_ext.rs) |
+| **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`, 57 组件) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) · [`engine-scene/src/plugins.rs`](../crates/engine-scene/src/plugins.rs) |
+| **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、自动化测试、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token (87 方法) | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
 | **命令与查询总线** | Studio UI、CLI、Replay 共享语义层 | `EngineCommand` / `EngineQuery` (Serde JSON) | [`crates/engine-command/src/command.rs`](../crates/engine-command/src/command.rs) |
 | **双模 CLI & 构建编排** | CI/CD、离线资产烘焙、发布打包 | `splax` (47 个子命令) + `cargo xtask` (4 个子命令) | [`apps/cli/src/main.rs`](../apps/cli/src/main.rs) |
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
+
+> [!NOTE]
+> **v0.4.0 → v0.5.0 主要接口演进速览**：
+> - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
+> - **GPU-Driven 3DGS 与超分/景深**：新增 `NormalFilterMode::ScreenBilateral`（默认）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
+> - **多材质与资产容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）与 `DynamicSplatPoint.mat_slot`；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1** 二进制容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
 
 ---
 
@@ -120,6 +126,7 @@ export type DynamicSplatPoint = {
     footprint: number?,         -- v0.3.0 新增：FootprintShape ID (0..7)
     outline_group_id: number?,  -- v0.3.0 新增：描边分组 ID
     ramp_id: number?,           -- v0.3.0 新增：色阶 ID
+    mat_slot: number?,          -- v0.4.0 新增：逐 Splat 材质槽索引 (0..=2047，配合 MaterialPaletteComp)
 }
 
 export type WindSample = {
@@ -460,42 +467,86 @@ export type WindSample = {
   - `painterly_impasto` (`1`, alias `painterly`)：3DGS 原生厚涂油画管线（Structure Tensor 流向 + 笔刷 + 浮雕光照 + 纸纹/墨线/画框）
   - `glyph_ascii` (`2`, alias `glyph` / `ascii`, v0.3.0 新增)：3DGS 原生屏幕空间字符网格渲染（读取 `scene_hdr` + G-Buffer 深度/法线 + 可选自定义图集）
 - **`GlyphAsciiSettings`** (`GlyphCharsetMode` & `GlyphColorMode`)：
-  - `cell_size_px` (`4..=24`, 默认 `8`), `charset_mode`: `ascii_density` | `block_shade` | `botanical_glyph` | `custom_atlas`, `color_mode`: `quantized_splat_color` | `monochrome_tinted` | `terminal_duotone`, `fg_tint`, `bg_color`, `fg_boost`, `bg_mix`, `depth_edge_weight`, `jitter_stability`, `custom_atlas_slot`, `atlas_cols`, `atlas_rows`
+  - `cell_size_px` (`4..=24`, 默认 `8`), `charset_mode`: `ascii_density` | `block_shade` | `botanical_glyph` | `custom_atlas`, `color_mode`: `quantized_splat_color` | `monochrome_tinted` | `terminal_duotone`, `fg_tint` *(sRGB `[0..1]^3`)*, `bg_color` *(sRGB `[0..1]^3`, 默认 `[0.03, 0.03, 0.035]`)*, `fg_boost` (`1.25`), `bg_mix` (`0.55`), `depth_edge_weight`, `jitter_stability`, `custom_atlas_slot`, `atlas_cols`, `atlas_rows`
 - **`PainterlySettings`**（含 Painterly 2.0 能力）：
   - 笔刷几何 (`brush_size`, `brush_length`, `brush_thinness`, `brush_roundness`, `brush_bend`, `brush_softness`)、刷毛与颜料 (`bristle_density`, `grain_strength`, `streak_length`, `edge_paint_load`, `paint_opacity`, `hue_variation`, `value_variation`, `saturation_boost`)、流向与景深自适应 (`flow_align_strength`, `depth_adaptive_enabled`, `depth_influence`, `detail_influence`, `min_size_mult`, `max_size_mult`)、浮雕光照与纸纹 (`relief_strength`, `impasto_specular`, `paper_strength`, `paper_scale`, `light_offset_xy`, `light_height`, `relief_light_mode`: `scene_sun` | `point2_d`, `relief_point_uv`)、手绘墨线与画廊纸边 (`ink_outline_*`, `frame_*`)、**Painterly 2.0**：`history_enabled`、`history_retention`、`motion_repaint_threshold`、`camera_reproject`、`mixbox_blend`（Kubelka-Munk 颜料混合）、`brush_zones: [PainterlyBrushZone; 4]`（4 分区 HSV 笔刷乘数）
 - **逐材质像素规则 (`PixelMaterialComp`)**：
   - `MaterialDitherRule`: `scene_default` (0) | `none` (1) | `bayer2x2` (2) | `bayer4x4` (3) | `blue_noise` (4)
   - `LitEdgeMode`: `off` (0) | `lit_side_warm` (1) | `all_warm` (2)
+- **调色板与边缘抗锯齿 (`engine-core::palette` & `EdgeSupersampleMode`)** *(v0.5.0 升级)*：
+  - 单调色板容量扩展至 **`MAX_PALETTE_COLORS = 254`**（`PALETTE_UNIFORM_SLOTS = 256` 对齐），内置 `32³` Oklab Shortlist LUT (`PALETTE_SHORTLIST_DIM = 32`) 实现 O(1) 精确最近双色查找与 64×64 蓝噪声抖动。
+  - **`EdgeSupersampleMode`** (`RenderSettings.edge_supersample`)：`off` | `auto` *(默认：`pixel_scale > 1` 时自动解析为离散多数投票，`pixel_scale == 1` 时解析为 4× 覆盖率 AA)* | `edge_vote2x2` | `edge_coverage2x2` — 仅对可见轮廓/ID/深度边缘执行 2×2 超采样。
 - **基础枚举**：
   - `FootprintShape` (8 种)：`SoftGaussian` (0), `HardDisc` (1), `Square` (2), `Diamond` (3), `Chip` (4), `Cross` (5), `Star` (6), `Wedge` (7)
   - `DitherMode` (6 种)：`none` (0), `bayer4x4` (1), `bayer8x8` (2), `checker` (3), `diagonal` (4), `blue_noise` (5)
+  - `NormalFilterMode` (2 种, v0.5.0 新增)：`screen_bilateral` *(默认：O(W×H) 5×5 屏幕空间联合双边法线滤波，感知同实例/深度/折痕)* | `object_ewa` *(旧版 O(N) 对象空间 EWA 累加)*
   - `VideoSourceKind` (4 种)：`image_sequence`, `animated_image` (GIF/APNG), `ffmpeg_file`, `web_video_element`
   - `TexturedSurfaceMeshKind` (3 种)：`quad`, `plane_grid`, `box_cube`
-  - `LightingAtmospherePreset` (`.light.ron`/`.json`)：涵盖 `sun_azimuth_deg`, `sun_elevation_deg`, `sun_color_srgb`, `relight_strength`, `ambient_strength`, `background_srgb`, `pipeline_mode`, `lighting`, `color`, `post`, `volumetric_fog`, `glyph_ascii`
-  - `DebugView`：**42 个调试视图 (`0..=41`)**，覆盖 Final / RawSplats / Direct (Diffuse/Specular/ShadowCascades/LightComplexity) / Indirect (SkyIbl/SurfelVct/Ssgi/Ssr/Ao/BentNormals) / Lookdev (Clay/LightingOnly/DetailLighting) / GBuffer (BaseColor/Roughness/Metallic/MaterialAo/Emissive/ShadingModel/PbrValidator) / PostFX & Safety (PreTonemapHdr/Bloom/FalseColorExposure/NanInfDetector) 及 Volume/MPM 视图
+  - `LightingAtmospherePreset` (`.light.ron`/`.json`)：涵盖 `sun_azimuth_deg`, `sun_elevation_deg`, `sun_color_srgb`, `sun_intensity` *(v0.5.0 新增)*, `relight_strength`, `ambient_strength`, `background_srgb`, `pipeline_mode`, `lighting`, `color`, `post`, `volumetric_fog`, `glyph_ascii`
+  - `DebugView`：**42 个调试视图**，覆盖 Final / RawSplats / Direct (Diffuse/Specular/ShadowCascades/LightComplexity) / Indirect (SkyIbl/SurfelVct/**`WorldRc = 42`** [替代旧版 `Ssgi`，兼容 RON/CLI 别名 `world_rc`/`world_3d_rc`/`wrc`/`rc`/`ssrc`/`ssgi`]/Ssr/Ao/BentNormals) / Lookdev (Clay/LightingOnly/DetailLighting) / GBuffer (BaseColor/Roughness/Metallic/MaterialAo/Emissive/ShadingModel/PbrValidator) / PostFX & Safety (PreTonemapHdr/Bloom/FalseColorExposure/NanInfDetector) 及 Volume/MPM 视图。
+  - `RenderShowFlags`：实时开关位掩码，v0.5.0 以 `world_rc` (`BIT_WORLD_RC = 1 << 10`，兼容别名 `ssrc`) 替代旧版 `ssgi`（bit `1 << 4` 保留）。
+
+### 3.6 物理光照、World-Space 3D RC 全局光照与体积设置 *(v0.4.0–v0.5.0 升级)*
+
+- **`GiTier` (3 档)**：
+  - `sky_sh_only` (`0`)：仅 Sky SH + IBL 环境光
+  - `surfel_vct` (`1`)：Sky SH/IBL + 各向异性 Surfel Clipmap VCT 多反弹漫反射 GI
+  - `world_rc_vct_ssr` (`2`, 默认；兼容别名 `full_vct_ssgi_ssr` / `radiance_cascades`)：完整管线 — Sky SH/IBL + **4 级 Surfel Clipmap（含缓存全场景包围盒的远景 GI 与多速率低频静态冻结调度）** + **World-Space 3D Radiance Cascades（含时分片 Far World RC `16³×8²` Geomerics L1 SH）** + Hi-Z SSR
+- **`ShadowFilterMode` (4 种)**：
+  - `crisp_pixel_snapped` (`0`) · `bayer_dithered` (`1`) · `smooth_pcf` (`2`, 默认：确定性 16-tap Soft Vogel Disk PCF + Voxel Cone 软阴影，零蓝噪声颗粒) · `pcss` (`3`, v0.4.0 新增：Blocker Search + 接触硬化可变半影)
+  - 阴影管线在 v0.5.0 默认支持 **静/动态阴影图分离缓存** 与 GPU 级 Cluster/Shadow 剔除。
+- **`LightingSettings` 核心字段**：
+  - **阴影与 PCSS**：`shadows_enabled`, `shadow_filter`, `shadow_resolution` (默认 `1024`), `shadow_alpha_cutoff` (`0.35`), `shadow_bias` (`0.0025`), `shadow_normal_bias` (`0.045`), `voxel_soft_shadow_strength` (`0.45`), `shadow_tint` (`[1, 1, 1]`), `pcss_light_size` (`0.04`), `pcss_min_penumbra_texels` (`1.0`), `pcss_max_penumbra_texels` (`12.0`)
+  - **方向光 Cookie 投射** *(v0.4.0 新增)*：`dir_cookie_uri`, `dir_cookie_scale` (`[0.08, 0.08]`), `dir_cookie_scroll` (`[0.0, 0.0]`), `dir_cookie_rotation_deg` (`0.0`), `dir_cookie_strength` (`1.0`)
+  - **确定性 Voxel Cone AO (VCAO)** *(v0.5.0 替代 Contact Shadow & Bitmask GTAO)*：`ao_enabled`, `ao_radius` (`1.25` m), `ao_intensity` (`0.75`), `ao_min_floor` (`0.28`)
+  - **GI 与反射**：`gi_tier`, `surfel_gi_intensity` (`1.0`), `ssr_intensity` (`0.75`), `ssr_max_roughness` (`0.45`), `gi_bounce_saturation` (`1.15`), `gi_diffuse_color_boost` (`1.25`), `sky_intensity` (`1.0`)
+- **`VolumetricFogSettings` & `VolumeSettings`**：
+  - `VolumetricFogSettings` 新增 `start_distance`（前景无雾起始距离，米，默认 `0.0`）与 `start_fade_distance`（平滑淡入带宽，米，默认 `0.0`），配合 MBOIT 体积阴影与 Froxel 散射。
+  - `VolSplatBlendMode`：`auto` (`0`, 默认) | `sorted_alpha` (`1`) | `stochastic1_spp` (`2`) | `stochastic4_spp` (`3`)；`VolumeStylizeMode`：`scene_default` (`0`) | `pixelized` (`1`)。
+
+### 3.7 后处理、超分 (`UpscalerMode`)、景深 (`DepthOfFieldSettings`) 与 3DGS 控制 *(v0.4.0–v0.5.0 新增)*
+
+- **`RenderSettings` 顶层新增字段**：
+  - `normal_filter_mode: NormalFilterMode`（默认 `screen_bilateral`）
+  - `sh_max_degree: u8`（`0..=3`，默认 `3`）与 `sh_strength: f32`（`0.0..=2.0`，默认 `1.0`）— 控制 3DGS 高阶球谐视角相关色彩
+  - `sun_intensity: f32`（默认 `1.0`）
+  - `edge_supersample: EdgeSupersampleMode`（默认 `auto`）
+- **`UpscalerMode`** (`PostProcessSettings.upscaler_mode`，4 种)：
+  - `Off` (`0`, 默认)：1.0× 原生分辨率，零抖动
+  - `Taa` (`1`)：原生分辨率时域抗锯齿（Halton(2,3) 16 帧子像素抖动 + YCoCg 邻域方差裁剪）
+  - `Fsr1Spatial` (`2`)：AMD FidelityFX Super Resolution 1.0 空间 EASU 升采样 + RCAS 锐化
+  - `Fsr2Temporal` (`3`)：FSR 2 风格时域累积 + Reactive Mask + EASU/RCAS 升采样
+  - 关联参数：`render_scale` (`0.5..=1.0`，仅 FSR 生效)、`taa_blend_factor` (`0.90`)、`taa_variance_clamp_gamma` (`1.25`)、`taa_reactive_weight` (`0.50`)、`fsr_rcas_sharpness` (`0.25`)
+- **`DepthOfFieldSettings`** (`PostProcessSettings.dof`，3-Pass 物理景深与移轴)：
+  - `mode: DofMode`（`Off` | `PhysicalLens` | `TiltShift`）、`stage: DofStage`（`PreStylizeHdr` [默认，光学 HDR 散景] | `PostStylizeVirtual` [虚拟画布像素化后散景]）
+  - 物理薄透镜参数：`focus_distance` (`8.0` m), `focal_length_mm` (`85.0`), `aperture_f_stop` (`2.8`), `sensor_height_mm` (`24.0`), `max_blur_radius_px` (`16.0`), `bokeh_blades` (`6`, `0`=圆形 / `5..=9`=多边形), `bokeh_highlight_boost` (`1.5`), `near_blur_scale` (`1.0`), `far_blur_scale` (`1.0`)
+  - 移轴参数：`tilt_focus_center` (`[0.5, 0.5]`), `tilt_angle_deg` (`0.0`), `tilt_band_width` (`0.18`), `tilt_falloff` (`0.22`), `tilt_max_blur_px` (`14.0`)
 
 ---
 
-## 4. ECS 场景 Schema v1 与 56 个注册组件
+## 4. ECS 场景 Schema v1 与 57 个注册组件
 
-### 4.1 场景与 Prefab 容器格式
+### 4.1 场景、Prefab 与 3DGS 容器格式
 
 - **`SceneDoc`** (`SCENE_SCHEMA_VERSION = 1`)：字段包括 `schema_version`、`engine_version`、`meta: SceneMeta`、`render_settings: Option<RenderSettings>`、`editor_camera: Option<OrbitCamera>`、`volumetric_fog: Option<VolumetricFogSettings>`、`entities: Vec<EntityBlueprint>`。
 - **`PrefabBundle`** (`.prefab.ron` / `.prefab.json`)：支持单实体 `EntityBlueprint` 或多实体 `{ entities: Vec<EntityBlueprint> }`。通过 `PrefabRefComp` 实例化时，引擎会自动递归展开子实体并标记内置标签 `TRANSIENT_PREFAB_CHILD_TAG = "__splax_prefab_child"`；保存场景时自动过滤瞬态子实体，保持场景文件精简且支持 Prefab 联动更新。
-- **支持的 3D / 3DGS 资产格式 (`AssetFormat`)**：`.ply`、`.compressed.ply`、`.spz` (Niantic SPZ v3)、`.splat` (32B 标准高斯)、`.bin`/`.f32`/`.ink`/`.raw` (64B `SplatGpu` 原始格式)、`.glb`、`.gltf`、`.obj`、`.vox` (MagicaVoxel)。导入硬上限 `MAX_IMPORT_SPLATS = 5_000_000`。
+- **支持的 3D / 3DGS 资产格式 (`AssetFormat`)**：`.ply`、`.compressed.ply`、`.spz` (Niantic SPZ v2/v3)、`.splat` (32B 标准高斯)、`.bin`/`.f32`/`.ink`/`.raw`（64B `SplatGpu` 原始格式，以及 **SPXG v1** 二进制容器）、`.glb`、`.gltf`、`.obj`、`.vox` (MagicaVoxel)。导入硬上限由 5M 提升至 **`MAX_IMPORT_SPLATS = 10_000_000`**。
+- **SPXG v1 容器与增强 glTF 烘焙** *(v0.5.0 新增)*：
+  - **SPXG v1**（Magic `"SPXG"`，支持明文与 gzip 压缩 `.bin`，512 MB 解压安全上限）：封装完整 `WorldBuffer`，原生支持 Morton Z-order 排序、最高 `4096` 个材质表 (`MaterialGpu`) 以及 `0..=3` 阶球谐 (SH) 系数。
+  - **glTF/GLB 烘焙管线 (`AssetImportOptions`)**：新增 **DDS 纹理原生解码**（含 BCn 压缩贴图）、`max_texture_dim` (`64..=4096`, 默认 `1024`)、`adaptive_detail` (`0.0..=8.0`, 默认 `1.0`)、`bake_double_sided`（默认 `true`）与 `material_outline_groups`（逐材质轮廓分组）。
 
 ### 4.2 核心 L1 组件（`engine-ecs`，共 17 个）
 
 | Schema Key (`type_id`) | 组件类型 | 分类 | 核心职责 |
 | --- | --- | --- | --- |
-| `splat_asset` | `SplatAssetRefComp` | Geometry | 引用外部 `.spz`/`.splat`/`.ply`/`.glb` 等 3DGS 资产 |
+| `splat_asset` | `SplatAssetRefComp` | Geometry | 引用外部 `.spz`/`.splat`/`.ply`/`.glb`/SPXG `.bin` 等 3DGS 资产 |
 | `csg_group` | `CsgGroupComp` | Geometry | 分析型 SDF CSG 布尔组合组 |
 | `particle_volume` | `ParticleVolumeComp` | Geometry | 程序化粒子体积分布 |
 | `cloth` | `ClothSheetComp` | Physics | 基于物理的布料片模拟 |
 | `anim` | `ProceduralAnimComp` | Animation | GPU 过程动画 (`WindSway`/`BobFloat`/`WaterFall`/`OrbitSwirl`/`PulseBreath`) |
 | `mpm_body` | `MpmBodyComp` | Physics | 6 材质统一 WGSL MLS-MPM 物理体 |
 | `force_field` | `ForceFieldComp` | Physics | 物理力场发射/吸引/涡流 |
-| `directional_light` | `DirectionalLightComp` | Lighting | 方向光与 CSM 级联阴影 |
+| `directional_light` | `DirectionalLightComp` | Lighting | 方向光、CSM 级联阴影、PCSS (`pcss_light_size`) 与 Cookie 投射 (`cookie_uri`/`cookie_scale`/`cookie_scroll`/`cookie_rotation_deg`/`cookie_strength`) *(v0.4.0–v0.5.0 移除旧版 `contact_shadow_length`)* |
 | `point_light` | `PointLightComp` | Lighting | 点光源 |
 | `spot_light` | `SpotLightComp` | Lighting | 聚光灯 |
 | `rect_light` | `RectLightComp` | Lighting | 矩形面光源 |
@@ -506,12 +557,13 @@ export type WindSample = {
 | `prefab_ref` | `PrefabRefComp` | Scene | 引用外部 `.prefab.ron`，展开带 `__splax_prefab_child` |
 | `collider_layer` | `ColliderLayerComp` | Physics | 物理碰撞层与过滤掩码 |
 
-### 4.3 领域插件组件（16 个内置插件，共 39 个）
+### 4.3 领域插件组件（16 个内置插件，共 40 个）
 
 | 插件名 | Schema Key (`type_id`) | 组件类型 | 核心职责 |
 | --- | --- | --- | --- |
-| `splat` (8) | `sdf` | `ProceduralSdfComp` | 分析式 SDF 实体（支持 9 种 Domain Modifier） |
+| `splat` (9) | `sdf` | `ProceduralSdfComp` | 分析式 SDF 实体（支持 9 种 Domain Modifier） |
 | | `material` | `PixelMaterialComp` | 色阶 `ramp_id`、自发光、`pixel_dither`、`lit_edge_mode` |
+| | `material_palette` | `MaterialPaletteComp` | *(v0.4.0 新增)* 单实体 PBR 材质调色板（`entries: Vec<PixelMaterialComp>`，最多 `2048` 槽位，配合逐 Splat 11-bit `mat_slot` 或 `<file>.matslot.bin` 边车文件） |
 | | `splat_paint_layer` | `SplatPaintLayerComp` | 非破坏性笔刷/贴花涂装层 |
 | | `sprite_extrude` | `SpriteExtrudeComp` | 2D 像素精灵 3D 挤出 |
 | | `textured_surface` | `TexturedSurfaceComp` | 参与深度与阴影的程序化三角网格表面 |
@@ -563,13 +615,13 @@ export type WindSample = {
 
 ### 5.2 全量 87 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.5.0`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
 | **自省发现 (2)** | `rpc.discover` · `rpc.openrpc` |
 | **核心命令与查询 (3)** | `engine.exec` · `engine.batch` · `engine.query` |
-| **渲染、录屏与统计 (8)** | `engine.render_shot` · `engine.render_turn` · `engine.render_passes` · `engine.render_record_start` · `engine.render_record_stop` · `engine.render_record_status` · `engine.render_record_clip` · `engine.render_stats` |
+| **渲染、录屏与统计 (8)** | `engine.render_shot` · `engine.render_turn` · `engine.render_passes` · `engine.render_record_start` · `engine.render_record_stop` · `engine.render_record_status` · `engine.render_record_clip` · `engine.render_stats` *(v0.5.0 新增 `gpu_timestamps_enabled`、`gpu_total_ms`、`gpu_pass_timings: [{ name, gpu_ms }]`)* |
 | **物理、地形与化学 (3)** | `engine.physics_stats` · `engine.terrain_export_heightmap` · `engine.chem_export_heatmap` |
 | **资产、涂装与精灵 (6)** | `engine.asset_export` · `engine.asset_import` · `engine.paint_stroke` · `engine.paint_decal` · `engine.paint_clear` · `engine.sprite_extrude` |
 | **导航、角色与触发器 (6)** | `engine.nav_bake` · `engine.nav_find_path` · `engine.nav_set_goal` · `engine.char_move` · `engine.char_state` · `engine.trigger_inspect` |
@@ -596,7 +648,7 @@ export type WindSample = {
 - `CameraPreset`：`isometric` | `perspective` | `front` | `top` | `side`
 - `SimControl`：`edit` | `play` | `pause` | `stop`
 - `CameraPatch`：10 个可选字段（`target`, `yaw`, `pitch`, `distance`, `fov_y_deg`, `ortho_half_height`, `projection`, `pixel_snap`, `auto_turntable`, `turntable_speed`）
-- `RenderSettingsPatch`：支持 `style_preset`（`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `painterly` 与 `glyph_ascii`）
+- `RenderSettingsPatch`：支持 `style_preset`（`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `sun_intensity`、`sh_max_degree`、`sh_strength`、`lighting`、`color`、`post` [含 `upscaler_mode`/`dof`]、`volumetric_fog` [含 `start_distance`/`start_fade_distance`]、`painterly`、`glyph_ascii` 与 `debug_config`）
 - `CommandReceipt`：`{ command_id, source, label, dirty_bits, affected_entity, message }`
 - `HistoryEntryInfo`：`{ id, source, label, undoable }`
 
@@ -647,11 +699,11 @@ export type WindSample = {
 
 ### 7.2 47 个顶层 `splax` 子命令
 
-| 分组 | 顶层子命令 | 关键子操作 / v0.3.0 亮点 |
+| 分组 | 顶层子命令 | 关键子操作 / v0.5.0 亮点 |
 | --- | --- | --- |
 | **项目、诊断与打包** | `init`, `doctor`, `pack`, `build`, `serve`, `templates`, `run`, `studio`, `save` | `doctor --strict` 将 Splat-First 告警（`>4KB` ParamBuf、0 几何绑定 Pass、`>500` 未烘焙 SDF）升格为失败；`build --target <windows/linux/macos/web/android/ios> --embed-pak` |
-| **场景、Prefab 与资产** | `scene`, `prefab`, `asset`, `sdf`, `volume`, `paint`, `sprite` | `scene bake-splats` 离线批量烘焙 SDF/CSG 至 `.spz`/`.splat`/`.ply`；`asset bake-script` 无头执行 Luau `on_ready` 直接导出静态 `.spz`；`asset convert/import/export/stats` |
-| **渲染、相机与风格** | `render`, `camera`, `style`, `cam`, `seq` | 截图/转盘 (`render`)、42 调试视图、虚拟相机融合 (`cam`)、嵌套定序器 (`seq`) |
+| **场景、Prefab 与资产** | `scene`, `prefab`, `asset`, `sdf`, `volume`, `paint`, `sprite` | `scene bake-splats` 离线批量烘焙 SDF/CSG 至 `.spz`/`.splat`/`.ply` 并为多材质组自动生成 `material_palette` 与 `.matslot.bin` 边车；`asset convert` 新增 `--max-tex-dim` / `--adaptive-detail` / `--no-double-sided` 并保留完整材质表与 SH1-3 导出（含 SPXG v1 与 DDS 贴图）；`asset bake-script` 无头执行 Luau `on_ready` 直接导出静态 `.spz` |
+| **渲染、相机与风格** | `render`, `camera`, `style`, `cam`, `seq` | 截图/转盘 (`render`)、42 调试视图（`--pass world-rc`，兼容别名 `ssrc`/`ssgi`；离线渲染在开启 Surfel/World RC GI 时自动执行预热帧收敛）、虚拟相机融合 (`cam`)、嵌套定序器 (`seq`) |
 | **脚本与实时连接** | `script`, `rpc`, `instances`, `history`, `schema`, `runtime`, `query` | `script check` / `script test` / `script types` / `script run` / `script reload`；`rpc discover` 输出 OpenRPC 1.3.2 |
 | **物理、环境与世界** | `physics`, `terrain`, `pcg`, `chem`, `wind`, `destruct`, `spline` | MLS-MPM (`physics`)、2.5D 地形 (`terrain`)、PCG (`pcg`)、化学场 (`chem`)、3D 风场 (`wind`)、体素破坏 (`destruct`)、样条 (`spline`) |
 | **玩法、VFX 与交互** | `gas`, `anim`, `nav`, `char`, `trigger`, `audio`, `ui`, `input`, `vfx`, `contact` | 增强输入与 `.splaxreplay` 录制回放 (`input`)、接触矩阵 (`contact`)、Wwise/WAV 离线渲染 (`audio`) |

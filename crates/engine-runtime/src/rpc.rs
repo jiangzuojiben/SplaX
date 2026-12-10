@@ -246,6 +246,22 @@ impl EngineHost {
                     "gpu_timestamps_enabled": self.renderer.gpu_timestamps_enabled(),
                     "gpu_total_ms": self.renderer.last_gpu_total_ms(),
                     "gpu_pass_timings": gpu_timings,
+                    "pool_vram_mb": self.pool.vram_bytes_estimate() as f64 / (1024.0 * 1024.0),
+                    "live_splats_allocated": self.pool.is_live_allocated(),
+                    "spxg_streaming": {
+                        "active": self.spxg_stream_stats().active,
+                        "stream_count": self.spxg_stream_stats().stream_count,
+                        "ttff_ms": self.spxg_stream_stats().ttff_ms,
+                        "total_stream_ms": self.spxg_stream_stats().total_stream_ms,
+                        "coarse_splats": self.spxg_stream_stats().coarse_splats,
+                        "resident_splats": self.spxg_stream_stats().resident_splats,
+                        "total_splats": self.spxg_stream_stats().total_splats,
+                        "leaf_splats": self.spxg_stream_stats().leaf_splats,
+                        "resident_chunks": self.spxg_stream_stats().resident_chunks,
+                        "total_chunks": self.spxg_stream_stats().total_chunks,
+                        "subdivided_parents": self.spxg_stream_stats().subdivided_parents,
+                        "complete": self.spxg_stream_stats().complete,
+                    },
                 }))
             }
 

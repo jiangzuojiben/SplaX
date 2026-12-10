@@ -31,6 +31,9 @@ pub const DECAL_SIZE_DEFAULT: f32 = 0.36;
 pub enum SplatPaintSubTool {
     #[default]
     Brush,
+    FlowBrush,
+    SculptInflate,
+    SculptErase,
     Decal,
     Eyedropper,
 }
@@ -39,6 +42,9 @@ impl SplatPaintSubTool {
     pub fn label(self) -> &'static str {
         match self {
             SplatPaintSubTool::Brush => "🖌 Brush",
+            SplatPaintSubTool::FlowBrush => "〰 Flow (S.brush)",
+            SplatPaintSubTool::SculptInflate => "🫧 Inflate",
+            SplatPaintSubTool::SculptErase => "✂ Erase",
             SplatPaintSubTool::Decal => "🔖 Decal",
             SplatPaintSubTool::Eyedropper => "💧 Eyedropper",
         }
@@ -204,6 +210,9 @@ pub fn draw_splat_paint_toolbar(
 
         for st in [
             SplatPaintSubTool::Brush,
+            SplatPaintSubTool::FlowBrush,
+            SplatPaintSubTool::SculptInflate,
+            SplatPaintSubTool::SculptErase,
             SplatPaintSubTool::Decal,
             SplatPaintSubTool::Eyedropper,
         ] {
@@ -246,7 +255,7 @@ pub fn draw_splat_paint_toolbar(
             });
 
         match tool.sub_tool {
-            SplatPaintSubTool::Brush => {
+            SplatPaintSubTool::Brush | SplatPaintSubTool::FlowBrush => {
                 ui.label("R");
                 ui.add(
                     egui::Slider::new(&mut tool.radius, PAINT_RADIUS_MIN..=PAINT_RADIUS_MAX)
@@ -286,6 +295,14 @@ pub fn draw_splat_paint_toolbar(
                         }
                     });
                 ui.weak("(LMB drag paint, Esc cancel, RMB pan)");
+            }
+            SplatPaintSubTool::SculptInflate | SplatPaintSubTool::SculptErase => {
+                ui.add(
+                    egui::Slider::new(&mut tool.radius, PAINT_RADIUS_MIN..=PAINT_RADIUS_MAX)
+                        .text("Radius"),
+                );
+                ui.add(egui::Slider::new(&mut tool.opacity, 0.05..=1.0).text("Strength"));
+                ui.weak("(LMB drag to non-destructively sculpt / erase splats)");
             }
             SplatPaintSubTool::Decal => {
                 egui::ComboBox::from_id_salt("splat_paint_stamp")
@@ -426,13 +443,30 @@ pub fn interact_and_draw_splat_paint(
             let dabs = std::mem::take(&mut tool.stroke_dabs);
             tool.last_local_pos = None;
             if !dabs.is_empty() {
+                let op = match tool.sub_tool {
+                    SplatPaintSubTool::FlowBrush => {
+                        let sdir = if dabs.len() >= 2 {
+                            (Vec3::from(dabs.last().unwrap().pos) - Vec3::from(dabs[0].pos))
+                                .normalize_or(Vec3::X)
+                        } else {
+                            Vec3::X
+                        };
+                        PaintOp::FlowDirection {
+                            dabs,
+                            stroke_dir: sdir.to_array(),
+                            anisotropy: 2.6,
+                            strength: tool.opacity.clamp(0.1, 1.0),
+                        }
+                    }
+                    _ => PaintOp::Stroke {
+                        dabs,
+                        style: tool.build_style(),
+                    },
+                };
                 commands_out.push((
                     EngineCommand::SplatPaintStroke {
                         entity: eid,
-                        op: PaintOp::Stroke {
-                            dabs,
-                            style: tool.build_style(),
-                        },
+                        op,
                     },
                     None,
                 ));
@@ -500,7 +534,7 @@ pub fn interact_and_draw_splat_paint(
         .max(1e-3);
 
     match tool.sub_tool {
-        SplatPaintSubTool::Brush => {
+        SplatPaintSubTool::Brush | SplatPaintSubTool::FlowBrush => {
             // Draw 3D tangent-plane brush ring on surface
             let segs = 28usize;
             let mut pts = Vec::with_capacity(segs + 1);
@@ -564,6 +598,32 @@ pub fn interact_and_draw_splat_paint(
                         }
                     }
                 }
+            }
+        }
+        SplatPaintSubTool::SculptInflate | SplatPaintSubTool::SculptErase => {
+            if resp.clicked_by(egui::PointerButton::Primary) || resp.dragged_by(egui::PointerButton::Primary) {
+                out.consumed_click = true;
+                out.consumed_drag = true;
+                let local_pos = inv.transform_point3(hit_w);
+                let local_r = (tool.radius / avg_scale).clamp(0.02, 20.0);
+                let kind = if tool.sub_tool == SplatPaintSubTool::SculptInflate {
+                    engine_splat::paint::SplatSculptKind::Inflate
+                } else {
+                    engine_splat::paint::SplatSculptKind::Erase
+                };
+                commands_out.push((
+                    EngineCommand::SplatPaintStroke {
+                        entity: target_eid,
+                        op: PaintOp::SculptDisplace {
+                            kind,
+                            center: local_pos.to_array(),
+                            radius: local_r,
+                            delta: [0.0, 0.0, 0.0],
+                            strength: tool.opacity.clamp(0.1, 1.0),
+                        },
+                    },
+                    Some(format!("splat_sculpt:{}", target_eid.0)),
+                ));
             }
         }
         SplatPaintSubTool::Decal => {
