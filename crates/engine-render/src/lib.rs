@@ -12,7 +12,6 @@ pub mod radix_sort;
 pub mod recorder;
 pub mod settings;
 pub mod targets;
-pub mod textured_surface;
 pub mod ui_overlay;
 pub mod volume;
 pub mod volume_sim;

@@ -116,6 +116,9 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.tool_describe", "Fetch exact schemars JSON Schema and copy-pasteable minimal valid JSON example for any component, tool, command, rpc, constraint, or ptc API", "object"),
         ("engine.scene_validate", "Run SceneIntegrity & ResourceBudget validation (ghost components, missing res:// refs, NaN/zero-scale, hierarchy cycles)", "object"),
         ("engine.harness_monitor", "Inspect live Agent Harness invocation telemetry ring buffer, KPI stats, and active CapabilityScope", "object"),
+        ("engine.harness_set_scope", "Update live Agent Harness CapabilityScope (e.g. emergency ReadOnly freeze or resume FullControl) from external splax-harness", "object"),
+        ("engine.harness_focus_entity", "Select an EntityId in Studio Outliner/Details and optionally frame the Viewport camera on it (external Harness deep-link)", "object"),
+        ("engine.harness_workflow", "Manage extensible Harness Workflows (list_templates, status, init, add_requirement, attach_artifact, approve_node, advance, rework, override, move_card, export_template)", "object"),
     ];
 
     let methods: Vec<serde_json::Value> = method_specs
@@ -219,6 +222,9 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.tool_describe",
     "engine.scene_validate",
     "engine.harness_monitor",
+    "engine.harness_set_scope",
+    "engine.harness_focus_entity",
+    "engine.harness_workflow",
 ];
 
 impl EngineHost {
@@ -2338,17 +2344,597 @@ impl EngineHost {
 
             "engine.harness_monitor" => {
                 let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                let (eff_scope, wf_hint) = self.effective_agent_scope();
                 Ok(serde_json::json!({
                     "active_scope": self.active_scope,
+                    "effective_scope": eff_scope,
+                    "workflow_gate_hint": wf_hint,
+                    "workspace_root": self.harness_workspace_root().display().to_string(),
+                    "scene_name": self.state.world.meta.name,
+                    "entity_count": self.state.world.entity_count(),
                     "locked_entities": self.active_locked_entities().into_iter().collect::<Vec<_>>(),
                     "stats": self.harness_monitor.stats(),
                     "recent_events": self.harness_monitor.recent(limit),
                 }))
             }
 
+            "engine.harness_set_scope" => (|| {
+                let raw = params
+                    .get("scope")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'scope' field".to_string()))?;
+                let scope = engine_command::CapabilityScope::parse_str(raw).ok_or_else(|| {
+                    (
+                        -32602,
+                        format!(
+                            "Invalid scope '{raw}'. Valid: read_only, scene_author, script_author, full_control"
+                        ),
+                    )
+                })?;
+                let prev = self.active_scope;
+                self.active_scope = scope;
+                let (eff_scope, wf_hint) = self.effective_agent_scope();
+                Ok(serde_json::json!({
+                    "previous_scope": prev,
+                    "active_scope": self.active_scope,
+                    "effective_scope": eff_scope,
+                    "workflow_gate_hint": wf_hint,
+                }))
+            })(),
+
+            "engine.harness_focus_entity" => (|| {
+                let eid_num = params
+                    .get("entity_id")
+                    .and_then(|v| v.as_u64())
+                    .ok_or_else(|| (-32602, "Missing required 'entity_id' field".to_string()))?;
+                let frame_camera = params
+                    .get("frame_camera")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let eid = EntityId(eid_num);
+                let hecs_ent = self.active_world().hecs_entity(eid).ok_or_else(|| {
+                    (-32602, format!("Entity #{eid_num} does not exist in active world"))
+                })?;
+                let world_pos = self
+                    .active_world()
+                    .ecs
+                    .get::<&engine_ecs::components::GlobalTransform>(hecs_ent)
+                    .ok()
+                    .map(|g| g.0.w_axis.truncate().to_array())
+                    .unwrap_or([0.0, 0.0, 0.0]);
+                let name = self
+                    .active_world()
+                    .ecs
+                    .get::<&engine_ecs::components::Name>(hecs_ent)
+                    .ok()
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|| format!("Entity_{eid_num}"));
+                self.pending_editor_select_entity = Some(eid);
+                if frame_camera {
+                    let _ = self.execute_command(
+                        device,
+                        queue,
+                        CommandSource::Ui,
+                        EngineCommand::SetCamera {
+                            patch: engine_command::command::CameraPatch {
+                                target: Some(world_pos),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                    );
+                }
+                Ok(serde_json::json!({
+                    "focused": true,
+                    "entity_id": eid_num,
+                    "entity_name": name,
+                    "world_pos": world_pos,
+                    "framed_camera": frame_camera,
+                }))
+            })(),
+
+            "engine.harness_workflow" => {
+                self.handle_harness_workflow_rpc(device, queue, params)
+            }
+
             _ => return None,
         };
         Some(res)
+    }
+
+    fn handle_harness_workflow_rpc(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, (i32, String)> {
+        let ws = self.harness_workspace_root();
+        let action = params
+            .get("action")
+            .and_then(|v| v.as_str())
+            .unwrap_or("status");
+
+        match action {
+            "list_templates" => {
+                let templates = engine_pipeline::discover_workflow_templates(&ws);
+                let active_sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .ok()
+                    .flatten();
+                let active_summary = active_sess.as_ref().map(|s| {
+                    serde_json::json!({
+                        "run_id": s.spec.run_id,
+                        "goal": s.spec.goal,
+                        "template_id": s.workflow.as_ref().map(|w| w.template_id.clone()),
+                        "current_node_id": s.workflow.as_ref().map(|w| w.current_node_id.clone()),
+                        "completed": s.workflow.as_ref().map(|w| w.completed).unwrap_or(false),
+                    })
+                });
+                Ok(serde_json::json!({
+                    "workspace_root": ws.display().to_string(),
+                    "workflows_dir": engine_pipeline::workflows_dir(&ws).display().to_string(),
+                    "templates": templates,
+                    "active_run": active_summary,
+                }))
+            }
+
+            "status" => {
+                let sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?;
+                let (eff_scope, wf_hint) = self.effective_agent_scope();
+                Ok(serde_json::json!({
+                    "workspace_root": ws.display().to_string(),
+                    "active_scope": self.active_scope,
+                    "effective_scope": eff_scope,
+                    "workflow_gate_hint": wf_hint,
+                    "session": sess,
+                }))
+            }
+
+            "init" => {
+                let template_id = params
+                    .get("template")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("modeling_strict");
+                let goal = params
+                    .get("goal")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if goal.is_empty() {
+                    return Err((-32602, "Missing required non-empty 'goal' field".into()));
+                }
+                let tpl = engine_pipeline::find_workflow_template(&ws, template_id).ok_or_else(
+                    || {
+                        let avail: Vec<String> = engine_pipeline::discover_workflow_templates(&ws)
+                            .into_iter()
+                            .map(|t| t.id)
+                            .collect();
+                        (
+                            -32602,
+                            format!(
+                                "Unknown workflow template '{template_id}'. Available: {}",
+                                avail.join(", ")
+                            ),
+                        )
+                    },
+                )?;
+                #[cfg(not(target_arch = "wasm32"))]
+                let default_run_id = format!(
+                    "wf_{}",
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0)
+                );
+                #[cfg(target_arch = "wasm32")]
+                let default_run_id = "wf_run".to_string();
+
+                let run_id = params
+                    .get("run_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(default_run_id);
+                let mut sess = engine_pipeline::HarnessSession::new_with_workflow(run_id, goal, tpl);
+                if let Some(style) = params.get("style").and_then(|v| v.as_str()) {
+                    if !style.trim().is_empty() {
+                        sess.spec.style_preset = style.to_string();
+                    }
+                }
+                if let Some(reqs) = params.get("requirements").and_then(|v| v.as_array()) {
+                    for (idx, r) in reqs.iter().enumerate() {
+                        if let Some(desc) = r.as_str() {
+                            if !desc.trim().is_empty() {
+                                sess.add_requirement(
+                                    format!("req_{:02}", idx + 1),
+                                    desc.trim(),
+                                    Vec::new(),
+                                );
+                            }
+                        }
+                    }
+                }
+                let saved = sess
+                    .save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "session_path": saved.display().to_string(),
+                    "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "add_requirement" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let desc = params
+                    .get("description")
+                    .or_else(|| params.get("text"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                if desc.is_empty() {
+                    return Err((-32602, "Requirement description must not be empty".into()));
+                }
+                let id = params
+                    .get("id")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("req_{:02}", sess.spec.requirements.len() + 1));
+                sess.add_requirement(id, desc, Vec::new());
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({ "ok": true, "session": sess }))
+            }
+
+            "attach_artifact" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let kind_str = params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("reference_image");
+                let kind = engine_pipeline::ArtifactKind::parse_str(kind_str).ok_or_else(|| {
+                    (-32602, format!("Invalid artifact kind '{kind_str}'"))
+                })?;
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or_else(|| kind.label())
+                    .to_string();
+                let node_id = params.get("node").and_then(|v| v.as_str());
+                let inline_text = params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("harness");
+                let capture_vp = params
+                    .get("capture_viewport")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let mut path_opt = params
+                    .get("path")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string);
+                if capture_vp {
+                    let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
+                    let _ = std::fs::create_dir_all(&art_dir);
+                    let seq = sess
+                        .workflow
+                        .as_ref()
+                        .map(|w| w.next_artifact_seq)
+                        .unwrap_or(1);
+                    let out_path = art_dir.join(format!("viewport_capture_{seq:04}.png"));
+                    let _ = self.handle_rpc_inner(
+                        device,
+                        queue,
+                        "engine.render_shot",
+                        serde_json::json!({ "out": out_path.display().to_string(), "scale": 1 }),
+                    )?;
+                    path_opt = Some(out_path.display().to_string());
+                }
+
+                let wf = sess.workflow.as_mut().ok_or_else(|| {
+                    (-32000, "Active session has no WorkflowRun attached".to_string())
+                })?;
+                let art = wf
+                    .attach_artifact(node_id, kind, title, path_opt, inline_text, actor)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "artifact": art,
+                    "session": sess,
+                }))
+            }
+
+            "approve_node" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let node_id = params.get("node").and_then(|v| v.as_str());
+                let approved = params
+                    .get("approved")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("director");
+                let note = params.get("note").and_then(|v| v.as_str());
+                let wf = sess.workflow.as_mut().ok_or_else(|| {
+                    (-32000, "Active session has no WorkflowRun attached".to_string())
+                })?;
+                wf.approve_node(node_id, approved, actor, note)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "session": sess,
+                }))
+            }
+
+            "advance" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("harness");
+                let note = params.get("note").and_then(|v| v.as_str());
+                let auto_approve = params
+                    .get("approve")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+
+                let current_node = sess
+                    .workflow
+                    .as_ref()
+                    .and_then(|w| w.current_node().cloned())
+                    .ok_or_else(|| {
+                        (-32000, "Active session has no WorkflowRun node".to_string())
+                    })?;
+
+                if auto_approve {
+                    if let Some(ref mut wf) = sess.workflow {
+                        let _ = wf.approve_node(Some(&current_node.id), true, actor, note);
+                    }
+                }
+
+                // If leaving ExecutionStage, auto-save a durable checkpoint!
+                if current_node.kind == engine_pipeline::WorkflowNodeKind::ExecutionStage {
+                    let ckpt_name = format!(
+                        "wf_{}_submit_{}",
+                        current_node.id,
+                        sess.history.len() + 1
+                    );
+                    let doc = SceneDoc::from_world(self.active_world());
+                    let _ = engine_pipeline::save_checkpoint_scene(
+                        &ws,
+                        &sess.spec.run_id,
+                        &ckpt_name,
+                        &doc,
+                    );
+                    if let Some(ref mut wf) = sess.workflow {
+                        if let Some(st) = wf.node_states.get_mut(&current_node.id) {
+                            st.last_checkpoint = Some(ckpt_name.clone());
+                        }
+                    }
+                }
+
+                // Run live deterministic sensors if at a VerificationGate!
+                let mut verify_report = None;
+                let mut render_health_ok = None;
+                let mut script_check_ok = None;
+                if current_node.kind == engine_pipeline::WorkflowNodeKind::VerificationGate {
+                    let checks = if current_node.exit_gate.verify_checks.is_empty() {
+                        engine_scene::verifier::VerifyCheckKind::DEFAULT_FAST.to_vec()
+                    } else {
+                        current_node.exit_gate.verify_checks.clone()
+                    };
+                    let cfg = engine_scene::verifier::VerificationConfig {
+                        checks,
+                        ..Default::default()
+                    };
+                    let vfs_ref = self.project.vfs.as_ref();
+                    let rep = engine_scene::verifier::verify_scene_with_vfs(
+                        &self.state.world,
+                        &mut self.state.assets,
+                        Some(vfs_ref),
+                        &cfg,
+                    );
+                    let ckpt_label = format!("wf_verify_{}", sess.history.len() + 1);
+                    let _ = sess.record_verification_and_guard(
+                        &ckpt_label,
+                        rep.clone(),
+                        None,
+                        note.unwrap_or("Workflow verification gate"),
+                        5.0,
+                    );
+                    verify_report = Some(rep);
+
+                    if current_node.exit_gate.require_render_health {
+                        if let Ok(hval) = self.handle_rpc_inner(
+                            device,
+                            queue,
+                            "engine.inspect_health",
+                            serde_json::json!({ "width": 320, "height": 180 }),
+                        ) {
+                            render_health_ok = hval.get("healthy").and_then(|v| v.as_bool());
+                        }
+                    }
+                    if current_node.exit_gate.require_script_check {
+                        if let Ok(sval) = self.handle_rpc_inner(
+                            device,
+                            queue,
+                            "engine.script_check",
+                            serde_json::json!({}),
+                        ) {
+                            script_check_ok = sval.get("ok").and_then(|v| v.as_bool());
+                        }
+                    }
+                }
+
+                let goal_copy = sess.spec.goal.clone();
+                let req_count = sess.spec.requirements.len();
+                let outcome = {
+                    let wf = sess.workflow.as_mut().unwrap();
+                    wf.evaluate_and_advance(&engine_pipeline::GateEvalContext {
+                        goal: &goal_copy,
+                        requirement_count: req_count,
+                        verification_report: verify_report.as_ref(),
+                        render_health_ok,
+                        script_check_ok,
+                        playtest_ok: None,
+                        actor,
+                        note,
+                    })
+                };
+
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": matches!(outcome, engine_pipeline::WorkflowTransitionOutcome::Advanced { .. }),
+                    "transition": outcome,
+                    "verification_report": verify_report,
+                    "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "rework" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let target = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required target 'node' field".into()))?;
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("director");
+                let wf = sess.workflow.as_mut().ok_or_else(|| {
+                    (-32000, "Active session has no WorkflowRun attached".to_string())
+                })?;
+                let ticket = wf
+                    .manual_rework(target, reason, actor)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "ticket": ticket,
+                    "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "override" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let target = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required target 'node' field".into()))?;
+                let reason = params
+                    .get("reason")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                let operator = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("admin");
+                let wf = sess.workflow.as_mut().ok_or_else(|| {
+                    (-32000, "Active session has no WorkflowRun attached".to_string())
+                })?;
+                let audit = wf
+                    .admin_override_advance(target, reason, operator)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "audit": audit,
+                    "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "move_card" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let node_id = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'node' field".into()))?;
+                let pos_arr = params
+                    .get("pos")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() == 2)
+                    .ok_or_else(|| (-32602, "Missing 'pos': [x, y]".into()))?;
+                let x = pos_arr[0].as_f64().unwrap_or(0.0) as f32;
+                let y = pos_arr[1].as_f64().unwrap_or(0.0) as f32;
+                let wf = sess.workflow.as_mut().ok_or_else(|| {
+                    (-32000, "Active session has no WorkflowRun attached".to_string())
+                })?;
+                let moved = wf.update_card_position(node_id, [x, y]);
+                if moved {
+                    sess.save_to_workspace(&ws, true)
+                        .map_err(|e| (-32000, e))?;
+                }
+                Ok(serde_json::json!({ "ok": moved }))
+            }
+
+            "export_template" => {
+                let template_id = params
+                    .get("template")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("modeling_strict");
+                let new_id = params
+                    .get("new_id")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .unwrap_or("custom_modeling");
+                let mut tpl = engine_pipeline::find_workflow_template(&ws, template_id)
+                    .ok_or_else(|| (-32602, format!("Unknown workflow template '{template_id}'")))?;
+                tpl.id = new_id.to_string();
+                tpl.name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("Custom Workflow ({new_id})"));
+                let out_path = engine_pipeline::save_workflow_template(&ws, &tpl)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "path": out_path.display().to_string(),
+                    "template": tpl,
+                }))
+            }
+
+            other => Err((
+                -32602,
+                format!("Unknown harness_workflow action '{other}'"),
+            )),
+        }
     }
 }
 
@@ -2543,5 +3129,28 @@ return M"#,
             .expect("engine.harness_monitor");
         assert!(mon["stats"]["total_calls"].as_u64().unwrap() >= 4);
         assert!(mon["stats"]["scope_denials"].as_u64().unwrap() >= 1);
+
+        // 7. Harness control-plane RPCs bypass Agent freeze: unfreeze via `engine.harness_set_scope`
+        //    and deep-link entity selection via `engine.harness_focus_entity`
+        let unfreeze = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.harness_set_scope",
+                serde_json::json!({ "scope": "full_control" }),
+            )
+            .expect("engine.harness_set_scope must bypass agent freeze");
+        assert_eq!(unfreeze["active_scope"], "full_control");
+
+        let focus = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.harness_focus_entity",
+                serde_json::json!({ "entity_id": eid, "frame_camera": true }),
+            )
+            .expect("engine.harness_focus_entity");
+        assert_eq!(focus["focused"], true);
+        assert_eq!(host.pending_editor_select_entity, Some(EntityId(eid)));
     }
 }

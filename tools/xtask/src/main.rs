@@ -353,25 +353,34 @@ fn dist_engine(version: &str, profile: &str, out_dir: &Path, skip_web: bool) -> 
     std::fs::create_dir_all(&sdk_dir).map_err(|e| e.to_string())?;
     std::fs::create_dir_all(&tpl_dir).map_err(|e| e.to_string())?;
 
-    // 1. Build host engine binaries (`splax`, `splax-player`)
+    // 1. Build host engine binaries (`splax`, `splax-player`, `splax-studio`, `splax-harness`)
     let mut cmd = Command::new("cargo");
-    cmd.current_dir(&root)
-        .args(["build", "-p", "splax", "-p", "splax-player", "--profile", profile]);
-    run_checked(&mut cmd, &format!("cargo build -p splax -p splax-player --profile {profile}"))?;
+    cmd.current_dir(&root).args([
+        "build",
+        "-p",
+        "splax",
+        "-p",
+        "splax-player",
+        "-p",
+        "splax-studio",
+        "-p",
+        "splax-harness",
+        "--profile",
+        profile,
+    ]);
+    run_checked(
+        &mut cmd,
+        &format!("cargo build -p splax -p splax-player -p splax-studio -p splax-harness --profile {profile}"),
+    )?;
 
     let target_bin = root.join("target").join(profile_output_dir(profile));
     let exe_ext = if cfg!(windows) { ".exe" } else { "" };
-    for name in ["splax", "splax-player"] {
+    for name in ["splax", "splax-player", "splax-studio", "splax-harness"] {
         let src = target_bin.join(format!("{name}{exe_ext}"));
         if src.is_file() {
             std::fs::copy(&src, bin_dir.join(format!("{name}{exe_ext}")))
                 .map_err(|e| format!("Failed copying '{}': {e}", src.display()))?;
         }
-    }
-    let studio_src = target_bin.join(format!("splax-studio{exe_ext}"));
-    if studio_src.is_file() {
-        std::fs::copy(&studio_src, bin_dir.join(format!("splax-studio{exe_ext}")))
-            .map_err(|e| e.to_string())?;
     }
 
     // 2. Stage SDK type definitions & C-ABI headers

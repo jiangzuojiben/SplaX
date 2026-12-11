@@ -2,6 +2,7 @@ pub mod audio_preset;
 pub mod blueprint;
 pub mod curve_vfx_cinematics_presets;
 pub mod demo_scripts;
+pub mod diorama_micro_motion_preset;
 pub mod gameplay_preset;
 pub mod infra_debug_preset;
 pub mod living_world_preset;
@@ -20,6 +21,7 @@ pub use demo_scripts::{
     FIRE_TRAP_LUAU, GATE_SENSOR_LUAU, HEAL_SHRINE_LUAU, sample_audio_cue_routes,
     sample_builtin_scripts, sample_rtpc_bindings,
 };
+pub use diorama_micro_motion_preset::preset_diorama_micro_motion_lab;
 pub use gameplay_preset::preset_gameplay_arena;
 pub use infra_debug_preset::{INFRA_DEBUG_PROBE_LUAU, preset_infra_debug_lab};
 pub use living_world_preset::living_world_preset_world;
@@ -64,6 +66,7 @@ pub const BUILTIN_PRESETS: &[&str] = &[
     "mpm_stress_lab",
     "infra_debug_lab",
     "wind_field_lab",
+    "diorama_micro_motion_lab",
 ];
 
 pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
@@ -119,6 +122,9 @@ pub fn builtin_world_by_name(name: &str) -> Option<GameWorld> {
         }
         "wind_field_lab" | "wind-field-lab" | "wind" => {
             return Some(preset_wind_field_lab());
+        }
+        "diorama_micro_motion_lab" | "diorama-micro-motion-lab" | "diorama" => {
+            return Some(preset_diorama_micro_motion_lab());
         }
         _ => {}
     }

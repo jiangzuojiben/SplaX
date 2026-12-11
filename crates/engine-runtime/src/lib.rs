@@ -11,6 +11,7 @@ pub mod recorder;
 pub mod rpc;
 pub mod schedule;
 pub(crate) mod script_shim;
+pub mod semantic_motion_bridge;
 pub mod ui_bridge;
 pub mod vfx_bridge;
 pub mod video_bridge;

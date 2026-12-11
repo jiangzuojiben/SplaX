@@ -5,5 +5,6 @@ pub mod depth_to_splat;
 pub mod hot_reload;
 pub mod loader;
 pub mod mesh_ops;
+pub mod normal_map_apply;
 pub mod spxg_v2;
 pub mod sprite_extrude;

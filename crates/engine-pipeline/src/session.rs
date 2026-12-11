@@ -5,6 +5,7 @@ use crate::spec::{
     ContractPredicate, ModelingRequirement, ModelingSpec, PipelineStage, RequirementStatus,
     SpatialPinNote,
 };
+use crate::workflow::{WorkflowDefinition, WorkflowRun};
 use engine_command::{CapabilityScope, ExecutionPolicy};
 use engine_ecs::components::Name;
 use engine_ecs::validation::ValidationMode;
@@ -80,6 +81,9 @@ pub struct PipelineSession {
     pub best_verified_checkpoint: Option<String>,
     #[serde(default)]
     pub next_pin_id: u64,
+    /// Optional declarative extensible Workflow run (e.g. `modeling_strict` or custom `.workflow.json`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<WorkflowRun>,
     pub updated_at_secs: u64,
 }
 
@@ -114,16 +118,40 @@ impl PipelineSession {
             best_verified_score: 0.0,
             best_verified_checkpoint: None,
             next_pin_id: 1,
+            workflow: None,
             updated_at_secs: now,
         }
     }
 
-    /// Build a `CommandBus` `ExecutionPolicy` enforcing this session's human entity locks and scope.
+    /// Create a new HarnessSession initialized with a declarative extensible `WorkflowDefinition`.
+    pub fn new_with_workflow(
+        run_id: impl Into<String>,
+        goal: impl Into<String>,
+        template: WorkflowDefinition,
+    ) -> Self {
+        let mut sess = Self::new(run_id, goal);
+        sess.workflow = Some(WorkflowRun::new(template));
+        sess
+    }
+
+    /// Compute the effective `CapabilityScope` combining session `default_scope`,
+    /// active strict `WorkflowRun` stage gate, and caller-requested scope.
+    pub fn effective_scope(&self, requested: CapabilityScope) -> CapabilityScope {
+        let base = self.default_scope.intersect(requested);
+        if let Some(ref wf) = self.workflow {
+            base.intersect(wf.effective_scope())
+        } else {
+            base
+        }
+    }
+
+    /// Build a `CommandBus` `ExecutionPolicy` enforcing this session's human entity locks,
+    /// active strict Workflow stage scope, and caller scope.
     pub fn to_execution_policy(&self, scope: CapabilityScope, dry_run: bool) -> ExecutionPolicy {
         let locked: HashSet<u64> = self.spec.locked_entities.iter().copied().collect();
         ExecutionPolicy {
             validation: ValidationMode::Strict,
-            scope: self.default_scope.intersect(scope),
+            scope: self.effective_scope(scope),
             locked_entities: locked,
             allow_locked_override: false,
             dry_run,

@@ -61,6 +61,8 @@ use engine_gpu::terrain_trails::{
     GpuTerrainTrails, MAX_GPU_TRAIL_TERRAINS, TrailContactGpu, TrailSplatMetaGpu,
     TrailTerrainTransformGpu,
 };
+use engine_gpu::semantic_motion::GpuSemanticMotion;
+use engine_gpu::vfx_gpu::GpuVfxSim;
 use engine_gpu::wind_field::{GpuWindField, WindMotorGpu, WindObstacleGpu};
 use engine_gpu::wind_foliage::GpuWindFoliage;
 use engine_pcg::PcgWorldComp;
@@ -198,6 +200,10 @@ pub struct EngineHost {
     pub gpu_wind: GpuWindField,
     /// Dedicated GPU God-of-War Spring-Damper foliage sway pre-pass (`5/8` storage buffers, 0 impact on project_splats!).
     pub gpu_wind_foliage: GpuWindFoliage,
+    /// Dedicated GPU Semantic Multi-Mode Micro-Motion pre-pass (`6/8` storage buffers, writes exact per-splat `motion_delta_buf`).
+    pub gpu_semantic_motion: GpuSemanticMotion,
+    /// Dedicated Niagara-style GPU Compute VFX simulator (`4/8` storage buffers, zero-copy dust mote splats).
+    pub gpu_vfx: GpuVfxSim,
     pub(crate) cached_wind_motors_gpu: Vec<WindMotorGpu>,
     pub(crate) cached_wind_obstacles_gpu: Vec<WindObstacleGpu>,
     pub(crate) prev_wind_motor_pos: HashMap<EntityId, Vec3>,
@@ -239,10 +245,13 @@ pub struct EngineHost {
     pub screen_recorder: crate::recorder::ScreenRecorder,
     pub frame_counter: u64,
     next_rpc_corr_id: u64,
-    /// Real-time Agent Harness invocation monitor (feeds Studio `Agent Harness -> Live Monitor` panel at 60fps).
+    /// Real-time Agent Harness invocation monitor (feeds external `splax-harness` Live Monitor).
     pub harness_monitor: engine_pipeline::HarnessMonitor,
     /// Active session-level capability fence enforced across all Live RPC / CLI / MCP / PTC invocations.
     pub active_scope: engine_command::CapabilityScope,
+    /// Pending entity selection requested by external `splax-harness` (`engine.harness_focus_entity`),
+    /// consumed by Studio's `EditorShell` to sync Outliner/Details selection.
+    pub pending_editor_select_entity: Option<EntityId>,
     /// Explicit 8-stage frame & reconciliation scheduler.
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
@@ -305,7 +314,7 @@ pub struct EngineHost {
     /// Last loaded FFT Convolution Bloom kernel URI/path synced into `self.renderer`.
     loaded_bloom_kernel_uri: String,
     loaded_dir_cookie_uri: String,
-    video_cache: crate::video_bridge::VideoPlaybackCache,
+    pub(crate) video_cache: crate::video_bridge::VideoPlaybackCache,
     pending_video_dt: f32,
     dynamic_splat_ranges: HashMap<EntityId, (u32, u32)>,
     dynamic_splat_active_counts: HashMap<EntityId, u32>,
@@ -542,6 +551,8 @@ impl EngineHost {
         let chemistry_surface = GpuChemistrySurface::new(device);
         let gpu_wind = GpuWindField::new(device);
         let gpu_wind_foliage = GpuWindFoliage::new(device);
+        let gpu_semantic_motion = GpuSemanticMotion::new(device);
+        let gpu_vfx = GpuVfxSim::new(device);
         let mpm = MpmSolver::new(device);
         let vw = width.max(64);
         let vh = height.max(64);
@@ -646,6 +657,8 @@ impl EngineHost {
             wind_streaks: engine_wind::WindStreakTracker::new(),
             gpu_wind,
             gpu_wind_foliage,
+            gpu_semantic_motion,
+            gpu_vfx,
             cached_wind_motors_gpu: Vec::new(),
             cached_wind_obstacles_gpu: Vec::new(),
             prev_wind_motor_pos: HashMap::new(),
@@ -674,6 +687,7 @@ impl EngineHost {
             next_rpc_corr_id: 1,
             harness_monitor: engine_pipeline::HarnessMonitor::default(),
             active_scope: engine_command::CapabilityScope::FullControl,
+            pending_editor_select_entity: None,
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
             entity_to_material: HashMap::new(),
@@ -1419,6 +1433,7 @@ impl EngineHost {
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
             let wind_bindings = meta.wind_foliage_bindings.clone();
             self.upload_wind_foliage_bindings(device, &wind_bindings);
+            self.sync_semantic_motion_bindings(device);
             self.mpm_meta = Some(meta);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
@@ -1460,6 +1475,7 @@ impl EngineHost {
                 self.pool_splats_cpu = assembled.local_splats;
                 self.instance_local_bounds = assembled.instance_local_bounds;
                 self.entity_to_instance = assembled.entity_to_instance;
+                self.sync_semantic_motion_bindings(device);
                 self.entity_to_material = assembled.entity_to_material;
                 self.dynamic_splat_ranges = assembled
                     .dynamic_splat_bindings
@@ -1714,6 +1730,7 @@ impl EngineHost {
         self.pool_splats_cpu.clear();
         self.instance_local_bounds = instance_local_bounds;
         self.entity_to_instance = entity_to_instance;
+        self.sync_semantic_motion_bindings(device);
         self.entity_to_material = entity_to_material;
 
         let ttff_ms = t_start.elapsed().as_secs_f32() * 1000.0;
@@ -2395,6 +2412,13 @@ impl EngineHost {
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.vfx.reset_runtime();
+        for &id in &self.state.world.entity_ids().to_vec() {
+            if let Some(e) = self.state.world.hecs_entity(id) {
+                if let Ok(mut em) = self.state.world.ecs.get::<&mut engine_vfx::VfxEmitterComp>(e) {
+                    em.reset_runtime();
+                }
+            }
+        }
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.mark_dirty();
         self.wind_state.reset();
@@ -2494,12 +2518,21 @@ impl EngineHost {
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.vfx.reset_runtime();
+        for &id in &self.state.world.entity_ids().to_vec() {
+            if let Some(e) = self.state.world.hecs_entity(id) {
+                if let Ok(mut em) = self.state.world.ecs.get::<&mut engine_vfx::VfxEmitterComp>(e) {
+                    em.reset_runtime();
+                }
+            }
+        }
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.deactivate_and_restore();
         self.wind_state.reset();
         self.wind_streaks.reset();
         self.gpu_wind.reset();
         self.gpu_wind_foliage.deactivate_and_restore();
+        self.gpu_semantic_motion.deactivate();
+        self.gpu_vfx.clear();
         self.prev_wind_motor_pos.clear();
         self.cached_wind_motors_gpu.clear();
         self.cached_wind_obstacles_gpu.clear();
@@ -2979,15 +3012,43 @@ impl EngineHost {
         HashSet::new()
     }
 
-    /// Build the authoritative `ExecutionPolicy` combining `self.active_scope` and active human entity locks.
+    /// Compute the effective `CapabilityScope` combining `self.active_scope` with any active
+    /// strict Workflow stage gate (`WorkflowRun::effective_scope`).
+    /// Returns `(effective_scope, optional_workflow_stage_gate_hint)`.
+    pub fn effective_agent_scope(&self) -> (engine_command::CapabilityScope, Option<String>) {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ws = self.harness_workspace_root();
+            if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                if let Some(ref wf) = sess.workflow {
+                    if wf.template.strict_mode && !wf.completed {
+                        let wf_scope = wf.effective_scope();
+                        let combined = self.active_scope.intersect(wf_scope);
+                        let hint = if !wf_scope.allows(engine_command::ToolAccessMode::SceneWrite)
+                            || !wf_scope.allows(engine_command::ToolAccessMode::ScriptExec)
+                        {
+                            Some(wf.stage_gate_hint())
+                        } else {
+                            None
+                        };
+                        return (combined, hint);
+                    }
+                }
+            }
+        }
+        (self.active_scope, None)
+    }
+
+    /// Build the authoritative `ExecutionPolicy` combining `effective_agent_scope()` and active human entity locks.
     pub fn active_execution_policy(
         &self,
         dry_run: bool,
         allow_locked_override: bool,
     ) -> engine_command::ExecutionPolicy {
+        let (eff_scope, _) = self.effective_agent_scope();
         engine_command::ExecutionPolicy {
             validation: engine_ecs::validation::ValidationMode::Strict,
-            scope: self.active_scope,
+            scope: eff_scope,
             locked_entities: self.active_locked_entities(),
             allow_locked_override,
             dry_run,
@@ -4826,6 +4887,7 @@ impl EngineHost {
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
+            self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
             self.dynamic_splat_ranges = assembled
                 .dynamic_splat_bindings
@@ -5314,6 +5376,7 @@ impl EngineHost {
         self.promote_pending_step_ticks();
 
         if !self.mode.is_playing() {
+            let mut ran = false;
             if self.edit_anim_preview_active && self.skinner.has_skinned_splats() {
                 self.pool.ensure_live_allocated(device, queue);
                 if self.pending_rest_to_live_copy {
@@ -5321,11 +5384,20 @@ impl EngineHost {
                     self.pending_rest_to_live_copy = false;
                     self.skinner.mark_dirty();
                 }
-                return self
+                ran |= self
                     .skinner
                     .encode_skin_pass(device, queue, encoder, &self.pool);
             }
-            return false;
+            if self.gpu_semantic_motion.needs_dispatch() {
+                self.pool.ensure_live_allocated(device, queue);
+                if self.pending_rest_to_live_copy {
+                    self.pool.copy_rest_to_live(encoder);
+                    self.pending_rest_to_live_copy = false;
+                }
+                let t = self.elapsed_anim;
+                ran |= self.encode_semantic_motion_pass(device, queue, encoder, 1.0 / 60.0, t);
+            }
+            return ran;
         }
 
         let ticks = self.pending_anim_ticks;
@@ -5338,7 +5410,8 @@ impl EngineHost {
             || self.terrain_trails.has_terrain_splats()
             || self.chemistry_surface.needs_pass()
             || self.wind_state.config.enabled
-            || self.gpu_wind_foliage.needs_pass();
+            || self.gpu_wind_foliage.needs_pass()
+            || self.gpu_semantic_motion.needs_dispatch();
         if need_live_pass {
             self.pool.ensure_live_allocated(device, queue);
             if self.pending_rest_to_live_copy {
@@ -5379,10 +5452,17 @@ impl EngineHost {
                 false
             };
             let foliage_ran = self.encode_wind_foliage_pass(device, queue, encoder, tick_dt);
-            if skinned || foliage_ran {
+            let sem_ran = self.encode_semantic_motion_pass(
+                device,
+                queue,
+                encoder,
+                tick_dt,
+                sim_time as f32,
+            );
+            if skinned || foliage_ran || sem_ran {
                 self.pool.mark_dynamic_shadow_dirty();
             }
-            return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran;
+            return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
         }
         ran_cpu
     }
@@ -5684,6 +5764,7 @@ impl EngineHost {
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
+            self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
             self.dynamic_splat_ranges = assembled
                 .dynamic_splat_bindings
@@ -6631,6 +6712,7 @@ impl EngineHost {
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
             let wind_bindings = meta.wind_foliage_bindings.clone();
             self.upload_wind_foliage_bindings(device, &wind_bindings);
+            self.sync_semantic_motion_bindings(device);
             self.mpm_meta = Some(meta);
             self.pool_splats_cpu = wb.splats;
             self.sync_play_mpm_live_overlay(device, queue, pw);
@@ -6668,6 +6750,7 @@ impl EngineHost {
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
             self.entity_to_instance = assembled.entity_to_instance;
+            self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
             self.dynamic_splat_ranges = assembled
                 .dynamic_splat_bindings
@@ -8059,6 +8142,13 @@ impl EngineHost {
             self.chemistry_surface
                 .encode_pass(device, queue, &mut enc, &self.pool, trails_ran);
             self.encode_wind_foliage_pass(device, queue, &mut enc, self.pending_sim_dt);
+            self.encode_semantic_motion_pass(
+                device,
+                queue,
+                &mut enc,
+                self.pending_sim_dt,
+                self.clock.sim_time as f32,
+            );
             queue.submit(Some(enc.finish()));
             live_copied_needs_mpm_sync = self.mode.is_playing() && self.mpm.particle_count() > 0;
         }
@@ -8324,7 +8414,7 @@ impl EngineHost {
         }
     }
 
-    /// Sync `VideoSourceComp`, `TexturedSurfaceComp`, and offscreen RTT `UiCanvasComp` batches to `SplatRenderer`.
+    /// Sync `VideoSourceComp` and offscreen RTT `UiCanvasComp` batches to `SplatRenderer`.
     pub fn sync_dynamic_surfaces_and_videos(
         &mut self,
         device: &wgpu::Device,
@@ -8333,7 +8423,7 @@ impl EngineHost {
         advance_time: bool,
     ) {
         if let Some(ref mut pw) = self.play_world {
-            crate::video_bridge::sync_textured_surfaces_and_videos(
+            crate::video_bridge::sync_dynamic_textures_and_videos(
                 pw,
                 &self.state.assets,
                 device,
@@ -8344,7 +8434,7 @@ impl EngineHost {
                 advance_time,
             );
         } else {
-            crate::video_bridge::sync_textured_surfaces_and_videos(
+            crate::video_bridge::sync_dynamic_textures_and_videos(
                 &mut self.state.world,
                 &self.state.assets,
                 device,
@@ -8659,12 +8749,13 @@ impl EngineHost {
             .get("dry_run")
             .and_then(|v| v.as_bool())
             .unwrap_or(false);
+        let (eff_scope, wf_gate_hint) = self.effective_agent_scope();
         let req_scope = params
             .get("_scope")
             .and_then(|v| v.as_str())
             .and_then(engine_command::CapabilityScope::parse_str)
-            .map(|s| self.active_scope.intersect(s))
-            .unwrap_or(self.active_scope);
+            .map(|s| eff_scope.intersect(s))
+            .unwrap_or(eff_scope);
         let call_source = match params.get("_source").and_then(|v| v.as_str()) {
             Some("mcp") => engine_pipeline::AgentCallSource::Mcp,
             Some("cli") => engine_pipeline::AgentCallSource::Cli,
@@ -8675,18 +8766,43 @@ impl EngineHost {
         };
         let args_summary = engine_pipeline::summarize_json_compact(&params, 160);
 
-        // CapabilityScope fence BEFORE execution (prevents local control-plane privilege bypass)
-        let res = if method != "engine.harness_monitor" && !req_scope.allows(access_mode) {
-            let diag = engine_ecs::validation::AgentDiagnostic::new(
-                "SCOPE_DENIED",
-                method,
-                format!(
-                    "RPC method '{method}' requires {:?}, which is denied by active CapabilityScope {:?}.",
-                    access_mode, req_scope
-                ),
-                Vec::new(),
-                "Raise active scope in Studio -> Agent Harness (Live Monitor) or call read-only inspection methods.",
-            );
+        // Harness control-plane RPCs bypass Agent scope freeze so external `splax-harness`
+        // can always inspect telemetry, unfreeze ReadOnly, focus entities, and manage workflows.
+        let is_harness_control_plane = matches!(
+            method,
+            "engine.harness_monitor"
+                | "engine.harness_set_scope"
+                | "engine.harness_focus_entity"
+                | "engine.harness_workflow"
+        );
+
+        // CapabilityScope + strict Workflow stage fence BEFORE execution
+        let res = if !is_harness_control_plane && !req_scope.allows(access_mode) {
+            let is_wf_blocked = self.active_scope.allows(access_mode) && wf_gate_hint.is_some();
+            let diag = if is_wf_blocked {
+                engine_ecs::validation::AgentDiagnostic::new(
+                    "WORKFLOW_STAGE_GATE_BLOCKED",
+                    method,
+                    format!(
+                        "RPC method '{method}' ({:?}) blocked by strict workflow stage gate. {}",
+                        access_mode,
+                        wf_gate_hint.as_deref().unwrap_or("")
+                    ),
+                    Vec::new(),
+                    "Call `splax_workflow_status` to inspect missing Design/Reference artifacts or Human approval, then advance the workflow via `splax_workflow_advance`.",
+                )
+            } else {
+                engine_ecs::validation::AgentDiagnostic::new(
+                    "SCOPE_DENIED",
+                    method,
+                    format!(
+                        "RPC method '{method}' requires {:?}, which is denied by active CapabilityScope {:?}.",
+                        access_mode, req_scope
+                    ),
+                    Vec::new(),
+                    "Raise active scope in external `splax-harness` (Live Monitor) or call read-only inspection methods.",
+                )
+            };
             Err((-32003, diag.to_tagged_string()))
         } else {
             self.handle_rpc_inner(device, queue, method, params)
@@ -8774,7 +8890,7 @@ impl EngineHost {
         res
     }
 
-    fn handle_rpc_inner(
+    pub(crate) fn handle_rpc_inner(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,

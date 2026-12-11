@@ -250,6 +250,8 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "procedural_sdf"
         | "pixel_material"
         | "material_palette"
+        | "custom_normal_map"
+        | "semantic_motion"
         | "splat_paint_layer"
         | "sprite_extrude"
         | "vegetation"
@@ -261,7 +263,6 @@ pub fn component_category(type_id: &str) -> ComponentCategory {
         | "bone_socket"
         | "procedural_anim"
         | "prefab_ref"
-        | "textured_surface"
         | "dynamic_splat" => ComponentCategory::RenderingGeometry,
 
         "video_source" | "custom_render_pass" => ComponentCategory::RenderingGeometry,
@@ -1156,7 +1157,7 @@ mod tests {
     #[test]
     fn all_50_registered_inspectors_map_to_explicit_categories() {
         let list = components_ui::registered_component_inspectors();
-        assert_eq!(list.len(), 62);
+        assert_eq!(list.len(), 63);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
         for insp in &list {
             let cat = component_category(insp.type_id());
@@ -1170,6 +1171,6 @@ mod tests {
                 cat
             );
         }
-        assert_eq!(counts.values().sum::<usize>(), 62);
+        assert_eq!(counts.values().sum::<usize>(), 63);
     }
 }

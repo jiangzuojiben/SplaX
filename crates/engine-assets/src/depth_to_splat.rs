@@ -4,6 +4,11 @@
 //! Performs perspective (or orthographic) back-projection, depth-discontinuity flying-pixel culling,
 //! central-difference surface normal estimation, and footprint-adaptive Gaussian covariance fitting.
 
+use crate::normal_map_apply::{
+    apply_object_space_normal, apply_tangent_space_normal, decode_rgb_normal,
+    pack_normal_raw_anim_byte,
+};
+use engine_core::render_settings::{NormalMapSpace, encode_semantic_motion_slot};
 use engine_splat::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, covariance_from_basis, tangent_basis,
 };
@@ -28,6 +33,19 @@ pub struct DepthImportOptions {
     pub discontinuity_threshold: f32,
     /// Apply SplaX crisp pixel-art `HardDisc` footprint (default `true`).
     pub stylize_pixel: bool,
+    /// Coordinate space of optional external normal map (`ObjectSpace` = DSINE/Marigold direct normals; `TangentSpace` = bump/detail perturbation).
+    #[serde(default)]
+    pub normal_space: NormalMapSpace,
+    /// Flip green channel on external normal maps (DirectX `-Y` convention).
+    #[serde(default)]
+    pub normal_flip_y: bool,
+    /// Blend/perturbation strength for external normal maps (default `1.0`).
+    #[serde(default = "default_depth_normal_strength")]
+    pub normal_strength: f32,
+}
+
+fn default_depth_normal_strength() -> f32 {
+    1.0
 }
 
 impl Default for DepthImportOptions {
@@ -40,6 +58,9 @@ impl Default for DepthImportOptions {
             stride: 2,
             discontinuity_threshold: 0.08,
             stylize_pixel: true,
+            normal_space: NormalMapSpace::ObjectSpace,
+            normal_flip_y: false,
+            normal_strength: 1.0,
         }
     }
 }
@@ -49,6 +70,26 @@ pub fn decode_depth_rgbd_to_splats(
     name: impl Into<String>,
     rgb_bytes: &[u8],
     depth_bytes: &[u8],
+    opts: &DepthImportOptions,
+) -> Result<WorldBuffer, String> {
+    decode_depth_rgbd_extended_to_splats(name, rgb_bytes, depth_bytes, None, None, opts)
+}
+
+/// Decode an RGB image + Depth map + optional pixel-aligned AI NormalMap + optional Semantic Motion Mask
+/// into a 3D `WorldBuffer` of oriented surface splats.
+///
+/// - `normal_bytes`: pixel-aligned RGB normal map (e.g. DSINE / Marigold / StableNormal), directly injected
+///   into each splat's normal and covariance orientation instead of finite-difference depth derivatives.
+/// - `semantic_mask_bytes`: optional RGBA mask encoding per-splat semantic micro-motion:
+///   - `R`: semantic slot (`0` = rigid Static, `1..=15` -> encoded as `64 + slot` in `anim_extra.w`)
+///   - `G`: per-splat motion amplitude weight `[0..1]` stored in `anim_extra.z` (`range`)
+///   - `B`: local cluster/phase seed `[0..TAU]` stored in `anim_extra.x` (`phase`)
+pub fn decode_depth_rgbd_extended_to_splats(
+    name: impl Into<String>,
+    rgb_bytes: &[u8],
+    depth_bytes: &[u8],
+    normal_bytes: Option<&[u8]>,
+    semantic_mask_bytes: Option<&[u8]>,
     opts: &DepthImportOptions,
 ) -> Result<WorldBuffer, String> {
     let rgb_img = image::load_from_memory(rgb_bytes)
@@ -70,6 +111,34 @@ pub fn decode_depth_rgbd_to_splats(
         depth_dyn
     };
     let depth_luma16 = depth_resized.to_luma16();
+
+    // Optional pixel-aligned custom normal map
+    let normal_rgba = if let Some(nb) = normal_bytes {
+        let dyn_n = image::load_from_memory(nb)
+            .map_err(|e| format!("Failed to decode Normal map image: {e}"))?;
+        let resized = if dyn_n.width() != w || dyn_n.height() != h {
+            dyn_n.resize_exact(w, h, image::imageops::FilterType::Triangle)
+        } else {
+            dyn_n
+        };
+        Some(resized.to_rgba8())
+    } else {
+        None
+    };
+
+    // Optional pixel-aligned semantic micro-motion mask (R=slot 0..15, G=weight 0..255, B=phase/cluster)
+    let mask_rgba = if let Some(mb) = semantic_mask_bytes {
+        let dyn_m = image::load_from_memory(mb)
+            .map_err(|e| format!("Failed to decode Semantic mask image: {e}"))?;
+        let resized = if dyn_m.width() != w || dyn_m.height() != h {
+            dyn_m.resize_exact(w, h, image::imageops::FilterType::Nearest)
+        } else {
+            dyn_m
+        };
+        Some(resized.to_rgba8())
+    } else {
+        None
+    };
 
     let near = opts.near.clamp(0.05, 100.0);
     let far = opts.far.max(near + 0.05).min(500.0);
@@ -146,6 +215,28 @@ pub fn decode_depth_rgbd_to_splats(
                 n = -n;
             }
 
+            if let Some(ref n_img) = normal_rgba {
+                let np = n_img.get_pixel(x, y).0;
+                if np[3] >= 12 {
+                    let decoded = decode_rgb_normal(
+                        [
+                            np[0] as f32 / 255.0,
+                            np[1] as f32 / 255.0,
+                            np[2] as f32 / 255.0,
+                        ],
+                        opts.normal_flip_y,
+                    );
+                    n = match opts.normal_space {
+                        NormalMapSpace::ObjectSpace => {
+                            apply_object_space_normal(n, decoded, opts.normal_strength)
+                        }
+                        NormalMapSpace::TangentSpace => {
+                            apply_tangent_space_normal(n, decoded, opts.normal_strength)
+                        }
+                    };
+                }
+            }
+
             let pixel_world_sz = if ortho {
                 (2.0 / h as f32) * (stride as f32)
             } else {
@@ -156,7 +247,21 @@ pub fn decode_depth_rgbd_to_splats(
             let (t1, t2) = tangent_basis(n);
             let cov = covariance_from_basis(t1, t2, n, sigma_t, sigma_t, sigma_n);
 
-            splats.push(SplatGpu::new(
+            let (anim_byte, phase, speed, weight) = if let Some(ref m_img) = mask_rgba {
+                let mp = m_img.get_pixel(x, y).0;
+                let slot = mp[0].min(15);
+                if slot > 0 && mp[1] > 4 {
+                    let w_norm = mp[1] as f32 / 255.0;
+                    let ph = (mp[2] as f32 / 255.0) * std::f32::consts::TAU;
+                    (encode_semantic_motion_slot(slot), ph, 1.0, w_norm)
+                } else {
+                    (0u8, 0.0, 0.0, 0.0)
+                }
+            } else {
+                (0u8, 0.0, 0.0, 0.0)
+            };
+
+            let mut sp = SplatGpu::new(
                 p,
                 (px[3] as f32 / 255.0).clamp(0.05, 1.0),
                 cov,
@@ -167,10 +272,14 @@ pub fn decode_depth_rgbd_to_splats(
                 ((x.wrapping_mul(31) ^ y.wrapping_mul(17)) & 0xFF) as u8,
                 n,
                 AnimMode::Static,
-                0.0,
-                0.0,
-                0.0,
-            ));
+                phase,
+                speed,
+                weight,
+            );
+            if anim_byte != 0 {
+                sp.anim_extra[3] = pack_normal_raw_anim_byte(n, anim_byte);
+            }
+            splats.push(sp);
         }
     }
 

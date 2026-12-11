@@ -1,4 +1,4 @@
-use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
+use engine_core::render_ext::VideoSourceKind;
 use engine_core::render_settings::{AnimMode, AssetId};
 use glam::{EulerRot, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
@@ -734,67 +734,6 @@ impl Default for CameraComp {
 }
 
 // ─────────────────────────── M2 / M3 Extensibility Components (L1 Pure Data) ───────────────────────────
-
-fn default_surface_color() -> [u8; 3] {
-    [255, 255, 255]
-}
-fn default_roughness_half() -> f32 {
-    0.55
-}
-
-/// Optional 3D textured triangle surface participating in the unified G-Buffer & emissive HDR pass
-/// alongside 3DGS splats (enables 3D CRT/monitor screens bound to UI RTT/video, crisp polygon walls, water planes).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-pub struct TexturedSurfaceComp {
-    #[serde(default)]
-    pub mesh: TexturedSurfaceMeshKind,
-    /// Static `res://...` image URI OR `dyn://<slot>` dynamic/RTT/video texture slot.
-    #[serde(default)]
-    pub albedo_tex: Option<String>,
-    /// Optional per-texel HDR emissive texture URI (`res://...` or `dyn://<slot>`).
-    #[serde(default)]
-    pub emissive_tex: Option<String>,
-    #[serde(default = "default_surface_color")]
-    pub base_color: [u8; 3],
-    #[serde(default)]
-    pub emissive_color: [f32; 3],
-    #[serde(default)]
-    pub emissive_intensity: f32,
-    #[serde(default = "default_roughness_half")]
-    pub roughness: f32,
-    #[serde(default)]
-    pub metallic: f32,
-    #[serde(default = "default_true")]
-    pub double_sided: bool,
-    #[serde(default)]
-    pub outline_group_id: u16,
-    #[serde(default)]
-    pub cast_shadows: bool,
-    #[serde(default = "default_true")]
-    pub pixel_filter_nearest: bool,
-    #[serde(default = "default_true")]
-    pub enabled: bool,
-}
-
-impl Default for TexturedSurfaceComp {
-    fn default() -> Self {
-        Self {
-            mesh: TexturedSurfaceMeshKind::default(),
-            albedo_tex: None,
-            emissive_tex: None,
-            base_color: default_surface_color(),
-            emissive_color: [1.0, 1.0, 1.0],
-            emissive_intensity: 0.0,
-            roughness: default_roughness_half(),
-            metallic: 0.0,
-            double_sided: true,
-            outline_group_id: 0,
-            cast_shadows: false,
-            pixel_filter_nearest: true,
-            enabled: true,
-        }
-    }
-}
 
 /// Video / animated frame pump writing frames into a named `DynamicTexturePool` slot (`dyn://<target_slot>`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]

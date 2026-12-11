@@ -140,6 +140,7 @@ pub struct MenuBarActions {
     pub toggle_log_drawer: bool,
     pub open_command_palette: bool,
     pub open_shortcuts_modal: bool,
+    pub launch_external_harness: bool,
     pub duplicate_selected: bool,
     pub delete_selected: bool,
     pub rename_selected: bool,
@@ -473,6 +474,14 @@ pub fn draw_menu_bar(
             ui.set_min_width(230.0);
             if ui.button("Command Palette...   (Ctrl+P)").clicked() {
                 out.open_command_palette = true;
+                ui.close_menu();
+            }
+            if ui
+                .button("Launch Agent Harness (External Window)...")
+                .on_hover_text("Open standalone `splax-harness` Unreal-Canvas Workflow & Live Monitor window attached to this Studio")
+                .clicked()
+            {
+                out.launch_external_harness = true;
                 ui.close_menu();
             }
             ui.separator();
@@ -814,6 +823,31 @@ pub fn draw_main_toolbar(
             .clicked()
             {
                 project_ui.show_settings_modal = true;
+            }
+
+            {
+                let (eff_scope, _) = host.effective_agent_scope();
+                let scope_col = match eff_scope {
+                    engine_command::CapabilityScope::ReadOnly => theme::ERROR_RED,
+                    engine_command::CapabilityScope::SceneAuthor => theme::PAUSE_AMBER,
+                    engine_command::CapabilityScope::ScriptAuthor => egui::Color32::from_rgb(185, 145, 250),
+                    engine_command::CapabilityScope::FullControl => theme::PLAY_GREEN,
+                };
+                if icons::icon_label_button(
+                    ui,
+                    IconKind::Sequence,
+                    scope_col,
+                    "Harness",
+                    false,
+                )
+                .on_hover_text(format!(
+                    "Launch External Agent Harness Window (`splax-harness`)\nEffective Agent Scope: {}",
+                    eff_scope.label()
+                ))
+                .clicked()
+                {
+                    out.launch_external_harness = true;
+                }
             }
 
             if icons::small_icon_button(ui, IconKind::Search, theme::TEXT_SECONDARY, 22.0)

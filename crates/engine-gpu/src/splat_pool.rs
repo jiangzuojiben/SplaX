@@ -119,6 +119,10 @@ pub struct DualDrawIndirectArgs {
 pub struct GpuSplatPool {
     pub rest_splats_buf: wgpu::Buffer,
     pub live_splats_buf: wgpu::Buffer,
+    /// Per-splat world-space motion delta `[prev_wp - cur_wp, bitcast(trail_color_packed)]` (16B/splat).
+    /// Lazily allocated alongside `live_splats_buf` (16B zero stub when static) for exact `gbuf_velocity`
+    /// across SemanticMotion, WindFoliage, and Niagara 3D VFX dust motes.
+    pub motion_delta_buf: wgpu::Buffer,
     pub splat_instance_ids_buf: wgpu::Buffer,
     pub instances_buf: wgpu::Buffer,
     /// Previous-frame `GpuInstance[]` snapshot used for per-splat motion vector calculation.
@@ -214,7 +218,7 @@ impl GpuSplatPool {
     pub fn new(device: &wgpu::Device, initial_count: usize) -> Self {
         let padded = Self::padded_for(initial_count);
         let alloc_live = padded < LAZY_LIVE_SPLAT_THRESHOLD;
-        let (rest, live, inst_ids, proj, keys, vals) =
+        let (rest, live, motion_delta, inst_ids, proj, keys, vals) =
             allocate_buffers(device, padded, alloc_live);
         let instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
         let prev_instances_buf = allocate_instances_buffer(device, INITIAL_INSTANCE_CAPACITY);
@@ -251,6 +255,7 @@ impl GpuSplatPool {
         Self {
             rest_splats_buf: rest,
             live_splats_buf: live,
+            motion_delta_buf: motion_delta,
             splat_instance_ids_buf: inst_ids,
             instances_buf,
             prev_instances_buf,
@@ -487,12 +492,25 @@ impl GpuSplatPool {
     pub fn ensure_live_allocated(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let needed_bytes =
             (self.capacity_padded.max(POOL_BLOCK_ALIGN) as u64) * std::mem::size_of::<SplatGpu>() as u64;
-        if self.live_allocated && self.live_splats_buf.size() >= needed_bytes {
+        let needed_motion_bytes =
+            (self.capacity_padded.max(POOL_BLOCK_ALIGN) as u64) * 16;
+        if self.live_allocated
+            && self.live_splats_buf.size() >= needed_bytes
+            && self.motion_delta_buf.size() >= needed_motion_bytes
+        {
             return;
         }
         let live = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("pool_live_splats"),
             size: needed_bytes,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::COPY_DST
+                | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let motion_delta = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("pool_motion_delta"),
+            size: needed_motion_bytes,
             usage: wgpu::BufferUsages::STORAGE
                 | wgpu::BufferUsages::COPY_DST
                 | wgpu::BufferUsages::COPY_SRC,
@@ -507,8 +525,48 @@ impl GpuSplatPool {
             queue.submit(Some(enc.finish()));
         }
         self.live_splats_buf = live;
+        self.motion_delta_buf = motion_delta;
         self.live_allocated = true;
         self.generation = next_generation();
+    }
+
+    /// Resolve the contiguous base splat slice `(start_splat, count)` owned by `inst_idx`, if any.
+    pub fn base_instance_range(&self, inst_idx: u32) -> Option<(u32, u32)> {
+        let mut first = u32::MAX;
+        let mut last = 0u32;
+        for &(i, start, end) in &self.base_instance_runs {
+            if i == inst_idx && end > start {
+                first = first.min(start);
+                last = last.max(end);
+            }
+        }
+        if first < last {
+            Some((first, last - first))
+        } else {
+            None
+        }
+    }
+
+    /// Clear all per-splat motion deltas in `motion_delta_buf` to zero (call on Stop or before frame passes).
+    pub fn encode_clear_motion_deltas(&self, encoder: &mut wgpu::CommandEncoder) {
+        if self.live_allocated && self.motion_delta_buf.size() >= 16 {
+            encoder.clear_buffer(&self.motion_delta_buf, 0, None);
+        }
+    }
+
+    /// Write per-splat motion deltas (`[prev_wp - cur_wp, bitcast(trail_rgb)]`) for the live overlay tail `[base_splat_count ..]`.
+    pub fn write_overlay_motion_deltas(&self, queue: &wgpu::Queue, deltas: &[[f32; 4]]) {
+        if !self.live_allocated || deltas.is_empty() {
+            return;
+        }
+        let max_slots = (self.motion_delta_buf.size() / 16) as usize;
+        let base_s = self.base_splat_count as usize;
+        if base_s >= max_slots {
+            return;
+        }
+        let n = deltas.len().min(max_slots - base_s);
+        let off = (base_s as u64) * 16;
+        write_buffer_chunked(queue, &self.motion_delta_buf, off, bytemuck::cast_slice(&deltas[..n]));
     }
 
     /// Approximate total GPU VRAM bytes currently owned by `GpuSplatPool` storage buffers.
@@ -592,10 +650,11 @@ impl GpuSplatPool {
         let reallocated = padded > self.capacity_padded;
         if reallocated {
             let alloc_live = self.use_live || padded < LAZY_LIVE_SPLAT_THRESHOLD;
-            let (rest, live, inst_ids, proj, keys, vals) =
+            let (rest, live, motion_delta, inst_ids, proj, keys, vals) =
                 allocate_buffers(device, padded, alloc_live);
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.motion_delta_buf = motion_delta;
             self.live_allocated = alloc_live;
             self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
@@ -1106,10 +1165,11 @@ impl GpuSplatPool {
         let alloc_live = self.use_live || padded_cap < LAZY_LIVE_SPLAT_THRESHOLD;
 
         if padded_cap > self.capacity_padded || self.live_allocated != alloc_live {
-            let (rest, live, inst_ids, proj, keys, vals) =
+            let (rest, live, motion_delta, inst_ids, proj, keys, vals) =
                 allocate_buffers(device, padded_cap, alloc_live);
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.motion_delta_buf = motion_delta;
             self.live_allocated = alloc_live;
             self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
@@ -1420,20 +1480,25 @@ impl GpuSplatPool {
             } else {
                 grown
             };
-            let (rest, live, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap, true);
+            let (rest, live, motion_delta, inst_ids, proj, keys, vals) = allocate_buffers(device, new_cap, true);
             if base_s > 0 {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("pool_overlay_grow_copy"),
                 });
                 let splat_bytes = (base_s as u64) * std::mem::size_of::<SplatGpu>() as u64;
+                let motion_bytes = (base_s as u64) * 16;
                 let id_bytes = (base_s as u64) * std::mem::size_of::<u32>() as u64;
                 enc.copy_buffer_to_buffer(&self.rest_splats_buf, 0, &rest, 0, splat_bytes);
                 enc.copy_buffer_to_buffer(&self.live_splats_buf, 0, &live, 0, splat_bytes);
+                if self.motion_delta_buf.size() >= motion_bytes {
+                    enc.copy_buffer_to_buffer(&self.motion_delta_buf, 0, &motion_delta, 0, motion_bytes);
+                }
                 enc.copy_buffer_to_buffer(&self.splat_instance_ids_buf, 0, &inst_ids, 0, id_bytes);
                 queue.submit(Some(enc.finish()));
             }
             self.rest_splats_buf = rest;
             self.live_splats_buf = live;
+            self.motion_delta_buf = motion_delta;
             self.live_allocated = true;
             self.splat_instance_ids_buf = inst_ids;
             self.projected_buf = proj;
@@ -1850,6 +1915,7 @@ fn allocate_buffers(
     wgpu::Buffer,
     wgpu::Buffer,
     wgpu::Buffer,
+    wgpu::Buffer,
 ) {
     let n = padded_n.max(POOL_BLOCK_ALIGN) as u64;
     let splat_bytes = n * std::mem::size_of::<SplatGpu>() as u64;
@@ -1870,6 +1936,16 @@ fn allocate_buffers(
             "pool_live_splats_lazy_stub"
         }),
         size: if alloc_live { splat_bytes } else { 64 },
+        usage: splat_usage,
+        mapped_at_creation: false,
+    });
+    let motion_delta = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some(if alloc_live {
+            "pool_motion_delta"
+        } else {
+            "pool_motion_delta_lazy_stub"
+        }),
+        size: if alloc_live { n * 16 } else { 16 },
         usage: splat_usage,
         mapped_at_creation: false,
     });
@@ -1899,7 +1975,7 @@ fn allocate_buffers(
         usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     });
-    (rest, live, inst_ids, proj, keys, vals)
+    (rest, live, motion_delta, inst_ids, proj, keys, vals)
 }
 
 #[cfg(test)]

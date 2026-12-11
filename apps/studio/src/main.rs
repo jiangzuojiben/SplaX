@@ -336,8 +336,17 @@ impl StudioState {
             self.viewport
                 .ensure_size(&self.gpu.device, &mut self.egui_renderer, w, h);
         }
+        let launch_harness = editor_out.launch_external_harness;
         self.editor
             .apply_output(&self.gpu.device, &self.gpu.queue, &mut self.host, editor_out);
+        if launch_harness {
+            let pid = std::process::id().to_string();
+            let proj_root = self.host.harness_workspace_root();
+            match spawn_external_harness_window(&pid, &proj_root) {
+                Ok(msg) => self.host.status_message = msg,
+                Err(err) => self.host.status_message = err,
+            }
+        }
         if self.host.state.world.meta.name != self.last_ipc_scene_name {
             self.last_ipc_scene_name = self.host.state.world.meta.name.clone();
             if let Some(ref mut ipc) = self.ipc {
@@ -411,6 +420,38 @@ impl ApplicationHandler<AppEvent> for StudioApp {
             state.window.request_redraw();
         }
     }
+}
+
+fn spawn_external_harness_window(pid: &str, project_root: &std::path::Path) -> Result<String, String> {
+    let exe_name = if cfg!(windows) {
+        "splax-harness.exe"
+    } else {
+        "splax-harness"
+    };
+    let candidate = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join(exe_name)))
+        .filter(|p| p.exists())
+        .unwrap_or_else(|| PathBuf::from(exe_name));
+
+    std::process::Command::new(&candidate)
+        .arg("--attach")
+        .arg(pid)
+        .arg("--project")
+        .arg(project_root)
+        .spawn()
+        .map(|child| {
+            format!(
+                "Launched external Agent Harness window (pid={}, attached to Studio PID {pid})",
+                child.id()
+            )
+        })
+        .map_err(|e| {
+            format!(
+                "Could not launch `{}` ({e}). Build it first with `cargo build -p splax-harness`.",
+                candidate.display()
+            )
+        })
 }
 
 fn main() {

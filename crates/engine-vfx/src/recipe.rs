@@ -46,6 +46,8 @@ pub enum VfxShadingMode {
     OpaqueUnlit,
     OpaqueLit,
     VolumetricGlow,
+    /// Writes crisp 3D depth to G-Buffer (true foreground occlusion) + custom per-emitter HDR emissive glow!
+    OpaqueEmissive,
 }
 
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

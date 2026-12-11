@@ -7,9 +7,6 @@ fn default_true() -> bool {
 fn default_fps_24() -> f32 {
     24.0
 }
-fn default_one() -> f32 {
-    1.0
-}
 
 /// Texture pixel format for runtime `DynamicTexturePool` & Custom RenderGraph transient textures.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -97,51 +94,6 @@ impl Default for VideoSourceKind {
     }
 }
 
-/// Procedural triangle mesh primitive for `TexturedSurfaceComp`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-pub enum TexturedSurfaceMeshKind {
-    Quad {
-        #[serde(default = "default_one")]
-        width: f32,
-        #[serde(default = "default_one")]
-        height: f32,
-    },
-    PlaneGrid {
-        #[serde(default = "default_two")]
-        width: f32,
-        #[serde(default = "default_two")]
-        height: f32,
-        #[serde(default = "default_segs")]
-        segs_x: u32,
-        #[serde(default = "default_segs")]
-        segs_y: u32,
-    },
-    BoxCube {
-        #[serde(default = "default_cube")]
-        size: [f32; 3],
-    },
-}
-
-fn default_two() -> f32 {
-    2.0
-}
-fn default_segs() -> u32 {
-    8
-}
-fn default_cube() -> [f32; 3] {
-    [1.0, 1.0, 1.0]
-}
-
-impl Default for TexturedSurfaceMeshKind {
-    fn default() -> Self {
-        Self::Quad {
-            width: 1.6,
-            height: 1.0,
-        }
-    }
-}
-
 /// Standard RenderGraph hook stages where project-level `.rgraph.ron` pipelines may inject passes.
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -211,6 +163,7 @@ pub fn is_engine_3d_upstream_tex(name: &str) -> bool {
             | "gbuf_pbr"
             | "gbuf_mat_kind"
             | "gbuf_instance"
+            | "gbuf_velocity"
     )
 }
 

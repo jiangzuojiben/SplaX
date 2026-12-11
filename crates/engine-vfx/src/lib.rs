@@ -6,6 +6,7 @@ pub mod contacts;
 pub mod recipe;
 pub mod ribbon;
 pub mod simulator;
+pub mod system;
 
 pub use components::{SurfaceMaterialComp, VfxEmitterComp};
 pub use contacts::{
@@ -19,6 +20,11 @@ pub use recipe::{
 };
 pub use ribbon::{MAX_RIBBON_HISTORY, RibbonRenderMode, RibbonSamplePoint, RibbonTrailComp};
 pub use simulator::{ActiveVfxInstance, TransientContactMark, VfxOverlayOutput, VfxSimulator};
+pub use system::{
+    MAX_SYSTEM_EMITTERS, ParticleOrientation, ParticleTrailRendererDef, SimTarget,
+    SplatRendererDef, VfxEmitterDef, VfxParamValue, VfxRendererDef, VfxSpawnModule,
+    VfxSystemAsset, VfxUpdateModule,
+};
 
 #[cfg(test)]
 mod tests {
@@ -117,5 +123,57 @@ mod tests {
         assert_eq!(plan.audio_event.as_deref(), Some("Play_Impact_Metal_Stone"));
         assert!(plan.contact_mark.is_some());
         assert!(plan.rumble.is_some());
+    }
+
+    #[test]
+    fn niagara_floating_dust_motes_prewarm_box_wrap_trails_and_velocity() {
+        let sys = VfxSystemAsset::preset_floating_dust_motes();
+        assert!(sys.validate().is_empty());
+        let ron_s = sys.to_ron_pretty().unwrap();
+        let back = VfxSystemAsset::from_ron(&ron_s).unwrap();
+        assert_eq!(sys, back);
+
+        // Lossless conversion from legacy VfxRecipeAsset
+        let legacy = VfxRecipeAsset::preset_metal_sparks();
+        let converted = VfxSystemAsset::from(&legacy);
+        assert!(converted.validate().is_empty());
+        assert_eq!(converted.emitters.len(), legacy.layers.len());
+
+        let mut sim = VfxSimulator::default();
+        let h = sim
+            .spawn_system("floating_dust_motes", None, Vec3::ZERO, Vec3::Y, 1.0)
+            .expect("floating_dust_motes preset must spawn");
+        assert!(h > 0);
+        // Prewarm must populate steady-state population on frame 0!
+        assert!(
+            sim.particle_count() >= 100,
+            "prewarmed dust motes should reach steady-state count immediately, got {}",
+            sim.particle_count()
+        );
+        sim.step_with_wind(1.0 / 30.0, |_| None, |_| (Vec3::new(0.8, 0.1, 0.2), 0.3), 1.0);
+        let overlay = sim.build_overlay_splats(None, 4, 4, &[], 4.03);
+        assert!(
+            overlay.splats.len() >= 150,
+            "expected mote splats + particle trail splats, got {}",
+            overlay.splats.len()
+        );
+        assert_eq!(
+            overlay.splats.len(),
+            overlay.motion_deltas.len(),
+            "motion_deltas must stay 1:1 with emitted splats"
+        );
+        assert!(
+            overlay.materials.len() > 6,
+            "OpaqueEmissive custom mote material should append cleanly after base 6 slots"
+        );
+        let moving = overlay
+            .motion_deltas
+            .iter()
+            .filter(|d| (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 1e-8)
+            .count();
+        assert!(
+            moving >= 50,
+            "floating dust motes must emit non-zero per-splat world velocity deltas (moving={moving})"
+        );
     }
 }

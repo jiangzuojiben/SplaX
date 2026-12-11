@@ -59,6 +59,8 @@ struct GpuInstance {
 @group(0) @binding(7) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(8) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(9) var<storage, read> prev_instances: array<GpuInstance>;
+// 6/8 WebGPU Core storage buffers: per-splat world-space motion delta `(prev_wp - cur_wp, trail_tag)`
+@group(0) @binding(10) var<storage, read> splat_motion_delta: array<vec4<f32>>;
 
 struct VsOut {
     @invariant @builtin(position) clip_pos: vec4<f32>,
@@ -166,7 +168,8 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
     if (temporal.flags.x != 0u) {
         let splat_len = arrayLength(&raw_splats);
         let inst_len = min(arrayLength(&instances), arrayLength(&prev_instances));
-        let inst_idx = select(0u, p.entity_meta.x - 1u, p.entity_meta.x > 0u);
+        let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
+        let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
         if (splat_idx < splat_len && inst_idx < inst_len) {
             let s_raw = raw_splats[splat_idx];
             let inst_cur = instances[inst_idx];
@@ -180,12 +183,15 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
             }
             if ((style.counts_debug.w & 1u) != 0u) {
                 let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
-                if (anim_mode != 0u) {
+                if (anim_mode != 0u && anim_mode < 64u) {
                     cur_wp = evaluate_splat_animation(cur_wp, s_raw.anim_extra, anim_mode, cam.eye_time.w);
                     prev_wp = evaluate_splat_animation(prev_wp, s_raw.anim_extra, anim_mode, bitcast<f32>(temporal.flags.w));
                 }
             }
             world_delta = prev_wp - cur_wp;
+            if (splat_idx < arrayLength(&splat_motion_delta)) {
+                world_delta = world_delta + splat_motion_delta[splat_idx].xyz;
+            }
         }
     }
 

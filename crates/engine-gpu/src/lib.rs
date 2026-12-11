@@ -1,8 +1,10 @@
 pub mod chemistry_surface;
 pub mod context;
+pub mod semantic_motion;
 pub mod skinning;
 pub mod splat_pool;
 pub mod terrain_trails;
+pub mod vfx_gpu;
 pub mod wind_field;
 pub mod wind_foliage;
 

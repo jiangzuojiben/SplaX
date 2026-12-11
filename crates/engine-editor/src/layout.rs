@@ -23,6 +23,7 @@ pub enum EditorTab {
     ConsoleAndHistory,
     Profiler,
     RenderDebugger,
+    #[doc(hidden)]
     AgentPipeline,
     Timeline,
     Sequencer,
@@ -47,7 +48,6 @@ impl EditorTab {
         EditorTab::ConsoleAndHistory,
         EditorTab::Profiler,
         EditorTab::RenderDebugger,
-        EditorTab::AgentPipeline,
         EditorTab::Timeline,
         EditorTab::Sequencer,
         EditorTab::AudioMixer,
@@ -405,7 +405,11 @@ pub fn save_layout_ron(dock: &DockState<EditorTab>, path: &Path) -> Result<(), S
 
 pub fn load_layout_ron(path: &Path) -> Option<DockState<EditorTab>> {
     let text = std::fs::read_to_string(path).ok()?;
-    let parsed: PersistedLayout = ron::from_str(&text).ok()?;
+    let mut parsed: PersistedLayout = ron::from_str(&text).ok()?;
+    // Strip legacy embedded `AgentPipeline` tabs now that Agent Harness runs as an external window.
+    while let Some(loc) = parsed.dock_state.find_tab(&EditorTab::AgentPipeline) {
+        parsed.dock_state.remove_tab(loc);
+    }
     if parsed.dock_state.find_tab(&EditorTab::Viewport).is_none() {
         return None;
     }
@@ -447,6 +451,16 @@ mod tests {
         assert!(is_tab_open(&loaded, EditorTab::Hierarchy));
         assert!(is_tab_open(&loaded, EditorTab::EnvironmentLighting));
         assert!(is_tab_open(&loaded, EditorTab::PostProcess));
+        assert!(!EditorTab::ALL.contains(&EditorTab::AgentPipeline));
+
+        // Legacy layout containing embedded `AgentPipeline` must load cleanly and strip it
+        let mut legacy_dock = build_preset_dock(WorkspacePreset::DefaultUe5);
+        focus_or_open_tab(&mut legacy_dock, EditorTab::AgentPipeline);
+        assert!(is_tab_open(&legacy_dock, EditorTab::AgentPipeline));
+        save_layout_ron(&legacy_dock, &tmp).expect("save legacy");
+        let stripped = load_layout_ron(&tmp).expect("load legacy stripped");
+        assert!(is_tab_open(&stripped, EditorTab::Viewport));
+        assert!(!is_tab_open(&stripped, EditorTab::AgentPipeline));
         let _ = std::fs::remove_file(&tmp);
     }
 }

@@ -394,6 +394,7 @@ pub struct HookTexSlots {
     pub gbuf_pbr: Option<RgTextureId>,
     pub gbuf_mat_kind: Option<RgTextureId>,
     pub gbuf_instance: Option<RgTextureId>,
+    pub gbuf_velocity: Option<RgTextureId>,
     pub active_splats: Option<RgBufferId>,
     pub splat_count: u32,
 }
@@ -445,6 +446,12 @@ impl CustomRenderGraphRuntime {
         self.graphs
             .iter()
             .any(|g| g.spec.enabled && g.spec.hook == hook && !g.passes.is_empty())
+    }
+
+    pub fn has_any_enabled(&self) -> bool {
+        self.graphs
+            .iter()
+            .any(|g| g.spec.enabled && !g.passes.is_empty())
     }
 
     pub fn has_graph(&self, name: &str) -> bool {
@@ -957,6 +964,7 @@ impl CustomRenderGraphRuntime {
                     "gbuf_pbr" => s.gbuf_pbr,
                     "gbuf_mat_kind" => s.gbuf_mat_kind,
                     "gbuf_instance" => s.gbuf_instance,
+                    "gbuf_velocity" => s.gbuf_velocity,
                     _ => None,
                 }
             };

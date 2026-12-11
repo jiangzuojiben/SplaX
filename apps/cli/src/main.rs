@@ -543,6 +543,16 @@ enum Commands {
         #[command(subcommand)]
         action: cinematics_cmds::SeqAction,
     },
+    /// Extensible Agent-Native Workflows (strict Design -> Reference -> Modeling -> Verify/Rework & custom templates)
+    Workflow {
+        #[command(subcommand)]
+        action: agent_cmds::WorkflowAction,
+    },
+    /// External standalone Agent Harness (`splax-harness`) desktop launcher
+    Harness {
+        #[command(subcommand)]
+        action: agent_cmds::HarnessAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -1967,6 +1977,18 @@ enum AssetAction {
         fov_y_deg: f32,
         #[arg(long)]
         invert_depth: bool,
+        /// Optional pixel-aligned RGB normal map (PNG/JPEG/WebP, e.g. DSINE/Marigold/StableNormal)
+        #[arg(long)]
+        normal_map: Option<PathBuf>,
+        /// Normal map space: `object` (default) or `tangent`
+        #[arg(long, default_value = "object")]
+        normal_space: String,
+        /// Flip green channel on external normal map (DirectX -Y)
+        #[arg(long)]
+        normal_flip_y: bool,
+        /// Optional semantic micro-motion mask (R=slot 0..15, G=weight 0..255, B=phase)
+        #[arg(long)]
+        semantic_mask: Option<PathBuf>,
     },
     /// Import an Aseprite JSON + PNG sprite sheet into extruded 3D splat flipbook frames
     ImportAseprite {
@@ -2924,6 +2946,10 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         ),
         Commands::Mcp { .. } => unreachable!("handled before CLI envelope dispatch"),
         Commands::Ptc { action } => agent_cmds::run_ptc_live(&rpc, action),
+        Commands::Workflow { action } => agent_cmds::run_workflow_live(&rpc, action),
+        Commands::Harness { action } => {
+            agent_cmds::run_harness_open(action, cli.project.as_deref())
+        }
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
@@ -4888,6 +4914,15 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             cli.in_place,
             cli.out.as_deref(),
         ),
+        Commands::Workflow { action } => agent_cmds::run_workflow_offline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+        ),
+        Commands::Harness { action } => {
+            agent_cmds::run_harness_open(action, cli.project.as_deref())
+        }
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
         Commands::Cam { action } => {
             cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
@@ -5498,11 +5533,31 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 far_depth,
                 fov_y_deg,
                 invert_depth,
+                normal_map,
+                normal_space,
+                normal_flip_y,
+                semantic_mask,
             } => {
                 let rgb_bytes = std::fs::read(rgb)
                     .map_err(|e| CliErr::internal(format!("Failed to read RGB '{}': {e}", rgb.display())))?;
                 let depth_bytes = std::fs::read(depth)
                     .map_err(|e| CliErr::internal(format!("Failed to read depth '{}': {e}", depth.display())))?;
+                let normal_bytes = match normal_map {
+                    Some(p) => Some(std::fs::read(p).map_err(|e| {
+                        CliErr::internal(format!("Failed to read normal map '{}': {e}", p.display()))
+                    })?),
+                    None => None,
+                };
+                let mask_bytes = match semantic_mask {
+                    Some(p) => Some(std::fs::read(p).map_err(|e| {
+                        CliErr::internal(format!("Failed to read semantic mask '{}': {e}", p.display()))
+                    })?),
+                    None => None,
+                };
+                let parsed_nspace = match normal_space.trim().to_ascii_lowercase().as_str() {
+                    "tangent" | "tangent_space" => engine_core::render_settings::NormalMapSpace::TangentSpace,
+                    _ => engine_core::render_settings::NormalMapSpace::ObjectSpace,
+                };
                 let stride = if *max_dim > 0 {
                     image::image_dimensions(rgb)
                         .map(|(w, h)| (w.max(h) / (*max_dim).max(16)).max(1))
@@ -5516,16 +5571,20 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                     far: *far_depth,
                     invert_depth: *invert_depth,
                     stride,
+                    normal_space: parsed_nspace,
+                    normal_flip_y: *normal_flip_y,
                     ..Default::default()
                 };
                 let name = rgb
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .unwrap_or("depth_rgbd");
-                let wb = engine_assets::depth_to_splat::decode_depth_rgbd_to_splats(
+                let wb = engine_assets::depth_to_splat::decode_depth_rgbd_extended_to_splats(
                     name,
                     &rgb_bytes,
                     &depth_bytes,
+                    normal_bytes.as_deref(),
+                    mask_bytes.as_deref(),
                     &opts,
                 )
                 .map_err(CliErr::validation)?;

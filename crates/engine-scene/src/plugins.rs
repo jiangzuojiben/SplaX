@@ -3,7 +3,7 @@ use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceC
 use engine_chemistry::EnvironmentFieldComp;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    CustomRenderPassComp, DynamicSplatComp, TexturedSurfaceComp, VideoSourceComp,
+    CustomRenderPassComp, DynamicSplatComp, VideoSourceComp,
 };
 use engine_ecs::plugin::{EnginePlugin, PluginRegistry};
 use engine_ecs::registry::{
@@ -12,7 +12,10 @@ use engine_ecs::registry::{
 use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp, TriggerVolumeComp};
 use engine_gas::AbilitySystemComp;
 use engine_pcg::PcgWorldComp;
-use engine_splat::components::{MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp};
+use engine_splat::components::{
+    CustomNormalMapComp, MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp,
+    SemanticMotionComp,
+};
 use engine_splat::paint::SplatPaintLayerComp;
 use engine_splat::proc_generators::{
     ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
@@ -43,6 +46,25 @@ impl EnginePlugin for SplatPlugin {
                 "MaterialPalette",
                 "Rendering",
                 "🎨",
+            )
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<CustomNormalMapComp>::new(
+                "custom_normal_map",
+                "CustomNormalMap",
+                "Rendering",
+                "🗺",
+            )
+            .with_asset_rebuild(true)
+            .with_spatial_visual(true),
+        );
+        reg.register(
+            TypedComponent::<SemanticMotionComp>::new(
+                "semantic_motion",
+                "SemanticMotion",
+                "Animation",
+                "〜",
             )
             .with_spatial_visual(true),
         );
@@ -104,15 +126,6 @@ impl EnginePlugin for SplatPlugin {
                 "🪢",
             )
             .with_asset_rebuild(true)
-            .with_spatial_visual(true),
-        );
-        reg.register(
-            TypedComponent::<TexturedSurfaceComp>::new(
-                "textured_surface",
-                "TexturedSurface",
-                "Rendering",
-                "▢",
-            )
             .with_spatial_visual(true),
         );
         reg.register(TypedComponent::<VideoSourceComp>::new(

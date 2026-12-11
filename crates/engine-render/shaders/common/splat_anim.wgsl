@@ -5,7 +5,7 @@ fn evaluate_splat_animation(pos: vec3<f32>, anim_extra: vec4<f32>, anim_mode: u3
     let phase = anim_extra.x;
     let speed = anim_extra.y;
     let range = anim_extra.z;
-    if (anim_mode == 0u || speed == 0.0 || range == 0.0) {
+    if (anim_mode == 0u || anim_mode >= 64u || speed == 0.0 || range == 0.0) {
         return pos;
     }
     let w = t * speed + phase;

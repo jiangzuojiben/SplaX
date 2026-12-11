@@ -8,6 +8,7 @@ pub mod monitor;
 pub mod session;
 pub mod spec;
 pub mod trajectory;
+pub mod workflow;
 
 pub use memory::{
     DiagnosticLesson, MemorySearchResult, ModelingRecipe, append_lesson, builtin_seed_lessons,
@@ -27,6 +28,16 @@ pub use spec::{
 pub use trajectory::{
     append_trajectory_event, checkpoint_scene_path, checkpoints_dir, list_checkpoint_names,
     load_checkpoint_scene, load_trajectory_events, save_checkpoint_scene, trajectory_path,
+};
+pub use workflow::{
+    ArtifactKind, ArtifactRequirement, GateEvalContext, HarnessProvidersFile, ImageGenProvider,
+    ImageGenProviderKind, NodeGateRule, NodeStatus, ReworkTicket, ReworkTrigger,
+    WorkflowArtifact, WorkflowAuditEntry, WorkflowAuditKind, WorkflowDefinition, WorkflowEdgeDef,
+    WorkflowEdgeKind, WorkflowNodeDef, WorkflowNodeKind, WorkflowNodeState, WorkflowRun,
+    WorkflowTransitionOutcome, builtin_gameplay_feature_template, builtin_modeling_strict_template,
+    builtin_workflow_templates, discover_workflow_templates, find_workflow_template,
+    load_providers_config, providers_config_path, run_artifacts_dir, save_providers_config,
+    save_workflow_template, workflows_dir,
 };
 
 #[cfg(test)]
@@ -235,6 +246,195 @@ mod tests {
         assert_eq!(list_checkpoint_names(&tmp, &sess.spec.run_id), vec!["clean_v1"]);
         let restored = load_checkpoint_scene(&tmp, &sess.spec.run_id, "clean_v1").expect("load ckpt");
         assert_eq!(restored.entities.len(), 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn strict_modeling_workflow_gates_auto_rework_override_and_custom_templates() {
+        use engine_command::CapabilityScope;
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_workflow_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        // 1. Initialize strict Modeling Workflow (Design -> Reference -> Modeling -> Verify -> Finalize)
+        let mut sess = HarnessSession::new_with_workflow(
+            "wf_model_01",
+            "Hero stylized stone archway",
+            builtin_modeling_strict_template(),
+        );
+        // At `design`, scope is strictly ReadOnly
+        assert_eq!(sess.effective_scope(CapabilityScope::FullControl), CapabilityScope::ReadOnly);
+
+        // Cannot advance `design` without >= 1 requirement
+        let out_block_design = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(out_block_design, WorkflowTransitionOutcome::Blocked { .. }));
+
+        // Add requirement -> advance `design` -> `reference`
+        sess.add_requirement("req_arch", "Stone archway grounded on plaza", vec![]);
+        let out_ref = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_ref,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("reference")
+        ));
+        // Still ReadOnly during `reference`!
+        assert_eq!(sess.effective_scope(CapabilityScope::FullControl), CapabilityScope::ReadOnly);
+
+        // Cannot advance `reference` without ReferenceImage + Human approval
+        let out_block_ref = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(out_block_ref, WorkflowTransitionOutcome::Blocked { .. }));
+
+        // Attach ReferenceImage, still blocked until Human approves
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .attach_artifact(
+                Some("reference"),
+                ArtifactKind::ReferenceImage,
+                "Arch Concept Front",
+                Some("refs/arch_front.png".into()),
+                None,
+                "human",
+            )
+            .expect("attach ref");
+        let out_need_approve = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(out_need_approve, WorkflowTransitionOutcome::Blocked { .. }));
+        assert_eq!(
+            sess.workflow.as_ref().unwrap().current_state().unwrap().status,
+            NodeStatus::AwaitingApproval
+        );
+
+        // Approve reference -> unlocks `modeling` with FullControl!
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .approve_node(Some("reference"), true, "director", Some("Approved silhouette"))
+            .expect("approve");
+        let out_model = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_model,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("modeling")
+        ));
+        assert_eq!(sess.effective_scope(CapabilityScope::FullControl), CapabilityScope::FullControl);
+
+        // Advance `modeling` -> `verify`
+        let out_verify = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_verify,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("verify")
+        ));
+
+        // Verification FAILS -> MUST auto-rework back to `modeling` with ReworkTicket!
+        let bad_rep = make_report(68.0, Some(10));
+        let out_rework = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            verification_report: Some(&bad_rep),
+            actor: "verifier",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_rework,
+            WorkflowTransitionOutcome::ReworkTriggered { ref to_node, cycle: 1, .. } if to_node == "modeling"
+        ));
+        assert_eq!(sess.workflow.as_ref().unwrap().current_node_id, "modeling");
+        assert_eq!(sess.workflow.as_ref().unwrap().active_rework_tickets().len(), 1);
+        assert_eq!(sess.effective_scope(CapabilityScope::FullControl), CapabilityScope::FullControl);
+
+        // Re-submit `modeling` -> `verify`, now PASS -> `finalize`!
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        let good_rep = make_report(95.0, None);
+        let out_pass = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            verification_report: Some(&good_rep),
+            actor: "verifier",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_pass,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("finalize")
+        ));
+        assert!(sess.workflow.as_ref().unwrap().active_rework_tickets().is_empty());
+
+        // Manual Human Rework back to `reference` & Audited Admin Override
+        let human_ticket = sess
+            .workflow
+            .as_mut()
+            .unwrap()
+            .manual_rework("reference", "Art direction changed to desert sandstone", "director")
+            .expect("manual rework");
+        assert_eq!(human_ticket.to_node, "reference");
+        assert_eq!(sess.workflow.as_ref().unwrap().current_node_id, "reference");
+        assert!(
+            sess.workflow
+                .as_mut()
+                .unwrap()
+                .admin_override_advance("modeling", "   ", "director")
+                .is_err(),
+            "Empty override reason must be rejected"
+        );
+        let ov = sess
+            .workflow
+            .as_mut()
+            .unwrap()
+            .admin_override_advance("modeling", "Reuse approved sandstone palette", "director")
+            .expect("override with reason");
+        assert_eq!(ov.kind, WorkflowAuditKind::AdminOverride);
+
+        // Save & reload session with workflow intact
+        sess.save_to_workspace(&tmp, true).expect("save workflow session");
+        let loaded = HarnessSession::load_active(&tmp).expect("load").expect("active");
+        assert_eq!(loaded.workflow.as_ref().unwrap().template_id, "modeling_strict");
+        assert_eq!(loaded.workflow.as_ref().unwrap().current_node_id, "modeling");
+
+        // Custom extensible workflow template discovery from `.splax/workflows/*.workflow.json`
+        let mut custom = builtin_gameplay_feature_template();
+        custom.id = "custom_vfx_pipeline".into();
+        custom.name = "Custom VFX Lookdev".into();
+        let tpl_path = save_workflow_template(&tmp, &custom).expect("save custom template");
+        assert!(tpl_path.exists());
+        let templates = discover_workflow_templates(&tmp);
+        assert!(templates.iter().any(|t| t.id == "modeling_strict"));
+        assert!(templates.iter().any(|t| t.id == "gameplay_feature"));
+        assert!(templates.iter().any(|t| t.id == "custom_vfx_pipeline"));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

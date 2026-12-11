@@ -1,7 +1,8 @@
 use crate::sdf::{CsgOp, SdfModifier, SdfShape};
 use crate::types::{MaterialGpu, SplatSliceHandle};
 use engine_core::render_settings::{
-    FootprintShape, LitEdgeMode, MaterialDitherRule, VolumeStylizeMode,
+    FootprintShape, LitEdgeMode, MaterialDitherRule, NormalMapProjection, NormalMapSpace,
+    SemanticMotionKind, VolumeStylizeMode,
 };
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -383,4 +384,164 @@ pub struct SplatSliceComp(pub SplatSliceHandle);
 pub struct MaterialPaletteComp {
     #[serde(default)]
     pub entries: Vec<MaterialComp>,
+}
+
+fn default_comp_true() -> bool {
+    true
+}
+fn default_comp_one() -> f32 {
+    1.0
+}
+fn default_motion_amp() -> f32 {
+    0.06
+}
+fn default_motion_freq() -> f32 {
+    1.4
+}
+fn default_motion_curl_scale() -> f32 {
+    1.6
+}
+fn default_motion_axis() -> [f32; 3] {
+    [0.0, 0.0, 1.0]
+}
+fn default_motion_normal_tilt() -> f32 {
+    0.35
+}
+
+/// Per-entity custom NormalMap override (`type_id = "custom_normal_map"`).
+/// Replaces or perturbs splat normals non-destructively from an authored/AI normal map image
+/// (instead of deriving normals from splat covariance or depth finite differences), with optional
+/// covariance shortest-axis alignment and crisp normal-bilateral bypass.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct CustomNormalMapComp {
+    #[serde(default = "default_comp_true")]
+    pub enabled: bool,
+    /// Portable VFS URI (`res://textures/head_normals.png`) or local asset path.
+    #[serde(default)]
+    pub normal_map_uri: String,
+    #[serde(default)]
+    pub space: NormalMapSpace,
+    #[serde(default)]
+    pub projection: NormalMapProjection,
+    /// Blend/perturbation strength (`1.0` = full replacement in `ObjectSpace`, bump strength in `TangentSpace`).
+    #[serde(default = "default_comp_one")]
+    pub strength: f32,
+    /// Flip green channel for DirectX (`-Y`) normal maps.
+    #[serde(default)]
+    pub flip_y: bool,
+    /// Rotate each splat's 3D covariance shortest axis to align with the overridden normal.
+    #[serde(default = "default_comp_true")]
+    pub align_covariance: bool,
+    /// Set `INSTANCE_FLAG_CRISP_NORMALS` so `normal_bilateral.wgsl` preserves sharp relief & planar walls.
+    #[serde(default = "default_comp_true")]
+    pub preserve_crisp_normals: bool,
+}
+
+impl Default for CustomNormalMapComp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            normal_map_uri: String::new(),
+            space: NormalMapSpace::ObjectSpace,
+            projection: NormalMapProjection::default(),
+            strength: 1.0,
+            flip_y: false,
+            align_covariance: true,
+            preserve_crisp_normals: true,
+        }
+    }
+}
+
+/// One semantic micro-motion rule bound to a splat semantic slot (`0..=15`, encoded via `SEMANTIC_MOTION_SLOT_BASE + slot`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticMotionRule {
+    /// Semantic slot index (`0..=15`).
+    #[serde(default)]
+    pub slot: u8,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub kind: SemanticMotionKind,
+    /// Displacement amplitude in meters (or angular speed in rad/s for `AxisRotate`, radians for `Pendulum`).
+    #[serde(default = "default_motion_amp")]
+    pub amplitude: f32,
+    /// Oscillation frequency in Hz (or wave speed).
+    #[serde(default = "default_motion_freq")]
+    pub frequency: f32,
+    /// Coupling multiplier to the unified 3D Wind Field (`0.0` = autonomous, `1.0` = standard wind response).
+    #[serde(default = "default_comp_one")]
+    pub wind_coupling: f32,
+    /// Spatial curl/wave frequency scale in world units.
+    #[serde(default = "default_motion_curl_scale")]
+    pub curl_scale: f32,
+    /// Local-space pivot/center (stem pivot for `Pendulum`, flower center for `RadialBreath`, clock hub for `AxisRotate`).
+    #[serde(default)]
+    pub local_anchor: [f32; 3],
+    /// Primary direction or rotation axis in local space.
+    #[serde(default = "default_motion_axis")]
+    pub axis: [f32; 3],
+    /// Subtle normal tilt strength along displacement so foliage shimmers under directional light.
+    #[serde(default = "default_motion_normal_tilt")]
+    pub normal_tilt: f32,
+    /// Color tag used by the `MotionTrails` debug visualization (e.g., cyan=foliage, pink=petals, gold=pears/halo/clock).
+    #[serde(default)]
+    pub trail_color: [u8; 3],
+}
+
+impl Default for SemanticMotionRule {
+    fn default() -> Self {
+        Self::preset_for(1, "Foliage", SemanticMotionKind::CurlCanopy)
+    }
+}
+
+impl SemanticMotionRule {
+    pub fn preset_for(slot: u8, name: impl Into<String>, kind: SemanticMotionKind) -> Self {
+        let (amp, freq, wind, curl, axis, tilt) = match kind {
+            SemanticMotionKind::Static => (0.0, 0.0, 0.0, 1.0, [0.0, 1.0, 0.0], 0.0),
+            SemanticMotionKind::CurlCanopy => (0.045, 1.35, 1.0, 2.2, [1.0, 0.2, 0.4], 0.45),
+            SemanticMotionKind::GustWave => (0.055, 1.10, 1.2, 1.5, [1.0, 0.0, 0.3], 0.35),
+            SemanticMotionKind::Pendulum => (0.14, 1.65, 0.85, 1.0, [0.0, 0.0, 1.0], 0.25),
+            SemanticMotionKind::RadialBreath => (0.032, 0.85, 0.2, 1.0, [0.0, 0.0, 1.0], 0.30),
+            SemanticMotionKind::HoverBob => (0.045, 0.75, 0.0, 1.0, [0.0, 1.0, 0.0], 0.12),
+            SemanticMotionKind::AxisRotate => (0.35, 1.0, 0.0, 1.0, [0.0, 0.0, 1.0], 0.0),
+            SemanticMotionKind::ClothFlutter => (0.06, 3.2, 1.35, 3.4, [1.0, -0.15, 0.2], 0.50),
+        };
+        Self {
+            slot: slot & 0x0F,
+            name: name.into(),
+            kind,
+            amplitude: amp,
+            frequency: freq,
+            wind_coupling: wind,
+            curl_scale: curl,
+            local_anchor: [0.0, 0.0, 0.0],
+            axis,
+            normal_tilt: tilt,
+            trail_color: kind.default_trail_color(),
+        }
+    }
+}
+
+/// Per-entity semantic multi-mode micro-motion controller (`type_id = "semantic_motion"`).
+/// Drives up to 16 distinct physical micro-motion behaviors on a single splat entity via GPU compute,
+/// writing exact per-splat frame deltas into `splat_motion_delta_buf` for TAA & Motion Trails.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SemanticMotionComp {
+    #[serde(default = "default_comp_true")]
+    pub enabled: bool,
+    /// Run live micro-motion preview in Edit mode (restores cleanly to `rest_splats_buf` on disable/Stop).
+    #[serde(default = "default_comp_true")]
+    pub preview_in_edit: bool,
+    #[serde(default)]
+    pub rules: Vec<SemanticMotionRule>,
+}
+
+impl Default for SemanticMotionComp {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            preview_in_edit: true,
+            rules: vec![SemanticMotionRule::default()],
+        }
+    }
 }

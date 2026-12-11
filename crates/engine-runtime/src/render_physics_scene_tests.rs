@@ -913,9 +913,9 @@ fn clay_debug_view_strips_albedo_and_preserves_colored_lighting() {
 }
 
 #[test]
-fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
-    use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
-    use engine_ecs::components::{TexturedSurfaceComp, VideoSourceComp};
+fn m2_rtt_ui_and_video_sequence_dynamic_textures() {
+    use engine_core::render_ext::VideoSourceKind;
+    use engine_ecs::components::VideoSourceComp;
     use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
     use engine_scene::scene_doc::SceneDoc;
     use engine_splat::sdf::{CsgOp, SdfShape};
@@ -925,7 +925,7 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
 
     engine_scene::plugins::ensure_builtin_components_registered();
     let Ok(gpu) = GpuContext::new_headless() else {
-        eprintln!("Skipping M2 RTT UI / TexturedSurface GPU test (no GPU adapter available)");
+        eprintln!("Skipping M2 RTT UI / VideoSource GPU test (no GPU adapter available)");
         return;
     };
 
@@ -979,45 +979,12 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
         ),
     );
 
-    // 2. Left 3D quad bound to "dyn://crt_tex" with bright emissive glow -> HDR + Bloom
+    // 2. Pure 3DGS Splat sphere in scene
     world.spawn_blueprint(
         EntityBlueprint {
-            name: "CrtScreen3D".into(),
+            name: "FrontSplatSphere".into(),
             transform: Transform {
-                pos: [-1.15, 0.0, 0.0],
-                ..Default::default()
-            },
-            ..Default::default()
-        }
-        .with_comp(
-            "textured_surface",
-            &TexturedSurfaceComp {
-                mesh: TexturedSurfaceMeshKind::Quad {
-                    width: 1.8,
-                    height: 1.8,
-                },
-                albedo_tex: Some("dyn://crt_tex".to_string()),
-                emissive_tex: Some("dyn://crt_tex".to_string()),
-                base_color: [20, 30, 20],
-                emissive_color: [0.3, 1.0, 0.3],
-                emissive_intensity: 2.5,
-                roughness: 0.4,
-                metallic: 0.0,
-                double_sided: true,
-                outline_group_id: 1,
-                cast_shadows: false,
-                enabled: true,
-                ..TexturedSurfaceComp::default()
-            },
-        ),
-    );
-
-    // 3. 3DGS Splat sphere positioned IN FRONT of right edge of CrtScreen3D to test G-Buffer occlusion!
-    world.spawn_blueprint(
-        EntityBlueprint {
-            name: "FrontOcclusionSphere".into(),
-            transform: Transform {
-                pos: [-0.55, 0.0, 1.1],
+                pos: [0.0, 0.0, 0.0],
                 ..Default::default()
             },
             ..Default::default()
@@ -1040,14 +1007,10 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
         ),
     );
 
-    // 4. Right 3D quad bound to VideoSourceComp deterministic image sequence "video_seq"
+    // 3. VideoSourceComp deterministic image sequence pumping "video_seq"
     world.spawn_blueprint(
         EntityBlueprint {
-            name: "VideoBoard".into(),
-            transform: Transform {
-                pos: [1.15, 0.0, 0.0],
-                ..Default::default()
-            },
+            name: "VideoSourceEntity".into(),
             ..Default::default()
         }
         .with_comp(
@@ -1064,27 +1027,6 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
                 playback_time: 0.0,
                 speed: 1.0,
             },
-        )
-        .with_comp(
-            "textured_surface",
-            &TexturedSurfaceComp {
-                mesh: TexturedSurfaceMeshKind::Quad {
-                    width: 1.8,
-                    height: 1.8,
-                },
-                albedo_tex: Some("dyn://video_seq".to_string()),
-                emissive_tex: None,
-                base_color: [255, 255, 255],
-                emissive_color: [0.0, 0.0, 0.0],
-                emissive_intensity: 0.0,
-                roughness: 0.5,
-                metallic: 0.0,
-                double_sided: true,
-                outline_group_id: 2,
-                cast_shadows: false,
-                enabled: true,
-                ..TexturedSurfaceComp::default()
-            },
         ),
     );
 
@@ -1094,46 +1036,20 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
         &gpu.device,
         &gpu.queue,
         wgpu::TextureFormat::Rgba8UnormSrgb,
-        320,
-        240,
+        160,
+        120,
         project,
         Some(&scene_path),
     );
     host.state.camera.target = glam::Vec3::ZERO;
-    host.state.camera.yaw = 0.0;
-    host.state.camera.pitch = 0.0;
-    host.state.camera.distance = 4.6;
-    host.state.settings.pixel_scale = 1;
-    host.state.settings.outline_enabled = false;
-    host.state.settings.post.bloom_enabled = true;
-    host.state.settings.post.bloom_threshold = 0.8;
-    host.state.settings.post.bloom_intensity = 0.6;
-    host.state.settings.ambient_strength = 0.7;
+    host.state.camera.distance = 3.2;
 
-    let sample_avg_rgb = |rgba: &[u8], w: u32, h: u32, x0: u32, x1: u32| -> (f64, f64, f64) {
-        let mut r = 0.0f64;
-        let mut g = 0.0f64;
-        let mut b = 0.0f64;
-        let mut cnt = 0usize;
-        for y in (h / 3)..((2 * h) / 3) {
-            for x in x0..x1 {
-                let i = ((y * w + x) * 4) as usize;
-                r += rgba[i] as f64;
-                g += rgba[i + 1] as f64;
-                b += rgba[i + 2] as f64;
-                cnt += 1;
-            }
-        }
-        let c = cnt.max(1) as f64;
-        (r / c, g / c, b / c)
-    };
-
-    // Frame 0: CRT screen (left) glows green, Video board (right) shows frame 0 (red)
+    // Frame 0: both DynamicTexturePool slots populated + pure 3DGS frame renders cleanly
     host.sync_dynamic_surfaces_and_videos(&gpu.device, &gpu.queue, 0.0, false);
     let cam = host.effective_camera();
     let settings = host.effective_render_settings();
     host.sync_scene_lighting(&settings);
-    let (w0, h0, px0) = host.renderer.render_frame_to_rgba8(
+    let _ = host.renderer.render_frame_to_rgba8(
         &gpu.device,
         &gpu.queue,
         &host.pool,
@@ -1149,47 +1065,29 @@ fn m2_rtt_ui_on_3d_crt_textured_surface_and_video_sequence() {
     );
     assert!(
         host.renderer.dynamic_textures().contains("video_seq"),
-        "VideoSourceComp must upload 'video_seq' in DynamicTexturePool"
+        "VideoSourceComp must allocate and populate 'video_seq' in DynamicTexturePool"
     );
-    let (crt_r, crt_g, crt_b) = sample_avg_rgb(&px0, w0, h0, (w0 * 10) / 100, (w0 * 18) / 100);
-    assert!(
-        crt_g > crt_r + 30.0 && crt_g > crt_b + 30.0 && crt_g > 90.0,
-        "Left 3D CRT quad must show glowing green offscreen RTT UI (r={crt_r:.1}, g={crt_g:.1}, b={crt_b:.1})"
-    );
-    let (vid0_r, _, vid0_b) = sample_avg_rgb(&px0, w0, h0, (w0 * 2) / 3, (w0 * 7) / 8);
-    assert!(
-        vid0_r > vid0_b + 30.0,
-        "Video board frame 0 must display red frame (r={vid0_r:.1}, b={vid0_b:.1})"
-    );
+    let frame0 = host
+        .video_cache
+        .last_uploaded_frame
+        .values()
+        .copied()
+        .next()
+        .expect("VideoSourceComp must record uploaded frame 0");
+    assert_eq!(frame0, 0);
 
-    // Advance 0.15s (@ 10 fps -> frame 1 = blue!)
+    // Advance 0.15s (@ 10 fps -> frame 1) -> VideoSourceComp uploads frame 1 into 'video_seq'!
     host.sync_dynamic_surfaces_and_videos(&gpu.device, &gpu.queue, 0.15, true);
-    let (w1, h1, px1) = host.renderer.render_frame_to_rgba8(
-        &gpu.device,
-        &gpu.queue,
-        &host.pool,
-        &host.pool_splats_cpu,
-        &cam,
-        &settings,
-        0.15,
-        1,
-    );
-    let (vid1_r, _, vid1_b) = sample_avg_rgb(&px1, w1, h1, (w1 * 2) / 3, (w1 * 7) / 8);
-    assert!(
-        vid1_b > vid1_r + 30.0,
-        "Video board after 0.15s must advance deterministically to blue frame 1 (r={vid1_r:.1}, b={vid1_b:.1})"
-    );
-    let vid_rmse = rgba8_rgb_rmse(&px0, &px1);
-    assert!(
-        vid_rmse > 0.05,
-        "Advancing VideoSourceComp frame must measurably change rendered output (rmse={vid_rmse:.4})"
-    );
-
-    // Verify front 3DGS occlusion on center-left where FrontOcclusionSphere (yellow) occludes CrtScreen3D!
-    let (occ_r, occ_g, occ_b) = sample_avg_rgb(&px1, w1, h1, (w1 * 34) / 100, (w1 * 41) / 100);
-    assert!(
-        occ_r > occ_b + 20.0 && occ_g > occ_b + 20.0,
-        "Front 3DGS splat sphere must occlude rear TexturedSurfaceComp (r={occ_r:.1}, g={occ_g:.1}, b={occ_b:.1})"
+    let frame1 = host
+        .video_cache
+        .last_uploaded_frame
+        .values()
+        .copied()
+        .next()
+        .expect("VideoSourceComp must record uploaded frame 1");
+    assert_eq!(
+        frame1, 1,
+        "Advancing VideoSourceComp to frame 1 must upload frame 1 (got frame1={frame1})"
     );
 
     let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -3552,4 +3450,345 @@ fn v04_m4_dof_physical_telephoto_and_tilt_shift_both_stages() {
         rmse_center_tilt < 0.02 && rmse_top_tilt > rmse_center_tilt * 3.0,
         "TiltShift center band must stay crisp while outer strip blurs (center_rmse={rmse_center_tilt:.4}, top_rmse={rmse_top_tilt:.4})"
     );
+}
+
+#[test]
+fn custom_normal_semantic_motion_and_niagara_dust_motes_e2e() {
+    use engine_assets::depth_to_splat::{DepthImportOptions, decode_depth_rgbd_extended_to_splats};
+    use engine_assets::codecs::{AssetExportOptions, AssetFormat, export_world_buffer_to_path};
+    use engine_core::render_settings::{
+        DebugView, NormalMapProjection, NormalMapSpace, SemanticMotionKind,
+    };
+    use engine_ecs::components::SplatAssetRefComp;
+    use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+    use engine_scene::scene_doc::SceneDoc;
+    use engine_splat::sdf::{CsgOp, SdfShape};
+    use engine_splat::{
+        CustomNormalMapComp, PixelMaterialComp, ProceduralSdfComp, SemanticMotionComp,
+        SemanticMotionRule,
+    };
+    use engine_vfx::VfxEmitterComp;
+    use engine_vfs::ProjectContext;
+    use std::io::Cursor;
+
+    engine_scene::plugins::ensure_builtin_components_registered();
+    let Ok(gpu) = GpuContext::new_headless() else {
+        eprintln!("Skipping CustomNormal + SemanticMotion + Niagara DustMotes E2E test (no GPU)");
+        return;
+    };
+
+    let tmp_dir = std::env::temp_dir().join(format!("splax_nrm_sem_vfx_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(tmp_dir.join("textures")).unwrap();
+    std::fs::create_dir_all(tmp_dir.join("assets")).unwrap();
+
+    // 1. Author a crisp split ObjectSpace NormalMap: left = +X (255,128,128), right = +Y (128,255,128)
+    let mut nrm_img = image::RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            let px = if x < 16 {
+                image::Rgba([255, 128, 128, 255])
+            } else {
+                image::Rgba([128, 255, 128, 255])
+            };
+            nrm_img.put_pixel(x, y, px);
+        }
+    }
+    nrm_img
+        .save(tmp_dir.join("textures/split_normals.png"))
+        .unwrap();
+
+    // 2. Author 4-channel RGBD + Normal + SemanticMask -> export `.spxg` asset
+    let mut rgb_img = image::RgbaImage::new(32, 32);
+    let mut depth_img = image::GrayImage::new(32, 32);
+    let mut mask_img = image::RgbaImage::new(32, 32);
+    for y in 0..32 {
+        for x in 0..32 {
+            rgb_img.put_pixel(x, y, image::Rgba([160, 195, 140, 255]));
+            depth_img.put_pixel(x, y, image::Luma([180]));
+            // Top half = slot 1 (CurlCanopy), bottom half = slot 0 (Static)
+            let slot = if y < 16 { 1u8 } else { 0u8 };
+            let weight = if slot > 0 { 255u8 } else { 0u8 };
+            mask_img.put_pixel(x, y, image::Rgba([slot, weight, (x * 8) as u8, 255]));
+        }
+    }
+    let encode_png_rgba = |im: &image::RgbaImage| -> Vec<u8> {
+        let mut buf = Vec::new();
+        image::DynamicImage::ImageRgba8(im.clone())
+            .write_to(&mut Cursor::new(&mut buf), image::ImageFormat::Png)
+            .unwrap();
+        buf
+    };
+    let mut depth_png = Vec::new();
+    image::DynamicImage::ImageLuma8(depth_img)
+        .write_to(&mut Cursor::new(&mut depth_png), image::ImageFormat::Png)
+        .unwrap();
+    let wb = decode_depth_rgbd_extended_to_splats(
+        "diorama_4ch",
+        &encode_png_rgba(&rgb_img),
+        &depth_png,
+        Some(&encode_png_rgba(&nrm_img)),
+        Some(&encode_png_rgba(&mask_img)),
+        &DepthImportOptions {
+            stride: 1,
+            fov_y_deg: 0.0,
+            ..Default::default()
+        },
+    )
+    .expect("4-channel RGBD+Normal+SemanticMask decode must succeed");
+    assert!(wb.splats.len() >= 900);
+    let spxg_path = tmp_dir.join("assets/diorama_4ch.spxg");
+    export_world_buffer_to_path(
+        &spxg_path,
+        &wb,
+        &AssetExportOptions {
+            format: AssetFormat::InkRaw,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    // 3. Build scene with:
+    //    - Flat SDF slab carrying CustomNormalMapComp (verifying crisp normal override on non-RGBD geometry!)
+    //    - 4-channel RGBD diorama carrying SemanticMotionComp (preview_in_edit = true)
+    //    - Niagara floating_dust_motes VfxEmitterComp (preview_in_edit = true)
+    let mut world = GameWorld::new(SceneMeta::default());
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "CustomNormalSlab".into(),
+            transform: Transform {
+                pos: [-1.1, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "sdf",
+            &ProceduralSdfComp {
+                shape: SdfShape::Box {
+                    half_extents: [0.65, 0.65, 0.12],
+                },
+                op: CsgOp::Union,
+                res_override: Some(0.06),
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "material",
+            &PixelMaterialComp {
+                color: [220, 215, 200],
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "custom_normal_map",
+            &CustomNormalMapComp {
+                enabled: true,
+                normal_map_uri: "res://textures/split_normals.png".into(),
+                space: NormalMapSpace::ObjectSpace,
+                projection: NormalMapProjection::BoxPlanar {
+                    axis: 2,
+                    uv_scale: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                },
+                strength: 1.0,
+                flip_y: false,
+                align_covariance: true,
+                preserve_crisp_normals: true,
+            },
+        ),
+    );
+
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "SemanticDiorama".into(),
+            transform: Transform {
+                pos: [1.0, 0.0, 0.0],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "splat_asset",
+            &SplatAssetRefComp {
+                source_uri: Some("res://assets/diorama_4ch.spxg".into()),
+                ..Default::default()
+            },
+        )
+        .with_comp(
+            "semantic_motion",
+            &SemanticMotionComp {
+                enabled: true,
+                preview_in_edit: true,
+                rules: vec![SemanticMotionRule {
+                    amplitude: 0.16,
+                    frequency: 1.8,
+                    ..SemanticMotionRule::preset_for(1, "Canopy", SemanticMotionKind::CurlCanopy)
+                }],
+            },
+        ),
+    );
+
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "FloatingDustMotes".into(),
+            transform: Transform {
+                pos: [0.0, 0.0, 0.5],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "vfx_emitter",
+            &VfxEmitterComp {
+                recipe_uri: "floating_dust_motes".into(),
+                auto_play: true,
+                preview_in_edit: true,
+                enabled: true,
+                scale: 1.0,
+                ..Default::default()
+            },
+        ),
+    );
+
+    world.spawn_blueprint(
+        EntityBlueprint {
+            name: "FloatingDustMotesGpu".into(),
+            transform: Transform {
+                pos: [0.0, 0.2, 0.4],
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+        .with_comp(
+            "vfx_emitter",
+            &VfxEmitterComp {
+                recipe_uri: "floating_dust_motes_gpu".into(),
+                auto_play: true,
+                preview_in_edit: true,
+                enabled: true,
+                scale: 1.0,
+                ..Default::default()
+            },
+        ),
+    );
+
+    let scene_path = tmp_dir.join("scene.ron");
+    SceneDoc::from_world(&world).save_ron(&scene_path).unwrap();
+    let project = ProjectContext::open_dir(&tmp_dir).unwrap();
+    let mut host = EngineHost::new_with_project(
+        &gpu.device,
+        &gpu.queue,
+        wgpu::TextureFormat::Rgba8UnormSrgb,
+        240,
+        160,
+        project,
+        Some(&scene_path),
+    );
+    host.state.camera.target = glam::Vec3::ZERO;
+    host.state.camera.yaw = 0.0;
+    host.state.camera.pitch = 0.0;
+    host.state.camera.distance = 4.2;
+    host.state.camera.ortho_half_height = 1.8;
+    host.state.settings.pixel_scale = 1;
+    host.state.settings.outline_enabled = false;
+
+    // Step Edit-mode preview (SemanticMotion + Niagara Floating Dust Motes) at t=0.05
+    host.elapsed_anim = 0.05;
+    let mut enc0 = gpu.device.create_command_encoder(&Default::default());
+    let sem_ran0 = host.run_animation_stage(&gpu.device, &gpu.queue, &mut enc0);
+    gpu.queue.submit(Some(enc0.finish()));
+    assert!(sem_ran0, "SemanticMotionComp with preview_in_edit=true must dispatch in Edit mode");
+    assert!(host.gpu_semantic_motion.dispatch_count() >= 1);
+
+    host.run_cinematics_and_vfx_stage(&gpu.device, &gpu.queue);
+    assert!(
+        host.vfx.particle_count() >= 100,
+        "Niagara floating_dust_motes with preview_in_edit=true must prewarm immediately (got {})",
+        host.vfx.particle_count()
+    );
+    assert!(
+        host.gpu_vfx.is_active()
+            && host.gpu_vfx.dispatch_count() >= 1
+            && host.gpu_vfx.total_particles() >= 100,
+        "Niagara GPU floating_dust_motes_gpu must dispatch zero-copy on GPU (active={}, dispatches={}, count={})",
+        host.gpu_vfx.is_active(),
+        host.gpu_vfx.dispatch_count(),
+        host.gpu_vfx.total_particles()
+    );
+
+    // Render Normals debug view and verify split CustomNormalMap on left slab!
+    let cam = host.effective_camera();
+    let mut nrm_settings = host.effective_render_settings();
+    nrm_settings.debug_view = DebugView::Normals;
+    let (w, h, nrm_px) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &nrm_settings,
+        0.05,
+        1,
+    );
+    let sample_avg = |rgba: &[u8], x0: u32, x1: u32, y0: u32, y1: u32| -> (f64, f64, f64) {
+        let (mut r, mut g, mut b, mut c) = (0.0, 0.0, 0.0, 0usize);
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let i = ((y * w + x) * 4) as usize;
+                r += rgba[i] as f64;
+                g += rgba[i + 1] as f64;
+                b += rgba[i + 2] as f64;
+                c += 1;
+            }
+        }
+        let n = c.max(1) as f64;
+        (r / n, g / n, b / n)
+    };
+    let (lr, lg, _) = sample_avg(&nrm_px, (w * 20) / 100, (w * 27) / 100, (h * 40) / 100, (h * 60) / 100);
+    let (rr, rg, _) = sample_avg(&nrm_px, (w * 32) / 100, (w * 39) / 100, (h * 40) / 100, (h * 60) / 100);
+    assert!(
+        lr > lg + 50.0,
+        "Left half of CustomNormalSlab must show +X red/magenta normal (lr={lr:.1}, lg={lg:.1})"
+    );
+    assert!(
+        rg > rr + 50.0,
+        "Right half of CustomNormalSlab must show +Y green normal (rr={rr:.1}, rg={rg:.1})"
+    );
+
+    // Advance Edit preview to t=0.45 and confirm live Final render changes visibly from SemanticMotion + Dust Motes!
+    let final_settings = host.effective_render_settings();
+    host.sync_scene_lighting(&final_settings);
+    let (_, _, f0) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &final_settings,
+        0.05,
+        1,
+    );
+    host.elapsed_anim = 0.45;
+    let mut enc1 = gpu.device.create_command_encoder(&Default::default());
+    host.run_animation_stage(&gpu.device, &gpu.queue, &mut enc1);
+    gpu.queue.submit(Some(enc1.finish()));
+    host.run_cinematics_and_vfx_stage(&gpu.device, &gpu.queue);
+    let (_, _, f1) = host.renderer.render_frame_to_rgba8(
+        &gpu.device,
+        &gpu.queue,
+        &host.pool,
+        &host.pool_splats_cpu,
+        &cam,
+        &final_settings,
+        0.45,
+        1,
+    );
+    let rmse = rgba8_rgb_rmse(&f0, &f1);
+    assert!(
+        rmse > 0.01,
+        "SemanticMotion + Niagara floating dust motes must visibly animate in Edit preview (rmse={rmse:.5})"
+    );
+
+    let _ = std::fs::remove_dir_all(&tmp_dir);
 }

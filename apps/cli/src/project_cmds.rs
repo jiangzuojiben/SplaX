@@ -553,7 +553,6 @@ pub fn run_doctor_with_opts(
                         || bp.has_comp("splat_asset")
                         || bp.has_comp("splat_asset_ref")
                         || bp.has_comp("dynamic_splat")
-                        || bp.has_comp("textured_surface")
                         || bp.has_comp("csg_group")
                         || bp.has_comp("prefab_ref")
                     {

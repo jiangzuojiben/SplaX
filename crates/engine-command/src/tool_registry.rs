@@ -562,6 +562,98 @@ impl ToolRegistry {
             minimal_example: json!({ "query": "floating support", "limit": 5 }),
         });
 
+        // ── Extensible Workflow Engine (Unreal Canvas Paradigm) ────────────
+        reg.register(ToolDescriptor {
+            name: "splax_workflow_list".into(),
+            domain: "workflow".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "List built-in and custom `.splax/workflows/*.workflow.json` workflow templates plus active workflow run summary.".into(),
+            rpc_method: Some("engine.harness_workflow".into()),
+            cli_hint: Some("splax workflow list".into()),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            minimal_example: json!({}),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_workflow_init".into(),
+            domain: "workflow".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Initialize a strict extensible workflow run (e.g. `modeling_strict`: Design -> Reference -> Modeling -> Verify/Rework -> Finalize, or `gameplay_feature`).".into(),
+            rpc_method: Some("engine.harness_workflow".into()),
+            cli_hint: Some("splax workflow init --template modeling_strict --goal \"Hero stone arch\" --req \"Grounded on plaza\"".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["goal"],
+                "properties": {
+                    "template": { "type": "string", "default": "modeling_strict" },
+                    "goal": { "type": "string" },
+                    "run_id": { "type": "string" },
+                    "style": { "type": "string", "default": "smooth_3dgs" },
+                    "requirements": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            minimal_example: json!({
+                "template": "modeling_strict",
+                "goal": "Stylized stone archway hero prop",
+                "requirements": ["Arch pillars grounded cleanly on courtyard plaza"]
+            }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_workflow_status".into(),
+            domain: "workflow".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Inspect active WorkflowRun node, allowed CapabilityScope, attached reference images/artifacts, exit gate criteria, and unresolved ReworkTickets.".into(),
+            rpc_method: Some("engine.harness_workflow".into()),
+            cli_hint: Some("splax workflow status".into()),
+            input_schema: json!({ "type": "object", "properties": {} }),
+            minimal_example: json!({}),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_workflow_attach_artifact".into(),
+            domain: "workflow".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Attach a DesignDoc, ReferenceImage (PNG/JPG), ViewportCapture, EntitySheet, Checkpoint, or Note to a Workflow Canvas card.".into(),
+            rpc_method: Some("engine.harness_workflow".into()),
+            cli_hint: Some("splax workflow attach --node reference --kind reference_image --title \"Front Concept\" --path refs/front.png".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["kind", "title"],
+                "properties": {
+                    "node": { "type": "string", "description": "Target node id (defaults to current node)" },
+                    "kind": { "type": "string", "enum": ["design_doc", "reference_image", "viewport_capture", "entity_sheet", "verification_report", "checkpoint", "script_file", "note"] },
+                    "title": { "type": "string" },
+                    "path": { "type": "string", "description": "Local file path to image/document artifact" },
+                    "text": { "type": "string", "description": "Optional inline markdown/text content" },
+                    "capture_viewport": { "type": "boolean", "default": false, "description": "Capture live Studio viewport PNG as this artifact" }
+                }
+            }),
+            minimal_example: json!({
+                "node": "reference",
+                "kind": "reference_image",
+                "title": "Arch Concept Front",
+                "path": "refs/arch_front.png"
+            }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_workflow_advance".into(),
+            domain: "workflow".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Evaluate current workflow node's exit gate and advance. At VerificationGate, runs deterministic sensors and automatically triggers OnFailRework back to Modeling if failed.".into(),
+            rpc_method: Some("engine.harness_workflow".into()),
+            cli_hint: Some("splax workflow advance".into()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "note": { "type": "string" },
+                    "approve": { "type": "boolean", "default": false, "description": "Human Director approval flag when operating interactively" }
+                }
+            }),
+            minimal_example: json!({ "note": "Completed initial blockout and silhouette" }),
+        });
+
         reg
     }
 
@@ -822,7 +914,9 @@ pub fn classify_rpc_access_mode(method: &str) -> ToolAccessMode {
         | "engine.inspect_health"
         | "engine.tool_search"
         | "engine.tool_describe"
-        | "engine.harness_monitor" => ToolAccessMode::Read,
+        | "engine.harness_monitor"
+        | "engine.harness_focus_entity"
+        | "engine.harness_workflow" => ToolAccessMode::Read,
 
         "engine.exec"
         | "engine.batch"
@@ -941,6 +1035,41 @@ pub fn rpc_params_schema_for_method(method: &str) -> Value {
             "properties": {
                 "limit": { "type": "integer", "default": 50 },
                 "set_scope": { "type": "string", "enum": ["read_only", "scene_author", "script_author", "full_control"] }
+            }
+        }),
+        "engine.harness_set_scope" => json!({
+            "type": "object",
+            "required": ["scope"],
+            "properties": {
+                "scope": { "type": "string", "enum": ["read_only", "scene_author", "script_author", "full_control"] },
+                "reason": { "type": "string" }
+            }
+        }),
+        "engine.harness_focus_entity" => json!({
+            "type": "object",
+            "required": ["entity_id"],
+            "properties": {
+                "entity_id": { "type": "integer" },
+                "frame_camera": { "type": "boolean", "default": true }
+            }
+        }),
+        "engine.harness_workflow" => json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["list_templates", "status", "init", "add_requirement", "attach_artifact", "approve_node", "advance", "rework", "override", "move_card", "export_template"] },
+                "template": { "type": "string" },
+                "goal": { "type": "string" },
+                "run_id": { "type": "string" },
+                "node": { "type": "string" },
+                "kind": { "type": "string" },
+                "title": { "type": "string" },
+                "path": { "type": "string" },
+                "text": { "type": "string" },
+                "reason": { "type": "string" },
+                "approved": { "type": "boolean" },
+                "capture_viewport": { "type": "boolean" },
+                "pos": { "type": "array", "items": { "type": "number" } }
             }
         }),
         "engine.scene_validate" | "engine.state_graph" | "rpc.discover" | "rpc.openrpc" => {

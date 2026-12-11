@@ -500,13 +500,14 @@ fn cs_project_clusters(
     let analytic_flag = select(0u, 1u << 21u, analytic_cell);
     let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag | analytic_flag;
 
+    let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
     projected[idx] = ProjectedSplat(
         vec4<f32>(center_px.x, center_px.y, depth, radius_px),
         vec4<f32>(conic.x, conic.y, conic.z, opacity),
         vec4<f32>(r, g, b_col, f32(ramp_u)),
         vec4<f32>(normal.x, normal.y, normal.z, bitcast<f32>(packed_raster_meta)),
         inv_axes,
-        vec4<u32>(inst_idx + 1u, mat_id, pbr_packed, outline_flags)
+        vec4<u32>((inst_idx + 1u) | crisp_nrm_bit, mat_id, pbr_packed, outline_flags)
     );
 
     let earlyz_enabled = (style.counts_debug.w & 2u) != 0u;

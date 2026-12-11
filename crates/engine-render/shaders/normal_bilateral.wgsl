@@ -1,7 +1,7 @@
 // Prepended with `common/pbr_brdf.wgsl` (provides `decode_octahedral_normal`, `encode_octahedral_normal`).
 // O(W*H) Screen-Space 5x5 Joint-Bilateral Normal Filter replacing the O(N) object-space EWA accum pass.
 // Preserves sharp >=60 deg creases, rejects cross-instance & depth discontinuities, and passes through
-// sky / TexturedSurface pixels untouched.
+// sky / crisp-custom-normal splat pixels untouched.
 
 @group(0) @binding(0) var gbuf_raw_normal: texture_2d<f32>;
 @group(0) @binding(1) var gbuf_depth: texture_2d<f32>;
@@ -29,8 +29,8 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
     let raw_d = textureLoad(gbuf_depth, px, 0).r;
     let inst_p = textureLoad(gbuf_instance, px, 0).r;
 
-    // Sky, empty background, or TexturedSurface (bit 31 set) -> exact passthrough.
-    if (raw_d >= 900.0 || inst_p == 0u || (inst_p & 0x80000000u) != 0u) {
+    // Sky, empty background, or crisp custom-normal splat instance (bit 30 / 31 set) -> exact passthrough.
+    if (raw_d >= 900.0 || inst_p == 0u || (inst_p & 0xC0000000u) != 0u) {
         return raw_oct;
     }
 

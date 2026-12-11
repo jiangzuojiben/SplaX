@@ -27,7 +27,9 @@ use engine_splat::types::{
     covariance_from_basis, pack_kind_footprint, pack_rgb_ramp, tangent_basis,
     unpack_kind_footprint, unpack_rgb_ramp,
 };
-use engine_splat::{MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp};
+use engine_splat::{
+    CustomNormalMapComp, MaterialPaletteComp, PixelMaterialComp, ProceduralSdfComp,
+};
 use engine_terrain::TerrainComp;
 use engine_vfs::Vfs;
 use glam::{EulerRot, Mat4, Quat, Vec3};
@@ -940,63 +942,142 @@ pub fn resolve_entity_local_asset_opts(
         .filter(|l| l.has_active_paint())
         .map(|l| (*l).clone());
 
-    let Some(layer) = paint_layer else {
-        return Some((base_aid, model, ext_mat, is_external));
-    };
-
-    let slot_offset = csg_child_count.saturating_sub(1) as u16;
-    let mut hasher = DefaultHasher::new();
-    hash_str(&mut hasher, "painted_overlay_v1");
-    base_aid.0.hash(&mut hasher);
-    slot_offset.hash(&mut hasher);
-    is_external.hash(&mut hasher);
-    if is_external {
-        if let Some(ref m) = ext_mat {
-            m.tint_override.hash(&mut hasher);
-            m.color.hash(&mut hasher);
-            m.ramp_id.hash(&mut hasher);
-            (m.footprint as u8).hash(&mut hasher);
-            m.outline_group_id.hash(&mut hasher);
-            hash_f32(&mut hasher, m.opacity);
-        }
-    }
-    hash_paint_layer(&mut hasher, &layer);
-    let paint_hash = hasher.finish();
-
-    if let Some(cached_aid) = assets.get_procedural_id(paint_hash) {
-        return Some((cached_aid, model, None, false));
-    }
-
-    let mut painted_splats = assets.get(base_aid)?.splats.clone();
-    if is_external {
-        if let Some(ref m) = ext_mat {
-            for s in &mut painted_splats {
-                apply_pixel_material_to_external_splat(s, m);
+    let (resolved_aid, resolved_ext_mat, resolved_is_external) = if let Some(layer) = paint_layer {
+        let slot_offset = csg_child_count.saturating_sub(1) as u16;
+        let mut hasher = DefaultHasher::new();
+        hash_str(&mut hasher, "painted_overlay_v1");
+        base_aid.0.hash(&mut hasher);
+        slot_offset.hash(&mut hasher);
+        is_external.hash(&mut hasher);
+        if is_external {
+            if let Some(ref m) = ext_mat {
+                m.tint_override.hash(&mut hasher);
+                m.color.hash(&mut hasher);
+                m.ramp_id.hash(&mut hasher);
+                (m.footprint as u8).hash(&mut hasher);
+                m.outline_group_id.hash(&mut hasher);
+                hash_f32(&mut hasher, m.opacity);
             }
         }
+        hash_paint_layer(&mut hasher, &layer);
+        let paint_hash = hasher.finish();
+
+        if let Some(cached_aid) = assets.get_procedural_id(paint_hash) {
+            (cached_aid, None, false)
+        } else {
+            let mut painted_splats = assets.get(base_aid)?.splats.clone();
+            if is_external {
+                if let Some(ref m) = ext_mat {
+                    for s in &mut painted_splats {
+                        apply_pixel_material_to_external_splat(s, m);
+                    }
+                }
+            }
+            let base_dir_owned = assets.base_dir().map(|p| p.to_path_buf());
+            let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
+            apply_paint_layer_to_splats_with_offset(
+                &mut painted_splats,
+                &layer,
+                slot_offset,
+                |uri| {
+                    let stripped = uri.strip_prefix("res://").unwrap_or(uri);
+                    decal_cache
+                        .entry(uri.to_string())
+                        .or_insert_with(|| {
+                            engine_assets::sprite_extrude::load_paint_decal_texture(
+                                stripped,
+                                base_dir_owned.as_deref(),
+                            )
+                        })
+                        .clone()
+                },
+            );
+            let name = world
+                .ecs
+                .get::<&Name>(e)
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|_| format!("Entity_{}", id.0));
+            let painted_aid = assets.get_or_bake_procedural(
+                paint_hash,
+                format!("Painted_{name}"),
+                move || painted_splats,
+            );
+            (painted_aid, None, false)
+        }
+    } else {
+        (base_aid, ext_mat, is_external)
+    };
+
+    // Non-destructive per-object CustomNormalMapComp override (replaces/perturbs splat normals from external map)
+    let custom_nrm = world
+        .ecs
+        .get::<&CustomNormalMapComp>(e)
+        .ok()
+        .filter(|c| c.enabled && !c.normal_map_uri.trim().is_empty())
+        .map(|c| (*c).clone());
+    let Some(nrm_comp) = custom_nrm else {
+        return Some((resolved_aid, model, resolved_ext_mat, resolved_is_external));
+    };
+
+    let uri = nrm_comp.normal_map_uri.trim().to_string();
+    let Ok(bytes) = assets.read_raw_uri_bytes(&uri) else {
+        if assets.record_load_error(
+            &uri,
+            format!("CustomNormalMapComp failed to read normal map '{uri}'"),
+        ) {
+            eprintln!("[SplaX] WARN: CustomNormalMapComp could not read '{uri}'");
+        }
+        return Some((resolved_aid, model, resolved_ext_mat, resolved_is_external));
+    };
+    let mut nrm_hasher = DefaultHasher::new();
+    hash_str(&mut nrm_hasher, "custom_normal_map_v1");
+    resolved_aid.0.hash(&mut nrm_hasher);
+    hash_str(&mut nrm_hasher, &uri);
+    bytes.len().hash(&mut nrm_hasher);
+    // Mix sample bytes so disk hot-reload of the normal map invalidates cache immediately
+    if !bytes.is_empty() {
+        let step = (bytes.len() / 64).max(1);
+        for &b in bytes.iter().step_by(step) {
+            b.hash(&mut nrm_hasher);
+        }
     }
-    let base_dir_owned = assets.base_dir().map(|p| p.to_path_buf());
-    let mut decal_cache: HashMap<String, Option<(u32, u32, Vec<u8>)>> = HashMap::new();
-    apply_paint_layer_to_splats_with_offset(&mut painted_splats, &layer, slot_offset, |uri| {
-        let stripped = uri.strip_prefix("res://").unwrap_or(uri);
-        decal_cache
-            .entry(uri.to_string())
-            .or_insert_with(|| {
-                engine_assets::sprite_extrude::load_paint_decal_texture(
-                    stripped,
-                    base_dir_owned.as_deref(),
-                )
-            })
-            .clone()
-    });
+    (nrm_comp.space as u8).hash(&mut nrm_hasher);
+    hash_f32(&mut nrm_hasher, nrm_comp.strength);
+    nrm_comp.flip_y.hash(&mut nrm_hasher);
+    nrm_comp.align_covariance.hash(&mut nrm_hasher);
+    if let Ok(proj_json) = serde_json::to_string(&nrm_comp.projection) {
+        hash_str(&mut nrm_hasher, &proj_json);
+    }
+    let nrm_hash = nrm_hasher.finish();
+    if let Some(cached_aid) = assets.get_procedural_id(nrm_hash) {
+        return Some((cached_aid, model, resolved_ext_mat, resolved_is_external));
+    }
+
+    let mut overridden = assets.get(resolved_aid)?.splats.clone();
+    if let Err(err) = engine_assets::normal_map_apply::apply_custom_normal_map_bytes_to_splats(
+        &mut overridden,
+        &bytes,
+        &nrm_comp,
+    ) {
+        if assets.record_load_error(
+            &uri,
+            format!("CustomNormalMapComp failed to decode normal map '{uri}': {err}"),
+        ) {
+            eprintln!("[SplaX] WARN: CustomNormalMapComp could not decode '{uri}': {err}");
+        }
+        return Some((resolved_aid, model, resolved_ext_mat, resolved_is_external));
+    }
     let name = world
         .ecs
         .get::<&Name>(e)
         .map(|n| n.0.clone())
         .unwrap_or_else(|_| format!("Entity_{}", id.0));
-    let painted_aid =
-        assets.get_or_bake_procedural(paint_hash, format!("Painted_{name}"), move || painted_splats);
-    Some((painted_aid, model, None, false))
+    let nrm_aid = assets.get_or_bake_procedural(
+        nrm_hash,
+        format!("CustomNrm_{name}"),
+        move || overridden,
+    );
+    Some((nrm_aid, model, resolved_ext_mat, resolved_is_external))
 }
 
 /// Resolve an entity's unpainted local-space base `AssetId` directly from `AssetServer` cache
@@ -2281,9 +2362,16 @@ pub fn build_entity_gpu_instance_with_mat(
         .get::<&PixelMaterialComp>(e)
         .map(|m| m.shading_model == engine_splat::ShadingModel::VolumetricMedia)
         .unwrap_or(false);
+    let has_crisp_normals = world
+        .ecs
+        .get::<&CustomNormalMapComp>(e)
+        .ok()
+        .map(|c| c.enabled && c.preserve_crisp_normals && !c.normal_map_uri.trim().is_empty())
+        .unwrap_or(false);
     let mut inst = GpuInstance::from_transform(id.0, global, active)
         .with_material_id(material_id, per_splat_mat)
-        .with_volumetric_media(is_vol_mat);
+        .with_volumetric_media(is_vol_mat)
+        .with_crisp_normals(has_crisp_normals);
     let is_external = world.ecs.get::<&SplatAssetRefComp>(e).is_ok();
     let own_active_paint = world
         .ecs

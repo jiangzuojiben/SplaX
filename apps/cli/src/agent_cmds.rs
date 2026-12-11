@@ -240,6 +240,92 @@ pub enum PtcAction {
     },
 }
 
+#[derive(Subcommand)]
+pub enum WorkflowAction {
+    /// List built-in and custom `.splax/workflows/*.workflow.json` templates + active run
+    List,
+    /// Initialize a strict extensible workflow run (e.g. `modeling_strict` or `gameplay_feature`)
+    Init {
+        #[arg(long, default_value = "modeling_strict")]
+        template: String,
+        #[arg(long)]
+        goal: String,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long, default_value = "smooth_3dgs")]
+        style: String,
+        #[arg(long = "req")]
+        requirements: Vec<String>,
+    },
+    /// Inspect active WorkflowRun stage, scope gate, attached reference images, and rework tickets
+    Status,
+    /// Attach a DesignDoc, ReferenceImage, ViewportCapture, EntitySheet, Checkpoint, or Note
+    Attach {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, default_value = "reference_image")]
+        kind: String,
+        #[arg(long)]
+        title: String,
+        #[arg(long)]
+        path: Option<PathBuf>,
+        #[arg(long)]
+        text: Option<String>,
+        #[arg(long)]
+        capture_viewport: bool,
+    },
+    /// Human Director approval for a gated workflow node (e.g. approving Reference Images)
+    Approve {
+        #[arg(long)]
+        node: Option<String>,
+        #[arg(long, default_value_t = true)]
+        approved: bool,
+        #[arg(long)]
+        note: Option<String>,
+    },
+    /// Evaluate exit gate & advance (at VerificationGate, runs deterministic verifier & auto-reworks on failure)
+    Advance {
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        approve: bool,
+    },
+    /// Explicitly send workflow back to a previous node (e.g. `reference` or `design`) with reason
+    Rework {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Audited Admin Override: jump to target stage with mandatory audit reason
+    Override {
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Export an existing template to `.splax/workflows/<new_id>.workflow.json` for customization
+    ExportTemplate {
+        #[arg(long, default_value = "modeling_strict")]
+        from: String,
+        #[arg(long)]
+        new_id: String,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum HarnessAction {
+    /// Launch the external standalone `splax-harness` Unreal-Canvas desktop window
+    Open {
+        #[arg(long, default_value = "auto")]
+        attach: String,
+        #[arg(long)]
+        workflow: Option<String>,
+    },
+}
+
 fn workspace_root(project: Option<&Path>) -> PathBuf {
     if let Some(p) = project {
         return p.to_path_buf();
@@ -1089,6 +1175,335 @@ pub fn run_pipeline(
         PipelineAction::MemorySearch { query, limit } => {
             let res = search_memory(&ws, query, *limit).map_err(CliErr::internal)?;
             Ok(serde_json::to_value(res).unwrap_or_default())
+        }
+    }
+}
+
+pub fn run_harness_open(action: &HarnessAction, project: Option<&Path>) -> Result<Value, CliErr> {
+    match action {
+        HarnessAction::Open { attach, workflow } => {
+            let exe_name = if cfg!(windows) {
+                "splax-harness.exe"
+            } else {
+                "splax-harness"
+            };
+            let candidate = std::env::current_exe()
+                .ok()
+                .and_then(|p| p.parent().map(|d| d.join(exe_name)))
+                .filter(|p| p.exists())
+                .unwrap_or_else(|| PathBuf::from(exe_name));
+            let ws = workspace_root(project);
+            let mut cmd = std::process::Command::new(&candidate);
+            cmd.arg("--attach").arg(attach).arg("--project").arg(&ws);
+            if let Some(wf) = workflow {
+                cmd.arg("--workflow").arg(wf);
+            }
+            let child = cmd.spawn().map_err(|e| {
+                CliErr::internal(format!(
+                    "Failed launching `{}` ({e}). Build it first with `cargo build -p splax-harness`.",
+                    candidate.display()
+                ))
+            })?;
+            Ok(json!({
+                "launched": true,
+                "binary": candidate.display().to_string(),
+                "pid": child.id(),
+                "attach": attach,
+                "project": ws.display().to_string(),
+            }))
+        }
+    }
+}
+
+pub fn run_workflow_live(rpc: &RpcClient, action: &WorkflowAction) -> Result<Value, CliErr> {
+    let payload = match action {
+        WorkflowAction::List => json!({ "action": "list_templates", "_source": "cli" }),
+        WorkflowAction::Init {
+            template,
+            goal,
+            run_id,
+            style,
+            requirements,
+        } => json!({
+            "action": "init",
+            "template": template,
+            "goal": goal,
+            "run_id": run_id,
+            "style": style,
+            "requirements": requirements,
+            "_source": "cli",
+        }),
+        WorkflowAction::Status => json!({ "action": "status", "_source": "cli" }),
+        WorkflowAction::Attach {
+            node,
+            kind,
+            title,
+            path,
+            text,
+            capture_viewport,
+        } => json!({
+            "action": "attach_artifact",
+            "node": node,
+            "kind": kind,
+            "title": title,
+            "path": path.as_ref().map(|p| p.display().to_string()),
+            "text": text,
+            "capture_viewport": capture_viewport,
+            "actor": "cli",
+            "_source": "cli",
+        }),
+        WorkflowAction::Approve {
+            node,
+            approved,
+            note,
+        } => json!({
+            "action": "approve_node",
+            "node": node,
+            "approved": approved,
+            "note": note,
+            "actor": "director",
+            "_source": "cli",
+        }),
+        WorkflowAction::Advance { note, approve } => json!({
+            "action": "advance",
+            "note": note,
+            "approve": approve,
+            "actor": "cli",
+            "_source": "cli",
+        }),
+        WorkflowAction::Rework { node, reason } => json!({
+            "action": "rework",
+            "node": node,
+            "reason": reason,
+            "actor": "director",
+            "_source": "cli",
+        }),
+        WorkflowAction::Override { node, reason } => json!({
+            "action": "override",
+            "node": node,
+            "reason": reason,
+            "actor": "admin",
+            "_source": "cli",
+        }),
+        WorkflowAction::ExportTemplate { from, new_id, name } => json!({
+            "action": "export_template",
+            "template": from,
+            "new_id": new_id,
+            "name": name,
+            "_source": "cli",
+        }),
+    };
+    rpc.call("engine.harness_workflow", payload)
+        .map_err(CliErr::from_rpc)
+}
+
+pub fn run_workflow_offline(
+    action: &WorkflowAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    project: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    match action {
+        WorkflowAction::List => {
+            let templates = engine_pipeline::discover_workflow_templates(&ws);
+            let active = engine_pipeline::HarnessSession::load_active(&ws)
+                .ok()
+                .flatten();
+            Ok(json!({
+                "workspace_root": ws.display().to_string(),
+                "workflows_dir": engine_pipeline::workflows_dir(&ws).display().to_string(),
+                "templates": templates,
+                "active_run_id": active.as_ref().map(|s| s.spec.run_id.clone()),
+            }))
+        }
+        WorkflowAction::Init {
+            template,
+            goal,
+            run_id,
+            style,
+            requirements,
+        } => {
+            let tpl = engine_pipeline::find_workflow_template(&ws, template).ok_or_else(|| {
+                CliErr::validation(format!("Unknown workflow template '{template}'"))
+            })?;
+            let id = run_id.clone().unwrap_or_else(|| {
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                format!("wf_{ts}")
+            });
+            let mut sess = engine_pipeline::HarnessSession::new_with_workflow(id, goal, tpl);
+            sess.spec.style_preset = style.clone();
+            for (i, r) in requirements.iter().enumerate() {
+                if !r.trim().is_empty() {
+                    sess.add_requirement(format!("req_{:02}", i + 1), r.trim(), Vec::new());
+                }
+            }
+            let saved = sess
+                .save_to_workspace(&ws, true)
+                .map_err(CliErr::internal)?;
+            Ok(json!({
+                "ok": true,
+                "session_path": saved.display().to_string(),
+                "session": sess,
+            }))
+        }
+        WorkflowAction::Status => {
+            let sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?;
+            Ok(json!({
+                "workspace_root": ws.display().to_string(),
+                "session": sess,
+            }))
+        }
+        WorkflowAction::Attach {
+            node,
+            kind,
+            title,
+            path,
+            text,
+            ..
+        } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let ak = engine_pipeline::ArtifactKind::parse_str(kind)
+                .ok_or_else(|| CliErr::validation(format!("Invalid artifact kind '{kind}'")))?;
+            let wf = sess
+                .workflow
+                .as_mut()
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?;
+            let art = wf
+                .attach_artifact(
+                    node.as_deref(),
+                    ak,
+                    title,
+                    path.as_ref().map(|p| p.display().to_string()),
+                    text.clone(),
+                    "cli",
+                )
+                .map_err(CliErr::validation)?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "artifact": art, "session": sess }))
+        }
+        WorkflowAction::Approve {
+            node,
+            approved,
+            note,
+        } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let wf = sess
+                .workflow
+                .as_mut()
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?;
+            wf.approve_node(node.as_deref(), *approved, "director", note.as_deref())
+                .map_err(CliErr::validation)?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "session": sess }))
+        }
+        WorkflowAction::Advance { note, approve } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let cur_node = sess
+                .workflow
+                .as_ref()
+                .and_then(|w| w.current_node().cloned())
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun node"))?;
+            if *approve {
+                if let Some(ref mut wf) = sess.workflow {
+                    let _ = wf.approve_node(Some(&cur_node.id), true, "director", note.as_deref());
+                }
+            }
+            let mut report = None;
+            if cur_node.kind == engine_pipeline::WorkflowNodeKind::VerificationGate {
+                let mut state = load_offline_state_with_project(project, scene, preset)?;
+                let checks = if cur_node.exit_gate.verify_checks.is_empty() {
+                    engine_scene::verifier::VerifyCheckKind::DEFAULT_FAST.to_vec()
+                } else {
+                    cur_node.exit_gate.verify_checks.clone()
+                };
+                let cfg = VerificationConfig {
+                    checks,
+                    ..Default::default()
+                };
+                let proj = engine_vfs::ProjectContext::discover(project).ok();
+                let vfs_ref = proj.as_ref().map(|p| p.vfs.as_ref());
+                let rep = engine_scene::verifier::verify_scene_with_vfs(
+                    &state.world,
+                    &mut state.assets,
+                    vfs_ref,
+                    &cfg,
+                );
+                let _ = sess.record_verification_and_guard(
+                    format!("wf_verify_{}", sess.history.len() + 1),
+                    rep.clone(),
+                    None,
+                    note.as_deref().unwrap_or("Offline workflow verify"),
+                    5.0,
+                );
+                report = Some(rep);
+            }
+            let goal = sess.spec.goal.clone();
+            let reqs = sess.spec.requirements.len();
+            let outcome = sess.workflow.as_mut().unwrap().evaluate_and_advance(
+                &engine_pipeline::GateEvalContext {
+                    goal: &goal,
+                    requirement_count: reqs,
+                    verification_report: report.as_ref(),
+                    actor: "cli",
+                    note: note.as_deref(),
+                    ..Default::default()
+                },
+            );
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({
+                "ok": matches!(outcome, engine_pipeline::WorkflowTransitionOutcome::Advanced { .. }),
+                "transition": outcome,
+                "verification_report": report,
+                "session": sess,
+            }))
+        }
+        WorkflowAction::Rework { node, reason } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let ticket = sess
+                .workflow
+                .as_mut()
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?
+                .manual_rework(node, reason, "director")
+                .map_err(CliErr::validation)?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "ticket": ticket, "session": sess }))
+        }
+        WorkflowAction::Override { node, reason } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let audit = sess
+                .workflow
+                .as_mut()
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?
+                .admin_override_advance(node, reason, "admin")
+                .map_err(CliErr::validation)?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "audit": audit, "session": sess }))
+        }
+        WorkflowAction::ExportTemplate { from, new_id, name } => {
+            let mut tpl = engine_pipeline::find_workflow_template(&ws, from)
+                .ok_or_else(|| CliErr::validation(format!("Unknown template '{from}'")))?;
+            tpl.id = new_id.clone();
+            if let Some(n) = name {
+                tpl.name = n.clone();
+            }
+            let p = engine_pipeline::save_workflow_template(&ws, &tpl)
+                .map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "path": p.display().to_string(), "template": tpl }))
         }
     }
 }

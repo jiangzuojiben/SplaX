@@ -9,8 +9,11 @@ use engine_audio::{
 use engine_chemistry::{ElementKind, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
-use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
-use engine_core::render_settings::{AnimMode, FootprintShape, VolumeStylizeMode};
+use engine_core::render_ext::VideoSourceKind;
+use engine_core::render_settings::{
+    AnimMode, FootprintShape, NormalMapProjection, NormalMapSpace, SemanticMotionKind,
+    VolumeStylizeMode,
+};
 use engine_destruct::{
     AnchorPolicy, DestructibleVoxelComp, MAX_VOLUME_DIM, VoxelMaterialDef, VoxelMaterialKind,
     VoxelRecipe, VoxelVolume, derive_inner_color, voxel::sanitize_voxel_size,
@@ -20,7 +23,7 @@ use engine_ecs::components::{
     CustomRenderPassComp, DirectionalLightComp, DynamicSplatComp, EntityId, ForceFieldComp,
     ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, PointLightComp,
     PrefabRefComp, ProceduralAnimComp, RectLightComp, ScriptComp, ScriptValue, SkyLightComp,
-    SkyLightMode, SplatAssetRefComp, SpotLightComp, TexturedSurfaceComp, Transform,
+    SkyLightMode, SplatAssetRefComp, SpotLightComp, Transform,
     VideoSourceComp,
 };
 use engine_volume::{VolumeComp, VolumeProceduralShape, VolumeSourceKind};
@@ -41,7 +44,8 @@ use engine_splat::paint::{
 use engine_splat::sdf::{CsgOp, MAX_SDF_MODIFIERS, SdfAxis, SdfModifier, SdfShape};
 use engine_splat::sprite_extrude::{BuiltInSprite, SpriteExtrudeComp, SpriteExtrudeProfile};
 use engine_splat::{
-    MaterialPaletteComp, MaterialPaletteMode, PixelMaterialComp, ProceduralSdfComp, ShadingModel,
+    CustomNormalMapComp, MaterialPaletteComp, MaterialPaletteMode, PixelMaterialComp,
+    ProceduralSdfComp, SemanticMotionComp, SemanticMotionRule, ShadingModel,
 };
 use engine_terrain::{TerrainComp, TerrainSpline, TerrainSplineKind};
 use glam::Vec3;
@@ -56,6 +60,8 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(ClothSheetInspector),
         Box::new(PixelMaterialInspector),
         Box::new(MaterialPaletteInspector),
+        Box::new(CustomNormalMapInspector),
+        Box::new(SemanticMotionInspector),
         Box::new(ProceduralAnimInspector),
         Box::new(MpmBodyInspector),
         Box::new(ForceFieldInspector),
@@ -102,7 +108,6 @@ pub fn registered_component_inspectors() -> Vec<Box<dyn ComponentInspector>> {
         Box::new(WindFieldInspector),
         Box::new(WindMotorInspector),
         Box::new(WindResponderInspector),
-        Box::new(TexturedSurfaceInspector),
         Box::new(VideoSourceInspector),
         Box::new(CustomRenderPassInspector),
         Box::new(DynamicSplatInspector),
@@ -10046,96 +10051,6 @@ impl ComponentInspector for WindResponderInspector {
     }
 }
 
-struct TexturedSurfaceInspector;
-
-impl ComponentInspector for TexturedSurfaceInspector {
-    fn type_id(&self) -> &'static str {
-        "textured_surface"
-    }
-    fn title(&self) -> &'static str {
-        "Textured Surface (3D)"
-    }
-    fn icon(&self) -> &'static str {
-        "▢"
-    }
-    fn is_present(&self, bp: &EntityBlueprint) -> bool {
-        bp.has_comp("textured_surface")
-    }
-    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
-        EntityPatch::default().with_set("textured_surface", &TexturedSurfaceComp::default())
-    }
-    fn remove(&self) -> EntityPatch {
-        EntityPatch::default().with_remove("textured_surface")
-    }
-    fn draw_body(
-        &self,
-        ui: &mut egui::Ui,
-        id: EntityId,
-        bp: &EntityBlueprint,
-        _world_pos: Option<Vec3>,
-        _ui_state: &mut InspectorUiState,
-    ) -> ComponentEditOut {
-        let Some(mut ts) = bp.get_comp::<TexturedSurfaceComp>("textured_surface") else {
-            return ComponentEditOut::default();
-        };
-        let mut changed = false;
-        changed |= ui.checkbox(&mut ts.enabled, "Enabled").changed();
-        match &mut ts.mesh {
-            TexturedSurfaceMeshKind::Quad { width, height } => {
-                ui.horizontal(|ui| {
-                    ui.label("Quad W/H:");
-                    changed |= ui.add(egui::DragValue::new(width).speed(0.05).range(0.05..=200.0)).changed();
-                    changed |= ui.add(egui::DragValue::new(height).speed(0.05).range(0.05..=200.0)).changed();
-                });
-            }
-            TexturedSurfaceMeshKind::PlaneGrid { width, height, .. } => {
-                ui.horizontal(|ui| {
-                    ui.label("Grid W/H:");
-                    changed |= ui.add(egui::DragValue::new(width).speed(0.05).range(0.05..=200.0)).changed();
-                    changed |= ui.add(egui::DragValue::new(height).speed(0.05).range(0.05..=200.0)).changed();
-                });
-            }
-            TexturedSurfaceMeshKind::BoxCube { size } => {
-                ui.horizontal(|ui| {
-                    ui.label("Box Size:");
-                    for v in size.iter_mut() {
-                        changed |= ui.add(egui::DragValue::new(v).speed(0.05).range(0.05..=200.0)).changed();
-                    }
-                });
-            }
-        }
-        let mut alb = ts.albedo_tex.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label("Albedo Tex:");
-            if ui.text_edit_singleline(&mut alb).changed() {
-                ts.albedo_tex = if alb.trim().is_empty() { None } else { Some(alb) };
-                changed = true;
-            }
-        });
-        let mut em = ts.emissive_tex.clone().unwrap_or_default();
-        ui.horizontal(|ui| {
-            ui.label("Emissive Tex:");
-            if ui.text_edit_singleline(&mut em).changed() {
-                ts.emissive_tex = if em.trim().is_empty() { None } else { Some(em) };
-                changed = true;
-            }
-        });
-        ui.horizontal(|ui| {
-            ui.label("Emissive Int:");
-            changed |= ui.add(egui::DragValue::new(&mut ts.emissive_intensity).speed(0.05).range(0.0..=20.0)).changed();
-            changed |= ui.checkbox(&mut ts.pixel_filter_nearest, "Nearest").changed();
-        });
-        if changed {
-            ComponentEditOut {
-                patch: Some(EntityPatch::default().with_set("textured_surface", &ts)),
-                coalesce_key: Some(format!("textured_surface:{}", id.0)),
-            }
-        } else {
-            ComponentEditOut::default()
-        }
-    }
-}
-
 struct VideoSourceInspector;
 
 impl ComponentInspector for VideoSourceInspector {
@@ -10675,6 +10590,228 @@ impl ComponentInspector for CableAndClothInspector {
     }
 }
 
+struct CustomNormalMapInspector;
+
+impl ComponentInspector for CustomNormalMapInspector {
+    fn type_id(&self) -> &'static str {
+        "custom_normal_map"
+    }
+    fn title(&self) -> &'static str {
+        "Custom Normal Map"
+    }
+    fn icon(&self) -> &'static str {
+        "🗺"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("custom_normal_map")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("custom_normal_map", &CustomNormalMapComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("custom_normal_map")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut comp) = bp.get_comp::<CustomNormalMapComp>("custom_normal_map") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        changed |= ui.checkbox(&mut comp.enabled, "Enabled").changed();
+        ui.horizontal(|ui| {
+            ui.label("Normal URI:");
+            changed |= ui.text_edit_singleline(&mut comp.normal_map_uri).changed();
+        });
+        ui.horizontal(|ui| {
+            ui.label("Space:");
+            egui::ComboBox::from_id_salt(("custom_nrm_space", id.0))
+                .selected_text(match comp.space {
+                    NormalMapSpace::ObjectSpace => "Object Space",
+                    NormalMapSpace::TangentSpace => "Tangent Space",
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut comp.space, NormalMapSpace::ObjectSpace, "Object Space")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(
+                            &mut comp.space,
+                            NormalMapSpace::TangentSpace,
+                            "Tangent Space",
+                        )
+                        .changed();
+                });
+        });
+        let proj_kind = match comp.projection {
+            NormalMapProjection::PlanarCamera { .. } => 0,
+            NormalMapProjection::BoxPlanar { .. } => 1,
+            NormalMapProjection::Triplanar { .. } => 2,
+        };
+        let mut new_proj_kind = proj_kind;
+        ui.horizontal(|ui| {
+            ui.label("Projection:");
+            egui::ComboBox::from_id_salt(("custom_nrm_proj", id.0))
+                .selected_text(match proj_kind {
+                    0 => "Planar Camera",
+                    1 => "Box Planar",
+                    _ => "Triplanar",
+                })
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut new_proj_kind, 0, "Planar Camera");
+                    ui.selectable_value(&mut new_proj_kind, 1, "Box Planar");
+                    ui.selectable_value(&mut new_proj_kind, 2, "Triplanar");
+                });
+        });
+        if new_proj_kind != proj_kind {
+            comp.projection = match new_proj_kind {
+                0 => NormalMapProjection::PlanarCamera {
+                    fov_y_deg: 50.0,
+                    aspect: 1.0,
+                    ortho: false,
+                    uv_scale: 1.0,
+                    center_offset: [0.0, 0.0, 0.0],
+                },
+                1 => NormalMapProjection::BoxPlanar {
+                    axis: 2,
+                    uv_scale: [1.0, 1.0],
+                    uv_offset: [0.0, 0.0],
+                },
+                _ => NormalMapProjection::Triplanar {
+                    tile_scale: 1.0,
+                    sharpness: 4.0,
+                },
+            };
+            changed = true;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Strength:");
+            changed |= ui
+                .add(egui::Slider::new(&mut comp.strength, 0.0..=2.0).fixed_decimals(2))
+                .changed();
+        });
+        changed |= ui.checkbox(&mut comp.flip_y, "Flip Green (-Y / DirectX)").changed();
+        changed |= ui
+            .checkbox(&mut comp.align_covariance, "Align Splat Covariance")
+            .changed();
+        changed |= ui
+            .checkbox(&mut comp.preserve_crisp_normals, "Preserve Crisp Normals")
+            .changed();
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("custom_normal_map", &comp)),
+                coalesce_key: Some(format!("custom_normal_map:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
+struct SemanticMotionInspector;
+
+impl ComponentInspector for SemanticMotionInspector {
+    fn type_id(&self) -> &'static str {
+        "semantic_motion"
+    }
+    fn title(&self) -> &'static str {
+        "Semantic Motion (GPU)"
+    }
+    fn icon(&self) -> &'static str {
+        "〜"
+    }
+    fn is_present(&self, bp: &EntityBlueprint) -> bool {
+        bp.has_comp("semantic_motion")
+    }
+    fn add_default(&self, _bp: &EntityBlueprint, _next_kind_id: u16) -> EntityPatch {
+        EntityPatch::default().with_set("semantic_motion", &SemanticMotionComp::default())
+    }
+    fn remove(&self) -> EntityPatch {
+        EntityPatch::default().with_remove("semantic_motion")
+    }
+    fn draw_body(
+        &self,
+        ui: &mut egui::Ui,
+        id: EntityId,
+        bp: &EntityBlueprint,
+        _world_pos: Option<Vec3>,
+        _ui_state: &mut InspectorUiState,
+    ) -> ComponentEditOut {
+        let Some(mut comp) = bp.get_comp::<SemanticMotionComp>("semantic_motion") else {
+            return ComponentEditOut::default();
+        };
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            changed |= ui.checkbox(&mut comp.enabled, "Enabled").changed();
+            changed |= ui
+                .checkbox(&mut comp.preview_in_edit, "Preview in Edit")
+                .changed();
+        });
+        let mut remove_idx = None;
+        for (idx, rule) in comp.rules.iter_mut().enumerate() {
+            ui.separator();
+            ui.horizontal(|ui| {
+                ui.strong(format!("Slot {}", rule.slot));
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rule.slot).range(0..=15))
+                    .changed();
+                egui::ComboBox::from_id_salt(("sem_motion_kind", id.0, idx))
+                    .selected_text(rule.kind.label())
+                    .show_ui(ui, |ui| {
+                        for &kind in &SemanticMotionKind::ALL {
+                            if ui.selectable_value(&mut rule.kind, kind, kind.label()).changed() {
+                                changed = true;
+                            }
+                        }
+                    });
+                if ui.small_button("✕").clicked() {
+                    remove_idx = Some(idx);
+                }
+            });
+            ui.horizontal(|ui| {
+                ui.label("Amp:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rule.amplitude).speed(0.005).range(0.0..=2.0))
+                    .changed();
+                ui.label("Freq:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rule.frequency).speed(0.05).range(0.0..=12.0))
+                    .changed();
+                ui.label("Wind:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rule.wind_coupling).speed(0.05).range(0.0..=4.0))
+                    .changed();
+            });
+        }
+        if let Some(idx) = remove_idx {
+            comp.rules.remove(idx);
+            changed = true;
+        }
+        if comp.rules.len() < 16 && ui.button("+ Add Semantic Rule").clicked() {
+            let next_slot = comp.rules.len() as u8;
+            comp.rules.push(SemanticMotionRule::preset_for(
+                next_slot,
+                format!("Slot {next_slot}"),
+                SemanticMotionKind::CurlCanopy,
+            ));
+            changed = true;
+        }
+        if changed {
+            ComponentEditOut {
+                patch: Some(EntityPatch::default().with_set("semantic_motion", &comp)),
+                coalesce_key: Some(format!("semantic_motion:{}", id.0)),
+            }
+        } else {
+            ComponentEditOut::default()
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -10683,9 +10820,11 @@ mod tests {
     #[test]
     fn inspector_registry_covers_paint_and_sprite_extrude() {
         let list = registered_component_inspectors();
-        assert_eq!(list.len(), 62);
+        assert_eq!(list.len(), 63);
         let ids: HashSet<&str> = list.iter().map(|i| i.type_id()).collect();
-        assert_eq!(ids.len(), 62, "all inspector type_ids must be unique");
+        assert_eq!(ids.len(), 63, "all inspector type_ids must be unique");
+        assert!(ids.contains("custom_normal_map"));
+        assert!(ids.contains("semantic_motion"));
         assert!(ids.contains("vegetation"));
         assert!(ids.contains("geo_form"));
         assert!(ids.contains("arch_build"));

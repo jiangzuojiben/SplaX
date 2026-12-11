@@ -1,0 +1,31 @@
+[package]
+name = "splax-harness"
+version.workspace = true
+edition.workspace = true
+description = "SplaX External Standalone Agent Harness — Unreal Canvas 2D Extensible Workflow & Live Monitor"
+
+[[bin]]
+name = "splax-harness"
+path = "src/main.rs"
+
+[dependencies]
+engine-pipeline.workspace = true
+engine-command.workspace = true
+engine-scene.workspace = true
+engine-vfs.workspace = true
+engine-ui.workspace = true
+base64.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+pollster.workspace = true
+image.workspace = true
+rfd.workspace = true
+ureq.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+crossbeam-channel.workspace = true
+log.workspace = true
+env_logger.workspace = true

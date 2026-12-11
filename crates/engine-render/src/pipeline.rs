@@ -9,7 +9,6 @@ use crate::graph::{
     RenderGraphBuilder, RgBufferDesc, RgBufferId, RgPassFlags, RgTextureDesc, RgTextureId,
     TransientPoolStats, TransientResourcePool,
 };
-use crate::textured_surface::{SceneTexturedSurfaceItem, TexturedSurfacePassResources};
 use engine_core::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
 use crate::lighting::{
     CLUSTER_TOTAL, CachedSceneFarBounds, GpuLight, LightingUniform, MAX_LIGHTS_PER_CLUSTER,
@@ -294,6 +293,7 @@ pub struct ImportedSplatPoolBuffers {
     pub draw_indirect: RgBufferId,
     pub instances: RgBufferId,
     pub prev_instances: RgBufferId,
+    pub motion_delta: RgBufferId,
     pub splat_instance_ids: RgBufferId,
     pub materials: RgBufferId,
     pub sh_coeffs: RgBufferId,
@@ -370,6 +370,7 @@ struct StaticPhysicalIds {
     shadow_vis_clusters: PhysicalId,
     pool_instances: PhysicalId,
     pool_prev_instances: PhysicalId,
+    pool_motion_delta: PhysicalId,
     pool_splat_instance_ids: PhysicalId,
     pool_materials: PhysicalId,
     pool_sh_coeffs: PhysicalId,
@@ -449,6 +450,7 @@ impl StaticPhysicalIds {
             shadow_vis_clusters: PhysicalId::next(),
             pool_instances: PhysicalId::next(),
             pool_prev_instances: PhysicalId::next(),
+            pool_motion_delta: PhysicalId::next(),
             pool_splat_instance_ids: PhysicalId::next(),
             pool_materials: PhysicalId::next(),
             pool_sh_coeffs: PhysicalId::next(),
@@ -2224,9 +2226,7 @@ pub struct SplatRenderer {
     pending_ui_verts: Vec<engine_ui::UiQuadVertex>,
     pending_ui_indices: Vec<u32>,
     dynamic_textures: DynamicTexturePool,
-    scene_textured_surfaces: Vec<SceneTexturedSurfaceItem>,
     pending_rtt_ui: Vec<PendingRttUi>,
-    textured_surface_res: TexturedSurfacePassResources,
     custom_graphs: CustomRenderGraphRuntime,
     custom_graphs_persistent_dirty: bool,
     painterly_history: Option<PainterlyHistoryPair>,
@@ -3014,6 +3014,7 @@ impl SplatRenderer {
                 storage_entry(7, wgpu::ShaderStages::VERTEX, true),
                 storage_entry(8, wgpu::ShaderStages::VERTEX, true),
                 storage_entry(9, wgpu::ShaderStages::VERTEX, true),
+                storage_entry(10, wgpu::ShaderStages::VERTEX, true),
             ],
         });
         let raster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -6181,9 +6182,7 @@ impl SplatRenderer {
             pending_ui_verts: Vec::new(),
             pending_ui_indices: Vec::new(),
             dynamic_textures: DynamicTexturePool::new(),
-            scene_textured_surfaces: Vec::new(),
             pending_rtt_ui: Vec::new(),
-            textured_surface_res: TexturedSurfacePassResources::new(device),
             custom_graphs: CustomRenderGraphRuntime::new(device),
             custom_graphs_persistent_dirty: false,
             painterly_history: None,
@@ -6220,10 +6219,6 @@ impl SplatRenderer {
         &mut self.dynamic_textures
     }
 
-    pub fn set_scene_textured_surfaces(&mut self, items: Vec<SceneTexturedSurfaceItem>) {
-        self.scene_textured_surfaces = items;
-    }
-
     pub fn set_ui_rtt_batches(&mut self, batches: Vec<PendingRttUi>) {
         self.pending_rtt_ui = batches;
     }
@@ -6231,7 +6226,6 @@ impl SplatRenderer {
     pub fn clear_transient_dynamic_textures(&mut self) {
         self.dynamic_textures.clear_transient();
         self.pending_rtt_ui.clear();
-        self.scene_textured_surfaces.clear();
     }
 
     pub fn custom_graphs(&self) -> &CustomRenderGraphRuntime {
@@ -6753,19 +6747,12 @@ impl SplatRenderer {
             }
         }
         let history_valid_frame = !is_sub_camera && self.has_prev_frame && !cam_cut;
-        self.textured_surface_res.prepare(
-            device,
-            queue,
-            self.prev_view_proj,
-            cur_vp,
-            history_valid_frame,
-            &self.scene_textured_surfaces,
-        );
         let needs_velocity = matches!(
             upscaler_mode,
             UpscalerMode::Taa | UpscalerMode::Fsr2Temporal
         ) || (settings.pipeline_mode == StylizationPipelineMode::PainterlyImpasto
-            && settings.painterly.history_enabled);
+            && settings.painterly.history_enabled)
+            || self.custom_graphs.has_any_enabled();
         let temporal_u = TemporalUniform {
             prev_unjittered_vp: self.prev_view_proj.to_cols_array_2d(),
             cur_unjittered_vp: cam_unjittered_u.view_proj,
@@ -7768,6 +7755,12 @@ impl SplatRenderer {
                 ids.pool_prev_instances,
                 pool_gen,
             ),
+            motion_delta: graph.import_buffer(
+                "pool_motion_delta",
+                &pool.motion_delta_buf,
+                ids.pool_motion_delta,
+                pool_gen,
+            ),
             splat_instance_ids: graph.import_buffer(
                 "pool_splat_instance_ids",
                 &pool.splat_instance_ids_buf,
@@ -8390,7 +8383,8 @@ impl SplatRenderer {
                         .read_buf(imported.sort_vals)
                         .read_buf(imported.active_splats)
                         .read_buf(imported.instances)
-                        .read_buf(imported.prev_instances);
+                        .read_buf(imported.prev_instances)
+                        .read_buf(imported.motion_delta);
                     if opaque_earlyz_active {
                         pb.read_buf(imported.opaque_vals);
                     }
@@ -8447,6 +8441,7 @@ impl SplatRenderer {
                         ctx.resources.buf_binding_key(imported.active_splats),
                         ctx.resources.buf_binding_key(imported.instances),
                         ctx.resources.buf_binding_key(imported.prev_instances),
+                        ctx.resources.buf_binding_key(imported.motion_delta),
                     ];
                     Some(ctx.bind_cache.get_or_create(res.raster_layout_key, &keys, || {
                         make_raster_bg(
@@ -8462,6 +8457,7 @@ impl SplatRenderer {
                             ctx.resources.buffer(imported.active_splats),
                             ctx.resources.buffer(imported.instances),
                             ctx.resources.buffer(imported.prev_instances),
+                            ctx.resources.buffer(imported.motion_delta),
                         )
                     }))
                 } else {
@@ -8542,6 +8538,7 @@ impl SplatRenderer {
                         ctx.resources.buf_binding_key(imported.active_splats),
                         ctx.resources.buf_binding_key(imported.instances),
                         ctx.resources.buf_binding_key(imported.prev_instances),
+                        ctx.resources.buf_binding_key(imported.motion_delta),
                     ];
                     let bg_opaque =
                         ctx.bind_cache
@@ -8559,6 +8556,7 @@ impl SplatRenderer {
                                     ctx.resources.buffer(imported.active_splats),
                                     ctx.resources.buffer(imported.instances),
                                     ctx.resources.buffer(imported.prev_instances),
+                                    ctx.resources.buffer(imported.motion_delta),
                                 )
                             });
 
@@ -9145,264 +9143,6 @@ impl SplatRenderer {
         (gbuf, imported)
     }
 
-    fn build_textured_surface_geometry_passes<'a>(
-        res: &'a StaticPipelines,
-        dyn_tex: &'a DynamicTexturePool,
-        tex_surf: &'a TexturedSurfacePassResources,
-        graph: &mut RenderGraphBuilder<'a>,
-        gbuf: SceneGBuffer,
-        virtual_w: u32,
-        virtual_h: u32,
-    ) {
-        if tex_surf.prepared_draws.is_empty() {
-            return;
-        }
-        let splat_depth_snap = graph.create_texture(RgTextureDesc::d2(
-            "splat_depth_snap",
-            virtual_w,
-            virtual_h,
-            VirtualTargets::GBUF_DEPTH_FORMAT,
-        ));
-        let surf_hw_depth = graph.create_texture(RgTextureDesc::d2(
-            "surf_hw_depth",
-            virtual_w,
-            virtual_h,
-            wgpu::TextureFormat::Depth32Float,
-        ));
-
-        graph.add_pass(
-            "textured_surface_depth_snap",
-            RgPassFlags::NONE,
-            |pb| {
-                pb.copy_src_tex(gbuf.depth).copy_dst_tex(splat_depth_snap);
-            },
-            move |ctx| {
-                if let (Some(src), Some(dst)) = (
-                    ctx.resources.texture(gbuf.depth),
-                    ctx.resources.texture(splat_depth_snap),
-                ) {
-                    ctx.encoder.copy_texture_to_texture(
-                        wgpu::TexelCopyTextureInfo {
-                            texture: src,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::TexelCopyTextureInfo {
-                            texture: dst,
-                            mip_level: 0,
-                            origin: wgpu::Origin3d::ZERO,
-                            aspect: wgpu::TextureAspect::All,
-                        },
-                        wgpu::Extent3d {
-                            width: virtual_w,
-                            height: virtual_h,
-                            depth_or_array_layers: 1,
-                        },
-                    );
-                }
-            },
-        );
-
-        graph.add_pass(
-            "textured_surface_gbuffer_pass",
-            RgPassFlags::NONE,
-            |pb| {
-                pb.sample_tex(splat_depth_snap)
-                    .color_target_blend(gbuf.albedo)
-                    .color_target_blend(gbuf.normal)
-                    .color_target_blend(gbuf.depth)
-                    .color_target_blend(gbuf.pbr)
-                    .color_target_blend(gbuf.mat_kind)
-                    .color_target_blend(gbuf.instance_id)
-                    .color_target_blend(gbuf.velocity)
-                    .depth_target(surf_hw_depth);
-            },
-            move |ctx| {
-                let depth_key = ctx.resources.tex_binding_key(splat_depth_snap);
-                let depth_view = ctx.resources.texture_view(splat_depth_snap);
-                let mut draw_bgs = Vec::with_capacity(tex_surf.prepared_draws.len());
-                for d in &tex_surf.prepared_draws {
-                    let bg = tex_surf.bind_group_for_draw(
-                        ctx.device,
-                        ctx.bind_cache,
-                        &res.cam_buf,
-                        res.ids.cam_buf,
-                        depth_view,
-                        depth_key,
-                        dyn_tex,
-                        d.albedo_slot.as_deref(),
-                        d.emissive_slot.as_deref(),
-                    );
-                    draw_bgs.push(bg);
-                }
-
-                let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("textured_surface_gbuffer_pass"),
-                    color_attachments: &[
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.albedo),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.normal),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.depth),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.pbr),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.mat_kind),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.instance_id),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                        Some(wgpu::RenderPassColorAttachment {
-                            view: ctx.resources.texture_view(gbuf.velocity),
-                            resolve_target: None,
-                            ops: wgpu::Operations {
-                                load: wgpu::LoadOp::Load,
-                                store: wgpu::StoreOp::Store,
-                            },
-                        }),
-                    ],
-                    depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
-                        view: ctx.resources.texture_view(surf_hw_depth),
-                        depth_ops: Some(wgpu::Operations {
-                            load: wgpu::LoadOp::Clear(1.0),
-                            store: wgpu::StoreOp::Store,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rpass.set_vertex_buffer(0, tex_surf.vertex_buf.slice(..));
-                rpass.set_index_buffer(tex_surf.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                for (d, bg) in tex_surf.prepared_draws.iter().zip(draw_bgs.iter()) {
-                    let pipe = if d.double_sided {
-                        &tex_surf.gbuf_pipeline_double_sided
-                    } else {
-                        &tex_surf.gbuf_pipeline_cull_back
-                    };
-                    rpass.set_pipeline(pipe);
-                    rpass.set_bind_group(0, bg.as_ref(), &[d.uniform_offset]);
-                    rpass.draw_indexed(
-                        d.first_index..(d.first_index + d.index_count),
-                        d.base_vertex,
-                        0..1,
-                    );
-                }
-            },
-        );
-    }
-
-    fn build_textured_surface_emissive_pass<'a>(
-        res: &'a StaticPipelines,
-        dyn_tex: &'a DynamicTexturePool,
-        tex_surf: &'a TexturedSurfacePassResources,
-        graph: &mut RenderGraphBuilder<'a>,
-        gbuf: SceneGBuffer,
-        direct_hdr: RgTextureId,
-    ) {
-        if !tex_surf.prepared_draws.iter().any(|d| d.has_emissive) {
-            return;
-        }
-        graph.add_pass(
-            "textured_surface_emissive_pass",
-            RgPassFlags::NONE,
-            |pb| {
-                pb.sample_tex(gbuf.depth).color_target_blend(direct_hdr);
-            },
-            move |ctx| {
-                let depth_key = ctx.resources.tex_binding_key(gbuf.depth);
-                let depth_view = ctx.resources.texture_view(gbuf.depth);
-                let mut emissive_draws = Vec::new();
-                for d in &tex_surf.prepared_draws {
-                    if !d.has_emissive {
-                        continue;
-                    }
-                    let bg = tex_surf.bind_group_for_draw(
-                        ctx.device,
-                        ctx.bind_cache,
-                        &res.cam_buf,
-                        res.ids.cam_buf,
-                        depth_view,
-                        depth_key,
-                        dyn_tex,
-                        d.albedo_slot.as_deref(),
-                        d.emissive_slot.as_deref(),
-                    );
-                    emissive_draws.push((d, bg));
-                }
-                if emissive_draws.is_empty() {
-                    return;
-                }
-                let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                    label: Some("textured_surface_emissive_pass"),
-                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                        view: ctx.resources.texture_view(direct_hdr),
-                        resolve_target: None,
-                        ops: wgpu::Operations {
-                            load: wgpu::LoadOp::Load,
-                            store: wgpu::StoreOp::Store,
-                        },
-                    })],
-                    depth_stencil_attachment: None,
-                    timestamp_writes: None,
-                    occlusion_query_set: None,
-                });
-                rpass.set_vertex_buffer(0, tex_surf.vertex_buf.slice(..));
-                rpass.set_index_buffer(tex_surf.index_buf.slice(..), wgpu::IndexFormat::Uint32);
-                for (d, bg) in emissive_draws {
-                    let pipe = if d.double_sided {
-                        &tex_surf.emissive_pipeline_double_sided
-                    } else {
-                        &tex_surf.emissive_pipeline_cull_back
-                    };
-                    rpass.set_pipeline(pipe);
-                    rpass.set_bind_group(0, bg.as_ref(), &[d.uniform_offset]);
-                    rpass.draw_indexed(
-                        d.first_index..(d.first_index + d.index_count),
-                        d.base_vertex,
-                        0..1,
-                    );
-                }
-            },
-        );
-    }
-
     /// Register all Phase 3 Lighting, Shadow, Virtual Hi-Z, Surfel GI, Hybrid AO & GI/SSR passes.
     /// Transient passes (`cluster_froxel`, `virtual_hiz`, `hybrid_ao`, `deferred_pbr`, `gi_ssr_composite`)
     /// are ALWAYS registered so RenderGraph's automatic dead-pass culler trims unused branches per `DebugView`!
@@ -9423,11 +9163,11 @@ impl SplatRenderer {
         virtual_h: u32,
         debug_view: DebugView,
         allow_extract: bool,
-        tex_surf_ctx: Option<(&'a TexturedSurfacePassResources, &'a DynamicTexturePool)>,
+        dyn_tex: Option<&'a DynamicTexturePool>,
     ) -> Phase3LightingOutputs {
         let (dir_cookie_key, dir_cookie_view): (PhysicalBindingKey, &'a wgpu::TextureView) =
             if !prep.dir_cookie_slot.is_empty() {
-                if let Some(entry) = tex_surf_ctx.and_then(|(_, d)| d.get(&prep.dir_cookie_slot)) {
+                if let Some(entry) = dyn_tex.and_then(|d| d.get(&prep.dir_cookie_slot)) {
                     (
                         PhysicalBindingKey::texture(entry.physical_id, entry.generation),
                         &entry.view,
@@ -11138,17 +10878,6 @@ impl SplatRenderer {
                 rpass.draw(0..3, 0..1);
             },
         );
-
-        if let Some((tex_surf, dyn_tex)) = tex_surf_ctx {
-            Self::build_textured_surface_emissive_pass(
-                res,
-                dyn_tex,
-                tex_surf,
-                graph,
-                gbuf,
-                direct_hdr,
-            );
-        }
 
         // ─── Pass 4B: World-Space 3D Radiance Cascades (Sparse C0 + Dense C1..C3 + Far RC over Surfel VCT) ─
         if prep.run_world_rc {
@@ -13264,6 +12993,7 @@ impl SplatRenderer {
                         gbuf_pbr: Some(gbuf.pbr),
                         gbuf_mat_kind: Some(gbuf.mat_kind),
                         gbuf_instance: Some(gbuf.instance_id),
+                        gbuf_velocity: Some(gbuf.velocity),
                         ..Default::default()
                     };
                     cg.inject_hook_passes(
@@ -15094,6 +14824,7 @@ impl SplatRenderer {
                                 gbuf_pbr: Some(gbuf.pbr),
                                 gbuf_mat_kind: Some(gbuf.mat_kind),
                                 gbuf_instance: Some(gbuf.instance_id),
+                                gbuf_velocity: Some(gbuf.velocity),
                                 ..Default::default()
                             };
                             cg.inject_hook_passes(
@@ -15558,7 +15289,6 @@ impl SplatRenderer {
         let vh = self.virtual_h;
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
-        let tex_surf = &self.textured_surface_res;
         let custom_graphs = &self.custom_graphs;
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
@@ -15606,17 +15336,6 @@ impl SplatRenderer {
             prep.cluster_cull_active,
             Some((custom_graphs, dyn_tex)),
         );
-        if !tex_surf.prepared_draws.is_empty() {
-            Self::build_textured_surface_geometry_passes(
-                res,
-                dyn_tex,
-                tex_surf,
-                &mut graph,
-                gbuf,
-                prep.render_w,
-                prep.render_h,
-            );
-        }
         if custom_graphs.has_enabled_hook(CustomRenderHook::AfterGeometry) {
             let mut gbuf_slots = HookTexSlots {
                 gbuf_albedo: Some(gbuf.albedo),
@@ -15625,6 +15344,7 @@ impl SplatRenderer {
                 gbuf_pbr: Some(gbuf.pbr),
                 gbuf_mat_kind: Some(gbuf.mat_kind),
                 gbuf_instance: Some(gbuf.instance_id),
+                gbuf_velocity: Some(gbuf.velocity),
                 ..Default::default()
             };
             custom_graphs.inject_hook_passes(
@@ -15665,7 +15385,7 @@ impl SplatRenderer {
             prep.render_h,
             settings.debug_view,
             true,
-            Some((tex_surf, dyn_tex)),
+            Some(dyn_tex),
         );
         if custom_graphs.has_enabled_hook(CustomRenderHook::AfterLighting) {
             let mut light_slots = HookTexSlots {
@@ -15676,6 +15396,7 @@ impl SplatRenderer {
                 gbuf_pbr: Some(gbuf.pbr),
                 gbuf_mat_kind: Some(gbuf.mat_kind),
                 gbuf_instance: Some(gbuf.instance_id),
+                gbuf_velocity: Some(gbuf.velocity),
                 ..Default::default()
             };
             custom_graphs.inject_hook_passes(
@@ -15878,7 +15599,6 @@ impl SplatRenderer {
 
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
-        let tex_surf = &self.textured_surface_res;
         let Some(slot_entry) = dyn_tex.get(slot) else {
             return;
         };
@@ -15926,17 +15646,6 @@ impl SplatRenderer {
             prep.cluster_cull_active,
             None,
         );
-        if !tex_surf.prepared_draws.is_empty() {
-            Self::build_textured_surface_geometry_passes(
-                res,
-                dyn_tex,
-                tex_surf,
-                &mut graph,
-                gbuf,
-                vw,
-                vh,
-            );
-        }
         let lighting = Self::build_phase3_lighting_and_gi_passes(
             res,
             shadows,
@@ -15953,7 +15662,7 @@ impl SplatRenderer {
             vh,
             settings.debug_view,
             false,
-            Some((tex_surf, dyn_tex)),
+            Some(dyn_tex),
         );
         let target_tex = graph.import_texture(
             "sub_cam_dyn_target",
@@ -16066,7 +15775,6 @@ impl SplatRenderer {
         let ui_overlay_export = &self.ui_overlay_export;
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
-        let tex_surf = &self.textured_surface_res;
         let custom_graphs = &self.custom_graphs;
         let cpu_buf = &self.cpu_sort_staging_buf;
         let cpu_gen = self.cpu_sort_staging_gen;
@@ -16112,17 +15820,6 @@ impl SplatRenderer {
             prep.cluster_cull_active,
             Some((custom_graphs, dyn_tex)),
         );
-        if !tex_surf.prepared_draws.is_empty() {
-            Self::build_textured_surface_geometry_passes(
-                res,
-                dyn_tex,
-                tex_surf,
-                &mut graph,
-                gbuf,
-                prep.render_w,
-                prep.render_h,
-            );
-        }
         if custom_graphs.has_enabled_hook(CustomRenderHook::AfterGeometry) {
             let mut gbuf_slots = HookTexSlots {
                 gbuf_albedo: Some(gbuf.albedo),
@@ -16131,6 +15828,7 @@ impl SplatRenderer {
                 gbuf_pbr: Some(gbuf.pbr),
                 gbuf_mat_kind: Some(gbuf.mat_kind),
                 gbuf_instance: Some(gbuf.instance_id),
+                gbuf_velocity: Some(gbuf.velocity),
                 ..Default::default()
             };
             custom_graphs.inject_hook_passes(
@@ -16171,7 +15869,7 @@ impl SplatRenderer {
             prep.render_h,
             settings.debug_view,
             true,
-            Some((tex_surf, dyn_tex)),
+            Some(dyn_tex),
         );
         if custom_graphs.has_enabled_hook(CustomRenderHook::AfterLighting) {
             let mut light_slots = HookTexSlots {
@@ -16182,6 +15880,7 @@ impl SplatRenderer {
                 gbuf_pbr: Some(gbuf.pbr),
                 gbuf_mat_kind: Some(gbuf.mat_kind),
                 gbuf_instance: Some(gbuf.instance_id),
+                gbuf_velocity: Some(gbuf.velocity),
                 ..Default::default()
             };
             custom_graphs.inject_hook_passes(
@@ -17130,7 +16829,7 @@ impl SplatRenderer {
         let depth = f32::from_le_bytes(d_bytes[0..4].try_into().unwrap());
         let ramp_id = (p_bytes[3] >> 4) & 0xF;
         let kind_id = u16::from_le_bytes([m_bytes[2], m_bytes[3]]);
-        let inst_idx_plus_1 = u32::from_le_bytes(i_bytes[0..4].try_into().unwrap());
+        let inst_idx_plus_1 = u32::from_le_bytes(i_bytes[0..4].try_into().unwrap()) & 0x3FFF_FFFF;
         let entity_id = if inst_idx_plus_1 > 0 {
             self.last_instance_entity_ids
                 .get((inst_idx_plus_1 - 1) as usize)
@@ -17887,6 +17586,7 @@ fn make_raster_bg(
     raw_splats: &wgpu::Buffer,
     instances: &wgpu::Buffer,
     prev_instances: &wgpu::Buffer,
+    motion_delta: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("raster_bg"),
@@ -17902,6 +17602,7 @@ fn make_raster_bg(
             wgpu::BindGroupEntry { binding: 7, resource: raw_splats.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 8, resource: instances.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 9, resource: prev_instances.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 10, resource: motion_delta.as_entire_binding() },
         ],
     })
 }

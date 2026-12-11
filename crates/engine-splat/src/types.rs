@@ -178,6 +178,9 @@ pub const INSTANCE_FLAG_MAT_OVERRIDE: u32 = 1 << 3;
 pub const INSTANCE_FLAG_PER_SPLAT_MAT: u32 = 1 << 4;
 /// When set, all splats in this instance route to Track B Native Volumetric Gaussian rendering.
 pub const INSTANCE_FLAG_VOLUMETRIC_MEDIA: u32 = 1 << 5;
+/// When set, `gbuf_instance` carries bit 30 (`0x40000000`) so `normal_bilateral.wgsl` passes through
+/// authored custom normal maps untouched (preserving sharp relief & planar cross-section normals).
+pub const INSTANCE_FLAG_CRISP_NORMALS: u32 = 1 << 6;
 
 /// Bit flags packed into `MaterialGpu::packed_ext[0]` bits 30..31.
 pub const MAT_FLAG_PIXEL_OVERRIDE: u32 = 1 << 0;
@@ -427,6 +430,21 @@ impl GpuInstance {
     #[inline]
     pub fn is_volumetric_media(&self) -> bool {
         (self.entity_id_flags[2] & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0
+    }
+
+    /// Tag this instance to bypass screen-space normal bilateral smoothing (crisp custom normal map).
+    pub fn with_crisp_normals(mut self, enabled: bool) -> Self {
+        if enabled {
+            self.entity_id_flags[2] |= INSTANCE_FLAG_CRISP_NORMALS;
+        } else {
+            self.entity_id_flags[2] &= !INSTANCE_FLAG_CRISP_NORMALS;
+        }
+        self
+    }
+
+    #[inline]
+    pub fn is_crisp_normals(&self) -> bool {
+        (self.entity_id_flags[2] & INSTANCE_FLAG_CRISP_NORMALS) != 0
     }
 
     /// Attach GPU-side tint & opacity override on this instance (referencing `material_id` for full PBR/pixel overrides).

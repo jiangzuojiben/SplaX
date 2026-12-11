@@ -1,25 +1,20 @@
-//! Runtime bridge for `VideoSourceComp`, `TexturedSurfaceComp`, and `DynamicTexturePool`.
+//! Runtime bridge for `VideoSourceComp` and `DynamicTexturePool`.
 //! Handles deterministic image sequences, animated PNG/WebP frames, optional native `ffmpeg` extraction,
-//! VFS-first static `res://` texture decoding, and per-entity `prev_model` velocity tracking.
+//! and offscreen RTT `UiCanvasComp` batch syncing.
 
 use crate::ui_bridge::build_world_ui_rtt_batches;
 use engine_assets::asset_server::AssetServer;
-use engine_core::palette::srgb_u8_to_linear;
 use engine_core::render_ext::VideoSourceKind;
-use engine_ecs::components::{GlobalTransform, TexturedSurfaceComp, VideoSourceComp};
+use engine_ecs::components::VideoSourceComp;
 use engine_ecs::world::GameWorld;
 use engine_render::dynamic_textures::normalize_slot_name;
 use engine_render::pipeline::SplatRenderer;
-use engine_render::textured_surface::SceneTexturedSurfaceItem;
-use glam::Mat4;
 use image::AnimationDecoder;
 use std::collections::{HashMap, HashSet};
 
 #[derive(Default)]
 pub struct VideoPlaybackCache {
-    prev_models: HashMap<u64, Mat4>,
-    static_uri_slots: HashMap<String, String>,
-    last_uploaded_frame: HashMap<(u64, String), u32>,
+    pub(crate) last_uploaded_frame: HashMap<(u64, String), u32>,
     animated_frames: HashMap<String, Vec<(u32, u32, Vec<u8>)>>,
     ffmpeg_frame_cache: HashMap<(String, u32), (u32, u32, Vec<u8>)>,
     ffmpeg_unavailable_logged: HashSet<String>,
@@ -27,22 +22,15 @@ pub struct VideoPlaybackCache {
 
 impl VideoPlaybackCache {
     pub fn clear_transient(&mut self) {
-        self.prev_models.clear();
         self.last_uploaded_frame.clear();
     }
 
     pub fn clear_for_scene(&mut self) {
-        self.prev_models.clear();
-        self.static_uri_slots.clear();
         self.last_uploaded_frame.clear();
         self.animated_frames.clear();
         self.ffmpeg_frame_cache.clear();
         self.ffmpeg_unavailable_logged.clear();
     }
-}
-
-fn static_slot_key(uri: &str) -> String {
-    format!("__res_img::{uri}")
 }
 
 fn format_sequence_uri(pattern: &str, index: u32) -> String {
@@ -161,49 +149,8 @@ fn extract_ffmpeg_frame(
     None
 }
 
-fn resolve_surface_tex_slot(
-    raw: Option<&str>,
-    assets: &AssetServer,
-    device: &wgpu::Device,
-    queue: &wgpu::Queue,
-    renderer: &mut SplatRenderer,
-    cache: &mut VideoPlaybackCache,
-) -> Option<String> {
-    let raw = raw?.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    if let Some(dyn_name) = raw.strip_prefix("dyn://") {
-        let trimmed = dyn_name.trim();
-        return if trimmed.is_empty() {
-            None
-        } else {
-            Some(trimmed.to_string())
-        };
-    }
-    if let Some(slot) = cache.static_uri_slots.get(raw) {
-        if renderer.dynamic_textures().contains(slot) {
-            return Some(slot.clone());
-        }
-    }
-    if raw.starts_with("res://") || raw.contains('.') || raw.contains('/') || raw.contains('\\') {
-        if let Ok(bytes) = assets.read_raw_uri_bytes(raw) {
-            let slot = static_slot_key(raw);
-            if renderer
-                .dynamic_textures_mut()
-                .load_image_bytes(device, queue, &slot, &bytes, true)
-                .is_ok()
-            {
-                cache.static_uri_slots.insert(raw.to_string(), slot.clone());
-                return Some(slot);
-            }
-        }
-    }
-    Some(normalize_slot_name(raw).to_string())
-}
-
 #[allow(clippy::too_many_arguments)]
-pub fn sync_textured_surfaces_and_videos(
+pub fn sync_dynamic_textures_and_videos(
     world: &mut GameWorld,
     assets: &AssetServer,
     device: &wgpu::Device,
@@ -338,71 +285,7 @@ pub fn sync_textured_surfaces_and_videos(
         }
     }
 
-    // 2. Collect active TexturedSurfaceComp entities.
-    let mut items = Vec::new();
-    let mut next_prev_models = HashMap::new();
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(ts) = world.ecs.get::<&TexturedSurfaceComp>(e) else {
-            continue;
-        };
-        if !ts.enabled {
-            continue;
-        }
-        let model = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-        let prev_model = cache.prev_models.get(&id.0).copied().unwrap_or(model);
-        next_prev_models.insert(id.0, model);
-
-        let albedo_slot = resolve_surface_tex_slot(
-            ts.albedo_tex.as_deref(),
-            assets,
-            device,
-            queue,
-            renderer,
-            cache,
-        );
-        let emissive_slot = resolve_surface_tex_slot(
-            ts.emissive_tex.as_deref(),
-            assets,
-            device,
-            queue,
-            renderer,
-            cache,
-        );
-        let base_color_linear = [
-            srgb_u8_to_linear(ts.base_color[0]),
-            srgb_u8_to_linear(ts.base_color[1]),
-            srgb_u8_to_linear(ts.base_color[2]),
-        ];
-        items.push(SceneTexturedSurfaceItem {
-            entity_id: (id.0 as u32).max(1),
-            model,
-            prev_model,
-            mesh: ts.mesh.clone(),
-            albedo_slot,
-            emissive_slot,
-            base_color_linear,
-            emissive_linear: ts.emissive_color,
-            emissive_intensity: ts.emissive_intensity,
-            roughness: ts.roughness,
-            metallic: ts.metallic,
-            double_sided: ts.double_sided,
-            outline_group_id: ts.outline_group_id,
-        });
-    }
-    cache.prev_models = next_prev_models;
-    renderer.set_scene_textured_surfaces(items);
-
-    // 3. Collect offscreen-RTT UiCanvasComp batches.
+    // 2. Collect offscreen-RTT UiCanvasComp batches.
     let rtt_batches = build_world_ui_rtt_batches(world);
     renderer.set_ui_rtt_batches(rtt_batches);
 }

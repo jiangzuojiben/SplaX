@@ -105,6 +105,27 @@ impl McpServerContext {
         Ok(self.offline_state.as_mut().unwrap())
     }
 
+    fn effective_offline_scope(&self) -> (CapabilityScope, Option<String>) {
+        let ws = self.workspace_root();
+        if let Ok(Some(sess)) = HarnessSession::load_active(&ws) {
+            if let Some(ref wf) = sess.workflow {
+                if wf.template.strict_mode && !wf.completed {
+                    let wf_sc = wf.effective_scope();
+                    let combined = self.active_scope.intersect(wf_sc);
+                    let hint = if !wf_sc.allows(ToolAccessMode::SceneWrite)
+                        || !wf_sc.allows(ToolAccessMode::ScriptExec)
+                    {
+                        Some(wf.stage_gate_hint())
+                    } else {
+                        None
+                    };
+                    return (combined, hint);
+                }
+            }
+        }
+        (self.active_scope, None)
+    }
+
     fn offline_policy(&self, dry_run: bool, force_unlock: bool) -> ExecutionPolicy {
         let ws = self.workspace_root();
         let locked: HashSet<u64> = HarnessSession::load_active(&ws)
@@ -112,9 +133,10 @@ impl McpServerContext {
             .flatten()
             .map(|s| s.spec.locked_entities.into_iter().collect())
             .unwrap_or_default();
+        let (eff_scope, _) = self.effective_offline_scope();
         ExecutionPolicy {
             validation: ValidationMode::Strict,
-            scope: self.active_scope,
+            scope: eff_scope,
             locked_entities: locked,
             allow_locked_override: force_unlock,
             dry_run,
@@ -358,7 +380,34 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
                 .map(|t| t.access_mode)
                 .unwrap_or(ToolAccessMode::Admin);
             let dry_run = args.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
-            let call_res = dispatch_mcp_tool(ctx, name, &args);
+            let is_wf_tool = name.starts_with("splax_workflow_");
+            let call_res = if ctx.attach.is_none() && !is_wf_tool {
+                let (eff_scope, wf_hint) = ctx.effective_offline_scope();
+                if !eff_scope.allows(access_mode) {
+                    let code = if ctx.active_scope.allows(access_mode) && wf_hint.is_some() {
+                        "WORKFLOW_STAGE_GATE_BLOCKED"
+                    } else {
+                        "SCOPE_DENIED"
+                    };
+                    let msg = if let Some(h) = wf_hint {
+                        format!("Tool '{name}' ({access_mode:?}) blocked by strict workflow stage gate. {h}")
+                    } else {
+                        format!("Tool '{name}' requires {access_mode:?}, denied by active scope {eff_scope:?}.")
+                    };
+                    let diag = AgentDiagnostic::new(
+                        code,
+                        name,
+                        msg,
+                        Vec::new(),
+                        "Call `splax_workflow_status` to inspect required Design/Reference artifacts or Human approval, then advance via `splax_workflow_advance`.",
+                    );
+                    Err(CliErr::validation(diag.to_tagged_string()))
+                } else {
+                    dispatch_mcp_tool(ctx, name, &args)
+                }
+            } else {
+                dispatch_mcp_tool(ctx, name, &args)
+            };
             if ctx.attach.is_none() {
                 ctx.record_offline_event(
                     name,
@@ -918,6 +967,234 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             }
         }
 
+        // ── Extensible Workflow Engine (Unreal Canvas Paradigm) ────────────
+        "splax_workflow_list" => {
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.harness_workflow",
+                    json!({ "action": "list_templates", "_source": "mcp" }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let templates = engine_pipeline::discover_workflow_templates(&ws);
+                let active = HarnessSession::load_active(&ws).ok().flatten();
+                Ok(json!({
+                    "workspace_root": ws.display().to_string(),
+                    "workflows_dir": engine_pipeline::workflows_dir(&ws).display().to_string(),
+                    "templates": templates,
+                    "active_run_id": active.as_ref().map(|s| s.spec.run_id.clone()),
+                }))
+            }
+        }
+        "splax_workflow_init" => {
+            let template = args
+                .get("template")
+                .and_then(|v| v.as_str())
+                .unwrap_or("modeling_strict");
+            let goal = args
+                .get("goal")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliErr::validation("Missing required 'goal'"))?;
+            let run_id = args.get("run_id").and_then(|v| v.as_str());
+            let style = args
+                .get("style")
+                .and_then(|v| v.as_str())
+                .unwrap_or("smooth_3dgs");
+            let requirements: Vec<String> = args
+                .get("requirements")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.harness_workflow",
+                    json!({
+                        "action": "init",
+                        "template": template,
+                        "goal": goal,
+                        "run_id": run_id,
+                        "style": style,
+                        "requirements": requirements,
+                        "_source": "mcp",
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let tpl = engine_pipeline::find_workflow_template(&ws, template).ok_or_else(|| {
+                    CliErr::validation(format!("Unknown workflow template '{template}'"))
+                })?;
+                let id = run_id.map(str::to_string).unwrap_or_else(|| {
+                    let ts = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(0);
+                    format!("wf_{ts}")
+                });
+                let mut sess = HarnessSession::new_with_workflow(id, goal, tpl);
+                sess.spec.style_preset = style.to_string();
+                for (i, r) in requirements.iter().enumerate() {
+                    if !r.trim().is_empty() {
+                        sess.add_requirement(format!("req_{:02}", i + 1), r.trim(), Vec::new());
+                    }
+                }
+                let saved = sess
+                    .save_to_workspace(&ws, true)
+                    .map_err(CliErr::internal)?;
+                Ok(json!({
+                    "ok": true,
+                    "session_path": saved.display().to_string(),
+                    "effective_scope": sess.effective_scope(ctx.active_scope),
+                    "session": sess,
+                }))
+            }
+        }
+        "splax_workflow_status" => {
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.harness_workflow",
+                    json!({ "action": "status", "_source": "mcp" }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let sess = HarnessSession::load_active(&ws).map_err(CliErr::internal)?;
+                let (eff, hint) = ctx.effective_offline_scope();
+                Ok(json!({
+                    "workspace_root": ws.display().to_string(),
+                    "effective_scope": eff,
+                    "workflow_gate_hint": hint,
+                    "session": sess,
+                }))
+            }
+        }
+        "splax_workflow_attach_artifact" => {
+            let node = args.get("node").and_then(|v| v.as_str());
+            let kind_s = args
+                .get("kind")
+                .and_then(|v| v.as_str())
+                .unwrap_or("reference_image");
+            let title = args
+                .get("title")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliErr::validation("Missing required 'title'"))?;
+            let path = args.get("path").and_then(|v| v.as_str()).map(str::to_string);
+            let text = args.get("text").and_then(|v| v.as_str()).map(str::to_string);
+            let capture_viewport = args
+                .get("capture_viewport")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.harness_workflow",
+                    json!({
+                        "action": "attach_artifact",
+                        "node": node,
+                        "kind": kind_s,
+                        "title": title,
+                        "path": path,
+                        "text": text,
+                        "capture_viewport": capture_viewport,
+                        "actor": "mcp",
+                        "_source": "mcp",
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let mut sess = HarnessSession::load_active(&ws)
+                    .map_err(CliErr::internal)?
+                    .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+                let ak = engine_pipeline::ArtifactKind::parse_str(kind_s)
+                    .ok_or_else(|| CliErr::validation(format!("Invalid artifact kind '{kind_s}'")))?;
+                let wf = sess
+                    .workflow
+                    .as_mut()
+                    .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?;
+                let art = wf
+                    .attach_artifact(node, ak, title, path, text, "mcp")
+                    .map_err(CliErr::validation)?;
+                sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+                Ok(json!({ "ok": true, "artifact": art, "session": sess }))
+            }
+        }
+        "splax_workflow_advance" => {
+            let note = args.get("note").and_then(|v| v.as_str());
+            let approve = args.get("approve").and_then(|v| v.as_bool()).unwrap_or(false);
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.harness_workflow",
+                    json!({
+                        "action": "advance",
+                        "note": note,
+                        "approve": approve,
+                        "actor": "mcp",
+                        "_source": "mcp",
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let mut sess = HarnessSession::load_active(&ws)
+                    .map_err(CliErr::internal)?
+                    .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+                let cur_node = sess
+                    .workflow
+                    .as_ref()
+                    .and_then(|w| w.current_node().cloned())
+                    .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun node"))?;
+                if approve {
+                    if let Some(ref mut wf) = sess.workflow {
+                        let _ = wf.approve_node(Some(&cur_node.id), true, "director", note);
+                    }
+                }
+                let mut report = None;
+                if cur_node.kind == engine_pipeline::WorkflowNodeKind::VerificationGate {
+                    let checks = if cur_node.exit_gate.verify_checks.is_empty() {
+                        VerifyCheckKind::DEFAULT_FAST.to_vec()
+                    } else {
+                        cur_node.exit_gate.verify_checks.clone()
+                    };
+                    let cfg = VerificationConfig {
+                        checks,
+                        ..Default::default()
+                    };
+                    let proj = engine_vfs::ProjectContext::discover(ctx.project.as_deref()).ok();
+                    let vfs_ref = proj.as_ref().map(|p| p.vfs.as_ref());
+                    let st = ctx.ensure_offline_state()?;
+                    let rep = verify_scene_with_vfs(&st.world, &mut st.assets, vfs_ref, &cfg);
+                    let _ = sess.record_verification_and_guard(
+                        format!("wf_verify_{}", sess.history.len() + 1),
+                        rep.clone(),
+                        None,
+                        note.unwrap_or("MCP workflow verify gate"),
+                        5.0,
+                    );
+                    report = Some(rep);
+                }
+                let goal = sess.spec.goal.clone();
+                let reqs = sess.spec.requirements.len();
+                let outcome = sess.workflow.as_mut().unwrap().evaluate_and_advance(
+                    &engine_pipeline::GateEvalContext {
+                        goal: &goal,
+                        requirement_count: reqs,
+                        verification_report: report.as_ref(),
+                        actor: "mcp",
+                        note,
+                        ..Default::default()
+                    },
+                );
+                sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+                Ok(json!({
+                    "ok": matches!(outcome, engine_pipeline::WorkflowTransitionOutcome::Advanced { .. }),
+                    "transition": outcome,
+                    "verification_report": report,
+                    "effective_scope": sess.effective_scope(ctx.active_scope),
+                    "session": sess,
+                }))
+            }
+        }
+
         // ── Durable Checkpoints & Rollback ────────────────────────────────
         "splax_checkpoint" => {
             let ckpt = args
@@ -1113,7 +1390,7 @@ mod tests {
         )
         .expect("tools/list reply");
         let list = tools["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(list.len(), 20, "expected 20 SSOT SplaX Harness MCP tools");
+        assert_eq!(list.len(), 25, "expected 25 SSOT SplaX Harness MCP tools");
 
         // Call splax_state_graph against modeling_showcase preset
         let sg = handle_mcp_request(
@@ -1277,5 +1554,146 @@ mod tests {
         assert!(val_res["result"]["content"][0]["text"].as_str().unwrap().contains("\"valid\": true"));
         assert!(ctx.monitor.stats().total_calls >= 6);
         assert!(ctx.monitor.stats().ptc_calls >= 2);
+    }
+
+    #[test]
+    fn mcp_strict_modeling_workflow_gates_and_auto_rework_loop() {
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_mcp_workflow_e2e_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let mut ctx = McpServerContext::new(
+            None,
+            None,
+            None,
+            Some("modeling_showcase".into()),
+            Some(tmp.clone()),
+            None,
+        );
+
+        // 1. Start `modeling_strict` workflow (Design -> Reference -> Modeling -> Verify -> Finalize)
+        let init = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 100, "method": "tools/call",
+                "params": {
+                    "name": "splax_workflow_init",
+                    "arguments": {
+                        "template": "modeling_strict",
+                        "goal": "Courtyard lantern showcase",
+                        "requirements": ["All props grounded with zero floating errors"]
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(init["result"]["isError"], false);
+
+        // 2. Attempting to mutate scene while at `design` MUST be blocked by strict workflow stage gate!
+        let blocked = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 101, "method": "tools/call",
+                "params": {
+                    "name": "splax_ptc_luau",
+                    "arguments": { "script": "return ptc.spawn({ name = 'PrematureProp' })" }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(blocked["result"]["isError"], true);
+        assert!(
+            blocked["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("WORKFLOW_STAGE_GATE_BLOCKED")
+        );
+
+        // 3. Advance `design` -> `reference`, attach ReferenceImage, approve -> unlocks `modeling`!
+        let adv1 = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 102, "method": "tools/call",
+                "params": { "name": "splax_workflow_advance", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert!(adv1["result"]["content"][0]["text"].as_str().unwrap().contains("\"to_node\": \"reference\""));
+
+        let att = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 103, "method": "tools/call",
+                "params": {
+                    "name": "splax_workflow_attach_artifact",
+                    "arguments": {
+                        "node": "reference",
+                        "kind": "reference_image",
+                        "title": "Lantern Concept",
+                        "path": "refs/lantern.png"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(att["result"]["isError"], false);
+
+        let adv2 = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 104, "method": "tools/call",
+                "params": { "name": "splax_workflow_advance", "arguments": { "approve": true } }
+            }),
+        )
+        .unwrap();
+        assert!(adv2["result"]["content"][0]["text"].as_str().unwrap().contains("\"to_node\": \"modeling\""));
+
+        // 4. Now in `modeling`! Intentionally spawn a broken zero-scale or floating entity via PTC
+        let ptc_bad = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 105, "method": "tools/call",
+                "params": {
+                    "name": "splax_ptc_luau",
+                    "arguments": {
+                        "script": "local id = ptc.spawn({ name = 'FloatingOrb', transform = { pos = { 0, 8.0, 0 }, rot_deg = {0,0,0}, scale = {1,1,1} }, components = { sdf = { shape = { Sphere = { radius = 0.5 } } } } })\nreturn { id = id }"
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(ptc_bad["result"]["isError"], false);
+
+        // Submit `modeling` -> `verify`
+        let adv3 = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 106, "method": "tools/call",
+                "params": { "name": "splax_workflow_advance", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        assert!(adv3["result"]["content"][0]["text"].as_str().unwrap().contains("\"to_node\": \"verify\""));
+
+        // 5. Run VerificationGate -> FloatingOrb triggers Support error -> AUTO-REWORK back to `modeling`!
+        let verify_fail = handle_mcp_request(
+            &mut ctx,
+            &json!({
+                "jsonrpc": "2.0", "id": 107, "method": "tools/call",
+                "params": { "name": "splax_workflow_advance", "arguments": {} }
+            }),
+        )
+        .unwrap();
+        let vf_text = verify_fail["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(
+            vf_text.contains("rework_triggered"),
+            "Expected auto rework_triggered on floating entity, got: {vf_text}"
+        );
+        assert!(vf_text.contains("\"to_node\": \"modeling\""));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

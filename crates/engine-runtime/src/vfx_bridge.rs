@@ -7,12 +7,15 @@ use engine_chemistry::EnvironmentFieldComp;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{EntityId, GlobalTransform, Transform};
 use engine_ecs::world::GameWorld;
+use engine_gpu::vfx_gpu::{GpuVfxEmitterBinding, GpuVfxFrameParams};
 use engine_scene::spatial::eval_world_sdf;
 use engine_splat::PixelMaterialComp;
+use engine_splat::types::{GpuInstance, MaterialGpu};
 use engine_terrain::{TerrainComp, TrailChannel};
 use engine_vfx::{
-    ContactEvent, ContactMarkTier, ContactMatrixAsset, ContactResponsePlan, RibbonTrailComp,
-    SurfaceMaterialComp, VfxEmitterComp, VfxRecipeAsset,
+    ContactEvent, ContactMarkTier, ContactMatrixAsset, ContactResponsePlan, EmitterShape,
+    RibbonTrailComp, SimTarget, SurfaceMaterialComp, VfxEmitterComp, VfxRecipeAsset,
+    VfxRendererDef, VfxShadingMode, VfxSpawnModule, VfxSystemAsset, VfxUpdateModule,
 };
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
@@ -127,6 +130,157 @@ pub fn resolve_world_surface_material(
     "stone".into()
 }
 
+/// Helper: convert one `VfxSystemAsset` whose emitters run on `SimTarget::GpuCompute`
+/// into `GpuVfxEmitterBinding`s + custom `MaterialGpu` entries for zero-copy GPU dispatch.
+fn build_gpu_vfx_bindings_for_system(
+    entity_id: u32,
+    sys: &VfxSystemAsset,
+    sim_override: Option<SimTarget>,
+    origin: Vec3,
+    scale: f32,
+    mut splat_cursor: u32,
+    base_mat_slot: u16,
+    materials: &mut Vec<MaterialGpu>,
+) -> Vec<GpuVfxEmitterBinding> {
+    let mut out = Vec::new();
+    let prewarm_steps = if sys.prewarm_time > 1e-4 {
+        (sys.prewarm_time / 0.08).round().clamp(1.0, 32.0) as u32
+    } else {
+        0
+    };
+    for (ei, edef) in sys.emitters.iter().enumerate() {
+        let target = sim_override.unwrap_or(edef.sim_target);
+        if target != SimTarget::GpuCompute {
+            continue;
+        }
+        let mut count = edef.max_particles.clamp(1, 8192);
+        for sm in &edef.spawn_modules {
+            if let VfxSpawnModule::AmbientVolumeFill { target_count } = sm {
+                count = (*target_count).clamp(1, edef.max_particles.max(1)).min(8192);
+            }
+        }
+        let mut half_extents = match edef.shape {
+            EmitterShape::Box { half_extents } => half_extents,
+            EmitterShape::Sphere { radius, .. } => [radius, radius, radius],
+            EmitterShape::Cone { radius, .. } => [radius.max(0.5), radius.max(0.5), radius.max(0.5)],
+            EmitterShape::Point | EmitterShape::Spline { .. } => [1.5, 1.0, 1.5],
+        };
+        let mut edge_fade_frac = 0.16f32;
+        let mut box_wrap = false;
+        let mut gravity_scale = 0.0f32;
+        let mut drag = 0.5f32;
+        let mut wind_coupling = 0.8f32;
+        let mut curl_strength = 0.35f32;
+        let mut curl_freq = 0.75f32;
+        let mut twinkle_min = 0.55f32;
+        let mut twinkle_hz = 1.6f32;
+
+        for um in &edef.update_modules {
+            match um {
+                VfxUpdateModule::Gravity { scale: g } => gravity_scale += *g,
+                VfxUpdateModule::Drag { linear } => drag = linear.max(0.0),
+                VfxUpdateModule::WindField { coupling, .. } => wind_coupling = *coupling,
+                VfxUpdateModule::CurlNoiseForce {
+                    strength,
+                    frequency,
+                    ..
+                } => {
+                    curl_strength = *strength;
+                    curl_freq = *frequency;
+                }
+                VfxUpdateModule::BoxWrapVolume {
+                    half_extents: he,
+                    edge_fade_frac: ef,
+                } => {
+                    half_extents = *he;
+                    edge_fade_frac = *ef;
+                    box_wrap = true;
+                }
+                VfxUpdateModule::TwinkleAlpha {
+                    freq_range,
+                    min_brightness,
+                } => {
+                    twinkle_hz = 0.5 * (freq_range[0] + freq_range[1]);
+                    twinkle_min = *min_brightness;
+                }
+                _ => {}
+            }
+        }
+
+        let sdef = edef
+            .renderers
+            .iter()
+            .find_map(|r| match r {
+                VfxRendererDef::Splat(s) => Some(s),
+                _ => None,
+            })
+            .cloned()
+            .unwrap_or_default();
+
+        let mat_slot = base_mat_slot.saturating_add(materials.len() as u16);
+        let mat = match sdef.shading {
+            VfxShadingMode::OpaqueEmissive | VfxShadingMode::OpaqueUnlit => PixelMaterialComp {
+                shading_model: engine_splat::ShadingModel::Unlit,
+                emissive_color: sdef.emissive_color,
+                emissive_intensity: sdef.emissive_intensity.max(0.0),
+                roughness: 0.9,
+                ..Default::default()
+            }
+            .to_gpu(false),
+            VfxShadingMode::VolumetricGlow => PixelMaterialComp {
+                shading_model: engine_splat::ShadingModel::VolumetricMedia,
+                emissive_color: sdef.emissive_color,
+                emissive_intensity: sdef.emissive_intensity.max(0.5),
+                ..Default::default()
+            }
+            .to_gpu(false),
+            VfxShadingMode::OpaqueLit => PixelMaterialComp::default().to_gpu(false),
+        };
+        materials.push(mat);
+
+        let c0 = sdef.color_over_life.eval_rgba8(0.5);
+        let color_rgb = [
+            c0[0] as f32 / 255.0,
+            c0[1] as f32 / 255.0,
+            c0[2] as f32 / 255.0,
+        ];
+        let seed_base = entity_id
+            .wrapping_mul(2654435761)
+            .wrapping_add((ei as u32).wrapping_mul(1013904223))
+            .max(1);
+
+        out.push(GpuVfxEmitterBinding {
+            origin: origin.to_array(),
+            scale: scale.max(0.05),
+            half_extents,
+            edge_fade_frac,
+            lifetime_range: edef.lifetime_range,
+            speed_range: edef.speed_range,
+            gravity_scale,
+            drag,
+            wind_coupling,
+            curl_strength,
+            curl_freq,
+            twinkle_min,
+            twinkle_hz,
+            base_size: sdef.base_size,
+            min_world_radius: sdef.min_world_radius,
+            color_rgb,
+            trail_color: sdef.trail_color,
+            box_wrap,
+            footprint: sdef.footprint,
+            outline_group_id: sdef.outline_group_id,
+            material_slot: mat_slot,
+            splat_offset: splat_cursor,
+            particle_count: count,
+            prewarm_steps,
+            seed_base,
+        });
+        splat_cursor = splat_cursor.saturating_add(count);
+    }
+    out
+}
+
 impl EngineHost {
     /// Load `.contacts.ron` and preload `.vfx.ron` recipes declared in `splax.project.ron`.
     pub fn load_project_vfx_assets(&mut self) {
@@ -152,6 +306,10 @@ impl EngineHost {
 
     pub fn load_vfx_recipe_from_vfs(&mut self, uri: &str) -> bool {
         if let Ok(src) = self.project.vfs.read_res_string(uri) {
+            if let Ok(sys) = VfxSystemAsset::from_ron(&src) {
+                self.vfx.register_system(uri.to_string(), sys);
+                return true;
+            }
             if let Ok(rec) = VfxRecipeAsset::from_ron(&src) {
                 self.vfx.register_recipe(uri.to_string(), rec);
                 return true;
@@ -353,6 +511,7 @@ impl EngineHost {
     ) {
         if !self.mode.is_playing() {
             self.pending_vfx_ticks = 0;
+            self.step_edit_preview_vfx_and_upload(device, queue, 1.0 / 60.0);
             return;
         }
         let ticks = self.pending_vfx_ticks;
@@ -364,6 +523,7 @@ impl EngineHost {
                 self.step_vfx_and_upload_overlay(device, queue, dt);
             }
         } else if !self.vfx.instances.is_empty()
+            || !self.vfx.system_instances.is_empty()
             || self.vfx.particle_count() > 0
             || self.vfx.lightning_bolt_count() > 0
             || self.vfx.contact_mark_count() > 0
@@ -371,6 +531,245 @@ impl EngineHost {
             // Keep live overlay synced even on paused/render-only frames after RPC spawns
             self.upload_unified_play_overlay(device, queue);
         }
+    }
+
+    fn resolve_gpu_vfx_system(
+        &mut self,
+        uri: &str,
+        inline_sys: &Option<VfxSystemAsset>,
+        sim_override: Option<SimTarget>,
+    ) -> Option<VfxSystemAsset> {
+        let sys = if let Some(s) = inline_sys {
+            Some(s.clone())
+        } else {
+            if self.vfx.resolve_system(uri).is_none() && self.vfx.resolve_recipe(uri).is_none() {
+                self.load_vfx_recipe_from_vfs(uri);
+            }
+            self.vfx.resolve_system(uri)
+        }?;
+        let any_gpu = sys
+            .emitters
+            .iter()
+            .any(|ed| sim_override.unwrap_or(ed.sim_target) == SimTarget::GpuCompute);
+        any_gpu.then_some(sys)
+    }
+
+    fn dispatch_gpu_vfx_now(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        gpu_bindings: &[GpuVfxEmitterBinding],
+        dt: f32,
+        sim_time: f32,
+    ) {
+        if gpu_bindings.is_empty() {
+            self.gpu_vfx.clear();
+            return;
+        }
+        self.pool.ensure_live_allocated(device, queue);
+        self.pool.use_live = true;
+        self.gpu_vfx.sync_emitters(device, queue, gpu_bindings);
+        let cfg = &self.wind_state.config;
+        let params = GpuVfxFrameParams {
+            origin_min: self.wind_state.origin_min().to_array(),
+            voxel_size: cfg.voxel_size,
+            grid_dims: cfg.grid_dims,
+            dt: dt.clamp(1.0 / 240.0, 0.05),
+            global_direction: cfg.global_direction,
+            global_speed: cfg.global_speed,
+            sim_time,
+            gust_strength: cfg.gust_strength,
+            gust_frequency: cfg.gust_frequency,
+            gust_wavelength: cfg.gust_wavelength,
+        };
+        let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vfx_gpu_sim_dispatch"),
+        });
+        self.gpu_vfx.dispatch(
+            device,
+            queue,
+            &mut enc,
+            &self.pool,
+            &self.gpu_wind,
+            &params,
+        );
+        queue.submit(Some(enc.finish()));
+    }
+
+    /// Step Edit-mode live preview for ambient `VfxEmitterComp { preview_in_edit: true }` (e.g., 3D floating dust motes).
+    pub fn step_edit_preview_vfx_and_upload(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dt: f32,
+    ) {
+        let mut any_cpu_preview = false;
+        let mut gpu_preview_requests: Vec<(u32, VfxSystemAsset, Option<SimTarget>, Vec3, f32)> =
+            Vec::new();
+        let ids = self.state.world.entity_ids().to_vec();
+        for id in ids {
+            if !self.state.world.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = self.state.world.hecs_entity(id) else {
+                continue;
+            };
+            let global = self
+                .state
+                .world
+                .ecs
+                .get::<&GlobalTransform>(e)
+                .map(|g| g.0)
+                .or_else(|_| {
+                    self.state
+                        .world
+                        .ecs
+                        .get::<&Transform>(e)
+                        .map(|t| t.to_mat4())
+                })
+                .unwrap_or(Mat4::IDENTITY);
+            let em_info = self.state.world.ecs.get::<&VfxEmitterComp>(e).ok().map(|em| {
+                (
+                    em.enabled && em.preview_in_edit,
+                    em.runtime_handle,
+                    em.recipe_uri.clone(),
+                    em.inline_recipe.clone(),
+                    em.inline_system.clone(),
+                    em.sim_target_override,
+                    em.scale,
+                    em.local_offset,
+                )
+            });
+            if let Some((active, handle_opt, uri, inline_rec, inline_sys, sim_ov, scale, off)) =
+                em_info
+            {
+                if !active {
+                    continue;
+                }
+                let wpos = global.transform_point3(Vec3::from(off));
+                let wnrm = global.y_axis.truncate().normalize_or_zero();
+                let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
+                if let Some(gpu_sys) = self.resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov) {
+                    gpu_preview_requests.push((id.0 as u32, gpu_sys, sim_ov, wpos, scale));
+                    continue;
+                }
+                any_cpu_preview = true;
+                if let Some(h) = handle_opt {
+                    self.vfx.update_instance_pose(h, wpos, wnrm);
+                } else {
+                    if inline_sys.is_none()
+                        && inline_rec.is_none()
+                        && self.vfx.resolve_system(&uri).is_none()
+                        && self.vfx.resolve_recipe(&uri).is_none()
+                    {
+                        self.load_vfx_recipe_from_vfs(&uri);
+                    }
+                    let spawned = if inline_sys.is_some() || self.vfx.resolve_system(&uri).is_some()
+                    {
+                        self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
+                    } else {
+                        self.vfx.spawn_recipe(&uri, inline_rec, wpos, wnrm, scale)
+                    };
+                    if let Some(h) = spawned {
+                        if let Ok(mut em) = self.state.world.ecs.get::<&mut VfxEmitterComp>(e) {
+                            em.runtime_handle = Some(h);
+                        }
+                    }
+                }
+            }
+        }
+        if !any_cpu_preview && gpu_preview_requests.is_empty() {
+            self.gpu_vfx.clear();
+            return;
+        }
+        let wind_drag = if self.wind_state.config.enabled {
+            self.wind_state.config.vfx_drag_strength
+        } else {
+            0.5
+        };
+        if any_cpu_preview {
+            let wind_ref = &self.wind_state;
+            self.vfx.step_with_wind(
+                dt,
+                |_| None,
+                |p| {
+                    let s = wind_ref.sample_world(p);
+                    (s.vel_vec3(), s.turbulence)
+                },
+                wind_drag,
+            );
+        }
+
+        let active_pal = self.state.palettes.get(self.state.selected_palette).cloned();
+        let base_i = self.pool.base_instance_count;
+        let base_m = self.pool.base_material_count.max(1) as u16;
+        let mut vfx_out = self.vfx.build_overlay_splats_with_wind(
+            active_pal.as_ref(),
+            base_m,
+            base_i,
+            &[],
+            &[],
+            self.wind_state.config.streak_color,
+            self.elapsed_anim,
+        );
+
+        let mut gpu_bindings: Vec<GpuVfxEmitterBinding> = Vec::new();
+        if !gpu_preview_requests.is_empty() {
+            if vfx_out.instances.is_empty() {
+                vfx_out.instances.push(
+                    GpuInstance::from_transform(0, Mat4::IDENTITY, true)
+                        .with_material_id(base_m as u32, true),
+                );
+            }
+            let gpu_inst_slot = base_i;
+            let mut splat_cursor = self.pool.base_splat_count + vfx_out.splats.len() as u32;
+            for (eid, sys, sim_ov, wpos, scale) in &gpu_preview_requests {
+                let mut bs = build_gpu_vfx_bindings_for_system(
+                    *eid,
+                    sys,
+                    *sim_ov,
+                    *wpos,
+                    *scale,
+                    splat_cursor,
+                    base_m,
+                    &mut vfx_out.materials,
+                );
+                for b in &bs {
+                    let n = b.particle_count as usize;
+                    splat_cursor = splat_cursor.saturating_add(b.particle_count);
+                    vfx_out
+                        .splats
+                        .resize(vfx_out.splats.len() + n, bytemuck::Zeroable::zeroed());
+                    vfx_out
+                        .inst_ids
+                        .resize(vfx_out.inst_ids.len() + n, gpu_inst_slot);
+                    vfx_out
+                        .motion_deltas
+                        .resize(vfx_out.motion_deltas.len() + n, [0.0; 4]);
+                }
+                gpu_bindings.append(&mut bs);
+            }
+        }
+
+        if vfx_out.splats.is_empty() && self.pool.splat_count == self.pool.base_splat_count {
+            self.gpu_vfx.clear();
+            return;
+        }
+        self.pool.use_live = true;
+        self.pool.update_live_overlay_with_materials(
+            device,
+            queue,
+            &vfx_out.splats,
+            &vfx_out.inst_ids,
+            &vfx_out.instances,
+            &vfx_out.materials,
+        );
+        self.pool
+            .write_overlay_motion_deltas(queue, &vfx_out.motion_deltas);
+        self.pool_splats_cpu
+            .truncate(self.pool.base_splat_count as usize);
+        self.pool_splats_cpu.extend_from_slice(&vfx_out.splats);
+        self.dispatch_gpu_vfx_now(device, queue, &gpu_bindings, dt, self.elapsed_anim);
     }
 
     /// Step all `VfxEmitterComp`s, `RibbonTrailComp`s (using post-animation `GlobalTransform`),
@@ -405,24 +804,65 @@ impl EngineHost {
                     })
                     .unwrap_or(Mat4::IDENTITY);
 
-                // VfxEmitterComp auto-play & pose tracking
+                // VfxEmitterComp auto-play & pose tracking (supports Niagara VfxSystemAsset + legacy VfxRecipeAsset)
                 let emitter_sync = pw
                     .ecs
                     .get::<&VfxEmitterComp>(e)
                     .ok()
-                    .map(|em| (em.enabled, em.auto_play, em.runtime_handle, em.recipe_uri.clone(), em.inline_recipe.clone(), em.scale, em.local_offset));
-                if let Some((enabled, auto_play, handle_opt, uri, inline, scale, off)) = emitter_sync {
+                    .map(|em| {
+                        (
+                            em.enabled,
+                            em.auto_play,
+                            em.runtime_handle,
+                            em.recipe_uri.clone(),
+                            em.inline_recipe.clone(),
+                            em.inline_system.clone(),
+                            em.sim_target_override,
+                            em.scale,
+                            em.local_offset,
+                        )
+                    });
+                if let Some((
+                    enabled,
+                    auto_play,
+                    handle_opt,
+                    uri,
+                    inline,
+                    inline_sys,
+                    sim_ov,
+                    scale,
+                    off,
+                )) = emitter_sync
+                {
                     if enabled {
+                        if self
+                            .resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov)
+                            .is_some()
+                        {
+                            // Handled by zero-copy GpuVfxSim in `upload_unified_play_overlay`.
+                            continue;
+                        }
                         let wpos = global.transform_point3(Vec3::from(off));
                         let wnrm = global.y_axis.truncate().normalize_or_zero();
                         let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
                         if let Some(h) = handle_opt {
                             self.vfx.update_instance_pose(h, wpos, wnrm);
                         } else if auto_play {
-                            if inline.is_none() && self.vfx.resolve_recipe(&uri).is_none() {
+                            if inline_sys.is_none()
+                                && inline.is_none()
+                                && self.vfx.resolve_system(&uri).is_none()
+                                && self.vfx.resolve_recipe(&uri).is_none()
+                            {
                                 self.load_vfx_recipe_from_vfs(&uri);
                             }
-                            if let Some(h) = self.vfx.spawn_recipe(&uri, inline, wpos, wnrm, scale) {
+                            let spawned = if inline_sys.is_some()
+                                || self.vfx.resolve_system(&uri).is_some()
+                            {
+                                self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
+                            } else {
+                                self.vfx.spawn_recipe(&uri, inline, wpos, wnrm, scale)
+                            };
+                            if let Some(h) = spawned {
                                 if let Ok(mut em) = pw.ecs.get::<&mut VfxEmitterComp>(e) {
                                     em.runtime_handle = Some(h);
                                 }
@@ -541,9 +981,45 @@ impl EngineHost {
             }
         }
 
+        // Collect GPU-compute VFX emitter descriptors from play_world
+        let mut gpu_raw_emitters: Vec<(
+            u32,
+            String,
+            Option<VfxSystemAsset>,
+            Option<SimTarget>,
+            Vec3,
+            f32,
+        )> = Vec::new();
+        for &id in pw.entity_ids() {
+            if !pw.is_effective_active(id) {
+                continue;
+            }
+            if let Some(e) = pw.hecs_entity(id) {
+                if let Ok(em) = pw.ecs.get::<&VfxEmitterComp>(e) {
+                    if em.enabled && em.auto_play {
+                        let global = pw
+                            .ecs
+                            .get::<&GlobalTransform>(e)
+                            .map(|g| g.0)
+                            .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
+                            .unwrap_or(Mat4::IDENTITY);
+                        let wpos = global.transform_point3(Vec3::from(em.local_offset));
+                        gpu_raw_emitters.push((
+                            id.0 as u32,
+                            em.recipe_uri.clone(),
+                            em.inline_system.clone(),
+                            em.sim_target_override,
+                            wpos,
+                            em.scale,
+                        ));
+                    }
+                }
+            }
+        }
+
         // Append VFX particles, Ribbon Trails, Tier-2 Transient Contact Marks & Stylized Wind Streaks
         let vfx_inst_base = base_i + overlay_instances.len() as u32;
-        let vfx_out = self.vfx.build_overlay_splats_with_wind(
+        let mut vfx_out = self.vfx.build_overlay_splats_with_wind(
             active_pal.as_ref(),
             base_m,
             vfx_inst_base,
@@ -552,12 +1028,55 @@ impl EngineHost {
             self.wind_state.config.streak_color,
             sim_time,
         );
+        let dyn_ecs_splat_count = overlay_splats.len();
         overlay_world_cpu.extend_from_slice(&vfx_out.splats);
         overlay_splats.extend(vfx_out.splats);
         overlay_inst_ids.extend(vfx_out.inst_ids);
         overlay_instances.extend(vfx_out.instances);
+        let mut full_deltas = vec![[0.0f32; 4]; dyn_ecs_splat_count];
+        full_deltas.extend_from_slice(&vfx_out.motion_deltas);
+
+        let mut gpu_bindings: Vec<GpuVfxEmitterBinding> = Vec::new();
+        let mut resolved_gpu_reqs: Vec<(u32, VfxSystemAsset, Option<SimTarget>, Vec3, f32)> =
+            Vec::new();
+        for (eid, uri, inline_sys, sim_ov, wpos, scale) in gpu_raw_emitters {
+            if let Some(sys) = self.resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov) {
+                resolved_gpu_reqs.push((eid, sys, sim_ov, wpos, scale));
+            }
+        }
+        if !resolved_gpu_reqs.is_empty() {
+            let gpu_inst_slot = base_i + overlay_instances.len() as u32;
+            overlay_instances.push(
+                GpuInstance::from_transform(0, Mat4::IDENTITY, true)
+                    .with_material_id(base_m as u32, true),
+            );
+            let mut splat_cursor = self.pool.base_splat_count + overlay_splats.len() as u32;
+            for (eid, sys, sim_ov, wpos, scale) in &resolved_gpu_reqs {
+                let mut bs = build_gpu_vfx_bindings_for_system(
+                    *eid,
+                    sys,
+                    *sim_ov,
+                    *wpos,
+                    *scale,
+                    splat_cursor,
+                    base_m,
+                    &mut vfx_out.materials,
+                );
+                for b in &bs {
+                    let n = b.particle_count as usize;
+                    splat_cursor = splat_cursor.saturating_add(b.particle_count);
+                    overlay_splats.resize(overlay_splats.len() + n, bytemuck::Zeroable::zeroed());
+                    overlay_world_cpu
+                        .resize(overlay_world_cpu.len() + n, bytemuck::Zeroable::zeroed());
+                    overlay_inst_ids.resize(overlay_inst_ids.len() + n, gpu_inst_slot);
+                    full_deltas.resize(full_deltas.len() + n, [0.0; 4]);
+                }
+                gpu_bindings.append(&mut bs);
+            }
+        }
 
         if overlay_splats.is_empty() && self.pool.splat_count == self.pool.base_splat_count {
+            self.gpu_vfx.clear();
             return;
         }
         self.pool.update_live_overlay_with_materials(
@@ -568,8 +1087,13 @@ impl EngineHost {
             &overlay_instances,
             &vfx_out.materials,
         );
+        if !full_deltas.is_empty() {
+            self.pool.write_overlay_motion_deltas(queue, &full_deltas);
+        }
         self.pool_splats_cpu
             .truncate(self.pool.base_splat_count as usize);
         self.pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
+        let dt = self.pending_sim_dt.clamp(1.0 / 240.0, 0.05);
+        self.dispatch_gpu_vfx_now(device, queue, &gpu_bindings, dt, sim_time);
     }
 }

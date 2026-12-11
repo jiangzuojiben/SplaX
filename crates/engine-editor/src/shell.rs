@@ -1,4 +1,3 @@
-use crate::agent_pipeline_panel::{AgentPipelinePanelState, draw_agent_pipeline_panel};
 use crate::asset_preview::{
     ActiveAudition, AssetPreviewActions, AssetPreviewCache, draw_asset_preview,
 };
@@ -132,6 +131,7 @@ pub struct EditorFrameOutput {
     pub clear_edit_anim_preview: bool,
     pub live_paint_preview_dabs: Vec<(EntityId, PaintDab, PaintStrokeStyle)>,
     pub cancel_paint_preview: bool,
+    pub launch_external_harness: bool,
 }
 
 pub struct EditorShell {
@@ -160,7 +160,6 @@ pub struct EditorShell {
     pub debug_panel_ui: DebugPanelUiState,
     pub env_panel_ui: EnvironmentPanelState,
     pub post_panel_ui: PostProcessPanelState,
-    pub agent_pipeline_ui: AgentPipelinePanelState,
     pub project_ui: ProjectUiState,
     pub collapsed_nodes: HashSet<EntityId>,
     pub checkpoint_name: String,
@@ -203,7 +202,6 @@ impl EditorShell {
             debug_panel_ui: DebugPanelUiState::default(),
             env_panel_ui: EnvironmentPanelState::default(),
             post_panel_ui: PostProcessPanelState::default(),
-            agent_pipeline_ui: AgentPipelinePanelState::default(),
             project_ui: ProjectUiState::default(),
             collapsed_nodes: HashSet::new(),
             checkpoint_name: "checkpoint_1".to_string(),
@@ -554,6 +552,10 @@ impl EditorShell {
         let mut out = EditorFrameOutput::default();
         self.asset_preview.begin_frame();
         self.sync_editor_scene_hooks(host);
+        if let Some(remote_eid) = host.pending_editor_select_entity.take() {
+            self.selected_entity = Some(remote_eid);
+            out.focus_tab = Some(EditorTab::Inspector);
+        }
 
         // Pre-query script-provided related asset links (cached per path -> zero Luau overhead on steady frames)
         let status_related_links = self.cached_related_assets(host, &host.current_scene_uri);
@@ -776,7 +778,6 @@ impl EditorShell {
             debug_panel_ui: &mut self.debug_panel_ui,
             env_panel_ui: &mut self.env_panel_ui,
             post_panel_ui: &mut self.post_panel_ui,
-            agent_pipeline_ui: &mut self.agent_pipeline_ui,
             project_ui: &mut self.project_ui,
             collapsed_nodes: &mut self.collapsed_nodes,
             checkpoint_name: &mut self.checkpoint_name,
@@ -1014,6 +1015,9 @@ impl EditorShell {
         }
         if menu_actions.open_shortcuts_modal {
             self.show_shortcuts_modal = true;
+        }
+        if menu_actions.launch_external_harness {
+            out.launch_external_harness = true;
         }
         if menu_actions.duplicate_selected {
             self.duplicate_selected_entity(host, &mut out);
@@ -2053,7 +2057,6 @@ struct StudioTabViewer<'a> {
     debug_panel_ui: &'a mut DebugPanelUiState,
     env_panel_ui: &'a mut EnvironmentPanelState,
     post_panel_ui: &'a mut PostProcessPanelState,
-    agent_pipeline_ui: &'a mut AgentPipelinePanelState,
     project_ui: &'a mut ProjectUiState,
     collapsed_nodes: &'a mut HashSet<EntityId>,
     checkpoint_name: &'a mut String,
@@ -2118,19 +2121,15 @@ impl TabViewer for StudioTabViewer<'_> {
                 );
             }
             EditorTab::AgentPipeline => {
-                let ap_out = draw_agent_pipeline_panel(
-                    ui,
-                    self.host,
-                    self.agent_pipeline_ui,
-                    *self.selected_entity,
-                    &mut self.out.commands,
-                );
-                if let Some(eid) = ap_out.select_entity {
-                    *self.selected_entity = Some(eid);
-                }
-                if ap_out.focus_inspector {
-                    self.out.focus_tab = Some(EditorTab::Inspector);
-                }
+                ui.vertical_centered(|ui| {
+                    ui.add_space(24.0);
+                    ui.heading("Agent Harness moved to External Window");
+                    ui.label("Launch `splax-harness` via Tools -> Launch Agent Harness (External Window).");
+                    ui.add_space(8.0);
+                    if ui.button("Launch External Agent Harness").clicked() {
+                        self.out.launch_external_harness = true;
+                    }
+                });
             }
             EditorTab::Timeline => self.ui_timeline(ui),
             EditorTab::Sequencer => {
