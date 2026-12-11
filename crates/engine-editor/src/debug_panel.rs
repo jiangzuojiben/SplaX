@@ -168,9 +168,10 @@ pub fn draw_enhanced_console_panel(
                 for entry in host.bus.recent_log() {
                     let (tag, color) = match entry.source {
                         CommandSource::Ui => ("[User]", Color32::from_rgb(100, 210, 255)),
-                        CommandSource::Rpc | CommandSource::Cli => {
+                        CommandSource::Rpc | CommandSource::Cli | CommandSource::Agent => {
                             ("[Agent]", Color32::from_rgb(255, 190, 80))
                         }
+                        CommandSource::Ptc => ("[PTC]", Color32::from_rgb(195, 145, 255)),
                         CommandSource::Replay => ("[Replay]", Color32::from_rgb(180, 140, 255)),
                     };
                     ui.horizontal(|ui| {

@@ -493,6 +493,64 @@ mod null_backend {
             Err("Scripting feature is disabled in this engine build".into())
         }
     }
+
+    #[derive(Clone, Debug, Serialize, Deserialize)]
+    pub struct PtcLimits {
+        pub memory_limit_bytes: usize,
+        pub instruction_budget: usize,
+        pub max_spawns: usize,
+    }
+
+    impl Default for PtcLimits {
+        fn default() -> Self {
+            Self {
+                memory_limit_bytes: 16 * 1024 * 1024,
+                instruction_budget: 500_000,
+                max_spawns: 256,
+            }
+        }
+    }
+
+    #[derive(Clone, Debug, Default, Serialize, Deserialize)]
+    pub struct PtcRunOutput {
+        pub return_value: serde_json::Value,
+        pub logs: Vec<String>,
+        pub ops_executed: usize,
+        pub spawned_ids: Vec<u64>,
+        pub patched_ids: Vec<u64>,
+        pub deleted_ids: Vec<u64>,
+        pub instructions_used: usize,
+    }
+
+    #[allow(dead_code)]
+    pub trait AuthoringPtcHost {
+        fn state_graph(&mut self) -> Result<serde_json::Value, String>;
+        fn entities(&mut self, tag: Option<String>) -> Result<serde_json::Value, String>;
+        fn get_entity(&mut self, id_or_name: serde_json::Value) -> Result<serde_json::Value, String>;
+        fn describe(&mut self, kind: String, name: String) -> Result<serde_json::Value, String>;
+        fn verify(&mut self, checks: Option<String>) -> Result<serde_json::Value, String>;
+        fn spawn(&mut self, blueprint: serde_json::Value) -> Result<u64, String>;
+        fn patch(&mut self, id: u64, patch: serde_json::Value, merge_components: bool) -> Result<serde_json::Value, String>;
+        fn delete(&mut self, id: u64) -> Result<bool, String>;
+        fn layout_solve(&mut self, constraints: serde_json::Value, iterations: Option<usize>) -> Result<serde_json::Value, String>;
+        fn set_camera(&mut self, patch: serde_json::Value) -> Result<bool, String>;
+        fn set_render_settings(&mut self, patch: serde_json::Value) -> Result<bool, String>;
+    }
+
+    pub fn run_authoring_ptc(
+        _script: &str,
+        _host: &mut dyn AuthoringPtcHost,
+        _limits: PtcLimits,
+    ) -> Result<PtcRunOutput, String> {
+        let diag = engine_ecs::validation::AgentDiagnostic::new(
+            "PTC_UNAVAILABLE",
+            "splax_ptc_luau",
+            "Sandboxed Luau Authoring PTC is disabled in zero-scripting builds.",
+            Vec::new(),
+            "Enable feature `scripting` (`mlua-native`) or use `splax_exec_batch`.",
+        );
+        Err(diag.to_tagged_string())
+    }
 }
 
 #[cfg(not(feature = "scripting"))]

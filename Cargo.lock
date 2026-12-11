@@ -1430,6 +1430,7 @@ name = "engine-pipeline"
 version = "0.6.1"
 dependencies = [
  "engine-assets",
+ "engine-command",
  "engine-core",
  "engine-ecs",
  "engine-scene",
@@ -1485,6 +1486,7 @@ dependencies = [
  "engine-input",
  "engine-pcg",
  "engine-physics-mpm",
+ "engine-pipeline",
  "engine-render",
  "engine-samples",
  "engine-scene",
@@ -1505,6 +1507,7 @@ dependencies = [
  "serde_json",
  "tiny_http",
  "ureq",
+ "web-time",
  "wgpu",
 ]
 

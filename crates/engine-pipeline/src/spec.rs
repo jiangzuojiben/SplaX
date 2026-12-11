@@ -99,6 +99,20 @@ pub enum RequirementStatus {
     Locked,
 }
 
+/// Executable deterministic predicate bound to a `FeatureContract` (`ModelingRequirement`).
+/// Prevents LLM self-certification: requirements only flip from `Pending` -> `Verified` when
+/// the corresponding engine sensor passes objectively.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContractPredicate {
+    SceneIntegrityPass,
+    VerifyScoreAtLeast { min_score: f32 },
+    EntityExists { name: String },
+    ScriptCheckPass,
+    PlaytestZeroErrors,
+    RenderHealthPass,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct ModelingRequirement {
     pub id: String,
@@ -108,7 +122,16 @@ pub struct ModelingRequirement {
     #[serde(default)]
     pub required_checks: Vec<VerifyCheckKind>,
     pub status: RequirementStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub predicate: Option<ContractPredicate>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_evaluated_msg: Option<String>,
 }
+
+/// Canonical Harness alias for an executable feature requirement contract.
+pub type FeatureContract = ModelingRequirement;
+/// Canonical Harness alias for the active session specification.
+pub type HarnessSpec = ModelingSpec;
 
 /// Human-in-the-loop spatial feedback pin authored in SplaX Studio or CLI.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]

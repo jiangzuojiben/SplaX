@@ -4,16 +4,29 @@
 //! Pure Rust & WASM-compatible (`no wgpu`, `no winit`, `no egui`).
 
 pub mod memory;
+pub mod monitor;
 pub mod session;
 pub mod spec;
+pub mod trajectory;
 
 pub use memory::{
     DiagnosticLesson, MemorySearchResult, ModelingRecipe, append_lesson, builtin_seed_lessons,
     ensure_lessons_seeded, list_recipes, load_lessons, save_recipe, search_memory,
 };
-pub use session::{CandidateBranch, PipelineSession, RegressionGuardOutcome, StageSnapshot};
+pub use monitor::{
+    AgentCallEvent, AgentCallSource, CallStatus, HarnessMonitor, HarnessMonitorStats,
+    classify_error_status, summarize_json_compact,
+};
+pub use session::{
+    CandidateBranch, HarnessSession, PipelineSession, RegressionGuardOutcome, StageSnapshot,
+};
 pub use spec::{
-    ModelingRequirement, ModelingSpec, PipelineStage, RequirementStatus, SpatialPinNote,
+    ContractPredicate, FeatureContract, HarnessSpec, ModelingRequirement, ModelingSpec,
+    PipelineStage, RequirementStatus, SpatialPinNote,
+};
+pub use trajectory::{
+    append_trajectory_event, checkpoint_scene_path, checkpoints_dir, list_checkpoint_names,
+    load_checkpoint_scene, load_trajectory_events, save_checkpoint_scene, trajectory_path,
 };
 
 #[cfg(test)]
@@ -156,6 +169,72 @@ mod tests {
 
         let floating_hit = search_memory(&tmp, "floating support", 5).expect("search seed lessons");
         assert!(floating_hit.lessons.iter().any(|l| l.id == "seed_floating_prop"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn harness_monitor_trajectory_contracts_and_durable_checkpoints() {
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_harness_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut sess = HarnessSession::new("harness_run_01", "Build hero gate with verified contracts");
+        sess.add_contract(
+            "c_arch_exists",
+            "HeroGate entity must exist",
+            ContractPredicate::EntityExists { name: "HeroGate".into() },
+        );
+        sess.add_contract(
+            "c_score",
+            "Scene score >= 90",
+            ContractPredicate::VerifyScoreAtLeast { min_score: 90.0 },
+        );
+
+        let mut world = engine_ecs::world::GameWorld::default();
+        assert_eq!(sess.evaluate_contracts(&world, Some(&make_report(85.0, Some(1))), None, None, None), 0);
+        assert_eq!(sess.spec.requirements[0].status, RequirementStatus::Pending);
+
+        world.spawn_blueprint(EntityBlueprint {
+            name: "HeroGate".into(),
+            ..Default::default()
+        });
+        assert_eq!(sess.evaluate_contracts(&world, Some(&make_report(95.0, None)), None, None, None), 2);
+        assert_eq!(sess.spec.requirements[0].status, RequirementStatus::Verified);
+        assert_eq!(sess.spec.requirements[1].status, RequirementStatus::Verified);
+
+        // Monitor + Event-Sourced Trajectory roundtrip
+        let mut mon = HarnessMonitor::new(64);
+        let ev1 = mon.record(AgentCallEvent {
+            seq: 0,
+            timestamp_secs: 100,
+            corr_id: "rpc-1".into(),
+            source: AgentCallSource::Ptc,
+            tool_name: "splax_ptc_luau".into(),
+            access_mode: engine_command::ToolAccessMode::ScriptExec,
+            scope: engine_command::CapabilityScope::FullControl,
+            dry_run: false,
+            duration_ms: 14,
+            status: CallStatus::Ok,
+            args_summary: "spawn HeroGate".into(),
+            result_summary: "spawned #1".into(),
+            affected_entities: vec![1],
+            diagnostic: None,
+        });
+        append_trajectory_event(&tmp, &sess.spec.run_id, &ev1).expect("append trajectory");
+        let loaded = load_trajectory_events(&tmp, &sess.spec.run_id, 20).expect("load trajectory");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].tool_name, "splax_ptc_luau");
+        assert_eq!(mon.stats().ptc_calls, 1);
+
+        // Durable checkpoint SceneDoc save/load
+        let doc = engine_scene::scene_doc::SceneDoc::from_world(&world);
+        save_checkpoint_scene(&tmp, &sess.spec.run_id, "clean_v1", &doc).expect("save ckpt");
+        assert_eq!(list_checkpoint_names(&tmp, &sess.spec.run_id), vec!["clean_v1"]);
+        let restored = load_checkpoint_scene(&tmp, &sess.spec.run_id, "clean_v1").expect("load ckpt");
+        assert_eq!(restored.entities.len(), 1);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

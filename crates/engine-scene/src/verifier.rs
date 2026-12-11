@@ -12,16 +12,18 @@ use engine_assets::asset_server::AssetServer;
 use engine_curve::SplineSweepComp;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    CameraComp, CsgGroupComp, DirectionalLightComp, EntityId, Name, Parent,
-    PointLightComp, RectLightComp, SkyLightComp, SplatAssetRefComp, SpotLightComp,
-    Tags, Transform,
+    CameraComp, CsgGroupComp, CustomDataComp, DirectionalLightComp, EntityId, Name, Parent,
+    PointLightComp, PrefabRefComp, RectLightComp, ScriptComp, SkyLightComp, SplatAssetRefComp,
+    SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
+use engine_splat::MaterialPaletteComp;
 use engine_splat::proc_generators::{
     ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp, VegetationKind,
 };
 use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
+use engine_vfs::Vfs;
 use glam::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -30,30 +32,41 @@ use std::collections::{HashMap, HashSet};
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum VerifyCheckKind {
+    SceneIntegrity,
     Geometry,
     Support,
     Clearance,
     Connectivity,
     ScaleProportion,
+    ResourceBudget,
     PhysicsStability,
 }
 
 impl VerifyCheckKind {
     pub const DEFAULT_FAST: &'static [VerifyCheckKind] = &[
+        VerifyCheckKind::SceneIntegrity,
         VerifyCheckKind::Geometry,
         VerifyCheckKind::Support,
         VerifyCheckKind::Clearance,
         VerifyCheckKind::Connectivity,
         VerifyCheckKind::ScaleProportion,
+        VerifyCheckKind::ResourceBudget,
     ];
 
     pub const ALL: &'static [VerifyCheckKind] = &[
+        VerifyCheckKind::SceneIntegrity,
         VerifyCheckKind::Geometry,
         VerifyCheckKind::Support,
         VerifyCheckKind::Clearance,
         VerifyCheckKind::Connectivity,
         VerifyCheckKind::ScaleProportion,
+        VerifyCheckKind::ResourceBudget,
         VerifyCheckKind::PhysicsStability,
+    ];
+
+    pub const INTEGRITY_ONLY: &'static [VerifyCheckKind] = &[
+        VerifyCheckKind::SceneIntegrity,
+        VerifyCheckKind::ResourceBudget,
     ];
 }
 
@@ -328,9 +341,10 @@ pub fn build_scene_state_graph(world: &GameWorld, assets: &mut AssetServer) -> S
         smax = Vec3::ZERO;
     }
 
-    // Infer concise `on_top_of` and close-proximity relations
+    // Infer concise `on_top_of` and close-proximity relations (deterministically sorted for Prefix-Cache stability)
     let mut relations = Vec::new();
-    let ids: Vec<u64> = aabbs.keys().copied().collect();
+    let mut ids: Vec<u64> = aabbs.keys().copied().collect();
+    ids.sort_unstable();
     for &a in &ids {
         let (amin, amax, ref aname) = aabbs[&a];
         let ac = (amin + amax) * 0.5;
@@ -379,11 +393,23 @@ pub fn verify_scene(
     assets: &mut AssetServer,
     config: &VerificationConfig,
 ) -> VerificationReport {
+    verify_scene_with_vfs(world, assets, None, config)
+}
+
+/// Full-stack deterministic verification with optional VFS (`res://` asset/script/prefab existence checks).
+pub fn verify_scene_with_vfs(
+    world: &GameWorld,
+    assets: &mut AssetServer,
+    vfs: Option<&dyn Vfs>,
+    config: &VerificationConfig,
+) -> VerificationReport {
     let default_res = world.meta.default_res;
     let enabled: HashSet<VerifyCheckKind> = config.checks.iter().copied().collect();
     let mut issues: Vec<VerifyIssue> = Vec::new();
     let mut aabbs: HashMap<EntityId, (Vec3, Vec3, usize)> = HashMap::new();
     let mut total_splats = 0usize;
+    let mut has_camera = false;
+    let mut has_light = false;
 
     for &id in world.entity_ids() {
         let Some(e) = world.hecs_entity(id) else {
@@ -391,6 +417,174 @@ pub fn verify_scene(
         };
         let name = entity_name(world, id);
         let active = world.is_effective_active(id);
+
+        if world.ecs.get::<&CameraComp>(e).is_ok() {
+            has_camera = true;
+        }
+        if world.ecs.get::<&DirectionalLightComp>(e).is_ok()
+            || world.ecs.get::<&PointLightComp>(e).is_ok()
+            || world.ecs.get::<&SpotLightComp>(e).is_ok()
+            || world.ecs.get::<&RectLightComp>(e).is_ok()
+            || world.ecs.get::<&SkyLightComp>(e).is_ok()
+        {
+            has_light = true;
+        }
+
+        // 0. SceneIntegrity (unregistered ghost components, dangling parents, missing res:// refs, NaN/zero-scale)
+        if enabled.contains(&VerifyCheckKind::SceneIntegrity) {
+            if let Ok(cd) = world.ecs.get::<&CustomDataComp>(e) {
+                for key in cd.values.keys() {
+                    if let Some(ghost) = key.strip_prefix("__unregistered.") {
+                        issues.push(VerifyIssue {
+                            kind: VerifyCheckKind::SceneIntegrity,
+                            severity: VerifySeverity::Error,
+                            entity_ids: vec![id.0],
+                            entity_names: vec![name.clone()],
+                            metric: 1.0,
+                            diagnosis: format!(
+                                "Entity '{name}' (#{}) carries unregistered ghost component '{ghost}' (likely a typo from lenient loading).",
+                                id.0
+                            ),
+                            suggested_fix: format!(
+                                "Call splax_tool_search(query='{ghost}') or splax_describe to find the valid component type_id and patch Entity #{}.",
+                                id.0
+                            ),
+                        });
+                    }
+                }
+            }
+
+            if let Ok(parent) = world.ecs.get::<&Parent>(e) {
+                if world.hecs_entity(parent.0).is_none() {
+                    issues.push(VerifyIssue {
+                        kind: VerifyCheckKind::SceneIntegrity,
+                        severity: VerifySeverity::Error,
+                        entity_ids: vec![id.0],
+                        entity_names: vec![name.clone()],
+                        metric: parent.0.0 as f32,
+                        diagnosis: format!(
+                            "Entity '{name}' (#{}) references missing parent Entity #{}.",
+                            id.0, parent.0.0
+                        ),
+                        suggested_fix: format!("Patch Entity #{} parent to null or a valid EntityId.", id.0),
+                    });
+                }
+            }
+
+            if let Ok(tr) = world.ecs.get::<&Transform>(e) {
+                let bad_tr = !tr.pos.iter().all(|v| v.is_finite())
+                    || !tr.rot_deg.iter().all(|v| v.is_finite())
+                    || !tr.scale.iter().all(|v| v.is_finite());
+                if bad_tr && !enabled.contains(&VerifyCheckKind::Geometry) {
+                    issues.push(VerifyIssue {
+                        kind: VerifyCheckKind::SceneIntegrity,
+                        severity: VerifySeverity::Error,
+                        entity_ids: vec![id.0],
+                        entity_names: vec![name.clone()],
+                        metric: f32::NAN,
+                        diagnosis: format!("Entity '{name}' (#{}) has NaN/Inf transform values", id.0),
+                        suggested_fix: "Patch transform pos/rot_deg/scale to finite numbers".into(),
+                    });
+                }
+                if tr.scale.iter().any(|&s| s.abs() < 1e-6) && !enabled.contains(&VerifyCheckKind::ScaleProportion) {
+                    issues.push(VerifyIssue {
+                        kind: VerifyCheckKind::SceneIntegrity,
+                        severity: VerifySeverity::Error,
+                        entity_ids: vec![id.0],
+                        entity_names: vec![name.clone()],
+                        metric: tr.scale[0].abs().min(tr.scale[1].abs()).min(tr.scale[2].abs()),
+                        diagnosis: format!("Entity '{name}' (#{}) has zero scale {:?}", id.0, tr.scale),
+                        suggested_fix: "Set non-zero positive scale (e.g. [1,1,1])".into(),
+                    });
+                }
+            }
+
+            if let Some(vfs_ref) = vfs {
+                if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
+                    if let Some(ref uri) = aref.source_uri {
+                        if uri.starts_with("res://") && !vfs_ref.exists_res(uri) {
+                            issues.push(VerifyIssue {
+                                kind: VerifyCheckKind::SceneIntegrity,
+                                severity: VerifySeverity::Error,
+                                entity_ids: vec![id.0],
+                                entity_names: vec![name.clone()],
+                                metric: 1.0,
+                                diagnosis: format!(
+                                    "Entity '{name}' (#{}) references missing SplatAsset URI '{uri}'.",
+                                    id.0
+                                ),
+                                suggested_fix: format!("Fix `splat_asset.source_uri` on Entity #{} or import/bake the asset into VFS.", id.0),
+                            });
+                        }
+                    }
+                }
+                if let Ok(pref) = world.ecs.get::<&PrefabRefComp>(e) {
+                    if pref.source_uri.starts_with("res://") && !vfs_ref.exists_res(&pref.source_uri) {
+                        issues.push(VerifyIssue {
+                            kind: VerifyCheckKind::SceneIntegrity,
+                            severity: VerifySeverity::Error,
+                            entity_ids: vec![id.0],
+                            entity_names: vec![name.clone()],
+                            metric: 1.0,
+                            diagnosis: format!(
+                                "Entity '{name}' (#{}) references missing Prefab URI '{}'.",
+                                id.0, pref.source_uri
+                            ),
+                            suggested_fix: format!("Update `prefab_ref.source_uri` on Entity #{} to an existing `.prefab.ron`.", id.0),
+                        });
+                    }
+                }
+                if let Ok(sc) = world.ecs.get::<&ScriptComp>(e) {
+                    if sc.enabled && !sc.script_path.trim().is_empty() {
+                        let p = sc.script_path.trim();
+                        let candidates: Vec<String> = if p.starts_with("res://") {
+                            vec![p.to_string()]
+                        } else {
+                            let stem = p.trim_end_matches(".luau").trim_end_matches(".lua");
+                            vec![
+                                format!("res://scripts/{stem}.luau"),
+                                format!("res://scripts/{stem}.lua"),
+                                format!("res://{stem}.luau"),
+                            ]
+                        };
+                        if !candidates.iter().any(|c| vfs_ref.exists_res(c)) {
+                            issues.push(VerifyIssue {
+                                kind: VerifyCheckKind::SceneIntegrity,
+                                severity: VerifySeverity::Error,
+                                entity_ids: vec![id.0],
+                                entity_names: vec![name.clone()],
+                                metric: 1.0,
+                                diagnosis: format!(
+                                    "Entity '{name}' (#{}) attaches missing Luau script '{}'.",
+                                    id.0, sc.script_path
+                                ),
+                                suggested_fix: format!("Create '{}' or fix `script.script_path` on Entity #{}.", candidates[0], id.0),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        // ResourceBudget per-entity checks
+        if enabled.contains(&VerifyCheckKind::ResourceBudget) {
+            if let Ok(mp) = world.ecs.get::<&MaterialPaletteComp>(e) {
+                if mp.entries.len() > 2048 {
+                    issues.push(VerifyIssue {
+                        kind: VerifyCheckKind::ResourceBudget,
+                        severity: VerifySeverity::Error,
+                        entity_ids: vec![id.0],
+                        entity_names: vec![name.clone()],
+                        metric: mp.entries.len() as f32,
+                        diagnosis: format!(
+                            "Entity '{name}' (#{}) MaterialPaletteComp has {} slots (GPU limit is 2048).",
+                            id.0, mp.entries.len()
+                        ),
+                        suggested_fix: "Reduce MaterialPaletteComp slots to <= 2048.".into(),
+                    });
+                }
+            }
+        }
 
         // 1. Geometry & Transform Validity
         if let Ok(tr) = world.ecs.get::<&Transform>(e) {
@@ -733,6 +927,49 @@ pub fn verify_scene(
         }
     }
 
+    // Scene-level SceneIntegrity & ResourceBudget checks
+    if enabled.contains(&VerifyCheckKind::SceneIntegrity) && world.entity_count() > 0 {
+        if !has_camera {
+            issues.push(VerifyIssue {
+                kind: VerifyCheckKind::SceneIntegrity,
+                severity: VerifySeverity::Info,
+                entity_ids: Vec::new(),
+                entity_names: Vec::new(),
+                metric: 0.0,
+                diagnosis: "Scene has no CameraComp entity (runtime Player will fall back to default orbit camera).".into(),
+                suggested_fix: "Spawn a MainCamera entity with `camera: { is_primary: true }`.".into(),
+            });
+        }
+        if !has_light {
+            issues.push(VerifyIssue {
+                kind: VerifyCheckKind::SceneIntegrity,
+                severity: VerifySeverity::Info,
+                entity_ids: Vec::new(),
+                entity_names: Vec::new(),
+                metric: 0.0,
+                diagnosis: "Scene has no light entities (DirectionalLight/PointLight/SpotLight/RectLight/SkyLight).".into(),
+                suggested_fix: "Spawn a DirectionalLightComp (SunLight) or SkyLightComp for proper lighting.".into(),
+            });
+        }
+    }
+    if enabled.contains(&VerifyCheckKind::ResourceBudget)
+        && !enabled.contains(&VerifyCheckKind::Geometry)
+        && total_splats > config.max_splat_budget
+    {
+        issues.push(VerifyIssue {
+            kind: VerifyCheckKind::ResourceBudget,
+            severity: VerifySeverity::Warning,
+            entity_ids: Vec::new(),
+            entity_names: Vec::new(),
+            metric: total_splats as f32,
+            diagnosis: format!(
+                "Scene splat count {total_splats} exceeds budget {}",
+                config.max_splat_budget
+            ),
+            suggested_fix: "Reduce bake resolution or decimate high-density procedural/imported splats.".into(),
+        });
+    }
+
     let error_count = issues
         .iter()
         .filter(|i| i.severity == VerifySeverity::Error)
@@ -954,5 +1191,42 @@ mod tests {
             "State graph must expose asset_error for failed SplatAssetRefComp: {:?}",
             node
         );
+    }
+
+    #[test]
+    fn scene_integrity_catches_unregistered_ghost_and_missing_vfs_refs() {
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut assets = AssetServer::new();
+
+        let mut bp = EntityBlueprint {
+            name: "GhostEntity".into(),
+            ..Default::default()
+        };
+        bp.components.insert("arch_builder_typo".into(), serde_json::json!({ "width": 3.0 }));
+        bp.components.insert(
+            "prefab_ref".into(),
+            serde_json::json!({ "source_uri": "res://prefabs/missing.prefab.ron" }),
+        );
+        // Lenient spawn stores unknown key as __unregistered.arch_builder_typo
+        let eid = world.spawn_blueprint(bp);
+        let mem_vfs = engine_vfs::DirVfs::new(std::env::temp_dir(), std::env::temp_dir());
+
+        let cfg = VerificationConfig {
+            checks: VerifyCheckKind::INTEGRITY_ONLY.to_vec(),
+            ..Default::default()
+        };
+        let rep = verify_scene_with_vfs(&world, &mut assets, Some(&mem_vfs), &cfg);
+        assert!(!rep.passed, "SceneIntegrity must fail on ghost component + missing prefab URI");
+        assert!(rep.issues.iter().any(|i| {
+            i.kind == VerifyCheckKind::SceneIntegrity
+                && i.entity_ids.contains(&eid.0)
+                && i.diagnosis.contains("arch_builder_typo")
+        }));
+        assert!(rep.issues.iter().any(|i| {
+            i.kind == VerifyCheckKind::SceneIntegrity
+                && i.entity_ids.contains(&eid.0)
+                && i.diagnosis.contains("missing.prefab.ron")
+        }));
     }
 }

@@ -239,6 +239,10 @@ pub struct EngineHost {
     pub screen_recorder: crate::recorder::ScreenRecorder,
     pub frame_counter: u64,
     next_rpc_corr_id: u64,
+    /// Real-time Agent Harness invocation monitor (feeds Studio `Agent Harness -> Live Monitor` panel at 60fps).
+    pub harness_monitor: engine_pipeline::HarnessMonitor,
+    /// Active session-level capability fence enforced across all Live RPC / CLI / MCP / PTC invocations.
+    pub active_scope: engine_command::CapabilityScope,
     /// Explicit 8-stage frame & reconciliation scheduler.
     pub schedule: EngineSchedule,
     /// Maps ECS `EntityId` -> slot index inside `pool.instances_buf` for O(1) zero-rebake updates.
@@ -668,6 +672,8 @@ impl EngineHost {
             screen_recorder: crate::recorder::ScreenRecorder::default(),
             frame_counter: 0,
             next_rpc_corr_id: 1,
+            harness_monitor: engine_pipeline::HarnessMonitor::default(),
+            active_scope: engine_command::CapabilityScope::FullControl,
             schedule: EngineSchedule::new(),
             entity_to_instance: HashMap::new(),
             entity_to_material: HashMap::new(),
@@ -2952,15 +2958,85 @@ impl EngineHost {
         Ok(updated_entities)
     }
 
-    /// Execute one command through `CommandBus` and immediately reconcile dirty GPU/runtime flags.
-    pub fn execute_command(
+    /// Workspace root used for `.splax/runs/` Harness session & trajectory persistence.
+    pub fn harness_workspace_root(&self) -> std::path::PathBuf {
+        self.project
+            .vfs
+            .project_root()
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")))
+    }
+
+    /// Active human-locked entity IDs loaded from `.splax/runs/active.json` (if present).
+    pub fn active_locked_entities(&self) -> HashSet<u64> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ws = self.harness_workspace_root();
+            if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                return sess.spec.locked_entities.into_iter().collect();
+            }
+        }
+        HashSet::new()
+    }
+
+    /// Build the authoritative `ExecutionPolicy` combining `self.active_scope` and active human entity locks.
+    pub fn active_execution_policy(
+        &self,
+        dry_run: bool,
+        allow_locked_override: bool,
+    ) -> engine_command::ExecutionPolicy {
+        engine_command::ExecutionPolicy {
+            validation: engine_ecs::validation::ValidationMode::Strict,
+            scope: self.active_scope,
+            locked_entities: self.active_locked_entities(),
+            allow_locked_override,
+            dry_run,
+        }
+    }
+
+    /// Execute one command through `CommandBus` under an explicit `ExecutionPolicy` and reconcile dirty flags.
+    pub fn execute_command_with_policy(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: CommandSource,
         cmd: EngineCommand,
         coalesce_key: Option<&str>,
+        policy: &engine_command::ExecutionPolicy,
     ) -> Result<CommandReceipt, String> {
+        // Durable cross-process Checkpoint/Rollback integration with active HarnessSession
+        #[cfg(not(target_arch = "wasm32"))]
+        if !policy.dry_run {
+            if let EngineCommand::Rollback { ref name } = cmd {
+                if !self.bus.has_checkpoint(name) {
+                    let ws = self.harness_workspace_root();
+                    if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                        if let Ok(doc) = engine_pipeline::load_checkpoint_scene(&ws, &sess.spec.run_id, name) {
+                            let load_cmd = EngineCommand::LoadSceneDoc { doc, reframe: false };
+                            return self.execute_command_with_policy(
+                                device,
+                                queue,
+                                source,
+                                load_cmd,
+                                None,
+                                policy,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        let ckpt_to_persist = if !policy.dry_run {
+            match &cmd {
+                EngineCommand::Checkpoint { name } => Some(name.clone()),
+                _ => None,
+            }
+        } else {
+            None
+        };
+
         if self.paint_preview_dirty
             && !self.mode.is_playing()
             && matches!(
@@ -2982,27 +3058,43 @@ impl EngineHost {
         };
         let (mut receipt, dirty) = self
             .bus
-            .execute(&mut self.state, source, cmd, coalesce_key)?;
-        if let Some(preset_name) = preset_name_for_uri {
-            self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
-        }
-        let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
-        if let Some(msg) = hook_msg {
-            receipt.message = msg.clone();
-            self.status_message = msg;
-        } else {
-            self.status_message = receipt.message.clone();
+            .execute_with_policy(&mut self.state, source, cmd, coalesce_key, policy)?;
+        if !policy.dry_run {
+            if let Some(preset_name) = preset_name_for_uri {
+                self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(ckpt_name) = ckpt_to_persist {
+                let ws = self.harness_workspace_root();
+                if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                    let doc = SceneDoc::from_world_with_settings(
+                        &self.state.world,
+                        Some(self.state.settings.clone()),
+                        Some(self.state.camera.clone()),
+                    );
+                    let _ = engine_pipeline::save_checkpoint_scene(&ws, &sess.spec.run_id, &ckpt_name, &doc);
+                }
+            }
+            let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
+            if let Some(msg) = hook_msg {
+                receipt.message = msg.clone();
+                self.status_message = msg;
+            } else {
+                self.status_message = receipt.message.clone();
+            }
         }
         Ok(receipt)
     }
 
-    pub fn execute_batch(
+    /// Execute a batch of commands atomically under an explicit `ExecutionPolicy`.
+    pub fn execute_batch_with_policy(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         source: CommandSource,
         label: impl Into<String>,
         cmds: Vec<EngineCommand>,
+        policy: &engine_command::ExecutionPolicy,
     ) -> Result<CommandReceipt, String> {
         if self.paint_preview_dirty
             && !self.mode.is_playing()
@@ -3027,18 +3119,53 @@ impl EngineHost {
         });
         let (mut receipt, dirty) = self
             .bus
-            .execute_batch(&mut self.state, source, label, cmds)?;
-        if let Some(preset_name) = last_preset_name {
-            self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
-        }
-        let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
-        if let Some(msg) = hook_msg {
-            receipt.message = msg.clone();
-            self.status_message = msg;
-        } else {
-            self.status_message = receipt.message.clone();
+            .execute_batch_with_policy(&mut self.state, source, label, cmds, policy)?;
+        if !policy.dry_run {
+            if let Some(preset_name) = last_preset_name {
+                self.current_scene_uri = self.resolve_scene_uri_for_preset(&preset_name);
+            }
+            let hook_msg = self.reconcile_dirty(device, queue, dirty)?;
+            if let Some(msg) = hook_msg {
+                receipt.message = msg.clone();
+                self.status_message = msg;
+            } else {
+                self.status_message = receipt.message.clone();
+            }
         }
         Ok(receipt)
+    }
+
+    /// Execute one command through `CommandBus` and immediately reconcile dirty GPU/runtime flags.
+    pub fn execute_command(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: CommandSource,
+        cmd: EngineCommand,
+        coalesce_key: Option<&str>,
+    ) -> Result<CommandReceipt, String> {
+        let policy = if source == CommandSource::Ui {
+            engine_command::ExecutionPolicy::lenient_ui()
+        } else {
+            self.active_execution_policy(false, false)
+        };
+        self.execute_command_with_policy(device, queue, source, cmd, coalesce_key, &policy)
+    }
+
+    pub fn execute_batch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        source: CommandSource,
+        label: impl Into<String>,
+        cmds: Vec<EngineCommand>,
+    ) -> Result<CommandReceipt, String> {
+        let policy = if source == CommandSource::Ui {
+            engine_command::ExecutionPolicy::lenient_ui()
+        } else {
+            self.active_execution_policy(false, false)
+        };
+        self.execute_batch_with_policy(device, queue, source, label, cmds, &policy)
     }
 
     pub fn reconcile_dirty(
@@ -8524,7 +8651,136 @@ impl EngineHost {
     ) -> Result<serde_json::Value, (i32, String)> {
         let corr_id = format!("rpc-{}", self.next_rpc_corr_id);
         self.next_rpc_corr_id = self.next_rpc_corr_id.saturating_add(1);
-        let _corr_guard = engine_debug::CorrIdGuard::enter(corr_id);
+        let _corr_guard = engine_debug::CorrIdGuard::enter(corr_id.clone());
+
+        let started = web_time::Instant::now();
+        let access_mode = engine_command::classify_rpc_access_mode(method);
+        let dry_run = params
+            .get("dry_run")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false);
+        let req_scope = params
+            .get("_scope")
+            .and_then(|v| v.as_str())
+            .and_then(engine_command::CapabilityScope::parse_str)
+            .map(|s| self.active_scope.intersect(s))
+            .unwrap_or(self.active_scope);
+        let call_source = match params.get("_source").and_then(|v| v.as_str()) {
+            Some("mcp") => engine_pipeline::AgentCallSource::Mcp,
+            Some("cli") => engine_pipeline::AgentCallSource::Cli,
+            Some("ptc") => engine_pipeline::AgentCallSource::Ptc,
+            Some("studio") => engine_pipeline::AgentCallSource::Studio,
+            _ if method == "engine.ptc_run" => engine_pipeline::AgentCallSource::Ptc,
+            _ => engine_pipeline::AgentCallSource::Rpc,
+        };
+        let args_summary = engine_pipeline::summarize_json_compact(&params, 160);
+
+        // CapabilityScope fence BEFORE execution (prevents local control-plane privilege bypass)
+        let res = if method != "engine.harness_monitor" && !req_scope.allows(access_mode) {
+            let diag = engine_ecs::validation::AgentDiagnostic::new(
+                "SCOPE_DENIED",
+                method,
+                format!(
+                    "RPC method '{method}' requires {:?}, which is denied by active CapabilityScope {:?}.",
+                    access_mode, req_scope
+                ),
+                Vec::new(),
+                "Raise active scope in Studio -> Agent Harness (Live Monitor) or call read-only inspection methods.",
+            );
+            Err((-32003, diag.to_tagged_string()))
+        } else {
+            self.handle_rpc_inner(device, queue, method, params)
+        };
+
+        // Record into live HarnessMonitor + persistent Event-Sourced trajectory.jsonl
+        if method != "engine.harness_monitor" {
+            let duration_ms = started.elapsed().as_millis() as u64;
+            let (status, result_summary, affected_entities, diagnostic) = match &res {
+                Ok(val) => {
+                    let mut ents = Vec::new();
+                    if let Some(id) = val.get("affected_entity").and_then(|v| v.as_u64()) {
+                        ents.push(id);
+                    }
+                    if let Some(id) = val.get("entity_id").and_then(|v| v.as_u64()) {
+                        if !ents.contains(&id) {
+                            ents.push(id);
+                        }
+                    }
+                    for arr_key in ["spawned_ids", "patched_ids", "deleted_ids"] {
+                        if let Some(arr) = val.get(arr_key).and_then(|v| v.as_array()) {
+                            for item in arr {
+                                if let Some(id) = item.as_u64() {
+                                    if !ents.contains(&id) {
+                                        ents.push(id);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let st = if dry_run {
+                        engine_pipeline::CallStatus::DryRunOk
+                    } else {
+                        engine_pipeline::CallStatus::Ok
+                    };
+                    (
+                        st,
+                        engine_pipeline::summarize_json_compact(val, 200),
+                        ents,
+                        None,
+                    )
+                }
+                Err((_, msg)) => {
+                    let (st, diag) = engine_pipeline::classify_error_status(msg);
+                    let summary = diag
+                        .as_ref()
+                        .map(|d| d.to_string())
+                        .unwrap_or_else(|| msg.clone());
+                    (st, summary, Vec::new(), diag)
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            let ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            #[cfg(target_arch = "wasm32")]
+            let ts = 0u64;
+
+            let _ev = self.harness_monitor.record(engine_pipeline::AgentCallEvent {
+                seq: 0,
+                timestamp_secs: ts,
+                corr_id,
+                source: call_source,
+                tool_name: method.to_string(),
+                access_mode,
+                scope: req_scope,
+                dry_run,
+                duration_ms,
+                status,
+                args_summary,
+                result_summary,
+                affected_entities,
+                diagnostic,
+            });
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                let ws = self.harness_workspace_root();
+                if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                    let _ = engine_pipeline::append_trajectory_event(&ws, &sess.spec.run_id, &_ev);
+                }
+            }
+        }
+
+        res
+    }
+
+    fn handle_rpc_inner(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, (i32, String)> {
         match method {
             "rpc.discover" => {
                 let mut methods = vec![
@@ -8580,23 +8836,56 @@ impl EngineHost {
                 serde_json::to_value(stats).map_err(|e| (-32603, e.to_string()))
             }
             "engine.exec" => {
-                let cmd: EngineCommand = serde_json::from_value(params)
+                let dry_run = params
+                    .get("dry_run")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let force_unlock = params
+                    .get("force")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                let cmd_val = params.get("command").cloned().unwrap_or(params);
+                let cmd: EngineCommand = serde_json::from_value(cmd_val)
                     .map_err(|e| (-32602, format!("Invalid EngineCommand: {e}")))?;
+                let policy = self.active_execution_policy(dry_run, force_unlock);
                 let receipt = self
-                    .execute_command(device, queue, CommandSource::Rpc, cmd, None)
+                    .execute_command_with_policy(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        cmd,
+                        None,
+                        &policy,
+                    )
                     .map_err(|e| (-32000, e))?;
                 serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
             }
             "engine.batch" => {
                 #[derive(serde::Deserialize)]
                 struct BatchReq {
+                    #[serde(default = "default_batch_label")]
                     label: String,
                     commands: Vec<EngineCommand>,
+                    #[serde(default)]
+                    dry_run: bool,
+                    #[serde(default)]
+                    force: bool,
+                }
+                fn default_batch_label() -> String {
+                    "Agent Batch".to_string()
                 }
                 let batch: BatchReq = serde_json::from_value(params)
                     .map_err(|e| (-32602, format!("Invalid batch params: {e}")))?;
+                let policy = self.active_execution_policy(batch.dry_run, batch.force);
                 let receipt = self
-                    .execute_batch(device, queue, CommandSource::Rpc, batch.label, batch.commands)
+                    .execute_batch_with_policy(
+                        device,
+                        queue,
+                        CommandSource::Rpc,
+                        batch.label,
+                        batch.commands,
+                        &policy,
+                    )
                     .map_err(|e| (-32000, e))?;
                 serde_json::to_value(receipt).map_err(|e| (-32603, e.to_string()))
             }

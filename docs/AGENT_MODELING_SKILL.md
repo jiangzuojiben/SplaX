@@ -6,21 +6,22 @@
 ## Architecture Overview
 
 1. **Model-Agnostic MCP & CLI Control Plane**
-   - `splax --attach auto mcp serve` exposes 14 schema-documented JSON-RPC 2.0 Stdio MCP tools synced live with SplaX Studio.
-   - `splax --scene <file.ron> mcp serve` or `splax --preset <name> mcp serve` runs the exact same tools headlessly in CI or offline batch workflows.
+   - `splax --attach auto mcp serve` exposes 20 SSOT `ToolRegistry`-backed JSON-RPC 2.0 Stdio MCP tools (Prefix-Cache stable, with progressive discovery via `splax_tool_search` & `splax_describe`, plus Sandboxed Luau Authoring PTC via `splax_ptc_luau`) synced live with SplaX Studio.
+   - `splax --scene <file.ron> mcp serve` or `splax --preset <name> mcp serve` runs the exact same tools headlessly against a unified in-memory scene state (`splax_save_scene` persists on demand).
 2. **Declarative Spatial Layout Solver (`splax layout solve` / `splax_layout_solve`)**
-   - Converts high-level relations (`OnTopOf`, `GroundSnap`, `FlushAgainst`, `SnapSocket`, `Facing`, `MinClearance`, `KeepInsideBounds`, `DistributeAlongSpline`) into undoable `EntityPatch` transforms while strictly honoring `locked_entities`.
-3. **Multi-Level Deterministic Verifier (`splax verify` / `splax_verify_scene`)**
-   - Fast default checks (ms-level): `Geometry`, `Support`, `Clearance`, `Connectivity`, `ScaleProportion`.
-   - Final gate: optional `PhysicsStability` + `splax inspect health` (`RenderHealthReport` + `NanInfDetector`).
+   - Converts high-level relations (`OnTopOf`, `GroundSnap`, `FlushAgainst`, `SnapSocket`, `Facing`, `MinClearance`, `KeepInsideBounds`, `DistributeAlongSpline`) into undoable `EntityPatch` transforms while strictly honoring `locked_entities` enforced inside `CommandBus`.
+3. **Multi-Level Deterministic Verifier & Integrity Gate (`splax scene validate` / `splax verify` / `splax_verify_scene`)**
+   - Integrity gate: `SceneIntegrity` (ghost components, missing `res://` refs, NaN/zero-scale, hierarchy cycles) + `ResourceBudget`.
+   - Fast default checks (ms-level): `SceneIntegrity`, `Geometry`, `Support`, `Clearance`, `Connectivity`, `ScaleProportion`, `ResourceBudget`.
+   - Final gate: optional `PhysicsStability` + `splax inspect health` (`RenderHealthReport` + `NanInfDetector`) + multi-frame `splax --scene <file.ron> script test --frames 60`.
 4. **Read-Only Visual Observers (`splax inspect ...`)**
-   - `state-graph`: compact structural JSON (AABBs, sockets, inferred `on_top_of` relations).
+   - `state-graph`: compact deterministic structural JSON (AABBs, sockets, inferred `on_top_of` relations).
    - `entity-sheet`: 2×2 labeled `FRONT / RIGHT / TOP / ISO` metric sheet (never mutates `MainCamera`).
    - `id-map`: FirePlace-style color-coded `#ID` visual grounding overlay + legend.
    - `compare`: `BEFORE | AFTER | DIFF` 3-panel visual diff triptych + RMSE.
    - `health`: exposure clipping & NaN/Inf pixel detector audit.
-5. **Stateful 6-Stage Pipeline Harness & 3-Tier Memory (`splax pipeline ...`)**
-   - Persists sessions to `.splax/runs/<run_id>/session.json` (and `.splax/runs/active.json`), synced directly with SplaX Studio's **Agent Pipeline** panel.
+5. **Unified Agent Harness, Live Monitor & Event-Sourced Trajectory (`splax pipeline ...` / `splax ptc run`)**
+   - Persists sessions to `.splax/runs/<run_id>/session.json`, append-only call trajectories to `trajectory.jsonl`, and durable checkpoints to `checkpoints/*.ron`, synced live with SplaX Studio's **Agent Harness** panel (`Live Monitor` with real-time KPIs, `CapabilityScope` emergency freeze & `#EntityId` Deep-Linking, `Workflow & Contracts`, and `Verifier & Memory`).
    - Persists verified recipes in `.splax/memory/recipes/*.recipe.json` and diagnostic lessons in `.splax/memory/lessons.jsonl`.
 
 ## CLI Quick Reference

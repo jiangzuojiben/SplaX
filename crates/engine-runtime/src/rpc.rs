@@ -111,19 +111,27 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.inspect_entity_sheet", "Render read-only 2x2 FRONT/RIGHT/TOP/ISO multi-view sheet framed around a target entity without mutating MainCamera", "object"),
         ("engine.inspect_id_map", "Render color-coded Entity-ID labeled visual grounding PNG + JSON legend", "object"),
         ("engine.inspect_health", "Analyze Final + NanInfDetector renders for exposure clipping and NaN/Inf health", "object"),
+        ("engine.ptc_run", "Execute a sandboxed Luau Authoring PTC script inside ONE atomic undoable CommandBus transaction (supports dry_run)", "object"),
+        ("engine.tool_search", "Progressive-disclosure search over SplaX ToolRegistry and 61 registered ECS components", "object"),
+        ("engine.tool_describe", "Fetch exact schemars JSON Schema and copy-pasteable minimal valid JSON example for any component, tool, command, rpc, constraint, or ptc API", "object"),
+        ("engine.scene_validate", "Run SceneIntegrity & ResourceBudget validation (ghost components, missing res:// refs, NaN/zero-scale, hierarchy cycles)", "object"),
+        ("engine.harness_monitor", "Inspect live Agent Harness invocation telemetry ring buffer, KPI stats, and active CapabilityScope", "object"),
     ];
 
     let methods: Vec<serde_json::Value> = method_specs
         .iter()
         .map(|&(name, summary, result_type)| {
+            let param_schema = engine_command::rpc_params_schema_for_method(name);
+            let access_mode = engine_command::classify_rpc_access_mode(name);
             serde_json::json!({
                 "name": name,
                 "summary": summary,
+                "x-access-mode": access_mode,
                 "params": [
                     {
                         "name": "params",
                         "required": false,
-                        "schema": { "type": "object" }
+                        "schema": param_schema
                     }
                 ],
                 "result": {
@@ -206,6 +214,11 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.inspect_entity_sheet",
     "engine.inspect_id_map",
     "engine.inspect_health",
+    "engine.ptc_run",
+    "engine.tool_search",
+    "engine.tool_describe",
+    "engine.scene_validate",
+    "engine.harness_monitor",
 ];
 
 impl EngineHost {
@@ -1982,13 +1995,35 @@ impl EngineHost {
                         .map_err(|e| (-32602, format!("Invalid verify_scene params: {e}")))?
                 };
                 let world = self.play_world.as_ref().unwrap_or(&self.state.world);
-                let report = engine_scene::verifier::verify_scene(
+                let report = engine_scene::verifier::verify_scene_with_vfs(
                     world,
                     &mut self.state.assets,
+                    Some(self.project.vfs.as_ref()),
                     &cfg,
                 );
                 Ok(serde_json::to_value(report).unwrap_or_default())
             })(),
+
+            "engine.scene_validate" => {
+                let cfg = engine_scene::verifier::VerificationConfig {
+                    checks: engine_scene::verifier::VerifyCheckKind::INTEGRITY_ONLY.to_vec(),
+                    ..Default::default()
+                };
+                let world = self.play_world.as_ref().unwrap_or(&self.state.world);
+                let report = engine_scene::verifier::verify_scene_with_vfs(
+                    world,
+                    &mut self.state.assets,
+                    Some(self.project.vfs.as_ref()),
+                    &cfg,
+                );
+                Ok(serde_json::json!({
+                    "valid": report.passed,
+                    "scene": world.meta.name,
+                    "entities": report.total_entities,
+                    "splats": report.total_splats,
+                    "report": report,
+                }))
+            }
 
             "engine.layout_solve" => (|| {
                 #[derive(serde::Deserialize)]
@@ -2004,8 +2039,11 @@ impl EngineHost {
                 }
                 let req: LayoutSolveReq = serde_json::from_value(params)
                     .map_err(|e| (-32602, format!("Invalid layout_solve params: {e}")))?;
-                let locked: std::collections::HashSet<EntityId> =
+                let mut locked: std::collections::HashSet<EntityId> =
                     req.locked_entities.into_iter().map(EntityId).collect();
+                for lid in self.active_locked_entities() {
+                    locked.insert(EntityId(lid));
+                }
                 let out = {
                     let world = self.play_world.as_ref().unwrap_or(&self.state.world);
                     engine_scene::layout_solver::solve_spatial_constraints(
@@ -2016,17 +2054,23 @@ impl EngineHost {
                         req.max_iterations,
                     )
                 };
-                let mut applied_count = 0usize;
-                for (eid, patch) in out.patches {
-                    self.execute_command(
+                let applied_count = out.patches.len();
+                if !out.patches.is_empty() {
+                    let cmds: Vec<EngineCommand> = out
+                        .patches
+                        .into_iter()
+                        .map(|(eid, patch)| EngineCommand::PatchEntity { id: eid, patch })
+                        .collect();
+                    let policy = self.active_execution_policy(false, false);
+                    self.execute_batch_with_policy(
                         device,
                         queue,
                         CommandSource::Rpc,
-                        EngineCommand::PatchEntity { id: eid, patch },
-                        None,
+                        "Layout Solve",
+                        cmds,
+                        &policy,
                     )
-                    .map_err(|e| (-32000, format!("Failed applying layout patch for #{}: {e}", eid.0)))?;
-                    applied_count += 1;
+                    .map_err(|e| (-32000, e))?;
                 }
                 Ok(serde_json::json!({
                     "applied_patches": applied_count,
@@ -2225,6 +2269,83 @@ impl EngineHost {
                 Ok(serde_json::to_value(report).unwrap_or_default())
             }
 
+            "engine.ptc_run" => (|| {
+                #[derive(serde::Deserialize)]
+                struct PtcReq {
+                    script: String,
+                    #[serde(default)]
+                    dry_run: bool,
+                    #[serde(default)]
+                    max_spawns: Option<usize>,
+                    #[serde(default)]
+                    instruction_budget: Option<usize>,
+                }
+                let req: PtcReq = serde_json::from_value(params)
+                    .map_err(|e| (-32602, format!("Invalid engine.ptc_run params: {e}")))?;
+                let mut limits = crate::script_shim::PtcLimits::default();
+                if let Some(ms) = req.max_spawns {
+                    limits.max_spawns = ms;
+                }
+                if let Some(ib) = req.instruction_budget {
+                    limits.instruction_budget = ib;
+                }
+                let policy = self.active_execution_policy(req.dry_run, false);
+                let (out, dirty) = crate::harness_bridge::execute_ptc_on_state(
+                    &mut self.bus,
+                    &mut self.state,
+                    Some(self.project.vfs.as_ref()),
+                    &policy,
+                    &req.script,
+                    limits,
+                )
+                .map_err(|e| (-32000, e))?;
+                if !req.dry_run && !dirty.is_empty() {
+                    let _ = self.reconcile_dirty(device, queue, dirty);
+                }
+                Ok(serde_json::json!({
+                    "dry_run": req.dry_run,
+                    "return_value": out.return_value,
+                    "logs": out.logs,
+                    "ops_executed": out.ops_executed,
+                    "spawned_ids": out.spawned_ids,
+                    "patched_ids": out.patched_ids,
+                    "deleted_ids": out.deleted_ids,
+                    "instructions_used": out.instructions_used,
+                }))
+            })(),
+
+            "engine.tool_search" => {
+                let query = params.get("query").and_then(|v| v.as_str()).unwrap_or("");
+                let domain = params.get("domain").and_then(|v| v.as_str());
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+                let reg = engine_command::ToolRegistry::builtin();
+                Ok(reg.search(query, domain, limit))
+            }
+
+            "engine.tool_describe" => (|| {
+                let kind = params
+                    .get("kind")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'kind' field".to_string()))?;
+                let name = params
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'name' field".to_string()))?;
+                let reg = engine_command::ToolRegistry::builtin();
+                reg.describe(kind, name)
+                    .map_err(|d| (-32602, d.to_tagged_string()))
+            })(),
+
+            "engine.harness_monitor" => {
+                let limit = params.get("limit").and_then(|v| v.as_u64()).unwrap_or(50) as usize;
+                Ok(serde_json::json!({
+                    "active_scope": self.active_scope,
+                    "locked_entities": self.active_locked_entities().into_iter().collect::<Vec<_>>(),
+                    "stats": self.harness_monitor.stats(),
+                    "recent_events": self.harness_monitor.recent(limit),
+                }))
+            }
+
             _ => return None,
         };
         Some(res)
@@ -2376,5 +2497,51 @@ return M"#,
             .handle_rpc(&gpu.device, &gpu.queue, "engine.script_check", serde_json::json!({}))
             .expect("script_check all project scripts");
         assert_eq!(chk_all["ok"], true);
+
+        // 6. Unified Harness: OpenRPC real schemas, `engine.tool_describe`, `engine.ptc_run`,
+        //    `engine.scene_validate`, `engine.harness_monitor` & `CapabilityScope::ReadOnly` freeze!
+        let desc = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.tool_describe",
+                serde_json::json!({ "kind": "component", "name": "point_light" }),
+            )
+            .expect("tool_describe");
+        assert_eq!(desc["type_id"], "point_light");
+
+        let ptc = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.ptc_run",
+                serde_json::json!({
+                    "script": "local id = ptc.spawn({ name = 'LivePtcLamp', components = { point_light = { intensity = 3.0 } } })\nreturn { id = id }",
+                }),
+            )
+            .expect("live engine.ptc_run");
+        assert_eq!(ptc["spawned_ids"].as_array().unwrap().len(), 1);
+
+        let val = host
+            .handle_rpc(&gpu.device, &gpu.queue, "engine.scene_validate", serde_json::json!({}))
+            .expect("engine.scene_validate");
+        assert_eq!(val["valid"], true);
+
+        // Emergency Freeze: ReadOnly scope blocks mutations and logs ScopeDenied into HarnessMonitor!
+        host.active_scope = engine_command::CapabilityScope::ReadOnly;
+        let denied = host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.ptc_run",
+            serde_json::json!({ "script": "return 1" }),
+        );
+        assert!(denied.is_err(), "ReadOnly scope must deny engine.ptc_run");
+        assert!(denied.unwrap_err().1.contains("SCOPE_DENIED"));
+
+        let mon = host
+            .handle_rpc(&gpu.device, &gpu.queue, "engine.harness_monitor", serde_json::json!({ "limit": 20 }))
+            .expect("engine.harness_monitor");
+        assert!(mon["stats"]["total_calls"].as_u64().unwrap() >= 4);
+        assert!(mon["stats"]["scope_denials"].as_u64().unwrap() >= 1);
     }
 }

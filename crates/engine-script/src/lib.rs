@@ -1,3 +1,4 @@
+pub mod authoring_ptc;
 pub mod commands;
 pub mod editor_hooks;
 #[cfg(feature = "mlua-native")]
@@ -14,6 +15,7 @@ pub mod vm;
 #[cfg(not(feature = "mlua-native"))]
 pub mod web_sidecar;
 
+pub use authoring_ptc::{AuthoringPtcHost, PtcLimits, PtcRunOutput, run_authoring_ptc};
 pub use commands::{
     DynamicSplatPointDto, ScriptAudioAction, ScriptBusEvent, ScriptCameraAction, ScriptCommand,
     ScriptDebugAction, ScriptInputAction, ScriptLogEntry, ScriptLogLevel, ScriptPaintAction,
@@ -29,7 +31,10 @@ pub use snapshot::{
     EnhancedInputSnapshot, PlayerInputSnapshot, ScriptBackendKind, ScriptRuntimeSnapshot,
     normalize_module_name,
 };
-pub use stubs::{generate_luau_type_stubs, generate_luaurc_json};
+pub use stubs::{
+    ScriptSymbolDiagnostic, generate_luau_type_stubs, generate_luaurc_json,
+    validate_script_sdk_symbols,
+};
 #[cfg(feature = "mlua-native")]
 pub use tasks::{RunningAbilityTask, TaskWaitCondition};
 #[cfg(feature = "mlua-native")]

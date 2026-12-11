@@ -26,6 +26,8 @@ pub enum CommandSource {
     Cli,
     Rpc,
     Replay,
+    Agent,
+    Ptc,
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -582,6 +584,53 @@ pub enum EngineCommand {
     Redo { steps: usize },
     Checkpoint { name: String },
     Rollback { name: String },
+}
+
+impl EngineCommand {
+    /// Explicit effect access mode (UE 5.9 ToolAccessMode / Verse effect discipline).
+    pub fn access_mode(&self) -> crate::tool_registry::ToolAccessMode {
+        use crate::tool_registry::ToolAccessMode;
+        match self {
+            EngineCommand::ScriptReload { .. } => ToolAccessMode::ScriptExec,
+            EngineCommand::LoadSceneDoc { .. }
+            | EngineCommand::LoadPreset { .. }
+            | EngineCommand::PcgCompileWorld { .. }
+            | EngineCommand::AudioLoadBank { .. }
+            | EngineCommand::AudioUnloadBank { .. }
+            | EngineCommand::AudioSwitchBackend { .. } => ToolAccessMode::AssetWrite,
+            _ => ToolAccessMode::SceneWrite,
+        }
+    }
+
+    /// Entity IDs directly mutated or deleted by this command (checked against human locks in `CommandBus`).
+    pub fn mutated_entity_ids(&self) -> Vec<u64> {
+        match self {
+            EngineCommand::PatchEntity { id, .. }
+            | EngineCommand::DeleteEntity { id } => vec![id.0],
+            EngineCommand::TerrainGenerate { entity, .. }
+            | EngineCommand::TerrainBrushStroke { entity, .. }
+            | EngineCommand::TerrainAddSpline { entity, .. }
+            | EngineCommand::TerrainReclassifyBiomes { entity }
+            | EngineCommand::SplineSetPoints { entity, .. }
+            | EngineCommand::SplineAddPoint { entity, .. }
+            | EngineCommand::SplineMovePoint { entity, .. }
+            | EngineCommand::SplineRemovePoint { entity, .. }
+            | EngineCommand::DestructCarve { entity, .. }
+            | EngineCommand::DestructReset { entity }
+            | EngineCommand::SplatPaintStroke { entity, .. }
+            | EngineCommand::SplatPaintClear { entity }
+            | EngineCommand::SplatPaintSetPalette { entity, .. }
+            | EngineCommand::SpriteExtrudeToDestructible { entity }
+            | EngineCommand::CharTeleport { entity, .. } => vec![entity.0],
+            EngineCommand::SplineApplyToTerrain {
+                spline_entity,
+                terrain_entity,
+                ..
+            } => vec![spline_entity.0, terrain_entity.0],
+            EngineCommand::DestructBlast { entity: Some(e), .. } => vec![e.0],
+            _ => Vec::new(),
+        }
+    }
 }
 
 /// Unified read-only query enum shared across CLI and live JSON-RPC IPC.

@@ -77,7 +77,7 @@ impl EditorTab {
             EditorTab::ConsoleAndHistory => "Output Log",
             EditorTab::Profiler => "Profiler",
             EditorTab::RenderDebugger => "Render Debugger",
-            EditorTab::AgentPipeline => "Agent Pipeline",
+            EditorTab::AgentPipeline => "Agent Harness",
             EditorTab::Timeline => "Anim Timeline",
             EditorTab::Sequencer => "Sequencer",
             EditorTab::AudioMixer => "Audio Mixer",

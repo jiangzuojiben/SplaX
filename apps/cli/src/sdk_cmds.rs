@@ -61,13 +61,25 @@ pub fn run_script_check_offline(
     let rt = LuauRuntime::new(&scripts_root)?;
     let mut checked = Vec::new();
     let mut errors = Vec::new();
+    let mut symbol_warnings = Vec::new();
 
     if let Some(p) = path_opt {
         let src = std::fs::read_to_string(p)
             .map_err(|e| format!("Failed to read '{}': {e}", p.display()))?;
         let label = p.display().to_string();
         match rt.check_syntax(&src, &label) {
-            Ok(()) => checked.push(label),
+            Ok(()) => {
+                for sd in engine_script::validate_script_sdk_symbols(&src) {
+                    symbol_warnings.push(serde_json::json!({
+                        "file": label,
+                        "line": sd.line,
+                        "symbol": sd.symbol,
+                        "message": sd.message,
+                        "did_you_mean": sd.did_you_mean,
+                    }));
+                }
+                checked.push(label);
+            }
             Err(e) => errors.push(serde_json::json!({ "file": label, "error": e })),
         }
     } else {
@@ -75,7 +87,18 @@ pub fn run_script_check_offline(
             if rel.ends_with(".luau") || rel.ends_with(".lua") {
                 match ctx.vfs.read_res_string(&rel) {
                     Ok(src) => match rt.check_syntax(&src, &rel) {
-                        Ok(()) => checked.push(rel),
+                        Ok(()) => {
+                            for sd in engine_script::validate_script_sdk_symbols(&src) {
+                                symbol_warnings.push(serde_json::json!({
+                                    "file": rel,
+                                    "line": sd.line,
+                                    "symbol": sd.symbol,
+                                    "message": sd.message,
+                                    "did_you_mean": sd.did_you_mean,
+                                }));
+                            }
+                            checked.push(rel);
+                        }
                         Err(e) => errors.push(serde_json::json!({ "file": rel, "error": e })),
                     },
                     Err(e) => errors.push(serde_json::json!({ "file": rel, "error": e })),
@@ -87,15 +110,28 @@ pub fn run_script_check_offline(
     if !errors.is_empty() {
         return Err(format!("Luau syntax check failed: {}", serde_json::to_string(&errors).unwrap_or_default()));
     }
+    if !symbol_warnings.is_empty() {
+        return Err(format!(
+            "Luau SDK contract check found {} invalid `ctx.*` reference(s): {}",
+            symbol_warnings.len(),
+            serde_json::to_string(&symbol_warnings).unwrap_or_default()
+        ));
+    }
     Ok(serde_json::json!({
         "ok": true,
         "checked_count": checked.len(),
         "files": checked,
+        "symbol_warnings": symbol_warnings,
     }))
 }
 
-/// `splax script test [--project <dir>]` — run all `*_test.luau` scripts inside sandboxed headless `LuauRuntime`!
-pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json::Value, String> {
+/// `splax script test [--project <dir>] [--scene <scene.ron>] [--frames <N>]` —
+/// run all `*_test.luau` scripts (or multi-frame headless playtest on a target scene) inside sandboxed `LuauRuntime`.
+pub fn run_script_test_offline(
+    project_opt: Option<&Path>,
+    scene_opt: Option<&Path>,
+    frames: u32,
+) -> Result<serde_json::Value, String> {
     engine_scene::plugins::ensure_builtin_components_registered();
     let ctx = ProjectContext::discover(project_opt)?;
     let scripts_root = ctx
@@ -103,6 +139,45 @@ pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json:
         .project_root()
         .map(|r| r.join(&ctx.manifest.paths.scripts))
         .unwrap_or_else(|| PathBuf::from(&ctx.manifest.paths.scripts));
+    let total_frames = frames.max(1);
+
+    // If an explicit `--scene` is provided, run a multi-frame Headless Playtest on that real scene!
+    if let Some(scene_path) = scene_opt {
+        let doc = SceneDoc::load_from_path(scene_path)?;
+        let mut world = doc.to_world_expanded(ctx.vfs.as_ref())?;
+        let mut rt = LuauRuntime::new(&scripts_root)?;
+        rt.set_vfs(Some(ctx.vfs.clone()), ctx.manifest.paths.scripts.clone());
+        let mut all_errors = Vec::new();
+        let mut log_count = 0usize;
+        let dt = 1.0 / 60.0;
+        for f in 0..total_frames {
+            let out = rt.step_tick(&mut world, dt, f as f32 * dt, &HashSet::new(), &HashSet::new());
+            log_count += out.logs.len();
+            for l in out.logs {
+                if l.level == engine_script::ScriptLogLevel::Error {
+                    all_errors.push(format!("[frame {f}] {}: {}", l.source, l.message));
+                }
+            }
+        }
+        if !all_errors.is_empty() {
+            return Err(format!(
+                "Headless playtest failed on '{}' after {} frame(s) ({} error(s)): {}",
+                scene_path.display(),
+                total_frames,
+                all_errors.len(),
+                all_errors.join(" | ")
+            ));
+        }
+        return Ok(serde_json::json!({
+            "mode": "headless_playtest",
+            "scene": scene_path.display().to_string(),
+            "frames": total_frames,
+            "entities": world.entity_count(),
+            "logs_emitted": log_count,
+            "failed_count": 0,
+            "passed": true,
+        }));
+    }
 
     let test_files: Vec<String> = ctx
         .vfs
@@ -139,13 +214,16 @@ pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json:
                 },
             ),
         );
-        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.016, &HashSet::new(), &HashSet::new());
-        let errs: Vec<String> = out
-            .logs
-            .iter()
-            .filter(|l| l.level == engine_script::ScriptLogLevel::Error)
-            .map(|l| l.message.clone())
-            .collect();
+        let mut errs = Vec::new();
+        let dt = 1.0 / 60.0;
+        for f in 0..total_frames {
+            let out = rt.step_tick(&mut world, dt, (f + 1) as f32 * dt, &HashSet::new(), &HashSet::new());
+            for l in out.logs {
+                if l.level == engine_script::ScriptLogLevel::Error {
+                    errs.push(l.message);
+                }
+            }
+        }
         if errs.is_empty() {
             passed.push(rel.clone());
         } else {
@@ -162,6 +240,7 @@ pub fn run_script_test_offline(project_opt: Option<&Path>) -> Result<serde_json:
         ));
     }
     Ok(serde_json::json!({
+        "frames": total_frames,
         "passed_count": passed.len(),
         "failed_count": 0,
         "passed": passed,

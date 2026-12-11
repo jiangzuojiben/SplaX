@@ -30,7 +30,7 @@ use engine_scene::scene_doc::{
     resolve_effective_render_settings, resolve_primary_camera,
 };
 use engine_scene::verifier::{
-    VerificationConfig, VerifyCheckKind, build_scene_state_graph, verify_scene,
+    VerificationConfig, build_scene_state_graph, verify_scene,
 };
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -218,8 +218,26 @@ pub enum PipelineAction {
 
 #[derive(Subcommand)]
 pub enum McpAction {
-    /// Start the SplaX JSON-RPC 2.0 Stdio MCP server for external AI modeling agents
+    /// Start the SplaX JSON-RPC 2.0 Stdio MCP server for external AI agents
     Serve,
+}
+
+#[derive(Subcommand)]
+pub enum PtcAction {
+    /// Execute a sandboxed Luau Authoring PTC script inside ONE atomic undoable transaction
+    Run {
+        /// Path to a `.luau` PTC script file (mutually exclusive with `--inline`)
+        file: Option<PathBuf>,
+        /// Inline Luau PTC source snippet
+        #[arg(long)]
+        inline: Option<String>,
+        /// Validate & simulate the entire PTC transaction, then roll back with zero side effects
+        #[arg(long)]
+        dry_run: bool,
+        /// Maximum entities allowed to spawn in this transaction (capped at 500)
+        #[arg(long, default_value_t = 256)]
+        max_spawns: usize,
+    },
 }
 
 fn workspace_root(project: Option<&Path>) -> PathBuf {
@@ -256,47 +274,8 @@ pub fn parse_verify_config(args: &VerifyArgs) -> Result<VerificationConfig, CliE
     let mut cfg = VerificationConfig::default();
     cfg.float_tolerance_m = args.float_tol.max(0.01);
     cfg.max_penetration_m = args.max_pen.max(0.005);
-
-    let mode = args.checks.trim().to_ascii_lowercase();
-    if mode == "fast" || mode.is_empty() {
-        cfg.checks = vec![
-            VerifyCheckKind::Geometry,
-            VerifyCheckKind::Support,
-            VerifyCheckKind::Clearance,
-            VerifyCheckKind::Connectivity,
-            VerifyCheckKind::ScaleProportion,
-        ];
-    } else if mode == "all" {
-        cfg.checks = vec![
-            VerifyCheckKind::Geometry,
-            VerifyCheckKind::Support,
-            VerifyCheckKind::Clearance,
-            VerifyCheckKind::Connectivity,
-            VerifyCheckKind::ScaleProportion,
-            VerifyCheckKind::PhysicsStability,
-        ];
-    } else {
-        let mut checks = Vec::new();
-        for tok in mode.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-            let k = match tok {
-                "geometry" | "geom" => VerifyCheckKind::Geometry,
-                "support" | "ground" => VerifyCheckKind::Support,
-                "clearance" | "overlap" => VerifyCheckKind::Clearance,
-                "connectivity" | "connect" => VerifyCheckKind::Connectivity,
-                "scale" | "scale_proportion" => VerifyCheckKind::ScaleProportion,
-                "physics" | "physics_stability" => VerifyCheckKind::PhysicsStability,
-                other => {
-                    return Err(CliErr::validation(format!(
-                        "Unknown verify check '{other}'. Valid: fast, all, geometry, support, clearance, connectivity, scale, physics"
-                    )));
-                }
-            };
-            if !checks.contains(&k) {
-                checks.push(k);
-            }
-        }
-        cfg.checks = checks;
-    }
+    cfg.checks = engine_runtime::harness_bridge::parse_verify_checks_str(&args.checks)
+        .map_err(CliErr::validation)?;
     Ok(cfg)
 }
 
@@ -589,12 +568,9 @@ pub fn run_verify_offline(
     Ok(rep_val)
 }
 
-pub fn run_inspect_offline(
-    action: &InspectAction,
-    project: Option<&Path>,
-    scene: Option<&Path>,
-    preset: Option<&str>,
-) -> Result<Value, CliErr> {
+/// Run read-only visual or structural inspection directly against an existing in-memory `EngineState`.
+/// When `isolate == true`, clones the world transiently so caller's `EngineState` is NEVER mutated!
+pub fn run_inspect_on_state(state: &mut EngineState, action: &InspectAction) -> Result<Value, CliErr> {
     match action {
         InspectAction::Compare { before, after, out } => {
             let (w, h, diff) = compose_before_after_diff_triptych(before, after, out)
@@ -607,7 +583,6 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::StateGraph => {
-            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let sg = build_scene_state_graph(&state.world, &mut state.assets);
             Ok(serde_json::to_value(sg).unwrap_or_default())
         }
@@ -618,7 +593,6 @@ pub fn run_inspect_offline(
             tile_h,
             isolate,
         } => {
-            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let default_res = state.world.meta.default_res;
             let eid = resolve_entity_ref_str(&state.world, entity)
                 .ok_or_else(|| CliErr::not_found(format!("Entity '{entity}' not found")))?;
@@ -631,32 +605,46 @@ pub fn run_inspect_offline(
             let (bmin, bmax, _) =
                 compute_entity_world_aabb(&state.world, &mut state.assets, eid, default_res)
                     .ok_or_else(|| {
-                        CliErr::validation(format!("Entity '{}' (#{}) has no renderable splat bounds", entity, eid.0))
+                        CliErr::validation(format!(
+                            "Entity '{}' (#{}) has no renderable splat bounds",
+                            entity, eid.0
+                        ))
                     })?;
 
-            // Optional read-only isolation on the transient offline clone (preserves lights/sky/environment)
-            if *isolate {
-                let ids: Vec<EntityId> = state.world.entity_ids().to_vec();
+            let mut isolated_clone = if *isolate {
+                let mut cloned_world = SceneDoc::from_world(&state.world).to_world();
+                let ids: Vec<EntityId> = cloned_world.entity_ids().to_vec();
                 for other in ids {
-                    if other == eid || state.world.is_same_or_descendant(other, eid) {
+                    if other == eid || cloned_world.is_same_or_descendant(other, eid) {
                         continue;
                     }
-                    let keep = state.world.hecs_entity(other).map(|e| {
-                        state.world.ecs.get::<&engine_ecs::components::DirectionalLightComp>(e).is_ok()
-                            || state.world.ecs.get::<&engine_ecs::components::SkyLightComp>(e).is_ok()
-                            || state.world.ecs.get::<&engine_ecs::components::PointLightComp>(e).is_ok()
-                            || state.world.ecs.get::<&engine_ecs::components::SpotLightComp>(e).is_ok()
-                            || state.world.ecs.get::<&engine_ecs::components::RectLightComp>(e).is_ok()
-                    }).unwrap_or(false);
+                    let keep = cloned_world
+                        .hecs_entity(other)
+                        .map(|e| {
+                            cloned_world.ecs.get::<&engine_ecs::components::DirectionalLightComp>(e).is_ok()
+                                || cloned_world.ecs.get::<&engine_ecs::components::SkyLightComp>(e).is_ok()
+                                || cloned_world.ecs.get::<&engine_ecs::components::PointLightComp>(e).is_ok()
+                                || cloned_world.ecs.get::<&engine_ecs::components::SpotLightComp>(e).is_ok()
+                                || cloned_world.ecs.get::<&engine_ecs::components::RectLightComp>(e).is_ok()
+                        })
+                        .unwrap_or(false);
                     if !keep {
-                        let _ = state.world.despawn(other);
+                        let _ = cloned_world.despawn(other);
                     }
                 }
-                state.world.rebuild_children_and_transforms();
-            }
+                cloned_world.rebuild_children_and_transforms();
+                let mut st = EngineState::from_world(cloned_world);
+                st.settings = state.settings.clone();
+                st.camera = state.camera.clone();
+                st.selected_palette = state.selected_palette;
+                Some(st)
+            } else {
+                None
+            };
 
+            let target_state = isolated_clone.as_mut().unwrap_or(state);
             let (gpu, mut renderer, pool, splats, eff_settings) =
-                build_offline_gpu_bundle(&mut state, *tile_w, *tile_h)?;
+                build_offline_gpu_bundle(target_state, *tile_w, *tile_h)?;
             let (sw, sh) = render_labeled_multiview_sheet(
                 &gpu.device,
                 &gpu.queue,
@@ -685,7 +673,6 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::IdMap { out, width, height } => {
-            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let default_res = state.world.meta.default_res;
             let eids: Vec<EntityId> = state.world.entity_ids().to_vec();
             let mut entities = Vec::new();
@@ -703,7 +690,7 @@ pub fn run_inspect_offline(
                 entities.push((eid.0, name, mn, mx));
             }
             let (gpu, mut renderer, pool, splats, eff_settings) =
-                build_offline_gpu_bundle(&mut state, *width, *height)?;
+                build_offline_gpu_bundle(state, *width, *height)?;
             let (rw, rh, legend) = render_entity_id_overlay_map(
                 &gpu.device,
                 &gpu.queue,
@@ -727,9 +714,8 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::Health { width, height } => {
-            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let (gpu, mut renderer, pool, splats, mut eff_settings) =
-                build_offline_gpu_bundle(&mut state, *width, *height)?;
+                build_offline_gpu_bundle(state, *width, *height)?;
             renderer.ensure_virtual_size(
                 &gpu.device,
                 (*width).max(96),
@@ -762,6 +748,124 @@ pub fn run_inspect_offline(
             Ok(serde_json::to_value(report).unwrap_or_default())
         }
     }
+}
+
+pub fn run_inspect_offline(
+    action: &InspectAction,
+    project: Option<&Path>,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+) -> Result<Value, CliErr> {
+    if let InspectAction::Compare { before, after, out } = action {
+        let (w, h, diff) = compose_before_after_diff_triptych(before, after, out)
+            .map_err(CliErr::internal)?;
+        return Ok(json!({
+            "output": out.display().to_string(),
+            "width": w,
+            "height": h,
+            "diff": diff,
+        }));
+    }
+    let mut state = load_offline_state_with_project(project, scene, preset)?;
+    run_inspect_on_state(&mut state, action)
+}
+
+pub fn run_ptc_live(rpc: &RpcClient, action: &PtcAction) -> Result<Value, CliErr> {
+    match action {
+        PtcAction::Run {
+            file,
+            inline,
+            dry_run,
+            max_spawns,
+        } => {
+            let script = resolve_ptc_script_source(file.as_deref(), inline.as_deref())?;
+            rpc.call(
+                "engine.ptc_run",
+                json!({
+                    "script": script,
+                    "dry_run": dry_run,
+                    "max_spawns": max_spawns,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc)
+        }
+    }
+}
+
+pub fn run_ptc_offline(
+    action: &PtcAction,
+    project: Option<&Path>,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    in_place: bool,
+    out: Option<&Path>,
+) -> Result<Value, CliErr> {
+    match action {
+        PtcAction::Run {
+            file,
+            inline,
+            dry_run,
+            max_spawns,
+        } => {
+            let script = resolve_ptc_script_source(file.as_deref(), inline.as_deref())?;
+            let ws = workspace_root(project);
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
+            let mut bus = CommandBus::new();
+            let locked: HashSet<u64> = collect_effective_locks(&ws, None)?.into_iter().collect();
+            let policy = engine_command::ExecutionPolicy {
+                validation: engine_ecs::validation::ValidationMode::Strict,
+                scope: engine_command::CapabilityScope::FullControl,
+                locked_entities: locked,
+                allow_locked_override: false,
+                dry_run: *dry_run,
+            };
+            let limits = engine_script::PtcLimits {
+                max_spawns: *max_spawns,
+                ..Default::default()
+            };
+            let vfs_ctx = engine_vfs::ProjectContext::discover(project).ok();
+            let (res, _dirty) = engine_runtime::harness_bridge::execute_ptc_on_state(
+                &mut bus,
+                &mut state,
+                vfs_ctx.as_ref().map(|c| c.vfs.as_ref()),
+                &policy,
+                &script,
+                limits,
+            )
+            .map_err(CliErr::validation)?;
+            let saved = if !dry_run {
+                save_offline_if_needed(&state, scene, in_place, out)?
+            } else {
+                None
+            };
+            Ok(json!({
+                "dry_run": dry_run,
+                "saved_to": saved,
+                "return_value": res.return_value,
+                "logs": res.logs,
+                "ops_executed": res.ops_executed,
+                "spawned_ids": res.spawned_ids,
+                "patched_ids": res.patched_ids,
+                "deleted_ids": res.deleted_ids,
+                "instructions_used": res.instructions_used,
+            }))
+        }
+    }
+}
+
+fn resolve_ptc_script_source(file: Option<&Path>, inline: Option<&str>) -> Result<String, CliErr> {
+    if let Some(src) = inline {
+        return Ok(src.to_string());
+    }
+    if let Some(path) = file {
+        return std::fs::read_to_string(path).map_err(|e| {
+            CliErr::validation(format!("Failed reading PTC script '{}': {e}", path.display()))
+        });
+    }
+    Err(CliErr::validation(
+        "Specify either a `<script.luau>` file path or `--inline \"<luau>\"` for `splax ptc run`",
+    ))
 }
 
 // ── Pipeline Harness & 3-Tier Memory CLI Handlers ────────────────────────────

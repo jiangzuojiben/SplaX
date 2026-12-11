@@ -208,6 +208,9 @@ pub struct EntityPatch {
     pub transform: Option<Transform>,
     pub parent: Option<Option<EntityId>>,
     pub components: BTreeMap<String, Option<serde_json::Value>>,
+    /// When true, component updates merge into the entity's existing component JSON (RFC-7396)
+    /// instead of replacing the entire component struct with defaults.
+    pub merge_components: bool,
 }
 
 impl EntityPatch {
@@ -280,6 +283,9 @@ impl Serialize for EntityPatch {
         if !self.components.is_empty() {
             map.serialize_entry("components", &self.components)?;
         }
+        if self.merge_components {
+            map.serialize_entry("merge_components", &true)?;
+        }
         map.end()
     }
 }
@@ -309,6 +315,9 @@ impl<'de> Deserialize<'de> for EntityPatch {
                                 patch.components.insert(k, v);
                             }
                         }
+                        "merge_components" => {
+                            patch.merge_components = map.next_value()?;
+                        }
                         other => {
                             // Legacy flat patch support: `{"audio_source": {...}}` or `{"audio_source": null}`
                             let v: Option<serde_json::Value> = map.next_value()?;
@@ -337,6 +346,7 @@ impl JsonSchema for EntityPatch {
             transform: Option<Transform>,
             parent: Option<Option<EntityId>>,
             components: BTreeMap<String, Option<serde_json::Value>>,
+            merge_components: bool,
         }
         EntityPatchSchema::json_schema(g)
     }
@@ -439,6 +449,38 @@ impl GameWorld {
         id
     }
 
+    /// Fallible blueprint spawn supporting `ValidationMode::Strict` (First-Class Failure for Agent/CLI/RPC/MCP/PTC)
+    /// and `ValidationMode::Lenient` (lossless disk scene loading). Atomic: on error the world is untouched.
+    pub fn try_spawn_blueprint(
+        &mut self,
+        bp: EntityBlueprint,
+        mode: crate::validation::ValidationMode,
+    ) -> Result<EntityId, crate::validation::AgentDiagnostic> {
+        if mode == crate::validation::ValidationMode::Strict {
+            crate::validation::validate_transform(&bp.transform, "blueprint.transform")?;
+            if let Some(pid) = bp.parent {
+                if !self.id_to_entity.contains_key(&pid) {
+                    return Err(crate::validation::AgentDiagnostic::new(
+                        "PARENT_NOT_FOUND",
+                        "blueprint.parent",
+                        format!("Parent entity #{} does not exist in the world.", pid.0),
+                        Vec::new(),
+                        "Call splax_state_graph to list valid entity IDs before parenting.",
+                    ));
+                }
+            }
+            for (type_id, val) in &bp.components {
+                self.registry.validate_component_value(
+                    type_id,
+                    val,
+                    &format!("blueprint.components.{type_id}"),
+                    mode,
+                )?;
+            }
+        }
+        Ok(self.spawn_blueprint(bp))
+    }
+
     fn spawn_blueprint_deferred(&mut self, bp: EntityBlueprint) -> EntityId {
         let id = match bp.id {
             Some(existing) if !self.id_to_entity.contains_key(&existing) => {
@@ -524,11 +566,107 @@ impl GameWorld {
         id: EntityId,
         patch: EntityPatch,
     ) -> Result<EntityBlueprint, String> {
-        let before = self
-            .export_blueprint(id)
-            .ok_or_else(|| format!("Entity {} not found", id.0))?;
+        self.try_patch_entity_with_mode(id, patch, crate::validation::ValidationMode::Strict)
+            .map_err(|d| d.to_tagged_string())
+    }
+
+    /// Atomic entity patch with explicit `ValidationMode` and optional RFC-7396 component merge patch.
+    /// Pre-validates all fields and component payloads before mutating ECS so errors leave entity untouched.
+    pub fn try_patch_entity_with_mode(
+        &mut self,
+        id: EntityId,
+        patch: EntityPatch,
+        mode: crate::validation::ValidationMode,
+    ) -> Result<EntityBlueprint, crate::validation::AgentDiagnostic> {
+        let before = self.export_blueprint(id).ok_or_else(|| {
+            crate::validation::AgentDiagnostic::new(
+                "ENTITY_NOT_FOUND",
+                "id",
+                format!("Entity #{} not found.", id.0),
+                Vec::new(),
+                "Call splax_state_graph to inspect valid entity IDs.",
+            )
+        })?;
         let e = self.id_to_entity[&id];
 
+        if let Some(ref tr) = patch.transform {
+            if mode == crate::validation::ValidationMode::Strict {
+                crate::validation::validate_transform(tr, "patch.transform")?;
+            }
+        }
+
+        if let Some(Some(pid)) = patch.parent {
+            if self.is_same_or_descendant(pid, id) {
+                return Err(crate::validation::AgentDiagnostic::new(
+                    "PARENT_CYCLE",
+                    "patch.parent",
+                    format!("Cannot set parent of Entity #{} to #{} (cycle detected).", id.0, pid.0),
+                    Vec::new(),
+                    "Choose a parent entity that is neither self nor a descendant.",
+                ));
+            }
+            if !self.id_to_entity.contains_key(&pid) {
+                return Err(crate::validation::AgentDiagnostic::new(
+                    "PARENT_NOT_FOUND",
+                    "patch.parent",
+                    format!("Parent entity #{} not found.", pid.0),
+                    Vec::new(),
+                    "Call splax_state_graph to inspect valid entity IDs.",
+                ));
+            }
+        }
+
+        // Pre-validate & materialize component payloads before any mutation so failure is 100% atomic.
+        let mut resolved_components: Vec<(String, Option<serde_json::Value>)> =
+            Vec::with_capacity(patch.components.len());
+        for (type_id, opt_val) in patch.components {
+            let Some(refl) = self.registry.get(&type_id) else {
+                return Err(crate::validation::AgentDiagnostic::unknown_component(
+                    format!("patch.components.{type_id}"),
+                    &type_id,
+                    self.registry.type_ids(),
+                ));
+            };
+            match opt_val {
+                Some(val) => {
+                    let path = format!("patch.components.{type_id}");
+                    if mode == crate::validation::ValidationMode::Strict {
+                        let root_schema = refl.json_schema();
+                        crate::validation::validate_json_unknown_fields(
+                            &root_schema,
+                            &val,
+                            &path,
+                            Some(&type_id),
+                        )?;
+                    }
+                    let effective_val = if patch.merge_components {
+                        if let Some(mut existing) = refl.serialize_value(&self.ecs, e) {
+                            crate::validation::apply_merge_patch(&mut existing, &val);
+                            existing
+                        } else {
+                            let mut base = refl.default_value();
+                            if base.is_object() && val.is_object() {
+                                crate::validation::apply_merge_patch(&mut base, &val);
+                                base
+                            } else {
+                                val
+                            }
+                        }
+                    } else {
+                        val
+                    };
+                    refl.validate_value(&effective_val).map_err(|err| {
+                        crate::validation::AgentDiagnostic::invalid_component(&path, &type_id, err)
+                    })?;
+                    resolved_components.push((type_id, Some(effective_val)));
+                }
+                None => {
+                    resolved_components.push((type_id, None));
+                }
+            }
+        }
+
+        // Apply all validated mutations cleanly.
         if let Some(name) = patch.name {
             let _ = self.ecs.insert_one(e, Name(name));
         }
@@ -544,15 +682,6 @@ impl GameWorld {
         if let Some(parent_opt) = patch.parent {
             match parent_opt {
                 Some(pid) => {
-                    if self.is_same_or_descendant(pid, id) {
-                        return Err(format!(
-                            "Cannot set parent of Entity {} to {} (cycle detected)",
-                            id.0, pid.0
-                        ));
-                    }
-                    if !self.id_to_entity.contains_key(&pid) {
-                        return Err(format!("Parent entity {} not found", pid.0));
-                    }
                     let _ = self.ecs.insert_one(e, Parent(pid));
                 }
                 None => {
@@ -560,18 +689,15 @@ impl GameWorld {
                 }
             }
         }
-
-        // Dynamic open component patch via `ComponentRegistry`
-        for (type_id, opt_val) in patch.components {
-            let Some(refl) = self.registry.get(&type_id) else {
-                return Err(format!("Unknown component type '{type_id}'"));
-            };
-            match opt_val {
-                Some(val) => {
-                    refl.insert_from_value(&mut self.ecs, e, val)?;
-                }
-                None => {
-                    refl.remove(&mut self.ecs, e);
+        for (type_id, opt_val) in resolved_components {
+            if let Some(refl) = self.registry.get(&type_id) {
+                match opt_val {
+                    Some(val) => {
+                        let _ = refl.insert_from_value(&mut self.ecs, e, val);
+                    }
+                    None => {
+                        refl.remove(&mut self.ecs, e);
+                    }
                 }
             }
         }

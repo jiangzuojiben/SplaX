@@ -1,10 +1,18 @@
 //! Stateful Pipeline Harness: Stage Persistence, Requirement-Lock Regression Guard,
 //! Human Entity Locks, Spatial Pins & Best-of-K Candidate Branch Selection.
 
-use crate::spec::{ModelingRequirement, ModelingSpec, PipelineStage, RequirementStatus, SpatialPinNote};
-use engine_scene::verifier::{VerificationReport, VerifySeverity};
+use crate::spec::{
+    ContractPredicate, ModelingRequirement, ModelingSpec, PipelineStage, RequirementStatus,
+    SpatialPinNote,
+};
+use engine_command::{CapabilityScope, ExecutionPolicy};
+use engine_ecs::components::Name;
+use engine_ecs::validation::ValidationMode;
+use engine_ecs::world::GameWorld;
+use engine_scene::verifier::{VerificationReport, VerifyCheckKind, VerifySeverity};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -52,12 +60,14 @@ struct ActiveRunPointer {
     pub session_file: String,
 }
 
-/// Persistent state of an active or historical SplaX agentic modeling session.
+/// Persistent state of an active or historical SplaX Agent Harness session.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct PipelineSession {
     pub version: u32,
     pub current_stage: PipelineStage,
     pub spec: ModelingSpec,
+    #[serde(default)]
+    pub default_scope: CapabilityScope,
     #[serde(default)]
     pub history: Vec<StageSnapshot>,
     #[serde(default)]
@@ -72,6 +82,9 @@ pub struct PipelineSession {
     pub next_pin_id: u64,
     pub updated_at_secs: u64,
 }
+
+/// Canonical Harness alias for `PipelineSession`.
+pub type HarnessSession = PipelineSession;
 
 fn unix_now_secs() -> u64 {
     #[cfg(not(target_arch = "wasm32"))]
@@ -94,6 +107,7 @@ impl PipelineSession {
             version: 1,
             current_stage: PipelineStage::Intake,
             spec: ModelingSpec::new(run_id, goal),
+            default_scope: CapabilityScope::FullControl,
             history: Vec::new(),
             branches: Vec::new(),
             last_report: None,
@@ -102,6 +116,122 @@ impl PipelineSession {
             next_pin_id: 1,
             updated_at_secs: now,
         }
+    }
+
+    /// Build a `CommandBus` `ExecutionPolicy` enforcing this session's human entity locks and scope.
+    pub fn to_execution_policy(&self, scope: CapabilityScope, dry_run: bool) -> ExecutionPolicy {
+        let locked: HashSet<u64> = self.spec.locked_entities.iter().copied().collect();
+        ExecutionPolicy {
+            validation: ValidationMode::Strict,
+            scope: self.default_scope.intersect(scope),
+            locked_entities: locked,
+            allow_locked_override: false,
+            dry_run,
+        }
+    }
+
+    pub fn add_contract(
+        &mut self,
+        id: impl Into<String>,
+        description: impl Into<String>,
+        predicate: ContractPredicate,
+    ) {
+        self.spec.requirements.push(ModelingRequirement {
+            id: id.into(),
+            description: description.into(),
+            target_entities: Vec::new(),
+            required_checks: Vec::new(),
+            status: RequirementStatus::Pending,
+            predicate: Some(predicate),
+            last_evaluated_msg: None,
+        });
+        self.touch();
+    }
+
+    /// Objectively evaluate all executable `FeatureContract` predicates against deterministic sensors.
+    /// Returns the number of contracts currently satisfied (`Verified` or `Locked`).
+    pub fn evaluate_contracts(
+        &mut self,
+        world: &GameWorld,
+        report: Option<&VerificationReport>,
+        script_ok: Option<bool>,
+        playtest_ok: Option<bool>,
+        render_healthy: Option<bool>,
+    ) -> usize {
+        let mut passed_count = 0usize;
+        for req in &mut self.spec.requirements {
+            let Some(ref pred) = req.predicate else {
+                if req.status != RequirementStatus::Pending {
+                    passed_count += 1;
+                }
+                continue;
+            };
+            let (ok, msg) = match pred {
+                ContractPredicate::SceneIntegrityPass => match report {
+                    Some(rep) => {
+                        let has_err = rep.issues.iter().any(|i| {
+                            i.kind == VerifyCheckKind::SceneIntegrity
+                                && i.severity == VerifySeverity::Error
+                        });
+                        if !has_err {
+                            (true, "SceneIntegrity: 0 errors".to_string())
+                        } else {
+                            (false, "SceneIntegrity failed with errors".to_string())
+                        }
+                    }
+                    None => (false, "SceneIntegrity sensor not yet run".to_string()),
+                },
+                ContractPredicate::VerifyScoreAtLeast { min_score } => match report {
+                    Some(rep) if rep.passed && rep.score >= *min_score => {
+                        (true, format!("Score {:.1} >= {:.1}", rep.score, min_score))
+                    }
+                    Some(rep) => (
+                        false,
+                        format!("Score {:.1} / passed={} (need >= {:.1})", rep.score, rep.passed, min_score),
+                    ),
+                    None => (false, "Verifier sensor not yet run".to_string()),
+                },
+                ContractPredicate::EntityExists { name } => {
+                    let exists = world.entity_ids().iter().any(|&eid| {
+                        world
+                            .hecs_entity(eid)
+                            .and_then(|e| world.ecs.get::<&Name>(e).ok().map(|n| n.0 == *name))
+                            .unwrap_or(false)
+                    });
+                    if exists {
+                        (true, format!("Entity '{name}' present"))
+                    } else {
+                        (false, format!("Entity '{name}' missing"))
+                    }
+                }
+                ContractPredicate::ScriptCheckPass => match script_ok {
+                    Some(true) => (true, "Luau script check passed".to_string()),
+                    Some(false) => (false, "Luau script check failed".to_string()),
+                    None => (false, "Script check not yet run".to_string()),
+                },
+                ContractPredicate::PlaytestZeroErrors => match playtest_ok {
+                    Some(true) => (true, "Headless playtest passed with 0 errors".to_string()),
+                    Some(false) => (false, "Headless playtest reported errors".to_string()),
+                    None => (false, "Headless playtest not yet run".to_string()),
+                },
+                ContractPredicate::RenderHealthPass => match render_healthy {
+                    Some(true) => (true, "RenderHealth passed (0 NaN/Inf)".to_string()),
+                    Some(false) => (false, "RenderHealth failed".to_string()),
+                    None => (false, "RenderHealth sensor not yet run".to_string()),
+                },
+            };
+            req.last_evaluated_msg = Some(msg);
+            if ok {
+                if req.status == RequirementStatus::Pending {
+                    req.status = RequirementStatus::Verified;
+                }
+                passed_count += 1;
+            } else if req.status == RequirementStatus::Verified {
+                req.status = RequirementStatus::Pending;
+            }
+        }
+        self.touch();
+        passed_count
     }
 
     pub fn add_requirement(
@@ -116,6 +246,8 @@ impl PipelineSession {
             target_entities,
             required_checks: Vec::new(),
             status: RequirementStatus::Pending,
+            predicate: None,
+            last_evaluated_msg: None,
         });
         self.touch();
     }

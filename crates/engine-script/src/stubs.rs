@@ -1,7 +1,201 @@
 //! Auto-generated Luau LSP type stubs (`splax.d.luau`) and `.luaurc` configuration
 //! for closed-source SplaX game projects (`splax script types` / `splax sdk dump-stubs`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+
+/// Diagnostic emitted by `validate_script_sdk_symbols` when a Luau script calls a nonexistent `ctx.*` API.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ScriptSymbolDiagnostic {
+    pub line: usize,
+    pub symbol: String,
+    pub message: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub did_you_mean: Vec<String>,
+}
+
+/// Parse `generate_luau_type_stubs()` into:
+/// - `ctx_fields`: top-level `ScriptContext` field -> type expression
+/// - `api_members`: exported `*Api` type name -> set of valid member names
+pub fn parse_sdk_symbol_table() -> (BTreeMap<String, String>, BTreeMap<String, BTreeSet<String>>) {
+    let stubs = generate_luau_type_stubs();
+    let mut ctx_fields: BTreeMap<String, String> = BTreeMap::new();
+    let mut api_members: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut api_inherits: Vec<(String, String)> = Vec::new();
+    let mut current_type: Option<String> = None;
+
+    for raw_line in stubs.lines() {
+        let line = raw_line.trim();
+        if let Some(rest) = line.strip_prefix("export type ") {
+            if let Some((lhs, rhs)) = rest.split_once('=') {
+                let tname = lhs.trim().to_string();
+                let rhs = rhs.trim();
+                if rhs.ends_with('{') {
+                    // Check intersection base like `EnhancedInputPlayerApi & {`
+                    if let Some((base, _)) = rhs.split_once('&') {
+                        let base_name = base.trim();
+                        if !base_name.is_empty() {
+                            api_inherits.push((tname.clone(), base_name.to_string()));
+                        }
+                    }
+                    api_members.entry(tname.clone()).or_default();
+                    current_type = Some(tname);
+                } else {
+                    current_type = None;
+                }
+            }
+            continue;
+        }
+        if line == "}" {
+            current_type = None;
+            continue;
+        }
+        if let Some(ref cur) = current_type {
+            if let Some((field, ty_rest)) = line.split_once(':') {
+                let field = field.trim().trim_end_matches('?');
+                if !field.is_empty()
+                    && field
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let ty_clean = ty_rest
+                        .split("--")
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .trim_end_matches(',')
+                        .trim()
+                        .to_string();
+                    if cur == "ScriptContext" {
+                        ctx_fields.insert(field.to_string(), ty_clean);
+                    } else {
+                        api_members
+                            .entry(cur.clone())
+                            .or_default()
+                            .insert(field.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    for (child, base) in api_inherits {
+        if let Some(base_set) = api_members.get(&base).cloned() {
+            api_members.entry(child).or_default().extend(base_set);
+        }
+    }
+
+    (ctx_fields, api_members)
+}
+
+/// Statically check a Luau script for nonexistent `ctx.<ns>` or `ctx.<ns>.<member>` SDK calls
+/// against the SSOT `splax.d.luau` definitions, returning actionable `did_you_mean` hints.
+pub fn validate_script_sdk_symbols(src: &str) -> Vec<ScriptSymbolDiagnostic> {
+    let (ctx_fields, api_members) = parse_sdk_symbol_table();
+    let top_keys: Vec<&str> = ctx_fields.keys().map(|s| s.as_str()).collect();
+    let mut diags = Vec::new();
+
+    for (idx, raw_line) in src.lines().enumerate() {
+        let line_no = idx + 1;
+        // Strip single-line comments `--` outside string literals
+        let code = strip_luau_comment_and_strings(raw_line);
+        let bytes = code.as_bytes();
+        let mut pos = 0usize;
+        while let Some(rel) = code[pos..].find("ctx.") {
+            let start = pos + rel;
+            // Ensure `ctx.` is not a suffix of another identifier like `my_ctx.`
+            let prev_is_ident = start > 0
+                && {
+                    let b = bytes[start - 1];
+                    b.is_ascii_alphanumeric() || b == b'_'
+                };
+            pos = start + 4;
+            if prev_is_ident {
+                continue;
+            }
+            let ns_start = pos;
+            while pos < bytes.len() && (bytes[pos].is_ascii_alphanumeric() || bytes[pos] == b'_') {
+                pos += 1;
+            }
+            let ns = &code[ns_start..pos];
+            if ns.is_empty() {
+                continue;
+            }
+            let Some(ns_type) = ctx_fields.get(ns) else {
+                let sugg = engine_ecs::validation::suggest_closest(ns, &top_keys, 4);
+                diags.push(ScriptSymbolDiagnostic {
+                    line: line_no,
+                    symbol: format!("ctx.{ns}"),
+                    message: format!("Unknown ScriptContext field 'ctx.{ns}'."),
+                    did_you_mean: sugg,
+                });
+                continue;
+            };
+            // Skip open user dictionaries (`params`, `game_state`, `autoloads`, etc.)
+            if matches!(ns, "params" | "game_state" | "autoloads") {
+                continue;
+            }
+            if pos < bytes.len() && bytes[pos] == b'.' {
+                let mem_start = pos + 1;
+                let mut mem_end = mem_start;
+                while mem_end < bytes.len()
+                    && (bytes[mem_end].is_ascii_alphanumeric() || bytes[mem_end] == b'_')
+                {
+                    mem_end += 1;
+                }
+                let member = &code[mem_start..mem_end];
+                pos = mem_end;
+                if member.is_empty() {
+                    continue;
+                }
+                if let Some(valid_set) = api_members.get(ns_type) {
+                    if !valid_set.contains(member) {
+                        let valid_vec: Vec<&str> = valid_set.iter().map(|s| s.as_str()).collect();
+                        let sugg = engine_ecs::validation::suggest_closest(member, &valid_vec, 4);
+                        diags.push(ScriptSymbolDiagnostic {
+                            line: line_no,
+                            symbol: format!("ctx.{ns}.{member}"),
+                            message: format!(
+                                "Unknown SDK method/field '{member}' on 'ctx.{ns}' ({ns_type})."
+                            ),
+                            did_you_mean: sugg,
+                        });
+                    }
+                }
+            }
+        }
+    }
+    diags
+}
+
+fn strip_luau_comment_and_strings(line: &str) -> String {
+    let mut out = String::with_capacity(line.len());
+    let mut chars = line.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    while let Some(c) = chars.next() {
+        if let Some(q) = in_quote {
+            out.push(' ');
+            if escaped {
+                escaped = false;
+            } else if c == '\\' {
+                escaped = true;
+            } else if c == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if c == '"' || c == '\'' {
+            in_quote = Some(c);
+            out.push(' ');
+            continue;
+        }
+        if c == '-' && chars.peek() == Some(&'-') {
+            break;
+        }
+        out.push(c);
+    }
+    out
+}
 
 /// Generate the canonical `splax.d.luau` type definition file covering every Luau SDK API
 /// and Godot-style entity/autoload lifecycle stub hook.
@@ -646,5 +840,60 @@ mod tests {
             parsed["aliases"]["combat"],
             serde_json::json!("scripts/combat")
         );
+    }
+
+    #[test]
+    fn validate_script_sdk_symbols_catches_typos_and_passes_valid_code() {
+        let good = r#"
+            local M = {}
+            function M.on_tick(ctx, dt)
+                local p = ctx.world.get_pos(ctx.owner)
+                if ctx.input.action_triggered("Jump") then
+                    ctx.audio.post_event("Play_Jump", ctx.owner)
+                    ctx.game_state.jumps = (ctx.game_state.jumps or 0) + 1
+                    local spd = ctx.params.move_speed or 5.0
+                    -- comment mentioning ctx.world.fake_ignored()
+                    ctx.log("ctx.world.in_string_ignored()")
+                end
+            end
+            return M
+        "#;
+        let good_diags = validate_script_sdk_symbols(good);
+        assert!(
+            good_diags.is_empty(),
+            "Valid Luau script should have zero SDK symbol diagnostics, got: {:?}",
+            good_diags
+        );
+
+        let bad = r#"
+            local M = {}
+            function M.on_tick(ctx, dt)
+                ctx.world.get_positon(ctx.owner)
+                ctx.audoi.post_event("Play_Hit", ctx.owner)
+            end
+            return M
+        "#;
+        let bad_diags = validate_script_sdk_symbols(bad);
+        assert_eq!(bad_diags.len(), 2, "Expected 2 SDK symbol errors: {:?}", bad_diags);
+        assert!(bad_diags[0].did_you_mean.contains(&"get_pos".to_string()));
+        assert!(bad_diags[1].did_you_mean.contains(&"audio".to_string()));
+    }
+
+    #[test]
+    fn sdk_bridge_registered_namespaces_exist_in_luau_stubs() {
+        let (ctx_fields, _) = parse_sdk_symbol_table();
+        let bridge_src = include_str!("sdk_bridge.rs");
+        // Verify every `ctx.set("<name>", ...)` namespace injected by sdk_bridge.rs is documented in splax.d.luau!
+        for line in bridge_src.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("ctx.set(\"") {
+                if let Some((ns, _)) = rest.split_once('"') {
+                    assert!(
+                        ctx_fields.contains_key(ns),
+                        "sdk_bridge.rs registers `ctx.{ns}` which is missing from ScriptContext in stubs.rs!"
+                    );
+                }
+            }
+        }
     }
 }

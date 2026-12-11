@@ -91,6 +91,41 @@ mod exit_code {
     pub const ASSERTION_FAILED: i32 = 5;
 }
 
+#[inline(never)]
+fn run_scene_validate_offline(
+    state: &mut EngineState,
+    project: Option<&Path>,
+) -> Result<serde_json::Value, CliErr> {
+    let vfs_ctx = engine_vfs::ProjectContext::discover(project).ok();
+    let cfg = engine_scene::verifier::VerificationConfig {
+        checks: engine_scene::verifier::VerifyCheckKind::INTEGRITY_ONLY.to_vec(),
+        ..Default::default()
+    };
+    let report = engine_scene::verifier::verify_scene_with_vfs(
+        &state.world,
+        &mut state.assets,
+        vfs_ctx.as_ref().map(|c| c.vfs.as_ref()),
+        &cfg,
+    );
+    let payload = serde_json::json!({
+        "valid": report.passed,
+        "scene": state.world.meta.name,
+        "entities": report.total_entities,
+        "splats": report.total_splats,
+        "report": report,
+    });
+    if !report.passed {
+        return Err(CliErr::assertion_with_data(
+            format!(
+                "Scene validation failed with {} error(s): {}",
+                report.error_count, report.summary
+            ),
+            payload,
+        ));
+    }
+    Ok(payload)
+}
+
 #[derive(Debug)]
 pub(crate) struct CliErr {
     code: i32,
@@ -324,10 +359,15 @@ enum Commands {
         #[command(subcommand)]
         action: agent_cmds::PipelineAction,
     },
-    /// Model-agnostic JSON-RPC 2.0 Stdio MCP server for external AI 3D modeling agents (`splax mcp serve`)
+    /// Model-agnostic JSON-RPC 2.0 Stdio MCP server for external AI agents (`splax mcp serve`)
     Mcp {
         #[command(subcommand)]
         action: agent_cmds::McpAction,
+    },
+    /// Sandboxed Luau Authoring PTC (Programmatic Tool Calling) single-transaction runner (`splax ptc run`)
+    Ptc {
+        #[command(subcommand)]
+        action: agent_cmds::PtcAction,
     },
     /// Voxel-backed structural destruction: inspect integrity, carve spheres, detonate blasts & reset damage
     Destruct {
@@ -1493,8 +1533,12 @@ enum GasAction {
 enum ScriptAction {
     /// Syntax-check a `.luau` script file (or all project `.luau` scripts when omitted)
     Check { path: Option<PathBuf> },
-    /// Run all `*_test.luau` unit tests in the project inside a sandboxed headless Luau VM
-    Test,
+    /// Run all `*_test.luau` unit tests or multi-frame headless playtest on `--scene` inside sandboxed Luau VM
+    Test {
+        /// Number of deterministic 60Hz ticks to simulate (default 1; e.g. 60 for 1s playtest)
+        #[arg(long, default_value_t = 1)]
+        frames: u32,
+    },
     /// Invoke a function on a loaded Luau module in a live instance (`--attach auto`)
     Run {
         module: String,
@@ -2879,12 +2923,24 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             cli.project.as_deref(),
         ),
         Commands::Mcp { .. } => unreachable!("handled before CLI envelope dispatch"),
+        Commands::Ptc { action } => agent_cmds::run_ptc_live(&rpc, action),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
         Commands::Scene { action } => match action {
             SceneAction::Inspect => query(EngineQuery::SceneInspect),
-            SceneAction::Validate => query(EngineQuery::SceneInspect),
+            SceneAction::Validate => {
+                let res = rpc
+                    .call("engine.scene_validate", serde_json::json!({ "_source": "cli" }))
+                    .map_err(CliErr::from_rpc)?;
+                if res.get("valid").and_then(|v| v.as_bool()) == Some(false) {
+                    return Err(CliErr::assertion_with_data(
+                        "Scene validation failed (SceneIntegrity / ResourceBudget errors)",
+                        res,
+                    ));
+                }
+                Ok(res)
+            }
             SceneAction::New { name, .. } => rpc
                 .call("engine.scene_new", serde_json::json!({ "name": name }))
                 .map_err(CliErr::from_rpc),
@@ -3440,7 +3496,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                         .map_err(CliErr::from_rpc)
                 }
             }
-            ScriptAction::Test | ScriptAction::Types => dispatch_offline(cli),
+            ScriptAction::Test { .. } | ScriptAction::Types => dispatch_offline(cli),
             ScriptAction::Run { module, func, args } => {
                 let parsed_args = parse_optional_json_payload(args.as_deref())?;
                 rpc.call(
@@ -4727,6 +4783,47 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         .with_preset_loader(std::sync::Arc::new(engine_samples::builtin_world_by_name));
 
     match &cli.command {
+        Commands::Nav { .. }
+        | Commands::Char { .. }
+        | Commands::Trigger { .. }
+        | Commands::Audio { .. }
+        | Commands::Init { .. }
+        | Commands::Doctor { .. }
+        | Commands::Pack { .. }
+        | Commands::Build { .. }
+        | Commands::Serve { .. }
+        | Commands::Templates { .. }
+        | Commands::Run { .. }
+        | Commands::Studio { .. }
+        | Commands::Ui { .. }
+        | Commands::Input { .. }
+        | Commands::Prefab { .. }
+        | Commands::Save { .. } => dispatch_offline_part3(cli, &mut bus),
+        Commands::Physics { .. }
+        | Commands::Gas { .. }
+        | Commands::Script { .. }
+        | Commands::Anim { .. }
+        | Commands::Terrain { .. }
+        | Commands::Pcg { .. }
+        | Commands::Chem { .. }
+        | Commands::Destruct { .. }
+        | Commands::Paint { .. }
+        | Commands::Sprite { .. } => dispatch_offline_part2(cli, &mut bus),
+        Commands::Render { action }
+            if !matches!(
+                action,
+                RenderAction::Diff { .. } | RenderAction::DebugSheet { .. }
+            ) =>
+        {
+            dispatch_offline_part2(cli, &mut bus)
+        }
+        _ => dispatch_offline_part1(cli, &mut bus),
+    }
+}
+
+#[inline(never)]
+fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json::Value, CliErr> {
+    match &cli.command {
         Commands::Instances {
             action: InstancesAction::List,
         } => Ok(serde_json::to_value(discover_instances()).unwrap()),
@@ -4783,6 +4880,14 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             cli.project.as_deref(),
         ),
         Commands::Mcp { .. } => unreachable!("handled before CLI envelope dispatch"),
+        Commands::Ptc { action } => agent_cmds::run_ptc_offline(
+            action,
+            cli.project.as_deref(),
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.in_place,
+            cli.out.as_deref(),
+        ),
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
         Commands::Cam { action } => {
             cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
@@ -6065,13 +6170,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .map_err(CliErr::internal)
                 }
                 SceneAction::Validate => {
-                    let splats = state.ensure_baked_world().splats.len();
-                    Ok(serde_json::json!({
-                        "valid": true,
-                        "scene": state.world.meta.name,
-                        "entities": state.world.entity_count(),
-                        "splats": splats,
-                    }))
+                    run_scene_validate_offline(&mut state, cli.project.as_deref())
                 }
                 SceneAction::New { out, name } => {
                     let target_path = out
@@ -6610,7 +6709,13 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 "history list/undo/redo/checkpoint/rollback operate on a live session via --attach auto",
             )),
         },
+        _ => unreachable!("routed in dispatch_offline"),
+    }
+}
 
+#[inline(never)]
+fn dispatch_offline_part2(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json::Value, CliErr> {
+    match &cli.command {
         Commands::Render { action } => {
             let mut state = load_offline_state_with_project(
                 cli.project.as_deref(),
@@ -7536,8 +7641,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         .map_err(CliErr::validation)
                 }
             }
-            ScriptAction::Test => sdk_cmds::run_script_test_offline(cli.project.as_deref())
-                .map_err(CliErr::validation),
+            ScriptAction::Test { frames } => sdk_cmds::run_script_test_offline(
+                cli.project.as_deref(),
+                cli.scene.as_deref(),
+                *frames,
+            )
+            .map_err(CliErr::validation),
             ScriptAction::Types => sdk_cmds::run_script_types(cli.project.as_deref())
                 .map_err(CliErr::internal),
             ScriptAction::Run { .. }
@@ -8932,6 +9041,13 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 }))
             }
         },
+        _ => unreachable!("routed in dispatch_offline"),
+    }
+}
+
+#[inline(never)]
+fn dispatch_offline_part3(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json::Value, CliErr> {
+    match &cli.command {
         Commands::Nav { action } => match action {
             NavAction::Bake { entity, .. } => {
                 let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
@@ -9917,6 +10033,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .map_err(CliErr::validation)
             }
         },
+        _ => unreachable!("handled in dispatch_offline"),
     }
 }
 
@@ -13206,7 +13323,7 @@ return T
         // 3. Validate external project with `splax doctor` & `splax script test`
         let doc = project_cmds::run_doctor(Some(&ext_dir)).expect("doctor external game");
         assert_eq!(doc["healthy"], true, "doctor: {doc}");
-        let test_res = sdk_cmds::run_script_test_offline(Some(&ext_dir)).expect("script test");
+        let test_res = sdk_cmds::run_script_test_offline(Some(&ext_dir), None, 1).expect("script test");
         assert_eq!(test_res["failed_count"], 0);
         assert!(test_res["passed_count"].as_u64().unwrap_or(0) >= 1);
 

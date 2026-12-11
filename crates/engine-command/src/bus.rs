@@ -547,6 +547,16 @@ impl CommandBus {
         &self.log_entries
     }
 
+    pub fn has_checkpoint(&self, name: &str) -> bool {
+        self.checkpoints.contains_key(name)
+    }
+
+    pub fn checkpoint_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.checkpoints.keys().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// Execute a single command with optional `coalesce_key` (merges rapid egui slider drags into 1 undo entry).
     pub fn execute(
         &mut self,
@@ -555,8 +565,25 @@ impl CommandBus {
         cmd: EngineCommand,
         coalesce_key: Option<&str>,
     ) -> Result<(CommandReceipt, DirtyFlags), String> {
+        let policy = if source == CommandSource::Ui {
+            crate::tool_registry::ExecutionPolicy::lenient_ui()
+        } else {
+            crate::tool_registry::ExecutionPolicy::default()
+        };
+        self.execute_with_policy(state, source, cmd, coalesce_key, &policy)
+    }
+
+    /// Execute a single typed command under an explicit `ExecutionPolicy` (CapabilityScope, human locks, Strict validation, dry_run).
+    pub fn execute_with_policy(
+        &mut self,
+        state: &mut EngineState,
+        source: CommandSource,
+        cmd: EngineCommand,
+        coalesce_key: Option<&str>,
+        policy: &crate::tool_registry::ExecutionPolicy,
+    ) -> Result<(CommandReceipt, DirtyFlags), String> {
         let label = command_label(&cmd);
-        self.execute_batch_internal(state, source, label, vec![cmd], coalesce_key)
+        self.execute_batch_internal(state, source, label, vec![cmd], coalesce_key, policy)
     }
 
     /// Execute multiple commands as ONE atomic undoable transaction (ideal for multi-step Agent edits).
@@ -567,7 +594,96 @@ impl CommandBus {
         label: impl Into<String>,
         cmds: Vec<EngineCommand>,
     ) -> Result<(CommandReceipt, DirtyFlags), String> {
-        self.execute_batch_internal(state, source, label.into(), cmds, None)
+        let policy = if source == CommandSource::Ui {
+            crate::tool_registry::ExecutionPolicy::lenient_ui()
+        } else {
+            crate::tool_registry::ExecutionPolicy::default()
+        };
+        self.execute_batch_with_policy(state, source, label, cmds, &policy)
+    }
+
+    /// Execute multiple commands atomically under an explicit `ExecutionPolicy` (supports `dry_run`, locks & capability fence).
+    pub fn execute_batch_with_policy(
+        &mut self,
+        state: &mut EngineState,
+        source: CommandSource,
+        label: impl Into<String>,
+        cmds: Vec<EngineCommand>,
+        policy: &crate::tool_registry::ExecutionPolicy,
+    ) -> Result<(CommandReceipt, DirtyFlags), String> {
+        self.execute_batch_internal(state, source, label.into(), cmds, None, policy)
+    }
+
+    /// Run an arbitrary multi-step authoring closure (e.g. Sandboxed Luau PTC) inside ONE atomic
+    /// undoable snapshot transaction. On error OR `dry_run == true`, restores exact pre-state.
+    pub fn run_atomic_transaction<T, F>(
+        &mut self,
+        state: &mut EngineState,
+        source: CommandSource,
+        label: impl Into<String>,
+        dry_run: bool,
+        f: F,
+    ) -> Result<(T, DirtyFlags), String>
+    where
+        F: FnOnce(&mut EngineState) -> Result<(T, DirtySet), String>,
+    {
+        let label = label.into();
+        let before = state.capture_undo_snapshot();
+        let hooks_len = state.pending_runtime_hooks.len();
+        let dirty_before = state.dirty.clone();
+        let stale_before = state.baked_world_stale;
+        let bmin_before = state.bounds_min;
+        let bmax_before = state.bounds_max;
+        let splat_hint_before = state.splat_count_hint;
+
+        match f(state) {
+            Err(err) => {
+                state.pending_runtime_hooks.truncate(hooks_len);
+                let _ = state.restore_undo_snapshot(&before);
+                state.dirty = dirty_before;
+                state.baked_world_stale = stale_before;
+                state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
+                Err(err)
+            }
+            Ok((value, tx_dirty)) => {
+                if dry_run {
+                    state.pending_runtime_hooks.truncate(hooks_len);
+                    let _ = state.restore_undo_snapshot(&before);
+                    state.dirty = dirty_before;
+                    state.baked_world_stale = stale_before;
+                    state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
+                    return Ok((value, DirtyFlags::NONE));
+                }
+                let scene_changed = tx_dirty.needs_asset_sync() || tx_dirty.needs_instance_sync();
+                if scene_changed {
+                    state.baked_world_stale = true;
+                    for &eid in state.world.entity_ids() {
+                        if let Some(e) = state.world.hecs_entity(eid) {
+                            if let Ok(mut ng) = state.world.ecs.get::<&mut NavGridComp>(e) {
+                                ng.reset_runtime();
+                            }
+                        }
+                    }
+                }
+                state.dirty.merge(&tx_dirty);
+                let total_dirty = tx_dirty.flags;
+                let id = self.alloc_id();
+                if !total_dirty.is_empty() || scene_changed {
+                    let after = state.capture_undo_snapshot();
+                    self.push_undo(UndoRecord {
+                        id,
+                        source,
+                        label,
+                        coalesce_key: None,
+                        before,
+                        after,
+                    });
+                } else {
+                    self.push_log(id, source, label, false);
+                }
+                Ok((value, total_dirty))
+            }
+        }
     }
 
     fn execute_batch_internal(
@@ -577,9 +693,47 @@ impl CommandBus {
         label: String,
         cmds: Vec<EngineCommand>,
         coalesce_key: Option<&str>,
+        policy: &crate::tool_registry::ExecutionPolicy,
     ) -> Result<(CommandReceipt, DirtyFlags), String> {
+        // Pre-flight CapabilityScope & Human Entity Lock enforcement (single enforcement point!)
+        for (idx, cmd) in cmds.iter().enumerate() {
+            let mode = cmd.access_mode();
+            if !policy.scope.allows(mode) {
+                let diag = engine_ecs::validation::AgentDiagnostic::new(
+                    "SCOPE_DENIED",
+                    format!("commands[{idx}]"),
+                    format!(
+                        "Command '{}' requires access mode {:?}, which is denied by active CapabilityScope {:?}.",
+                        command_label(cmd),
+                        mode,
+                        policy.scope
+                    ),
+                    Vec::new(),
+                    "Switch Studio Agent Harness scope or execute read-only inspection tools instead.",
+                );
+                return Err(diag.to_tagged_string());
+            }
+            if !policy.allow_locked_override && !policy.locked_entities.is_empty() {
+                for eid in cmd.mutated_entity_ids() {
+                    if policy.locked_entities.contains(&eid) {
+                        let diag = engine_ecs::validation::AgentDiagnostic::new(
+                            "ENTITY_LOCKED",
+                            format!("commands[{idx}].entity.{eid}"),
+                            format!(
+                                "Entity #{eid} is human-locked in the active Harness session. Refusing '{}'.",
+                                command_label(cmd)
+                            ),
+                            Vec::new(),
+                            "Respect human locks or ask the human director to unlock the entity in Studio -> Agent Harness.",
+                        );
+                        return Err(diag.to_tagged_string());
+                    }
+                }
+            }
+        }
+
         // Handle history meta-commands directly when invoked standalone
-        if cmds.len() == 1 {
+        if cmds.len() == 1 && !policy.dry_run {
             match &cmds[0] {
                 EngineCommand::Undo { steps } => {
                     return self.perform_undo(state, source, (*steps).max(1));
@@ -649,8 +803,9 @@ impl CommandBus {
         let mut last_entity: Option<EntityId> = None;
         let mut mutates_state = false;
 
+        let cmd_count = cmds.len();
         for cmd in cmds {
-            match apply_single_command(state, cmd, self.preset_loader.as_deref()) {
+            match apply_single_command(state, cmd, self.preset_loader.as_deref(), policy.validation) {
                 Ok((dirty, ent, undoable)) => {
                     batch_dirty.flags |= dirty;
                     if dirty.contains(DirtyFlags::REBAKE_SDF) {
@@ -680,6 +835,27 @@ impl CommandBus {
                     return Err(err);
                 }
             }
+        }
+
+        if policy.dry_run {
+            let preview_dirty = batch_dirty.flags;
+            state.pending_runtime_hooks.truncate(hooks_len);
+            let _ = state.restore_undo_snapshot(&before);
+            state.dirty = dirty_before;
+            state.baked_world_stale = stale_before;
+            state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
+            let id = self.alloc_id();
+            return Ok((
+                CommandReceipt {
+                    command_id: id,
+                    source,
+                    label: format!("DryRun: {label}"),
+                    dirty_bits: preview_dirty.bits(),
+                    affected_entity: last_entity,
+                    message: format!("DRY-RUN OK: {label} ({cmd_count} command(s) validated; zero side effects)"),
+                },
+                DirtyFlags::NONE,
+            ));
         }
 
         let scene_changed = batch_dirty.needs_asset_sync() || batch_dirty.needs_instance_sync();
@@ -1424,6 +1600,7 @@ fn apply_single_command(
     state: &mut EngineState,
     cmd: EngineCommand,
     preset_loader: Option<&(dyn Fn(&str) -> Option<GameWorld> + Send + Sync)>,
+    validation: engine_ecs::validation::ValidationMode,
 ) -> Result<(DirtyFlags, Option<EntityId>, bool), String> {
     match cmd {
         EngineCommand::LoadPreset { name } => {
@@ -1471,7 +1648,10 @@ fn apply_single_command(
             Ok((dirty, None, true))
         }
         EngineCommand::SpawnEntity { blueprint } => {
-            let id = state.world.spawn_blueprint(blueprint);
+            let id = state
+                .world
+                .try_spawn_blueprint(blueprint, validation)
+                .map_err(|d| d.to_tagged_string())?;
             let is_pure_non_geom = is_pure_light_or_camera_leaf(&state.world, id);
             let dirty = if is_pure_non_geom {
                 DirtyFlags::TRANSFORMS
@@ -1515,7 +1695,18 @@ fn apply_single_command(
                     .ok()
                     .map(|m| (*m).clone())
             });
-            let patch_material = patch.get_patch::<PixelMaterialComp>("material");
+            let patch_material = if patch.merge_components {
+                match (patch.components.get("material"), &prev_mat) {
+                    (Some(Some(val)), Some(old_m)) => {
+                        let mut merged = serde_json::to_value(old_m).unwrap_or_default();
+                        engine_ecs::validation::apply_merge_patch(&mut merged, val);
+                        Some(serde_json::from_value::<PixelMaterialComp>(merged).ok())
+                    }
+                    _ => patch.get_patch::<PixelMaterialComp>("material"),
+                }
+            } else {
+                patch.get_patch::<PixelMaterialComp>("material")
+            };
             let external_painted_meta_changed = is_external
                 && has_active_paint
                 && match (&patch_material, &prev_mat) {
@@ -1641,7 +1832,10 @@ fn apply_single_command(
                 && !any_light_or_cam_changed
                 && !spatial_rig_or_socket_changed
                 && (any_non_spatial_comp || skeleton_only_non_spatial);
-            state.world.patch_entity(id, patch)?;
+            state
+                .world
+                .try_patch_entity_with_mode(id, patch, validation)
+                .map_err(|d| d.to_tagged_string())?;
             let is_csg_child = state.world.has_csg_group_parent(id);
             let dirty = if non_spatial_gameplay_only_patch {
                 // Pure GAS / Script / AnimPlayer authoring edit: ZERO rebake, ZERO GPU upload, ZERO MPM reset!

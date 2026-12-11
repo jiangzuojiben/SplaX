@@ -29,6 +29,12 @@ pub trait ReflectComponent: Send + Sync + 'static {
         e: hecs::Entity,
         value: serde_json::Value,
     ) -> Result<(), String>;
+    /// Dry-validate that a JSON payload deserializes cleanly into this component without mutating ECS.
+    fn validate_value(&self, value: &serde_json::Value) -> Result<(), String> {
+        let mut tmp = hecs::World::new();
+        let e = tmp.spawn(());
+        self.insert_from_value(&mut tmp, e, value.clone())
+    }
     fn insert_default(&self, ecs: &mut hecs::World, e: hecs::Entity);
     fn remove(&self, ecs: &mut hecs::World, e: hecs::Entity);
     fn clone_component_into(
@@ -147,6 +153,12 @@ where
             san(&mut comp);
         }
         let _ = ecs.insert_one(e, comp);
+        Ok(())
+    }
+
+    fn validate_value(&self, value: &serde_json::Value) -> Result<(), String> {
+        let _: T = serde_json::from_value(value.clone())
+            .map_err(|err| format!("Invalid component '{}': {err}", self.meta.type_id))?;
         Ok(())
     }
 
@@ -280,6 +292,39 @@ impl ComponentRegistry {
 
     pub fn schema_for(&self, type_id: &str) -> Option<schemars::schema::RootSchema> {
         self.entries.get(type_id).map(|c| c.json_schema())
+    }
+
+    /// Return a minimal valid JSON example for a registered component (derived from its `Default`).
+    pub fn minimal_example(&self, type_id: &str) -> Option<serde_json::Value> {
+        self.default_for(type_id)
+    }
+
+    /// Validate a component JSON payload under the chosen `ValidationMode` without mutating any world.
+    pub fn validate_component_value(
+        &self,
+        type_id: &str,
+        value: &serde_json::Value,
+        base_path: &str,
+        mode: crate::validation::ValidationMode,
+    ) -> Result<(), crate::validation::AgentDiagnostic> {
+        let Some(refl) = self.entries.get(type_id) else {
+            return Err(crate::validation::AgentDiagnostic::unknown_component(
+                base_path,
+                type_id,
+                self.type_ids(),
+            ));
+        };
+        if mode == crate::validation::ValidationMode::Strict {
+            let root_schema = refl.json_schema();
+            crate::validation::validate_json_unknown_fields(
+                &root_schema,
+                value,
+                base_path,
+                Some(type_id),
+            )?;
+        }
+        refl.validate_value(value)
+            .map_err(|err| crate::validation::AgentDiagnostic::invalid_component(base_path, type_id, err))
     }
 }
 

@@ -1,6 +1,7 @@
 pub mod audio;
 pub mod cinematics_bridge;
 pub(crate) mod gameplay;
+pub mod harness_bridge;
 pub mod host;
 pub mod ipc;
 pub mod living_fx_bridge;
