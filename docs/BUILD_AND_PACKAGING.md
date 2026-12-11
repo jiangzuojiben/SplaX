@@ -63,10 +63,10 @@ python -m http.server 8080 --directory dist/web
 ```
 
 ### WebGPU & Splat-First Production Checklist
-- **Shader & RenderGraph Contracts**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor --strict` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, 16-byte uniform alignment, `ParamBuf <= 16 KB` (`4 KB` warning), and mandatory upstream 3D texture bindings on post hooks (`ReplaceStylize` removed; native `StylizedHdrToPixel`, `PainterlyImpasto`, and `GlyphAscii` built into the engine).
+- **Shader & RenderGraph Contracts**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor --strict` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, 16-byte uniform alignment, `ParamBuf <= 16 KB` (`4 KB` warning), and mandatory upstream 3D texture bindings on post hooks (`ReplaceStylize` removed; native `StylizedHdrToPixel`, `PainterlyImpasto`, `GlyphAscii`, and `None` built into the engine).
 - **Offline Splat Baking**: Convert heavy `ProceduralSdfComp`/`CsgGroupComp` scenes (`splax scene bake-splats --scene ... --out-dir ... --format spz --group-by tag`) or Luau `on_ready` generators (`splax asset bake-script --script ... --out ...spz`) into pre-baked compressed `.spz`/`.splat` assets prior to `splax pack` / `splax build`.
 - **Prefabs & Scene Validation**: `splax doctor --strict` validates `PrefabRefComp` URIs, flags custom-pass scenes lacking 3DGS/surface geometry, and flags scenes with `>500` unbaked SDF entities.
-- **VFS-First External Assets**: `splaxpak` shipping archives bundle external `.glb`/`.ply`/`.vox`/`.cvol`, shaders, and frames via `AssetByteSource`, loading without raw disk files.
+- **VFS-First External Assets**: `splaxpak` shipping archives bundle external `.glb`/`.ply`/`.vox` (including `VoxelRecipe::AssetRef` destructibles)/`.cvol`, shaders, and frames via `AssetByteSource`, loading without raw disk files.
 - **Fonts**: Bundled `SmileySans-Oblique.woff2` lives under `templates/web_shell/fonts/` for zero external CDN dependency.
 - **Audio, Video & Input**: Browser WebAudio unlocks on first user gesture; `VideoSourceComp::WebVideoElement` syncs `<video>` elements via `copyExternalImageToTexture`; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.
 - **Luau Sidecar**: Build `luau_vm.wasm` via `cargo run -p xtask -- build-luau-wasm` and place next to `luau_bridge.js` for full browser Luau `LuauWebRuntime` execution.

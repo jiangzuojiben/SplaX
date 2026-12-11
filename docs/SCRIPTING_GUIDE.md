@@ -53,7 +53,7 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.gas` | `apply_effect`, `activate_ability`, `cancel_abilities_with_tags`, `get_attribute`, `has_tag`, `send_event`, `cue` |
 | `ctx.physics` | MLS-MPM radial/directional impulses (`apply_impulse`, `apply_fluid_impulse`) |
 | `ctx.anim` | `set_float`, `set_bool`, `set_trigger`, `play_montage`, `set_ik_target` |
-| `ctx.terrain` / `ctx.chem` / `ctx.destruct` | Terrain height sampling, craters, trails; 5-element chemistry injection (`fire`, `water`, `oil`, `frost`, `electricity`); voxel integrity queries & demolition blasts |
+| `ctx.terrain` / `ctx.chem` / `ctx.destruct` | Terrain height sampling, craters, trails; 5-element chemistry injection (`fire`, `water`, `oil`, `frost`, `electricity`); demolition blasts, `probe_material` & `probe_material_info` (255-slot `DestructMaterialInfo` palette/physics query) |
 | `ctx.vfx` / `ctx.wind` / `ctx.paint` | Spawn/stop VFX recipes, toggle ribbon trails, emit material contact events; wind global velocity/guiding/impulses; runtime splat decal stamping |
 | `ctx.camera` / `ctx.sequence` | Virtual camera priority/blend/shake/trauma/dolly; Level Sequencer `play`, `pause`, `stop`, `seek` |
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |

@@ -9,9 +9,9 @@
 - **默认管线模式**：`PainterlyImpasto`（Oil Painting 预设）
 - **设计参考**：灵感来自 Maxime Heckel 的程序化厚涂油画着色器（`painting9`），结合 3D Gaussian Splatting 原生三维笔触架构实现。
 - **测试目标**：
-  - 验证 3DGS 原生厚涂笔触（结构张量切向对齐、深度与边缘细节自适应笔触缩放、抛物线弯曲、笔毛沟槽、边缘颜料堆积棱、画布锁定冷压纸纹）。
-  - 验证 3×3 Sobel 高度场法线与 Blinn-Phong 立体厚涂高光光照在旋转镜头与动态光影下的 3D 空间一致性（无贴屏滑动、无多帧重绘延迟）。
-  - 验证 **Oil Painting**、**Thick Impasto**、**Watercolor** 与 **Pixel Art** 四套 1-Click 预设切换，以及可选 **Handmade Ink Outlines（手绘抖动墨线）** 与 **Deckled Gallery Frame（画廊白边毛边画框）**。
+  - 验证 **Painterly 3.0** 3DGS 原生笔触管线：可分离 ETF 结构张量滤波、3 层粗到细可见表面 3D 锚定笔触播种（Early-Z 深度遮挡保护 + 有界轮廓外溢 `edge_overhang_px`）、抛物线弯曲、笔毛沟槽、边缘颜料堆积棱与画布锁定冷压纸纹。
+  - 验证 3×3 Sobel 高度场法线与 Blinn-Phong 立体厚涂高光光照在旋转镜头与动态光影下的 3D 空间一致性（无贴屏滑动、无被遮挡背面穿帮）。
+  - 验证 **Oil Painting (Sculpted)**、**Thick Impasto (Heavy-Body)**、**Watercolor (Cold-Press Wash)** 三种媒介分化（水彩干边聚集 `watercolor_edge_darkening`、冷压纸谷颗粒沉淀 `watercolor_granulation`、高光纸面留白 `watercolor_paper_reserve`）及 **Pixel Art** / **None (Raw HDR PBR)** 预设切换，以及可选 **Handmade Ink Outlines（手绘抖动墨线）** 与 **Deckled Gallery Frame（画廊白边毛边画框）**。
 
 ## 2. 核心实体清单
 
@@ -27,9 +27,10 @@
 
 ## 3. Studio 交互与手工测试步骤
 
-1. 在 `Style & Palette` 面板依次点击 **Oil Painting**、**Thick Impasto**、**Watercolor**、**Pixel Art**，对比厚涂棱边高光、纸纹通透度与像素量化效果。
-2. 展开 **Painterly Impasto (3DGS Brushstrokes)** 折叠面板：
-   - 调节 `Impasto Relief`、`Ridge Specular`、`Edge Paint Load`、`Bristle Density` 观察立体颜料肌理；
+1. 在 `Style` 面板依次切换 **Oil Painting**、**Thick Impasto**、**Watercolor**、**Pixel Art** 与 **None (Raw HDR PBR)**，对比油画塑形、厚涂棱边高光、水彩晕染留白与像素量化效果。
+2. 展开 **Painterly 3.0 (3DGS Brushstrokes)** 相关参数组：
+   - 切换 `Medium`（`Oil` / `Impasto` / `Watercolor`）并调节 `Edge Overhang`、`Impasto Relief`、`Ridge Specular`、`Edge Paint Load`、`Bristle Density`；
+   - 在 `Watercolor` 媒介下调节 `Edge Darkening`、`Granulation` 与 `Paper Reserve` 观察水彩物理表现；
    - 勾选 **Handmade Ink Outlines** 与 **Deckled Gallery Frame** 体验钢笔淡彩与画廊装裱毛边效果。
 3. 拖拽视口 360° 旋转镜头，确认 3D 笔触牢牢锁定在三维表面且帧率流畅稳定。
 
@@ -39,4 +40,5 @@
 - **自动化测试命令**：
   ```powershell
   cargo test -p engine-runtime painterly_impasto_showcase_renders_all_presets
+  cargo test -p engine-render painterly3_ -- --test-threads=1
   ```

@@ -27,6 +27,10 @@ splax --preset floating_island render debug-sheet --sheet-preset gi --out sheet_
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
+# Asset Conversion, Dirty-Mesh Repair & MagicaVoxel Destructible Import (v0.6.1)
+splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-normals
+splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible --link-vox
+
 # Live Attach Commands (Studio / Player)
 splax --json --attach auto render stats
 splax --json --attach auto debug cvar set r.debug_view indirect_lighting
@@ -48,7 +52,7 @@ All 42 `DebugView` modes are accessible via:
 | :--- | :--- | :--- |
 | **Composite & Output** | `Final(0)`, `RawSplats(1)`, `PreTonemapHdr(38)`, `Bloom(39)` | Full chain / Bloom-only chain |
 | **Direct Lighting** | `DirectLighting(18)`, `DirectDiffuse(19)`, `DirectSpecular(20)`, `Shadows(7)`, `ShadowCascades(21)`, `LightComplexity(22)` | Culls Hi-Z, Hybrid AO, GI/SSR |
-| **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)`, `Ssgi(26)`, `Ssr(27)`, `Ao(8)`, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
+| **Indirect & GI** | `IndirectLighting(23)`, `IndirectGi(9)`, `Reflections(10)`, `SkyIbl(24)`, `SurfelVct(25)`, `WorldRc(42)` *(aliases `ssrc`/`ssgi`)*, `Ssr(27)`, `Ao(8)`, `BentNormals(28)` | `Ao`/`BentNormals` cull Froxel, Direct PBR, GI/SSR |
 | **Lookdev** | `Clay(17)`, `LightingOnly(29)`, `DetailLighting(30)` | Neutral lighting & normal-detail verification |
 | **G-Buffer & Material** | `BaseColor(31)`, `Normals(2)`, `Roughness(32)`, `Metallic(33)`, `MaterialAo(34)`, `Emissive(35)`, `ShadingModel(36)`, `PbrValidator(37)`, `Depth(3)`, `KindId(4)` | **Auto-culls all 5 lighting/AO/GI passes** (except `Emissive`) |
 | **Diagnostics & Volume** | `FalseColorExposure(40)`, `NanInfDetector(41)`, `MpmVelocity(5)`, `MpmStress(6)`, `VolumeSegments(11)`..`VolSplatOverdraw(16)` | 6-stop EV meter (`ev_bias`), NaN/Inf magenta alert, MPM & volumetric overlays |
@@ -57,8 +61,9 @@ All 42 `DebugView` modes are accessible via:
 
 ## 3. Studio `Render Debugger` Features
 
-- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Surfel VCT`, `SSGI`, `SSR`, `Hybrid AO`, `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
-- **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`).
+- **10 Real-Time Lighting Show Flags**: Independently toggle `Direct Sun`, `Local Lights`, `Sky IBL`, `Surfel VCT`, `World RC`, `SSR`, `Hybrid AO`, `Emissive`, `Bloom`, and `Volumetrics` — plus 1-click **`All On`**, **`Direct Only`**, and **`Indirect Only`** isolation presets.
+- **Material & Exposure Overrides**: Neutral 18% mid-grey albedo override, forced roughness (`0.04..1.0`), forced metallic (`0.0..1.0`), and False Color EV Bias (`-4..+4 EV`, gated to `FalseColorExposure` mode).
+- **Mode-Gated Studio Panels & Viewport `Cam ▾` Menu** *(v0.6.1)*: `Style`, `Environment`, `Post-Process` (4-band grading tabs + AA/Upscaling), and `World Settings` (Normal Filter & Ambient Animation) dynamically gate controls to the active `StylizationPipelineMode` (`StylizedHdrToPixel` / `PainterlyImpasto` / `GlyphAscii` / `None`), paired with a quick Viewport `Cam ▾` camera/preset menu.
 - **Single-Frame GPU Compare Modes**:
   - **Split-Screen A/B**: Left half renders pixel-exact `Final Lit`, right half renders any selected `DebugView`, with an interactive draggable vertical divider handle directly in the Studio Viewport.
   - **2×2 Quad Overview**: Zero double-rasterization 4-quadrant live viewport with 3 presets (`Lighting`, `Material`, `GI Breakdown`) and corner badges.
@@ -98,7 +103,7 @@ splax pipeline lock-entity 2
 splax pipeline pin-add --entity 2 --note "Check keystone bevel alignment"
 splax pipeline memory-search --query "floating support"
 
-# 5. Model-agnostic Stdio MCP Server (14 tools + 2 resources; live Studio or offline headless)
+# 5. Model-agnostic Stdio MCP Server (14 tools + 2 resources; live Studio or offline headless with auto project-root VFS discovery)
 splax --attach auto mcp serve
 splax --scene my_scene.ron mcp serve
 ```
