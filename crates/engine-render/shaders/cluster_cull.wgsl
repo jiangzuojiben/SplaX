@@ -162,10 +162,13 @@ fn test_hiz_visible(ndc_min: vec2<f32>, ndc_max: vec2<f32>, min_depth: f32) -> b
     let hiz_h = cfg.hiz_dims.y;
     let max_mip = cfg.hiz_dims.z;
 
-    let u0 = clamp(ndc_min.x * 0.5 + 0.5, 0.0, 1.0);
-    let u1 = clamp(ndc_max.x * 0.5 + 0.5, 0.0, 1.0);
-    let v0 = clamp(0.5 - ndc_max.y * 0.5, 0.0, 1.0);
-    let v1 = clamp(0.5 - ndc_min.y * 0.5, 0.0, 1.0);
+    // Pad footprint by ±0.75 Hi-Z texel so sub-pixel temporal jitter never causes boundary oscillation.
+    let pad_u = 0.75 / max(f32(hiz_w), 1.0);
+    let pad_v = 0.75 / max(f32(hiz_h), 1.0);
+    let u0 = clamp(ndc_min.x * 0.5 + 0.5 - pad_u, 0.0, 1.0);
+    let u1 = clamp(ndc_max.x * 0.5 + 0.5 + pad_u, 0.0, 1.0);
+    let v0 = clamp(0.5 - ndc_max.y * 0.5 - pad_v, 0.0, 1.0);
+    let v1 = clamp(0.5 - ndc_min.y * 0.5 + pad_v, 0.0, 1.0);
 
     let px_w = max((u1 - u0) * f32(hiz_w), 1.0);
     let px_h = max((v1 - v0) * f32(hiz_h), 1.0);

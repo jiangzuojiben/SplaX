@@ -962,7 +962,7 @@ impl EngineHost {
         let dt = 1.0 / fps;
         let width = opts.width.clamp(64, 3840);
         let height = opts.height.clamp(64, 2160);
-        let pscale = self.state.settings.pixel_scale.max(1);
+        let pscale = self.state.settings.effective_pixel_scale();
         self.renderer
             .ensure_virtual_size(device, width, height, pscale);
 

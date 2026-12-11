@@ -7,6 +7,7 @@ struct UpscalerUniform {
     jitter_uv: vec4<f32>, // unused here
     flags: vec4<u32>,     // flags
     sky_reproj: mat4x4<f32>,
+    cam_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> up_u: UpscalerUniform;
@@ -73,7 +74,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let hit_min = min_l / max(4.0 * max_l, 1e-4);
     let hit_max = (1.0 - max_l) / max(4.0 - 4.0 * min_l, 1e-4);
     let lobe = clamp(min(hit_min, hit_max), 0.0, 0.1875);
-    let w = -lobe * sharpness;
+
+    // AMD FidelityFX RCAS noise attenuation: damp sharpening on isolated 1px noise/shimmer spikes.
+    let nb_avg_l = 0.25 * (b_l + d_l + f_l + h_l);
+    let range_l = max(max_l - min_l, 1e-4);
+    let nz = clamp(abs(nb_avg_l - e_l) / range_l, 0.0, 1.0);
+    let noise_atten = clamp(1.0 - 0.55 * nz, 0.35, 1.0);
+    // Keep TAA sharpening gentle so residual sub-pixel variance is never amplified into shimmer.
+    let mode_scale = select(1.0, 0.65, up_u.flags.y == 1u);
+    let w = -lobe * sharpness * noise_atten * mode_scale;
 
     let min_c = min(min(b, d), min(f, min(h, e)));
     let max_c = max(max(b, d), max(f, max(h, e)));

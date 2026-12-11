@@ -1,7 +1,11 @@
-// FSR 2-Style Temporal Accumulation + Upscaling Pass -> full-res Rgba16Float.
-// Combines jitter-compensated 3x3 render-res Lanczos2 reconstruction with
-// compressed-space Catmull-Rom reprojection, closest-depth velocity dilation,
-// analytical sky velocity, ray-to-AABB YCoCg variance clipping, and reactive attenuation.
+// FSR 2-Style Temporal Accumulation + Super-Resolution Pass -> MRT:
+//   @location(0) Rgba16Float : Full-res upscaled HDR color
+//   @location(1) Rg16Float   : Persistent temporal state (.x = accum_count [0..32], .y = luma_lock [0..1])
+// Key anti-flicker guarantees:
+//   1. Unjittered anchor 3x3 AABB (never jumps by integer render pixels when Halton jitter crosses 0.5)
+//   2. Sub-pixel distance-weighted sample injection (far render samples do not overwrite converged history)
+//   3. Karis luminance-weighted variance clipping + anti-overshoot 5-tap Catmull-Rom history
+//   4. Luma Instability Lock + motion/disocclusion-only reactive attenuation (zero static edge flicker)
 
 struct UpscalerUniform {
     dims: vec4<f32>,       // xy = render_w, render_h; zw = target_w, target_h
@@ -9,6 +13,7 @@ struct UpscalerUniform {
     jitter_uv: vec4<f32>,  // xy = cur_jitter_uv, zw = prev_jitter_uv
     flags: vec4<u32>,      // x = history_valid, y = upscaler_mode, z = rcas_enabled, w = frame_index
     sky_reproj: mat4x4<f32>,
+    cam_params: vec4<f32>, // x = near, y = far, z = is_ortho, w = static_cam (0|1)
 };
 
 @group(0) @binding(0) var<uniform> up_u: UpscalerUniform;
@@ -17,10 +22,16 @@ struct UpscalerUniform {
 @group(0) @binding(3) var gbuf_velocity: texture_2d<f32>;
 @group(0) @binding(4) var gbuf_depth: texture_2d<f32>;
 @group(0) @binding(5) var linear_sampler: sampler;
+@group(0) @binding(6) var history_state: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
     @location(0) uv: vec2<f32>,
+};
+
+struct FsOut {
+    @location(0) color: vec4<f32>,
+    @location(1) state: vec2<f32>,
 };
 
 @vertex
@@ -121,7 +132,9 @@ fn sample_history_bicubic_comp(uv: vec2<f32>, dims: vec2<f32>) -> vec3<f32> {
         + s_c * (wx * wy)
         + s_d * (w3.x * wy)
         + s_e * (wx * w3.y);
-    return clamp(accum / max(sum_w, 1e-4), vec3<f32>(0.0), vec3<f32>(0.9995));
+    let s_min = min(min(s_a, s_b), min(s_c, min(s_d, s_e)));
+    let s_max = max(max(s_a, s_b), max(s_c, max(s_d, s_e)));
+    return clamp(accum / max(sum_w, 1e-4), s_min, min(s_max, vec3<f32>(0.9995)));
 }
 
 fn eval_sky_velocity(uv: vec2<f32>) -> vec2<f32> {
@@ -136,18 +149,25 @@ fn eval_sky_velocity(uv: vec2<f32>) -> vec2<f32> {
 }
 
 @fragment
-fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+fn fs_main(in: VsOut) -> FsOut {
+    var out: FsOut;
     let sdims = vec2<i32>(textureDimensions(scene_hdr, 0));
     let fdims = vec2<f32>(sdims);
     let ddims = vec2<i32>(textureDimensions(gbuf_depth, 0));
     let dfdims = vec2<f32>(ddims);
+    let hdims = vec2<f32>(textureDimensions(history_hdr, 0));
 
-    // Jitter-compensated render-res sample position (+jitter matches camera.rs jitter_ndc sign)
+    // Fixed unjittered anchor prevents 3x3 AABB & closest-depth dilation from jumping by
+    // integer render pixels whenever Halton jitter crosses 0.5!
+    let unjit_src_coord = in.uv * fdims - vec2<f32>(0.5);
+    let anchor_px = clamp(vec2<i32>(round(unjit_src_coord)), vec2<i32>(0), sdims - vec2<i32>(1));
+    let anchor_dpx = clamp(vec2<i32>(round(in.uv * dfdims - vec2<f32>(0.5))), vec2<i32>(0), ddims - vec2<i32>(1));
+
+    // Jitter-compensated render-res target sample position (+jitter matches camera.rs jitter_ndc sign)
     let cur_jitter_uv = up_u.jitter_uv.xy;
     let cur_jitter_px = cur_jitter_uv * fdims;
-    let src_coord = in.uv * fdims - vec2<f32>(0.5) + cur_jitter_px;
-    let base_px = clamp(vec2<i32>(round(src_coord)), vec2<i32>(0), sdims - vec2<i32>(1));
-    let dpx = clamp(vec2<i32>(round(in.uv * dfdims - vec2<f32>(0.5) + cur_jitter_uv * dfdims)), vec2<i32>(0), ddims - vec2<i32>(1));
+    let jit_src_coord = unjit_src_coord + cur_jitter_px;
+    let upscale_ratio = hdims / max(fdims, vec2<f32>(1.0));
 
     var cur_sum = vec3<f32>(0.0);
     var w_sum = 0.0;
@@ -155,30 +175,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var max_c = vec3<f32>(-1e9);
     var sum_y = vec3<f32>(0.0);
     var sum_y2 = vec3<f32>(0.0);
+    var sum_kw = 0.0;
     var min_y = vec3<f32>(1e9);
     var max_y = vec3<f32>(-1e9);
     var best_d = 1e9;
-    var best_vpx = dpx;
+    var best_vpx = anchor_dpx;
+    var min_out_dist_sq = 1e9;
 
     for (var dy = -1; dy <= 1; dy = dy + 1) {
         for (var dx = -1; dx <= 1; dx = dx + 1) {
-            let np = clamp(base_px + vec2<i32>(dx, dy), vec2<i32>(0), sdims - vec2<i32>(1));
+            let np = clamp(anchor_px + vec2<i32>(dx, dy), vec2<i32>(0), sdims - vec2<i32>(1));
             let c_comp = hdr_compress(textureLoad(scene_hdr, np, 0).rgb);
             min_c = min(min_c, c_comp);
             max_c = max(max_c, c_comp);
 
             let ycocg = rgb_to_ycocg(c_comp);
-            sum_y = sum_y + ycocg;
-            sum_y2 = sum_y2 + ycocg * ycocg;
+            let kw = 1.0 / (1.0 + max(ycocg.x, 0.0));
+            sum_y = sum_y + ycocg * kw;
+            sum_y2 = sum_y2 + (ycocg * ycocg) * kw;
+            sum_kw = sum_kw + kw;
             min_y = min(min_y, ycocg);
             max_y = max(max_y, ycocg);
 
-            let delta = vec2<f32>(np) - src_coord;
-            let wt = lanczos2_1d(delta.x) * lanczos2_1d(delta.y);
+            let delta = vec2<f32>(np) - jit_src_coord;
+            let out_delta = delta * upscale_ratio;
+            min_out_dist_sq = min(min_out_dist_sq, dot(out_delta, out_delta));
+
+            let wt = max(lanczos2_1d(delta.x) * lanczos2_1d(delta.y), 0.0);
             cur_sum = cur_sum + c_comp * wt;
             w_sum = w_sum + wt;
 
-            let ndp = clamp(dpx + vec2<i32>(dx, dy), vec2<i32>(0), ddims - vec2<i32>(1));
+            let ndp = clamp(anchor_dpx + vec2<i32>(dx, dy), vec2<i32>(0), ddims - vec2<i32>(1));
             let d = textureLoad(gbuf_depth, ndp, 0).r;
             if (d < best_d) {
                 best_d = d;
@@ -187,12 +214,18 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         }
     }
 
-    let cur_comp = clamp(cur_sum / max(w_sum, 1e-4), min_c, max_c);
+    let cur_comp = select(
+        hdr_compress(textureSampleLevel(scene_hdr, linear_sampler, clamp(in.uv + cur_jitter_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).rgb),
+        clamp(cur_sum / max(w_sum, 1e-4), min_c, max_c),
+        w_sum > 1e-4
+    );
     let cur_y = rgb_to_ycocg(cur_comp);
     let out_alpha = textureSampleLevel(scene_hdr, linear_sampler, clamp(in.uv + cur_jitter_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0).a;
 
     if (up_u.flags.x == 0u) {
-        return vec4<f32>(hdr_decompress(cur_comp), out_alpha);
+        out.color = vec4<f32>(hdr_decompress(cur_comp), out_alpha);
+        out.state = vec2<f32>(1.0, 0.0);
+        return out;
     }
 
     var vel = textureLoad(gbuf_velocity, best_vpx, 0).xy;
@@ -201,26 +234,75 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let prev_uv = in.uv - vel;
     if (prev_uv.x < 0.0 || prev_uv.x > 1.0 || prev_uv.y < 0.0 || prev_uv.y > 1.0) {
-        return vec4<f32>(hdr_decompress(cur_comp), out_alpha);
+        out.color = vec4<f32>(hdr_decompress(cur_comp), out_alpha);
+        out.state = vec2<f32>(1.0, 0.0);
+        return out;
     }
 
-    let hdims = vec2<f32>(textureDimensions(history_hdr, 0));
     let hist_comp = sample_history_bicubic_comp(prev_uv, hdims);
     let hist_y = rgb_to_ycocg(hist_comp);
+    let prev_state = textureSampleLevel(history_state, linear_sampler, prev_uv, 0.0).xy;
+    let prev_accum = clamp(prev_state.x, 0.0, 32.0);
+    let prev_lock = clamp(prev_state.y, 0.0, 1.0);
 
-    let mean_y = sum_y / 9.0;
-    let var_y = max(sum_y2 / 9.0 - mean_y * mean_y, vec3<f32>(0.0));
+    let inv_kw = 1.0 / max(sum_kw, 1e-4);
+    let mean_y = sum_y * inv_kw;
+    let var_y = max(sum_y2 * inv_kw - mean_y * mean_y, vec3<f32>(0.0));
     let std_y = sqrt(var_y);
-    let gamma = up_u.params.y;
-    let aabb_min = max(min_y, mean_y - std_y * gamma);
-    let aabb_max = min(max_y, mean_y + std_y * gamma);
-    let clipped_y = clip_to_aabb(aabb_min, aabb_max, hist_y);
 
     let speed_px = length(vel * hdims);
-    let contrast = clamp(abs(cur_y.x - mean_y.x) * 4.0, 0.0, 1.0);
-    let reactive = clamp((speed_px * 0.12 + contrast * 0.35) * up_u.params.z, 0.0, 0.85);
-    let hist_weight = clamp(up_u.params.x * (1.0 - reactive), 0.0, 0.96);
+    let is_static_cam = up_u.cam_params.w > 0.5;
+    let is_static_px = speed_px < 0.15;
+
+    let gamma = up_u.params.y;
+    let base_min = max(min_y, mean_y - std_y * gamma);
+    let base_max = min(max_y, mean_y + std_y * gamma);
+    let base_clipped = clip_to_aabb(base_min, base_max, hist_y);
+    let clip_dist = length(hist_y - base_clipped);
+
+    // Sub-pixel proximity weight: render samples landing close to this output pixel contribute
+    // strongly; far samples contribute gently so already super-resolved history stays crisp & stable.
+    let sample_prox = exp(-1.15 * min_out_dist_sq);
+
+    // Motion & disocclusion detection (no static high-contrast reactive penalty!)
+    let motion_gate = smoothstep(0.15, 1.25, speed_px);
+    let disocc = clamp(clip_dist * 4.5 * motion_gate, 0.0, 0.85);
+    let accum_inc = mix(0.35, 1.0, sample_prox);
+    let next_accum = clamp(prev_accum * (1.0 - disocc) + accum_inc, 1.0, 32.0);
+
+    // Persistent Luma Instability Lock: stabilizes thin high-frequency 3DGS geometry across
+    // upscaled Halton phases, unlocking immediately on motion/disocclusion to avoid ghosting.
+    let edge_activity = smoothstep(0.015, 0.12, std_y.x);
+    let lock_gain = select(0.0, (0.08 + 0.06 * edge_activity) * mix(0.5, 1.0, sample_prox), is_static_px && prev_accum >= 2.5);
+    let lock_decay = clamp(speed_px * 0.35 + disocc * 1.2, 0.0, 1.0);
+    let next_lock = clamp(prev_lock * (1.0 - lock_decay) + lock_gain, 0.0, 1.0);
+
+    let lock_boost = next_lock * select(0.65, 1.0, is_static_cam);
+    let gamma_eff = mix(gamma, max(gamma * 1.9, 2.6), lock_boost);
+    let lock_margin = max(vec3<f32>(0.045, 0.025, 0.025), std_y * 0.80) * lock_boost;
+    let aabb_min = max(min_y - lock_margin, mean_y - std_y * gamma_eff);
+    let aabb_max = min(max_y + lock_margin, mean_y + std_y * gamma_eff);
+    var clipped_y = clip_to_aabb(aabb_min, aabb_max, hist_y);
+    // Soft-clip protection for converged static thin edges at low render_scale (e.g. 0.5x):
+    // prevents single Halton phases that miss a sub-pixel bar from slicing converged history.
+    if (is_static_cam && is_static_px && prev_accum >= 4.0) {
+        clipped_y = mix(clipped_y, hist_y, 0.65 * lock_boost);
+    }
+
+    let motion_reactive = clamp(speed_px * 0.11 * up_u.params.z, 0.0, 0.72);
+    let reactive = max(motion_reactive, disocc * clamp(up_u.params.z + 0.35, 0.35, 1.0));
+
+    let conv_w = 1.0 - (1.0 / next_accum);
+    let steady_w = clamp(mix(up_u.params.x, max(up_u.params.x, 0.96), lock_boost), 0.05, 0.97);
+    let base_hist_w = clamp(min(conv_w, steady_w) * (1.0 - reactive), 0.0, 0.97);
+
+    // Modulate current-sample injection by sub-pixel proximity once past initial warmup/disocclusion
+    let prox_scale = select(1.0, mix(0.28, 1.0, sample_prox), prev_accum >= 2.0 && disocc < 0.2);
+    let cur_w = (1.0 - base_hist_w) * prox_scale;
+    let hist_weight = clamp(1.0 - cur_w, 0.0, 0.985);
 
     let blended_y = mix(cur_y, clipped_y, hist_weight);
-    return vec4<f32>(hdr_decompress(ycocg_to_rgb(blended_y)), out_alpha);
+    out.color = vec4<f32>(hdr_decompress(ycocg_to_rgb(blended_y)), out_alpha);
+    out.state = vec2<f32>(next_accum, next_lock);
+    return out;
 }

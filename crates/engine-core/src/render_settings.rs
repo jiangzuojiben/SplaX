@@ -113,6 +113,20 @@ pub enum NormalFilterMode {
     ObjectEwa,
 }
 
+impl NormalFilterMode {
+    pub const ALL: [NormalFilterMode; 2] = [
+        NormalFilterMode::ScreenBilateral,
+        NormalFilterMode::ObjectEwa,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::ScreenBilateral => "Screen Bilateral (5x5)",
+            Self::ObjectEwa => "Object EWA (Legacy)",
+        }
+    }
+}
+
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -837,7 +851,9 @@ impl VolSplatBlendMode {
         match self {
             Self::Auto => match pipeline_mode {
                 StylizationPipelineMode::StylizedHdrToPixel => Self::Stochastic4Spp,
-                StylizationPipelineMode::PainterlyImpasto => Self::SortedAlpha,
+                StylizationPipelineMode::PainterlyImpasto | StylizationPipelineMode::None => {
+                    Self::SortedAlpha
+                }
                 StylizationPipelineMode::GlyphAscii => Self::Stochastic4Spp,
             },
             other => other,
@@ -1146,7 +1162,7 @@ impl Default for LightingSettings {
     }
 }
 
-/// Active stylization rendering pipeline mode: Pixel Art, Painterly Impasto, or 3DGS Glyph/ASCII.
+/// Active stylization rendering pipeline mode: None (Raw HDR PBR), Pixel Art, Painterly Impasto, or 3DGS Glyph/ASCII.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
@@ -1161,10 +1177,14 @@ pub enum StylizationPipelineMode {
     /// 3DGS-Native Screen-Space Glyph / ASCII Cell Stylization (reads 3DGS `scene_hdr` + G-Buffer depth/normal + optional custom atlas).
     #[serde(alias = "glyph", alias = "ascii")]
     GlyphAscii = 2,
+    /// Raw HDR PBR pass-through (zero stylization, native 1:1 resolution -> Exposure -> Bloom -> 32^3 Grading/Tonemap LUT -> Lens FX).
+    #[serde(alias = "off", alias = "pbr", alias = "realistic", alias = "passthrough")]
+    None = 3,
 }
 
 impl StylizationPipelineMode {
-    pub const ALL: [StylizationPipelineMode; 3] = [
+    pub const ALL: [StylizationPipelineMode; 4] = [
+        StylizationPipelineMode::None,
         StylizationPipelineMode::StylizedHdrToPixel,
         StylizationPipelineMode::PainterlyImpasto,
         StylizationPipelineMode::GlyphAscii,
@@ -1172,6 +1192,7 @@ impl StylizationPipelineMode {
 
     pub fn label(self) -> &'static str {
         match self {
+            Self::None => "None (Raw HDR PBR)",
             Self::StylizedHdrToPixel => "Pixel Art (HDR -> Pixel)",
             Self::PainterlyImpasto => "Painterly Impasto (3DGS)",
             Self::GlyphAscii => "Glyph / ASCII (3DGS)",
@@ -2274,6 +2295,22 @@ pub enum EdgeSupersampleMode {
 }
 
 impl EdgeSupersampleMode {
+    pub const ALL: [EdgeSupersampleMode; 4] = [
+        EdgeSupersampleMode::Off,
+        EdgeSupersampleMode::Auto,
+        EdgeSupersampleMode::EdgeVote2x2,
+        EdgeSupersampleMode::EdgeCoverage2x2,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::Auto => "Auto (Pixel=Vote, 1x=Coverage)",
+            Self::EdgeVote2x2 => "2x2 Majority Vote",
+            Self::EdgeCoverage2x2 => "2x2 Smooth Coverage",
+        }
+    }
+
     /// Resolve `Auto` into discrete majority vote for Pixel Art (`pixel_scale > 1`)
     /// or fractional 4× coverage AA for Smooth (`pixel_scale == 1`).
     pub fn resolve(self, pixel_scale: u32) -> u32 {
@@ -2412,6 +2449,19 @@ fn srgb_f32_to_linear(c: f32) -> f32 {
 }
 
 impl RenderSettings {
+    /// Effective virtual pixel downscale factor for the active `pipeline_mode`.
+    /// Non-pixel modes (`None`, `PainterlyImpasto`, `GlyphAscii`) always run at native `1x`
+    /// while preserving the user's saved `pixel_scale` for when they return to `StylizedHdrToPixel`.
+    #[inline]
+    pub fn effective_pixel_scale(&self) -> u32 {
+        match self.pipeline_mode {
+            StylizationPipelineMode::StylizedHdrToPixel => self.pixel_scale.clamp(1, 8),
+            StylizationPipelineMode::None
+            | StylizationPipelineMode::PainterlyImpasto
+            | StylizationPipelineMode::GlyphAscii => 1,
+        }
+    }
+
     pub fn sun_direction(&self) -> Vec3 {
         let az = self.sun_azimuth_deg.to_radians();
         let el = self.sun_elevation_deg.to_radians();
@@ -2424,12 +2474,14 @@ impl RenderSettings {
             None => 0.0,
             Some(fp) => (fp as u8 + 1) as f32,
         };
+        let bayer_alpha_active = self.bayer_alpha_dither
+            && self.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel;
         StyleUniform {
             splat_params: [
                 self.splat_scale,
                 fp_override,
                 self.footprint_softness,
-                if self.bayer_alpha_dither { 1.0 } else { 0.0 },
+                if bayer_alpha_active { 1.0 } else { 0.0 },
             ],
             sun_relight: [sun.x, sun.y, sun.z, self.relight_strength.clamp(0.0, 1.0)],
             bg_ambient: [
@@ -2463,6 +2515,22 @@ impl RenderSettings {
                 self.sun_intensity.max(0.0),
             ],
         }
+    }
+
+    /// Preset 0: Raw HDR PBR (`None`, zero stylization, native 1:1 resolution, ACES Filmic).
+    pub fn apply_none_pbr_preset(&mut self) {
+        self.pipeline_mode = StylizationPipelineMode::None;
+        self.pixel_scale = 1;
+        self.bayer_alpha_dither = false;
+        self.outline_enabled = false;
+        self.dither_mode = DitherMode::None;
+        self.dither_strength = 0.0;
+        self.lighting.shadow_filter = ShadowFilterMode::SmoothPcf;
+        self.color.tonemapper = TonemapperKind::AcesFilmic;
+        self.post.bloom_enabled = true;
+        self.post.bloom_space = BloomSpace::FullRes;
+        self.post.bloom_intensity = 0.20;
+        self.post.vignette_intensity = 0.0;
     }
 
     /// Preset 1: Stylized PBR Pixel Art (`StylizedHdrToPixel`, crisp Bayer/OKLab/Ramp quantization).
@@ -2581,10 +2649,32 @@ mod tests {
         assert_eq!(u.counts_debug, [1234, 2048, DebugView::Normals as u32, 1]);
         assert_eq!(u.sun_color[3], 1.0);
 
-        assert_eq!(StylizationPipelineMode::ALL.len(), 3);
+        assert_eq!(StylizationPipelineMode::ALL.len(), 4);
         assert_eq!(
             VolSplatBlendMode::Auto.resolve(StylizationPipelineMode::GlyphAscii),
             VolSplatBlendMode::Stochastic4Spp
+        );
+        assert_eq!(
+            VolSplatBlendMode::Auto.resolve(StylizationPipelineMode::None),
+            VolSplatBlendMode::SortedAlpha
+        );
+        let mut s_none = RenderSettings::default();
+        s_none.pixel_scale = 4;
+        s_none.pipeline_mode = StylizationPipelineMode::None;
+        assert_eq!(s_none.effective_pixel_scale(), 1);
+        assert_eq!(s_none.to_uniform(10, 16).splat_params[3], 0.0);
+        s_none.pipeline_mode = StylizationPipelineMode::StylizedHdrToPixel;
+        assert_eq!(s_none.effective_pixel_scale(), 4);
+        s_none.apply_none_pbr_preset();
+        assert_eq!(s_none.pipeline_mode, StylizationPipelineMode::None);
+        assert_eq!(s_none.color.tonemapper, TonemapperKind::AcesFilmic);
+        assert_eq!(
+            serde_json::from_str::<StylizationPipelineMode>("\"none\"").unwrap(),
+            StylizationPipelineMode::None
+        );
+        assert_eq!(
+            serde_json::from_str::<StylizationPipelineMode>("\"off\"").unwrap(),
+            StylizationPipelineMode::None
         );
         let g = GlyphAsciiSettings::default();
         assert_eq!(g.cell_size_px, 8);

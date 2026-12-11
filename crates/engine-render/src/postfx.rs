@@ -262,7 +262,7 @@ pub struct FinalCompositeUniform {
     pub params_b: [f32; 4],
     /// `[virtual_w, virtual_h, output_w, output_h]`
     pub dims: [f32; 4],
-    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), bloom_space, bloom_active, ca_mask_outline_group_id]`
+    /// `[pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto, 2=GlyphAscii, 3=None), bloom_space, bloom_active, ca_mask_outline_group_id]`
     pub flags: [u32; 4],
     /// `[ca_dir_x, ca_dir_y, ca_mode (0=Radial, 1=DirectionalScanline), ca_one_sided]`
     pub ca_params: [f32; 4],
@@ -569,7 +569,7 @@ pub struct TemporalUniform {
     pub flags: [u32; 4],
 }
 
-/// 128-byte GPU uniform driving TAA / FSR 1.0 EASU / FSR 2 Temporal / FSR RCAS passes.
+/// 144-byte GPU uniform driving TAA / FSR 1.0 EASU / FSR 2 Temporal / FSR RCAS passes.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct UpscalerUniform {
@@ -583,6 +583,8 @@ pub struct UpscalerUniform {
     pub flags: [u32; 4],
     /// Analytical sky/background reprojection: `prev_unjittered_vp * cur_unjittered_vp.inverse()`.
     pub sky_reproj: [[f32; 4]; 4],
+    /// `[near, far, is_ortho (0|1), static_camera (0|1)]`
+    pub cam_params: [f32; 4],
 }
 
 impl UpscalerUniform {
@@ -598,6 +600,7 @@ impl UpscalerUniform {
         history_valid: bool,
         frame_index: u32,
         sky_reproj: [[f32; 4]; 4],
+        cam_params: [f32; 4],
     ) -> Self {
         let rw = render_w.max(1) as f32;
         let rh = render_h.max(1) as f32;
@@ -625,6 +628,7 @@ impl UpscalerUniform {
                 frame_index,
             ],
             sky_reproj,
+            cam_params,
         }
     }
 }
@@ -714,7 +718,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
         assert_eq!(std::mem::size_of::<PainterlyUniform>(), 320);
         assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
-        assert_eq!(std::mem::size_of::<UpscalerUniform>(), 128);
+        assert_eq!(std::mem::size_of::<UpscalerUniform>(), 144);
         assert_eq!(std::mem::size_of::<DofUniform>(), 80);
     }
 

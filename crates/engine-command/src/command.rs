@@ -2,9 +2,9 @@ use engine_anim::{AnimParamValue, BoneMask, LayerBlendMode};
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_core::dirty::DirtyFlags;
 use engine_core::render_settings::{
-    ColorManagementSettings, DebugView, DitherMode, FootprintShape, GlyphAsciiSettings,
-    LightingSettings, PainterlySettings, PostProcessSettings, RenderSettings, SortMode,
-    StylizationPipelineMode,
+    ColorManagementSettings, DebugView, DitherMode, EdgeSupersampleMode, FootprintShape,
+    GlyphAsciiSettings, LightingSettings, NormalFilterMode, PainterlySettings, PostProcessSettings,
+    RenderSettings, SortMode, StylizationPipelineMode,
 };
 use engine_chemistry::ElementKind;
 use engine_ecs::components::EntityId;
@@ -98,11 +98,13 @@ impl CameraPatch {
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
 pub struct RenderSettingsPatch {
-    /// Optional 1-click preset applied before individual overrides (`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`).
+    /// Optional 1-click preset applied before individual overrides (`"none"`, `"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`).
     pub style_preset: Option<String>,
     pub pipeline_mode: Option<StylizationPipelineMode>,
     pub pixel_scale: Option<u32>,
     pub sort_mode: Option<SortMode>,
+    #[serde(default)]
+    pub normal_filter_mode: Option<NormalFilterMode>,
     pub splat_scale: Option<f32>,
     pub footprint_override: Option<Option<FootprintShape>>,
     pub footprint_softness: Option<f32>,
@@ -114,6 +116,8 @@ pub struct RenderSettingsPatch {
     pub outline_depth_thresh: Option<f32>,
     pub outline_normal_thresh: Option<f32>,
     pub outline_color_srgb: Option<[f32; 3]>,
+    #[serde(default)]
+    pub edge_supersample: Option<EdgeSupersampleMode>,
     pub sun_azimuth_deg: Option<f32>,
     pub sun_elevation_deg: Option<f32>,
     pub sun_color_srgb: Option<[f32; 3]>,
@@ -147,6 +151,10 @@ impl RenderSettingsPatch {
         let mut dirty = DirtyFlags::NONE;
         if let Some(ref preset) = self.style_preset {
             match preset.trim().to_ascii_lowercase().as_str() {
+                "none" | "none_pbr" | "pbr" | "raw" | "off" => {
+                    s.apply_none_pbr_preset();
+                    dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
+                }
                 "stylized_pbr_pixel" | "stylized" | "pixel" => {
                     s.apply_stylized_pbr_pixel_preset();
                     dirty |= DirtyFlags::VIRTUAL_SIZE | DirtyFlags::UPDATE_PALETTE;
@@ -168,6 +176,7 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.pipeline_mode {
             s.pipeline_mode = v;
+            dirty |= DirtyFlags::VIRTUAL_SIZE;
         }
         if let Some(v) = self.pixel_scale {
             s.pixel_scale = v.clamp(1, 8);
@@ -175,6 +184,9 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.sort_mode {
             s.sort_mode = v;
+        }
+        if let Some(v) = self.normal_filter_mode {
+            s.normal_filter_mode = v;
         }
         if let Some(v) = self.splat_scale {
             s.splat_scale = v.clamp(0.1, 5.0);
@@ -215,6 +227,9 @@ impl RenderSettingsPatch {
         }
         if let Some(v) = self.outline_color_srgb {
             s.outline_color_srgb = v;
+        }
+        if let Some(v) = self.edge_supersample {
+            s.edge_supersample = v;
         }
         if let Some(v) = self.sun_azimuth_deg {
             s.sun_azimuth_deg = v;
@@ -692,4 +707,40 @@ pub struct HistoryEntryInfo {
     pub source: CommandSource,
     pub label: String,
     pub undoable: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn render_settings_patch_applies_none_mode_normal_filter_and_edge_supersample() {
+        let mut s = RenderSettings::default();
+        s.pixel_scale = 4;
+
+        let dirty = RenderSettingsPatch {
+            pipeline_mode: Some(StylizationPipelineMode::None),
+            normal_filter_mode: Some(NormalFilterMode::ObjectEwa),
+            edge_supersample: Some(EdgeSupersampleMode::EdgeCoverage2x2),
+            ..Default::default()
+        }
+        .apply_to(&mut s);
+
+        assert!(dirty.contains(DirtyFlags::VIRTUAL_SIZE));
+        assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
+        assert_eq!(s.effective_pixel_scale(), 1);
+        assert_eq!(s.pixel_scale, 4, "switching to None must preserve saved pixel_scale");
+        assert_eq!(s.normal_filter_mode, NormalFilterMode::ObjectEwa);
+        assert_eq!(s.edge_supersample, EdgeSupersampleMode::EdgeCoverage2x2);
+
+        let preset_dirty = RenderSettingsPatch {
+            style_preset: Some("none_pbr".into()),
+            ..Default::default()
+        }
+        .apply_to(&mut s);
+        assert!(preset_dirty.contains(DirtyFlags::VIRTUAL_SIZE));
+        assert_eq!(s.pipeline_mode, StylizationPipelineMode::None);
+        assert!(!s.outline_enabled);
+        assert!(!s.bayer_alpha_dither);
+    }
 }

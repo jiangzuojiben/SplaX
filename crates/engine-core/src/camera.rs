@@ -27,8 +27,9 @@ pub struct CameraUniform {
     pub params: [f32; 4],
 }
 
-/// Low-discrepancy Halton(2, 3) sub-pixel jitter in `(-0.5, 0.5)` pixels over a 16-frame cycle.
-pub fn halton_jitter_23(frame_index: u32) -> [f32; 2] {
+/// Low-discrepancy Halton(2, 3) sub-pixel jitter in `(-0.5, 0.5)` pixels over a configurable cycle.
+/// For temporal upscaling at `render_scale < 1.0`, pass `phase_count = ceil(8 / scale^2).clamp(8, 32)`.
+pub fn halton_jitter_23_cycle(frame_index: u32, phase_count: u32) -> [f32; 2] {
     fn halton(mut idx: u32, base: u32) -> f32 {
         let mut f = 1.0_f32;
         let mut r = 0.0_f32;
@@ -39,8 +40,14 @@ pub fn halton_jitter_23(frame_index: u32) -> [f32; 2] {
         }
         r
     }
-    let idx = (frame_index % 16) + 1;
+    let cycle = phase_count.clamp(1, 64);
+    let idx = (frame_index % cycle) + 1;
     [halton(idx, 2) - 0.5, halton(idx, 3) - 0.5]
+}
+
+/// Low-discrepancy Halton(2, 3) sub-pixel jitter in `(-0.5, 0.5)` pixels over a 16-frame cycle.
+pub fn halton_jitter_23(frame_index: u32) -> [f32; 2] {
+    halton_jitter_23_cycle(frame_index, 16)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -92,6 +99,7 @@ impl OrbitCamera {
     pub fn set_perspective_preset(&mut self) {
         self.projection = ProjectionMode::Perspective;
         self.fov_y_deg = 45.0;
+        self.pixel_snap = false;
     }
 
     pub fn frame_bounds(&mut self, center: Vec3, radius: f32) {
@@ -215,8 +223,12 @@ impl OrbitCamera {
 
         let (_, right, up) = self.basis();
         let mut target = self.target;
+        let jitter_active = jitter_px[0] != 0.0 || jitter_px[1] != 0.0;
+        // Disable integer pixel snapping whenever sub-pixel temporal jitter is active;
+        // otherwise `floor(center_px) + 0.5` snaps splats across full integer pixels every frame.
+        let effective_pixel_snap = self.pixel_snap && !jitter_active;
 
-        if self.projection == ProjectionMode::Orthographic && self.pixel_snap {
+        if self.projection == ProjectionMode::Orthographic && effective_pixel_snap {
             let world_per_px = (2.0 * self.ortho_half_height) / vh;
             if world_per_px > 1e-6 {
                 let rx = target.dot(right);
@@ -254,7 +266,7 @@ impl OrbitCamera {
             }
         };
 
-        if jitter_px[0] != 0.0 || jitter_px[1] != 0.0 {
+        if jitter_active {
             let jitter_ndc_x = 2.0 * jitter_px[0] / vw;
             let jitter_ndc_y = -2.0 * jitter_px[1] / vh;
             let jitter_mat = Mat4::from_translation(Vec3::new(jitter_ndc_x, jitter_ndc_y, 0.0));
@@ -272,7 +284,7 @@ impl OrbitCamera {
                 is_ortho,
                 self.near,
                 self.far,
-                if self.pixel_snap { 1.0 } else { 0.0 },
+                if effective_pixel_snap { 1.0 } else { 0.0 },
             ],
         }
     }
@@ -373,5 +385,39 @@ mod tests {
                 (closest - p).length()
             );
         }
+    }
+
+    #[test]
+    fn jittered_uniform_disables_pixel_snap_and_embeds_exact_ndc_offset() {
+        for mode in [ProjectionMode::Orthographic, ProjectionMode::Perspective] {
+            let mut cam = OrbitCamera::new_isometric();
+            cam.projection = mode;
+            cam.pixel_snap = true;
+            let jpx = [0.25, -0.375];
+            let u = cam.build_uniform_jittered(640, 360, 0.0, jpx);
+            assert_eq!(u.params[3], 0.0, "jittered frame must disable GPU pixel_snap");
+            assert!(cam.pixel_snap, "camera.pixel_snap user setting must stay untouched");
+
+            let is_ortho = u.params[0] > 0.5;
+            let extracted_ndc = if is_ortho {
+                [u.proj[3][0], u.proj[3][1]]
+            } else {
+                [-u.proj[2][0], -u.proj[2][1]]
+            };
+            let expected_x = 2.0 * jpx[0] / 640.0;
+            let expected_y = -2.0 * jpx[1] / 360.0;
+            assert!((extracted_ndc[0] - expected_x).abs() < 1e-6);
+            assert!((extracted_ndc[1] - expected_y).abs() < 1e-6);
+        }
+
+        let mut cam_p = OrbitCamera::new_isometric();
+        cam_p.set_perspective_preset();
+        assert!(!cam_p.pixel_snap, "perspective preset should disable pixel_snap");
+
+        // Dynamic Halton cycle covers (-0.5, 0.5) and wraps at phase_count
+        let j0 = halton_jitter_23_cycle(0, 32);
+        let j32 = halton_jitter_23_cycle(32, 32);
+        assert_eq!(j0, j32);
+        assert!(j0[0] > -0.5 && j0[0] < 0.5 && j0[1] > -0.5 && j0[1] < 0.5);
     }
 }

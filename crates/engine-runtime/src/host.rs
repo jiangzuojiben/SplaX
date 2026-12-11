@@ -3002,8 +3002,12 @@ impl EngineHost {
         let vw = viewport_w.max(64);
         let vh = viewport_h.max(64);
         self.last_viewport_size = (vw, vh);
-        self.renderer
-            .ensure_virtual_size(device, vw, vh, self.state.settings.pixel_scale);
+        self.renderer.ensure_virtual_size(
+            device,
+            vw,
+            vh,
+            self.state.settings.effective_pixel_scale(),
+        );
         // Pump M5 SPXG v2 fine-LOD pages incrementally (<= 32 pages = <= 8 MiB/frame -> <1s total, zero shadow hitch!).
         self.pump_spxg_v2_streams(device, queue, 32);
 
@@ -3938,6 +3942,9 @@ impl EngineHost {
                 "r.style_preset" => {
                     if let Some(s) = self.debug_cvars.get_string("r.style_preset") {
                         match s.trim().to_ascii_lowercase().as_str() {
+                            "none" | "none_pbr" | "pbr" | "raw" | "off" => {
+                                self.state.settings.apply_none_pbr_preset();
+                            }
                             "stylized" | "stylized_pbr_pixel" | "pixel" => {
                                 self.state.settings.apply_stylized_pbr_pixel_preset();
                             }

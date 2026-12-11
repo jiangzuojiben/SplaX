@@ -172,9 +172,10 @@ fn reconstruct_world_pos(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vh = cam.viewport_focal.y;
     let fx = max(cam.viewport_focal.z, 1e-4);
     let fy = max(cam.viewport_focal.w, 1e-4);
-    let ndc_x = uv.x * 2.0 - 1.0;
-    let ndc_y = 1.0 - uv.y * 2.0;
     let is_ortho = cam.params.x > 0.5;
+    let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+    let ndc_x = (uv.x * 2.0 - 1.0) - jit_ndc.x;
+    let ndc_y = (1.0 - uv.y * 2.0) - jit_ndc.y;
 
     var vx: f32;
     var vy: f32;
@@ -544,12 +545,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let vh = cam.viewport_focal.y;
             let fx = max(cam.viewport_focal.z, 1e-4);
             let fy = max(cam.viewport_focal.w, 1e-4);
-            let ndc_x = in.uv.x * 2.0 - 1.0;
-            let ndc_y = 1.0 - in.uv.y * 2.0;
+            let is_ortho = cam.params.x > 0.5;
+            let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+            let ndc_x = (in.uv.x * 2.0 - 1.0) - jit_ndc.x;
+            let ndc_y = (1.0 - in.uv.y * 2.0) - jit_ndc.y;
             let view_ray = select(
                 normalize(vec3<f32>(ndc_x * 0.5 * vw / fx, ndc_y * 0.5 * vh / fy, -1.0)),
                 vec3<f32>(0.0, 0.0, -1.0),
-                cam.params.x > 0.5
+                is_ortho
             );
             let r = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
             let ray_w = normalize(transpose(r) * view_ray);

@@ -33,7 +33,7 @@ struct FinalCompositeUniform {
     params_a: vec4<f32>,
     params_b: vec4<f32>,
     dims: vec4<f32>,
-    flags: vec4<u32>, // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto)
+    flags: vec4<u32>, // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto, 2=GlyphAscii, 3=None)
     ca_params: vec4<f32>,
 };
 
@@ -343,6 +343,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let exp_mult = max(exposure_state[0].x, 1e-4);
     let scene_sample = textureLoad(scene_hdr, spx, 0);
     var hdr_exposed = max(scene_sample.rgb * exp_mult, vec3<f32>(0.0));
+    if (comp_u.flags.x == 3u) {
+        // StylizationPipelineMode::None -> pure exposed HDR pass-through (bloom + 32^3 LUT in final_composite)
+        return vec4<f32>(hdr_exposed, 1.0);
+    }
     if (comp_u.flags.z != 0u && comp_u.flags.y == 0u && comp_u.params_a.x > 1e-4) {
         let bloom_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
         let bloom_hdr = textureSampleLevel(bloom_tex, linear_sampler, bloom_uv, 0.0).rgb * comp_u.params_a.x;

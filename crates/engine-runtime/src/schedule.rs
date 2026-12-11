@@ -400,7 +400,7 @@ impl EngineSchedule {
                 device,
                 vw,
                 vh,
-                host.state.settings.pixel_scale,
+                host.state.settings.effective_pixel_scale(),
             );
         }
         if dirty.flags.contains(DirtyFlags::FRAME_CAMERA) {

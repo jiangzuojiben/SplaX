@@ -71,7 +71,8 @@ struct VsOut {
     @location(6) @interpolate(flat) entity_meta: vec4<u32>,
     // xy = (view_n.x / fx, -view_n.y / fy), z = facing (>0 when facing camera), w = max_dz clamp
     @location(7) @interpolate(flat) plane_info: vec4<f32>,
-    @location(8) @interpolate(flat) vel: vec2<f32>,
+    // World-space displacement `prev_wp - cur_wp` for per-pixel exact velocity reconstruction
+    @location(8) @interpolate(flat) world_delta: vec3<f32>,
 };
 
 // 7 Color Attachments, EXACT 32 bytes/sample under wgpu 24 Limits::default():
@@ -151,14 +152,17 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
     let view_n = normalize(w_rot * world_n);
     var facing = view_n.z;
     if (!is_ortho) {
-        let dir_c = vec3<f32>((center_px.x - 0.5 * vw) / fx, (0.5 * vh - center_px.y) / fy, -1.0);
+        let jit_ndc = -cam.proj[2].xy;
+        let c_ndc_x = (center_px.x / vw) * 2.0 - 1.0 - jit_ndc.x;
+        let c_ndc_y = 1.0 - (center_px.y / vh) * 2.0 - jit_ndc.y;
+        let dir_c = vec3<f32>(c_ndc_x * 0.5 * vw / fx, c_ndc_y * 0.5 * vh / fy, -1.0);
         facing = -dot(view_n, dir_c);
     }
     let world_r = radius * select(center_d / fx, 1.0 / fx, is_ortho);
     let max_dz = clamp(world_r * 0.65, 0.01, 1.2);
     let plane_info = vec4<f32>(view_n.x / fx, -view_n.y / fy, facing, max_dz);
 
-    var vel = vec2<f32>(0.0, 0.0);
+    var world_delta = vec3<f32>(0.0, 0.0, 0.0);
     if (temporal.flags.x != 0u) {
         let splat_len = arrayLength(&raw_splats);
         let inst_len = min(arrayLength(&instances), arrayLength(&prev_instances));
@@ -181,15 +185,7 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
                     prev_wp = evaluate_splat_animation(prev_wp, s_raw.anim_extra, anim_mode, bitcast<f32>(temporal.flags.w));
                 }
             }
-            let cur_clip = temporal.cur_unjittered_vp * vec4<f32>(cur_wp, 1.0);
-            let prev_clip = temporal.prev_unjittered_vp * vec4<f32>(prev_wp, 1.0);
-            if (abs(cur_clip.w) > 1e-5 && abs(prev_clip.w) > 1e-5) {
-                let cur_ndc = cur_clip.xy / cur_clip.w;
-                let prev_ndc = prev_clip.xy / prev_clip.w;
-                let cur_uv = vec2<f32>(cur_ndc.x * 0.5 + 0.5, 0.5 - cur_ndc.y * 0.5);
-                let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
-                vel = cur_uv - prev_uv;
-            }
+            world_delta = prev_wp - cur_wp;
         }
     }
 
@@ -207,7 +203,7 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
     out.entity_meta = p.entity_meta;
     out.plane_info = plane_info;
-    out.vel = vel;
+    out.world_delta = world_delta;
     return out;
 }
 
@@ -225,6 +221,41 @@ fn vs_main_earlyz(
     @builtin(instance_index) iid: u32
 ) -> VsOut {
     return build_splat_vs_out(vid, iid, true);
+}
+
+fn compute_frag_velocity(clip_xy: vec2<f32>, surf_depth: f32, world_delta: vec3<f32>) -> vec2<f32> {
+    if (temporal.flags.x == 0u) {
+        return vec2<f32>(0.0, 0.0);
+    }
+    let vw = max(cam.viewport_focal.x, 1.0);
+    let vh = max(cam.viewport_focal.y, 1.0);
+    let fx = max(cam.viewport_focal.z, 1e-4);
+    let fy = max(cam.viewport_focal.w, 1e-4);
+    let is_ortho = cam.params.x > 0.5;
+    let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+    let uv = clip_xy / vec2<f32>(vw, vh);
+    let ndc_x = (uv.x * 2.0 - 1.0) - jit_ndc.x;
+    let ndc_y = (1.0 - uv.y * 2.0) - jit_ndc.y;
+    var view_p: vec3<f32>;
+    if (is_ortho) {
+        view_p = vec3<f32>(ndc_x * (0.5 * vw / fx), ndc_y * (0.5 * vh / fy), -surf_depth);
+    } else {
+        view_p = vec3<f32>((ndc_x * 0.5 * vw / fx) * surf_depth, (ndc_y * 0.5 * vh / fy) * surf_depth, -surf_depth);
+    }
+    let r_cam = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let t_cam = cam.view[3].xyz;
+    let cur_wp = transpose(r_cam) * (view_p - t_cam);
+    let prev_wp = cur_wp + world_delta;
+    let cur_clip = temporal.cur_unjittered_vp * vec4<f32>(cur_wp, 1.0);
+    let prev_clip = temporal.prev_unjittered_vp * vec4<f32>(prev_wp, 1.0);
+    if (abs(cur_clip.w) > 1e-5 && abs(prev_clip.w) > 1e-5) {
+        let cur_ndc = cur_clip.xy / cur_clip.w;
+        let prev_ndc = prev_clip.xy / prev_clip.w;
+        let cur_uv = vec2<f32>(cur_ndc.x * 0.5 + 0.5, 0.5 - cur_ndc.y * 0.5);
+        let prev_uv = vec2<f32>(prev_ndc.x * 0.5 + 0.5, 0.5 - prev_ndc.y * 0.5);
+        return cur_uv - prev_uv;
+    }
+    return vec2<f32>(0.0, 0.0);
 }
 
 fn bayer4x4(p: vec2<u32>) -> f32 {
@@ -339,7 +370,7 @@ fn fs_main(in: VsOut) -> FsOut {
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
     out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
     out.gbuf_instance = in.entity_meta.x;
-    out.gbuf_velocity = in.vel;
+    out.gbuf_velocity = compute_frag_velocity(in.clip_pos.xy, surf_depth, in.world_delta);
     return out;
 }
 
@@ -377,6 +408,6 @@ fn fs_main_opaque_earlyz(in: VsOut) -> FsOut {
     out.gbuf_pbr = vec4<u32>(rough_u8, metal_u8, ao_u8, model_ramp_u8);
     out.gbuf_mat_kind = vec2<u32>(mat_id, outline_group_id);
     out.gbuf_instance = in.entity_meta.x;
-    out.gbuf_velocity = in.vel;
+    out.gbuf_velocity = compute_frag_velocity(in.clip_pos.xy, surf_depth, in.world_delta);
     return out;
 }

@@ -368,7 +368,7 @@ pub fn explain_custom_render_graph_ron_error(
     if ron_text.contains("replace_stylize") || ron_text.contains("ReplaceStylize") {
         format!(
             "CustomRenderHook::ReplaceStylize was removed in SplaX v0.3.0 (Splat-First contract): \
-             use a built-in StylizationPipelineMode (`StylizedHdrToPixel`, `PainterlyImpasto`, or `GlyphAscii`) \
+             use a built-in StylizationPipelineMode (`None`, `StylizedHdrToPixel`, `PainterlyImpasto`, or `GlyphAscii`) \
              with `after_lighting`, `after_stylize`, or `before_bloom` hooks instead. (RON error: {err})"
         )
     } else {

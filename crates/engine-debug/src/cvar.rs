@@ -171,7 +171,7 @@ impl CVarRegistry {
         // Rendering CVars
         r.register("r.debug_view", CVarValue::String("final".into()), "Active GPU DebugView (final|raw|normals|depth|kind|shadows|ao|gi|reflections|...)", CVarFlags::default(), None, None);
         r.register("r.pixel_scale", CVarValue::Int(2), "Pixel art upscaling factor (1..=6)", archive, Some(1.0), Some(6.0));
-        r.register("r.style_preset", CVarValue::String("stylized_pbr_pixel".into()), "Active render style preset (pixel|oil|impasto|watercolor)", archive, None, None);
+        r.register("r.style_preset", CVarValue::String("stylized_pbr_pixel".into()), "Active render style preset (none|pixel|oil|impasto|watercolor)", archive, None, None);
 
         // Studio Debug Draw CVars (2B: Studio viewport only)
         r.register("debug.draw", CVarValue::Bool(true), "Master toggle for 3D DebugDraw primitives in Studio viewport", archive, None, None);

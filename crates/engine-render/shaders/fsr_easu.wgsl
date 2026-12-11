@@ -7,6 +7,7 @@ struct UpscalerUniform {
     jitter_uv: vec4<f32>, // unused here
     flags: vec4<u32>,     // flags
     sky_reproj: mat4x4<f32>,
+    cam_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> up_u: UpscalerUniform;
@@ -61,8 +62,9 @@ fn easu_tap(
     let rot = vec2<f32>(
         off.x * dir.x + off.y * dir.y,
         off.x * (-dir.y) + off.y * dir.x
-    ) * len_sq;
-    let d2 = min(dot(rot, rot), clp);
+    );
+    // AMD FSR 1.0 EASU `len_sq` scales squared ellipse radii (not linear radii, which caused 4th-power overshoot).
+    let d2 = min(rot.x * rot.x * len_sq.x + rot.y * rot.y * len_sq.y, clp);
     var w_b = (2.0 / 5.0) * d2 - 1.0;
     var w_a = lob * d2 - 1.0;
     w_b = w_b * w_b * (25.0 / 16.0) - (25.0 / 16.0 - 1.0);

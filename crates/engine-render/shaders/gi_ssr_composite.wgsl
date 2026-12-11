@@ -94,9 +94,10 @@ fn reconstruct_world_pos_gi(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vh = cam.viewport_focal.y;
     let fx = max(cam.viewport_focal.z, 1e-4);
     let fy = max(cam.viewport_focal.w, 1e-4);
-    let ndc_x = uv.x * 2.0 - 1.0;
-    let ndc_y = 1.0 - uv.y * 2.0;
     let is_ortho = cam.params.x > 0.5;
+    let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+    let ndc_x = (uv.x * 2.0 - 1.0) - jit_ndc.x;
+    let ndc_y = (1.0 - uv.y * 2.0) - jit_ndc.y;
     var view_p: vec3<f32>;
     if (is_ortho) {
         view_p = vec3<f32>(ndc_x * (0.5 * vw / fx), ndc_y * (0.5 * vh / fy), -linear_depth);
@@ -311,9 +312,11 @@ fn gather_world_rc_gi(
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let dims = vec2<i32>(textureDimensions(gbuf_albedo));
     let px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+    let ldims = vec2<i32>(textureDimensions(direct_hdr));
+    let lpx = clamp(vec2<i32>(floor(in.uv * vec2<f32>(ldims))), vec2<i32>(0), ldims - vec2<i32>(1));
 
     let alb_a = textureLoad(gbuf_albedo, px, 0);
-    let direct_s = textureLoad(direct_hdr, px, 0);
+    let direct_s = textureLoad(direct_hdr, lpx, 0);
     let debug_mode = style.counts_debug.z;
 
     let is_indirect_subview = (debug_mode == 9u || debug_mode == 10u
@@ -386,7 +389,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
     let mat_ao = f32(pbr_u.b) / 255.0;
 
-    let ao_bent = textureLoad(ao_bent_tex, px, 0);
+    let ao_dims = vec2<i32>(textureDimensions(ao_bent_tex));
+    let ao_px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(ao_dims))), vec2<i32>(0), ao_dims - vec2<i32>(1));
+    let ao_bent = textureLoad(ao_bent_tex, ao_px, 0);
     let combined_ao = select(1.0, clamp(mat_ao * ao_bent.w, 0.05, 1.0), show_ao);
     let bent_n = select(n, normalize(ao_bent.xyz), show_ao && dot(ao_bent.xyz, ao_bent.xyz) > 1e-4);
 
@@ -506,9 +511,10 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         );
         if (ssr_hit.w > 0.001) {
             let hpx = clamp(vec2<i32>(floor(ssr_hit.xy * vec2<f32>(dims))), vec2<i32>(0), dims - vec2<i32>(1));
+            let hlpx = clamp(vec2<i32>(floor(ssr_hit.xy * vec2<f32>(ldims))), vec2<i32>(0), ldims - vec2<i32>(1));
             let hit_n = decode_octahedral_normal(textureLoad(gbuf_normal, hpx, 0).xy);
             let back_w = smoothstep(-0.35, 0.15, -dot(hit_n, r_vec));
-            let hit_rad = karis_clamp(textureLoad(direct_hdr, hpx, 0).rgb, 6.0);
+            let hit_rad = karis_clamp(textureLoad(direct_hdr, hlpx, 0).rgb, 6.0);
             let rough_fade = clamp((ssr_max_rough - eff_rough) / max(min(0.12, ssr_max_rough * 0.45), 1e-4), 0.0, 1.0);
             let grazing_fade = clamp(0.65 + 0.35 * (1.0 - NoV), 0.0, 1.0);
             let ssr_blend = clamp(ssr_hit.w * rough_fade * grazing_fade * mix(0.35, 1.0, back_w) * light_u.gi_weights.z, 0.0, 0.96);

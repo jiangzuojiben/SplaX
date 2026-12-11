@@ -2187,11 +2187,12 @@ impl EngineHost {
                 let eff_cam = self.effective_camera();
                 let mut eff_settings = self.effective_render_settings();
                 self.sync_scene_lighting(&eff_settings);
+                let eff_scale = eff_settings.effective_pixel_scale();
                 self.renderer.ensure_virtual_size(
                     device,
                     width.max(96),
                     height.max(64),
-                    eff_settings.pixel_scale,
+                    eff_scale,
                 );
                 eff_settings.debug_view = engine_render::settings::DebugView::Final;
                 let (rw, rh, final_rgba) = self.renderer.render_frame_to_rgba8(
@@ -2202,7 +2203,7 @@ impl EngineHost {
                     &eff_cam,
                     &eff_settings,
                     self.elapsed_anim,
-                    eff_settings.pixel_scale,
+                    eff_scale,
                 );
                 eff_settings.debug_view = engine_render::settings::DebugView::NanInfDetector;
                 let (_, _, nan_rgba) = self.renderer.render_frame_to_rgba8(

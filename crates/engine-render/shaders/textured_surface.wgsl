@@ -132,7 +132,15 @@ fn fs_emissive(in: VsOut) -> @location(0) vec4<f32> {
         discard;
     }
     let ddims = vec2<i32>(textureDimensions(depth_ref_tex, 0));
-    let px = clamp(vec2<i32>(floor(in.clip_pos.xy)), vec2<i32>(0), ddims - vec2<i32>(1));
+    var px = clamp(vec2<i32>(floor(in.clip_pos.xy)), vec2<i32>(0), ddims - vec2<i32>(1));
+    if (abs(in.cur_clip.w) > 1e-5) {
+        let cur_ndc = in.cur_clip.xy / in.cur_clip.w;
+        let is_ortho = cam.params.x > 0.5;
+        let jit_ndc = select(-cam.proj[2].xy, cam.proj[3].xy, is_ortho);
+        let jndc = cur_ndc + jit_ndc;
+        let d_uv = vec2<f32>(jndc.x * 0.5 + 0.5, 0.5 - jndc.y * 0.5);
+        px = clamp(vec2<i32>(floor(d_uv * vec2<f32>(ddims))), vec2<i32>(0), ddims - vec2<i32>(1));
+    }
     let gbuf_z = textureLoad(depth_ref_tex, px, 0).r;
     if (gbuf_z <= 0.0001 || abs(in.view_depth - gbuf_z) > 0.025) {
         discard;

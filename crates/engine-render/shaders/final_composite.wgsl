@@ -9,7 +9,7 @@ struct FinalCompositeUniform {
     params_a: vec4<f32>, // x = bloom_intensity, y = vignette_intensity, z = chromatic_aberration, w = sharpen_strength
     params_b: vec4<f32>, // x = film_grain, y = apply_srgb_oetf, z = dither_8bit, w = frame_seed
     dims: vec4<f32>,     // xy = virtual_w, virtual_h; zw = output_w, output_h
-    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = ca_mask_outline_group_id
+    flags: vec4<u32>,    // x = pipeline_mode (0=StylizedHdrToPixel, 1=PainterlyImpasto, 2=GlyphAscii, 3=None), y = bloom_space (0=PixelGrid, 1=FullRes), z = bloom_active, w = ca_mask_outline_group_id
     ca_params: vec4<f32>, // xy = ca_dir, z = ca_mode (0=Radial, 1=DirectionalScanline), w = ca_one_sided
 };
 
@@ -157,7 +157,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var bloom_col = vec3<f32>(0.0);
     if (comp_u.flags.z != 0u && comp_u.params_a.x > 1e-4) {
         var b_uv = in.uv;
-        if (comp_u.flags.y == 0u) {
+        if (comp_u.flags.x == 0u && comp_u.flags.y == 0u) {
             // PixelGrid space: snap Bloom sampling to virtual pixel centers!
             b_uv = (floor(in.uv * comp_u.dims.xy) + vec2<f32>(0.5)) / max(comp_u.dims.xy, vec2<f32>(1.0));
         }
@@ -165,7 +165,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     // 4. Pipeline Mode Tonemapping:
-    //    - `PainterlyImpasto` (1) / `GlyphAscii` (2): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
+    //    - `PainterlyImpasto` (1) / `GlyphAscii` (2) / `None` (3): composite HDR Bloom BEFORE 32^3 Grading/Tonemap LUT!
     //    - `StylizedHdrToPixel` (0):
     //        * `PixelGrid` (0): already composited before LUT/quantization/dither inside `pixel_stylize.wgsl`!
     //        * `FullRes` (1): apply LUT-matched filmic shoulder rolloff before compositing onto SDR output.
