@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, GlyphAsciiSettings, PainterlyReliefLightMode, PainterlySettings,
-    PostProcessSettings, RenderSettings,
+    ColorManagementSettings, GlyphAsciiSettings, PainterlyMedium, PainterlyReliefLightMode,
+    PainterlySettings, PostProcessSettings, RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -400,7 +400,7 @@ fn srgb_to_linear_f32(c: f32) -> f32 {
     srgb_to_linear_hdr(c, 1.0)
 }
 
-/// 320-byte GPU uniform driving all passes of the 3DGS-Native Painterly Impasto 2.0 pipeline.
+/// 336-byte GPU uniform driving all passes of the 3DGS-Native Painterly 3.0 pipeline.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct PainterlyUniform {
@@ -420,9 +420,9 @@ pub struct PainterlyUniform {
     pub impasto_b: [f32; 4],
     /// `[ink_r_lin, ink_g_lin, ink_b_lin, ink_outline_opacity]`
     pub ink_a: [f32; 4],
-    /// `[ink_outline_thickness, ink_outline_handmade, flags_f32, 0.0]`
+    /// `[ink_outline_thickness, ink_outline_handmade, flags_f32, watercolor_paper_reserve]`
     pub ink_b: [f32; 4],
-    /// `[frame_r_lin, frame_g_lin, frame_b_lin, 0.0]`
+    /// `[frame_r_lin, frame_g_lin, frame_b_lin, cpu_visible_splat_override]`
     pub frame_col: [f32; 4],
     /// `[history_retention, motion_repaint_threshold, mixbox_blend, relief_light_mode]`
     pub history_a: [f32; 4],
@@ -432,14 +432,24 @@ pub struct PainterlyUniform {
     pub zone_bounds: [[f32; 4]; 4],
     /// Per-zone multipliers: `[brush_size_mult (0=disabled), bristle_density_mult, grain_mult, paint_opacity_mult]`.
     pub zone_mods: [[f32; 4]; 4],
+    /// `[medium (0=Oil, 1=Impasto, 2=Watercolor), edge_overhang_px, watercolor_edge_darkening, watercolor_granulation]`
+    pub medium_params: [f32; 4],
 }
 
 impl PainterlyUniform {
     pub fn from_settings(p: &PainterlySettings) -> Self {
-        Self::from_settings_with_history(p, false)
+        Self::from_settings_with_state(p, false, None)
     }
 
     pub fn from_settings_with_history(p: &PainterlySettings, history_valid: bool) -> Self {
+        Self::from_settings_with_state(p, history_valid, None)
+    }
+
+    pub fn from_settings_with_state(
+        p: &PainterlySettings,
+        history_valid: bool,
+        cpu_visible_count: Option<u32>,
+    ) -> Self {
         let mut flags = 0u32;
         if p.ink_outline_enabled {
             flags |= 1 << 0;
@@ -528,13 +538,13 @@ impl PainterlyUniform {
                 p.ink_outline_thickness.clamp(0.15, 4.0),
                 p.ink_outline_handmade.clamp(0.0, 1.0),
                 flags as f32,
-                0.0,
+                p.watercolor_paper_reserve.clamp(0.0, 1.0),
             ],
             frame_col: [
                 srgb_to_linear_f32(p.frame_color_srgb[0]),
                 srgb_to_linear_f32(p.frame_color_srgb[1]),
                 srgb_to_linear_f32(p.frame_color_srgb[2]),
-                0.0,
+                cpu_visible_count.map(|n| n as f32).unwrap_or(-1.0),
             ],
             history_a: [
                 p.history_retention.clamp(0.0, 0.98),
@@ -553,6 +563,16 @@ impl PainterlyUniform {
             ],
             zone_bounds,
             zone_mods,
+            medium_params: [
+                match p.medium {
+                    PainterlyMedium::Oil => 0.0,
+                    PainterlyMedium::Impasto => 1.0,
+                    PainterlyMedium::Watercolor => 2.0,
+                },
+                p.edge_overhang_px.clamp(0.0, 10.0),
+                p.watercolor_edge_darkening.clamp(0.0, 1.0),
+                p.watercolor_granulation.clamp(0.0, 1.0),
+            ],
         }
     }
 }
@@ -716,7 +736,7 @@ mod tests {
         assert_eq!(std::mem::size_of::<ExposureUniform>(), 48);
         assert_eq!(std::mem::size_of::<ConvolutionBloomUniform>(), 80);
         assert_eq!(std::mem::size_of::<FinalCompositeUniform>(), 80);
-        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 320);
+        assert_eq!(std::mem::size_of::<PainterlyUniform>(), 336);
         assert_eq!(std::mem::size_of::<TemporalUniform>(), 160);
         assert_eq!(std::mem::size_of::<UpscalerUniform>(), 144);
         assert_eq!(std::mem::size_of::<DofUniform>(), 80);

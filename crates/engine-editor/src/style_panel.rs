@@ -6,7 +6,7 @@
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::render_settings::{
     DitherMode, EdgeSupersampleMode, FootprintShape, GlyphCharsetMode, GlyphColorMode,
-    PainterlyReliefLightMode, StylizationPipelineMode,
+    PainterlyMedium, PainterlyReliefLightMode, StylizationPipelineMode,
 };
 use engine_runtime::host::EngineHost;
 
@@ -459,6 +459,17 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                         let mut p = s.painterly.clone();
                         let mut changed = false;
 
+                        egui::ComboBox::from_label("Painting Medium")
+                            .selected_text(p.medium.label())
+                            .show_ui(ui, |ui| {
+                                for m in PainterlyMedium::ALL {
+                                    changed |= ui
+                                        .selectable_value(&mut p.medium, m, m.label())
+                                        .changed();
+                                }
+                            });
+                        ui.separator();
+
                         ui.strong("Brush Geometry");
                         changed |= ui
                             .add(egui::Slider::new(&mut p.brush_size, 0.5..=3.0).text("Brush Size"))
@@ -485,6 +496,12 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             .add(
                                 egui::Slider::new(&mut p.brush_softness, 0.02..=0.45)
                                     .text("Softness"),
+                            )
+                            .changed();
+                        changed |= ui
+                            .add(
+                                egui::Slider::new(&mut p.edge_overhang_px, 0.0..=10.0)
+                                    .text("Silhouette Overhang (px)"),
                             )
                             .changed();
 
@@ -580,87 +597,123 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                         }
 
                         ui.separator();
-                        ui.strong("Impasto Relief & Paper");
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.relief_strength, 0.0..=1.5)
-                                    .text("Impasto Relief"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.impasto_specular, 0.0..=0.8)
-                                    .text("Ridge Specular"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.paper_strength, 0.0..=1.0)
-                                    .text("Paper Texture"),
-                            )
-                            .changed();
-                        if p.paper_strength > 1e-4 || p.frame_enabled {
+                        if p.medium == PainterlyMedium::Watercolor {
+                            ui.strong("Watercolor Physics & Paper");
                             changed |= ui
                                 .add(
-                                    egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
-                                        .text("Paper Scale"),
+                                    egui::Slider::new(&mut p.watercolor_edge_darkening, 0.0..=1.0)
+                                        .text("Edge Pigment Pooling"),
                                 )
                                 .changed();
-                        }
-                        if p.relief_strength > 1e-4
-                            || p.paper_strength > 1e-4
-                            || p.impasto_specular > 1e-4
-                        {
-                            egui::ComboBox::from_label("Relief Light Source")
-                                .selected_text(p.relief_light_mode.label())
-                                .show_ui(ui, |ui| {
-                                    for mode in PainterlyReliefLightMode::ALL {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.watercolor_granulation, 0.0..=1.0)
+                                        .text("Paper Granulation"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.watercolor_paper_reserve, 0.0..=1.0)
+                                        .text("Highlight Paper Reserve"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.paper_strength, 0.0..=1.0)
+                                        .text("Cold-Press Paper Tooth"),
+                                )
+                                .changed();
+                            if p.paper_strength > 1e-4 || p.frame_enabled {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
+                                            .text("Paper Scale"),
+                                    )
+                                    .changed();
+                            }
+                        } else {
+                            ui.strong("Impasto Relief & Canvas");
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.relief_strength, 0.0..=1.5)
+                                        .text("Impasto Relief"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.impasto_specular, 0.0..=0.8)
+                                        .text("Ridge Specular"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.paper_strength, 0.0..=1.0)
+                                        .text("Canvas / Paper Texture"),
+                                )
+                                .changed();
+                            if p.paper_strength > 1e-4 || p.frame_enabled {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
+                                            .text("Canvas Scale"),
+                                    )
+                                    .changed();
+                            }
+                            if p.relief_strength > 1e-4
+                                || p.paper_strength > 1e-4
+                                || p.impasto_specular > 1e-4
+                            {
+                                egui::ComboBox::from_label("Relief Light Source")
+                                    .selected_text(p.relief_light_mode.label())
+                                    .show_ui(ui, |ui| {
+                                        for mode in PainterlyReliefLightMode::ALL {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut p.relief_light_mode,
+                                                    mode,
+                                                    mode.label(),
+                                                )
+                                                .changed();
+                                        }
+                                    });
+                                if p.relief_light_mode == PainterlyReliefLightMode::Point2D {
+                                    ui.horizontal(|ui| {
+                                        ui.label("Point UV:");
                                         changed |= ui
-                                            .selectable_value(
-                                                &mut p.relief_light_mode,
-                                                mode,
-                                                mode.label(),
+                                            .add(
+                                                egui::DragValue::new(&mut p.relief_point_uv[0])
+                                                    .speed(0.01)
+                                                    .range(0.0..=1.0),
                                             )
                                             .changed();
-                                    }
-                                });
-                            if p.relief_light_mode == PainterlyReliefLightMode::Point2D {
-                                ui.horizontal(|ui| {
-                                    ui.label("Point UV:");
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut p.relief_point_uv[0])
-                                                .speed(0.01)
-                                                .range(0.0..=1.0),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::DragValue::new(&mut p.relief_point_uv[1])
-                                                .speed(0.01)
-                                                .range(0.0..=1.0),
-                                        )
-                                        .changed();
-                                });
+                                        changed |= ui
+                                            .add(
+                                                egui::DragValue::new(&mut p.relief_point_uv[1])
+                                                    .speed(0.01)
+                                                    .range(0.0..=1.0),
+                                            )
+                                            .changed();
+                                    });
+                                }
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.light_offset_xy[0], -2.0..=2.0)
+                                            .text("Light Offset X"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.light_offset_xy[1], -2.0..=2.0)
+                                            .text("Light Offset Y"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.light_height, 0.1..=2.5)
+                                            .text("Light Height"),
+                                    )
+                                    .changed();
                             }
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.light_offset_xy[0], -2.0..=2.0)
-                                        .text("Light Offset X"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.light_offset_xy[1], -2.0..=2.0)
-                                        .text("Light Offset Y"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.light_height, 0.1..=2.5)
-                                        .text("Light Height"),
-                                )
-                                .changed();
                         }
 
                         ui.separator();

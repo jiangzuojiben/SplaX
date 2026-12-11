@@ -1360,6 +1360,32 @@ impl LitEdgeMode {
     }
 }
 
+/// Painting medium profile driving underpainting, stroke physics, and resolve lighting.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum PainterlyMedium {
+    /// Arcane/Fortiche-inspired sculpted oil painting (planar Kuwahara block-in, crisp silhouette control, warm/cool shifts).
+    #[default]
+    Oil = 0,
+    /// Heavy-body impasto oil with pronounced paint ridges, bristle load & exposure-calibrated varnish catchlights.
+    Impasto = 1,
+    /// Luminous cold-press watercolor wash (wet-on-wet diffusion, highlight paper reserve, edge darkening, granulation & matte pen ink).
+    Watercolor = 2,
+}
+
+impl PainterlyMedium {
+    pub const ALL: [Self; 3] = [Self::Oil, Self::Impasto, Self::Watercolor];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Oil => "Oil Painting (Sculpted)",
+            Self::Impasto => "Thick Impasto (Heavy-Body)",
+            Self::Watercolor => "Watercolor (Cold-Press Wash)",
+        }
+    }
+}
+
 /// Impasto relief lighting source mode for `PainterlyImpasto`.
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
@@ -1513,6 +1539,18 @@ pub struct PainterlySettings {
     pub relief_point_uv: [f32; 2],
     /// Up to 4 HSV-zoned brush parameter multipliers (`hue_range`, `sat_min`, `val_min`).
     pub brush_zones: [PainterlyBrushZone; 4],
+
+    // ── Painterly 3.0 (Medium Differentiation, Silhouette Overhang & Watercolor Physics) ──
+    /// Active painting medium (`Oil` / `Impasto` / `Watercolor`).
+    pub medium: PainterlyMedium,
+    /// Maximum organic brushstroke overhang past depth/object silhouettes in pixels (`0.0..=10.0`).
+    pub edge_overhang_px: f32,
+    /// Watercolor pigment pooling / darkening along drying wash contours (`0.0..=1.0`).
+    pub watercolor_edge_darkening: f32,
+    /// Watercolor mineral pigment settling into cold-press paper valleys (`0.0..=1.0`).
+    pub watercolor_granulation: f32,
+    /// Watercolor sunlit highlight paper reserve / breathing white (`0.0..=1.0`).
+    pub watercolor_paper_reserve: f32,
 }
 
 impl Default for PainterlySettings {
@@ -1522,40 +1560,40 @@ impl Default for PainterlySettings {
 }
 
 impl PainterlySettings {
-    /// Balanced procedural oil painting preset (inspired by Maxime Heckel's `Oil painting`).
+    /// Arcane/Fortiche-inspired sculpted oil painting preset (crisp planar forms, smooth ETF flow & warm/cool shadows).
     pub fn oil_default() -> Self {
         Self {
-            brush_size: 1.35,
-            brush_length: 1.45,
-            brush_thinness: 1.10,
-            brush_roundness: 0.62,
-            brush_bend: 0.22,
-            brush_softness: 0.14,
-            bristle_density: 24.0,
-            grain_strength: 0.65,
-            streak_length: 1.50,
-            edge_paint_load: 0.35,
-            paint_opacity: 0.86,
-            hue_variation: 0.035,
-            value_variation: 0.08,
-            saturation_boost: 1.15,
-            flow_align_strength: 0.65,
+            brush_size: 1.00,
+            brush_length: 1.35,
+            brush_thinness: 1.18,
+            brush_roundness: 0.48,
+            brush_bend: 0.16,
+            brush_softness: 0.11,
+            bristle_density: 26.0,
+            grain_strength: 0.52,
+            streak_length: 1.65,
+            edge_paint_load: 0.32,
+            paint_opacity: 0.84,
+            hue_variation: 0.025,
+            value_variation: 0.065,
+            saturation_boost: 1.14,
+            flow_align_strength: 0.88,
             depth_adaptive_enabled: true,
-            depth_influence: 0.65,
-            detail_influence: 0.85,
-            min_size_mult: 0.65,
-            max_size_mult: 1.65,
-            relief_strength: 0.40,
-            impasto_specular: 0.18,
-            paper_strength: 0.18,
+            depth_influence: 0.35,
+            detail_influence: 0.92,
+            min_size_mult: 0.42,
+            max_size_mult: 1.35,
+            relief_strength: 0.36,
+            impasto_specular: 0.16,
+            paper_strength: 0.14,
             paper_scale: 1.0,
             light_offset_xy: [0.0, 0.0],
             light_height: 0.65,
             ink_outline_enabled: false,
-            ink_outline_color_srgb: [0.09, 0.09, 0.086],
-            ink_outline_opacity: 0.90,
-            ink_outline_thickness: 0.55,
-            ink_outline_handmade: 0.85,
+            ink_outline_color_srgb: [0.09, 0.08, 0.10],
+            ink_outline_opacity: 0.72,
+            ink_outline_thickness: 0.45,
+            ink_outline_handmade: 0.80,
             ink_over_paint: true,
             frame_enabled: false,
             frame_margin_px: 48.0,
@@ -1564,46 +1602,51 @@ impl PainterlySettings {
             history_retention: 0.85,
             motion_repaint_threshold: 0.04,
             camera_reproject: true,
-            mixbox_blend: 0.0,
+            mixbox_blend: 0.35,
             relief_light_mode: PainterlyReliefLightMode::SceneSun,
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
+            medium: PainterlyMedium::Oil,
+            edge_overhang_px: 2.0,
+            watercolor_edge_darkening: 0.0,
+            watercolor_granulation: 0.0,
+            watercolor_paper_reserve: 0.0,
         }
     }
 
-    /// Thick, expressive palette-knife & heavy-body oil impasto preset.
+    /// Thick, expressive palette-knife & heavy-body oil impasto preset (sculpted paint ridges & exposure-calibrated catchlights).
     pub fn impasto_default() -> Self {
         Self {
-            brush_size: 1.55,
-            brush_length: 1.60,
+            brush_size: 1.15,
+            brush_length: 1.45,
             brush_thinness: 1.05,
-            brush_roundness: 0.42,
-            brush_bend: 0.30,
-            brush_softness: 0.10,
+            brush_roundness: 0.36,
+            brush_bend: 0.24,
+            brush_softness: 0.08,
             bristle_density: 32.0,
-            grain_strength: 0.95,
+            grain_strength: 0.85,
             streak_length: 1.85,
             edge_paint_load: 0.65,
-            paint_opacity: 0.94,
-            hue_variation: 0.05,
-            value_variation: 0.11,
-            saturation_boost: 1.24,
-            flow_align_strength: 0.78,
+            paint_opacity: 0.92,
+            hue_variation: 0.038,
+            value_variation: 0.09,
+            saturation_boost: 1.20,
+            flow_align_strength: 0.90,
             depth_adaptive_enabled: true,
-            depth_influence: 0.55,
+            depth_influence: 0.30,
             detail_influence: 0.90,
-            min_size_mult: 0.60,
-            max_size_mult: 1.85,
-            relief_strength: 0.78,
-            impasto_specular: 0.30,
+            min_size_mult: 0.45,
+            max_size_mult: 1.50,
+            relief_strength: 0.72,
+            impasto_specular: 0.28,
             paper_strength: 0.12,
             paper_scale: 1.0,
-            light_offset_xy: [0.2, 0.25],
-            light_height: 0.50,
+            light_offset_xy: [0.18, 0.22],
+            light_height: 0.52,
             ink_outline_enabled: false,
-            ink_outline_color_srgb: [0.09, 0.09, 0.086],
-            ink_outline_opacity: 0.90,
-            ink_outline_thickness: 0.55,
+            ink_outline_color_srgb: [0.09, 0.08, 0.10],
+            ink_outline_opacity: 0.78,
+            ink_outline_thickness: 0.50,
             ink_outline_handmade: 0.85,
             ink_over_paint: true,
             frame_enabled: false,
@@ -1613,47 +1656,52 @@ impl PainterlySettings {
             history_retention: 0.85,
             motion_repaint_threshold: 0.04,
             camera_reproject: true,
-            mixbox_blend: 0.0,
+            mixbox_blend: 0.40,
             relief_light_mode: PainterlyReliefLightMode::SceneSun,
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
+            medium: PainterlyMedium::Impasto,
+            edge_overhang_px: 3.0,
+            watercolor_edge_darkening: 0.0,
+            watercolor_granulation: 0.0,
+            watercolor_paper_reserve: 0.0,
         }
     }
 
-    /// Translucent cold-press paper watercolor wash with subtle handmade ink contours.
+    /// Luminous cold-press paper watercolor wash (wet-on-wet pigment pooling, highlight paper reserve, granulation & fine pen ink).
     pub fn watercolor_default() -> Self {
         Self {
-            brush_size: 1.50,
-            brush_length: 1.30,
-            brush_thinness: 0.95,
-            brush_roundness: 0.85,
-            brush_bend: 0.15,
-            brush_softness: 0.28,
-            bristle_density: 14.0,
-            grain_strength: 0.25,
-            streak_length: 1.10,
-            edge_paint_load: 0.48,
-            paint_opacity: 0.54,
-            hue_variation: 0.025,
-            value_variation: 0.06,
-            saturation_boost: 1.08,
-            flow_align_strength: 0.45,
+            brush_size: 1.12,
+            brush_length: 1.25,
+            brush_thinness: 0.98,
+            brush_roundness: 0.88,
+            brush_bend: 0.14,
+            brush_softness: 0.32,
+            bristle_density: 12.0,
+            grain_strength: 0.20,
+            streak_length: 1.15,
+            edge_paint_load: 0.52,
+            paint_opacity: 0.48,
+            hue_variation: 0.022,
+            value_variation: 0.055,
+            saturation_boost: 1.12,
+            flow_align_strength: 0.72,
             depth_adaptive_enabled: true,
-            depth_influence: 0.70,
-            detail_influence: 0.75,
-            min_size_mult: 0.70,
-            max_size_mult: 1.75,
-            relief_strength: 0.08,
-            impasto_specular: 0.02,
-            paper_strength: 0.46,
+            depth_influence: 0.40,
+            detail_influence: 0.82,
+            min_size_mult: 0.48,
+            max_size_mult: 1.45,
+            relief_strength: 0.0,
+            impasto_specular: 0.0,
+            paper_strength: 0.55,
             paper_scale: 1.15,
             light_offset_xy: [0.0, 0.0],
             light_height: 0.85,
             ink_outline_enabled: true,
-            ink_outline_color_srgb: [0.11, 0.10, 0.12],
-            ink_outline_opacity: 0.68,
-            ink_outline_thickness: 0.50,
-            ink_outline_handmade: 0.92,
+            ink_outline_color_srgb: [0.14, 0.12, 0.15],
+            ink_outline_opacity: 0.58,
+            ink_outline_thickness: 0.45,
+            ink_outline_handmade: 0.88,
             ink_over_paint: true,
             frame_enabled: false,
             frame_margin_px: 54.0,
@@ -1662,10 +1710,15 @@ impl PainterlySettings {
             history_retention: 0.85,
             motion_repaint_threshold: 0.04,
             camera_reproject: true,
-            mixbox_blend: 0.0,
+            mixbox_blend: 0.78,
             relief_light_mode: PainterlyReliefLightMode::SceneSun,
             relief_point_uv: [0.5, 0.5],
             brush_zones: std::array::from_fn(|_| PainterlyBrushZone::default()),
+            medium: PainterlyMedium::Watercolor,
+            edge_overhang_px: 2.0,
+            watercolor_edge_darkening: 0.65,
+            watercolor_granulation: 0.45,
+            watercolor_paper_reserve: 0.35,
         }
     }
 }
@@ -2629,9 +2682,18 @@ mod tests {
         let mut s_wc = RenderSettings::default();
         s_wc.apply_painterly_watercolor_preset();
         assert_eq!(s_wc.pipeline_mode, StylizationPipelineMode::PainterlyImpasto);
+        assert_eq!(s_oil.painterly.medium, PainterlyMedium::Oil);
+        assert_eq!(s_impasto.painterly.medium, PainterlyMedium::Impasto);
+        assert_eq!(s_wc.painterly.medium, PainterlyMedium::Watercolor);
         assert!(s_wc.painterly.paper_strength > s_oil.painterly.paper_strength);
         assert!(s_wc.painterly.paint_opacity < s_oil.painterly.paint_opacity);
+        assert!(s_wc.painterly.watercolor_edge_darkening > 0.5);
+        assert!(s_wc.painterly.watercolor_granulation > 0.3);
+        assert!(s_wc.painterly.watercolor_paper_reserve > 0.2);
         assert!(s_wc.painterly.ink_outline_enabled);
+        let legacy_paint: PainterlySettings = serde_json::from_str(r#"{"brush_size":1.2}"#).unwrap();
+        assert_eq!(legacy_paint.medium, PainterlyMedium::Oil);
+        assert!((legacy_paint.edge_overhang_px - 2.0).abs() < 1e-5);
 
         // 4. StyleUniform packing via to_uniform + Pod byte representation
         s_pixel.footprint_override = Some(FootprintShape::Diamond);

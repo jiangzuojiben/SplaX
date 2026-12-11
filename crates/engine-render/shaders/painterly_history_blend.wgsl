@@ -16,6 +16,7 @@ struct PainterlyUniform {
     relief_point: vec4<f32>,   // x=point_u, y=point_v, z=history_valid, w=camera_reproject
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
+    medium_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> paint_u: PainterlyUniform;

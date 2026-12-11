@@ -1,11 +1,14 @@
-// Painterly Pass 3: 3DGS-Native Procedural Layered Impasto Brushstrokes (`painterly_splat.wgsl`).
-// Reuses `projected`, `sorted_indices`, and `draw_indirect.opaque` (zero extra projection/sorting!).
-// Each 3D splat renders as a 3D-world-locked procedural brushstroke with:
-//   - Structure-tensor axial flow alignment & depth/detail adaptive sizing
-//   - Parabolic centerline bend + rounded-rectangle-to-ellipse SDF
-//   - Procedural bristle tracks + edge paint load rim + loaded-start to dry-feathered-end taper
-//   - Canvas-anchored cold-press paper tooth + per-splat HSV/warm-cool pigment variation
-//   - Hardware alpha blending into `paint_color` (Rgba16Float) + `paint_height` (Rgba16Float)
+// Prepended with `common/pbr_brdf.wgsl` (provides `decode_octahedral_normal`).
+// Painterly Pass 3: 3DGS-Native 3-Layer Coarse-to-Fine Brushstrokes (`painterly_splat.wgsl`).
+// Reads bounded 3D-anchored `stroke_list` emitted by `painterly_seed.wgsl` across 3 ordered indirect draws:
+//   - Layer 0 (24px tiles): Broad planar oil/watercolor block-in on low-detail surfaces
+//   - Layer 1 (12px tiles): Mid-scale directional form strokes following smoothed ETF flow
+//   - Layer 2 ( 6px tiles): Crisp fine detail, architectural edges & luminous highlight accents
+// Features:
+//   - Decoupled from raw `splat_scale` inflation (no 56x38px giant confetti stickers!)
+//   - Fragment-level `gbuf_depth` + `gbuf_normal` + `gbuf_instance` silhouette & corner guard
+//   - HDR highlight shoulder compression so bright streetlamps stay crisp instead of nuclear smudges
+//   - Medium-specific shading: Oil/Impasto sculpted ridges vs Watercolor Edge Darkening & matte granulation
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -27,20 +30,21 @@ struct StyleUniform {
 };
 
 struct PainterlyUniform {
-    brush_a: vec4<f32>,   // x=brush_size, y=brush_length, z=brush_thinness, w=brush_roundness
-    brush_b: vec4<f32>,   // x=brush_bend, y=brush_softness, z=bristle_density, w=grain_strength
-    brush_c: vec4<f32>,   // x=streak_length, y=edge_paint_load, z=paint_opacity, w=saturation_boost
-    flow_a: vec4<f32>,    // x=hue_variation, y=value_variation, z=flow_align_strength, w=depth_influence
-    flow_b: vec4<f32>,    // x=detail_influence, y=min_size_mult, z=max_size_mult, w=depth_adaptive_enabled
-    impasto_a: vec4<f32>, // x=relief_strength, y=impasto_specular, z=paper_strength, w=paper_scale
-    impasto_b: vec4<f32>, // x=light_offset_x, y=light_offset_y, z=light_height, w=frame_margin_px
-    ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
-    ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
-    frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
-    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
+    brush_a: vec4<f32>,      // x=brush_size, y=brush_length, z=brush_thinness, w=brush_roundness
+    brush_b: vec4<f32>,      // x=brush_bend, y=brush_softness, z=bristle_density, w=grain_strength
+    brush_c: vec4<f32>,      // x=streak_length, y=edge_paint_load, z=paint_opacity, w=saturation_boost
+    flow_a: vec4<f32>,       // x=hue_variation, y=value_variation, z=flow_align_strength, w=depth_influence
+    flow_b: vec4<f32>,       // x=detail_influence, y=min_size_mult, z=max_size_mult, w=depth_adaptive_enabled
+    impasto_a: vec4<f32>,    // x=relief_strength, y=impasto_specular, z=paper_strength, w=paper_scale
+    impasto_b: vec4<f32>,    // x=light_offset_x, y=light_offset_y, z=light_height, w=frame_margin_px
+    ink_a: vec4<f32>,        // xyz=ink_outline_color_linear, w=ink_outline_opacity
+    ink_b: vec4<f32>,        // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=wc_paper_reserve
+    frame_col: vec4<f32>,    // xyz=frame_color_linear, w=cpu_visible_override
+    history_a: vec4<f32>,    // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
     relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
+    medium_params: vec4<f32>, // x=medium(0=Oil,1=Impasto,2=Watercolor), y=edge_overhang_px, z=wc_edge_darkening, w=wc_granulation
 };
 
 struct ProjectedSplat {
@@ -56,20 +60,25 @@ struct ProjectedSplat {
 @group(0) @binding(1) var<uniform> style: StyleUniform;
 @group(0) @binding(2) var<uniform> paint_u: PainterlyUniform;
 @group(0) @binding(3) var<storage, read> projected: array<ProjectedSplat>;
-@group(0) @binding(4) var<storage, read> sorted_indices: array<u32>;
+@group(0) @binding(4) var<storage, read> stroke_list: array<vec2<u32>>;
 @group(0) @binding(5) var<storage, read> exposure_state: array<vec4<f32>>;
 @group(0) @binding(6) var scene_hdr: texture_2d<f32>;
 @group(0) @binding(7) var gbuf_depth: texture_2d<f32>;
 @group(0) @binding(8) var gbuf_albedo: texture_2d<f32>;
-@group(0) @binding(9) var paint_tensor: texture_2d<f32>;
-@group(0) @binding(10) var paper_tex: texture_2d<f32>;
+@group(0) @binding(9) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(10) var gbuf_instance: texture_2d<u32>;
+@group(0) @binding(11) var paint_tensor: texture_2d<f32>;
+@group(0) @binding(12) var paper_tex: texture_2d<f32>;
 
 struct VsOut {
     @builtin(position) clip_pos: vec4<f32>,
-    @location(0) local_uv: vec2<f32>,       // normalized brush coordinates in [-pad, +pad]
-    @location(1) stroke_rgb_op: vec4<f32>,  // rgb = linear lit HDR pigment, a = stroke opacity
-    @location(2) brush_params: vec4<f32>,   // x = bend_signed, y = roundness, z = seed_phase, w = height_scale
-    @location(3) zone_mods: vec2<f32>,      // x = bristle_mult, y = grain_mult
+    @location(0) local_uv: vec2<f32>,             // normalized brush coordinates in [-pad, +pad]
+    @location(1) stroke_rgb_op: vec4<f32>,        // rgb = linear lit HDR pigment, a = stroke opacity
+    @location(2) brush_params: vec4<f32>,         // x = bend_signed, y = roundness, z = seed_phase, w = height_scale
+    @location(3) zone_mods: vec2<f32>,            // x = bristle_mult, y = grain_mult
+    @location(4) center_depth_layer: vec4<f32>,   // xy = center_px, z = stroke_depth, w = layer_id
+    @location(5) stroke_norm: vec3<f32>,          // world-space surface normal at stroke center
+    @location(6) @interpolate(flat) stroke_inst: u32,
 };
 
 struct FsOut {
@@ -86,7 +95,7 @@ const QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0,  1.0)
 );
 
-const PI: f32 = 3.14159265;
+const PI_LOCAL: f32 = 3.14159265;
 
 fn hash_u32(x: u32) -> f32 {
     var h = x;
@@ -98,7 +107,6 @@ fn hash_u32(x: u32) -> f32 {
     return f32(h & 0xFFFFFFu) / 16777216.0;
 }
 
-// Perceptual hue rotation in linear RGB around luma axis (Rodrigues rotation around (1,1,1)/sqrt(3))
 fn rotate_hue_linear(col: vec3<f32>, angle_rad: f32) -> vec3<f32> {
     let k = vec3<f32>(0.57735027);
     let c = cos(angle_rad);
@@ -124,7 +132,7 @@ fn mixbox_lerp_hdr(a: vec3<f32>, b: vec3<f32>, t_in: f32) -> vec3<f32> {
     let ks = mix(mixbox_rgb_to_ks(an), mixbox_rgb_to_ks(bn), t);
     let km = mixbox_ks_to_rgb(ks) * peak;
     let lin = mix(a, b, t);
-    return mix(lin, km, 0.78);
+    return mix(lin, km, 0.80);
 }
 
 fn rgb_to_hsv(c_in: vec3<f32>) -> vec3<f32> {
@@ -175,10 +183,20 @@ fn vs_main(
     @builtin(instance_index) iid: u32
 ) -> VsOut {
     var out: VsOut;
-    let splat_idx = sorted_indices[iid];
+    if (iid >= arrayLength(&stroke_list)) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    let entry = stroke_list[iid];
+    let splat_idx = entry.x;
+    let layer_id = entry.y;
+    if (splat_idx >= arrayLength(&projected)) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+
     let p = projected[splat_idx];
     let radius = p.center_depth_radius.w;
-
     if (radius <= 0.0) {
         out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
         return out;
@@ -190,7 +208,17 @@ fn vs_main(
     let center_px = p.center_depth_radius.xy;
     let ipx = clamp(vec2<i32>(floor(center_px)), vec2<i32>(0), dims - vec2<i32>(1));
 
-    // Stable per-splat random traits (3D-coherent across camera motion!)
+    // Double-check surface visibility (defensive guard against stale/empty slots)
+    let g_depth = textureLoad(gbuf_depth, ipx, 0).r;
+    let g_alb_a = textureLoad(gbuf_albedo, ipx, 0).a;
+    if (g_alb_a < 0.08 || g_depth <= 1e-4 || g_depth >= 900.0) {
+        out.clip_pos = vec4<f32>(2.0, 2.0, 2.0, 1.0);
+        return out;
+    }
+    let g_inst = textureLoad(gbuf_instance, ipx, 0).r;
+    let g_norm = decode_octahedral_normal(textureLoad(gbuf_normal, ipx, 0).xy);
+
+    // Stable 3D-world-locked random traits per splat
     let meta_bits = bitcast<u32>(p.normal_meta.w);
     let seed_byte = (meta_bits >> 24u) & 0xFFu;
     let h0 = hash_u32(splat_idx * 1664525u + seed_byte * 1013904223u + 17u);
@@ -198,64 +226,89 @@ fn vs_main(
     let h2 = hash_u32(splat_idx * 1103515245u + seed_byte * 668265263u + 97u);
     let h3 = hash_u32(splat_idx * 636413622u + seed_byte * 2147483647u + 131u);
 
-    // Correlated stroke profile (broad / dab / streak) matching painting9
+    // Correlated stroke profile (broad swipe / sculpted dab / crisp accent)
     var len_var = 1.0;
     var wid_var = 1.0;
     var round_off = 0.0;
-    if (h0 < 0.30) {
-        // Broad impasto swipe
-        len_var = 1.08 + h1 * 0.22;
-        wid_var = 1.00 + h2 * 0.18;
-        round_off = -0.14;
-    } else if (h0 < 0.68) {
-        // Painterly oval dab
-        len_var = 0.80 + h1 * 0.25;
-        wid_var = 0.85 + h2 * 0.20;
-        round_off = 0.18;
+    if (h0 < 0.34) {
+        len_var = 1.05 + h1 * 0.20;
+        wid_var = 0.96 + h2 * 0.16;
+        round_off = -0.10;
+    } else if (h0 < 0.72) {
+        len_var = 0.84 + h1 * 0.22;
+        wid_var = 0.88 + h2 * 0.18;
+        round_off = 0.14;
     } else {
-        // Expressive directional streak
-        len_var = 1.18 + h1 * 0.32;
-        wid_var = 0.68 + h2 * 0.18;
-        round_off = -0.06;
+        len_var = 1.14 + h1 * 0.24;
+        wid_var = 0.72 + h2 * 0.16;
+        round_off = -0.05;
     }
 
-    // Evaluate HSV 4-zone brush modulation early so size & pigment respond cohesively
     let zmod = eval_brush_zone_mod(max(p.color_ramp.rgb, vec3<f32>(0.0)));
-
-    // Sample screen-space structure tensor & depth/detail adaptive size factor
     let tensor = textureLoad(paint_tensor, ipx, 0);
+    let t_conf = length(tensor.xy);
     let adaptive_scale = tensor.w;
-    let size_mult = paint_u.brush_a.x * adaptive_scale * zmod.x;
 
-    // Extract true 1-sigma 2D projected splat radii from `inv_axes` (which has 1.85x baked in `project_splats`)
+    // ─── Smoothed ETF-Dominant Orientation (fixes jittery isotropic mesh-splat angles) ───
     let inv_s1 = max(length(p.inv_axes.xy), 1e-4);
-    let inv_s2 = max(length(p.inv_axes.zw), 1e-4);
-    let r1 = (1.0 / inv_s1) * 0.54;
-    let r2 = (1.0 / inv_s2) * 0.54;
     let splat_dir1 = p.inv_axes.xy / inv_s1;
     let theta_splat = atan2(splat_dir1.y, splat_dir1.x);
 
-    // Axial shortest-angle interpolation toward structure tensor edge tangent (theta === theta + pi)
-    let t_conf = length(tensor.xy);
+    // Fallback smooth surface-normal tangent when ETF confidence is weak on flat planes
+    let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+    let n_view = view_rot * g_norm;
+    let norm_tangent = vec2<f32>(-n_view.y, n_view.x);
+    let theta_fallback = select(theta_splat, atan2(norm_tangent.y, norm_tangent.x), length(norm_tangent) > 0.15);
+
     let theta_tensor = 0.5 * atan2(tensor.y, tensor.x);
-    var delta = theta_tensor - theta_splat;
-    delta = delta - PI * round(delta / PI);
-    // Natural hand angle jitter prevents mechanical concentric rings on smooth spheres
-    let angle_jitter = (h3 - 0.5) * 0.52 * (1.0 - t_conf * 0.55);
-    let theta_final = theta_splat + delta * paint_u.flow_a.z * clamp(t_conf * 1.25, 0.0, 1.0) + angle_jitter;
+    var delta = theta_tensor - theta_fallback;
+    delta = delta - PI_LOCAL * round(delta / PI_LOCAL);
+    let align_w = clamp(paint_u.flow_a.z * smoothstep(0.04, 0.38, t_conf), 0.0, 1.0);
+    // Subtle hand jitter (stronger on broad L0, tighter on crisp L2 details)
+    let jitter_amp = select(select(0.24, 0.17, layer_id == 1u), 0.10, layer_id >= 2u);
+    let angle_jitter = (h3 - 0.5) * jitter_amp * (1.0 - t_conf * 0.55);
+    let theta_final = theta_fallback + delta * align_w + angle_jitter;
 
     let u_dir = vec2<f32>(cos(theta_final), sin(theta_final));
     let v_dir = vec2<f32>(-u_dir.y, u_dir.x);
 
-    let base_r = clamp(0.5 * (r1 + r2), 2.2, 16.0);
-    let half_len = clamp(max(r1, base_r) * size_mult * paint_u.brush_a.y * len_var * 0.72, 2.5, 28.0);
+    // ─── Coarse-to-Fine Bounded Stroke Dimensions (100% decoupled from splat_scale blow-up!) ───
+    // Layer 0 (24px tile): broad planar block-in    (len 8..22px, wid 5..13px)
+    // Layer 1 (12px tile): mid-scale form strokes   (len 4.5..12.5px, wid 2.8..7.5px)
+    // Layer 2 ( 6px tile): crisp detail & accents   (len 2.2..6.5px, wid 1.5..4.2px)
+    var base_r = 7.0;
+    var min_len = 4.2;
+    var max_len = 12.5;
+    var min_wid = 2.6;
+    var max_wid = 7.5;
+    if (layer_id == 0u) {
+        base_r = 13.5;
+        min_len = 8.0;
+        max_len = 22.0;
+        min_wid = 5.0;
+        max_wid = 13.0;
+    } else if (layer_id >= 2u) {
+        base_r = 3.4;
+        min_len = 2.2;
+        max_len = 6.5;
+        min_wid = 1.5;
+        max_wid = 4.2;
+    }
+
+    let size_mult = paint_u.brush_a.x * adaptive_scale * zmod.x;
+    let zone_cap = clamp(zmod.x, 0.5, 1.75);
+    let half_len = clamp(
+        base_r * size_mult * paint_u.brush_a.y * len_var * 0.78,
+        min_len,
+        max_len * zone_cap
+    );
     let half_wid = clamp(
-        max(r2, base_r * 0.72) * size_mult / max(paint_u.brush_a.z, 0.4) * wid_var * 0.68,
-        2.0,
-        19.0
+        base_r * size_mult / max(paint_u.brush_a.z, 0.45) * wid_var * 0.62,
+        min_wid,
+        max_wid * zone_cap
     );
 
-    let bend_signed = (h2 * 2.0 - 1.0) * paint_u.brush_b.x;
+    let bend_signed = (h2 * 2.0 - 1.0) * paint_u.brush_b.x * select(1.0, 0.65, layer_id >= 2u);
     let pad_u = 1.12;
     let pad_v = 1.12 + abs(bend_signed) * 0.55;
 
@@ -264,64 +317,62 @@ fn vs_main(
     let offset_px = u_dir * (local_uv.x * half_len) + v_dir * (local_uv.y * half_wid);
     let px = center_px + offset_px;
 
-    // Sample splat-center lit HDR radiance with depth-occlusion guard (prevents foreground light bleed!)
+    // ─── Same-Surface Bilateral 5-Tap Color Sampling + Emissive Spike Shoulder Compression ───
     let exp_mult = max(exposure_state[0].x, 1e-4);
-    let splat_depth = p.center_depth_radius.z;
-    let g_depth = textureLoad(gbuf_depth, ipx, 0).r;
-    let g_alb_a = textureLoad(gbuf_albedo, ipx, 0).a;
-    let depth_tol = max(0.35, splat_depth * 0.075);
-
-    var lit_rgb: vec3<f32>;
-    if (g_alb_a >= 0.08 && abs(g_depth - splat_depth) <= depth_tol) {
-        // Coherent 5-tap center average across same-surface neighbors -> crisp unified brush-dab color
-        var sum_c = textureLoad(scene_hdr, ipx, 0).rgb;
-        var sum_w = 1.0;
-        let offs = array<vec2<i32>, 4>(
-            vec2<i32>( 1,  0),
-            vec2<i32>(-1,  0),
-            vec2<i32>( 0,  1),
-            vec2<i32>( 0, -1)
-        );
-        for (var k = 0; k < 4; k = k + 1) {
-            let np = clamp(ipx + offs[k], vec2<i32>(0), dims - vec2<i32>(1));
-            let nd = textureLoad(gbuf_depth, np, 0).r;
-            if (abs(nd - g_depth) <= depth_tol * 0.6) {
-                sum_c = sum_c + textureLoad(scene_hdr, np, 0).rgb;
-                sum_w = sum_w + 1.0;
-            }
+    let depth_tol = max(0.18, g_depth * 0.055);
+    let c0 = max(textureLoad(scene_hdr, ipx, 0).rgb * exp_mult, vec3<f32>(0.0));
+    var sum_c = c0;
+    var sum_w = 1.0;
+    let offs = array<vec2<i32>, 4>(
+        vec2<i32>( 1,  0),
+        vec2<i32>(-1,  0),
+        vec2<i32>( 0,  1),
+        vec2<i32>( 0, -1)
+    );
+    for (var k = 0; k < 4; k = k + 1) {
+        let np = clamp(ipx + offs[k], vec2<i32>(0), dims - vec2<i32>(1));
+        let nd = textureLoad(gbuf_depth, np, 0).r;
+        let ni = textureLoad(gbuf_instance, np, 0).r;
+        if (abs(nd - g_depth) <= depth_tol && ni == g_inst) {
+            let nc = max(textureLoad(scene_hdr, np, 0).rgb * exp_mult, vec3<f32>(0.0));
+            sum_c = sum_c + nc;
+            sum_w = sum_w + 1.0;
         }
-        lit_rgb = max((sum_c / sum_w) * exp_mult, vec3<f32>(0.0));
-    } else {
-        // Analytical lit fallback for back-to-front splats whose center lies behind a closer occluder
-        let n = normalize(p.normal_meta.xyz + vec3<f32>(0.0, 1e-5, 0.0));
-        let ndl = max(dot(n, style.sun_relight.xyz), 0.0);
-        let shade = style.bg_ambient.w * vec3<f32>(0.85, 0.90, 1.05) + style.sun_color.rgb * (ndl * style.sun_relight.w);
-        lit_rgb = max(p.color_ramp.rgb * shade * exp_mult, vec3<f32>(0.0));
+    }
+    var lit_rgb = sum_c / sum_w;
+
+    // Soft HDR highlight shoulder prevents bright streetlamps from turning into giant neon blobs
+    let raw_lum = dot(lit_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+    let hdr_cap = select(select(2.2, 2.8, layer_id == 1u), 4.2, layer_id >= 2u);
+    if (raw_lum > hdr_cap) {
+        let comp_lum = hdr_cap + (raw_lum - hdr_cap) / (1.0 + (raw_lum - hdr_cap) * 0.65);
+        lit_rgb = lit_rgb * (comp_lum / max(raw_lum, 1e-4));
     }
 
-    // Painterly pigment richness: saturation boost + subtle artistic HSV hue jitter + warm-lit / cool-shadow shift
+    // ─── Arcane-Inspired Chromatic Pigment Richness & Warm-Lit / Cool-Shadow Shifting ───
     let lum = dot(lit_rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     lit_rgb = max(mix(vec3<f32>(lum), lit_rgb, paint_u.brush_c.w), vec3<f32>(0.0));
-    let hue_shift = (h1 - 0.5) * 2.0 * paint_u.flow_a.x * 2.2;
+    let hue_shift = (h1 - 0.5) * 2.0 * paint_u.flow_a.x * 2.0;
     if (abs(hue_shift) > 1e-4) {
         lit_rgb = rotate_hue_linear(lit_rgb, hue_shift);
     }
     let val_mult = 1.0 + (h3 - 0.5) * 2.0 * paint_u.flow_a.y;
-    let warm_cool = clamp((lum - 0.32) * 0.9, -1.0, 1.0) * paint_u.flow_a.y * 0.38;
-    let temp_tint = vec3<f32>(1.0 + warm_cool * 0.35, 1.0 + warm_cool * 0.08, 1.0 - warm_cool * 0.45);
+    let warm_cool = clamp((lum - 0.34) * 0.95, -1.0, 1.0) * paint_u.flow_a.y * 0.48;
+    let temp_tint = vec3<f32>(1.0 + warm_cool * 0.32, 1.0 + warm_cool * 0.06, 1.0 - warm_cool * 0.44);
     if (paint_u.history_a.z > 0.001) {
-        // Kubelka-Munk subtractive Mixbox pigment mixing toward warm ochre light / ultramarine shadow
-        let pigment_target = mix(vec3<f32>(0.06, 0.14, 0.55), vec3<f32>(0.95, 0.80, 0.25), clamp(lum * 0.75 + 0.15, 0.0, 1.0));
+        let pigment_target = mix(vec3<f32>(0.06, 0.14, 0.54), vec3<f32>(0.96, 0.80, 0.26), clamp(lum * 0.75 + 0.15, 0.0, 1.0));
         let km_col = mixbox_lerp_hdr(lit_rgb * val_mult, pigment_target, 0.28);
         lit_rgb = max(mix(lit_rgb * val_mult * temp_tint, km_col, paint_u.history_a.z), vec3<f32>(0.0));
     } else {
         lit_rgb = max(lit_rgb * val_mult * temp_tint, vec3<f32>(0.0));
     }
 
-    let stroke_op = clamp(p.conic_opacity.w * paint_u.brush_c.z * zmod.w * (0.86 + h0 * 0.22), 0.05, 1.0);
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let layer_op_scale = select(select(0.76, 0.88, layer_id == 1u), 0.96, layer_id >= 2u);
+    let wc_scale = select(1.0, 0.72, medium == 2u);
+    let stroke_op = clamp(paint_u.brush_c.z * zmod.w * layer_op_scale * wc_scale * (0.88 + h0 * 0.18), 0.08, 0.98);
     let roundness = clamp(paint_u.brush_a.w + round_off, 0.0, 1.0);
-    // Distinct per-dab paint height lets overlapping strokes create crisp tactile impasto ridges
-    let height_scale = 0.55 + h2 * 0.85;
+    let height_scale = (0.58 + h2 * 0.78) * select(1.0, 0.82, layer_id >= 2u);
 
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
@@ -331,6 +382,9 @@ fn vs_main(
     out.stroke_rgb_op = vec4<f32>(lit_rgb, stroke_op);
     out.brush_params = vec4<f32>(bend_signed, roundness, h3 * 64.0 + h0 * 13.0, height_scale);
     out.zone_mods = zmod.yz;
+    out.center_depth_layer = vec4<f32>(center_px.x, center_px.y, g_depth, f32(layer_id));
+    out.stroke_norm = g_norm;
+    out.stroke_inst = g_inst;
     return out;
 }
 
@@ -364,12 +418,61 @@ fn fs_main(in: VsOut) -> FsOut {
         discard;
     }
 
-    // 2. Rounded-rectangle-to-ellipse SDF with organic edge ripple
-    let corner_r = mix(0.24, 0.96, roundness);
+    // 2. Fragment-Level Depth, Instance & Planar-Corner Silhouette Guard
+    let dims = vec2<i32>(textureDimensions(gbuf_depth));
+    let fpx = clamp(vec2<i32>(floor(in.clip_pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
+    let frag_d = textureLoad(gbuf_depth, fpx, 0).r;
+    let frag_bg = frag_d <= 1e-4 || frag_d >= 900.0;
+    let stroke_d = in.center_depth_layer.z;
+    let depth_tol = max(0.18, min(stroke_d, max(frag_d, 0.15)) * 0.068);
+
+    // 2a. Strict Foreground Protection: a background stroke NEVER paints over a closer foreground object!
+    if (!frag_bg && frag_d < stroke_d - depth_tol) {
+        discard;
+    }
+
+    // 2b. Controlled Silhouette Overhang: prevent foreground poles/leaves/lamps from painting 20px into sky/buildings
+    var sil_mask = 1.0;
+    let frag_inst = textureLoad(gbuf_instance, fpx, 0).r;
+    let past_silhouette = frag_bg
+        || (frag_d > stroke_d + depth_tol)
+        || (frag_inst != in.stroke_inst && abs(frag_d - stroke_d) > depth_tol * 0.35);
+
+    if (past_silhouette) {
+        let overhang = paint_u.medium_params.y;
+        if (overhang <= 0.08) {
+            discard;
+        }
+        let to_center = in.center_depth_layer.xy - in.clip_pos.xy;
+        let dist_c = length(to_center);
+        if (dist_c > 1e-3) {
+            let dir_c = to_center / dist_c;
+            let back_full = clamp(vec2<i32>(floor(in.clip_pos.xy + dir_c * min(overhang, dist_c))), vec2<i32>(0), dims - vec2<i32>(1));
+            let bd_full = textureLoad(gbuf_depth, back_full, 0).r;
+            if (bd_full <= 1e-4 || abs(bd_full - stroke_d) > depth_tol) {
+                discard;
+            }
+            let back_half = clamp(vec2<i32>(floor(in.clip_pos.xy + dir_c * min(overhang * 0.5, dist_c))), vec2<i32>(0), dims - vec2<i32>(1));
+            let bd_half = textureLoad(gbuf_depth, back_half, 0).r;
+            let near_edge = bd_half > 1e-4 && abs(bd_half - stroke_d) <= depth_tol;
+            sil_mask = select(0.45, 0.85, near_edge);
+        }
+    } else {
+        // 2c. Arcane Planar Corner Guard: keep 90-degree architectural corners crisp instead of smearing across planes
+        let frag_n = decode_octahedral_normal(textureLoad(gbuf_normal, fpx, 0).xy);
+        let ndot = dot(frag_n, in.stroke_norm);
+        if (ndot < 0.20) {
+            discard;
+        }
+        sil_mask = smoothstep(0.20, 0.62, ndot);
+    }
+
+    // 3. Rounded-rectangle-to-ellipse SDF with subtle organic edge wobble
+    let corner_r = mix(0.22, 0.96, roundness);
     let d_box = sd_rounded_box(vec2<f32>(u, vb), vec2<f32>(0.96, 0.94), corner_r);
     let d_ell = length(vec2<f32>(u, vb)) - 0.96;
-    let edge_wobble = (noise1d(u * 4.5 + seed_phase) - 0.5) * 0.06
-        + (noise1d(vb * 6.0 + seed_phase * 1.7) - 0.5) * 0.04;
+    let edge_wobble = (noise1d(u * 4.5 + seed_phase) - 0.5) * 0.055
+        + (noise1d(vb * 6.0 + seed_phase * 1.7) - 0.5) * 0.035;
     let d_sdf = mix(d_box, d_ell, roundness * 0.65) + edge_wobble;
 
     let softness = max(paint_u.brush_b.y, 0.02);
@@ -378,7 +481,7 @@ fn fs_main(in: VsOut) -> FsOut {
         discard;
     }
 
-    // 3. Procedural bristle tracks along major stroke axis (subtle fine hairs, never corduroy stripes)
+    // 4. Procedural bristle tracks along major stroke axis
     let bristle_dens = paint_u.brush_b.z * in.zone_mods.x * 0.42;
     let grain_str = paint_u.brush_b.w * in.zone_mods.y;
     let streak_len = max(paint_u.brush_c.x, 0.2);
@@ -388,36 +491,60 @@ fn fs_main(in: VsOut) -> FsOut {
     let b2 = noise1d(track_coord * 2.35 + 19.3 + u * (1.4 / streak_len));
     let bristle = clamp(b1 * 0.62 + b2 * 0.38, 0.0, 1.0);
 
-    // 4. Loaded-start (u = -1) to dry-feathered-end (u = +1) paint falloff
+    // 5. Loaded-start (u = -1) to dry-feathered-end (u = +1) paint falloff
     let along01 = clamp(u * 0.5 + 0.5, 0.0, 1.0);
-    let dry_tail = smoothstep(0.60, 1.02, along01);
-    let dry_mask = clamp(1.0 - dry_tail * (1.0 - bristle) * (0.40 + 0.45 * min(grain_str, 1.2)), 0.0, 1.0);
+    let dry_tail = smoothstep(0.62, 1.02, along01);
+    let dry_mask = clamp(1.0 - dry_tail * (1.0 - bristle) * (0.38 + 0.42 * min(grain_str, 1.2)), 0.0, 1.0);
 
-    // 5. Canvas-anchored cold-press paper tooth (never swims with strokes!)
+    // 6. Canvas-anchored cold-press paper tooth
     let p_px = vec2<i32>(floor(in.clip_pos.xy * paint_u.impasto_a.w)) & vec2<i32>(255);
     let paper_h = textureLoad(paper_tex, p_px, 0).r;
-    let paper_bite = 1.0 - (1.0 - paper_h) * paint_u.impasto_a.z * (0.30 + 0.50 * (1.0 - base_cov));
+    let paper_bite = 1.0 - (1.0 - paper_h) * paint_u.impasto_a.z * (0.28 + 0.50 * (1.0 - base_cov));
 
-    let cov = clamp(base_cov * dry_mask * paper_bite, 0.0, 1.0);
+    let cov = clamp(base_cov * dry_mask * paper_bite * sil_mask, 0.0, 1.0);
     let alpha = clamp(cov * in.stroke_rgb_op.a, 0.0, 1.0);
     if (alpha < 0.025) {
         discard;
     }
 
-    // 6. Physical impasto height profile: crisp raised dab body + thick edge paint load rim + delicate bristle tracks
-    let interior = clamp(-d_sdf, 0.0, 1.0);
-    let dome = pow(clamp(interior * 1.65, 0.0, 1.0), 0.42);
-    let rim_dist = (d_sdf + 0.13) / 0.11;
-    let rim_ridge = exp(-rim_dist * rim_dist) * paint_u.brush_c.y * (1.0 - dry_tail * 0.60);
-    let bristle_ridge = (bristle - 0.5) * 0.18 * min(grain_str, 1.4);
-    let stroke_height = clamp((dome * 0.72 + rim_ridge * 0.95 + bristle_ridge) * height_scale, 0.04, 1.85);
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let is_watercolor = medium == 2u;
 
-    // Subtle intra-stroke bristle micro-shading
-    let bristle_pigment = 1.0 + (bristle - 0.5) * 0.065 * min(grain_str, 1.4) + rim_ridge * 0.04;
-    let out_rgb = max(in.stroke_rgb_op.rgb * bristle_pigment, vec3<f32>(0.0));
+    let interior = clamp(-d_sdf, 0.0, 1.0);
+    let rim_dist = (d_sdf + 0.13) / 0.12;
+    let rim_ridge = exp(-rim_dist * rim_dist) * paint_u.brush_c.y * (1.0 - dry_tail * 0.55);
+
+    var out_rgb: vec3<f32>;
+    var stroke_height: f32;
+    var height_g: f32;
+
+    if (is_watercolor) {
+        // Watercolor dab: translucent pigment pooling (EDGE DARKENING & SATURATION), matte flat paper, granulation!
+        let wc_edge_dark = paint_u.medium_params.z;
+        let wc_gran = paint_u.medium_params.w;
+        let edge_pool = clamp(rim_ridge * wc_edge_dark * 1.15, 0.0, 0.85);
+        let base_l = dot(in.stroke_rgb_op.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        var wc_rgb = max(mix(vec3<f32>(base_l), in.stroke_rgb_op.rgb, 1.0 + edge_pool * 0.42), vec3<f32>(0.0));
+        // Darken drying wash rim & settle into cold-press paper valleys
+        let valley = clamp(1.0 - paper_h, 0.0, 1.0);
+        wc_rgb = wc_rgb * (1.0 - edge_pool * 0.28) * (1.0 - valley * wc_gran * 0.22);
+        out_rgb = max(wc_rgb, vec3<f32>(0.0));
+        stroke_height = 0.02;
+        height_g = clamp(edge_pool, 0.0, 1.0);
+    } else {
+        // Oil / Impasto dab: sculpted raised body + edge paint load rim + crisp bristle ridges
+        let dome = pow(clamp(interior * 1.65, 0.0, 1.0), 0.42);
+        let bristle_ridge = (bristle - 0.5) * 0.20 * min(grain_str, 1.4);
+        let impasto_boost = select(0.85, 1.18, medium == 1u);
+        stroke_height = clamp((dome * 0.70 + rim_ridge * 0.95 + bristle_ridge) * height_scale * impasto_boost, 0.04, 1.85);
+
+        let bristle_pigment = 1.0 + (bristle - 0.5) * 0.07 * min(grain_str, 1.4) + rim_ridge * 0.035;
+        out_rgb = max(in.stroke_rgb_op.rgb * bristle_pigment, vec3<f32>(0.0));
+        height_g = clamp(cov, 0.0, 1.0);
+    }
 
     var out: FsOut;
     out.paint_color = vec4<f32>(out_rgb, alpha);
-    out.paint_height = vec4<f32>(stroke_height, clamp(cov, 0.0, 1.0), 0.0, alpha);
+    out.paint_height = vec4<f32>(stroke_height, height_g, 0.0, alpha);
     return out;
 }

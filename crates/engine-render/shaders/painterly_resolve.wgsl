@@ -1,4 +1,5 @@
-// Painterly Pass 4: Impasto Height-Field Relief Lighting + Cold-Press Paper + Handmade Ink Outlines + Gallery Frame.
+// Painterly Pass 4: Medium-Aware Resolve -> Exposure-Calibrated Impasto Relief Lighting,
+// Arcane Silhouette Rim Polish, Cold-Press Watercolor Paper Granulation, Handmade Ink Outlines & Gallery Frame.
 // Outputs linear HDR `stylized_virtual` (Rgba16Float), ready for FullRes Bloom + 32^3 Tonemap LUT in `final_composite.wgsl`.
 // Prepended with `common/pbr_brdf.wgsl` (provides `decode_octahedral_normal`).
 
@@ -22,20 +23,21 @@ struct StyleUniform {
 };
 
 struct PainterlyUniform {
-    brush_a: vec4<f32>,   // x=brush_size, y=brush_length, z=brush_thinness, w=brush_roundness
-    brush_b: vec4<f32>,   // x=brush_bend, y=brush_softness, z=bristle_density, w=grain_strength
-    brush_c: vec4<f32>,   // x=streak_length, y=edge_paint_load, z=paint_opacity, w=saturation_boost
-    flow_a: vec4<f32>,    // x=hue_variation, y=value_variation, z=flow_align_strength, w=depth_influence
-    flow_b: vec4<f32>,    // x=detail_influence, y=min_size_mult, z=max_size_mult, w=depth_adaptive_enabled
-    impasto_a: vec4<f32>, // x=relief_strength, y=impasto_specular, z=paper_strength, w=paper_scale
-    impasto_b: vec4<f32>, // x=light_offset_x, y=light_offset_y, z=light_height, w=frame_margin_px
-    ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
-    ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
-    frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
-    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
-    relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
+    brush_a: vec4<f32>,
+    brush_b: vec4<f32>,
+    brush_c: vec4<f32>,
+    flow_a: vec4<f32>,
+    flow_b: vec4<f32>,
+    impasto_a: vec4<f32>,
+    impasto_b: vec4<f32>,
+    ink_a: vec4<f32>,
+    ink_b: vec4<f32>,
+    frame_col: vec4<f32>,
+    history_a: vec4<f32>,
+    relief_point: vec4<f32>,
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
+    medium_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
@@ -47,6 +49,7 @@ struct PainterlyUniform {
 @group(0) @binding(6) var gbuf_normal: texture_2d<f32>;
 @group(0) @binding(7) var gbuf_mat_kind: texture_2d<u32>;
 @group(0) @binding(8) var paper_tex: texture_2d<f32>;
+@group(0) @binding(9) var<storage, read> exposure_state: array<vec4<f32>>;
 
 struct VsOut {
     @builtin(position) pos: vec4<f32>,
@@ -85,7 +88,6 @@ fn sample_paper(px: vec2<i32>, scale: f32) -> f32 {
     return textureLoad(paper_tex, sp, 0).r;
 }
 
-// Combined paint + canvas-paper height field (paper tooth damped up to 75% under thick paint, matching painting9!)
 fn combined_height(px: vec2<i32>, dims: vec2<i32>) -> f32 {
     let p = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
     let ph = textureLoad(paint_height, p, 0);
@@ -99,18 +101,18 @@ fn eval_handmade_ink_outline(px_f: vec2<f32>, dims: vec2<i32>) -> f32 {
     let handmade = paint_u.ink_b.y;
     let thickness = clamp(paint_u.ink_b.x, 0.15, 3.0);
 
-    // Multi-frequency screen-stable hand-wobble coordinate warp
+    // Subtle multi-frequency screen-stable hand-wobble warp (tighter so fine architectural lines stay delicate)
     let w1 = vec2<f32>(
-        value_noise(px_f * 0.032 + vec2<f32>(11.3, 4.7)) - 0.5,
-        value_noise(px_f * 0.032 + vec2<f32>(27.1, 19.2)) - 0.5
+        value_noise(px_f * 0.036 + vec2<f32>(11.3, 4.7)) - 0.5,
+        value_noise(px_f * 0.036 + vec2<f32>(27.1, 19.2)) - 0.5
     );
     let w2 = vec2<f32>(
-        value_noise(px_f * 0.11 + vec2<f32>(5.2, 31.8)) - 0.5,
-        value_noise(px_f * 0.11 + vec2<f32>(43.9, 8.4)) - 0.5
+        value_noise(px_f * 0.12 + vec2<f32>(5.2, 31.8)) - 0.5,
+        value_noise(px_f * 0.12 + vec2<f32>(43.9, 8.4)) - 0.5
     );
-    let warped = px_f + (w1 * 3.0 + w2 * 1.1) * handmade;
+    let warped = px_f + (w1 * 1.9 + w2 * 0.75) * handmade;
     let cpx = clamp(vec2<i32>(floor(warped)), vec2<i32>(0), dims - vec2<i32>(1));
-    let step_i = max(1, i32(round(thickness * 1.45)));
+    let step_i = max(1, i32(round(thickness * 1.35)));
 
     let d_c = textureLoad(gbuf_depth, cpx, 0).r;
     let n_c = decode_octahedral_normal(textureLoad(gbuf_normal, cpx, 0).xy);
@@ -130,7 +132,7 @@ fn eval_handmade_ink_outline(px_f: vec2<f32>, dims: vec2<i32>) -> f32 {
         let d_n = textureLoad(gbuf_depth, np, 0).r;
         let n_bg = d_n <= 1e-4 || d_n >= 900.0;
         if (is_bg != n_bg) {
-            edge_strength = max(edge_strength, 1.0);
+            edge_strength = max(edge_strength, 0.95);
             continue;
         }
         if (is_bg) {
@@ -138,19 +140,19 @@ fn eval_handmade_ink_outline(px_f: vec2<f32>, dims: vec2<i32>) -> f32 {
         }
         let k_n = textureLoad(gbuf_mat_kind, np, 0).y;
         if (k_n != k_c && d_n < d_c + 0.05) {
-            edge_strength = max(edge_strength, 0.85);
+            edge_strength = max(edge_strength, 0.78);
         }
-        let rel_d = abs(d_c - d_n) / max(min(d_c, d_n), 0.2);
-        edge_strength = max(edge_strength, smoothstep(0.06, 0.22, rel_d));
+        let rel_d = abs(d_c - d_n) / max(min(d_c, d_n), 0.25);
+        edge_strength = max(edge_strength, smoothstep(0.08, 0.26, rel_d));
 
         let n_n = decode_octahedral_normal(textureLoad(gbuf_normal, np, 0).xy);
         let ndot = dot(n_c, n_n);
-        edge_strength = max(edge_strength, smoothstep(0.65, 0.20, ndot) * 0.72);
+        // Slightly sharper crease threshold so fine textures don't turn into noisy black soot
+        edge_strength = max(edge_strength, smoothstep(0.58, 0.15, ndot) * 0.62);
     }
 
-    // Hand pressure modulation & natural dry-ink breakup
-    let pressure = mix(1.0, 0.55 + 0.65 * value_noise(px_f * 0.045 + vec2<f32>(71.0, 13.0)), handmade);
-    let breakup = mix(1.0, smoothstep(0.18, 0.55, value_noise(px_f * 0.18 + vec2<f32>(3.7, 92.1))), handmade * 0.65);
+    let pressure = mix(1.0, 0.52 + 0.68 * value_noise(px_f * 0.048 + vec2<f32>(71.0, 13.0)), handmade);
+    let breakup = mix(1.0, smoothstep(0.18, 0.56, value_noise(px_f * 0.19 + vec2<f32>(3.7, 92.1))), handmade * 0.65);
     return clamp(edge_strength * pressure * breakup, 0.0, 1.0);
 }
 
@@ -163,11 +165,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let pc = textureLoad(paint_color, ipx, 0);
     let ph_center = textureLoad(paint_height, ipx, 0);
     let paper_center = sample_paper(ipx, paint_u.impasto_a.w);
+    let exp_mult = max(exposure_state[0].x, 1e-4);
 
     let flags = u32(paint_u.ink_b.z + 0.5);
     let ink_enabled = (flags & 1u) != 0u;
     let ink_over_paint = (flags & 2u) != 0u;
     let frame_enabled = (flags & 4u) != 0u;
+    let medium = u32(paint_u.medium_params.x + 0.5);
+    let is_watercolor = medium == 2u;
 
     // Warm gallery rag-paper margin (unlit bare paper where no paint landed)
     let paper_bg = paint_u.frame_col.rgb * (0.965 + 0.065 * (paper_center - 0.5));
@@ -175,68 +180,98 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(paper_bg, 1.0);
     }
 
-    // 1. 3x3 Sobel Height-Field Normal for Impasto Relief Lighting
-    let h00 = combined_height(ipx + vec2<i32>(-1, -1), dims);
-    let h10 = combined_height(ipx + vec2<i32>( 0, -1), dims);
-    let h20 = combined_height(ipx + vec2<i32>( 1, -1), dims);
-    let h01 = combined_height(ipx + vec2<i32>(-1,  0), dims);
-    let h21 = combined_height(ipx + vec2<i32>( 1,  0), dims);
-    let h02 = combined_height(ipx + vec2<i32>(-1,  1), dims);
-    let h12 = combined_height(ipx + vec2<i32>( 0,  1), dims);
-    let h22 = combined_height(ipx + vec2<i32>( 1,  1), dims);
+    var lit_col: vec3<f32>;
 
-    let gx = (-h00 + h20 - 2.0 * h01 + 2.0 * h21 - h02 + h22) * 1.15;
-    let gy = (-h00 - 2.0 * h10 - h20 + h02 + 2.0 * h12 + h22) * 1.15;
-    let n_impasto = normalize(vec3<f32>(-gx, gy, 1.0));
-
-    // 2. View-space relief light linked to scene Sun OR movable 2D Point Relief Light
-    var l_dir: vec3<f32>;
-    var pt_atten = 1.0;
-    if (paint_u.history_a.w > 0.5) {
-        let aspect = f32(dims.x) / f32(max(dims.y, 1));
-        let dxy = paint_u.relief_point.xy - in.uv;
-        l_dir = normalize(vec3<f32>(
-            dxy.x * aspect * 2.2 + paint_u.impasto_b.x,
-            -dxy.y * 2.2 + paint_u.impasto_b.y,
-            max(paint_u.impasto_b.z, 0.12)
-        ));
-        pt_atten = 1.0 / (1.0 + dot(dxy, dxy) * 2.8);
+    if (is_watercolor) {
+        // ─── WATERCOLOR RESOLVE: Matte Cold-Press Paper Tooth + Valley Granulation (Zero Plastic Specular!) ───
+        let paper_relief = 1.0 + (paper_center - 0.5) * paint_u.impasto_a.z * 0.16;
+        let wc_gran = paint_u.medium_params.w;
+        let pool_m = clamp(ph_center.g, 0.0, 1.0);
+        let valley = clamp(1.0 - paper_center, 0.0, 1.0);
+        let gran_mod = 1.0 - valley * wc_gran * (0.08 + pool_m * 0.14);
+        lit_col = max(pc.rgb * paper_relief * gran_mod, vec3<f32>(0.0));
     } else {
-        let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-        let sun_v = view_rot * style.sun_relight.xyz;
-        l_dir = normalize(vec3<f32>(
-            sun_v.x + paint_u.impasto_b.x,
-            sun_v.y + paint_u.impasto_b.y,
-            max(paint_u.impasto_b.z, 0.12)
-        ));
+        // ─── OIL / IMPASTO RESOLVE: Sobel Impasto Relief + Exposure-Calibrated Varnish + Arcane Rim Polish ───
+        let h00 = combined_height(ipx + vec2<i32>(-1, -1), dims);
+        let h10 = combined_height(ipx + vec2<i32>( 0, -1), dims);
+        let h20 = combined_height(ipx + vec2<i32>( 1, -1), dims);
+        let h01 = combined_height(ipx + vec2<i32>(-1,  0), dims);
+        let h21 = combined_height(ipx + vec2<i32>( 1,  0), dims);
+        let h02 = combined_height(ipx + vec2<i32>(-1,  1), dims);
+        let h12 = combined_height(ipx + vec2<i32>( 0,  1), dims);
+        let h22 = combined_height(ipx + vec2<i32>( 1,  1), dims);
+
+        let gx = (-h00 + h20 - 2.0 * h01 + 2.0 * h21 - h02 + h22) * 1.15;
+        let gy = (-h00 - 2.0 * h10 - h20 + h02 + 2.0 * h12 + h22) * 1.15;
+        let n_impasto = normalize(vec3<f32>(-gx, gy, 1.0));
+
+        var l_dir: vec3<f32>;
+        var pt_atten = 1.0;
+        if (paint_u.history_a.w > 0.5) {
+            let aspect = f32(dims.x) / f32(max(dims.y, 1));
+            let dxy = paint_u.relief_point.xy - in.uv;
+            l_dir = normalize(vec3<f32>(
+                dxy.x * aspect * 2.2 + paint_u.impasto_b.x,
+                -dxy.y * 2.2 + paint_u.impasto_b.y,
+                max(paint_u.impasto_b.z, 0.12)
+            ));
+            pt_atten = 1.0 / (1.0 + dot(dxy, dxy) * 2.8);
+        } else {
+            let view_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+            let sun_v = view_rot * style.sun_relight.xyz;
+            l_dir = normalize(vec3<f32>(
+                sun_v.x + paint_u.impasto_b.x,
+                sun_v.y + paint_u.impasto_b.y,
+                max(paint_u.impasto_b.z, 0.12)
+            ));
+        }
+        let v_dir = vec3<f32>(0.0, 0.0, 1.0);
+        let h_dir = normalize(l_dir + v_dir);
+
+        let ndotl = max(dot(n_impasto, l_dir), 0.0) * pt_atten;
+        let relief_presence = clamp(paint_u.impasto_a.x * 1.15 + paint_u.impasto_a.z * 0.40, 0.0, 1.0);
+        let diff_mod = mix(1.0, 0.72 + 0.46 * ndotl, relief_presence);
+
+        // Exposure-calibrated normalized Blinn-Phong + Fresnel clearcoat varnish catchlights!
+        let noh = max(dot(n_impasto, h_dir), 0.0);
+        let voh = max(dot(v_dir, h_dir), 0.0);
+        let fresnel_cc = 0.04 + 0.96 * pow(1.0 - voh, 5.0);
+        let varnish_mask = clamp(paint_u.impasto_a.y, 0.0, 1.5) * clamp(ph_center.r * 1.20, 0.0, 1.0);
+        let spec_norm = (32.0 + 8.0) / (8.0 * PI);
+        let spec_term = spec_norm * pow(noh, 32.0) * fresnel_cc * ndotl * varnish_mask;
+        let coat_atten = 1.0 - clamp(fresnel_cc * clamp(varnish_mask, 0.0, 1.0), 0.0, 0.45);
+        // Scale sun varnish highlight by active EV100 exposure so physical lighting & auto-exposure match!
+        let sun_spec_radiance = style.sun_color.rgb * min(style.sun_color.w * exp_mult, 4.0);
+
+        lit_col = max(pc.rgb * diff_mod * coat_atten + sun_spec_radiance * spec_term, vec3<f32>(0.0));
+
+        // Subtle Arcane-style lit silhouette rim lift: separates foreground props/architecture cleanly
+        let d_c = textureLoad(gbuf_depth, ipx, 0).r;
+        if (d_c > 1e-4 && d_c < 900.0) {
+            let d_r = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(1, 0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+            let d_u = textureLoad(gbuf_depth, clamp(ipx + vec2<i32>(0, -1), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+            let sil_jump = max(
+                select(0.0, 1.0, d_r <= 1e-4 || d_r > d_c * 1.18),
+                select(0.0, 1.0, d_u <= 1e-4 || d_u > d_c * 1.18)
+            );
+            if (sil_jump > 0.5) {
+                let wn = decode_octahedral_normal(textureLoad(gbuf_normal, ipx, 0).xy);
+                let rim_lit = smoothstep(-0.15, 0.75, dot(wn, style.sun_relight.xyz));
+                let rim_tint = mix(vec3<f32>(0.65, 0.78, 1.0), style.sun_color.rgb, rim_lit);
+                lit_col = lit_col + lit_col * rim_tint * (0.10 + 0.14 * rim_lit);
+            }
+        }
     }
-    let v_dir = vec3<f32>(0.0, 0.0, 1.0);
-    let h_dir = normalize(l_dir + v_dir);
 
-    let ndotl = max(dot(n_impasto, l_dir), 0.0) * pt_atten;
-    let relief_presence = clamp(paint_u.impasto_a.x * 1.15 + paint_u.impasto_a.z * 0.45, 0.0, 1.0);
-    // Centered near 0.96 so PBR midtones stay saturated while paint ridges pop with subtle light & micro-shadow
-    let diff_mod = mix(1.0, 0.68 + 0.52 * ndotl, relief_presence);
-    // Physical normalized Blinn-Phong + Fresnel (F0=0.04) clearcoat varnish specular
-    let noh = max(dot(n_impasto, h_dir), 0.0);
-    let voh = max(dot(v_dir, h_dir), 0.0);
-    let fresnel_cc = 0.04 + 0.96 * pow(1.0 - voh, 5.0);
-    let varnish_mask = clamp(paint_u.impasto_a.y, 0.0, 2.0) * clamp(ph_center.r * 1.25, 0.0, 1.0);
-    let spec_norm = (28.0 + 8.0) / (8.0 * PI);
-    let spec_term = spec_norm * pow(noh, 28.0) * fresnel_cc * ndotl * varnish_mask;
-    let coat_atten = 1.0 - clamp(fresnel_cc * clamp(varnish_mask, 0.0, 1.0), 0.0, 0.5);
-
-    var lit_col = max(pc.rgb * diff_mod * coat_atten + style.sun_color.rgb * style.sun_color.w * spec_term, vec3<f32>(0.0));
-
-    // 3. Optional Handmade Wobbly Ink Outlines
+    // Optional Handmade Wobbly Ink Outlines
     if (ink_enabled) {
         let ink_m = eval_handmade_ink_outline(px_f, dims);
-        let paint_atten = select(1.0 - clamp(ph_center.r * 0.65, 0.0, 0.75), 1.0, ink_over_paint);
+        let paint_atten = select(1.0 - clamp(ph_center.r * 0.65, 0.0, 0.75), 1.0, ink_over_paint || is_watercolor);
         let ink_a = clamp(ink_m * paint_u.ink_a.w * paint_atten, 0.0, 1.0);
         lit_col = mix(lit_col, paint_u.ink_a.rgb, ink_a);
     }
 
-    // 4. Composite spilled strokes cleanly over gallery rag paper when frame is enabled
+    // Composite spilled strokes cleanly over gallery rag paper when frame is enabled
     if (frame_enabled) {
         lit_col = mix(paper_bg, lit_col, clamp(pc.a, 0.0, 1.0));
     }

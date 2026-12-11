@@ -1,9 +1,11 @@
-// Painterly Pass 1: Structure Tensor & Depth/Detail Adaptive Brush Scaling (`@workgroup_size(8, 8, 1)`).
-// Outputs `paint_tensor` (Rgba16Float):
-//   .x = cos(2 * theta) * confidence  (double-angle axial edge tangent, flip-free)
-//   .y = sin(2 * theta) * confidence
-//   .z = detail_edge in [0, 1]        (combined color gradient + depth discontinuity)
-//   .w = adaptive_size_factor         (clamped in [min_size_mult, max_size_mult])
+// Prepended with `common/pbr_brdf.wgsl` (provides `decode_octahedral_normal`).
+// Painterly Pass 1A: Raw Multi-Cue Structure Tensor & Detail Edge Map (`@workgroup_size(8, 8, 1)`).
+// Combines log-HDR luminance/chroma Sobel + world-normal crease gradient + depth/instance silhouettes.
+// Outputs `paint_tensor_raw` (Rgba16Float):
+//   .x = J_xx  (horizontal structure energy)
+//   .y = J_yy  (vertical structure energy)
+//   .z = J_xy  (cross structure energy)
+//   .w = raw_detail in [0, 1] (combined color + normal crease + depth/instance silhouette edge)
 
 struct CameraUniform {
     view: mat4x4<f32>,
@@ -11,41 +13,51 @@ struct CameraUniform {
     view_proj: mat4x4<f32>,
     eye_time: vec4<f32>,
     viewport_focal: vec4<f32>,
-    params: vec4<f32>, // x = is_ortho, y = near, z = far, w = pixel_snap
+    params: vec4<f32>,
 };
 
 struct PainterlyUniform {
-    brush_a: vec4<f32>,   // x=brush_size, y=brush_length, z=brush_thinness, w=brush_roundness
-    brush_b: vec4<f32>,   // x=brush_bend, y=brush_softness, z=bristle_density, w=grain_strength
-    brush_c: vec4<f32>,   // x=streak_length, y=edge_paint_load, z=paint_opacity, w=saturation_boost
-    flow_a: vec4<f32>,    // x=hue_variation, y=value_variation, z=flow_align_strength, w=depth_influence
-    flow_b: vec4<f32>,    // x=detail_influence, y=min_size_mult, z=max_size_mult, w=depth_adaptive_enabled
-    impasto_a: vec4<f32>, // x=relief_strength, y=impasto_specular, z=paper_strength, w=paper_scale
-    impasto_b: vec4<f32>, // x=light_offset_x, y=light_offset_y, z=light_height, w=frame_margin_px
-    ink_a: vec4<f32>,     // xyz=ink_outline_color_linear, w=ink_outline_opacity
-    ink_b: vec4<f32>,     // x=ink_outline_thickness, y=ink_outline_handmade, z=flags, w=0.0
-    frame_col: vec4<f32>, // xyz=frame_color_linear, w=0.0
-    history_a: vec4<f32>, // x=history_retention, y=motion_repaint_thresh, z=mixbox_blend, w=relief_light_mode
-    relief_point: vec4<f32>, // x=point_u, y=point_v, z=history_valid, w=camera_reproject
+    brush_a: vec4<f32>,
+    brush_b: vec4<f32>,
+    brush_c: vec4<f32>,
+    flow_a: vec4<f32>,
+    flow_b: vec4<f32>,
+    impasto_a: vec4<f32>,
+    impasto_b: vec4<f32>,
+    ink_a: vec4<f32>,
+    ink_b: vec4<f32>,
+    frame_col: vec4<f32>,
+    history_a: vec4<f32>,
+    relief_point: vec4<f32>,
     zone_bounds: array<vec4<f32>, 4>,
     zone_mods: array<vec4<f32>, 4>,
+    medium_params: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> paint_u: PainterlyUniform;
 @group(0) @binding(2) var scene_hdr: texture_2d<f32>;
 @group(0) @binding(3) var gbuf_depth: texture_2d<f32>;
-@group(0) @binding(4) var out_tensor: texture_storage_2d<rgba16float, write>;
+@group(0) @binding(4) var gbuf_normal: texture_2d<f32>;
+@group(0) @binding(5) var gbuf_instance: texture_2d<u32>;
+@group(0) @binding(6) var out_tensor_raw: texture_storage_2d<rgba16float, write>;
 
 fn load_log_color(px: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
     let p = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
     let c = max(textureLoad(scene_hdr, p, 0).rgb, vec3<f32>(0.0));
-    return log2(vec3<f32>(1.0) + c * 4.0);
+    // Compress extreme emissive spikes so bright streetlamps don't dominate neighboring gradients
+    let compressed = c / (vec3<f32>(1.0) + c * 0.25);
+    return log2(vec3<f32>(1.0) + compressed * 4.0);
 }
 
 fn load_depth(px: vec2<i32>, dims: vec2<i32>) -> f32 {
     let p = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
     return textureLoad(gbuf_depth, p, 0).r;
+}
+
+fn load_normal(px: vec2<i32>, dims: vec2<i32>) -> vec3<f32> {
+    let p = clamp(px, vec2<i32>(0), dims - vec2<i32>(1));
+    return decode_octahedral_normal(textureLoad(gbuf_normal, p, 0).xy);
 }
 
 @compute @workgroup_size(8, 8, 1)
@@ -56,66 +68,73 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         return;
     }
 
-    // Adaptive Sobel stride (2..4px) matching Maxime Heckel's multi-pixel structure tensor window
-    let min_dim = f32(min(dims.x, dims.y));
-    let stride = clamp(i32(round(min_dim / 260.0)), 1, 4);
-
-    let c00 = load_log_color(ipx + vec2<i32>(-stride, -stride), dims);
-    let c10 = load_log_color(ipx + vec2<i32>(      0, -stride), dims);
-    let c20 = load_log_color(ipx + vec2<i32>( stride, -stride), dims);
-    let c01 = load_log_color(ipx + vec2<i32>(-stride,       0), dims);
-    let c21 = load_log_color(ipx + vec2<i32>( stride,       0), dims);
-    let c02 = load_log_color(ipx + vec2<i32>(-stride,  stride), dims);
-    let c12 = load_log_color(ipx + vec2<i32>(      0,  stride), dims);
-    let c22 = load_log_color(ipx + vec2<i32>( stride,  stride), dims);
+    let c00 = load_log_color(ipx + vec2<i32>(-1, -1), dims);
+    let c10 = load_log_color(ipx + vec2<i32>( 0, -1), dims);
+    let c20 = load_log_color(ipx + vec2<i32>( 1, -1), dims);
+    let c01 = load_log_color(ipx + vec2<i32>(-1,  0), dims);
+    let c21 = load_log_color(ipx + vec2<i32>( 1,  0), dims);
+    let c02 = load_log_color(ipx + vec2<i32>(-1,  1), dims);
+    let c12 = load_log_color(ipx + vec2<i32>( 0,  1), dims);
+    let c22 = load_log_color(ipx + vec2<i32>( 1,  1), dims);
 
     let sx = (-c00 + c20 - 2.0 * c01 + 2.0 * c21 - c02 + c22) * 0.25;
     let sy = (-c00 - 2.0 * c10 - c20 + c02 + 2.0 * c12 + c22) * 0.25;
 
-    let jxx = dot(sx, sx);
-    let jyy = dot(sy, sy);
-    let jxy = dot(sx, sy);
+    var jxx = dot(sx, sx);
+    var jyy = dot(sy, sy);
+    var jxy = dot(sx, sy);
 
-    let trace = jxx + jyy;
-    let diff = jxx - jyy;
-    let aniso = sqrt(diff * diff + 4.0 * jxy * jxy);
-    let conf = clamp(aniso / (trace + 0.02), 0.0, 1.0);
-
-    // Edge tangent = gradient angle + pi/2; in double-angle space: 2*(theta_g + pi/2) = 2*theta_g + pi -> negate (diff, 2*jxy)
-    let len2 = max(aniso, 1e-5);
-    let cos2t = (-diff / len2) * conf;
-    let sin2t = (-2.0 * jxy / len2) * conf;
-
-    // 4-neighbor relative depth discontinuity for silhouette-aware detail mask
+    // Fuse world-normal gradients so smooth architectural planes & sculpted creases steer strokes cleanly
     let d_c = load_depth(ipx, dims);
-    let d_l = load_depth(ipx + vec2<i32>(-stride, 0), dims);
-    let d_r = load_depth(ipx + vec2<i32>( stride, 0), dims);
-    let d_u = load_depth(ipx + vec2<i32>(0, -stride), dims);
-    let d_d = load_depth(ipx + vec2<i32>(0,  stride), dims);
-
     let is_bg = d_c <= 1e-4 || d_c >= 900.0;
-    let denom = max(d_c, 0.25);
-    let depth_diff = max(
-        max(abs(d_c - d_l), abs(d_c - d_r)),
-        max(abs(d_c - d_u), abs(d_c - d_d))
-    );
-    let depth_edge = select(clamp((depth_diff / denom) * 3.5, 0.0, 1.0), 0.0, is_bg);
-    let color_edge = clamp(sqrt(trace) * 1.15, 0.0, 1.0);
-    let detail = clamp(max(color_edge, depth_edge), 0.0, 1.0);
+    var depth_edge = 0.0;
+    var normal_edge = 0.0;
+    var inst_edge = 0.0;
 
-    var size_factor = 1.0;
-    if (paint_u.flow_b.w > 0.5) {
-        let near_p = max(cam.params.y, 0.05);
-        let depth_span = clamp(cam.params.z * 0.22, 10.0, 32.0);
-        let depth_t = select(clamp((d_c - near_p) / depth_span, 0.0, 1.0), 1.0, is_bg);
-        let depth_inf = paint_u.flow_a.w;
-        let detail_inf = paint_u.flow_b.x;
-        let min_m = paint_u.flow_b.y;
-        let max_m = paint_u.flow_b.z;
+    if (!is_bg) {
+        let n_c = load_normal(ipx, dims);
+        let n_l = load_normal(ipx + vec2<i32>(-1,  0), dims);
+        let n_r = load_normal(ipx + vec2<i32>( 1,  0), dims);
+        let n_u = load_normal(ipx + vec2<i32>( 0, -1), dims);
+        let n_d = load_normal(ipx + vec2<i32>( 0,  1), dims);
 
-        let t = clamp(0.45 + depth_t * depth_inf * 0.55 - detail * detail_inf * 0.65, 0.0, 1.0);
-        size_factor = mix(min_m, max_m, t);
+        let nsx = (n_r - n_l) * 0.5;
+        let nsy = (n_d - n_u) * 0.5;
+        jxx = jxx + dot(nsx, nsx) * 0.65;
+        jyy = jyy + dot(nsy, nsy) * 0.65;
+        jxy = jxy + dot(nsx, nsy) * 0.65;
+
+        let min_ndot = min(
+            min(dot(n_c, n_l), dot(n_c, n_r)),
+            min(dot(n_c, n_u), dot(n_c, n_d))
+        );
+        normal_edge = smoothstep(0.86, 0.45, min_ndot);
+
+        let d_l = load_depth(ipx + vec2<i32>(-1,  0), dims);
+        let d_r = load_depth(ipx + vec2<i32>( 1,  0), dims);
+        let d_u = load_depth(ipx + vec2<i32>( 0, -1), dims);
+        let d_d = load_depth(ipx + vec2<i32>( 0,  1), dims);
+        let denom = max(d_c, 0.20);
+        let max_dd = max(max(abs(d_c - d_l), abs(d_c - d_r)), max(abs(d_c - d_u), abs(d_c - d_d)));
+        depth_edge = clamp((max_dd / denom) * 4.5, 0.0, 1.0);
+
+        let i_c = textureLoad(gbuf_instance, ipx, 0).r;
+        let i_l = textureLoad(gbuf_instance, clamp(ipx + vec2<i32>(-1,  0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+        let i_r = textureLoad(gbuf_instance, clamp(ipx + vec2<i32>( 1,  0), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+        let i_u = textureLoad(gbuf_instance, clamp(ipx + vec2<i32>( 0, -1), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+        let i_d = textureLoad(gbuf_instance, clamp(ipx + vec2<i32>( 0,  1), vec2<i32>(0), dims - vec2<i32>(1)), 0).r;
+        if (i_c != i_l || i_c != i_r || i_c != i_u || i_c != i_d) {
+            inst_edge = 0.75;
+        }
     }
 
-    textureStore(out_tensor, ipx, vec4<f32>(cos2t, sin2t, detail, size_factor));
+    let color_edge = clamp(sqrt(max(jxx + jyy, 0.0)) * 0.95, 0.0, 1.0);
+    let raw_detail = clamp(max(max(color_edge, normal_edge * 0.85), max(depth_edge, inst_edge)), 0.0, 1.0);
+
+    // Clamp tensor energy for clean Rgba16Float precision before separable Gaussian blur
+    textureStore(
+        out_tensor_raw,
+        ipx,
+        vec4<f32>(min(jxx, 64.0), min(jyy, 64.0), clamp(jxy, -64.0, 64.0), raw_detail)
+    );
 }
