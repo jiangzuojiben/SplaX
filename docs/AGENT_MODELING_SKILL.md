@@ -6,7 +6,7 @@
 ## Architecture Overview
 
 1. **Model-Agnostic MCP & CLI Control Plane**
-   - `splax --attach auto mcp serve` exposes 20 SSOT `ToolRegistry`-backed JSON-RPC 2.0 Stdio MCP tools (Prefix-Cache stable, with progressive discovery via `splax_tool_search` & `splax_describe`, plus Sandboxed Luau Authoring PTC via `splax_ptc_luau`) synced live with SplaX Studio.
+   - `splax --attach auto mcp serve` exposes **25 SSOT `ToolRegistry`-backed JSON-RPC 2.0 Stdio MCP tools + 5 resources** (Prefix-Cache stable, with progressive discovery via `splax_tool_search` & `splax_describe`, Sandboxed Luau Authoring PTC via `splax_ptc_luau`, and strict extensible workflows via `splax_workflow_*`) synced live with SplaX Studio.
    - `splax --scene <file.ron> mcp serve` or `splax --preset <name> mcp serve` runs the exact same tools headlessly against a unified in-memory scene state (`splax_save_scene` persists on demand).
 2. **Declarative Spatial Layout Solver (`splax layout solve` / `splax_layout_solve`)**
    - Converts high-level relations (`OnTopOf`, `GroundSnap`, `FlushAgainst`, `SnapSocket`, `Facing`, `MinClearance`, `KeepInsideBounds`, `DistributeAlongSpline`) into undoable `EntityPatch` transforms while strictly honoring `locked_entities` enforced inside `CommandBus`.
@@ -20,8 +20,9 @@
    - `id-map`: FirePlace-style color-coded `#ID` visual grounding overlay + legend.
    - `compare`: `BEFORE | AFTER | DIFF` 3-panel visual diff triptych + RMSE.
    - `health`: exposure clipping & NaN/Inf pixel detector audit.
-5. **Unified Agent Harness, Live Monitor & Event-Sourced Trajectory (`splax pipeline ...` / `splax ptc run`)**
-   - Persists sessions to `.splax/runs/<run_id>/session.json`, append-only call trajectories to `trajectory.jsonl`, and durable checkpoints to `checkpoints/*.ron`, synced live with SplaX Studio's **Agent Harness** panel (`Live Monitor` with real-time KPIs, `CapabilityScope` emergency freeze & `#EntityId` Deep-Linking, `Workflow & Contracts`, and `Verifier & Memory`).
+5. **Unified Agent Harness, Extensible 2D Canvas Workflows & Standalone `splax-harness` (`splax workflow` / `splax harness open` / `splax ptc run`)**
+   - Persists sessions to `.splax/runs/<run_id>/session.json`, append-only call trajectories to `trajectory.jsonl`, durable checkpoints to `checkpoints/*.ron`, and custom workflow templates to `.splax/workflows/*.workflow.json`.
+   - Controlled from the decoupled standalone **`splax-harness`** desktop app (launched via `splax harness open` or Studio `Tools → Launch Agent Harness`): Unreal-Canvas 2D Node Workflow (strict exit gates, reference image thumbnails, automatic `OnFailRework` loops), `Live Monitor` (KPIs, Emergency `ReadOnly` Freeze toggle, `#EntityId` deep-linking to Studio), and `Templates & Memory`.
    - Persists verified recipes in `.splax/memory/recipes/*.recipe.json` and diagnostic lessons in `.splax/memory/lessons.jsonl`.
 
 ## CLI Quick Reference
@@ -43,9 +44,11 @@ splax --preset modeling_showcase inspect id-map --out scene_id_map.png
 splax --preset modeling_showcase inspect health
 splax inspect compare --before v1.png --after v2.png --out diff_triptych.png
 
-# 5. Human-Agent Co-Authoring locks & spatial pins (also editable in Studio -> Agent Pipeline panel)
+# 5. Human-Agent Co-Authoring locks, spatial pins & standalone Harness window
 splax pipeline lock-entity 1
 splax pipeline pin-add --entity 1 --note "Add subtle moss wear near keystone"
+splax workflow init --template modeling_strict --goal "Hero stone arch" --req "Grounded cleanly"
+splax harness open --attach auto
 
 # 6. Long-term procedural memory
 splax pipeline memory-search --query "floating support"

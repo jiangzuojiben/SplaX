@@ -14,14 +14,14 @@ cargo run --release -p xtask -- build-template --target windows-x64 --profile re
 cargo run --release -p xtask -- build-template --target web-webgpu --profile wasm-shipping --out-dir dist/templates
 
 # Assemble a complete redistributable Engine SDK (`dist/engine/`)
-# Produces: bin/ (splax, splax-studio, splax-player), sdk/ (splax.d.luau, C-ABI headers), templates/ + SHA-256 manifests
+# Produces: bin/ (splax, splax-studio, splax-harness, splax-player), sdk/ (splax.d.luau, C-ABI headers), templates/ + SHA-256 manifests
 cargo run --release -p xtask -- dist-engine --out-dir dist/engine
 
 # Desktop-only fast SDK assembly (skips wasm-bindgen/wasm-opt step)
 cargo run --release -p xtask -- dist-engine --skip-web --out-dir dist/engine
 
 # Verify SHA-256 digests of every staged export template
-cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.3.0/templates
+cargo run --release -p xtask -- verify-templates --dir dist/engine/splax-0.6.2/templates
 ```
 
 ### Cargo Release Profiles (`Cargo.toml`)
@@ -65,7 +65,7 @@ python -m http.server 8080 --directory dist/web
 ### WebGPU & Splat-First Production Checklist
 - **Shader & RenderGraph Contracts**: All engine WGSL shaders and project `.rgraph.ron` / `.wgsl` passes (`splax doctor --strict` preflight validated) enforce `maxStorageBuffersPerShaderStage ≤ 8`, workgroup size `<= 256`, 16-byte uniform alignment, `ParamBuf <= 16 KB` (`4 KB` warning), and mandatory upstream 3D texture bindings on post hooks (`ReplaceStylize` removed; native `StylizedHdrToPixel`, `PainterlyImpasto`, `GlyphAscii`, and `None` built into the engine).
 - **Offline Splat Baking**: Convert heavy `ProceduralSdfComp`/`CsgGroupComp` scenes (`splax scene bake-splats --scene ... --out-dir ... --format spz --group-by tag`) or Luau `on_ready` generators (`splax asset bake-script --script ... --out ...spz`) into pre-baked compressed `.spz`/`.splat` assets prior to `splax pack` / `splax build`.
-- **Prefabs & Scene Validation**: `splax doctor --strict` validates `PrefabRefComp` URIs, flags custom-pass scenes lacking 3DGS/surface geometry, and flags scenes with `>500` unbaked SDF entities.
+- **Prefabs & Scene Validation**: `splax doctor --strict` and `splax scene validate` validate `PrefabRefComp` URIs, catch ghost components / missing `res://` refs / NaN transforms, flag custom-pass scenes lacking 3DGS geometry, and flag scenes with `>500` unbaked SDF entities.
 - **VFS-First External Assets**: `splaxpak` shipping archives bundle external `.glb`/`.ply`/`.vox` (including `VoxelRecipe::AssetRef` destructibles)/`.cvol`, shaders, and frames via `AssetByteSource`, loading without raw disk files.
 - **Fonts**: Bundled `SmileySans-Oblique.woff2` lives under `templates/web_shell/fonts/` for zero external CDN dependency.
 - **Audio, Video & Input**: Browser WebAudio unlocks on first user gesture; `VideoSourceComp::WebVideoElement` syncs `<video>` elements via `copyExternalImageToTexture`; Gamepad API and Touch Virtual Controls (`engine-input/src/touch.rs`) activate automatically.

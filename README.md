@@ -1,15 +1,15 @@
 # SplaX Engine
 
-**SplaX** is a production-ready, agent-native **Pixel / HD-2D / Painterly Gaussian Splat** game engine written in **Rust + WebGPU (`wgpu 24`) + `hecs` ECS + Luau + `egui_dock`**, designed for desktop, WebGPU browsers, and mobile (Android / iOS) from a single layered 37-crate workspace.
+**SplaX** is a production-ready, agent-native **Pixel / HD-2D / Painterly Gaussian Splat** game engine written in **Rust + WebGPU (`wgpu 24`) + `hecs` ECS + Luau + `egui_dock`**, designed for desktop, WebGPU browsers, and mobile (Android / iOS) from a single layered 38-member workspace.
 
 > **Production Documentation Suite**
-> - [API Reference (v0.6.1)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 61 ECS components, 93 OpenRPC methods, 52 CLI subcommands, 14 Stdio MCP tools, and C-ABI extensions.
-> - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — 6-stage modeling SOP, declarative layout solver, 6-family deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
-> - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 37-crate layered architecture, dependency red lines, optional scripting feature (`2B`), RenderGraph, and O(1) `Edit ↔ Play` rollback.
+> - [API Reference (v0.6.2)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 62 ECS components, 101 OpenRPC methods, 55 CLI subcommands, 25 Stdio MCP tools (5 resources), and C-ABI extensions.
+> - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — Extensible 2D Canvas Workflows (`splax-harness`), L2.5 Sandboxed Luau Authoring PTC (`splax_ptc_luau`), declarative layout solver, multi-level deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
+> - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 38-member layered workspace architecture, dependency red lines, optional scripting feature (`2B`), RenderGraph, and O(1) `Edit ↔ Play` rollback.
 > - [Luau Scripting & SDK Guide](docs/SCRIPTING_GUIDE.md) — Entity/Autoload/Ability/Cue/Editor-Hook lifecycles, `ctx.*` SDK, Native `mlua` vs WebGPU WASM Sidecar, and `splax.d.luau` LSP workflow.
 > - [Build, WebGPU & Packaging Guide](docs/BUILD_AND_PACKAGING.md) — Engine SDK distribution (`cargo xtask`), game project `.spak` packaging (`splax build`), WebGPU browser deployment, and Android/iOS templates.
 > - [CLI & Render Debugging Guide](docs/CLI_AND_DEBUGGING.md) — Dual-mode `splax` CLI (offline GPU & live `--attach auto` JSON-RPC 2.0), 42 Render Debug Views, `Render Debugger`, and `--debug-sheet` contact sheets.
-> - [24 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 24 scenes under `scenes/`.
+> - [28 Showcase & Lab Scenes Index](Contents/README.md) — Technical guides and regression gates for all 28 scenes under `scenes/`.
 
 ---
 
@@ -22,26 +22,26 @@
   - **42 Categorized Render Debug Views**: UE5-style 6-category `View Mode ▾` menu (`Alt+1..6`), Unity/UE5 `Render Debugger` panel with 10 real-time Lighting Show Flags, Material Overrides, single-frame GPU **Split-Screen A/B** & **2×2 Quad Overview**, dynamic color-ramp legends, and `splax render debug-sheet` 3×3 labeled contact sheets.
 - **Unified GPU Simulation & Living World**
   - **6-Material WGSL MLS-MPM (`engine-physics-mpm`)**: Elastic, Fluid, Sand, Snow, Dynamic/Kinematic Rigid Bodies, tearable 2-way coupled Cloth, ForceFields, and Coulomb SDF colliders writing zero-copy into `live_splats_buf`.
-  - **Living World Stack**: Heightfield Terrain + real-time trails/craters (`engine-terrain`), Whittaker Biome PCG (`engine-pcg`), 5-element Chemistry Field (`engine-chemistry`), anchor-propagated **Destructible Voxels 2.0** (`engine-destruct` with 255-slot `VoxelPalette`, SPXV LZ4 sparse `8³` bricks & external `.vox` `AssetRef` hot-reload), and God-of-War-style 3D Eulerian Wind Field + foliage spring bending (`engine-wind`).
+  - **Living World & GPU Micro-Motion Stack**: Heightfield Terrain + real-time trails/craters (`engine-terrain`), Whittaker Biome PCG (`engine-pcg`), 5-element Chemistry Field (`engine-chemistry`), anchor-propagated **Destructible Voxels 2.0** (`engine-destruct` with 255-slot `VoxelPalette`, SPXV LZ4 sparse `8³` bricks & external `.vox` `AssetRef` hot-reload), God-of-War-style 3D Eulerian Wind Field (`engine-wind`), **GPU Semantic Multi-Mode Micro-Motion** (`SemanticMotionComp` with 16 slots / 7 motion primitives writing exact per-splat `gbuf_velocity` deltas), non-destructive per-object **`CustomNormalMapComp`**, and **Niagara-Inspired Dual-Track CPU / Zero-Copy GPU Compute VFX (`VfxSystemAsset` + `GpuVfxSim`)**.
 - **Gameplay, Scripting & Cinematics**
-  - **Strict Engine / Script Decoupling (`engine-script`)**: Sandboxed Luau VM (`mlua-native` on Desktop/Mobile, official `luau_vm.wasm` sidecar on WebGPU, or completely omitted via `engine-runtime --no-default-features`).
-  - **Gameplay Framework**: Gameplay Ability System (`engine-gas`), KCC + 2.5D NavGrid + TriggerVolumes (`engine-gameplay`), Skeletal Animation + IK (`engine-anim`), 3D Splines (`engine-curve`), Particle/Ribbon VFX & Material Contact Matrix (`engine-vfx`), Virtual Cameras + Level Sequencer (`engine-cinematics`), Headless Pixel UI (`engine-ui`), Enhanced Input + Gamepad/Touch + Replay (`engine-input`), and Native + Audiokinetic Wwise C-ABI Spatial Audio (`engine-audio`).
-- **UE5 Dark Slate Studio IDE (`splax-studio`, `engine-editor`)**
-  - Dockable panels (including mode-gated `Style`, `Environment`, `Post-Process` & `World Settings`, viewport `Cam ▾` menu, `Render Debugger` & **`Agent Pipeline`** human-agent co-authoring panel) + 6 Workspace Presets persisted in `.splax/studio_layout.ron`, zero-emoji vector icon library (`icons.rs`), `World Outliner`, `Place Actors`, `Details`, UE5 dual-pane `Content Browser` + `Ctrl+Space` Drawer, **10-Type Asset Preview & `Asset Viewer`** (including CPU 3DGS turntable & live audio audition), `Ctrl+P` Command Palette, and 1-click `Build & Export`.
-- **Agent-Native 3D Modeling Pipeline & Stdio MCP (`engine-pipeline`, `splax mcp serve`)**
-  - Model-agnostic JSON-RPC 2.0 Stdio MCP server (14 schema-documented tools + 2 resources) synced live with Studio via `--attach auto` or offline headless mode, declarative spatial layout solver (`OnTopOf`/`GroundSnap`/`SnapSocket`/`MinClearance`/`DistributeAlongSpline`), 6-family deterministic scene verifier, read-only 4-view hero sheets & shaded `#ID` grounding maps, MUSE human entity locks, spatial feedback pins, Best-of-K branch selection, and 3-tier procedural/diagnostic memory.
+  - **Strict Engine / Script Decoupling (`engine-script`)**: Sandboxed Luau VM (`mlua-native` on Desktop/Mobile, official `luau_vm.wasm` sidecar on WebGPU, or completely omitted via `engine-runtime --no-default-features`), plus L2.5 Sandboxed Luau Authoring PTC (`splax ptc run` / `splax_ptc_luau`).
+  - **Gameplay Framework**: Gameplay Ability System (`engine-gas`), KCC + 2.5D NavGrid + TriggerVolumes (`engine-gameplay`), Skeletal Animation + IK (`engine-anim`), 3D Splines (`engine-curve`), Modular CPU/GPU Particle & 3D Ribbon Trail VFX + Material Contact Matrix (`engine-vfx`), Virtual Cameras + Level Sequencer (`engine-cinematics`), Headless Pixel UI (`engine-ui`), Enhanced Input + Gamepad/Touch + Replay (`engine-input`), and Native + Audiokinetic Wwise C-ABI Spatial Audio (`engine-audio`).
+- **UE5 Dark Slate Studio IDE (`splax-studio`, `engine-editor`) & Standalone Agent Harness (`splax-harness`)**
+  - Dockable panels (including mode-gated `Style`, `Environment`, `Post-Process` & `World Settings`, viewport `Cam ▾` menu & `Render Debugger`) + 6 Workspace Presets persisted in `.splax/studio_layout.ron`, zero-emoji vector icon library (`icons.rs`), `World Outliner`, `Place Actors`, `Details` (63 component inspectors), UE5 dual-pane `Content Browser` + `Ctrl+Space` Drawer, **10-Type Asset Preview & `Asset Viewer`** (including CPU 3DGS turntable & live audio audition), `Ctrl+P` Command Palette, 1-click `Build & Export`, and 1-click launch of the decoupled **`splax-harness`** Unreal-Canvas 2D Workflow & Live Monitor desktop window.
+- **Unified Agent-Native Harness, Extensible Workflows & Stdio MCP (`engine-pipeline`, `splax-harness`, `splax mcp serve`)**
+  - Model-agnostic JSON-RPC 2.0 Stdio MCP server (25 SSOT `ToolRegistry` tools + 5 resources) synced live with Studio via `--attach auto` or offline headless mode, Sandboxed Luau Authoring PTC (`splax_ptc_luau`), strict `AgentDiagnostic` self-healing & RFC-7396 merge patching, extensible 2D Canvas Workflows (`modeling_strict` Design → Reference → Modeling → Verify/Rework → Finalize & custom `.splax/workflows/*.workflow.json`), declarative spatial layout solver, multi-level deterministic verifier, read-only 4-view hero sheets & shaded `#ID` grounding maps, MUSE human entity locks, emergency `ReadOnly` Freeze, and 3-tier procedural/diagnostic memory.
 
 ---
 
-## Architecture (37-Member Cargo Workspace)
+## Architecture (38-Member Cargo Workspace)
 
 ```mermaid
 flowchart TB
     L0["L0/L1 Pure Headless Core (Zero wgpu/egui/mlua/ureq)\nengine-core · engine-ecs · engine-vfs · engine-curve · engine-vfx\nengine-cinematics · engine-input · engine-debug · engine-ui\nengine-splat · engine-volume · engine-wind · engine-terrain\nengine-pcg · engine-chemistry · engine-anim · engine-gas\nengine-destruct · engine-gameplay · engine-audio"]
     L2["L2 Scene, Pipeline, Assets, Commands & GPU\nengine-scene · engine-pipeline · engine-assets · engine-command · engine-samples\nengine-gpu · engine-physics-mpm · engine-render"]
-    SCR["L2.5 Optional Scripting Layer\nengine-script (mlua-native | web-luau-sidecar)"]
+    SCR["L2.5 Optional Scripting & Authoring PTC Layer\nengine-script (mlua-native | web-luau-sidecar)"]
     L3["L3 Runtime Orchestration\nengine-runtime (EngineHost · IPC · Bridges)\n--no-default-features = 0 engine-script / 0 mlua"]
-    L4["L4 Authoring & Distribution Apps\nsplax-studio (engine-editor) · splax (CLI) · xtask\nsplax-player · splax-player-web (WebGPU) · splax-player-mobile"]
+    L4["L4 Authoring, Harness & Distribution Apps\nsplax-studio (engine-editor) · splax-harness · splax (CLI) · xtask\nsplax-player · splax-player-web (WebGPU) · splax-player-mobile"]
 
     L2 --> L0
     SCR --> L0
@@ -59,7 +59,7 @@ flowchart TB
 # Headless crates + Editor + CLI
 cargo test -p engine-core -p engine-ecs -p engine-scene -p engine-command -p engine-script -p engine-editor -p splax
 
-# GPU compute, physics, render & full 24-scene runtime integration (single-threaded on Windows DXGI)
+# GPU compute, physics, render & full 28-scene runtime integration (single-threaded on Windows DXGI)
 cargo test -p engine-gpu -- --test-threads=1
 cargo test -p engine-physics-mpm -- --test-threads=1
 cargo test -p engine-render -- --test-threads=1
@@ -73,7 +73,7 @@ cargo check -p splax-player-mobile
 
 ### 2. Build Release Binaries
 ```powershell
-cargo build --release -p splax-studio -p splax-player -p splax -p xtask
+cargo build --release -p splax-studio -p splax-harness -p splax-player -p splax -p xtask
 ```
 
 ### 3. Launch Studio, Standalone Player, or Agent CLI

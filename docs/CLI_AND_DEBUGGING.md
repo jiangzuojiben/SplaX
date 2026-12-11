@@ -27,8 +27,9 @@ splax --preset floating_island render debug-sheet --sheet-preset gi --out sheet_
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
-# Asset Conversion, Dirty-Mesh Repair & MagicaVoxel Destructible Import (v0.6.1)
+# Asset Conversion, Dirty-Mesh Repair, RGB-D Normal/Semantic Import & MagicaVoxel Import (v0.6.1–v0.6.2)
 splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-normals
+splax asset depth-to-splat --rgb photo.png --depth depth.png --normal-map normals.png --semantic-mask mask.png --out diorama.spz
 splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible --link-vox
 
 # Live Attach Commands (Studio / Player)
@@ -103,9 +104,15 @@ splax pipeline lock-entity 2
 splax pipeline pin-add --entity 2 --note "Check keystone bevel alignment"
 splax pipeline memory-search --query "floating support"
 
-# 5. Model-agnostic Stdio MCP Server (14 tools + 2 resources; live Studio or offline headless with auto project-root VFS discovery)
+# 5. Extensible 2D Canvas Workflows, Sandboxed Luau PTC & Standalone Harness (v0.6.2)
+splax workflow init --template modeling_strict --goal "Hero stone arch" --req "Grounded cleanly"
+splax workflow status
+splax --scene my_scene.ron ptc run --code "return ptc.verify('integrity')" --dry-run
+splax harness open --attach auto
+
+# 6. Model-agnostic Stdio MCP Server (25 SSOT tools + 5 resources; live Studio or offline headless with auto project-root VFS discovery)
 splax --attach auto mcp serve
 splax --scene my_scene.ron mcp serve
 ```
 
-In SplaX Studio, open **`Window → Developer & Diagnostics → Agent Pipeline`** (or press `Ctrl+P` → `Agent Pipeline`) for live human-agent co-authoring: 6-stage progress stepper, 1-click deterministic Verifier with click-to-select issue focus, 🔒 Human Entity Locks, 📌 Spatial Feedback Pins, Checkpoint/Rollback-to-Best, and 3-tier memory search.
+Launch the decoupled standalone **`splax-harness`** desktop window from SplaX Studio's top bar (**`Tools → Launch Agent Harness`**) or via `splax harness open --attach auto` for Unreal-Canvas 2D Node Workflows (Design → Reference → Modeling → Verify/Rework with thumbnails & strict Gates), real-time Live Monitor KPIs, Emergency `ReadOnly` Freeze toggle, clickable `#EntityId` Studio deep-linking, 🔒 Human Entity Locks, and 3-tier memory search.

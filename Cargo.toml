@@ -33,6 +33,7 @@ members = [
     "crates/engine-runtime",
     "crates/engine-editor",
     "apps/studio",
+    "apps/harness",
     "apps/player",
     "apps/player-web",
     "apps/player-mobile",
@@ -41,7 +42,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.6.1"
+version = "0.6.2"
 edition = "2024"
 authors = ["SplaX Contributors"]
 description = "SplaX — Agent-Native Pixel Gaussian Splat Game Engine with WebGPU & MLS-MPM Physics"

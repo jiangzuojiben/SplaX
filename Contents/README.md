@@ -1,6 +1,6 @@
 # SplaX 测试场景说明文档总索引
 
-本目录汇总了 SplaX 引擎 `scenes/` 下全部 **27 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
+本目录汇总了 SplaX 引擎 `scenes/` 下全部 **28 个测试与展示场景** 的技术说明、实体组件清单、Studio 手工验收步骤与自动化回归测试命令。
 
 > **在 SplaX Studio 中使用提示**
 > - 在 `Content Drawer`（`Ctrl+Space`）左侧 Favorites 中点击 `Contents` 即可浏览全部文档；文档中的 `res://scenes/...` 链接可直接点击加载场景，`res://scripts/...` 链接可在 `Asset Viewer` 中直接查看脚本。
@@ -41,13 +41,14 @@
 | PCG Biomes Lab | [pcg_biomes_lab.ron](res://scenes/pcg_biomes_lab.ron) | [pcg_biomes_lab.md](res://Contents/scenes/pcg_biomes_lab.md) | 多生态区 PCG 世界图编译、地形生成与程序化物件散布 |
 | Wind Field Lab | [wind_field_lab.ron](res://scenes/wind_field_lab.ron) | [wind_field_lab.md](res://Contents/scenes/wind_field_lab.md) | 战神式 3D 欧拉风场、6 类 Wind Motors、植被弹簧阻尼圆弧弯曲、MPM 战旗/雪、VFX 飘叶与风丝、化学热上升气流 |
 
-## 四、Motion, VFX & Cinematics（动画、曲线、特效与过场，4 个）
+## 四、Motion, VFX & Cinematics（动画、曲线、特效与过场，5 个）
 
 | 场景名称 | 场景文件 | 说明文档 | 核心验证模块 |
 |---|---|---|---|
 | Anim Showcase | [anim_showcase.ron](res://scenes/anim_showcase.ron) | [anim_showcase.md](res://Contents/scenes/anim_showcase.md) | 骨骼层次、武器挂点 `bone_socket`、蒙皮史莱姆、动画与 GAS 联动 |
 | Curve & Spline Lab | [curve_spline_lab.ron](res://scenes/curve_spline_lab.ron) | [curve_spline_lab.md](res://Contents/scenes/curve_spline_lab.md) | 4 种样条扫掠截面、地形道路塑形、3 种 `SplineFollower` 循环模式 |
 | VFX & Contact Lab | [vfx_contact_lab.ron](res://scenes/vfx_contact_lab.ron) | [vfx_contact_lab.md](res://Contents/scenes/vfx_contact_lab.md) | 粒子配方发射器（世界/局部/手动）、双轨刀光拖尾、4 材质接触响应矩阵 |
+| Diorama Micro-Motion & Niagara Dust Lab | [diorama_micro_motion_lab.ron](res://scenes/diorama_micro_motion_lab.ron) | [diorama_micro_motion_lab.md](res://Contents/scenes/diorama_micro_motion_lab.md) | 纯 Splat 盆景微场景 5 种 GPU 语义微动（`SemanticMotionComp`）、`gbuf_velocity` 运动矢量与 Niagara 双轨 CPU/GPU Compute 浮点粒子 |
 | Cinematics Studio Lab | [cinematics_studio_lab.ron](res://scenes/cinematics_studio_lab.ron) | [cinematics_studio_lab.md](res://Contents/scenes/cinematics_studio_lab.md) | 多虚拟相机混合、轨道推车 `DollyRail`、弹簧臂防穿墙、多轨 `Sequencer` |
 
 ## 五、Gameplay, UI, Input & Audio（玩法、UI、输入与空间音频，4 个）
@@ -70,13 +71,13 @@
 ## 全局回归门禁命令
 
 ```powershell
-# 校验全部 27 个场景均具备对应文档且被本索引收录
+# 校验全部 28 个场景均具备对应文档且被本索引收录
 cargo test -p engine-runtime all_scenes_have_matching_contents_docs
 
 # 校验全部内置 Preset 构造与 RON 无损往返
 cargo test -p engine-runtime all_builtin_presets_load_and_ron_roundtrip
 
-# 校验全部 27 个场景反序列化、GPU 装配、Play 步进、离屏渲染与 Stop 回滚
+# 校验全部 28 个场景反序列化、GPU 装配、Play 步进、离屏渲染与 Stop 回滚
 cargo test -p engine-runtime all_scenes_deserialize_roundtrip_step_render_and_rollback
 
 # 校验全仓架构边界红线与 scripts/types/splax.d.luau 类型存根同步

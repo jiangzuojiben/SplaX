@@ -59,7 +59,7 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 | `ctx.audio` | Wwise-semantic `post_event`, `play_file`, `stop_playing`, `set_rtpc`, `set_switch`, `set_state`, `post_trigger`, `load_bank`, `set_bus`, live bus peak telemetry |
 | `ctx.ui` / `ctx.scene` / `ctx.bus` / `ctx.storage` | Retained pixel UI text/progress/visibility updates & click polling; runtime scene transitions; decoupled topic pub/sub bus (bridged to C-ABI native plugins); `user://` JSON save/load |
 | `ctx.render` | Declarative custom RenderGraph control (`load_graph`, `set_enabled`, `set_param`) over Splat-First `.rgraph.ron` passes, plus zero-rebake `apply_lighting_preset(uri_or_table)` (`LightingAtmospherePreset` supporting `lighting` PCSS/cookies, `volumetric_fog.start_distance`, `post.upscaler_mode` / TAA / FSR 1.0 & 2 / `post.dof` PhysicalLens & TiltShift) |
-| `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for 3D `TexturedSurfaceComp` (`dyn://<slot>`), directional light cookies, native `GlyphAscii` custom atlases, & custom WGSL bindings (per-frame `upload_rgba8` budget warns `>256×256` and rejects `>512×512` pixels) |
+| `ctx.texture` | Runtime `DynamicTexturePool` slot authoring (`create`, `upload_rgba8`, `draw_text_grid`) for directional light cookies, native `GlyphAscii` custom atlases, & custom WGSL bindings (`dyn://<slot>`, per-frame `upload_rgba8` budget warns `>256×256` and rejects `>512×512` pixels) |
 | `ctx.splat` | Frame-0 deterministic GPU splat patching (`update_range` up to `16,384` points/frame with anisotropic quaternion `rot`, `footprint`, `outline_group_id`, `ramp_id`, and `mat_slot` indexing `MaterialPaletteComp`, plus `set_active_count(entity, count)`) with `Stop` rollback; offline `splax scene bake-splats` and `.spz`/`.ply` preserve multi-material `.matslot.bin` palettes and SH1–3 coefficients |
 | `ctx.debug` | 3D debug draw (`line`, `sphere`, `box`, `arrow`, `text`), CVar get/set, console command dispatch, scoped profiler markers |
 
@@ -82,12 +82,16 @@ The complete strict type definition file lives at [scripts/types/splax.d.luau](.
 # 1. Regenerate `.splax/types/splax.d.luau` and `.luaurc` for luau-lsp / VS Code
 splax script types
 
-# 2. Syntax-check all `.luau` scripts in a project
+# 2. Syntax-check + SSOT SDK symbol validation (`splax.d.luau`) for all `.luau` scripts
 splax script check
 
-# 3. Execute headless `*_test.luau` unit tests in the sandboxed VM
+# 3. Execute headless `*_test.luau` unit tests or multi-frame 60Hz scene playtests
 splax script test
+splax --scene scenes/gas_arena.ron script test --frames 60
 
-# 4. Hot-reload scripts on a live Studio / Player instance
+# 4. Run one-shot L2.5 Sandboxed Luau Authoring PTC (`ptc.*`) in an atomic transaction
+splax --scene my_scene.ron ptc run --code "return ptc.verify('integrity')" --dry-run
+
+# 5. Hot-reload scripts on a live Studio / Player instance
 splax --attach auto script reload
 ```
