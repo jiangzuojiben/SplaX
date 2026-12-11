@@ -836,7 +836,10 @@ pub fn draw_main_toolbar(
             ui.label(
                 egui::RichText::new(format!(
                     "{} splats · {}x{} ({}x)",
-                    host.pool.splat_count, vw, vh, host.state.settings.pixel_scale
+                    host.pool.splat_count,
+                    vw,
+                    vh,
+                    host.state.settings.effective_pixel_scale()
                 ))
                 .size(11.0)
                 .color(theme::TEXT_MUTED),

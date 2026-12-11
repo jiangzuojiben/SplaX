@@ -460,12 +460,16 @@ pub fn draw_render_debugger_panel(
                         }
                     });
 
-                    ui.horizontal(|ui| {
-                        ui.label("False Color EV Bias:");
-                        cfg_changed |= ui
-                            .add(egui::Slider::new(&mut cfg.ev_bias, -4.0..=4.0).suffix(" EV"))
-                            .changed();
-                    });
+                    if settings.debug_view == DebugView::FalseColorExposure {
+                        ui.horizontal(|ui| {
+                            ui.label("False Color EV Bias:");
+                            cfg_changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut cfg.ev_bias, -4.0..=4.0).suffix(" EV"),
+                                )
+                                .changed();
+                        });
+                    }
                 });
 
             ui.add_space(4.0);

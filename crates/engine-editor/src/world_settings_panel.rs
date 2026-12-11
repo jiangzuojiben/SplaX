@@ -1,10 +1,10 @@
 //! UE5-style `World Settings` panel (`EditorTab::WorldSettings`).
 //!
 //! Holds level-wide global configuration: MPM Unified Physics, SDF World Baker,
-//! and Rendering Pipeline / Still Frame Capture.
+//! and Rendering Pipeline / Ambient Animation / Still Frame Capture.
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
-use engine_core::render_settings::SortMode;
+use engine_core::render_settings::{NormalFilterMode, SortMode};
 use engine_runtime::host::EngineHost;
 use std::path::PathBuf;
 
@@ -22,7 +22,7 @@ pub fn draw_world_settings_panel(
     commands: &mut CommandVec,
 ) -> WorldSettingsOutput {
     let mut out = WorldSettingsOutput::default();
-    let s = host.state.settings.clone();
+    let mut s = host.state.settings.clone();
     let mut res = host.state.bake_resolution;
 
     egui::ScrollArea::vertical()
@@ -109,7 +109,67 @@ pub fn draw_world_settings_panel(
                         }
                     });
 
+                    let mut nf_changed = false;
+                    egui::ComboBox::from_label("Normal Filter")
+                        .selected_text(s.normal_filter_mode.label())
+                        .show_ui(ui, |ui| {
+                            for mode in NormalFilterMode::ALL {
+                                nf_changed |= ui
+                                    .selectable_value(&mut s.normal_filter_mode, mode, mode.label())
+                                    .changed();
+                            }
+                        });
+                    if nf_changed {
+                        commands.push((
+                            EngineCommand::SetRenderSettings {
+                                patch: RenderSettingsPatch {
+                                    normal_filter_mode: Some(s.normal_filter_mode),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        ));
+                    }
+
+                    ui.separator();
+                    if ui
+                        .checkbox(&mut s.animate, "Ambient Splat Animation")
+                        .changed()
+                    {
+                        commands.push((
+                            EngineCommand::SetRenderSettings {
+                                patch: RenderSettingsPatch {
+                                    animate: Some(s.animate),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        ));
+                    }
+                    if s.animate {
+                        ui.indent("world_anim_opts", |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut s.anim_speed, 0.0..=5.0)
+                                        .text("Anim Speed"),
+                                )
+                                .changed()
+                            {
+                                commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            anim_speed: Some(s.anim_speed),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    Some("world:anim_speed".into()),
+                                ));
+                            }
+                        });
+                    }
+
                     ui.add_space(4.0);
+                    ui.separator();
                     ui.horizontal(|ui| {
                         if ui.button("Export 1:1 PNG").clicked() {
                             if let Some(p) = rfd::FileDialog::new()

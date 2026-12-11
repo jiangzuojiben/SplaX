@@ -58,7 +58,9 @@ use engine_assets::codecs::{
     AssetExportOptions, AssetFormat, AssetImportOptions, GltfExportMode,
 };
 use engine_chemistry::{EnvironmentFieldComp, render_heatmap_rgba8};
-use engine_command::command::{CameraPreset, CommandSource, EngineCommand, SimControl};
+use engine_command::command::{
+    CameraPatch, CameraPreset, CommandSource, EngineCommand, SimControl,
+};
 use engine_core::camera::ProjectionMode;
 use engine_core::render_settings::FootprintShape;
 use engine_ecs::components::{
@@ -1342,10 +1344,12 @@ impl EditorShell {
             }
         }
         if let Some(path) = out.export_png_upscaled {
-            match host
-                .renderer
-                .export_png(device, queue, &path, host.state.settings.pixel_scale)
-            {
+            match host.renderer.export_png(
+                device,
+                queue,
+                &path,
+                host.state.settings.effective_pixel_scale(),
+            ) {
                 Ok((w, h)) => {
                     host.status_message =
                         format!("Exported upscaled PNG ({w}x{h}) -> {}", path.display());
@@ -2205,6 +2209,115 @@ impl StudioTabViewer<'_> {
             {
                 self.out.commands.push((EngineCommand::FrameCamera, None));
             }
+            ui.add_enabled_ui(free_cam_enabled, |ui| {
+                ui.menu_button("Cam ▾", |ui| {
+                    ui.set_min_width(210.0);
+                    ui.strong("View Presets");
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, preset) in [
+                            ("Iso", CameraPreset::Isometric),
+                            ("Persp", CameraPreset::Perspective),
+                            ("Front", CameraPreset::Front),
+                            ("Top", CameraPreset::Top),
+                            ("Side", CameraPreset::Side),
+                        ] {
+                            if ui.small_button(label).clicked() {
+                                self.out
+                                    .commands
+                                    .push((EngineCommand::SetCameraPreset { preset }, None));
+                                ui.close_menu();
+                            }
+                        }
+                    });
+                    ui.separator();
+                    let cam = &self.host.state.camera;
+                    match cam.projection {
+                        ProjectionMode::Perspective => {
+                            let mut fov = cam.fov_y_deg;
+                            if ui
+                                .add(egui::Slider::new(&mut fov, 15.0..=110.0).text("FOV Y °"))
+                                .changed()
+                            {
+                                self.out.commands.push((
+                                    EngineCommand::SetCamera {
+                                        patch: CameraPatch {
+                                            fov_y_deg: Some(fov),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    Some("cam:fov".into()),
+                                ));
+                            }
+                        }
+                        ProjectionMode::Orthographic => {
+                            let mut hh = cam.ortho_half_height;
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut hh, 0.3..=40.0)
+                                        .logarithmic(true)
+                                        .text("Ortho Half-H"),
+                                )
+                                .changed()
+                            {
+                                self.out.commands.push((
+                                    EngineCommand::SetCamera {
+                                        patch: CameraPatch {
+                                            ortho_half_height: Some(hh),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    Some("cam:ortho_hh".into()),
+                                ));
+                            }
+                            let mut snap = cam.pixel_snap;
+                            if ui.checkbox(&mut snap, "Pixel Grid Snap").changed() {
+                                self.out.commands.push((
+                                    EngineCommand::SetCamera {
+                                        patch: CameraPatch {
+                                            pixel_snap: Some(snap),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+                        }
+                    }
+                    ui.separator();
+                    let mut tt = cam.auto_turntable;
+                    if ui.checkbox(&mut tt, "Auto Turntable").changed() {
+                        self.out.commands.push((
+                            EngineCommand::SetCamera {
+                                patch: CameraPatch {
+                                    auto_turntable: Some(tt),
+                                    ..Default::default()
+                                },
+                            },
+                            None,
+                        ));
+                    }
+                    if tt {
+                        let mut spd = cam.turntable_speed;
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut spd, -3.0..=3.0)
+                                    .text("Turntable Speed"),
+                            )
+                            .changed()
+                        {
+                            self.out.commands.push((
+                                EngineCommand::SetCamera {
+                                    patch: CameraPatch {
+                                        turntable_speed: Some(spd),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("cam:tt_speed".into()),
+                            ));
+                        }
+                    }
+                });
+            });
 
             ui.separator();
 

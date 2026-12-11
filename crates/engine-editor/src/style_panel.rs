@@ -1,13 +1,12 @@
 //! Focused SplaX Lookdev & Stylization panel (`EditorTab::StyleAndPalette`).
 //!
-//! Covers Pipeline Mode & 1-Click Presets, 3DGS Splat & SH base controls,
-//! mode-specific stylization (Pixel Art & Footprints / Painterly Impasto / Glyph & ASCII),
-//! and Color Palette & Ramps.
+//! Covers Pipeline Mode & 1-Click Presets (`None` / `Pixel Art` / `Painterly Impasto` / `Glyph & ASCII`),
+//! 3DGS Splat & SH base controls, strictly mode-gated stylization sections, and Palette & Color Ramps.
 
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::render_settings::{
-    DitherMode, FootprintShape, GlyphCharsetMode, GlyphColorMode, PainterlyReliefLightMode,
-    StylizationPipelineMode,
+    DitherMode, EdgeSupersampleMode, FootprintShape, GlyphCharsetMode, GlyphColorMode,
+    PainterlyReliefLightMode, StylizationPipelineMode,
 };
 use engine_runtime::host::EngineHost;
 
@@ -46,6 +45,7 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                     }
                     ui.horizontal_wrapped(|ui| {
                         for (label, id) in [
+                            ("None (PBR)", "none_pbr"),
                             ("Pixel Art", "stylized_pbr_pixel"),
                             ("Oil Painting", "painterly_oil"),
                             ("Thick Impasto", "painterly_impasto"),
@@ -89,22 +89,24 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                         .add(egui::Slider::new(&mut sh_deg, 0..=3).text("SH Max Degree"))
                         .changed()
                     {
+                        s.sh_max_degree = sh_deg.clamp(0, 3) as u8;
                         commands.push((
                             EngineCommand::SetRenderSettings {
                                 patch: RenderSettingsPatch {
-                                    sh_max_degree: Some(sh_deg.clamp(0, 3) as u8),
+                                    sh_max_degree: Some(s.sh_max_degree),
                                     ..Default::default()
                                 },
                             },
                             Some("style:sh_degree".into()),
                         ));
                     }
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut s.sh_strength, 0.0..=2.0)
-                                .text("SH View Strength"),
-                        )
-                        .changed()
+                    if s.sh_max_degree > 0
+                        && ui
+                            .add(
+                                egui::Slider::new(&mut s.sh_strength, 0.0..=2.0)
+                                    .text("SH View Strength"),
+                            )
+                            .changed()
                     {
                         commands.push((
                             EngineCommand::SetRenderSettings {
@@ -114,30 +116,6 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                 },
                             },
                             Some("style:sh_strength".into()),
-                        ));
-                    }
-                });
-
-            // ── 3. Pixel Art & Footprints ──
-            let pixel_default_open = !matches!(
-                s.pipeline_mode,
-                StylizationPipelineMode::PainterlyImpasto | StylizationPipelineMode::GlyphAscii
-            );
-            egui::CollapsingHeader::new("Pixel Art & Footprints")
-                .default_open(pixel_default_open)
-                .show(ui, |ui| {
-                    if ui
-                        .add(egui::Slider::new(&mut s.pixel_scale, 1..=8).text("Pixel Scale"))
-                        .changed()
-                    {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    pixel_scale: Some(s.pixel_scale),
-                                    ..Default::default()
-                                },
-                            },
-                            Some("style:pixel_scale".into()),
                         ));
                     }
 
@@ -158,7 +136,11 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                 .changed();
                             for fp in FootprintShape::ALL {
                                 fp_changed |= ui
-                                    .selectable_value(&mut s.footprint_override, Some(fp), fp.label())
+                                    .selectable_value(
+                                        &mut s.footprint_override,
+                                        Some(fp),
+                                        fp.label(),
+                                    )
                                     .changed();
                             }
                         });
@@ -174,57 +156,202 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                         ));
                     }
 
-                    let mut dm_changed = false;
-                    egui::ComboBox::from_label("Dither")
-                        .selected_text(s.dither_mode.label())
-                        .show_ui(ui, |ui| {
-                            for dm in DitherMode::ALL {
-                                dm_changed |= ui
-                                    .selectable_value(&mut s.dither_mode, dm, dm.label())
-                                    .changed();
-                            }
-                        });
-                    if dm_changed {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    dither_mode: Some(s.dither_mode),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut s.dither_strength, 0.0..=1.5).text("Dither Str"),
-                        )
-                        .changed()
+                    if s.footprint_override != Some(FootprintShape::SoftGaussian)
+                        && ui
+                            .add(
+                                egui::Slider::new(&mut s.footprint_softness, 0.005..=0.5)
+                                    .text("Footprint Softness"),
+                            )
+                            .changed()
                     {
                         commands.push((
                             EngineCommand::SetRenderSettings {
                                 patch: RenderSettingsPatch {
-                                    dither_strength: Some(s.dither_strength),
+                                    footprint_softness: Some(s.footprint_softness),
                                     ..Default::default()
                                 },
                             },
-                            Some("style:dither_str".into()),
-                        ));
-                    }
-
-                    if ui.checkbox(&mut s.outline_enabled, "1px Outlines").changed() {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    outline_enabled: Some(s.outline_enabled),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
+                            Some("style:footprint_softness".into()),
                         ));
                     }
                 });
+
+            // ── 3. Pixel Art (Visible only in StylizedHdrToPixel mode) ──
+            if s.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel {
+                egui::CollapsingHeader::new("Pixel Art")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        if ui
+                            .add(egui::Slider::new(&mut s.pixel_scale, 1..=8).text("Pixel Scale"))
+                            .changed()
+                        {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        pixel_scale: Some(s.pixel_scale),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:pixel_scale".into()),
+                            ));
+                        }
+
+                        if ui
+                            .checkbox(&mut s.bayer_alpha_dither, "Bayer Alpha Dither")
+                            .changed()
+                        {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        bayer_alpha_dither: Some(s.bayer_alpha_dither),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        let mut es_changed = false;
+                        egui::ComboBox::from_label("Edge Supersample")
+                            .selected_text(s.edge_supersample.label())
+                            .show_ui(ui, |ui| {
+                                for mode in EdgeSupersampleMode::ALL {
+                                    es_changed |= ui
+                                        .selectable_value(
+                                            &mut s.edge_supersample,
+                                            mode,
+                                            mode.label(),
+                                        )
+                                        .changed();
+                                }
+                            });
+                        if es_changed {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        edge_supersample: Some(s.edge_supersample),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        let mut dm_changed = false;
+                        egui::ComboBox::from_label("Dither")
+                            .selected_text(s.dither_mode.label())
+                            .show_ui(ui, |ui| {
+                                for dm in DitherMode::ALL {
+                                    dm_changed |= ui
+                                        .selectable_value(&mut s.dither_mode, dm, dm.label())
+                                        .changed();
+                                }
+                            });
+                        if dm_changed {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        dither_mode: Some(s.dither_mode),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        if s.dither_mode != DitherMode::None
+                            && ui
+                                .add(
+                                    egui::Slider::new(&mut s.dither_strength, 0.0..=1.5)
+                                        .text("Dither Str"),
+                                )
+                                .changed()
+                        {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        dither_strength: Some(s.dither_strength),
+                                        ..Default::default()
+                                    },
+                                },
+                                Some("style:dither_str".into()),
+                            ));
+                        }
+
+                        if ui.checkbox(&mut s.outline_enabled, "1px Outlines").changed() {
+                            commands.push((
+                                EngineCommand::SetRenderSettings {
+                                    patch: RenderSettingsPatch {
+                                        outline_enabled: Some(s.outline_enabled),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                            ));
+                        }
+
+                        if s.outline_enabled {
+                            ui.indent("pixel_outline_opts", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Outline Color:");
+                                    if ui
+                                        .color_edit_button_rgb(&mut s.outline_color_srgb)
+                                        .changed()
+                                    {
+                                        commands.push((
+                                            EngineCommand::SetRenderSettings {
+                                                patch: RenderSettingsPatch {
+                                                    outline_color_srgb: Some(s.outline_color_srgb),
+                                                    ..Default::default()
+                                                },
+                                            },
+                                            Some("style:outline_color".into()),
+                                        ));
+                                    }
+                                });
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut s.outline_depth_thresh, 0.05..=3.0)
+                                            .text("Depth Thresh"),
+                                    )
+                                    .changed()
+                                {
+                                    commands.push((
+                                        EngineCommand::SetRenderSettings {
+                                            patch: RenderSettingsPatch {
+                                                outline_depth_thresh: Some(s.outline_depth_thresh),
+                                                ..Default::default()
+                                            },
+                                        },
+                                        Some("style:outline_depth".into()),
+                                    ));
+                                }
+                                if ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut s.outline_normal_thresh,
+                                            -1.0..=0.95,
+                                        )
+                                        .text("Normal Thresh (-1=Off)"),
+                                    )
+                                    .changed()
+                                {
+                                    commands.push((
+                                        EngineCommand::SetRenderSettings {
+                                            patch: RenderSettingsPatch {
+                                                outline_normal_thresh: Some(
+                                                    s.outline_normal_thresh,
+                                                ),
+                                                ..Default::default()
+                                            },
+                                        },
+                                        Some("style:outline_normal".into()),
+                                    ));
+                                }
+                            });
+                        }
+                    });
+            }
 
             // ── 4. Active Mode-Specific Stylization (Glyph/ASCII or Painterly Impasto) ──
             if s.pipeline_mode == StylizationPipelineMode::GlyphAscii {
@@ -250,6 +377,31 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                         .changed();
                                 }
                             });
+                        if g.charset_mode == GlyphCharsetMode::CustomAtlas {
+                            ui.indent("glyph_custom_atlas_opts", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Atlas Slot:");
+                                    changed |=
+                                        ui.text_edit_singleline(&mut g.custom_atlas_slot).changed();
+                                });
+                                let mut cols = g.atlas_cols as i32;
+                                if ui
+                                    .add(egui::Slider::new(&mut cols, 1..=64).text("Atlas Cols"))
+                                    .changed()
+                                {
+                                    g.atlas_cols = cols.clamp(1, 64) as u32;
+                                    changed = true;
+                                }
+                                let mut rows = g.atlas_rows as i32;
+                                if ui
+                                    .add(egui::Slider::new(&mut rows, 1..=64).text("Atlas Rows"))
+                                    .changed()
+                                {
+                                    g.atlas_rows = rows.clamp(1, 64) as u32;
+                                    changed = true;
+                                }
+                            });
+                        }
                         egui::ComboBox::from_label("Color Mode")
                             .selected_text(g.color_mode.label())
                             .show_ui(ui, |ui| {
@@ -281,14 +433,12 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             )
                             .changed();
                         ui.horizontal(|ui| {
-                            ui.label("FG Tint:");
-                            changed |= ui.color_edit_button_rgb(&mut g.fg_tint).changed();
+                            if g.color_mode != GlyphColorMode::QuantizedSplatColor {
+                                ui.label("FG Tint:");
+                                changed |= ui.color_edit_button_rgb(&mut g.fg_tint).changed();
+                            }
                             ui.label("BG:");
                             changed |= ui.color_edit_button_rgb(&mut g.bg_color).changed();
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Atlas Slot:");
-                            changed |= ui.text_edit_singleline(&mut g.custom_atlas_slot).changed();
                         });
                         if changed {
                             commands.push((
@@ -298,7 +448,7 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                         ..Default::default()
                                     },
                                 },
-                                None,
+                                Some("style:glyph_ascii".into()),
                             ));
                         }
                     });
@@ -401,30 +551,32 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             .checkbox(&mut p.depth_adaptive_enabled, "Depth & Detail Adaptive Brush")
                             .changed();
                         if p.depth_adaptive_enabled {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.depth_influence, 0.0..=1.0)
-                                        .text("Depth Influence"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.detail_influence, 0.0..=1.0)
-                                        .text("Detail Influence"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.min_size_mult, 0.3..=1.0)
-                                        .text("Min Size Mult"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.max_size_mult, 1.0..=2.8)
-                                        .text("Max Size Mult"),
-                                )
-                                .changed();
+                            ui.indent("painterly_adaptive_opts", |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.depth_influence, 0.0..=1.0)
+                                            .text("Depth Influence"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.detail_influence, 0.0..=1.0)
+                                            .text("Detail Influence"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.min_size_mult, 0.3..=1.0)
+                                            .text("Min Size Mult"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.max_size_mult, 1.0..=2.8)
+                                            .text("Max Size Mult"),
+                                    )
+                                    .changed();
+                            });
                         }
 
                         ui.separator();
@@ -447,30 +599,69 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                     .text("Paper Texture"),
                             )
                             .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
-                                    .text("Paper Scale"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.light_offset_xy[0], -2.0..=2.0)
-                                    .text("Light Offset X"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.light_offset_xy[1], -2.0..=2.0)
-                                    .text("Light Offset Y"),
-                            )
-                            .changed();
-                        changed |= ui
-                            .add(
-                                egui::Slider::new(&mut p.light_height, 0.1..=2.5)
-                                    .text("Light Height"),
-                            )
-                            .changed();
+                        if p.paper_strength > 1e-4 || p.frame_enabled {
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.paper_scale, 0.25..=4.0)
+                                        .text("Paper Scale"),
+                                )
+                                .changed();
+                        }
+                        if p.relief_strength > 1e-4
+                            || p.paper_strength > 1e-4
+                            || p.impasto_specular > 1e-4
+                        {
+                            egui::ComboBox::from_label("Relief Light Source")
+                                .selected_text(p.relief_light_mode.label())
+                                .show_ui(ui, |ui| {
+                                    for mode in PainterlyReliefLightMode::ALL {
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut p.relief_light_mode,
+                                                mode,
+                                                mode.label(),
+                                            )
+                                            .changed();
+                                    }
+                                });
+                            if p.relief_light_mode == PainterlyReliefLightMode::Point2D {
+                                ui.horizontal(|ui| {
+                                    ui.label("Point UV:");
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut p.relief_point_uv[0])
+                                                .speed(0.01)
+                                                .range(0.0..=1.0),
+                                        )
+                                        .changed();
+                                    changed |= ui
+                                        .add(
+                                            egui::DragValue::new(&mut p.relief_point_uv[1])
+                                                .speed(0.01)
+                                                .range(0.0..=1.0),
+                                        )
+                                        .changed();
+                                });
+                            }
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.light_offset_xy[0], -2.0..=2.0)
+                                        .text("Light Offset X"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.light_offset_xy[1], -2.0..=2.0)
+                                        .text("Light Offset Y"),
+                                )
+                                .changed();
+                            changed |= ui
+                                .add(
+                                    egui::Slider::new(&mut p.light_height, 0.1..=2.5)
+                                        .text("Light Height"),
+                                )
+                                .changed();
+                        }
 
                         ui.separator();
                         ui.strong("Handmade Ink Outlines & Frame");
@@ -478,76 +669,84 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                             .checkbox(&mut p.ink_outline_enabled, "Handmade Ink Outlines")
                             .changed();
                         if p.ink_outline_enabled {
-                            ui.horizontal(|ui| {
-                                ui.label("Ink Color");
+                            ui.indent("painterly_ink_opts", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Ink Color");
+                                    changed |= ui
+                                        .color_edit_button_rgb(&mut p.ink_outline_color_srgb)
+                                        .changed();
+                                    changed |=
+                                        ui.checkbox(&mut p.ink_over_paint, "Over Paint").changed();
+                                });
                                 changed |= ui
-                                    .color_edit_button_rgb(&mut p.ink_outline_color_srgb)
+                                    .add(
+                                        egui::Slider::new(&mut p.ink_outline_opacity, 0.0..=1.0)
+                                            .text("Ink Opacity"),
+                                    )
                                     .changed();
-                                changed |= ui.checkbox(&mut p.ink_over_paint, "Over Paint").changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.ink_outline_thickness, 0.15..=3.0)
+                                            .text("Ink Thickness"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.ink_outline_handmade, 0.0..=1.0)
+                                            .text("Handmade Wobble"),
+                                    )
+                                    .changed();
                             });
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.ink_outline_opacity, 0.0..=1.0)
-                                        .text("Ink Opacity"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.ink_outline_thickness, 0.15..=3.0)
-                                        .text("Ink Thickness"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.ink_outline_handmade, 0.0..=1.0)
-                                        .text("Handmade Wobble"),
-                                )
-                                .changed();
                         }
                         changed |= ui
                             .checkbox(&mut p.frame_enabled, "Deckled Gallery Frame")
                             .changed();
                         if p.frame_enabled {
-                            ui.horizontal(|ui| {
-                                ui.label("Paper Color");
+                            ui.indent("painterly_frame_opts", |ui| {
+                                ui.horizontal(|ui| {
+                                    ui.label("Paper Color");
+                                    changed |= ui
+                                        .color_edit_button_rgb(&mut p.frame_color_srgb)
+                                        .changed();
+                                });
                                 changed |= ui
-                                    .color_edit_button_rgb(&mut p.frame_color_srgb)
+                                    .add(
+                                        egui::Slider::new(&mut p.frame_margin_px, 0.0..=200.0)
+                                            .text("Margin (px)"),
+                                    )
                                     .changed();
                             });
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.frame_margin_px, 0.0..=200.0)
-                                        .text("Margin (px)"),
-                                )
-                                .changed();
                         }
 
                         ui.separator();
                         ui.label(
-                            egui::RichText::new(
-                                "Painterly 2.0 (History / Mixbox / Point Relief / Zones)",
-                            )
-                            .strong(),
+                            egui::RichText::new("Painterly 2.0 (History / Mixbox / Zones)")
+                                .strong(),
                         );
                         changed |= ui
                             .checkbox(&mut p.history_enabled, "Temporal Stroke History")
                             .changed();
                         if p.history_enabled {
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.history_retention, 0.0..=0.98)
-                                        .text("History Retention"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .add(
-                                    egui::Slider::new(&mut p.motion_repaint_threshold, 0.005..=0.5)
+                            ui.indent("painterly_history_opts", |ui| {
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(&mut p.history_retention, 0.0..=0.98)
+                                            .text("History Retention"),
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .add(
+                                        egui::Slider::new(
+                                            &mut p.motion_repaint_threshold,
+                                            0.005..=0.5,
+                                        )
                                         .text("Motion Repaint Threshold"),
-                                )
-                                .changed();
-                            changed |= ui
-                                .checkbox(&mut p.camera_reproject, "Camera Reproject")
-                                .changed();
+                                    )
+                                    .changed();
+                                changed |= ui
+                                    .checkbox(&mut p.camera_reproject, "Camera Reproject")
+                                    .changed();
+                            });
                         }
                         changed |= ui
                             .add(
@@ -555,96 +754,81 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                                     .text("Mixbox Pigment Blend"),
                             )
                             .changed();
-                        egui::ComboBox::from_label("Relief Light Source")
-                            .selected_text(p.relief_light_mode.label())
-                            .show_ui(ui, |ui| {
-                                for mode in PainterlyReliefLightMode::ALL {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut p.relief_light_mode,
-                                            mode,
-                                            mode.label(),
-                                        )
-                                        .changed();
-                                }
-                            });
-                        if p.relief_light_mode == PainterlyReliefLightMode::Point2D {
-                            ui.horizontal(|ui| {
-                                ui.label("Point UV:");
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut p.relief_point_uv[0])
-                                            .speed(0.01)
-                                            .range(0.0..=1.0),
-                                    )
-                                    .changed();
-                                changed |= ui
-                                    .add(
-                                        egui::DragValue::new(&mut p.relief_point_uv[1])
-                                            .speed(0.01)
-                                            .range(0.0..=1.0),
-                                    )
-                                    .changed();
-                            });
-                        }
+
                         for (zi, zone) in p.brush_zones.iter_mut().enumerate() {
                             ui.push_id(zi, |ui| {
-                                ui.collapsing(format!("Brush Zone {zi}"), |ui| {
+                                let header = if zone.enabled {
+                                    format!("Brush Zone {zi} (Active)")
+                                } else {
+                                    format!("Brush Zone {zi}")
+                                };
+                                ui.collapsing(header, |ui| {
                                     changed |= ui.checkbox(&mut zone.enabled, "Enabled").changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.hue_range[0], 0.0..=1.0)
+                                    if zone.enabled {
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut zone.hue_range[0],
+                                                    0.0..=1.0,
+                                                )
                                                 .text("Hue Min"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.hue_range[1], 0.0..=1.0)
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut zone.hue_range[1],
+                                                    0.0..=1.0,
+                                                )
                                                 .text("Hue Max"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.sat_min, 0.0..=1.0)
-                                                .text("Sat Min"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.val_min, 0.0..=1.0)
-                                                .text("Val Min"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.brush_size_mult, 0.2..=2.5)
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(&mut zone.sat_min, 0.0..=1.0)
+                                                    .text("Sat Min"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(&mut zone.val_min, 0.0..=1.0)
+                                                    .text("Val Min"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut zone.brush_size_mult,
+                                                    0.2..=2.5,
+                                                )
                                                 .text("Size Mult"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut zone.bristle_density_mult,
-                                                0.2..=2.5,
                                             )
-                                            .text("Bristle Mult"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(&mut zone.grain_mult, 0.0..=2.5)
-                                                .text("Grain Mult"),
-                                        )
-                                        .changed();
-                                    changed |= ui
-                                        .add(
-                                            egui::Slider::new(
-                                                &mut zone.paint_opacity_mult,
-                                                0.1..=2.0,
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut zone.bristle_density_mult,
+                                                    0.2..=2.5,
+                                                )
+                                                .text("Bristle Mult"),
                                             )
-                                            .text("Opacity Mult"),
-                                        )
-                                        .changed();
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(&mut zone.grain_mult, 0.0..=2.5)
+                                                    .text("Grain Mult"),
+                                            )
+                                            .changed();
+                                        changed |= ui
+                                            .add(
+                                                egui::Slider::new(
+                                                    &mut zone.paint_opacity_mult,
+                                                    0.1..=2.0,
+                                                )
+                                                .text("Opacity Mult"),
+                                            )
+                                            .changed();
+                                    }
                                 });
                             });
                         }
@@ -663,47 +847,82 @@ pub fn draw_style_panel(ui: &mut egui::Ui, host: &EngineHost, commands: &mut Com
                     });
             }
 
-            // ── 5. Palette & Color Ramps ──
-            egui::CollapsingHeader::new("Palette & Color Ramps")
-                .default_open(true)
-                .show(ui, |ui| {
-                    let cur_name = host.state.active_palette().name.clone();
-                    let names: Vec<String> = host
-                        .state
-                        .palettes
-                        .iter()
-                        .map(|p| p.name.clone())
-                        .collect();
-                    egui::ComboBox::from_label("Palette")
-                        .selected_text(cur_name)
-                        .show_ui(ui, |ui| {
-                            for name in names {
-                                if ui
-                                    .selectable_label(
-                                        host.state.active_palette().name == name,
-                                        &name,
-                                    )
-                                    .clicked()
-                                {
-                                    commands.push((EngineCommand::SelectPalette { name }, None));
+            // ── 5. Palette & Color Ramps (Visible only in StylizedHdrToPixel mode) ──
+            if s.pipeline_mode == StylizationPipelineMode::StylizedHdrToPixel {
+                egui::CollapsingHeader::new("Palette & Color Ramps")
+                    .default_open(true)
+                    .show(ui, |ui| {
+                        let active_pal = host.state.active_palette();
+                        let cur_name = active_pal.name.clone();
+                        let is_bypass = active_pal.bypass;
+                        let swatches = active_pal.colors.clone();
+                        let names: Vec<String> = host
+                            .state
+                            .palettes
+                            .iter()
+                            .map(|p| p.name.clone())
+                            .collect();
+                        egui::ComboBox::from_label("Palette")
+                            .selected_text(&cur_name)
+                            .show_ui(ui, |ui| {
+                                for name in names {
+                                    if ui.selectable_label(cur_name == name, &name).clicked() {
+                                        commands.push((EngineCommand::SelectPalette { name }, None));
+                                    }
                                 }
-                            }
-                        });
+                            });
 
-                    if ui
-                        .checkbox(&mut s.use_color_ramps, "Ink Studio 4-Step Ramps")
-                        .changed()
-                    {
-                        commands.push((
-                            EngineCommand::SetRenderSettings {
-                                patch: RenderSettingsPatch {
-                                    use_color_ramps: Some(s.use_color_ramps),
-                                    ..Default::default()
-                                },
-                            },
-                            None,
-                        ));
-                    }
-                });
+                        if !is_bypass {
+                            if ui
+                                .checkbox(&mut s.use_color_ramps, "Ink Studio 4-Step Ramps")
+                                .changed()
+                            {
+                                commands.push((
+                                    EngineCommand::SetRenderSettings {
+                                        patch: RenderSettingsPatch {
+                                            use_color_ramps: Some(s.use_color_ramps),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                ));
+                            }
+
+                            if !swatches.is_empty() {
+                                egui::CollapsingHeader::new(format!(
+                                    "Palette Swatches ({})",
+                                    swatches.len()
+                                ))
+                                .default_open(false)
+                                .show(ui, |ui| {
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = egui::vec2(3.0, 3.0);
+                                        for (idx, &orig_rgb) in swatches.iter().enumerate() {
+                                            let mut rgb = orig_rgb;
+                                            let resp = ui
+                                                .push_id(("pal_swatch", idx), |ui| {
+                                                    ui.color_edit_button_srgb(&mut rgb)
+                                                })
+                                                .inner
+                                                .on_hover_text(format!(
+                                                    "Swatch #{idx} (#{:02X}{:02X}{:02X})",
+                                                    rgb[0], rgb[1], rgb[2]
+                                                ));
+                                            if resp.changed() {
+                                                commands.push((
+                                                    EngineCommand::SetPaletteSwatch {
+                                                        index: idx,
+                                                        rgb,
+                                                    },
+                                                    Some(format!("style:swatch:{idx}")),
+                                                ));
+                                            }
+                                        }
+                                    });
+                                });
+                            }
+                        }
+                    });
+            }
         });
 }
