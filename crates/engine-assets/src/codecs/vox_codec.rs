@@ -3,7 +3,8 @@
 
 use crate::codecs::AssetImportOptions;
 use engine_destruct::{
-    AnchorPolicy, DestructibleVoxelComp, VoxelMaterialKind, VoxelRecipe, VoxelVolume,
+    AnchorPolicy, DestructibleVoxelComp, EMPTY_MATERIAL_ID, MAX_VOLUME_DIM, ResolvedVoxelAsset,
+    VoxelMaterialDef, VoxelMaterialKind, VoxelPalette, VoxelRecipe, VoxelVolume,
 };
 use engine_splat::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, compute_bounds, covariance_from_basis,
@@ -13,8 +14,42 @@ use glam::{IVec3, Vec3};
 use std::collections::{BTreeMap, HashMap};
 
 const VOX_MAGIC: &[u8; 4] = b"VOX ";
+const SPXM_CHUNK_ID: &[u8; 4] = b"SPXM";
 const MAX_VOX_MODEL_DIM: u32 = 256;
 const MAX_VOX_TOTAL_VOXELS: usize = 2_000_000;
+const MAX_SPXM_BYTES: usize = 512 * 1024;
+
+/// Parsed MagicaVoxel `MATL` chunk properties for a single palette index (`1..=255`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct VoxRawMaterial {
+    pub mat_type: String, // "_diffuse", "_metal", "_glass", "_emit", "_blend", etc.
+    pub metal: f32,
+    pub rough: f32,
+    pub alpha: f32,
+    pub emit: f32,
+}
+
+/// Options controlling how a MagicaVoxel `.vox` file is imported into a `DestructibleVoxelComp`.
+#[derive(Clone, Debug)]
+pub struct VoxDestructImportOptions {
+    pub voxel_size: f32,
+    pub max_dim: u32,
+    pub preserve_palette: bool,
+    /// When `Some(uri)`, emits a `VoxelRecipe::AssetRef` pre-hydrated with `ResolvedVoxelAsset`
+    /// instead of embedding compressed bricks inline.
+    pub asset_uri: Option<String>,
+}
+
+impl Default for VoxDestructImportOptions {
+    fn default() -> Self {
+        Self {
+            voxel_size: 0.18,
+            max_dim: MAX_VOLUME_DIM,
+            preserve_palette: true,
+            asset_uri: None,
+        }
+    }
+}
 
 /// Single solid voxel parsed from a MagicaVoxel `.vox` file in SplaX Y-up integer coordinates.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -31,6 +66,10 @@ pub struct VoxScene {
     pub cells: Vec<VoxCell>,
     /// 256-entry RGBA palette (`palette[color_index]` where `color_index` is 1..=255).
     pub palette: [[u8; 4]; 256],
+    /// Optional MagicaVoxel `MATL` physical/shading properties per palette index (`1..=255`).
+    pub materials: HashMap<u8, VoxRawMaterial>,
+    /// Optional SplaX lossless `SPXM` material table embedded by `encode_voxel_volume_to_vox`.
+    pub splax_palette: Option<VoxelPalette>,
 }
 
 #[derive(Clone, Debug)]
@@ -80,6 +119,8 @@ pub fn parse_vox_bytes(bytes: &[u8]) -> Result<VoxScene, String> {
     let mut pending_size: Option<[u32; 3]> = None;
     let mut palette = default_magicavoxel_palette();
     let mut nodes: HashMap<i32, SceneNode> = HashMap::new();
+    let mut materials: HashMap<u8, VoxRawMaterial> = HashMap::new();
+    let mut splax_palette: Option<VoxelPalette> = None;
 
     let mut cur = children_start;
     while cur + 12 <= children_end {
@@ -157,6 +198,16 @@ pub fn parse_vox_bytes(bytes: &[u8]) -> Result<VoxScene, String> {
             b"nSHP" => {
                 if let Some((nid, node)) = parse_nshp(content) {
                     nodes.insert(nid, node);
+                }
+            }
+            b"MATL" => {
+                if let Some((slot, mat)) = parse_matl(content) {
+                    materials.insert(slot, mat);
+                }
+            }
+            b"SPXM" if content.len() <= MAX_SPXM_BYTES => {
+                if let Ok(pal) = serde_json::from_slice::<VoxelPalette>(content) {
+                    splax_palette = Some(pal);
                 }
             }
             _ => {}
@@ -259,7 +310,12 @@ pub fn parse_vox_bytes(bytes: &[u8]) -> Result<VoxScene, String> {
         })
         .collect();
 
-    Ok(VoxScene { cells, palette })
+    Ok(VoxScene {
+        cells,
+        palette,
+        materials,
+        splax_palette,
+    })
 }
 
 /// Decode MagicaVoxel `.vox` directly to 6-neighbor surface-culled Pixel-GS `WorldBuffer`.
@@ -338,16 +394,27 @@ pub fn decode_vox_to_splats(
     Ok(WorldBuffer::from_splats(name, splats))
 }
 
-/// Convert a MagicaVoxel `.vox` buffer directly into a destructible `DestructibleVoxelComp`
-/// (mapping palette colors to nearest `VoxelMaterialKind` so imported MagicaVoxel buildings
-/// can burn, shatter, and collapse into MPM `DynamicRigid` debris!).
-pub fn decode_vox_to_destructible(
+/// Deterministic 64-bit FNV-1a hash of raw bytes (used for external `.vox` asset hydration caching).
+pub fn hash_vox_bytes(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Decode a MagicaVoxel `.vox` byte buffer into a `VoxelVolume` with either full 255-slot
+/// custom palette preservation (`preserve_palette = true`) or legacy 7-material quantization.
+pub fn decode_vox_to_volume(
     bytes: &[u8],
     voxel_size: f32,
-) -> Result<DestructibleVoxelComp, String> {
+    max_dim: u32,
+    preserve_palette: bool,
+) -> Result<VoxelVolume, String> {
     let scene = parse_vox_bytes(bytes)?;
     let vs = if voxel_size.is_finite() && voxel_size > 0.0 {
-        voxel_size.clamp(0.05, 1.0)
+        voxel_size.clamp(0.02, 4.0)
     } else {
         0.18
     };
@@ -368,33 +435,128 @@ pub fn decode_vox_to_destructible(
     let span_x = ((max_x as i64 - min_x as i64 + 1).clamp(1, i32::MAX as i64)) as u32;
     let span_y = ((max_y as i64 - min_y as i64 + 1).clamp(1, i32::MAX as i64)) as u32;
     let span_z = ((max_z as i64 - min_z as i64 + 1).clamp(1, i32::MAX as i64)) as u32;
-    let max_dim = engine_destruct::MAX_VOLUME_DIM;
-    let scale_down = (span_x.max(span_y).max(span_z) as f32 / max_dim as f32).max(1.0);
-    let dx = ((span_x as f32 / scale_down).ceil() as u32).clamp(1, max_dim);
-    let dy = ((span_y as f32 / scale_down).ceil() as u32).clamp(1, max_dim);
-    let dz = ((span_z as f32 / scale_down).ceil() as u32).clamp(1, max_dim);
+    let cap_dim = max_dim.clamp(1, MAX_VOLUME_DIM);
+    let scale_down = (span_x.max(span_y).max(span_z) as f32 / cap_dim as f32).max(1.0);
+    let dx = ((span_x as f32 / scale_down).ceil() as u32).clamp(1, cap_dim);
+    let dy = ((span_y as f32 / scale_down).ceil() as u32).clamp(1, cap_dim);
+    let dz = ((span_z as f32 / scale_down).ceil() as u32).clamp(1, cap_dim);
 
     let mut vol = VoxelVolume::new_empty([dx, dy, dz], vs, AnchorPolicy::BottomLayer);
+    let mut used_indices = [false; 256];
+
     for c in &scene.cells {
         let lx = (((c.x - min_x) as f32 / scale_down).floor() as u32).min(dx - 1);
         let ly = (((c.y - min_y) as f32 / scale_down).floor() as u32).min(dy - 1);
         let lz = (((c.z - min_z) as f32 / scale_down).floor() as u32).min(dz - 1);
-        let rgba = scene.palette[c.color_index as usize];
-        let mat = classify_rgb_to_voxel_material([rgba[0], rgba[1], rgba[2]]);
-        vol.set(lx, ly, lz, mat);
+        if preserve_palette {
+            let slot = if c.color_index == EMPTY_MATERIAL_ID {
+                1
+            } else {
+                c.color_index
+            };
+            used_indices[slot as usize] = true;
+            vol.set_id(lx, ly, lz, slot);
+        } else {
+            let rgba = scene.palette[c.color_index as usize];
+            let mat = classify_rgb_to_voxel_material([rgba[0], rgba[1], rgba[2]]);
+            vol.set(lx, ly, lz, mat);
+        }
     }
 
-    let recipe = VoxelRecipe::Custom {
-        dims: vol.dims,
-        cells: vol.to_dense_cells(),
+    if preserve_palette {
+        let mut pal = VoxelPalette::default();
+        for slot in 1u8..=u8::MAX {
+            if !used_indices[slot as usize] {
+                continue;
+            }
+            if let Some(ref embedded) = scene.splax_palette
+                && let Some(def) = embedded.get(slot)
+            {
+                pal.set(slot, def.clone());
+                continue;
+            }
+            let rgba = scene.palette[slot as usize];
+            let rgb = [rgba[0], rgba[1], rgba[2]];
+            let raw_mat = scene.materials.get(&slot);
+            let base_kind = infer_base_kind_from_vox_slot(rgb, raw_mat);
+            let mut def =
+                VoxelMaterialDef::from_rgb_and_kind(format!("Vox #{slot}"), rgb, base_kind);
+            if let Some(rm) = raw_mat {
+                if rm.mat_type == "_glass" {
+                    def.splat_density = (1.0 - rm.alpha * 0.5).clamp(0.35, 0.92);
+                } else if rm.mat_type == "_metal" && rm.metal > 0.3 {
+                    def.conductivity = rm.metal.clamp(0.5, 1.0);
+                }
+            }
+            // If this slot already matches the exact built-in 1..=7 material color & kind with no
+            // custom MATL overrides, keep the palette entry concise while still preserving exact RGB.
+            let built_in = VoxelMaterialKind::from_u8(slot);
+            if raw_mat.is_none()
+                && built_in.is_solid()
+                && built_in == base_kind
+                && built_in.props().color == rgb
+            {
+                continue;
+            }
+            pal.set(slot, def);
+        }
+        vol.palette = pal;
+    }
+
+    Ok(vol)
+}
+
+/// Convert a MagicaVoxel `.vox` buffer into a destructible `DestructibleVoxelComp` with configurable
+/// palette preservation and storage mode (compressed inline vs external `AssetRef`).
+pub fn decode_vox_to_destructible_with_options(
+    bytes: &[u8],
+    opts: &VoxDestructImportOptions,
+) -> Result<DestructibleVoxelComp, String> {
+    let vol = decode_vox_to_volume(bytes, opts.voxel_size, opts.max_dim, opts.preserve_palette)?;
+    let vs = vol.voxel_size;
+    let mut comp = if let Some(ref uri) = opts.asset_uri {
+        let mut c = DestructibleVoxelComp::new(
+            VoxelRecipe::AssetRef {
+                uri: uri.clone(),
+                max_dim: opts.max_dim.clamp(1, MAX_VOLUME_DIM),
+                preserve_palette: opts.preserve_palette,
+            },
+            vs,
+        );
+        c.anchor_policy = AnchorPolicy::BottomLayer;
+        c.set_resolved_asset(ResolvedVoxelAsset {
+            uri: uri.clone(),
+            asset_hash: hash_vox_bytes(bytes),
+            base_volume: vol,
+        });
+        c
+    } else {
+        let recipe = VoxelRecipe::from_volume_compressed(&vol);
+        let mut c = DestructibleVoxelComp::new(recipe, vs).with_palette(vol.palette.clone());
+        c.anchor_policy = AnchorPolicy::BottomLayer;
+        c
     };
-    let mut comp = DestructibleVoxelComp::new(recipe, vs);
-    comp.anchor_policy = AnchorPolicy::BottomLayer;
     comp.ensure_volume();
     Ok(comp)
 }
 
-/// Losslessly export a `DestructibleVoxelComp` (`VoxelVolume`) to a standard MagicaVoxel `.vox` file!
+/// Convert a MagicaVoxel `.vox` buffer directly into a destructible `DestructibleVoxelComp`,
+/// preserving full 255-color palette & `MATL`/`SPXM` physical attributes using compact
+/// `VoxelRecipe::SparseCompressed` encoding.
+pub fn decode_vox_to_destructible(
+    bytes: &[u8],
+    voxel_size: f32,
+) -> Result<DestructibleVoxelComp, String> {
+    let opts = VoxDestructImportOptions {
+        voxel_size,
+        ..Default::default()
+    };
+    decode_vox_to_destructible_with_options(bytes, &opts)
+}
+
+/// Losslessly export a `DestructibleVoxelComp` (`VoxelVolume`) to a standard MagicaVoxel `.vox` file,
+/// preserving all `1..=255` custom palette colors, standard `MATL` hints, and an optional `SPXM`
+/// extension chunk so re-importing into SplaX restores custom physical properties 100% losslessly.
 pub fn encode_voxel_volume_to_vox(vol: &VoxelVolume) -> Result<Vec<u8>, String> {
     let [dx, dy, dz] = vol.dims;
     if dx == 0 || dy == 0 || dz == 0 {
@@ -407,7 +569,7 @@ pub fn encode_voxel_volume_to_vox(vol: &VoxelVolume) -> Result<Vec<u8>, String> 
     }
 
     let mut palette = default_magicavoxel_palette();
-    // Map VoxelMaterialKind u8 (1..=7) directly to palette entries 1..=7 using their exact RGB colors!
+    // Seed built-in 1..=7 colors first.
     let mats = [
         VoxelMaterialKind::Stone,
         VoxelMaterialKind::Wood,
@@ -422,17 +584,47 @@ pub fn encode_voxel_volume_to_vox(vol: &VoxelVolume) -> Result<Vec<u8>, String> 
         palette[m as usize] = [p.color[0], p.color[1], p.color[2], 255];
     }
 
+    let used = vol.used_material_ids();
+    let mut matl_chunks: Vec<(u8, Vec<(&'static str, String)>)> = Vec::new();
+    for slot in 1u8..=u8::MAX {
+        if !used[slot as usize] && vol.palette.get(slot).is_none() {
+            continue;
+        }
+        let def = vol.palette.resolve(slot);
+        let alpha = (def.splat_density.clamp(0.05, 1.0) * 255.0).round() as u8;
+        palette[slot as usize] = [def.color[0], def.color[1], def.color[2], alpha];
+        if def.base_kind == VoxelMaterialKind::Glass || def.splat_density < 0.90 {
+            matl_chunks.push((
+                slot,
+                vec![
+                    ("_type", "_glass".to_string()),
+                    ("_alpha", format!("{:.2}", (1.0 - def.splat_density).clamp(0.1, 0.9))),
+                    ("_rough", "0.10".to_string()),
+                ],
+            ));
+        } else if def.base_kind == VoxelMaterialKind::Metal || def.conductivity >= 0.75 {
+            matl_chunks.push((
+                slot,
+                vec![
+                    ("_type", "_metal".to_string()),
+                    ("_metal", format!("{:.2}", def.conductivity.clamp(0.5, 1.0))),
+                    ("_rough", "0.25".to_string()),
+                ],
+            ));
+        }
+    }
+
     let mut vox_list: Vec<[u8; 4]> = Vec::new();
     // Convert SplaX Y-up `(x, y, z)` -> MagicaVoxel Z-up `(x, dz-1-z, y)`
     for z in 0..dz {
         for y in 0..dy {
             for x in 0..dx {
-                let m = vol.get(x, y, z);
-                if m.is_solid() {
+                let id = vol.get_id(x, y, z);
+                if id != EMPTY_MATERIAL_ID {
                     let mv_x = x as u8;
                     let mv_y = (dz - 1 - z) as u8;
                     let mv_z = y as u8;
-                    vox_list.push([mv_x, mv_y, mv_z, m as u8]);
+                    vox_list.push([mv_x, mv_y, mv_z, id]);
                 }
             }
         }
@@ -440,7 +632,20 @@ pub fn encode_voxel_volume_to_vox(vol: &VoxelVolume) -> Result<Vec<u8>, String> 
     if vox_list.is_empty() {
         return Err("VoxelVolume has zero solid voxels to export".to_string());
     }
-    write_vox_single_model([dx, dz, dy], &vox_list, &palette)
+
+    let compact_pal = vol.palette.compact_for_used_ids(&used);
+    let spxm_bytes = if !compact_pal.is_empty() {
+        serde_json::to_vec(&compact_pal).ok()
+    } else {
+        None
+    };
+    write_vox_single_model_with_ext(
+        [dx, dz, dy],
+        &vox_list,
+        &palette,
+        &matl_chunks,
+        spxm_bytes.as_deref(),
+    )
 }
 
 /// Voxelize an arbitrary `SplatGpu` cloud into a quantized 255-color MagicaVoxel `.vox` file.
@@ -523,7 +728,25 @@ fn write_vox_single_model(
     voxels: &[[u8; 4]],
     palette: &[[u8; 4]; 256],
 ) -> Result<Vec<u8>, String> {
-    let mut children = Vec::with_capacity(24 + 16 + voxels.len() * 4 + 1036);
+    write_vox_single_model_with_ext(size_xyz, voxels, palette, &[], None)
+}
+
+fn write_vox_string(out: &mut Vec<u8>, s: &str) {
+    let b = s.as_bytes();
+    out.extend_from_slice(&(b.len() as u32).to_le_bytes());
+    out.extend_from_slice(b);
+}
+
+fn write_vox_single_model_with_ext(
+    size_xyz: [u32; 3],
+    voxels: &[[u8; 4]],
+    palette: &[[u8; 4]; 256],
+    matl_chunks: &[(u8, Vec<(&'static str, String)>)],
+    spxm_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>, String> {
+    let mut children = Vec::with_capacity(
+        24 + 16 + voxels.len() * 4 + 1036 + matl_chunks.len() * 48 + spxm_bytes.map(|b| b.len() + 12).unwrap_or(0),
+    );
 
     // SIZE chunk (12 bytes content)
     children.extend_from_slice(b"SIZE");
@@ -552,6 +775,31 @@ fn write_vox_single_model(
     }
     children.extend_from_slice(&[0, 0, 0, 255]);
 
+    // Standard MagicaVoxel MATL chunks for Glass / Metal slots
+    for (slot, pairs) in matl_chunks {
+        let mut content = Vec::with_capacity(32);
+        content.extend_from_slice(&(*slot as i32).to_le_bytes());
+        content.extend_from_slice(&(pairs.len() as u32).to_le_bytes());
+        for (k, v) in pairs {
+            write_vox_string(&mut content, k);
+            write_vox_string(&mut content, v);
+        }
+        children.extend_from_slice(b"MATL");
+        children.extend_from_slice(&(content.len() as u32).to_le_bytes());
+        children.extend_from_slice(&0u32.to_le_bytes());
+        children.extend_from_slice(&content);
+    }
+
+    // Optional SplaX lossless SPXM material palette JSON chunk (safely ignored by MagicaVoxel!)
+    if let Some(spxm) = spxm_bytes
+        && spxm.len() <= MAX_SPXM_BYTES
+    {
+        children.extend_from_slice(SPXM_CHUNK_ID);
+        children.extend_from_slice(&(spxm.len() as u32).to_le_bytes());
+        children.extend_from_slice(&0u32.to_le_bytes());
+        children.extend_from_slice(spxm);
+    }
+
     let mut out = Vec::with_capacity(20 + children.len());
     out.extend_from_slice(VOX_MAGIC);
     out.extend_from_slice(&150u32.to_le_bytes());
@@ -560,6 +808,59 @@ fn write_vox_single_model(
     out.extend_from_slice(&(children.len() as u32).to_le_bytes());
     out.extend_from_slice(&children);
     Ok(out)
+}
+
+fn infer_base_kind_from_vox_slot(
+    rgb: [u8; 3],
+    raw_mat: Option<&VoxRawMaterial>,
+) -> VoxelMaterialKind {
+    if let Some(m) = raw_mat {
+        match m.mat_type.as_str() {
+            "_glass" => return VoxelMaterialKind::Glass,
+            "_metal" => return VoxelMaterialKind::Metal,
+            _ => {
+                if m.metal >= 0.55 {
+                    return VoxelMaterialKind::Metal;
+                }
+                if m.alpha >= 0.35 {
+                    return VoxelMaterialKind::Glass;
+                }
+            }
+        }
+    }
+    classify_rgb_to_voxel_material(rgb)
+}
+
+fn parse_matl(buf: &[u8]) -> Option<(u8, VoxRawMaterial)> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let mat_id = i32::from_le_bytes(buf[0..4].try_into().ok()?);
+    if !(1..=255).contains(&mat_id) {
+        return None;
+    }
+    let mut cur = 4usize;
+    let dict = read_vox_dict(buf, &mut cur)?;
+    let mat_type = dict
+        .get("_type")
+        .cloned()
+        .unwrap_or_else(|| "_diffuse".to_string());
+    let parse_f = |k: &str| {
+        dict.get(k)
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .unwrap_or(0.0)
+    };
+    Some((
+        mat_id as u8,
+        VoxRawMaterial {
+            mat_type,
+            metal: parse_f("_metal"),
+            rough: parse_f("_rough"),
+            alpha: parse_f("_alpha"),
+            emit: parse_f("_emit"),
+        },
+    ))
 }
 
 fn classify_rgb_to_voxel_material(rgb: [u8; 3]) -> VoxelMaterialKind {
@@ -826,4 +1127,117 @@ pub fn default_magicavoxel_palette() -> [[u8; 4]; 256] {
         pal[217 + i] = [g, g, g, 255];
     }
     pal
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::asset_server::AssetServer;
+
+    #[test]
+    fn vox_255_palette_matl_and_spxm_lossless_roundtrip() {
+        let mut pal = VoxelPalette::default();
+        let mut plasma =
+            VoxelMaterialDef::from_rgb_and_kind("PlasmaGlass", [40, 240, 255], VoxelMaterialKind::Glass);
+        plasma.hardness = 1.25;
+        plasma.splat_density = 0.72;
+        plasma.inner_color = [180, 255, 255];
+        pal.set(42, plasma);
+
+        let mut c4 =
+            VoxelMaterialDef::from_rgb_and_kind("MicroC4", [250, 195, 25], VoxelMaterialKind::Explosive);
+        c4.hardness = 0.35;
+        c4.explosive_radius = 3.8;
+        c4.explosive_power = 12.0;
+        c4.flammability = 0.95;
+        pal.set(200, c4);
+
+        let mut vol = VoxelVolume::new_empty([6, 6, 6], 0.2, AnchorPolicy::BottomLayer);
+        vol.palette = pal;
+        vol.set_id(1, 0, 1, 42);
+        vol.set_id(2, 1, 2, 200);
+        vol.set_id(3, 2, 3, VoxelMaterialKind::Metal as u8);
+
+        let vox_bytes = encode_voxel_volume_to_vox(&vol).expect("export .vox must succeed");
+        let parsed = parse_vox_bytes(&vox_bytes).expect("parse exported .vox must succeed");
+        assert!(parsed.materials.get(&42).map(|m| m.mat_type.as_str()) == Some("_glass"));
+        assert!(parsed.splax_palette.is_some(), "SPXM chunk must be parsed back");
+
+        let mut restored = decode_vox_to_destructible(&vox_bytes, 0.2).expect("re-import .vox");
+        assert!(matches!(restored.recipe, VoxelRecipe::SparseCompressed { .. }));
+        let rvol = restored.ensure_volume();
+        assert_eq!(rvol.solid_count(), 3);
+        let r_plasma = rvol.material_def(42);
+        assert_eq!(r_plasma.name, "PlasmaGlass");
+        assert_eq!(r_plasma.color, [40, 240, 255]);
+        assert_eq!(r_plasma.inner_color, [180, 255, 255]);
+        assert!((r_plasma.hardness - 1.25).abs() < 1e-5);
+        let r_c4 = rvol.material_def(200);
+        assert_eq!(r_c4.name, "MicroC4");
+        assert!((r_c4.explosive_radius - 3.8).abs() < 1e-5);
+        assert!((r_c4.explosive_power - 12.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn asset_ref_hydration_and_entity_palette_override() {
+        let dir = std::env::temp_dir().join("splax_vox_asset_ref_hydration_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut base = VoxelVolume::new_empty([4, 4, 4], 0.2, AnchorPolicy::BottomLayer);
+        base.palette.set(
+            50,
+            VoxelMaterialDef::from_rgb_and_kind("RoofTile", [180, 60, 50], VoxelMaterialKind::Brick),
+        );
+        for x in 0..4 {
+            base.set_id(x, 0, 1, 50);
+        }
+        let vox_path = dir.join("house.vox");
+        std::fs::write(&vox_path, encode_voxel_volume_to_vox(&base).unwrap()).unwrap();
+
+        let mut server = AssetServer::new();
+        server.set_base_dir(Some(dir.clone()));
+        assert_eq!(server.path_to_project_uri(&vox_path), "res://house.vox");
+
+        // Create an unhydrated AssetRef component with an entity-level palette override on slot 50!
+        let mut comp = DestructibleVoxelComp::new(
+            VoxelRecipe::AssetRef {
+                uri: "res://house.vox".to_string(),
+                max_dim: 128,
+                preserve_palette: true,
+            },
+            0.2,
+        );
+        let mut override_def = VoxelMaterialDef::from_rgb_and_kind(
+            "EmeraldRoof",
+            [25, 210, 120],
+            VoxelMaterialKind::Glass,
+        );
+        override_def.hardness = 0.5;
+        comp.palette.set(50, override_def);
+
+        assert!(comp.needs_asset_hydration().is_some());
+        let hydrated = server.hydrate_destructible_comp(&mut comp).unwrap();
+        assert!(hydrated);
+        assert!(comp.needs_asset_hydration().is_none());
+
+        let vol = comp.ensure_volume();
+        assert_eq!(vol.solid_count(), 4);
+        let eff = vol.material_def(50);
+        assert_eq!(eff.name, "EmeraldRoof");
+        assert_eq!(eff.color, [25, 210, 120]);
+        assert_eq!(eff.base_kind, VoxelMaterialKind::Glass);
+
+        // Update the underlying .vox file on disk (add 2 more voxels) -> re-hydration refreshes automatically!
+        base.set_id(0, 1, 1, 50);
+        base.set_id(1, 1, 1, 50);
+        std::fs::write(&vox_path, encode_voxel_volume_to_vox(&base).unwrap()).unwrap();
+        let reloaded = server.hydrate_destructible_comp(&mut comp).unwrap();
+        assert!(reloaded);
+        assert_eq!(comp.ensure_volume().solid_count(), 6);
+        // Entity override MUST remain intact after external asset reload!
+        assert_eq!(comp.ensure_volume().material_def(50).color, [25, 210, 120]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

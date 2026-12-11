@@ -108,6 +108,49 @@ impl ImportDialogState {
                                 "Import as Destructible Voxel",
                             );
                             ui.end_row();
+
+                            if self.as_destructible {
+                                ui.label("Palette:");
+                                ui.checkbox(
+                                    &mut self.options.vox_preserve_palette,
+                                    "Preserve Original Palette (255 colors)",
+                                )
+                                .on_hover_text(
+                                    "Keep original .vox 255-color palette, MATL hints, and SPXM custom physical properties",
+                                );
+                                ui.end_row();
+
+                                ui.label("Storage Mode:");
+                                ui.horizontal(|ui| {
+                                    ui.selectable_value(
+                                        &mut self.options.vox_link_asset,
+                                        false,
+                                        "Embed Compressed Inline",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.options.vox_link_asset,
+                                        true,
+                                        "Link External .vox Asset",
+                                    );
+                                });
+                                ui.end_row();
+
+                                ui.label("Voxel Size:");
+                                let mut vs = self.options.res.unwrap_or(0.18);
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut vs)
+                                            .speed(0.01)
+                                            .range(0.02..=2.0)
+                                            .fixed_decimals(3)
+                                            .suffix(" m"),
+                                    )
+                                    .changed()
+                                {
+                                    self.options.res = Some(vs);
+                                }
+                                ui.end_row();
+                            }
                         }
 
                         ui.label("Max Splats:");

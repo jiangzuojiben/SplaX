@@ -1,4 +1,5 @@
-use crate::recipe::{VoxelRecipe, build_recipe_volume};
+use crate::palette::{EMPTY_MATERIAL_ID, VoxelMaterialDef, VoxelMaterialId, VoxelPalette};
+use crate::recipe::{VoxelRecipe, build_recipe_volume_with_palette};
 use engine_core::render_settings::FootprintShape;
 use glam::Vec3;
 use schemars::JsonSchema;
@@ -276,27 +277,31 @@ pub struct VoxelRaycastHit {
     pub normal: [f32; 3],
     pub voxel: [u32; 3],
     pub material: VoxelMaterialKind,
+    #[serde(default)]
+    pub material_id: VoxelMaterialId,
 }
 
 /// Sparse `8×8×8` (`512`-cell) voxel brick.
-/// Bits `0..=6` store `VoxelMaterialKind as u8`; bit `7` (`0x80`) stores the `exposed_damage` flag.
+/// `data` stores full 8-bit `VoxelMaterialId` (`0` = Empty, `1..=255` = palette slots);
+/// `damage_bits` stores a compact 512-bit (`[u64; 8]`) `exposed_damage` mask for fractured faces.
 /// Empty bricks are never allocated and automatically pruned when `solid_count` drops to zero.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 pub struct SparseVoxelBrick {
     pub data: Vec<u8>,
     pub solid_count: u16,
+    #[serde(default)]
+    pub damage_bits: [u64; 8],
 }
 
 impl SparseVoxelBrick {
     pub const LEN: usize = (BRICK_SIZE * BRICK_SIZE * BRICK_SIZE) as usize;
-    const MAT_MASK: u8 = 0x7F;
-    const DMG_BIT: u8 = 0x80;
 
     #[inline]
     pub fn new_empty() -> Self {
         Self {
             data: vec![0; Self::LEN],
             solid_count: 0,
+            damage_bits: [0u64; 8],
         }
     }
 
@@ -307,16 +312,39 @@ impl SparseVoxelBrick {
         let lz = (z & 7) as usize;
         lx + (ly << 3) + (lz << 6)
     }
+
+    #[inline]
+    pub fn is_damaged(&self, li: usize) -> bool {
+        if li >= Self::LEN {
+            return false;
+        }
+        (self.damage_bits[li >> 6] & (1u64 << (li & 63))) != 0
+    }
+
+    #[inline]
+    pub fn set_damaged(&mut self, li: usize, damaged: bool) {
+        if li >= Self::LEN {
+            return;
+        }
+        let mask = 1u64 << (li & 63);
+        if damaged {
+            self.damage_bits[li >> 6] |= mask;
+        } else {
+            self.damage_bits[li >> 6] &= !mask;
+        }
+    }
 }
 
 /// 3D destructible voxel grid (`up to 128³`) backed by sparse `8³` bricks (`zero memory for empty regions`),
-/// with origin centered in XZ and bottom resting at local `y = 0.0`.
+/// with origin centered in XZ, bottom resting at local `y = 0.0`, and an optional 255-slot `VoxelPalette`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct VoxelVolume {
     pub dims: [u32; 3],
     pub voxel_size: f32,
     pub bricks: BTreeMap<(u8, u8, u8), SparseVoxelBrick>,
     pub anchor_policy: AnchorPolicy,
+    #[serde(default)]
+    pub palette: VoxelPalette,
 }
 
 impl VoxelVolume {
@@ -329,10 +357,12 @@ impl VoxelVolume {
             voxel_size,
             bricks: BTreeMap::new(),
             anchor_policy,
+            palette: VoxelPalette::default(),
         }
     }
 
-    /// Build a sanitized sparse volume from raw dense linear cells (`x + y*dx + z*dx*dy`).
+    /// Build a sanitized sparse volume from raw dense linear cells (`x + y*dx + z*dx*dy`),
+    /// preserving all 8-bit material slot IDs (`1..=255`).
     pub fn from_cells(
         dims: [u32; 3],
         voxel_size: f32,
@@ -344,21 +374,20 @@ impl VoxelVolume {
         let dy = vol.dims[1] as usize;
         let dz = vol.dims[2] as usize;
         let max_len = (dx * dy * dz).min(cells.len());
+        let plane = dx * dy;
         for (idx, &raw) in cells.iter().take(max_len).enumerate() {
-            let mat = VoxelMaterialKind::from_u8(raw);
-            if mat.is_solid() {
-                let plane = dx * dy;
+            if raw != EMPTY_MATERIAL_ID {
                 let z = (idx / plane) as u32;
                 let rem = idx % plane;
                 let y = (rem / dx) as u32;
                 let x = (rem % dx) as u32;
-                vol.set(x, y, z, mat);
+                vol.set_id(x, y, z, raw);
             }
         }
         vol
     }
 
-    /// Materialize dense linear cells (`x + y*dx + z*dx*dy`) for `.vox` export or custom serialization.
+    /// Materialize dense linear cells (`x + y*dx + z*dx*dy`) with full `0..=255` slot IDs.
     pub fn to_dense_cells(&self) -> Vec<u8> {
         let total = self.total_cells();
         let mut out = vec![0u8; total];
@@ -388,8 +417,8 @@ impl VoxelVolume {
                         if x >= self.dims[0] {
                             continue;
                         }
-                        let m = brick.data[b_base + lx as usize] & SparseVoxelBrick::MAT_MASK;
-                        if m != 0 {
+                        let m = brick.data[b_base + lx as usize];
+                        if m != EMPTY_MATERIAL_ID {
                             out[row_base + x as usize] = m;
                         }
                     }
@@ -405,26 +434,87 @@ impl VoxelVolume {
         self.bricks.len()
     }
 
-    /// Fast `O(active_bricks)` check for whether any voxel has the given material.
-    pub fn has_material(&self, mat: VoxelMaterialKind) -> bool {
-        let target = mat as u8;
-        self.bricks.values().any(|b| {
-            b.solid_count > 0 && b.data.iter().any(|&v| (v & SparseVoxelBrick::MAT_MASK) == target)
-        })
+    /// Collect a 256-entry bitmap of all solid slot IDs (`1..=255`) currently present in this volume.
+    pub fn used_material_ids(&self) -> [bool; 256] {
+        let mut used = [false; 256];
+        for brick in self.bricks.values() {
+            if brick.solid_count == 0 {
+                continue;
+            }
+            for &id in &brick.data {
+                if id != EMPTY_MATERIAL_ID {
+                    used[id as usize] = true;
+                }
+            }
+        }
+        used
     }
 
-    /// Count voxels matching a specific material in `O(active_bricks)`.
+    /// Fast `O(active_bricks)` check for whether any voxel has the given base material kind.
+    pub fn has_material(&self, mat: VoxelMaterialKind) -> bool {
+        if !mat.is_solid() {
+            return false;
+        }
+        let used = self.used_material_ids();
+        for id in 1u8..=u8::MAX {
+            if used[id as usize] && self.palette.base_kind(id) == mat {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fast `O(active_bricks)` data-driven check for whether any voxel is flammable (`flammability > 0.3`).
+    pub fn has_flammable(&self) -> bool {
+        let used = self.used_material_ids();
+        (1u8..=u8::MAX).any(|id| used[id as usize] && self.palette.is_slot_flammable(id))
+    }
+
+    /// Fast `O(active_bricks)` data-driven check for whether any voxel is explosive (`explosive_radius > 0`).
+    pub fn has_explosive(&self) -> bool {
+        let used = self.used_material_ids();
+        (1u8..=u8::MAX).any(|id| used[id as usize] && self.palette.is_slot_explosive(id))
+    }
+
+    /// Fast `O(active_bricks)` data-driven check for whether any voxel is meltable by heat.
+    pub fn has_meltable(&self) -> bool {
+        let used = self.used_material_ids();
+        (1u8..=u8::MAX).any(|id| used[id as usize] && self.palette.is_slot_meltable(id))
+    }
+
+    /// Fast `O(active_bricks)` data-driven check for whether any voxel is electrically conductive (`conductivity >= 0.5`).
+    pub fn has_conductive(&self) -> bool {
+        let used = self.used_material_ids();
+        (1u8..=u8::MAX).any(|id| used[id as usize] && self.palette.is_slot_conductive(id))
+    }
+
+    /// Count voxels whose resolved base material matches `mat` in `O(active_bricks)`.
     pub fn count_material(&self, mat: VoxelMaterialKind) -> usize {
-        let target = mat as u8;
+        if !mat.is_solid() {
+            return 0;
+        }
+        let mut matches = [false; 256];
+        for id in 1u8..=u8::MAX {
+            if self.palette.base_kind(id) == mat {
+                matches[id as usize] = true;
+            }
+        }
         self.bricks
             .values()
             .filter(|b| b.solid_count > 0)
-            .map(|b| {
-                b.data
-                    .iter()
-                    .filter(|&&v| (v & SparseVoxelBrick::MAT_MASK) == target)
-                    .count()
-            })
+            .map(|b| b.data.iter().filter(|&&id| matches[id as usize]).count())
+            .sum()
+    }
+
+    /// Count voxels with an exact palette slot ID (`1..=255`).
+    pub fn count_material_id(&self, id: VoxelMaterialId) -> usize {
+        if id == EMPTY_MATERIAL_ID {
+            return 0;
+        }
+        self.bricks
+            .values()
+            .filter(|b| b.solid_count > 0)
+            .map(|b| b.data.iter().filter(|&&v| v == id).count())
             .sum()
     }
 
@@ -464,17 +554,53 @@ impl VoxelVolume {
         Some([x as u32, y as u32, z as u32])
     }
 
+    /// Read raw 8-bit palette slot ID (`0` = Empty, `1..=255` = solid slot).
     #[inline]
-    pub fn get(&self, x: u32, y: u32, z: u32) -> VoxelMaterialKind {
+    pub fn get_id(&self, x: u32, y: u32, z: u32) -> VoxelMaterialId {
         if !self.in_bounds(x, y, z) {
-            return VoxelMaterialKind::Empty;
+            return EMPTY_MATERIAL_ID;
         }
         let key = ((x / BRICK_SIZE) as u8, (y / BRICK_SIZE) as u8, (z / BRICK_SIZE) as u8);
         self.bricks
             .get(&key)
             .and_then(|b| b.data.get(SparseVoxelBrick::local_idx(x, y, z)).copied())
-            .map(|raw| VoxelMaterialKind::from_u8(raw & SparseVoxelBrick::MAT_MASK))
-            .unwrap_or(VoxelMaterialKind::Empty)
+            .unwrap_or(EMPTY_MATERIAL_ID)
+    }
+
+    #[inline]
+    pub fn get_id_i32(&self, x: i32, y: i32, z: i32) -> VoxelMaterialId {
+        if x < 0 || y < 0 || z < 0 {
+            return EMPTY_MATERIAL_ID;
+        }
+        self.get_id(x as u32, y as u32, z as u32)
+    }
+
+    #[inline]
+    pub fn is_solid_at(&self, x: u32, y: u32, z: u32) -> bool {
+        self.get_id(x, y, z) != EMPTY_MATERIAL_ID
+    }
+
+    #[inline]
+    pub fn is_solid_i32(&self, x: i32, y: i32, z: i32) -> bool {
+        self.get_id_i32(x, y, z) != EMPTY_MATERIAL_ID
+    }
+
+    /// Resolve a palette slot ID (`0..=255`) into its full `VoxelMaterialDef`.
+    #[inline]
+    pub fn material_def(&self, id: VoxelMaterialId) -> VoxelMaterialDef {
+        self.palette.resolve(id)
+    }
+
+    /// Read full resolved `VoxelMaterialDef` at `(x, y, z)`.
+    #[inline]
+    pub fn get_def(&self, x: u32, y: u32, z: u32) -> VoxelMaterialDef {
+        self.palette.resolve(self.get_id(x, y, z))
+    }
+
+    /// Read the resolved physical base `VoxelMaterialKind` at `(x, y, z)`.
+    #[inline]
+    pub fn get(&self, x: u32, y: u32, z: u32) -> VoxelMaterialKind {
+        self.palette.base_kind(self.get_id(x, y, z))
     }
 
     #[inline]
@@ -485,36 +611,42 @@ impl VoxelVolume {
         self.get(x as u32, y as u32, z as u32)
     }
 
+    /// Write a raw 8-bit palette slot ID (`0` clears the voxel and prunes empty bricks).
     #[inline]
-    pub fn set(&mut self, x: u32, y: u32, z: u32, mat: VoxelMaterialKind) {
+    pub fn set_id(&mut self, x: u32, y: u32, z: u32, id: VoxelMaterialId) {
         if !self.in_bounds(x, y, z) {
             return;
         }
         let key = ((x / BRICK_SIZE) as u8, (y / BRICK_SIZE) as u8, (z / BRICK_SIZE) as u8);
         let li = SparseVoxelBrick::local_idx(x, y, z);
-        if mat.is_solid() {
+        if id != EMPTY_MATERIAL_ID {
             let brick = self.bricks.entry(key).or_insert_with(SparseVoxelBrick::new_empty);
             if brick.data.len() < SparseVoxelBrick::LEN {
                 brick.data.resize(SparseVoxelBrick::LEN, 0);
             }
-            let prev = brick.data[li] & SparseVoxelBrick::MAT_MASK;
-            let dmg = brick.data[li] & SparseVoxelBrick::DMG_BIT;
-            if prev == 0 {
+            let prev = brick.data[li];
+            if prev == EMPTY_MATERIAL_ID {
                 brick.solid_count = brick.solid_count.saturating_add(1);
             }
-            brick.data[li] = (mat as u8) | dmg;
+            brick.data[li] = id;
         } else if let Some(brick) = self.bricks.get_mut(&key) {
             if li < brick.data.len() {
-                let prev = brick.data[li] & SparseVoxelBrick::MAT_MASK;
-                if prev != 0 {
+                let prev = brick.data[li];
+                if prev != EMPTY_MATERIAL_ID {
                     brick.solid_count = brick.solid_count.saturating_sub(1);
                 }
-                brick.data[li] = 0;
+                brick.data[li] = EMPTY_MATERIAL_ID;
             }
+            brick.set_damaged(li, false);
             if brick.solid_count == 0 {
                 self.bricks.remove(&key);
             }
         }
+    }
+
+    #[inline]
+    pub fn set(&mut self, x: u32, y: u32, z: u32, mat: VoxelMaterialKind) {
+        self.set_id(x, y, z, mat as u8);
     }
 
     #[inline]
@@ -523,10 +655,10 @@ impl VoxelVolume {
             return false;
         }
         let key = ((x / BRICK_SIZE) as u8, (y / BRICK_SIZE) as u8, (z / BRICK_SIZE) as u8);
+        let li = SparseVoxelBrick::local_idx(x, y, z);
         self.bricks
             .get(&key)
-            .and_then(|b| b.data.get(SparseVoxelBrick::local_idx(x, y, z)).copied())
-            .map(|raw| (raw & SparseVoxelBrick::DMG_BIT) != 0)
+            .map(|b| b.is_damaged(li))
             .unwrap_or(false)
     }
 
@@ -540,20 +672,21 @@ impl VoxelVolume {
         if let Some(brick) = self.bricks.get_mut(&key)
             && li < brick.data.len()
         {
-            if damaged && (brick.data[li] & SparseVoxelBrick::MAT_MASK) != 0 {
-                brick.data[li] |= SparseVoxelBrick::DMG_BIT;
+            if damaged && brick.data[li] != EMPTY_MATERIAL_ID {
+                brick.set_damaged(li, true);
             } else {
-                brick.data[li] &= SparseVoxelBrick::MAT_MASK;
+                brick.set_damaged(li, false);
             }
         }
     }
 
-    /// Studio Voxel Sculpt helper: stamp Add / Erase / Paint sphere with optional XYZ mirror symmetry!
-    pub fn sculpt_sphere(
+    /// Studio Voxel Sculpt helper: stamp Add / Erase / Paint sphere with optional XYZ mirror symmetry
+    /// using any 8-bit palette slot ID (`0` = erase, `1..=255` = solid slot).
+    pub fn sculpt_sphere_id(
         &mut self,
         center_local: Vec3,
         radius: f32,
-        mat: VoxelMaterialKind,
+        mat_id: VoxelMaterialId,
         paint_only: bool,
         mirror: [bool; 3],
     ) -> usize {
@@ -598,12 +731,12 @@ impl VoxelVolume {
                     for x in (cx - r_vox).max(0)..=(cx + r_vox).min(self.dims[0] as i32 - 1) {
                         let p = self.voxel_center_local(x as u32, y as u32, z as u32);
                         if p.distance_squared(c) <= r2 {
-                            let cur = self.get(x as u32, y as u32, z as u32);
-                            if paint_only && !cur.is_solid() {
+                            let cur = self.get_id(x as u32, y as u32, z as u32);
+                            if paint_only && cur == EMPTY_MATERIAL_ID {
                                 continue;
                             }
-                            if cur != mat {
-                                self.set(x as u32, y as u32, z as u32, mat);
+                            if cur != mat_id {
+                                self.set_id(x as u32, y as u32, z as u32, mat_id);
                                 modified += 1;
                             }
                         }
@@ -614,8 +747,25 @@ impl VoxelVolume {
         modified
     }
 
-    /// Studio Voxel Sculpt helper: Box Fill region `[min_vox..=max_vox]` with `mat`.
-    pub fn sculpt_box_fill(&mut self, min_vox: [u32; 3], max_vox: [u32; 3], mat: VoxelMaterialKind) -> usize {
+    /// Studio Voxel Sculpt helper: stamp Add / Erase / Paint sphere with optional XYZ mirror symmetry!
+    pub fn sculpt_sphere(
+        &mut self,
+        center_local: Vec3,
+        radius: f32,
+        mat: VoxelMaterialKind,
+        paint_only: bool,
+        mirror: [bool; 3],
+    ) -> usize {
+        self.sculpt_sphere_id(center_local, radius, mat as u8, paint_only, mirror)
+    }
+
+    /// Studio Voxel Sculpt helper: Box Fill region `[min_vox..=max_vox]` with any 8-bit palette slot ID.
+    pub fn sculpt_box_fill_id(
+        &mut self,
+        min_vox: [u32; 3],
+        max_vox: [u32; 3],
+        mat_id: VoxelMaterialId,
+    ) -> usize {
         let mut modified = 0usize;
         let x0 = min_vox[0].min(max_vox[0]).min(self.dims[0].saturating_sub(1));
         let x1 = min_vox[0].max(max_vox[0]).min(self.dims[0].saturating_sub(1));
@@ -626,14 +776,19 @@ impl VoxelVolume {
         for z in z0..=z1 {
             for y in y0..=y1 {
                 for x in x0..=x1 {
-                    if self.get(x, y, z) != mat {
-                        self.set(x, y, z, mat);
+                    if self.get_id(x, y, z) != mat_id {
+                        self.set_id(x, y, z, mat_id);
                         modified += 1;
                     }
                 }
             }
         }
         modified
+    }
+
+    /// Studio Voxel Sculpt helper: Box Fill region `[min_vox..=max_vox]` with `mat`.
+    pub fn sculpt_box_fill(&mut self, min_vox: [u32; 3], max_vox: [u32; 3], mat: VoxelMaterialKind) -> usize {
+        self.sculpt_box_fill_id(min_vox, max_vox, mat as u8)
     }
 
     /// Local-space center of voxel `(x, y, z)` (XZ centered around `0`, bottom resting at `y = 0.0`).
@@ -686,25 +841,43 @@ impl VoxelVolume {
         (Vec3::new(-hx, 0.0, -hz), Vec3::new(hx, hy, hz))
     }
 
-    /// Tight local AABB around currently solid voxels, or `None` if empty.
+    /// Tight local AABB around currently solid voxels, or `None` if empty (`O(active_bricks)`).
     pub fn solid_local_bounds(&self) -> Option<(Vec3, Vec3)> {
         let mut min_v = [u32::MAX; 3];
         let mut max_v = [0u32; 3];
         let mut found = false;
-        let dx = self.dims[0];
-        let dy = self.dims[1];
-        let dz = self.dims[2];
-        for z in 0..dz {
-            for y in 0..dy {
-                for x in 0..dx {
-                    if self.get(x, y, z).is_solid() {
-                        found = true;
-                        min_v[0] = min_v[0].min(x);
-                        min_v[1] = min_v[1].min(y);
-                        min_v[2] = min_v[2].min(z);
-                        max_v[0] = max_v[0].max(x);
-                        max_v[1] = max_v[1].max(y);
-                        max_v[2] = max_v[2].max(z);
+        for (&(bx, by, bz), brick) in &self.bricks {
+            if brick.solid_count == 0 || brick.data.len() < SparseVoxelBrick::LEN {
+                continue;
+            }
+            let ox = (bx as u32) * BRICK_SIZE;
+            let oy = (by as u32) * BRICK_SIZE;
+            let oz = (bz as u32) * BRICK_SIZE;
+            for lz in 0..BRICK_SIZE {
+                let z = oz + lz;
+                if z >= self.dims[2] {
+                    continue;
+                }
+                for ly in 0..BRICK_SIZE {
+                    let y = oy + ly;
+                    if y >= self.dims[1] {
+                        continue;
+                    }
+                    let row_base = ((ly as usize) << 3) + ((lz as usize) << 6);
+                    for lx in 0..BRICK_SIZE {
+                        let x = ox + lx;
+                        if x >= self.dims[0] {
+                            continue;
+                        }
+                        if brick.data[row_base + lx as usize] != EMPTY_MATERIAL_ID {
+                            found = true;
+                            min_v[0] = min_v[0].min(x);
+                            min_v[1] = min_v[1].min(y);
+                            min_v[2] = min_v[2].min(z);
+                            max_v[0] = max_v[0].max(x);
+                            max_v[1] = max_v[1].max(y);
+                            max_v[2] = max_v[2].max(z);
+                        }
                     }
                 }
             }
@@ -723,33 +896,56 @@ impl VoxelVolume {
         self.bricks.values().map(|b| b.solid_count as usize).sum()
     }
 
-    /// Compute `(total_mass_kg, local_center_of_mass)` weighted by per-material density.
+    /// Compute `(total_mass_kg, local_center_of_mass)` weighted by per-slot palette density (`O(active_bricks)`).
     pub fn compute_mass_and_com(&self) -> (f32, Vec3) {
         let vox_vol = self.voxel_size * self.voxel_size * self.voxel_size;
-        if !vox_vol.is_finite() || vox_vol <= 0.0 {
+        if !vox_vol.is_finite() || vox_vol <= 0.0 || self.bricks.is_empty() {
             return (0.0, Vec3::ZERO);
         }
+        let mut slot_density = [0.0f64; 256];
+        for id in 1u8..=u8::MAX {
+            slot_density[id as usize] = self.palette.resolve(id).density as f64;
+        }
+
         let mut total_mass = 0.0f64;
         let mut weighted_x = 0.0f64;
         let mut weighted_y = 0.0f64;
         let mut weighted_z = 0.0f64;
 
-        let dx = self.dims[0];
-        let dy = self.dims[1];
-        let dz = self.dims[2];
-        for z in 0..dz {
-            for y in 0..dy {
-                for x in 0..dx {
-                    let mat = self.get(x, y, z);
-                    if !mat.is_solid() {
+        for (&(bx, by, bz), brick) in &self.bricks {
+            if brick.solid_count == 0 || brick.data.len() < SparseVoxelBrick::LEN {
+                continue;
+            }
+            let ox = (bx as u32) * BRICK_SIZE;
+            let oy = (by as u32) * BRICK_SIZE;
+            let oz = (bz as u32) * BRICK_SIZE;
+            for lz in 0..BRICK_SIZE {
+                let z = oz + lz;
+                if z >= self.dims[2] {
+                    continue;
+                }
+                for ly in 0..BRICK_SIZE {
+                    let y = oy + ly;
+                    if y >= self.dims[1] {
                         continue;
                     }
-                    let m = (mat.props().density as f64) * (vox_vol as f64);
-                    let c = self.voxel_center_local(x, y, z);
-                    total_mass += m;
-                    weighted_x += m * (c.x as f64);
-                    weighted_y += m * (c.y as f64);
-                    weighted_z += m * (c.z as f64);
+                    let row_base = ((ly as usize) << 3) + ((lz as usize) << 6);
+                    for lx in 0..BRICK_SIZE {
+                        let x = ox + lx;
+                        if x >= self.dims[0] {
+                            continue;
+                        }
+                        let id = brick.data[row_base + lx as usize];
+                        if id == EMPTY_MATERIAL_ID {
+                            continue;
+                        }
+                        let m = slot_density[id as usize] * (vox_vol as f64);
+                        let c = self.voxel_center_local(x, y, z);
+                        total_mass += m;
+                        weighted_x += m * (c.x as f64);
+                        weighted_y += m * (c.y as f64);
+                        weighted_z += m * (c.z as f64);
+                    }
                 }
             }
         }
@@ -822,38 +1018,50 @@ impl VoxelVolume {
         let y1 = ((b.by + 1) * BRICK_SIZE).min(self.dims[1]) as i32;
         let z1 = ((b.bz + 1) * BRICK_SIZE).min(self.dims[2]) as i32;
 
-        // 1. Interior brick voxels (material + exposed damage mask).
+        // 1. Interior brick voxels (8-bit slot ID + exposed damage mask), tracking used palette slots.
+        let mut used_slots = [false; 256];
         for z in z0..z1 {
             for y in y0..y1 {
                 for x in x0..x1 {
-                    let mat = self.get(x as u32, y as u32, z as u32) as u64;
+                    let id = self.get_id(x as u32, y as u32, z as u32);
+                    if id != EMPTY_MATERIAL_ID {
+                        used_slots[id as usize] = true;
+                    }
                     let dmg = if self.is_exposed_damage(x as u32, y as u32, z as u32) {
                         1u64
                     } else {
                         0u64
                     };
-                    mix_u64(&mut h, (mat << 1) | dmg);
+                    mix_u64(&mut h, ((id as u64) << 1) | dmg);
                 }
+            }
+        }
+
+        // 1b. Palette definitions strictly for slots present in THIS brick so editing a custom
+        // material only invalidates bricks that actually reference that slot!
+        for slot in 1u8..=u8::MAX {
+            if used_slots[slot as usize] {
+                mix_u64(&mut h, self.palette.slot_hash(slot));
             }
         }
 
         // 2. 6-face 1-voxel neighbor halo (solid occupancy affects 6-neighbor culling & normals).
         for z in z0..z1 {
             for y in y0..y1 {
-                mix_u64(&mut h, self.get_i32(x0 - 1, y, z).is_solid() as u64);
-                mix_u64(&mut h, self.get_i32(x1, y, z).is_solid() as u64);
+                mix_u64(&mut h, self.is_solid_i32(x0 - 1, y, z) as u64);
+                mix_u64(&mut h, self.is_solid_i32(x1, y, z) as u64);
             }
         }
         for z in z0..z1 {
             for x in x0..x1 {
-                mix_u64(&mut h, self.get_i32(x, y0 - 1, z).is_solid() as u64);
-                mix_u64(&mut h, self.get_i32(x, y1, z).is_solid() as u64);
+                mix_u64(&mut h, self.is_solid_i32(x, y0 - 1, z) as u64);
+                mix_u64(&mut h, self.is_solid_i32(x, y1, z) as u64);
             }
         }
         for y in y0..y1 {
             for x in x0..x1 {
-                mix_u64(&mut h, self.get_i32(x, y, z0 - 1).is_solid() as u64);
-                mix_u64(&mut h, self.get_i32(x, y, z1).is_solid() as u64);
+                mix_u64(&mut h, self.is_solid_i32(x, y, z0 - 1) as u64);
+                mix_u64(&mut h, self.is_solid_i32(x, y, z1) as u64);
             }
         }
 
@@ -946,15 +1154,16 @@ impl VoxelVolume {
         iz = iz.clamp(0, self.dims[2] as i32 - 1);
 
         // Check starting voxel immediately.
-        let start_mat = self.get(ix as u32, iy as u32, iz as u32);
-        if start_mat.is_solid() {
+        let start_id = self.get_id(ix as u32, iy as u32, iz as u32);
+        if start_id != EMPTY_MATERIAL_ID {
             let hit_normal = if t_enter > 0.0 { entry_normal } else { -d };
             return Some(VoxelRaycastHit {
                 distance: t_start,
                 position: p_start.to_array(),
                 normal: hit_normal.to_array(),
                 voxel: [ix as u32, iy as u32, iz as u32],
-                material: start_mat,
+                material: self.palette.base_kind(start_id),
+                material_id: start_id,
             });
         }
 
@@ -1050,14 +1259,15 @@ impl VoxelVolume {
                 return None;
             }
 
-            let mat = self.get(ix as u32, iy as u32, iz as u32);
-            if mat.is_solid() {
+            let hit_id = self.get_id(ix as u32, iy as u32, iz as u32);
+            if hit_id != EMPTY_MATERIAL_ID {
                 return Some(VoxelRaycastHit {
                     distance: t_curr,
                     position: (origin + d * t_curr).to_array(),
                     normal: hit_normal.to_array(),
                     voxel: [ix as u32, iy as u32, iz as u32],
-                    material: mat,
+                    material: self.palette.base_kind(hit_id),
+                    material_id: hit_id,
                 });
             }
         }
@@ -1081,6 +1291,22 @@ pub struct DestructInspectSnapshot {
     pub generation: u32,
     pub anchor_policy: AnchorPolicy,
     pub fingerprint: u64,
+    #[serde(default)]
+    pub recipe_kind: String,
+    #[serde(default)]
+    pub asset_uri: Option<String>,
+    #[serde(default)]
+    pub custom_material_count: usize,
+    #[serde(default)]
+    pub used_material_ids: Vec<u8>,
+}
+
+/// Hydrated external voxel asset payload (populated by `engine-assets` / `engine-scene` for `VoxelRecipe::AssetRef`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedVoxelAsset {
+    pub uri: String,
+    pub asset_hash: u64,
+    pub base_volume: VoxelVolume,
 }
 
 fn default_voxel_size() -> f32 {
@@ -1103,7 +1329,8 @@ fn default_outline_group_id() -> u16 {
     1
 }
 
-/// ECS-ready destructible voxel component with RON-friendly sparse damage overrides.
+/// ECS-ready destructible voxel component with RON-friendly sparse damage overrides and
+/// an optional 255-slot custom material `VoxelPalette`.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
 pub struct DestructibleVoxelComp {
@@ -1119,10 +1346,16 @@ pub struct DestructibleVoxelComp {
     pub splat_scale: f32,
     #[serde(default = "default_outline_group_id")]
     pub outline_group_id: u16,
-    /// Sparse map of `linear_voxel_index -> VoxelMaterialKind as u8` for compact RON persistence.
+    /// Entity-level custom material palette (slots `1..=255`).
+    /// For `VoxelRecipe::AssetRef`, entries act as delta overrides layered on top of the asset's base palette.
+    #[serde(default)]
+    pub palette: VoxelPalette,
+    /// Sparse map of `linear_voxel_index -> VoxelMaterialId (0..=255)` for compact RON persistence.
     pub sparse_overrides: BTreeMap<u32, u8>,
     /// Fracture generation (`0` for original structure, `1+` for detached debris fragments).
     pub generation: u32,
+    #[serde(skip)]
+    pub resolved_asset: Option<ResolvedVoxelAsset>,
     #[serde(skip)]
     pub cached_volume: Option<VoxelVolume>,
     #[serde(skip)]
@@ -1145,8 +1378,10 @@ impl DestructibleVoxelComp {
             max_spawned_islands: default_max_spawned_islands(),
             splat_scale: default_splat_scale(),
             outline_group_id: default_outline_group_id(),
+            palette: VoxelPalette::default(),
             sparse_overrides: BTreeMap::new(),
             generation: 0,
+            resolved_asset: None,
             cached_volume: None,
             cached_fingerprint: 0,
         }
@@ -1158,8 +1393,81 @@ impl DestructibleVoxelComp {
         self
     }
 
+    pub fn with_palette(mut self, palette: VoxelPalette) -> Self {
+        self.palette = palette;
+        self.reset_runtime_state();
+        self
+    }
+
+    /// Inject a hydrated external voxel asset base volume (for `VoxelRecipe::AssetRef`).
+    pub fn set_resolved_asset(&mut self, asset: ResolvedVoxelAsset) {
+        let changed = self
+            .resolved_asset
+            .as_ref()
+            .map(|prev| prev.uri != asset.uri || prev.asset_hash != asset.asset_hash)
+            .unwrap_or(true);
+        self.resolved_asset = Some(asset);
+        if changed {
+            self.reset_runtime_state();
+        }
+    }
+
+    /// Clear any cached external asset hydration so the next sync reloads from disk/VFS.
+    pub fn clear_resolved_asset(&mut self) {
+        self.resolved_asset = None;
+        self.reset_runtime_state();
+    }
+
+    /// Return `Some((uri, max_dim, preserve_palette))` when this component references an external
+    /// voxel asset that is missing or stale relative to `self.resolved_asset`.
+    pub fn external_asset_spec(&self) -> Option<(&str, u32, bool)> {
+        match &self.recipe {
+            VoxelRecipe::AssetRef {
+                uri,
+                max_dim,
+                preserve_palette,
+            } => Some((uri.as_str(), *max_dim, *preserve_palette)),
+            _ => None,
+        }
+    }
+
+    /// Return the external asset URI if this component has an unhydrated `AssetRef`.
+    pub fn needs_asset_hydration(&self) -> Option<&str> {
+        let (uri, _, _) = self.external_asset_spec()?;
+        let hydrated_matches = self
+            .resolved_asset
+            .as_ref()
+            .map(|a| a.uri == uri)
+            .unwrap_or(false);
+        if hydrated_matches { None } else { Some(uri) }
+    }
+
+    /// Resolve the merged effective palette (`built-in 1..7 < asset base palette < entity overrides`).
+    pub fn effective_palette(&self) -> VoxelPalette {
+        if let VoxelRecipe::AssetRef { uri, .. } = &self.recipe
+            && let Some(ref resolved) = self.resolved_asset
+            && resolved.uri == *uri
+        {
+            return resolved.base_volume.palette.merged_with_override(&self.palette);
+        }
+        self.palette.clone()
+    }
+
+    /// Convert any recipe (including `AssetRef` or built-in presets) into an inline,
+    /// self-contained `VoxelRecipe::SparseCompressed` snapshot preserving current palette & voxels.
+    pub fn bake_to_inline_compressed(&mut self) {
+        let vol = self.volume_cow().into_owned();
+        let used = vol.used_material_ids();
+        self.palette = vol.palette.compact_for_used_ids(&used);
+        self.recipe = VoxelRecipe::from_volume_compressed(&vol);
+        self.sparse_overrides.clear();
+        self.resolved_asset = None;
+        self.reset_runtime_state();
+    }
+
     /// Wrap a detached `DebrisIsland`'s cropped `VoxelVolume` into a free-floating,
-    /// serializable, secondarily-destructible component.
+    /// serializable, secondarily-destructible component using compact `SparseCompressed` encoding
+    /// and preserving the island's custom `VoxelPalette`.
     pub fn from_fragment_volume(
         mut vol: VoxelVolume,
         splat_scale: f32,
@@ -1167,10 +1475,10 @@ impl DestructibleVoxelComp {
         generation: u32,
     ) -> Self {
         vol.anchor_policy = AnchorPolicy::NoneFreeFloating;
-        let recipe = VoxelRecipe::Custom {
-            dims: vol.dims,
-            cells: vol.to_dense_cells(),
-        };
+        let used = vol.used_material_ids();
+        let compact_palette = vol.palette.compact_for_used_ids(&used);
+        vol.palette = compact_palette.clone();
+        let recipe = VoxelRecipe::from_volume_compressed(&vol);
         let mut comp = Self {
             recipe,
             voxel_size: sanitize_voxel_size(vol.voxel_size),
@@ -1183,8 +1491,10 @@ impl DestructibleVoxelComp {
                 default_splat_scale()
             },
             outline_group_id,
+            palette: compact_palette,
             sparse_overrides: BTreeMap::new(),
             generation,
+            resolved_asset: None,
             cached_volume: None,
             cached_fingerprint: 0,
         };
@@ -1431,7 +1741,34 @@ impl DestructibleVoxelComp {
                 mix_bytes(&mut h, &(cells.len() as u64).to_le_bytes());
                 mix_bytes(&mut h, cells);
             }
+            VoxelRecipe::SparseCompressed {
+                dims,
+                encoding,
+                payload_b64,
+            } => {
+                mix_bytes(&mut h, &[8, *encoding as u8]);
+                for d in dims {
+                    mix_u32(&mut h, *d);
+                }
+                mix_bytes(&mut h, &(payload_b64.len() as u64).to_le_bytes());
+                mix_bytes(&mut h, payload_b64.as_bytes());
+            }
+            VoxelRecipe::AssetRef {
+                uri,
+                max_dim,
+                preserve_palette,
+            } => {
+                mix_bytes(&mut h, &[9, u8::from(*preserve_palette)]);
+                mix_u32(&mut h, *max_dim);
+                mix_bytes(&mut h, uri.as_bytes());
+                if let Some(ref resolved) = self.resolved_asset
+                    && resolved.uri == *uri
+                {
+                    mix_bytes(&mut h, &resolved.asset_hash.to_le_bytes());
+                }
+            }
         }
+        mix_bytes(&mut h, &self.palette.content_hash().to_le_bytes());
         mix_bytes(&mut h, &sanitize_voxel_size(self.voxel_size).to_bits().to_le_bytes());
         match &self.anchor_policy {
             AnchorPolicy::BottomLayer => mix_bytes(&mut h, &[1]),
@@ -1454,13 +1791,31 @@ impl DestructibleVoxelComp {
         h
     }
 
-    /// Materialize the current `VoxelVolume` from `recipe` + `sparse_overrides`.
-    pub(crate) fn build_volume_with_overrides(&self) -> VoxelVolume {
-        let mut vol = build_recipe_volume(
+    /// Build the pristine base `VoxelVolume` (before `sparse_overrides`), resolving `AssetRef`
+    /// hydration and merging `self.palette` overrides.
+    pub(crate) fn build_base_volume(&self) -> VoxelVolume {
+        let vs = sanitize_voxel_size(self.voxel_size);
+        if let VoxelRecipe::AssetRef { uri, .. } = &self.recipe
+            && let Some(ref resolved) = self.resolved_asset
+            && resolved.uri == *uri
+        {
+            let mut vol = resolved.base_volume.clone();
+            vol.voxel_size = vs;
+            vol.anchor_policy = self.anchor_policy.clone();
+            vol.palette = vol.palette.merged_with_override(&self.palette);
+            return vol;
+        }
+        build_recipe_volume_with_palette(
             &self.recipe,
-            sanitize_voxel_size(self.voxel_size),
+            vs,
             self.anchor_policy.clone(),
-        );
+            self.palette.clone(),
+        )
+    }
+
+    /// Materialize the current `VoxelVolume` from `recipe` + `palette` + `sparse_overrides`.
+    pub(crate) fn build_volume_with_overrides(&self) -> VoxelVolume {
+        let mut vol = self.build_base_volume();
         let total = vol.total_cells();
         let mut carved_coords: Vec<[u32; 3]> = Vec::new();
 
@@ -1472,10 +1827,9 @@ impl DestructibleVoxelComp {
             let Some([x, y, z]) = vol.coords_from_index(idx) else {
                 continue;
             };
-            let prev = vol.get(x, y, z);
-            let next = VoxelMaterialKind::from_u8(mat_u8);
-            vol.set(x, y, z, next);
-            if prev.is_solid() && !next.is_solid() {
+            let prev = vol.get_id(x, y, z);
+            vol.set_id(x, y, z, mat_u8);
+            if prev != EMPTY_MATERIAL_ID && mat_u8 == EMPTY_MATERIAL_ID {
                 carved_coords.push([x, y, z]);
             }
         }
@@ -1485,7 +1839,7 @@ impl DestructibleVoxelComp {
                 let nx = x as i32 + dx;
                 let ny = y as i32 + dy;
                 let nz = z as i32 + dz;
-                if vol.get_i32(nx, ny, nz).is_solid() {
+                if vol.is_solid_i32(nx, ny, nz) {
                     vol.set_exposed_damage(nx as u32, ny as u32, nz as u32, true);
                 }
             }
@@ -1527,12 +1881,7 @@ impl DestructibleVoxelComp {
 
     /// Structural integrity ratio `current_solids / initial_solids` in `[0.0, 1.0]`.
     pub fn integrity(&self) -> f32 {
-        let initial = build_recipe_volume(
-            &self.recipe,
-            sanitize_voxel_size(self.voxel_size),
-            self.anchor_policy.clone(),
-        )
-        .solid_count();
+        let initial = self.build_base_volume().solid_count();
         if initial == 0 {
             return 0.0;
         }
@@ -1542,12 +1891,7 @@ impl DestructibleVoxelComp {
 
     /// Build a complete diagnostic snapshot of this destructible structure.
     pub fn inspect_snapshot(&self) -> DestructInspectSnapshot {
-        let initial_solid_count = build_recipe_volume(
-            &self.recipe,
-            sanitize_voxel_size(self.voxel_size),
-            self.anchor_policy.clone(),
-        )
-        .solid_count();
+        let initial_solid_count = self.build_base_volume().solid_count();
         let vol = self.volume_cow();
         let current_solid_count = vol.solid_count();
         let integrity = if initial_solid_count == 0 {
@@ -1556,6 +1900,14 @@ impl DestructibleVoxelComp {
             (current_solid_count as f32 / initial_solid_count as f32).clamp(0.0, 1.0)
         };
         let (total_mass, com) = vol.compute_mass_and_com();
+        let used_flags = vol.used_material_ids();
+        let used_material_ids: Vec<u8> = (1u8..=u8::MAX)
+            .filter(|&id| used_flags[id as usize])
+            .collect();
+        let asset_uri = match &self.recipe {
+            VoxelRecipe::AssetRef { uri, .. } => Some(uri.clone()),
+            _ => None,
+        };
         DestructInspectSnapshot {
             dims: vol.dims,
             voxel_size: vol.voxel_size,
@@ -1569,6 +1921,10 @@ impl DestructibleVoxelComp {
             generation: self.generation,
             anchor_policy: self.anchor_policy.clone(),
             fingerprint: self.compute_fingerprint(),
+            recipe_kind: self.recipe.kind_name().to_string(),
+            asset_uri,
+            custom_material_count: vol.palette.len(),
+            used_material_ids,
         }
     }
 }

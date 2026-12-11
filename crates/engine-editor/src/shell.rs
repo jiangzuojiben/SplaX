@@ -1284,6 +1284,16 @@ impl EditorShell {
                 host.status_message = format!("Re-import error: {err}");
             }
         }
+        if let Some(eid) = self.inspector_ui.pending_reload_destruct_asset.take() {
+            if let Err(err) = host.reload_destructible_voxel_asset(device, queue, eid) {
+                host.status_message = format!("Voxel reload error: {err}");
+            }
+        }
+        if let Some(eid) = self.inspector_ui.pending_bake_destruct_inline.take() {
+            if let Err(err) = host.bake_destructible_voxel_inline(device, queue, eid) {
+                host.status_message = format!("Voxel inline bake error: {err}");
+            }
+        }
         if let Some((path, entity_opt, explicit_fmt, gltf_mode)) = out.export_3d_asset {
             match explicit_fmt.or_else(|| AssetFormat::from_path(&path)) {
                 Some(fmt) => {

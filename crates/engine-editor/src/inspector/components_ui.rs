@@ -11,7 +11,10 @@ use engine_command::command::EngineCommand;
 use engine_core::camera::ProjectionMode;
 use engine_core::render_ext::{TexturedSurfaceMeshKind, VideoSourceKind};
 use engine_core::render_settings::{AnimMode, FootprintShape, VolumeStylizeMode};
-use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, VoxelRecipe, voxel::sanitize_voxel_size};
+use engine_destruct::{
+    AnchorPolicy, DestructibleVoxelComp, MAX_VOLUME_DIM, VoxelMaterialDef, VoxelMaterialKind,
+    VoxelRecipe, VoxelVolume, derive_inner_color, voxel::sanitize_voxel_size,
+};
 use engine_ecs::components::{
     CameraComp, ClothPinMode, ClothSheetComp, ColliderLayerComp, CsgGroupComp, CustomDataComp,
     CustomRenderPassComp, DirectionalLightComp, DynamicSplatComp, EntityId, ForceFieldComp,
@@ -4874,6 +4877,21 @@ fn voxel_recipe_kind_label(recipe: &VoxelRecipe) -> &'static str {
         VoxelRecipe::OilBarrel { .. } => "OilBarrel",
         VoxelRecipe::FromSdf { .. } => "FromSdf",
         VoxelRecipe::Custom { .. } => "Custom",
+        VoxelRecipe::SparseCompressed { .. } => "Custom (Compressed)",
+        VoxelRecipe::AssetRef { .. } => "Vox Asset",
+    }
+}
+
+fn footprint_label(fp: FootprintShape) -> &'static str {
+    match fp {
+        FootprintShape::SoftGaussian => "SoftGaussian",
+        FootprintShape::HardDisc => "HardDisc",
+        FootprintShape::Square => "Square",
+        FootprintShape::Diamond => "Diamond",
+        FootprintShape::Chip => "Chip",
+        FootprintShape::Cross => "Cross",
+        FootprintShape::Star => "Star",
+        FootprintShape::Wedge => "Wedge",
     }
 }
 
@@ -4941,6 +4959,8 @@ impl ComponentInspector for DestructibleVoxelInspector {
                         "StoneWall",
                         "CrateStack",
                         "OilBarrel",
+                        "Custom (Compressed)",
+                        "Vox Asset",
                     ] {
                         if ui.selectable_label(cur_recipe == name, name).clicked()
                             && cur_recipe != name
@@ -4968,9 +4988,27 @@ impl ComponentInspector for DestructibleVoxelInspector {
                                     height: 6,
                                     depth: 6,
                                 },
-                                _ => VoxelRecipe::OilBarrel {
+                                "OilBarrel" => VoxelRecipe::OilBarrel {
                                     radius_vox: 2,
                                     height: 6,
+                                },
+                                "Custom (Compressed)" => {
+                                    let mut vol = VoxelVolume::new_empty(
+                                        [8, 8, 8],
+                                        dv.voxel_size,
+                                        dv.anchor_policy.clone(),
+                                    );
+                                    vol.sculpt_box_fill(
+                                        [2, 0, 2],
+                                        [5, 3, 5],
+                                        VoxelMaterialKind::Stone,
+                                    );
+                                    VoxelRecipe::from_volume_compressed(&vol)
+                                }
+                                _ => VoxelRecipe::AssetRef {
+                                    uri: String::new(),
+                                    max_dim: MAX_VOLUME_DIM,
+                                    preserve_palette: true,
                                 },
                             };
                             dv.sparse_overrides.clear();
@@ -4985,14 +5023,74 @@ impl ComponentInspector for DestructibleVoxelInspector {
             ));
         });
 
+        // External AssetRef controls (URI, Preserve Palette, Reload, Bake Inline)
+        if let VoxelRecipe::AssetRef {
+            ref mut uri,
+            ref mut preserve_palette,
+            ..
+        } = dv.recipe
+        {
+            ui.horizontal(|ui| {
+                ui.label("Asset URI:");
+                if ui
+                    .add_enabled(!is_playing, egui::TextEdit::singleline(uri).desired_width(155.0))
+                    .changed()
+                {
+                    changed = true;
+                }
+                if ui
+                    .add_enabled(!is_playing, egui::Button::new("..."))
+                    .on_hover_text("Pick an external MagicaVoxel .vox file to link")
+                    .clicked()
+                {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .add_filter("MagicaVoxel (.vox)", &["vox"])
+                        .pick_file()
+                    {
+                        *uri = p.to_string_lossy().replace('\\', "/");
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                }
+            });
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add_enabled(
+                        !is_playing,
+                        egui::Checkbox::new(preserve_palette, "Preserve Palette"),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                    discrete_edit = true;
+                }
+                if ui
+                    .add_enabled(!is_playing && !uri.trim().is_empty(), egui::Button::new("🔄 Reload Asset"))
+                    .on_hover_text("Re-read external .vox from disk while keeping entity palette & damage overrides")
+                    .clicked()
+                {
+                    ui_state.pending_reload_destruct_asset = Some(id);
+                }
+                if ui
+                    .add_enabled(!is_playing && !uri.trim().is_empty(), egui::Button::new("📦 Bake Inline"))
+                    .on_hover_text("Snapshot external .vox & palette into self-contained compressed inline voxels (Undoable)")
+                    .clicked()
+                {
+                    ui_state.pending_bake_destruct_inline = Some(id);
+                }
+            });
+            ui.separator();
+        }
+
         // Solid voxel stats & Structural Integrity progress bar (0%..100%)
         ui.small(format!(
-            "Solid Voxels: {} / {} | Mass: {:.1} | Gen: {} | Overrides: {}",
+            "Solid Voxels: {} / {} | Mass: {:.1} | Gen: {} | Overrides: {} | Palette: {}",
             snap.current_solid_count,
             snap.initial_solid_count,
             snap.total_mass,
             snap.generation,
             snap.override_count,
+            snap.custom_material_count,
         ));
 
         let integrity = if snap.integrity.is_finite() {
@@ -5074,6 +5172,311 @@ impl ComponentInspector for DestructibleVoxelInspector {
             changed = true;
         }
 
+        // ── Custom Material Palette Editor (Slots 1..=255) ──
+        let eff_palette = ui_state
+            .viewport_ctx
+            .destruct_effective_palette
+            .clone()
+            .unwrap_or_else(|| dv.effective_palette());
+
+        let mut visible_slots: std::collections::BTreeSet<u8> = std::collections::BTreeSet::new();
+        for &sid in &snap.used_material_ids {
+            if sid != 0 {
+                visible_slots.insert(sid);
+            }
+        }
+        for &sid in eff_palette.entries.keys() {
+            if sid != 0 {
+                visible_slots.insert(sid);
+            }
+        }
+        for &sid in dv.palette.entries.keys() {
+            if sid != 0 {
+                visible_slots.insert(sid);
+            }
+        }
+        if visible_slots.is_empty() {
+            for sid in 1u8..=7 {
+                visible_slots.insert(sid);
+            }
+        }
+
+        egui::CollapsingHeader::new(format!(
+            "🎨 Material Palette ({} slots, {} custom)",
+            visible_slots.len(),
+            dv.palette.len()
+        ))
+        .id_salt(("destruct_palette_hdr", id.0))
+        .default_open(!dv.palette.is_empty())
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(4.0, 4.0);
+                for &sid in &visible_slots {
+                    let def = eff_palette.resolve(sid);
+                    let is_override = dv.palette.get(sid).is_some();
+                    let selected = ui_state.destruct_selected_slot == sid;
+                    let swatch = egui::Color32::from_rgb(def.color[0], def.color[1], def.color[2]);
+                    let label_txt = if is_override {
+                        format!("#{sid}*")
+                    } else {
+                        format!("#{sid}")
+                    };
+                    let btn = egui::Button::new(
+                        egui::RichText::new(label_txt)
+                            .small()
+                            .color(if (def.color[0] as u32 * 3 + def.color[1] as u32 * 6 + def.color[2] as u32) > 1280 {
+                                egui::Color32::BLACK
+                            } else {
+                                egui::Color32::WHITE
+                            }),
+                    )
+                    .fill(swatch)
+                    .stroke(if selected {
+                        egui::Stroke::new(2.0, egui::Color32::YELLOW)
+                    } else {
+                        egui::Stroke::new(1.0, egui::Color32::from_gray(70))
+                    });
+                    if ui
+                        .add(btn)
+                        .on_hover_text(format!(
+                            "Slot #{sid}: {} ({:?})\nHardness: {:.2} | Density: {:.2} | Flamm: {:.2}",
+                            def.name, def.base_kind, def.hardness, def.density, def.flammability
+                        ))
+                        .clicked()
+                    {
+                        ui_state.destruct_selected_slot = sid;
+                    }
+                }
+                if ui
+                    .add_enabled(!is_playing, egui::Button::new("+ Custom"))
+                    .on_hover_text("Allocate a new custom material slot (8..=255)")
+                    .clicked()
+                {
+                    let mut next_slot = None;
+                    for candidate in engine_destruct::FIRST_CUSTOM_SLOT..=u8::MAX {
+                        if eff_palette.get(candidate).is_none()
+                            && dv.palette.get(candidate).is_none()
+                        {
+                            next_slot = Some(candidate);
+                            break;
+                        }
+                    }
+                    if let Some(slot) = next_slot {
+                        let def = VoxelMaterialDef::from_rgb_and_kind(
+                            format!("Custom #{slot}"),
+                            [180, 140, 220],
+                            VoxelMaterialKind::Stone,
+                        );
+                        dv.palette.set(slot, def);
+                        ui_state.destruct_selected_slot = slot;
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                }
+            });
+
+            if ui_state.destruct_selected_slot == 0
+                || !visible_slots.contains(&ui_state.destruct_selected_slot)
+            {
+                if let Some(&first) = visible_slots.iter().next() {
+                    ui_state.destruct_selected_slot = first;
+                }
+            }
+
+            let sel_slot = ui_state.destruct_selected_slot;
+            if sel_slot != 0 {
+                ui.separator();
+                let mut def = dv
+                    .palette
+                    .get(sel_slot)
+                    .cloned()
+                    .unwrap_or_else(|| eff_palette.resolve(sel_slot));
+                let mut slot_changed = false;
+                let mut slot_discrete = false;
+
+                ui.horizontal(|ui| {
+                    ui.strong(format!("Slot #{sel_slot}"));
+                    if dv.palette.get(sel_slot).is_some()
+                        && ui
+                            .add_enabled(!is_playing, egui::Button::new("Reset Slot").small())
+                            .on_hover_text("Remove entity-level override for this slot")
+                            .clicked()
+                    {
+                        dv.palette.remove(sel_slot);
+                        changed = true;
+                        discrete_edit = true;
+                    }
+                });
+
+                ui.add_enabled_ui(!is_playing, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("Name:");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut def.name).desired_width(130.0))
+                            .changed()
+                        {
+                            slot_changed = true;
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("Base Kind:");
+                        egui::ComboBox::from_id_salt(("destruct_mat_base", id.0, sel_slot))
+                            .selected_text(format!("{:?}", def.base_kind))
+                            .width(105.0)
+                            .show_ui(ui, |ui| {
+                                for k in [
+                                    VoxelMaterialKind::Stone,
+                                    VoxelMaterialKind::Wood,
+                                    VoxelMaterialKind::Brick,
+                                    VoxelMaterialKind::Metal,
+                                    VoxelMaterialKind::Ice,
+                                    VoxelMaterialKind::Glass,
+                                    VoxelMaterialKind::Explosive,
+                                ] {
+                                    if ui
+                                        .selectable_label(def.base_kind == k, format!("{k:?}"))
+                                        .clicked()
+                                        && def.base_kind != k
+                                    {
+                                        def.base_kind = k;
+                                        slot_changed = true;
+                                        slot_discrete = true;
+                                    }
+                                }
+                            });
+                    });
+
+                    ui.horizontal(|ui| {
+                        ui.label("Outer:");
+                        if ui.color_edit_button_srgb(&mut def.color).changed() {
+                            slot_changed = true;
+                        }
+                        ui.label("Inner:");
+                        if ui.color_edit_button_srgb(&mut def.inner_color).changed() {
+                            slot_changed = true;
+                        }
+                        if ui
+                            .button("Auto")
+                            .on_hover_text("Derive fractured inner color from outer RGB")
+                            .clicked()
+                        {
+                            def.inner_color = derive_inner_color(def.color);
+                            slot_changed = true;
+                            slot_discrete = true;
+                        }
+                    });
+
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.hardness, 0.05..=20.0)
+                                .text("Hardness")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.density, 0.05..=20.0)
+                                .text("Density")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.flammability, 0.0..=1.0)
+                                .text("Flammability")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.conductivity, 0.0..=1.0)
+                                .text("Conductivity")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    if ui.checkbox(&mut def.meltable, "Meltable by Heat").changed() {
+                        slot_changed = true;
+                        slot_discrete = true;
+                    }
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.explosive_radius, 0.0..=12.0)
+                                .text("Explosive Radius")
+                                .suffix(" m")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    if def.explosive_radius > 0.0 {
+                        slot_changed |= ui
+                            .add(
+                                egui::Slider::new(&mut def.explosive_power, 0.5..=20.0)
+                                    .text("Explosive Power")
+                                    .clamping(egui::SliderClamping::Always),
+                            )
+                            .changed();
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("Footprint:");
+                        egui::ComboBox::from_id_salt(("destruct_mat_fp", id.0, sel_slot))
+                            .selected_text(footprint_label(def.footprint))
+                            .width(105.0)
+                            .show_ui(ui, |ui| {
+                                for fp in [
+                                    FootprintShape::Chip,
+                                    FootprintShape::Square,
+                                    FootprintShape::HardDisc,
+                                    FootprintShape::Diamond,
+                                    FootprintShape::SoftGaussian,
+                                    FootprintShape::Cross,
+                                    FootprintShape::Star,
+                                    FootprintShape::Wedge,
+                                ] {
+                                    if ui
+                                        .selectable_label(def.footprint == fp, footprint_label(fp))
+                                        .clicked()
+                                        && def.footprint != fp
+                                    {
+                                        def.footprint = fp;
+                                        slot_changed = true;
+                                        slot_discrete = true;
+                                    }
+                                }
+                            });
+                        let mut ramp_u32 = def.ramp_id as u32;
+                        if ui
+                            .add(egui::DragValue::new(&mut ramp_u32).range(0..=7).prefix("Ramp "))
+                            .changed()
+                        {
+                            def.ramp_id = ramp_u32 as u8;
+                            slot_changed = true;
+                        }
+                    });
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.splat_density, 0.1..=1.0)
+                                .text("Splat Density")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                    slot_changed |= ui
+                        .add(
+                            egui::Slider::new(&mut def.color_jitter, 0.0..=0.2)
+                                .text("Color Jitter")
+                                .clamping(egui::SliderClamping::Always),
+                        )
+                        .changed();
+                });
+
+                if slot_changed {
+                    dv.palette.set(sel_slot, def);
+                    changed = true;
+                    discrete_edit |= slot_discrete;
+                }
+            }
+        });
+
+        ui.separator();
+
         // Reset Voxels + MagicaVoxel .vox Bidirectional Interop buttons
         ui.horizontal_wrapped(|ui| {
             if ui
@@ -5086,9 +5489,19 @@ impl ComponentInspector for DestructibleVoxelInspector {
                     .pending_extra_commands
                     .push((EngineCommand::DestructReset { entity: id }, None));
             }
+            if !matches!(
+                dv.recipe,
+                VoxelRecipe::SparseCompressed { .. } | VoxelRecipe::AssetRef { .. }
+            ) && ui
+                .add_enabled(!is_playing, egui::Button::new("📦 Convert to Custom"))
+                .on_hover_text("Snapshot this procedural recipe into an editable compressed custom voxel grid")
+                .clicked()
+            {
+                ui_state.pending_bake_destruct_inline = Some(id);
+            }
             if ui
                 .add_enabled(!is_playing, egui::Button::new("📥 Import .vox..."))
-                .on_hover_text("Load a MagicaVoxel .vox model directly into this destructible voxel grid")
+                .on_hover_text("Load a MagicaVoxel .vox model directly into this destructible voxel grid (preserves 255-color palette & SPXM materials)")
                 .clicked()
             {
                 if let Some(p) = rfd::FileDialog::new()
@@ -5105,12 +5518,14 @@ impl ComponentInspector for DestructibleVoxelInspector {
                         }) {
                         Ok(imported) => {
                             dv.recipe = imported.recipe;
+                            dv.palette = imported.palette;
                             dv.sparse_overrides.clear();
                             changed = true;
                             discrete_edit = true;
                             ui_state.pending_status_message = Some(format!(
-                                "Imported MagicaVoxel '{}' into destructible grid",
-                                p.file_name().and_then(|s| s.to_str()).unwrap_or("model.vox")
+                                "Imported MagicaVoxel '{}' into destructible grid ({} custom palette slots)",
+                                p.file_name().and_then(|s| s.to_str()).unwrap_or("model.vox"),
+                                dv.palette.len()
                             ));
                         }
                         Err(err) => {

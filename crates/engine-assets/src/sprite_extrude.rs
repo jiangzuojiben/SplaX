@@ -3,7 +3,10 @@
 //! Bridges `engine_splat::sprite_extrude` (pure-Rust EDT & 6-neighbor surface culling) with
 //! on-disk PNG decoding (`image 0.25`) and 1-click conversion into `DestructibleVoxelComp`.
 
-use engine_destruct::{AnchorPolicy, DestructibleVoxelComp, MAX_VOLUME_DIM, VoxelMaterialKind, VoxelRecipe, VoxelVolume};
+use engine_destruct::{
+    AnchorPolicy, DestructibleVoxelComp, MAX_VOLUME_DIM, VoxelMaterialDef, VoxelMaterialKind,
+    VoxelPalette, VoxelRecipe, VoxelVolume,
+};
 use engine_splat::sprite_extrude::{
     MAX_SPRITE_DIM, SpriteExtrudeComp, SpriteExtrudeProfile, bake_rgba_grid_to_splats,
     rasterize_sprite_voxel_grid,
@@ -100,8 +103,9 @@ pub fn bake_sprite_extrude_comp(
 }
 
 /// Convert any `SpriteExtrudeComp` directly into a playable, blastable `DestructibleVoxelComp`
-/// (`VoxelRecipe::Custom`), mapping each pixel's RGB to the closest physical `VoxelMaterialKind`
-/// and cleanly downscaling if the sprite exceeds `MAX_VOLUME_DIM` (48³).
+/// (`VoxelRecipe::SparseCompressed`), preserving original sprite pixel colors in up to 255
+/// `VoxelPalette` slots (`color_jitter = 0.0`) while binding each color to its closest physical
+/// `VoxelMaterialKind`, and cleanly downscaling if the sprite exceeds `MAX_VOLUME_DIM`.
 pub fn sprite_extrude_to_destructible(
     comp: &SpriteExtrudeComp,
     base_dir: Option<&Path>,
@@ -118,6 +122,12 @@ pub fn sprite_extrude_to_destructible(
     let vs = (grid.voxel_size * scale_down).clamp(0.04, 1.0);
 
     let mut vol = VoxelVolume::new_empty([dx, dy, dz], vs, AnchorPolicy::BottomLayer);
+    let mut palette = VoxelPalette::default();
+    let mut color_to_slot: std::collections::HashMap<[u8; 3], u8> =
+        std::collections::HashMap::new();
+    let mut slot_rgb: [[u8; 3]; 256] = [[0; 3]; 256];
+    let mut next_slot: u16 = 1;
+
     for z in 0..sz {
         for y in 0..sy {
             for x in 0..sx {
@@ -125,17 +135,48 @@ pub fn sprite_extrude_to_destructible(
                     let lx = ((x as f32 / scale_down).floor() as u32).min(dx - 1);
                     let ly = ((y as f32 / scale_down).floor() as u32).min(dy - 1);
                     let lz = ((z as f32 / scale_down).floor() as u32).min(dz - 1);
-                    vol.set(lx, ly, lz, classify_rgb_material(rgb));
+                    // Preserve exact colors up to 255 slots; fall back to nearest assigned slot if > 255.
+                    let slot = if let Some(&existing) = color_to_slot.get(&rgb) {
+                        existing
+                    } else if next_slot <= 255 {
+                        let s = next_slot as u8;
+                        next_slot += 1;
+                        color_to_slot.insert(rgb, s);
+                        slot_rgb[s as usize] = rgb;
+                        let base_kind = classify_rgb_material(rgb);
+                        let mut def = VoxelMaterialDef::from_rgb_and_kind(
+                            format!("Pixel #{s}"),
+                            rgb,
+                            base_kind,
+                        );
+                        def.color_jitter = 0.0;
+                        palette.set(s, def);
+                        s
+                    } else {
+                        let mut best_s = 1u8;
+                        let mut best_d = u32::MAX;
+                        for s in 1u8..=255 {
+                            let c = slot_rgb[s as usize];
+                            let dr = rgb[0].abs_diff(c[0]) as u32;
+                            let dg = rgb[1].abs_diff(c[1]) as u32;
+                            let db = rgb[2].abs_diff(c[2]) as u32;
+                            let d = dr * dr + dg * dg + db * db;
+                            if d < best_d {
+                                best_d = d;
+                                best_s = s;
+                            }
+                        }
+                        best_s
+                    };
+                    vol.set_id(lx, ly, lz, slot);
                 }
             }
         }
     }
+    vol.palette = palette.clone();
 
-    let recipe = VoxelRecipe::Custom {
-        dims: vol.dims,
-        cells: vol.to_dense_cells(),
-    };
-    let mut dv = DestructibleVoxelComp::new(recipe, vs);
+    let recipe = VoxelRecipe::from_volume_compressed(&vol);
+    let mut dv = DestructibleVoxelComp::new(recipe, vs).with_palette(palette);
     dv.anchor_policy = AnchorPolicy::BottomLayer;
     dv.outline_group_id = comp.outline_group_id;
     dv.ensure_volume();
@@ -198,6 +239,14 @@ mod tests {
 
         let mut dv = sprite_extrude_to_destructible(&comp, None).unwrap();
         assert!(dv.ensure_volume().solid_count() > 100);
+        assert!(
+            matches!(dv.recipe, VoxelRecipe::SparseCompressed { .. }),
+            "SpriteExtrude destructible conversion must use compact SparseCompressed"
+        );
+        assert!(
+            !dv.palette.is_empty(),
+            "SpriteExtrude destructible conversion must preserve original sprite colors in palette"
+        );
 
         // Decal texture loader also decodes the PNG cleanly
         let loaded = load_paint_decal_texture(&png_path.display().to_string(), None).unwrap();

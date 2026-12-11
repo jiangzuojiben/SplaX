@@ -41,6 +41,7 @@ pub struct InspectorViewportContext {
     pub anim_snapshot: Option<AnimInspectSnapshot>,
     pub chem_snapshot: Option<ChemistryInspectSnapshot>,
     pub destruct_snapshot: Option<DestructInspectSnapshot>,
+    pub destruct_effective_palette: Option<engine_destruct::VoxelPalette>,
     pub char_snapshot: Option<CharacterInspectSnapshot>,
     pub trigger_snapshot: Option<TriggerInspectSnapshot>,
     pub nav_grid_snapshot: Option<NavGridInspectSnapshot>,
@@ -70,6 +71,7 @@ impl Default for InspectorViewportContext {
             anim_snapshot: None,
             chem_snapshot: None,
             destruct_snapshot: None,
+            destruct_effective_palette: None,
             char_snapshot: None,
             trigger_snapshot: None,
             nav_grid_snapshot: None,
@@ -115,6 +117,12 @@ pub struct InspectorUiState {
         Option<(PathBuf, Option<EntityId>, Option<AssetFormat>, Option<GltfExportMode>)>,
     /// Optional URI to live-invalidate & re-import from disk (emitted by `SplatAssetRefInspector`).
     pub pending_reimport_uri: Option<String>,
+    /// Currently selected palette slot ID (`1..=255`) inside `DestructibleVoxelInspector`.
+    pub destruct_selected_slot: u8,
+    /// Optional entity whose external `VoxelRecipe::AssetRef` should be force-reloaded from disk/VFS.
+    pub pending_reload_destruct_asset: Option<EntityId>,
+    /// Optional entity whose `DestructibleVoxelComp` should be baked inline to `SparseCompressed`.
+    pub pending_bake_destruct_inline: Option<EntityId>,
     /// Optional non-fatal status/error message emitted by inspector file actions.
     pub pending_status_message: Option<String>,
     /// Live search filter for currently displayed component cards in Details.
@@ -143,6 +151,7 @@ impl InspectorUiState {
             self.audio_new_rtpc_name.clear();
             self.audio_new_rtpc_val = 0.0;
             self.audio_new_bank_name.clear();
+            self.destruct_selected_slot = 0;
             self.emitter_count_draft = bp
                 .get_comp::<ParticleVolumeComp>("particle_volume")
                 .map(|e| e.count);
@@ -365,13 +374,16 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|ef| ef.inspect_snapshot())
     });
-    let destruct_snapshot = world.hecs_entity(sel_id).and_then(|e| {
-        world
-            .ecs
-            .get::<&DestructibleVoxelComp>(e)
-            .ok()
-            .map(|dv| dv.inspect_snapshot())
-    });
+    let (destruct_snapshot, destruct_effective_palette) = world
+        .hecs_entity(sel_id)
+        .and_then(|e| {
+            world
+                .ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .ok()
+                .map(|dv| (Some(dv.inspect_snapshot()), Some(dv.effective_palette())))
+        })
+        .unwrap_or((None, None));
     let char_snapshot = world.hecs_entity(sel_id).and_then(|e| {
         world
             .ecs
@@ -493,6 +505,7 @@ pub fn draw_entity_inspector(
         anim_snapshot,
         chem_snapshot,
         destruct_snapshot,
+        destruct_effective_palette,
         char_snapshot,
         trigger_snapshot,
         nav_grid_snapshot,

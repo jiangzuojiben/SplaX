@@ -1832,6 +1832,12 @@ enum AssetAction {
         /// For MagicaVoxel `.vox` files: import directly into a `DestructibleVoxelComp` entity!
         #[arg(long)]
         as_destructible: bool,
+        /// For `--as-destructible` `.vox` imports: link external `.vox` URI (`VoxelRecipe::AssetRef`) instead of embedding compressed inline voxels.
+        #[arg(long)]
+        link_vox: bool,
+        /// For `--as-destructible` `.vox` imports: disable 255-color palette preservation and quantize to built-in 7 materials.
+        #[arg(long)]
+        no_preserve_palette: bool,
         #[arg(long)]
         res: Option<f32>,
         #[arg(long)]
@@ -4380,6 +4386,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                 input,
                 name,
                 as_destructible,
+                link_vox,
+                no_preserve_palette,
                 res,
                 max_splats,
                 no_stylize,
@@ -4415,6 +4423,8 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
                         "path": abs_path,
                         "name": name,
                         "as_destructible": as_destructible,
+                        "vox_preserve_palette": !*no_preserve_palette,
+                        "vox_link_asset": *link_vox,
                         "res": res,
                         "max_splats": max_splats,
                         "stylize_pixel": !*no_stylize,
@@ -5582,6 +5592,8 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 input,
                 name,
                 as_destructible,
+                link_vox,
+                no_preserve_palette,
                 res,
                 max_splats,
                 no_stylize,
@@ -5627,7 +5639,18 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     }
                     let bytes = std::fs::read(input)
                         .map_err(|e| CliErr::internal(format!("Failed to read .vox: {e}")))?;
-                    let mut dv = vox_codec::decode_vox_to_destructible(&bytes, res.unwrap_or(0.18))
+                    let asset_uri = if *link_vox {
+                        Some(state.assets.path_to_project_uri(input))
+                    } else {
+                        None
+                    };
+                    let vox_opts = vox_codec::VoxDestructImportOptions {
+                        voxel_size: res.unwrap_or(0.18),
+                        max_dim: engine_destruct::MAX_VOLUME_DIM,
+                        preserve_palette: !*no_preserve_palette,
+                        asset_uri,
+                    };
+                    let mut dv = vox_codec::decode_vox_to_destructible_with_options(&bytes, &vox_opts)
                         .map_err(CliErr::validation)?;
                     let solids = dv.ensure_volume().solid_count();
                     (

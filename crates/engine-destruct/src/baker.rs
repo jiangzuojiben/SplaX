@@ -1,5 +1,6 @@
+use crate::palette::EMPTY_MATERIAL_ID;
 use crate::voxel::{
-    BRICK_SIZE, BrickCoord, DestructibleVoxelComp, NEIGHBORS_6, VoxelMaterialKind, VoxelVolume,
+    BRICK_SIZE, BrickCoord, DestructibleVoxelComp, NEIGHBORS_6, VoxelVolume,
 };
 use engine_core::render_settings::AnimMode;
 use engine_splat::types::{SplatGpu, covariance_from_basis, tangent_basis};
@@ -16,9 +17,13 @@ fn voxel_hash(x: u32, y: u32, z: u32) -> u32 {
 }
 
 #[inline]
-fn jitter_rgb(rgb: [u8; 3], hash: u32) -> [u8; 3] {
+fn jitter_rgb(rgb: [u8; 3], hash: u32, jitter_amount: f32) -> [u8; 3] {
+    if !jitter_amount.is_finite() || jitter_amount <= 1e-4 {
+        return rgb;
+    }
+    let j = jitter_amount.clamp(0.0, 0.25);
     let signed = ((hash & 0xFFFF) as f32 / 65535.0) * 2.0 - 1.0;
-    let scale = (1.0 + signed * 0.06).clamp(0.85, 1.15);
+    let scale = (1.0 + signed * j).clamp(0.75, 1.25);
     [
         (rgb[0] as f32 * scale).clamp(0.0, 255.0).round() as u8,
         (rgb[1] as f32 * scale).clamp(0.0, 255.0).round() as u8,
@@ -55,11 +60,15 @@ pub fn bake_voxel_brick_splats(
 
     let mut splats = Vec::new();
 
+    // Cache resolved slot definitions locally so hot inner loops avoid repeated map/clone overhead.
+    let mut slot_defs: [Option<crate::palette::VoxelMaterialDef>; 256] =
+        std::array::from_fn(|_| None);
+
     for z in z0..z1 {
         for y in y0..y1 {
             for x in x0..x1 {
-                let mat = vol.get(x, y, z);
-                if !mat.is_solid() {
+                let id = vol.get_id(x, y, z);
+                if id == EMPTY_MATERIAL_ID {
                     continue;
                 }
 
@@ -67,10 +76,7 @@ pub fn bake_voxel_brick_splats(
                 let mut normal_sum = Vec3::ZERO;
                 let mut exposed_faces = 0u32;
                 for [dx, dy, dz] in NEIGHBORS_6 {
-                    if !vol
-                        .get_i32(x as i32 + dx, y as i32 + dy, z as i32 + dz)
-                        .is_solid()
-                    {
+                    if !vol.is_solid_i32(x as i32 + dx, y as i32 + dy, z as i32 + dz) {
                         normal_sum += Vec3::new(dx as f32, dy as f32, dz as f32);
                         exposed_faces += 1;
                     }
@@ -85,33 +91,30 @@ pub fn bake_voxel_brick_splats(
                     Vec3::Y
                 };
 
-                let props = mat.props();
+                let def = slot_defs[id as usize]
+                    .get_or_insert_with(|| vol.palette.resolve(id));
                 let base_color = if vol.is_exposed_damage(x, y, z) {
-                    props.inner_color
+                    def.inner_color
                 } else {
-                    props.color
+                    def.color
                 };
                 let h = voxel_hash(x, y, z);
-                let rgb = jitter_rgb(base_color, h);
+                let rgb = jitter_rgb(base_color, h, def.color_jitter);
                 let seed = ((h >> 16) & 0x3) as u8;
 
                 let pos = vol.voxel_center_local(x, y, z);
                 let (t1, t2) = tangent_basis(normal);
                 let cov = covariance_from_basis(t1, t2, normal, r_tan, r_tan, r_norm);
-                let density = if mat == VoxelMaterialKind::Glass {
-                    0.82
-                } else {
-                    0.98
-                };
+                let density = def.splat_density.clamp(0.05, 1.0);
 
                 splats.push(SplatGpu::new(
                     pos,
                     density,
                     cov,
                     rgb,
-                    props.ramp_id,
+                    def.ramp_id,
                     outline_group_id,
-                    props.footprint,
+                    def.footprint,
                     seed,
                     normal,
                     AnimMode::Static,

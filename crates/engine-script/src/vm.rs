@@ -5233,4 +5233,91 @@ mod terrain_bridge_tests {
             assert!(matches!(na.goal, NavGoal::Idle));
         }
     }
+
+    #[test]
+    fn luau_probe_custom_destruct_material_info() {
+        use engine_destruct::{
+            AnchorPolicy, DestructibleVoxelComp, VoxelMaterialDef, VoxelMaterialKind, VoxelPalette,
+            VoxelRecipe, VoxelVolume,
+        };
+        use engine_ecs::components::{ScriptComp, Transform};
+        use engine_ecs::world::{EntityBlueprint, GameWorld, SceneMeta};
+
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+
+        let mut pal = VoxelPalette::default();
+        let mut c4 =
+            VoxelMaterialDef::from_rgb_and_kind("C4Block", [245, 200, 30], VoxelMaterialKind::Explosive);
+        c4.hardness = 0.75;
+        c4.explosive_radius = 4.2;
+        c4.meltable = true;
+        pal.set(42, c4);
+
+        let mut vol = VoxelVolume::new_empty([4, 4, 4], 0.25, AnchorPolicy::BottomLayer);
+        vol.palette = pal.clone();
+        vol.set_id(1, 1, 1, 42);
+        let probe_pt = vol.voxel_center_local(1, 1, 1);
+
+        let dv = DestructibleVoxelComp::new(VoxelRecipe::from_volume_compressed(&vol), 0.25)
+            .with_palette(pal);
+        let vox_id = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "CustomC4".into(),
+                transform: Transform::default(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp("destructible_voxel", &dv),
+        );
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "Prober".into(),
+                ..EntityBlueprint::default()
+            }
+            .with_comp(
+                "script",
+                &ScriptComp {
+                    script_path: "inline/probe_custom_voxel".into(),
+                    enabled: true,
+                    params: Default::default(),
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let mut rt = LuauRuntime::new("scripts").expect("rt");
+        rt.register_inline_module(
+            "inline/probe_custom_voxel",
+            &format!(
+                r#"
+                return {{
+                    on_init = function(ctx)
+                        local p = {{ {}, {}, {} }}
+                        local kind = ctx.destruct.probe_material({}, p)
+                        local info = ctx.destruct.probe_material_info({}, p)
+                        assert(kind == "Explosive", "expected base_kind Explosive, got " .. tostring(kind))
+                        assert(info ~= nil, "expected info table")
+                        assert(info.id == 42, "expected slot 42")
+                        assert(info.name == "C4Block", "expected C4Block")
+                        assert(info.base_kind == "Explosive")
+                        assert(info.color[1] == 245 and info.color[2] == 200 and info.color[3] == 30)
+                        assert(math.abs(info.hardness - 0.75) < 0.001)
+                        assert(math.abs(info.explosive_radius - 4.2) < 0.001)
+                        assert(info.meltable == true)
+                        ctx.log("PROBE_OK:" .. info.name .. ":" .. tostring(info.id))
+                    end
+                }}
+                "#,
+                probe_pt.x, probe_pt.y, probe_pt.z, vox_id.0, vox_id.0
+            ),
+        );
+
+        let keys = HashSet::new();
+        let out = rt.step_tick(&mut world, 1.0 / 60.0, 0.016, &keys, &keys);
+        assert!(
+            out.logs.iter().any(|l| l.message == "PROBE_OK:C4Block:42"),
+            "Expected PROBE_OK log, got: {:?}",
+            out.logs
+        );
+    }
 }

@@ -1821,20 +1821,57 @@ pub(crate) fn attach_sdk_apis(
                     let (global, dv) = br.destruct_volumes.get(&EntityId(eid))?;
                     let lp = global.inverse().transform_point3(wp);
                     let vol = dv.volume_cow();
-                    let (lmin, _) = vol.local_bounds();
-                    let ix = ((lp.x - lmin.x) / vol.voxel_size).floor() as i32;
-                    let iy = ((lp.y - lmin.y) / vol.voxel_size).floor() as i32;
-                    let iz = ((lp.z - lmin.z) / vol.voxel_size).floor() as i32;
-                    if ix < 0 || iy < 0 || iz < 0 {
-                        return None;
-                    }
-                    let mat = vol.get(ix as u32, iy as u32, iz as u32);
+                    let [vx, vy, vz] = vol.local_to_voxel(lp)?;
+                    let mat = vol.get(vx, vy, vz);
                     if mat == engine_destruct::VoxelMaterialKind::Empty {
                         return None;
                     }
                     Some(format!("{mat:?}"))
                 });
                 Ok(mat)
+            })?,
+        )?;
+        destruct_api.set(
+            "probe_material_info",
+            lua.create_function(|lua, (eid, pos_v): (u64, Value)| -> LuaResult<Option<Table>> {
+                let wp = Vec3::from(parse_vec3(&pos_v)?);
+                let hit = lua.app_data_ref::<RefCell<FrameBridge>>().and_then(|b| {
+                    let br = b.borrow();
+                    let (global, dv) = br.destruct_volumes.get(&EntityId(eid))?;
+                    let lp = global.inverse().transform_point3(wp);
+                    let vol = dv.volume_cow();
+                    let [vx, vy, vz] = vol.local_to_voxel(lp)?;
+                    let id = vol.get_id(vx, vy, vz);
+                    if id == engine_destruct::EMPTY_MATERIAL_ID {
+                        return None;
+                    }
+                    Some((id, vol.material_def(id)))
+                });
+                let Some((id, def)) = hit else {
+                    return Ok(None);
+                };
+                let t = lua.create_table()?;
+                t.set("id", id)?;
+                t.set("name", def.name)?;
+                t.set("base_kind", format!("{:?}", def.base_kind))?;
+                let col = lua.create_table()?;
+                col.set(1, def.color[0])?;
+                col.set(2, def.color[1])?;
+                col.set(3, def.color[2])?;
+                t.set("color", col)?;
+                let in_col = lua.create_table()?;
+                in_col.set(1, def.inner_color[0])?;
+                in_col.set(2, def.inner_color[1])?;
+                in_col.set(3, def.inner_color[2])?;
+                t.set("inner_color", in_col)?;
+                t.set("hardness", def.hardness)?;
+                t.set("density", def.density)?;
+                t.set("flammability", def.flammability)?;
+                t.set("conductivity", def.conductivity)?;
+                t.set("meltable", def.meltable)?;
+                t.set("explosive_radius", def.explosive_radius)?;
+                t.set("explosive_power", def.explosive_power)?;
+                Ok(Some(t))
             })?,
         )?;
     }

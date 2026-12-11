@@ -1,3 +1,5 @@
+use crate::codec::{decode_sparse_bricks_b64, encode_sparse_bricks_b64};
+use crate::palette::VoxelPalette;
 use crate::voxel::{
     AnchorPolicy, MAX_VOLUME_DIM, VoxelMaterialKind, VoxelVolume, sanitize_dims,
     sanitize_voxel_size,
@@ -6,6 +8,22 @@ use engine_splat::sdf::SdfShape;
 use glam::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+
+fn default_asset_max_dim() -> u32 {
+    MAX_VOLUME_DIM
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Binary compression format for `VoxelRecipe::SparseCompressed`.
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+pub enum SparseVoxelEncoding {
+    /// SPXV v1 non-empty `8×8×8` brick stream compressed with LZ4 + Base64.
+    #[default]
+    Lz4BrickV1,
+}
 
 /// Procedural or custom voxel blueprint for destructible structures and detached debris fragments.
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -36,8 +54,50 @@ pub enum VoxelRecipe {
         dims: [u32; 3],
         material: VoxelMaterialKind,
     },
-    /// Arbitrary raw voxel grid (also used to persist detached `DebrisIsland` fragments).
+    /// Legacy dense raw voxel grid (kept for backward compatibility with older scenes).
     Custom { dims: [u32; 3], cells: Vec<u8> },
+    /// Compact inline LZ4+Base64 sparse `8³`-brick voxel data (ideal for 64³~128³ custom volumes & debris).
+    SparseCompressed {
+        dims: [u32; 3],
+        #[serde(default)]
+        encoding: SparseVoxelEncoding,
+        payload_b64: String,
+    },
+    /// External voxel asset reference (e.g. MagicaVoxel `.vox` project path or `vfs://...`),
+    /// hydrated by `engine-assets` / `engine-scene` while allowing entity-level palette & damage overrides.
+    AssetRef {
+        uri: String,
+        #[serde(default = "default_asset_max_dim")]
+        max_dim: u32,
+        #[serde(default = "default_true")]
+        preserve_palette: bool,
+    },
+}
+
+impl VoxelRecipe {
+    /// Encode any `VoxelVolume` into a compact inline `VoxelRecipe::SparseCompressed`.
+    pub fn from_volume_compressed(vol: &VoxelVolume) -> Self {
+        Self::SparseCompressed {
+            dims: vol.dims,
+            encoding: SparseVoxelEncoding::Lz4BrickV1,
+            payload_b64: encode_sparse_bricks_b64(vol),
+        }
+    }
+
+    /// Human-readable recipe kind label for diagnostics, Inspector, and CLI output.
+    pub fn kind_name(&self) -> &'static str {
+        match self {
+            Self::Watchtower { .. } => "Watchtower",
+            Self::WoodenBridge { .. } => "WoodenBridge",
+            Self::StoneWall { .. } => "StoneWall",
+            Self::CrateStack { .. } => "CrateStack",
+            Self::OilBarrel { .. } => "OilBarrel",
+            Self::FromSdf { .. } => "FromSdf",
+            Self::Custom { .. } => "Custom",
+            Self::SparseCompressed { .. } => "SparseCompressed",
+            Self::AssetRef { .. } => "AssetRef",
+        }
+    }
 }
 
 impl Default for VoxelRecipe {
@@ -50,14 +110,24 @@ impl Default for VoxelRecipe {
     }
 }
 
-/// Build a fresh `VoxelVolume` from a `VoxelRecipe`.
+/// Build a fresh `VoxelVolume` from a `VoxelRecipe` using the default built-in palette.
 pub fn build_recipe_volume(
     recipe: &VoxelRecipe,
     voxel_size: f32,
     anchor_policy: AnchorPolicy,
 ) -> VoxelVolume {
+    build_recipe_volume_with_palette(recipe, voxel_size, anchor_policy, VoxelPalette::default())
+}
+
+/// Build a fresh `VoxelVolume` from a `VoxelRecipe` and attach a custom `VoxelPalette`.
+pub fn build_recipe_volume_with_palette(
+    recipe: &VoxelRecipe,
+    voxel_size: f32,
+    anchor_policy: AnchorPolicy,
+    palette: VoxelPalette,
+) -> VoxelVolume {
     let vs = sanitize_voxel_size(voxel_size);
-    match recipe {
+    let mut vol = match recipe {
         VoxelRecipe::Watchtower {
             width,
             height,
@@ -91,7 +161,27 @@ pub fn build_recipe_volume(
         VoxelRecipe::Custom { dims, cells } => {
             VoxelVolume::from_cells(*dims, vs, cells.clone(), anchor_policy)
         }
-    }
+        VoxelRecipe::SparseCompressed {
+            dims,
+            encoding: SparseVoxelEncoding::Lz4BrickV1,
+            payload_b64,
+        } => match decode_sparse_bricks_b64(
+            payload_b64,
+            *dims,
+            vs,
+            anchor_policy.clone(),
+            palette.clone(),
+        ) {
+            Ok(v) => return v,
+            Err(_) => VoxelVolume::new_empty(*dims, vs, anchor_policy),
+        },
+        VoxelRecipe::AssetRef { .. } => {
+            // Unhydrated external asset fallback: empty 1×1×1 placeholder until hydrated by `engine-assets`.
+            VoxelVolume::new_empty([1, 1, 1], vs, anchor_policy)
+        }
+    };
+    vol.palette = palette;
+    vol
 }
 
 fn build_watchtower(

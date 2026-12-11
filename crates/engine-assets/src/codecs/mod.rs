@@ -262,6 +262,13 @@ pub struct AssetImportOptions {
     /// Ignore material `normalTexture` perturbation during mesh sampling (default `false`).
     #[serde(default)]
     pub ignore_normal_map: bool,
+    /// For MagicaVoxel `.vox` destructible import: preserve original 255-color palette & MATL/SPXM (default `true`).
+    #[serde(default = "default_true")]
+    pub vox_preserve_palette: bool,
+    /// For MagicaVoxel `.vox` destructible import: link external `.vox` URI (`VoxelRecipe::AssetRef`)
+    /// instead of embedding compressed sparse bricks inline (default `false`).
+    #[serde(default)]
+    pub vox_link_asset: bool,
     /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
     #[serde(skip)]
     pub base_dir: Option<std::path::PathBuf>,
@@ -292,6 +299,8 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("fix_winding", &self.fix_winding)
             .field("recompute_normals", &self.recompute_normals)
             .field("ignore_normal_map", &self.ignore_normal_map)
+            .field("vox_preserve_palette", &self.vox_preserve_palette)
+            .field("vox_link_asset", &self.vox_link_asset)
             .field("base_dir", &self.base_dir)
             .field("has_byte_source", &self.byte_source.is_some())
             .field("base_uri", &self.base_uri)
@@ -317,6 +326,8 @@ impl PartialEq for AssetImportOptions {
             && self.fix_winding == other.fix_winding
             && self.recompute_normals == other.recompute_normals
             && self.ignore_normal_map == other.ignore_normal_map
+            && self.vox_preserve_palette == other.vox_preserve_palette
+            && self.vox_link_asset == other.vox_link_asset
             && self.base_dir == other.base_dir
             && self.base_uri == other.base_uri
     }
@@ -357,6 +368,8 @@ impl Default for AssetImportOptions {
             fix_winding: false,
             recompute_normals: false,
             ignore_normal_map: false,
+            vox_preserve_palette: true,
+            vox_link_asset: false,
             base_dir: None,
             byte_source: None,
             base_uri: None,
@@ -403,6 +416,8 @@ impl AssetImportOptions {
             fix_winding: self.fix_winding,
             recompute_normals: self.recompute_normals,
             ignore_normal_map: self.ignore_normal_map,
+            vox_preserve_palette: self.vox_preserve_palette,
+            vox_link_asset: self.vox_link_asset,
             base_dir: self.base_dir.clone(),
             byte_source: self.byte_source.clone(),
             base_uri: self.base_uri.clone(),

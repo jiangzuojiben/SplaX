@@ -75,8 +75,9 @@ use engine_scene::scene_doc::{
     apply_entity_paint_layer_in_place, apply_pixel_material_to_external_splat,
     assemble_scene_instances, build_entity_gpu_instance_with_mat, build_entity_material_gpu,
     collect_scene_lighting_input, collect_world_export_splats, compute_instances_world_bounds,
-    resolve_active_directional_light, resolve_effective_render_settings,
-    resolve_entity_destruct_bricks, resolve_entity_local_asset, resolve_entity_terrain_chunks,
+    hydrate_world_destructibles, resolve_active_directional_light,
+    resolve_effective_render_settings, resolve_entity_destruct_bricks,
+    resolve_entity_local_asset, resolve_entity_terrain_chunks,
     resolve_entity_unpainted_local_asset, resolve_picked_entity, resolve_primary_camera,
     world_from_external_splat_file,
 };
@@ -529,6 +530,7 @@ impl EngineHost {
             .assets
             .set_base_dir(project.vfs.project_root().map(|p| p.to_path_buf()));
         state.assets.set_byte_source(Some(asset_vfs));
+        hydrate_world_destructibles(&mut state.world, &mut state.assets, false);
 
         let pool = GpuSplatPool::new(device, 256);
         let skinner = GpuSplatSkinner::new(device);
@@ -1239,6 +1241,101 @@ impl EngineHost {
         res
     }
 
+    /// Force-reload an external `VoxelRecipe::AssetRef` destructible voxel entity from disk/VFS,
+    /// preserving its entity-level `palette` overrides and `sparse_overrides`.
+    pub fn reload_destructible_voxel_asset(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+    ) -> Result<String, String> {
+        if self.mode.is_playing() {
+            return Err("Stop Play mode before reloading external voxel assets".to_string());
+        }
+        let e = self
+            .state
+            .world
+            .hecs_entity(entity)
+            .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+        let uri = {
+            let dv = self
+                .state
+                .world
+                .ecs
+                .get::<&DestructibleVoxelComp>(e)
+                .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+            dv.external_asset_spec()
+                .map(|(u, _, _)| u.to_string())
+                .ok_or_else(|| "Entity destructible recipe is not an external AssetRef".to_string())?
+        };
+        self.state.assets.invalidate_voxel_asset_cache(Some(&uri));
+        {
+            let mut dv = self
+                .state
+                .world
+                .ecs
+                .get::<&mut DestructibleVoxelComp>(e)
+                .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+            dv.clear_resolved_asset();
+            self.state.assets.hydrate_destructible_comp(&mut dv)?;
+            dv.ensure_volume();
+        }
+        self.sync_world_to_gpu(device, queue);
+        let msg = format!("Reloaded external voxel asset '{uri}' on entity #{}", entity.0);
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
+    /// Bake any destructible voxel entity (including external `AssetRef` or built-in presets)
+    /// into a self-contained inline `VoxelRecipe::SparseCompressed` via Undoable `PatchEntity`.
+    pub fn bake_destructible_voxel_inline(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        entity: EntityId,
+    ) -> Result<String, String> {
+        if self.mode.is_playing() {
+            return Err("Stop Play mode before baking destructible voxels inline".to_string());
+        }
+        let mut baked_dv = {
+            let e = self
+                .state
+                .world
+                .hecs_entity(entity)
+                .ok_or_else(|| format!("Entity {} not found", entity.0))?;
+            let mut dv: DestructibleVoxelComp = {
+                let dv_ref = self
+                    .state
+                    .world
+                    .ecs
+                    .get::<&DestructibleVoxelComp>(e)
+                    .map_err(|_| format!("Entity {} has no DestructibleVoxelComp", entity.0))?;
+                (*dv_ref).clone()
+            };
+            if dv.needs_asset_hydration().is_some() {
+                self.state.assets.hydrate_destructible_comp(&mut dv)?;
+            }
+            dv.bake_to_inline_compressed();
+            dv
+        };
+        let solids = baked_dv.ensure_volume().solid_count();
+        let patch = engine_ecs::world::EntityPatch::default()
+            .with_set("destructible_voxel", &baked_dv);
+        self.execute_command(
+            device,
+            queue,
+            CommandSource::Ui,
+            EngineCommand::PatchEntity { id: entity, patch },
+            None,
+        )?;
+        let msg = format!(
+            "Baked entity #{} into inline SparseCompressed ({solids} solid voxels)",
+            entity.0
+        );
+        self.status_message = msg.clone();
+        Ok(msg)
+    }
+
     pub(crate) fn sync_world_to_gpu(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if let Err(e) = engine_scene::scene_doc::expand_prefab_refs_in_world(
             &mut self.state.world,
@@ -1266,6 +1363,7 @@ impl EngineHost {
         {
             tc.ensure_grid();
         }
+        hydrate_world_destructibles(&mut self.state.world, &mut self.state.assets, false);
         for (_, dv) in self
             .state
             .world
@@ -2266,6 +2364,7 @@ impl EngineHost {
             return;
         }
         let had_edit_preview = self.edit_anim_preview_active;
+        hydrate_world_destructibles(&mut self.state.world, &mut self.state.assets, false);
         let mut pw = clone_play_world_initialized(&self.state.world);
         self.saved_edit_settings = Some(self.state.settings.clone());
         self.saved_edit_camera = Some(self.state.camera.clone());
@@ -2662,7 +2761,18 @@ impl EngineHost {
             let bytes = std::fs::read(path)
                 .map_err(|e| format!("Failed to read .vox '{}': {e}", path.display()))?;
             let voxel_size = import_opts.res.unwrap_or(0.18);
-            let mut dv = vox_codec::decode_vox_to_destructible(&bytes, voxel_size)?;
+            let asset_uri = if import_opts.vox_link_asset {
+                Some(self.state.assets.path_to_project_uri(path))
+            } else {
+                None
+            };
+            let vox_opts = vox_codec::VoxDestructImportOptions {
+                voxel_size,
+                max_dim: engine_destruct::MAX_VOLUME_DIM,
+                preserve_palette: import_opts.vox_preserve_palette,
+                asset_uri,
+            };
+            let mut dv = vox_codec::decode_vox_to_destructible_with_options(&bytes, &vox_opts)?;
             let solid_count = dv.ensure_volume().solid_count();
             let blueprint = EntityBlueprint {
                 name: entity_name.clone(),
@@ -6334,6 +6444,7 @@ impl EngineHost {
         queue: &wgpu::Queue,
         pw: &mut GameWorld,
     ) {
+        hydrate_world_destructibles(pw, &mut self.state.assets, false);
         pw.rebuild_children_and_transforms();
         let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
             .entity_ids()
@@ -9231,6 +9342,10 @@ impl EngineHost {
                     #[serde(default)]
                     as_destructible: bool,
                     #[serde(default)]
+                    vox_preserve_palette: Option<bool>,
+                    #[serde(default)]
+                    vox_link_asset: Option<bool>,
+                    #[serde(default)]
                     res: Option<f32>,
                     #[serde(default)]
                     max_splats: Option<u32>,
@@ -9252,6 +9367,12 @@ impl EngineHost {
                 }
                 if let Some(sp) = req.stylize_pixel {
                     import_opts.stylize_pixel = sp;
+                }
+                if let Some(pp) = req.vox_preserve_palette {
+                    import_opts.vox_preserve_palette = pp;
+                }
+                if let Some(la) = req.vox_link_asset {
+                    import_opts.vox_link_asset = la;
                 }
                 let tr = Transform {
                     pos: req.pos.unwrap_or([0.0, 0.0, 0.0]),
@@ -16854,7 +16975,6 @@ fn find_active_chemistry_entity(world: &GameWorld) -> Option<EntityId> {
 }
 
 fn seed_env_field_from_flammable_voxels(world: &GameWorld, ef: &mut EnvironmentFieldComp) {
-    use engine_destruct::VoxelMaterialKind;
     let grid = ef.ensure_grid();
     let cs = grid.cell_size();
     let gx = grid.grid_x();
@@ -16876,9 +16996,9 @@ fn seed_env_field_from_flammable_voxels(world: &GameWorld, ef: &mut EnvironmentF
             continue;
         };
         let vol = dv.volume_cow();
-        let has_wood = vol.has_material(VoxelMaterialKind::Wood);
-        let has_explosive = vol.has_material(VoxelMaterialKind::Explosive);
-        let has_metal = vol.has_material(VoxelMaterialKind::Metal);
+        let has_wood = vol.has_flammable();
+        let has_explosive = vol.has_explosive();
+        let has_metal = vol.has_conductive();
         if !has_wood && !has_explosive && !has_metal {
             continue;
         }

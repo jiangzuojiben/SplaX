@@ -1272,9 +1272,11 @@ dependencies = [
 name = "engine-destruct"
 version = "0.6.0"
 dependencies = [
+ "base64 0.22.1",
  "engine-core",
  "engine-splat",
  "glam 0.29.3",
+ "lz4_flex",
  "ron",
  "schemars",
  "serde",

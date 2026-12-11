@@ -1,15 +1,24 @@
 pub mod baker;
+pub mod codec;
 pub mod fracture;
+pub mod palette;
 pub mod recipe;
 pub mod voxel;
 
 pub use baker::{bake_all_bricks, bake_voxel_brick_splats};
+pub use codec::{decode_sparse_bricks_b64, encode_sparse_bricks_b64};
 pub use fracture::{BlastResult, DebrisIsland, MicroDebrisSpec, extract_disconnected_islands};
-pub use recipe::{VoxelRecipe, build_recipe_volume};
+pub use palette::{
+    DEFAULT_COLOR_JITTER, DEFAULT_EXPLOSIVE_POWER, EMPTY_MATERIAL_ID, FIRST_CUSTOM_SLOT,
+    VoxelMaterialDef, VoxelMaterialId, VoxelPalette, derive_inner_color,
+};
+pub use recipe::{
+    SparseVoxelEncoding, VoxelRecipe, build_recipe_volume, build_recipe_volume_with_palette,
+};
 pub use voxel::{
     AnchorPolicy, BRICK_SIZE, BrickCoord, DEFAULT_VOXEL_SIZE, DestructInspectSnapshot,
-    DestructibleVoxelComp, MAX_VOLUME_DIM, VoxelMaterialKind, VoxelMaterialProps,
-    VoxelRaycastHit, VoxelVolume,
+    DestructibleVoxelComp, MAX_VOLUME_DIM, ResolvedVoxelAsset, VoxelMaterialKind,
+    VoxelMaterialProps, VoxelRaycastHit, VoxelVolume,
 };
 
 #[cfg(test)]
@@ -504,6 +513,7 @@ mod tests {
             voxel_size: 0.2,
             bricks: std::collections::BTreeMap::new(),
             anchor_policy: AnchorPolicy::BottomLayer,
+            palette: VoxelPalette::default(),
         };
         assert!(zero_vol.raycast_local(Vec3::ZERO, Vec3::Z, 5.0).is_none());
         assert_eq!(zero_vol.compute_mass_and_com(), (0.0, Vec3::ZERO));
@@ -609,5 +619,190 @@ mod tests {
         );
         assert!(comp.ensure_volume().get(0, 3, 2).is_solid());
         assert!(!comp.ensure_volume().get(5, 2, 2).is_solid());
+    }
+
+    #[test]
+    fn custom_palette_255_slots_and_data_driven_fracture() {
+        // Slot 20: Obsidian (hardness 8.0, dark purple)
+        // Slot 42: Custom C4 (explosive_radius 2.4, explosive_power 10.0, yellow-orange)
+        // Slot 99: Meltable Wax (meltable=true, flammability=0.0, cream)
+        // Slot 255: High-slot Neon Crystal (tests full 8-bit slot range up to 255)
+        let mut pal = VoxelPalette::default();
+        let mut obsidian = VoxelMaterialDef::from_rgb_and_kind("Obsidian", [42, 24, 62], VoxelMaterialKind::Stone);
+        obsidian.hardness = 8.0;
+        obsidian.density = 3.2;
+        obsidian.color_jitter = 0.0;
+        pal.set(20, obsidian);
+
+        let mut c4 = VoxelMaterialDef::from_rgb_and_kind("C4", [245, 210, 40], VoxelMaterialKind::Explosive);
+        c4.hardness = 0.5;
+        c4.explosive_radius = 0.65;
+        c4.explosive_power = 10.0;
+        pal.set(42, c4);
+
+        let mut wax = VoxelMaterialDef::from_rgb_and_kind("Wax", [240, 226, 180], VoxelMaterialKind::Wood);
+        wax.flammability = 0.0;
+        wax.meltable = true;
+        pal.set(99, wax);
+
+        let neon = VoxelMaterialDef::from_rgb_and_kind("NeonCrystal", [30, 250, 220], VoxelMaterialKind::Glass);
+        pal.set(255, neon);
+
+        let mut vol = VoxelVolume::new_empty([12, 6, 4], 0.20, AnchorPolicy::BottomLayer);
+        vol.palette = pal.clone();
+        // Left Obsidian wall (x=0..4)
+        for z in 0..4 {
+            for y in 0..6 {
+                for x in 0..4 {
+                    vol.set_id(x, y, z, 20);
+                }
+            }
+        }
+        // C4 charge embedded next to Obsidian at (4, 2, 1)
+        vol.set_id(4, 2, 1, 42);
+        // Wax pillar at (8, 0..4, 1)
+        for y in 0..4 {
+            vol.set_id(8, y, 1, 99);
+        }
+        // High-slot 255 neon block at (10, 0..3, 1)
+        for y in 0..3 {
+            vol.set_id(10, y, 1, 255);
+        }
+
+        let mut comp = DestructibleVoxelComp::new(VoxelRecipe::from_volume_compressed(&vol), 0.20)
+            .with_palette(pal);
+        assert!(comp.ensure_volume().has_explosive());
+        assert!(comp.ensure_volume().has_meltable());
+        assert_eq!(comp.ensure_volume().get_id(10, 1, 1), 255);
+
+        // 1. Standard power 5.0 blast directly on Obsidian cannot breach hardness 8.0
+        let obs_pt = comp.ensure_volume().voxel_center_local(1, 2, 1);
+        let weak_res = comp.carve_sphere(obs_pt, 0.35, 5.0);
+        assert_eq!(weak_res.removed_count, 0, "Obsidian hardness 8.0 must resist power 5.0");
+
+        // 2. Weak tap (power 1.0) on custom C4 slot 42 triggers chain blast with power 10.0 -> breaches Obsidian!
+        let c4_pt = comp.ensure_volume().voxel_center_local(4, 2, 1);
+        let c4_res = comp.carve_sphere(c4_pt, 0.15, 1.0);
+        assert!(!c4_res.secondary_explosions.is_empty(), "C4 slot 42 must trigger secondary explosion");
+        assert!(
+            comp.ensure_volume().count_material_id(20) < 4 * 6 * 4,
+            "C4 explosive_power 10.0 must breach Obsidian hardness 8.0"
+        );
+
+        // 3. Melt custom Wax slot 99 via melt_ice_sphere (data-driven meltable=true!)
+        let wax_pt = comp.ensure_volume().voxel_center_local(8, 1, 1);
+        let melt_res = comp.melt_ice_sphere(wax_pt, 0.6);
+        assert!(melt_res.removed_count > 0, "Custom meltable Wax slot 99 must melt");
+        assert_eq!(melt_res.primary_material_id, Some(99));
+
+        // 4. Verify slot 255 baked splat preserves exact neon RGB (color_jitter default 0.06 -> close to [30,250,220])
+        let b1 = bake_voxel_brick_splats(comp.ensure_volume(), BrickCoord::new(1, 0, 0), 1.05, 1);
+        let neon_pos = comp.ensure_volume().voxel_center_local(10, 1, 1);
+        let neon_splat = b1
+            .iter()
+            .find(|s| s.position().distance(neon_pos) < 1e-4)
+            .expect("slot 255 voxel must emit splat");
+        let (rgb, _) = unpack_rgb_ramp(neon_splat.cov0_color[3]);
+        assert!(rgb[1] > 220 && rgb[2] > 190 && rgb[0] < 60, "Expected neon cyan, got {rgb:?}");
+    }
+
+    #[test]
+    fn debris_island_inherits_custom_palette_and_compresses() {
+        let mut pal = VoxelPalette::default();
+        let mut jade = VoxelMaterialDef::from_rgb_and_kind("Jade", [40, 200, 110], VoxelMaterialKind::Stone);
+        jade.color_jitter = 0.0;
+        pal.set(33, jade);
+
+        // 4x10x4 column: bottom 2 layers Wood, top 8 layers custom Jade (slot 33)
+        let mut vol = VoxelVolume::new_empty([4, 10, 4], 0.20, AnchorPolicy::BottomLayer);
+        vol.palette = pal.clone();
+        for z in 0..4 {
+            for x in 0..4 {
+                for y in 0..2 {
+                    vol.set(x, y, z, VoxelMaterialKind::Wood);
+                }
+                for y in 2..10 {
+                    vol.set_id(x, y, z, 33);
+                }
+            }
+        }
+        let mut comp = DestructibleVoxelComp::new(VoxelRecipe::from_volume_compressed(&vol), 0.20)
+            .with_palette(pal);
+        let cut_min = comp.ensure_volume().voxel_center_local(0, 1, 0) - Vec3::splat(0.15);
+        let cut_max = comp.ensure_volume().voxel_center_local(3, 1, 3) + Vec3::splat(0.15);
+        let res = comp.carve_box(cut_min, cut_max, 2.0);
+        assert_eq!(res.detached_islands.len(), 1);
+        let island = &res.detached_islands[0];
+        assert!(island.volume.palette.get(33).is_some(), "DebrisIsland must inherit custom slot 33");
+
+        let frag = DestructibleVoxelComp::from_fragment_volume(
+            island.volume.clone(),
+            comp.splat_scale,
+            comp.outline_group_id,
+            1,
+        );
+        assert!(
+            matches!(frag.recipe, VoxelRecipe::SparseCompressed { .. }),
+            "Detached fragment should serialize via SparseCompressed"
+        );
+        assert_eq!(frag.palette.get(33).unwrap().color, [40, 200, 110]);
+        let ron_str = ron::to_string(&frag).expect("RON serialize fragment");
+        let mut reloaded: DestructibleVoxelComp = ron::from_str(&ron_str).expect("RON deserialize fragment");
+        assert_eq!(reloaded.ensure_volume().get_def(1, 1, 1).color, [40, 200, 110]);
+    }
+
+    #[test]
+    fn palette_edit_invalidates_only_affected_brick_hashes() {
+        let mut pal = VoxelPalette::default();
+        pal.set(20, VoxelMaterialDef::from_rgb_and_kind("Cyan", [40, 200, 240], VoxelMaterialKind::Stone));
+        pal.set(21, VoxelMaterialDef::from_rgb_and_kind("Gold", [240, 190, 40], VoxelMaterialKind::Metal));
+
+        // Brick (0,0,0) uses slot 20; Brick (1,0,0) uses slot 21.
+        let mut vol = VoxelVolume::new_empty([16, 8, 8], 0.2, AnchorPolicy::BottomLayer);
+        vol.palette = pal;
+        vol.set_id(2, 2, 2, 20);
+        vol.set_id(10, 2, 2, 21);
+
+        let h0_before = vol.brick_content_hash(BrickCoord::new(0, 0, 0));
+        let h1_before = vol.brick_content_hash(BrickCoord::new(1, 0, 0));
+
+        // Edit slot 20 color -> only brick (0,0,0) hash may change!
+        let mut edited = vol.palette.resolve(20);
+        edited.color = [255, 20, 140];
+        vol.palette.set(20, edited);
+
+        assert_ne!(vol.brick_content_hash(BrickCoord::new(0, 0, 0)), h0_before);
+        assert_eq!(vol.brick_content_hash(BrickCoord::new(1, 0, 0)), h1_before);
+    }
+
+    #[test]
+    fn sparse_compressed_roundtrip_and_adversarial_decode() {
+        // 128³ volume with 2 scattered custom-colored blocks -> tiny compressed payload!
+        let mut vol = VoxelVolume::new_empty([128, 128, 128], 0.15, AnchorPolicy::BottomLayer);
+        vol.sculpt_box_fill_id([0, 0, 0], [5, 5, 5], 42);
+        vol.sculpt_box_fill_id([120, 120, 120], [125, 125, 125], 200);
+        let b64 = encode_sparse_bricks_b64(&vol);
+        assert!(
+            b64.len() < 1024,
+            "128³ sparse volume should compress to < 1 KB Base64, got {} bytes",
+            b64.len()
+        );
+        let decoded = decode_sparse_bricks_b64(
+            &b64,
+            vol.dims,
+            vol.voxel_size,
+            AnchorPolicy::BottomLayer,
+            VoxelPalette::default(),
+        )
+        .expect("decode must succeed");
+        assert_eq!(decoded.solid_count(), vol.solid_count());
+        assert_eq!(decoded.get_id(3, 3, 3), 42);
+        assert_eq!(decoded.get_id(122, 122, 122), 200);
+
+        // Adversarial corrupt / bomb payload must fail cleanly without panicking.
+        assert!(decode_sparse_bricks_b64("!!!not-base64!!!", [8, 8, 8], 0.2, AnchorPolicy::BottomLayer, VoxelPalette::default()).is_err());
+        // Crafted LZ4 size prefix claiming 1 GiB uncompressed
+        let fake_bomb = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, [0x00, 0x00, 0x00, 0x40, 0x00]);
+        assert!(decode_sparse_bricks_b64(&fake_bomb, [8, 8, 8], 0.2, AnchorPolicy::BottomLayer, VoxelPalette::default()).is_err());
     }
 }

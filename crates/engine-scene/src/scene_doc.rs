@@ -1627,6 +1627,41 @@ pub struct ResolvedDestructBricks {
     pub local_bounds: (Vec3, Vec3),
 }
 
+/// Hydrate external `VoxelRecipe::AssetRef` destructible voxel entities in `world` using `assets`.
+///
+/// When `force_reload` is `false`, already-hydrated entities are skipped with zero disk/VFS I/O.
+/// When `force_reload` is `true`, external `.vox` bytes are re-read and content-hash checked to
+/// pick up live edits on disk while preserving entity-level palette & damage overrides.
+pub fn hydrate_world_destructibles(
+    world: &mut GameWorld,
+    assets: &mut AssetServer,
+    force_reload: bool,
+) -> usize {
+    let mut updated = 0usize;
+    for (_, dv) in world.ecs.query_mut::<&mut DestructibleVoxelComp>() {
+        if !force_reload && dv.needs_asset_hydration().is_none() {
+            continue;
+        }
+        if let Some((uri, _, _)) = dv.external_asset_spec() {
+            if force_reload {
+                let uri_owned = uri.to_string();
+                assets.invalidate_voxel_asset_cache(Some(&uri_owned));
+            }
+            match assets.hydrate_destructible_comp(dv) {
+                Ok(true) => {
+                    dv.ensure_volume();
+                    updated += 1;
+                }
+                Ok(false) => {}
+                Err(_) => {
+                    // Failure is already deduplicated in `assets.record_load_error(...)`.
+                }
+            }
+        }
+    }
+    updated
+}
+
 /// Resolve a `DestructibleVoxelComp` entity into its per-`8x8x8`-brick `AssetId`s inside `AssetServer`,
 /// baking ONLY bricks whose halo content hash missed the cache (incremental O(dirty bricks) baking!).
 pub fn resolve_entity_destruct_bricks(
@@ -1639,7 +1674,14 @@ pub fn resolve_entity_destruct_bricks(
         return None;
     }
     let e = world.hecs_entity(id)?;
-    let dv = world.ecs.get::<&DestructibleVoxelComp>(e).ok()?;
+    let dv_ref = world.ecs.get::<&DestructibleVoxelComp>(e).ok()?;
+    let mut hydrated_fallback: Option<DestructibleVoxelComp> = None;
+    if dv_ref.needs_asset_hydration().is_some() {
+        let mut tmp = (*dv_ref).clone();
+        let _ = assets.hydrate_destructible_comp(&mut tmp);
+        hydrated_fallback = Some(tmp);
+    }
+    let dv: &DestructibleVoxelComp = hydrated_fallback.as_ref().unwrap_or(&dv_ref);
     let global = world
         .ecs
         .get::<&GlobalTransform>(e)

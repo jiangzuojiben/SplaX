@@ -290,9 +290,25 @@ export type ChemApi = {
     sample: (x: number, z: number) -> { [string]: number }?,
 }
 
+export type DestructMaterialInfo = {
+    id: number,
+    name: string,
+    base_kind: string,
+    color: { number },
+    inner_color: { number },
+    hardness: number,
+    density: number,
+    flammability: number,
+    conductivity: number,
+    meltable: boolean,
+    explosive_radius: number,
+    explosive_power: number,
+}
+
 export type DestructApi = {
     blast: (pos: Vec3, radius: number, power: number, entity: EntityId?) -> (),
     probe_material: (entity: EntityId, world_pos: Vec3) -> string?,
+    probe_material_info: (entity: EntityId, world_pos: Vec3) -> DestructMaterialInfo?,
 }
 
 export type PaintApi = {

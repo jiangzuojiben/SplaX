@@ -127,6 +127,8 @@ pub struct AssetServer {
     load_errors: HashMap<String, String>,
     volume_uri_cache: HashMap<String, Arc<VolumeAsset>>,
     volume_preset_cache: HashMap<(VolumePresetKind, u32), Arc<VolumeAsset>>,
+    /// Cache of hydrated external destructible voxel assets keyed by `(normalized_uri, max_dim, preserve_palette)`.
+    destruct_voxel_cache: HashMap<(String, u32, bool), (u64, engine_destruct::ResolvedVoxelAsset)>,
     next_id: u64,
     bake_count: u64,
     file_load_count: u64,
@@ -144,6 +146,7 @@ impl AssetServer {
             load_errors: HashMap::new(),
             volume_uri_cache: HashMap::new(),
             volume_preset_cache: HashMap::new(),
+            destruct_voxel_cache: HashMap::new(),
             next_id: 1,
             bake_count: 0,
             file_load_count: 0,
@@ -245,6 +248,95 @@ impl AssetServer {
         }
         let resolved = self.resolve_uri_path(trimmed);
         std::fs::read(&resolved).map_err(|e| format!("Failed to read URI '{trimmed}' ({}): {e}", resolved.display()))
+    }
+
+    /// Convert a filesystem path to a portable project-relative `res://...` URI when inside `base_dir`.
+    pub fn path_to_project_uri(&self, path: &Path) -> String {
+        if let Some(ref root) = self.base_dir {
+            let norm_root = std::fs::canonicalize(root).unwrap_or_else(|_| root.clone());
+            let norm_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+            if let Ok(rel) = norm_path.strip_prefix(&norm_root) {
+                let rel_s = rel.to_string_lossy().replace('\\', "/");
+                return format!("res://{}", rel_s.trim_start_matches('/'));
+            }
+        }
+        path.to_string_lossy().replace('\\', "/")
+    }
+
+    /// Resolve and cache an external `.vox` asset for `VoxelRecipe::AssetRef`, automatically
+    /// refreshing when the underlying bytes change.
+    pub fn resolve_voxel_asset(
+        &mut self,
+        uri: &str,
+        max_dim: u32,
+        preserve_palette: bool,
+    ) -> Result<engine_destruct::ResolvedVoxelAsset, String> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return Err("Empty voxel asset URI".to_string());
+        }
+        let bytes = self.read_raw_uri_bytes(trimmed)?;
+        let content_hash = crate::codecs::vox_codec::hash_vox_bytes(&bytes);
+        let cap_dim = max_dim.clamp(1, engine_destruct::MAX_VOLUME_DIM);
+        let key = (trimmed.replace('\\', "/"), cap_dim, preserve_palette);
+        if let Some((cached_hash, cached_asset)) = self.destruct_voxel_cache.get(&key)
+            && *cached_hash == content_hash
+        {
+            return Ok(cached_asset.clone());
+        }
+        let base_volume = crate::codecs::vox_codec::decode_vox_to_volume(
+            &bytes,
+            engine_destruct::DEFAULT_VOXEL_SIZE,
+            cap_dim,
+            preserve_palette,
+        )?;
+        let resolved = engine_destruct::ResolvedVoxelAsset {
+            uri: trimmed.to_string(),
+            asset_hash: content_hash,
+            base_volume,
+        };
+        self.destruct_voxel_cache
+            .insert(key, (content_hash, resolved.clone()));
+        self.clear_load_error(trimmed);
+        Ok(resolved)
+    }
+
+    /// Hydrate a `DestructibleVoxelComp` if it references an external `VoxelRecipe::AssetRef`.
+    /// Returns `Ok(true)` if the component's resolved asset was loaded or updated.
+    pub fn hydrate_destructible_comp(
+        &mut self,
+        dv: &mut engine_destruct::DestructibleVoxelComp,
+    ) -> Result<bool, String> {
+        let Some((uri, max_dim, preserve_palette)) = dv.external_asset_spec() else {
+            return Ok(false);
+        };
+        let uri_owned = uri.to_string();
+        let prev_hash = dv
+            .resolved_asset
+            .as_ref()
+            .filter(|a| a.uri == uri_owned)
+            .map(|a| a.asset_hash);
+        match self.resolve_voxel_asset(&uri_owned, max_dim, preserve_palette) {
+            Ok(resolved) => {
+                let updated = prev_hash != Some(resolved.asset_hash);
+                dv.set_resolved_asset(resolved);
+                Ok(updated)
+            }
+            Err(err) => {
+                self.record_load_error(&uri_owned, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Clear cached external destructible voxel assets (all or matching `uri`).
+    pub fn invalidate_voxel_asset_cache(&mut self, uri: Option<&str>) {
+        if let Some(target) = uri {
+            let norm = target.trim().replace('\\', "/");
+            self.destruct_voxel_cache.retain(|(k, _, _), _| k != &norm);
+        } else {
+            self.destruct_voxel_cache.clear();
+        }
     }
 
     fn alloc_id(&mut self) -> AssetId {
