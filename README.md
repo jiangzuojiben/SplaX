@@ -3,7 +3,7 @@
 **SplaX** is a production-ready, agent-native **Pixel / HD-2D / Painterly Gaussian Splat** game engine written in **Rust + WebGPU (`wgpu 24`) + `hecs` ECS + Luau + `egui_dock`**, designed for desktop, WebGPU browsers, and mobile (Android / iOS) from a single layered 37-crate workspace.
 
 > **Production Documentation Suite**
-> - [API Reference (v0.6.0)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 61 ECS components, 93 OpenRPC methods, 52 CLI subcommands, 14 Stdio MCP tools, and C-ABI extensions.
+> - [API Reference (v0.6.1)](docs/API_REFERENCE.md) — Complete public interfaces across Luau SDK, RenderGraph, 61 ECS components, 93 OpenRPC methods, 52 CLI subcommands, 14 Stdio MCP tools, and C-ABI extensions.
 > - [Agentic 3D Modeling Skill & MCP Reference](docs/AGENT_MODELING_SKILL.md) — 6-stage modeling SOP, declarative layout solver, 6-family deterministic verifier, read-only multi-view/`#ID` observers, 3-tier memory, and `splax mcp serve`.
 > - [Architecture & Decoupling Guide](docs/ARCHITECTURE.md) — 37-crate layered architecture, dependency red lines, optional scripting feature (`2B`), RenderGraph, and O(1) `Edit ↔ Play` rollback.
 > - [Luau Scripting & SDK Guide](docs/SCRIPTING_GUIDE.md) — Entity/Autoload/Ability/Cue/Editor-Hook lifecycles, `ctx.*` SDK, Native `mlua` vs WebGPU WASM Sidecar, and `splax.d.luau` LSP workflow.

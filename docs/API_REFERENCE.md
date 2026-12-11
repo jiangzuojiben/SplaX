@@ -1,6 +1,6 @@
-# SplaX Engine v0.6.0 接口参考文档 (API Reference)
+# SplaX Engine v0.6.1 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.6.0`（涵盖 `v0.4.0`–`v0.6.0` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.6.1`（涵盖 `v0.4.0`–`v0.6.1` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -41,6 +41,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **GPU-Driven 3DGS 与超分/景深**：新增 `NormalFilterMode::ScreenBilateral`（默认）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
 > - **Agent-Native 3D 建模工作管线 (`arXiv:2611.01860v1`)**：新增 `crates/engine-pipeline/`（6 阶段状态机、MUSE 需求锁防退化、空间批注、Best-of-K 分支与三层记忆）、声明式空间关系求解器 (`layout_solver.rs`)、6 类确定性验证器 (`verifier.rs`)、只读多视图 / 彩色 `#ID` / 前后对比图观测器、6 个 Live RPC 端点、5 个 CLI 子命令与标准 Stdio MCP Server (`splax mcp serve`, 14 工具)。
+> - **v0.6.1 增量更新**：新增 `StylizationPipelineMode::None` 原始 HDR PBR 直通与双轨抗锯齿/双边光照升采样、Studio 风格/环境/后处理/世界设置面板重组与视口 `Cam` 菜单、3DGS 法线朝向与脏网格修复及离线 VFS 诊断、**Painterly 3.0**（`Oil`/`Impasto`/`Watercolor` 媒介、ETF 结构张量滤波与 3 层 3D 锚定笔触播种）以及 **Destructible Voxels 2.0**（255 槽 `VoxelPalette`、SPXV LZ4 稀疏砖块压缩、外部 `.vox` `AssetRef` 热重载与 `ctx.destruct.probe_material_info()`）。
 
 ---
 
@@ -314,6 +315,7 @@ export type WindSample = {
 #### 18) `ctx.destruct` (`DestructApi`) — 体素破坏
 - `blast(pos: Vec3, radius: number, power: number, entity: EntityId?)`
 - `probe_material(entity: EntityId, world_pos: Vec3) -> string?`
+- `probe_material_info(entity: EntityId, world_pos: Vec3) -> DestructMaterialInfo?` *(v0.6.1 新增：返回 255 槽材质 `id`/`name`/`base_kind`/`color`/`inner_color`/硬度/密度/燃点/导电/可熔与爆炸参数)*
 
 #### 19) `ctx.paint` (`PaintApi`) — 表面非破坏性贴花
 - `stamp_decal(entity: EntityId, world_pos: Vec3, radius: number, color: ColorRgb, roughness: number?, metallic: number?)`
@@ -622,7 +624,7 @@ export type WindSample = {
 
 ### 5.2 全量 93 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.0`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.1`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
