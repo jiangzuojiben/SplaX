@@ -476,21 +476,30 @@ pub fn import_options_from_asset_ref(
     }
     opts.normalize_extent = aref.normalize_extent;
     if let Some(ref pm) = aref.pivot_mode {
-        opts.pivot_mode = match pm.as_str() {
+        opts.pivot_mode = match pm.to_ascii_lowercase().as_str() {
             "center" => PivotMode::Center,
-            "bottom_center" => PivotMode::BottomCenter,
+            "bottom_center" | "bottom-center" | "bottom" => PivotMode::BottomCenter,
             _ => PivotMode::KeepOrigin,
         };
     }
     if let Some(ref ua) = aref.up_axis {
-        opts.up_axis = match ua.as_str() {
-            "y_up" => UpAxis::YUp,
-            "z_up" => UpAxis::ZUp,
+        opts.up_axis = match ua.to_ascii_lowercase().as_str() {
+            "y_up" | "y-up" | "yup" => UpAxis::YUp,
+            "z_up" | "z-up" | "zup" => UpAxis::ZUp,
             _ => UpAxis::Auto,
         };
     }
     if let Some(af) = aref.anisotropic_fit {
         opts.anisotropic_fit = af;
+    }
+    if let Some(fw) = aref.fix_winding {
+        opts.fix_winding = fw;
+    }
+    if let Some(rn) = aref.recompute_normals {
+        opts.recompute_normals = rn;
+    }
+    if let Some(inm) = aref.ignore_normal_map {
+        opts.ignore_normal_map = inm;
     }
     opts
 }
@@ -535,6 +544,9 @@ pub fn splat_asset_ref_from_import_options(
             UpAxis::Auto => "auto".to_string(),
         }),
         anisotropic_fit: (s.anisotropic_fit != def.anisotropic_fit).then_some(s.anisotropic_fit),
+        fix_winding: s.fix_winding.then_some(true),
+        recompute_normals: s.recompute_normals.then_some(true),
+        ignore_normal_map: s.ignore_normal_map.then_some(true),
     }
 }
 
@@ -1035,10 +1047,23 @@ fn resolve_entity_base_local_asset_opts(
     if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
         let import_opts = import_options_from_asset_ref(&aref);
         let resolved_id = if let Some(ref uri) = aref.source_uri {
-            assets
-                .ensure_uri_loaded_with_options(uri, &import_opts)
-                .ok()
-                .or_else(|| assets.get(aref.asset).map(|a| a.id))
+            match assets.ensure_uri_loaded_with_options(uri, &import_opts) {
+                Ok(aid) => {
+                    if assets.get(aid).is_some_and(|a| a.splats.is_empty()) {
+                        let msg = format!("SplatAssetRefComp '{uri}' loaded with 0 splats");
+                        if assets.record_load_error(uri, msg.clone()) {
+                            eprintln!("[SplaX] ERROR: {msg}");
+                        }
+                    }
+                    Some(aid)
+                }
+                Err(err) => {
+                    if assets.record_load_error(uri, err.clone()) {
+                        eprintln!("[SplaX] ERROR: Failed to load SplatAssetRefComp '{uri}': {err}");
+                    }
+                    assets.get(aref.asset).map(|a| a.id)
+                }
+            }
         } else {
             assets.get(aref.asset).map(|a| a.id)
         };

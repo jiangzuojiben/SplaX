@@ -906,6 +906,9 @@ impl CommandBus {
                 });
                 let hit = if has_splat_clouds {
                     let mut tmp_assets = AssetServer::new();
+                    let (base_dir, byte_source) = state.assets.clone_source_config();
+                    tmp_assets.set_base_dir(base_dir);
+                    tmp_assets.set_byte_source(byte_source);
                     raycast_world_with_assets(
                         &state.world,
                         &mut tmp_assets,

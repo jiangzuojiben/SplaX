@@ -123,6 +123,8 @@ pub struct AssetServer {
     proc_hash_index: HashMap<u64, AssetId>,
     base_dir: Option<PathBuf>,
     byte_source: Option<Arc<dyn AssetByteSource>>,
+    /// Deduplicated per-URI load/0-splat failure diagnostics for verifier, state-graph & logging.
+    load_errors: HashMap<String, String>,
     volume_uri_cache: HashMap<String, Arc<VolumeAsset>>,
     volume_preset_cache: HashMap<(VolumePresetKind, u32), Arc<VolumeAsset>>,
     next_id: u64,
@@ -139,6 +141,7 @@ impl AssetServer {
             proc_hash_index: HashMap::new(),
             base_dir: None,
             byte_source: None,
+            load_errors: HashMap::new(),
             volume_uri_cache: HashMap::new(),
             volume_preset_cache: HashMap::new(),
             next_id: 1,
@@ -150,12 +153,14 @@ impl AssetServer {
     /// Set the active project root directory so asset URIs resolve `res://` and project-relative
     /// paths cleanly without persisting machine-local absolute paths.
     pub fn set_base_dir(&mut self, dir: Option<PathBuf>) {
+        self.load_errors.clear();
         self.base_dir = dir;
     }
 
     /// Inject a VFS-backed `AssetByteSource` so shipped `.splaxpak` and WebGPU archives resolve
     /// external 3D/Splat/Volume/Texture/WGSL URIs directly from memory without disk access.
     pub fn set_byte_source(&mut self, src: Option<Arc<dyn AssetByteSource>>) {
+        self.load_errors.clear();
         self.byte_source = src;
     }
 
@@ -165,6 +170,33 @@ impl AssetServer {
 
     pub fn base_dir(&self) -> Option<&Path> {
         self.base_dir.as_deref()
+    }
+
+    /// Return a clone of `(base_dir, byte_source)` so temporary/worker `AssetServer` instances
+    /// inherit the same project VFS root.
+    pub fn clone_source_config(&self) -> (Option<PathBuf>, Option<Arc<dyn AssetByteSource>>) {
+        (self.base_dir.clone(), self.byte_source.clone())
+    }
+
+    /// Record a load or 0-splat error for `uri`. Returns `true` if this error is new or changed
+    /// (useful for deduplicated one-shot stderr logging).
+    pub fn record_load_error(&mut self, uri: &str, err: String) -> bool {
+        let key = uri.trim().to_string();
+        if self.load_errors.get(&key).map(|s| s.as_str()) == Some(err.as_str()) {
+            return false;
+        }
+        self.load_errors.insert(key, err);
+        true
+    }
+
+    /// Retrieve the most recent load failure message recorded for `uri`, if any.
+    pub fn last_load_error(&self, uri: &str) -> Option<&str> {
+        self.load_errors.get(uri.trim()).map(|s| s.as_str())
+    }
+
+    /// Clear any cached load error for `uri` (called after a successful non-empty load).
+    pub fn clear_load_error(&mut self, uri: &str) {
+        self.load_errors.remove(uri.trim());
     }
 
     /// Resolve a `res://...` or relative URI against `base_dir` to a filesystem path.
@@ -504,6 +536,7 @@ impl AssetServer {
                 }
 
                 let id = self.alloc_id();
+                let is_empty = wb.splats.is_empty();
                 let (bounds_min, bounds_max) = compute_bounds(&wb.splats);
                 self.uri_opts_index.insert((uri.to_string(), opts_hash), id);
                 self.uri_opts_index.insert((vfs_uri.clone(), opts_hash), id);
@@ -514,6 +547,11 @@ impl AssetServer {
                     self.uri_index.insert(vfs_uri.clone(), id);
                 }
                 self.file_load_count += 1;
+                if is_empty {
+                    self.record_load_error(uri, format!("Loaded asset '{vfs_uri}' contains 0 splats"));
+                } else {
+                    self.clear_load_error(uri);
+                }
                 self.assets.insert(
                     id,
                     SplatAsset {
@@ -548,7 +586,36 @@ impl AssetServer {
         if let Some(&existing) = self.uri_opts_index.get(&(abs_norm, opts_hash)) {
             return Ok(existing);
         }
-        self.load_file_with_options(&resolved, opts)
+        match self.load_file_with_options(&resolved, opts) {
+            Ok(id) => {
+                if self.assets.get(&id).is_some_and(|a| a.splats.is_empty()) {
+                    self.record_load_error(
+                        uri,
+                        format!(
+                            "Loaded asset '{}' (resolved: '{}') contains 0 splats",
+                            uri.trim(),
+                            resolved.display()
+                        ),
+                    );
+                } else {
+                    self.clear_load_error(uri);
+                }
+                Ok(id)
+            }
+            Err(err) => {
+                let root_hint = match &self.base_dir {
+                    Some(root) => format!("project_root='{}'", root.display()),
+                    None => "project_root=<unset; pass --project <dir> or run inside project dir>"
+                        .to_string(),
+                };
+                let full_err = format!(
+                    "{err} (uri='{}', resolved='{}', {root_hint})",
+                    uri.trim(),
+                    resolved.display()
+                );
+                Err(full_err)
+            }
+        }
     }
 
     /// Look up or lazily bake a procedural local-space `SplatAsset` keyed by `content_hash`.

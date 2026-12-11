@@ -1712,66 +1712,117 @@ enum AssetAction {
         max_splats: Option<u32>,
     },
     /// Convert any supported 3D, scene (.ron/.json), or 3DGS file into another standard 3D or compressed 3DGS format.
+    #[command(after_help = "Format guide:\n  spxg2          Native SPXG v2 (lossless 64B splats, explicit signed normals, PBR material table, skinning, chunked LOD — recommended for SplaX)\n  spxg / bin     Native SPXG v1 gzip bundle (lossless 64B splats, explicit signed normals, PBR material table)\n  spz            Niantic SPZ v2/v3 (compact 3DGS; drops PBR material table & skinning; SplaX canonicalizes shortest local +Z to +normal)\n  ply            Standard 3DGS PLY (writes explicit nx/ny/nz & SH; drops PBR material table)\n  compressed.ply PlayCanvas chunk-quantized PLY (compact 3DGS; drops PBR & explicit normals)\n  splat          antimatter15 32B/splat binary (drops PBR, SH & explicit normals)\n  glb / gltf     glTF 2.0 (controlled by --gltf-mode)\n  obj / stl / vox Standard polygon mesh or MagicaVoxel export")]
     Convert {
+        /// Source 3D mesh (.glb/.gltf/.obj/.stl/.fbx), 3DGS (.spz/.ply/.compressed.ply/.splat/.spxg2/.spxg/.bin), .vox, or scene (.ron/.json).
         input: PathBuf,
+        /// Destination output file path.
         #[arg(long)]
         out: PathBuf,
-        #[arg(long)]
+        /// Target output format (inferred from --out extension if omitted). [possible values: spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox]
+        #[arg(long, value_name = "FORMAT")]
         format: Option<String>,
-        #[arg(long, default_value = "mesh")]
+        /// Export mode when writing .glb/.gltf. [possible values: mesh, surface-nets, gaussian, gaussian-spz]
+        #[arg(long, default_value = "mesh", value_name = "MODE")]
         gltf_mode: String,
+        /// Target surface sampling spacing (meters) for triangle meshes & .vox voxels.
         #[arg(long)]
         res: Option<f32>,
+        /// Maximum splat count cap when sampling triangle meshes (default: 50000).
         #[arg(long)]
         max_splats: Option<u32>,
+        /// Niantic SPZ specification version when writing .spz. [possible values: 2, 3]
         #[arg(long, default_value_t = 3)]
         spz_version: u32,
+        /// Disable 3D Morton Z-order spatial sorting before compression.
         #[arg(long)]
         no_morton: bool,
+        /// Disable SplaX stylized HardDisc pixel footprint on sampled meshes (use SoftGaussian).
         #[arg(long)]
         no_stylize: bool,
+        /// Voxel size (meters) when exporting to MagicaVoxel .vox.
         #[arg(long)]
         vox_voxel_size: Option<f32>,
+        /// Maximum texture dimension (width/height, 64..4096) before downscaling on import (default: 1024).
         #[arg(long)]
         max_tex_dim: Option<u32>,
+        /// Curvature & hard-crease adaptive sampling boost (0.0 = pure area-uniform, default: 1.0, max: 8.0).
         #[arg(long)]
         adaptive_detail: Option<f32>,
+        /// Disable emitting paired back-facing splats for glTF materials with doubleSided=true.
         #[arg(long)]
         no_double_sided: bool,
+        /// Uniform scale multiplier applied after import (e.g. 0.01 for cm-authored meshes; default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         unit_scale: f32,
+        /// Normalize asset so its largest AABB extent equals this target size (meters).
         #[arg(long)]
         normalize_extent: Option<f32>,
-        #[arg(long, default_value = "keep_origin")]
+        /// Pivot recentering mode applied after import. [possible values: keep_origin, center, bottom_center]
+        #[arg(long, default_value = "keep_origin", value_name = "PIVOT")]
         pivot_mode: String,
-        #[arg(long, default_value = "auto")]
+        /// Source up-axis conversion (z_up rotates -90 deg around X). [possible values: auto, y_up, z_up]
+        #[arg(long, default_value = "auto", value_name = "AXIS")]
         up_axis: String,
+        /// Disable anisotropic ellipse covariance fitting along triangle edges.
         #[arg(long)]
         no_anisotropic: bool,
+        /// Unify connected-component triangle winding & orient outward before sampling (fixes dirty AI/CAD meshes).
+        #[arg(long)]
+        fix_winding: bool,
+        /// Recompute area- and angle-weighted vertex normals from triangle geometry before sampling.
+        #[arg(long)]
+        recompute_normals: bool,
+        /// Ignore material normalTexture perturbation during mesh sampling.
+        #[arg(long)]
+        ignore_normal_map: bool,
     },
     /// Batch-convert all supported 3D / 3DGS files in a directory into a target format (e.g. .spxg2 or .spz).
     BatchConvert {
+        /// Source directory containing 3D / 3DGS files.
         input_dir: PathBuf,
+        /// Destination output directory.
         #[arg(long)]
         out_dir: PathBuf,
-        #[arg(long, default_value = "spxg2")]
+        /// Target output format. [possible values: spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox]
+        #[arg(long, default_value = "spxg2", value_name = "FORMAT")]
         format: String,
+        /// Recursively traverse subdirectories of input_dir.
         #[arg(long)]
         recursive: bool,
+        /// Target surface sampling spacing (meters) for triangle meshes & .vox voxels.
         #[arg(long)]
         res: Option<f32>,
+        /// Maximum splat count cap when sampling triangle meshes.
         #[arg(long)]
         max_splats: Option<u32>,
+        /// Disable SplaX stylized HardDisc pixel footprint on sampled meshes.
         #[arg(long)]
         no_stylize: bool,
+        /// Disable emitting paired back-facing splats for glTF doubleSided materials.
+        #[arg(long)]
+        no_double_sided: bool,
+        /// Uniform scale multiplier applied after import (default: 1.0).
         #[arg(long, default_value_t = 1.0)]
         unit_scale: f32,
+        /// Normalize each asset so its largest AABB extent equals this size (meters).
         #[arg(long)]
         normalize_extent: Option<f32>,
-        #[arg(long, default_value = "keep_origin")]
+        /// Pivot recentering mode. [possible values: keep_origin, center, bottom_center]
+        #[arg(long, default_value = "keep_origin", value_name = "PIVOT")]
         pivot_mode: String,
-        #[arg(long, default_value = "auto")]
+        /// Source up-axis conversion. [possible values: auto, y_up, z_up]
+        #[arg(long, default_value = "auto", value_name = "AXIS")]
         up_axis: String,
+        /// Unify connected-component triangle winding & orient outward before sampling.
+        #[arg(long)]
+        fix_winding: bool,
+        /// Recompute area- and angle-weighted vertex normals from triangle geometry before sampling.
+        #[arg(long)]
+        recompute_normals: bool,
+        /// Ignore material normalTexture perturbation during mesh sampling.
+        #[arg(long)]
+        ignore_normal_map: bool,
     },
     /// Import an external 3D / 3DGS asset into a scene (offline --scene/--out or live --attach auto).
     Import {
@@ -1796,22 +1847,30 @@ enum AssetAction {
         #[arg(long, default_value_t = 1.0)]
         scale: f32,
     },
-    /// Export the active scene (or one entity/subtree via --entity) to .glb/.gltf/.obj/.vox/.spz/.compressed.ply/.ply/.splat/.bin.
+    /// Export the active scene (or one entity/subtree via --entity) to .spxg2/.spxg/.bin/.spz/.compressed.ply/.ply/.splat/.glb/.gltf/.obj/.stl/.vox.
     Export {
+        /// Destination output file path.
         #[arg(long)]
         out: PathBuf,
+        /// Optional entity ID to export a single entity/subtree instead of the whole scene.
         #[arg(long)]
         entity: Option<u64>,
-        #[arg(long)]
+        /// Target output format (inferred from --out extension if omitted). [possible values: spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox]
+        #[arg(long, value_name = "FORMAT")]
         format: Option<String>,
-        #[arg(long, default_value = "mesh")]
+        /// Export mode when writing .glb/.gltf. [possible values: mesh, surface-nets, gaussian, gaussian-spz]
+        #[arg(long, default_value = "mesh", value_name = "MODE")]
         gltf_mode: String,
+        /// Niantic SPZ specification version when writing .spz. [possible values: 2, 3]
         #[arg(long, default_value_t = 3)]
         spz_version: u32,
+        /// Disable 3D Morton Z-order spatial sorting before compression.
         #[arg(long)]
         no_morton: bool,
+        /// Voxel size (meters) when exporting to MagicaVoxel .vox.
         #[arg(long)]
         vox_voxel_size: Option<f32>,
+        /// Optional bake resolution override (meters) for procedural entities.
         #[arg(long)]
         res: Option<f32>,
     },
@@ -2402,9 +2461,107 @@ enum SchemaAction {
     Discover,
 }
 
-pub(crate) fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> Result<EngineState, CliErr> {
+pub(crate) struct CliVfsByteSource(pub std::sync::Arc<dyn engine_vfs::Vfs>);
+
+impl engine_assets::asset_server::AssetByteSource for CliVfsByteSource {
+    fn read_bytes(&self, uri: &str) -> Result<Vec<u8>, String> {
+        self.0.read_res_bytes(uri)
+    }
+
+    fn exists(&self, uri: &str) -> bool {
+        self.0.exists_res(uri)
+    }
+}
+
+thread_local! {
+    static ACTIVE_CLI_PROJECT: std::cell::RefCell<Option<PathBuf>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveCliProjectGuard {
+    prev: Option<PathBuf>,
+}
+
+impl ActiveCliProjectGuard {
+    fn push(project: Option<&Path>) -> Self {
+        let prev = ACTIVE_CLI_PROJECT.with(|cell| cell.replace(project.map(|p| p.to_path_buf())));
+        Self { prev }
+    }
+}
+
+impl Drop for ActiveCliProjectGuard {
+    fn drop(&mut self) {
+        let prev = self.prev.take();
+        ACTIVE_CLI_PROJECT.with(|cell| {
+            *cell.borrow_mut() = prev;
+        });
+    }
+}
+
+/// Resolve the active `ProjectContext` for offline CLI commands:
+/// 1. Explicit `--project <dir>` (returns validation error if invalid);
+/// 2. Upward `splax.project.ron` discovery from `--scene <path>` (or CWD when `--scene res://...`);
+/// 3. `None` for standalone scenes outside any project.
+pub(crate) fn resolve_offline_project_context(
+    project: Option<&Path>,
+    scene: Option<&Path>,
+) -> Result<Option<engine_vfs::ProjectContext>, CliErr> {
+    if let Some(proj) = project {
+        let ctx = engine_vfs::ProjectContext::discover(Some(proj)).map_err(CliErr::validation)?;
+        return Ok(Some(ctx));
+    }
+    if let Some(sc) = scene {
+        let sc_str = sc.to_string_lossy();
+        if sc_str.starts_with("res://") || sc_str.starts_with("RES://") {
+            let ctx = engine_vfs::ProjectContext::discover(None).map_err(CliErr::validation)?;
+            return Ok(Some(ctx));
+        }
+        if let Some(root) = engine_vfs::find_ancestor_project_root(sc) {
+            if let Ok(ctx) = engine_vfs::ProjectContext::discover(Some(&root)) {
+                return Ok(Some(ctx));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Bind a discovered `ProjectContext`'s `res://` VFS root and byte source onto `AssetServer`.
+pub(crate) fn mount_vfs_on_assets(assets: &mut AssetServer, ctx: &engine_vfs::ProjectContext) {
+    assets.set_base_dir(ctx.vfs.project_root().map(|p| p.to_path_buf()));
+    assets.set_byte_source(Some(std::sync::Arc::new(CliVfsByteSource(
+        std::sync::Arc::clone(&ctx.vfs),
+    ))));
+}
+
+pub(crate) fn load_offline_state_with_project(
+    project: Option<&Path>,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+) -> Result<EngineState, CliErr> {
     engine_scene::plugins::ensure_builtin_components_registered();
+    let proj_ctx = resolve_offline_project_context(project, scene)?;
+
     if let Some(p) = scene {
+        let p_str = p.to_string_lossy();
+        if p_str.starts_with("res://") || p_str.starts_with("RES://") {
+            let ctx = proj_ctx.as_ref().ok_or_else(|| {
+                CliErr::validation(format!(
+                    "Cannot resolve VFS scene URI '{p_str}' without --project or splax.project.ron"
+                ))
+            })?;
+            let doc = SceneDoc::load_from_vfs(ctx.vfs.as_ref(), p_str.trim())
+                .map_err(CliErr::validation)?;
+            let mut st = EngineState::from_world(doc.to_world());
+            mount_vfs_on_assets(&mut st.assets, ctx);
+            if let Some(rs) = doc.render_settings {
+                st.settings = rs;
+            }
+            if let Some(cam) = doc.editor_camera {
+                st.camera = cam;
+            }
+            return Ok(st);
+        }
+
         if !p.exists() {
             return Err(CliErr::not_found(format!(
                 "Scene file not found: {}",
@@ -2419,6 +2576,9 @@ pub(crate) fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> 
         if ext == "ron" || ext == "json" {
             let doc = SceneDoc::load_from_path(p).map_err(CliErr::validation)?;
             let mut st = EngineState::from_world(doc.to_world());
+            if let Some(ref ctx) = proj_ctx {
+                mount_vfs_on_assets(&mut st.assets, ctx);
+            }
             if let Some(rs) = doc.render_settings {
                 st.settings = rs;
             }
@@ -2428,6 +2588,9 @@ pub(crate) fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> 
             return Ok(st);
         }
         let mut assets = AssetServer::new();
+        if let Some(ref ctx) = proj_ctx {
+            mount_vfs_on_assets(&mut assets, ctx);
+        }
         let world = world_from_external_splat_file(p, &mut assets).map_err(CliErr::internal)?;
         return Ok(EngineState::from_world_and_assets(world, assets));
     }
@@ -2435,10 +2598,26 @@ pub(crate) fn load_offline_state(scene: Option<&Path>, preset: Option<&str>) -> 
     if let Some(name) = preset {
         let w = builtin_world_by_name(name)
             .ok_or_else(|| CliErr::not_found(format!("Unknown preset '{name}'")))?;
-        return Ok(EngineState::from_world(w));
+        let mut st = EngineState::from_world(w);
+        if let Some(ref ctx) = proj_ctx {
+            mount_vfs_on_assets(&mut st.assets, ctx);
+        }
+        return Ok(st);
     }
 
-    Ok(EngineState::new_default())
+    let mut st = EngineState::new_default();
+    if let Some(ref ctx) = proj_ctx {
+        mount_vfs_on_assets(&mut st.assets, ctx);
+    }
+    Ok(st)
+}
+
+pub(crate) fn load_offline_state(
+    scene: Option<&Path>,
+    preset: Option<&str>,
+) -> Result<EngineState, CliErr> {
+    let active_proj = ACTIVE_CLI_PROJECT.with(|cell| cell.borrow().clone());
+    load_offline_state_with_project(active_proj.as_deref(), scene, preset)
 }
 
 fn save_if_requested(cli: &Cli, state: &EngineState) -> Result<Option<String>, CliErr> {
@@ -4532,6 +4711,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
 }
 
 fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
+    let _proj_guard = ActiveCliProjectGuard::push(cli.project.as_deref());
     engine_scene::plugins::ensure_builtin_components_registered();
     let mut bus = CommandBus::new()
         .with_preset_loader(std::sync::Arc::new(engine_samples::builtin_world_by_name));
@@ -4580,9 +4760,12 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
             cli.preset.as_deref(),
             cli.project.as_deref(),
         ),
-        Commands::Inspect { action } => {
-            agent_cmds::run_inspect_offline(action, cli.scene.as_deref(), cli.preset.as_deref())
-        }
+        Commands::Inspect { action } => agent_cmds::run_inspect_offline(
+            action,
+            cli.project.as_deref(),
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+        ),
         Commands::Pipeline { action } => agent_cmds::run_pipeline(
             action,
             cli.scene.as_deref(),
@@ -4903,6 +5086,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     let doc = SceneDoc::load_from_path(path).map_err(CliErr::validation)?;
                     let world = doc.to_world();
                     let mut assets = AssetServer::new();
+                    if let Some(ctx) =
+                        resolve_offline_project_context(cli.project.as_deref(), Some(path))?
+                    {
+                        mount_vfs_on_assets(&mut assets, &ctx);
+                    }
                     let wb = collect_world_export_splats(&world, &mut assets, None, *res);
                     let raw_64b = wb.splats.len().saturating_mul(64);
                     Ok(serde_json::json!({
@@ -4949,6 +5137,9 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 pivot_mode,
                 up_axis,
                 no_anisotropic,
+                fix_winding,
+                recompute_normals,
+                ignore_normal_map,
             } => {
                 if !input.exists() {
                     return Err(CliErr::not_found(format!(
@@ -4960,6 +5151,14 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     return Err(CliErr::validation("--max-splats must be >= 1"));
                 }
                 validate_cli_asset_export_args(*res, *vox_voxel_size, *spz_version)?;
+                validate_cli_asset_convert_numeric_args(
+                    *unit_scale,
+                    *normalize_extent,
+                    *adaptive_detail,
+                    *max_tex_dim,
+                )?;
+                let parsed_pivot = parse_cli_pivot_mode(pivot_mode)?;
+                let parsed_up = parse_cli_up_axis(up_axis)?;
                 let mode = parse_cli_gltf_mode(gltf_mode)?;
                 let out_fmt = resolve_cli_export_format(format.as_deref(), out)?;
 
@@ -4968,11 +5167,16 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     .and_then(|s| s.to_str())
                     .unwrap_or("")
                     .to_ascii_lowercase();
-                let wb = if input_ext == "ron" || input_ext == "json" {
+                let (wb, src_fmt) = if input_ext == "ron" || input_ext == "json" {
                     let doc = SceneDoc::load_from_path(input).map_err(CliErr::validation)?;
                     let world = doc.to_world();
                     let mut assets = AssetServer::new();
-                    collect_world_export_splats(&world, &mut assets, None, *res)
+                    if let Some(ctx) =
+                        resolve_offline_project_context(cli.project.as_deref(), Some(input))?
+                    {
+                        mount_vfs_on_assets(&mut assets, &ctx);
+                    }
+                    (collect_world_export_splats(&world, &mut assets, None, *res), None)
                 } else {
                     let mut imp_opts = AssetImportOptions::default();
                     imp_opts.res = *res;
@@ -4989,23 +5193,27 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     imp_opts.bake_double_sided = !*no_double_sided;
                     imp_opts.unit_scale = *unit_scale;
                     imp_opts.normalize_extent = *normalize_extent;
-                    imp_opts.pivot_mode = match pivot_mode.to_ascii_lowercase().as_str() {
-                        "center" => engine_assets::codecs::PivotMode::Center,
-                        "bottom_center" | "bottom" => engine_assets::codecs::PivotMode::BottomCenter,
-                        _ => engine_assets::codecs::PivotMode::KeepOrigin,
-                    };
-                    imp_opts.up_axis = match up_axis.to_ascii_lowercase().as_str() {
-                        "y_up" | "yup" => engine_assets::codecs::UpAxis::YUp,
-                        "z_up" | "zup" => engine_assets::codecs::UpAxis::ZUp,
-                        _ => engine_assets::codecs::UpAxis::Auto,
-                    };
+                    imp_opts.pivot_mode = parsed_pivot;
+                    imp_opts.up_axis = parsed_up;
                     imp_opts.anisotropic_fit = !*no_anisotropic;
-                    let (wb, _) =
+                    imp_opts.fix_winding = *fix_winding;
+                    imp_opts.recompute_normals = *recompute_normals;
+                    imp_opts.ignore_normal_map = *ignore_normal_map;
+                    let (wb, fmt) =
                         import_splats_from_path(input, &imp_opts).map_err(CliErr::validation)?;
-                    wb
+                    (wb, Some(fmt))
                 };
                 if wb.splats.is_empty() {
                     return Err(CliErr::validation("Input produced 0 splats to convert"));
+                }
+                let mut warnings = wb.import_warnings.clone();
+                warnings.extend(engine_assets::codecs::export_lossiness_warnings(
+                    src_fmt,
+                    &wb,
+                    out_fmt,
+                ));
+                for w in &warnings {
+                    eprintln!("[SplaX] warning: {w}");
                 }
                 let exp_opts = AssetExportOptions {
                     format: out_fmt,
@@ -5017,7 +5225,13 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 };
                 let stats = export_world_buffer_to_path(out, &wb, &exp_opts)
                     .map_err(CliErr::internal)?;
-                Ok(serde_json::to_value(stats).unwrap())
+                let mut out_val = serde_json::to_value(stats).unwrap();
+                if !warnings.is_empty() {
+                    if let Some(obj) = out_val.as_object_mut() {
+                        obj.insert("warnings".to_string(), serde_json::json!(warnings));
+                    }
+                }
+                Ok(out_val)
             }
             AssetAction::BatchConvert {
                 input_dir,
@@ -5027,10 +5241,14 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 res,
                 max_splats,
                 no_stylize,
+                no_double_sided,
                 unit_scale,
                 normalize_extent,
                 pivot_mode,
                 up_axis,
+                fix_winding,
+                recompute_normals,
+                ignore_normal_map,
             } => {
                 if !input_dir.is_dir() {
                     return Err(CliErr::not_found(format!(
@@ -5038,9 +5256,25 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                         input_dir.display()
                     )));
                 }
+                if *max_splats == Some(0) {
+                    return Err(CliErr::validation("--max-splats must be >= 1"));
+                }
+                if let Some(r) = *res {
+                    if !r.is_finite() || r <= 0.0 {
+                        return Err(CliErr::validation("--res must be finite and > 0"));
+                    }
+                }
+                validate_cli_asset_convert_numeric_args(
+                    *unit_scale,
+                    *normalize_extent,
+                    None,
+                    None,
+                )?;
+                let parsed_pivot = parse_cli_pivot_mode(pivot_mode)?;
+                let parsed_up = parse_cli_up_axis(up_axis)?;
                 let out_fmt = AssetFormat::from_str_name(format).ok_or_else(|| {
                     CliErr::validation(format!(
-                        "Unsupported --format '{format}' (expected spxg2, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox, bin)"
+                        "Unsupported --format '{format}' (expected: spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox)"
                     ))
                 })?;
                 std::fs::create_dir_all(out_dir)
@@ -5074,18 +5308,14 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     imp_opts.max_splats = cap;
                 }
                 imp_opts.stylize_pixel = !*no_stylize;
+                imp_opts.bake_double_sided = !*no_double_sided;
                 imp_opts.unit_scale = *unit_scale;
                 imp_opts.normalize_extent = *normalize_extent;
-                imp_opts.pivot_mode = match pivot_mode.to_ascii_lowercase().as_str() {
-                    "center" => engine_assets::codecs::PivotMode::Center,
-                    "bottom_center" | "bottom" => engine_assets::codecs::PivotMode::BottomCenter,
-                    _ => engine_assets::codecs::PivotMode::KeepOrigin,
-                };
-                imp_opts.up_axis = match up_axis.to_ascii_lowercase().as_str() {
-                    "y_up" | "yup" => engine_assets::codecs::UpAxis::YUp,
-                    "z_up" | "zup" => engine_assets::codecs::UpAxis::ZUp,
-                    _ => engine_assets::codecs::UpAxis::Auto,
-                };
+                imp_opts.pivot_mode = parsed_pivot;
+                imp_opts.up_axis = parsed_up;
+                imp_opts.fix_winding = *fix_winding;
+                imp_opts.recompute_normals = *recompute_normals;
+                imp_opts.ignore_normal_map = *ignore_normal_map;
                 let exp_opts = AssetExportOptions {
                     format: out_fmt,
                     ..AssetExportOptions::default()
@@ -5097,15 +5327,36 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     let rel = src.strip_prefix(input_dir).unwrap_or(src);
                     let mut dst = out_dir.join(rel);
                     dst.set_extension(out_fmt.extension());
-                    match import_splats_from_path(src, &imp_opts)
-                        .and_then(|(wb, _)| export_world_buffer_to_path(&dst, &wb, &exp_opts))
-                    {
-                        Ok(stats) => converted.push(serde_json::json!({
-                            "input": src.display().to_string(),
-                            "output": dst.display().to_string(),
-                            "splat_count": stats.splat_count,
-                            "file_bytes": stats.file_bytes,
-                        })),
+                    match import_splats_from_path(src, &imp_opts).and_then(|(wb, src_fmt)| {
+                        let mut file_warnings = wb.import_warnings.clone();
+                        file_warnings.extend(engine_assets::codecs::export_lossiness_warnings(
+                            Some(src_fmt),
+                            &wb,
+                            out_fmt,
+                        ));
+                        for w in &file_warnings {
+                            eprintln!("[SplaX] warning ({}): {w}", src.display());
+                        }
+                        export_world_buffer_to_path(&dst, &wb, &exp_opts)
+                            .map(|stats| (stats, file_warnings))
+                    }) {
+                        Ok((stats, file_warnings)) => {
+                            let mut entry = serde_json::json!({
+                                "input": src.display().to_string(),
+                                "output": dst.display().to_string(),
+                                "splat_count": stats.splat_count,
+                                "file_bytes": stats.file_bytes,
+                            });
+                            if !file_warnings.is_empty() {
+                                if let Some(obj) = entry.as_object_mut() {
+                                    obj.insert(
+                                        "warnings".to_string(),
+                                        serde_json::json!(file_warnings),
+                                    );
+                                }
+                            }
+                            converted.push(entry);
+                        }
                         Err(e) => failed.push(serde_json::json!({
                             "input": src.display().to_string(),
                             "error": e,
@@ -5705,7 +5956,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                 };
 
                 if cli.scene.is_some() || cli.preset.is_some() || cli.project.is_none() {
-                    let state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
+                    let state = load_offline_state_with_project(
+                        cli.project.as_deref(),
+                        cli.scene.as_deref(),
+                        cli.preset.as_deref(),
+                    )?;
                     host.state = state;
                     host.state.dirty.full_asset_rebuild = true;
                     host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
@@ -6334,8 +6589,11 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         },
 
         Commands::Render { action } => {
-            let mut state = load_offline_state(cli.scene.as_deref(), cli.preset.as_deref())?;
-            let mut assets = AssetServer::new();
+            let mut state = load_offline_state_with_project(
+                cli.project.as_deref(),
+                cli.scene.as_deref(),
+                cli.preset.as_deref(),
+            )?;
             let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
             let has_mpm = engine_runtime::mpm_builder::world_has_mpm(&state.world);
             let mut mpm_solver = if has_mpm {
@@ -6352,13 +6610,13 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     &gpu.device,
                     &gpu.queue,
                     &state.world,
-                    Some(&mut assets),
+                    Some(&mut state.assets),
                     Some(state.bake_resolution),
                     &mut pool,
                 );
                 (wb.splats, wb.bounds_min, wb.bounds_max, pool)
             } else {
-                let assembled = assemble_scene_instances(&state.world, &mut assets, None);
+                let assembled = assemble_scene_instances(&state.world, &mut state.assets, None);
                 let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len());
                 pool.upload_rest_instanced(
                     &gpu.device,
@@ -6498,7 +6756,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     ));
                     let vol_input = engine_runtime::volume_sync::collect_scene_volumes(
                         &state.world,
-                        &mut assets,
+                        &mut state.assets,
                         *time,
                         eff_settings.volume.use_mip1,
                     );
@@ -6601,7 +6859,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     ));
                     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
                         &state.world,
-                        &mut assets,
+                        &mut state.assets,
                         *time,
                         eff_settings.volume.use_mip1,
                     ));
@@ -6657,7 +6915,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     ));
                     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
                         &state.world,
-                        &mut assets,
+                        &mut state.assets,
                         *time,
                         eff_settings.volume.use_mip1,
                     ));
@@ -6715,7 +6973,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
                     ));
                     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
                         &state.world,
-                        &mut assets,
+                        &mut state.assets,
                         *time,
                         eff_settings.volume.use_mip1,
                     ));
@@ -13294,6 +13552,248 @@ return M
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn cli_offline_project_vfs_inspect_and_verify_from_outside_cwd() {
+        let tmp = std::env::temp_dir().join("splax_cli_vfs_project_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let proj = tmp.join("game");
+        std::fs::create_dir_all(proj.join("assets/splats")).unwrap();
+        std::fs::create_dir_all(proj.join("scenes")).unwrap();
+
+        // 1. Write splax.project.ron
+        let mut manifest = engine_vfs::ProjectManifest::default();
+        manifest.name = "MechTest".to_string();
+        manifest
+            .save_ron(&proj.join(engine_vfs::PROJECT_MANIFEST_FILENAME))
+            .unwrap();
+
+        // 2. Export a small valid .spz into game/assets/splats/box.spz
+        let spz_file = proj.join("assets/splats/box.spz");
+        let exp_cli = Cli::try_parse_from([
+            "splax",
+            "asset",
+            "export",
+            "--preset",
+            "floating_island",
+            "--out",
+            spz_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        dispatch_offline(&exp_cli).expect("export box.spz");
+        assert!(spz_file.is_file());
+
+        // 3. Author game/scenes/showcase.ron referencing res://assets/splats/box.spz
+        engine_scene::plugins::ensure_builtin_components_registered();
+        let mut world = engine_ecs::world::GameWorld::new(engine_ecs::world::SceneMeta::default());
+        let _eid = world.spawn_blueprint(
+            engine_ecs::world::EntityBlueprint {
+                name: "MechTorso".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &engine_ecs::components::SplatAssetRefComp {
+                    source_uri: Some("res://assets/splats/box.spz".to_string()),
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+        let scene_path = proj.join("scenes/showcase.ron");
+        SceneDoc::from_world(&world)
+            .save_ron(&scene_path)
+            .unwrap();
+
+        // 4. Run inspect state-graph & verify WITHOUT changing CWD, using --project <proj>
+        let sg_cli = Cli::try_parse_from([
+            "splax",
+            "--project",
+            proj.to_str().unwrap(),
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "inspect",
+            "state-graph",
+        ])
+        .unwrap();
+        let sg = dispatch_offline(&sg_cli).expect("inspect state-graph with --project");
+        assert!(
+            sg["total_splats"].as_u64().unwrap() > 0,
+            "Expected non-zero splats via --project VFS mount, got: {sg}"
+        );
+
+        let verify_cli = Cli::try_parse_from([
+            "splax",
+            "--project",
+            proj.to_str().unwrap(),
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "verify",
+            "--checks",
+            "geometry",
+        ])
+        .unwrap();
+        let rep = dispatch_offline(&verify_cli).expect("verify with --project");
+        assert_eq!(rep["passed"], true, "Expected PASS when asset loads: {rep}");
+        assert!(rep["total_splats"].as_u64().unwrap() > 0);
+
+        // 5. Also works WITHOUT --project by auto-detecting splax.project.ron upward from --scene!
+        let sg_auto_cli = Cli::try_parse_from([
+            "splax",
+            "--scene",
+            scene_path.to_str().unwrap(),
+            "inspect",
+            "state-graph",
+        ])
+        .unwrap();
+        let sg_auto = dispatch_offline(&sg_auto_cli).expect("inspect state-graph upward detect");
+        assert!(sg_auto["total_splats"].as_u64().unwrap() > 0);
+
+        // 6. Missing res:// asset must FAIL verify with Geometry error (NEVER 100/100 PASS!)
+        let mut broken_world =
+            engine_ecs::world::GameWorld::new(engine_ecs::world::SceneMeta::default());
+        let _bid = broken_world.spawn_blueprint(
+            engine_ecs::world::EntityBlueprint {
+                name: "MissingMech".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &engine_ecs::components::SplatAssetRefComp {
+                    source_uri: Some("res://assets/splats/missing_mech.spz".to_string()),
+                    ..Default::default()
+                },
+            ),
+        );
+        broken_world.rebuild_children_and_transforms();
+        let broken_scene = proj.join("scenes/broken.ron");
+        SceneDoc::from_world(&broken_world)
+            .save_ron(&broken_scene)
+            .unwrap();
+
+        let bad_verify_cli = Cli::try_parse_from([
+            "splax",
+            "--project",
+            proj.to_str().unwrap(),
+            "--scene",
+            broken_scene.to_str().unwrap(),
+            "verify",
+            "--checks",
+            "all",
+        ])
+        .unwrap();
+        let bad_rep = dispatch_offline(&bad_verify_cli).expect("verify broken scene");
+        assert_eq!(bad_rep["passed"], false, "Broken asset must FAIL verify: {bad_rep}");
+        assert!(bad_rep["score"].as_f64().unwrap() < 100.0);
+        assert!(bad_rep["error_count"].as_u64().unwrap() >= 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_asset_convert_help_validation_and_spz_warning() {
+        // 1. Verify --help lists key enum values and preprocessing switches
+        let mut cmd = <Cli as clap::CommandFactory>::command();
+        let asset_cmd = cmd.find_subcommand_mut("asset").unwrap();
+        let conv_cmd = asset_cmd.find_subcommand_mut("convert").unwrap();
+        let help = conv_cmd.render_long_help().to_string();
+        for needle in [
+            "spxg2",
+            "spxg",
+            "spz",
+            "bottom_center",
+            "z_up",
+            "gaussian-spz",
+            "--fix-winding",
+            "--recompute-normals",
+            "--ignore-normal-map",
+        ] {
+            assert!(
+                help.contains(needle),
+                "asset convert --help missing '{needle}':\n{help}"
+            );
+        }
+
+        // 2. Verify strict validation rejects typos on --pivot-mode / --up-axis
+        let tmp = std::env::temp_dir().join("splax_cli_convert_val_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let glb_in = tmp.join("cube.glb");
+        let spz_out = tmp.join("cube.spz");
+
+        let exp_cli = Cli::try_parse_from([
+            "splax",
+            "asset",
+            "export",
+            "--preset",
+            "floating_island",
+            "--out",
+            glb_in.to_str().unwrap(),
+            "--gltf-mode",
+            "mesh",
+        ])
+        .unwrap();
+        dispatch_offline(&exp_cli).expect("export test glb");
+
+        for bad_args in [
+            vec![
+                "splax",
+                "asset",
+                "convert",
+                glb_in.to_str().unwrap(),
+                "--out",
+                spz_out.to_str().unwrap(),
+                "--pivot-mode",
+                "botom_typo",
+            ],
+            vec![
+                "splax",
+                "asset",
+                "convert",
+                glb_in.to_str().unwrap(),
+                "--out",
+                spz_out.to_str().unwrap(),
+                "--up-axis",
+                "w_up",
+            ],
+        ] {
+            let cli_bad = Cli::try_parse_from(bad_args).unwrap();
+            let err = dispatch_offline(&cli_bad).expect_err("typo enum must fail");
+            assert_eq!(err.code, 2);
+        }
+
+        // 3. Verify kebab-case aliases + preprocessing flags + GLB->SPZ lossiness warning
+        let ok_cli = Cli::try_parse_from([
+            "splax",
+            "asset",
+            "convert",
+            glb_in.to_str().unwrap(),
+            "--out",
+            spz_out.to_str().unwrap(),
+            "--format",
+            "spz",
+            "--pivot-mode",
+            "bottom-center",
+            "--up-axis",
+            "y-up",
+            "--fix-winding",
+            "--recompute-normals",
+            "--ignore-normal-map",
+            "--max-splats",
+            "2000",
+        ])
+        .unwrap();
+        let res = dispatch_offline(&ok_cli).expect("glb -> spz convert with aliases & flags");
+        assert!(res["splat_count"].as_u64().unwrap() > 0);
+        let warnings = res["warnings"].as_array().expect("expected warnings array for GLB->SPZ");
+        assert!(
+            warnings.iter().any(|w| w.as_str().unwrap_or("").contains("spxg2")),
+            "Expected GLB->SPZ warning recommending spxg2, got {:?}",
+            warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
 
 fn find_scene_audio_bank_entity(world: &engine_ecs::world::GameWorld) -> Option<EntityId> {
@@ -13536,16 +14036,72 @@ fn resolve_cli_export_format(
     out_path: &Path,
 ) -> Result<AssetFormat, CliErr> {
     if let Some(f) = explicit {
-        AssetFormat::from_str_name(f)
-            .ok_or_else(|| CliErr::validation(format!("Unknown --format '{f}'")))
+        AssetFormat::from_str_name(f).ok_or_else(|| {
+            CliErr::validation(format!(
+                "Unknown --format '{f}' (expected: spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox)"
+            ))
+        })
     } else {
         AssetFormat::from_path(out_path).ok_or_else(|| {
             CliErr::validation(format!(
-                "Cannot infer export format from '{}'; specify --format explicitly",
+                "Cannot infer export format from '{}'; specify --format explicitly (spxg2, spxg, bin, spz, ply, compressed.ply, splat, glb, gltf, obj, stl, vox)",
                 out_path.display()
             ))
         })
     }
+}
+
+fn parse_cli_pivot_mode(s: &str) -> Result<engine_assets::codecs::PivotMode, CliErr> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "keep_origin" | "keep-origin" | "origin" => Ok(engine_assets::codecs::PivotMode::KeepOrigin),
+        "center" => Ok(engine_assets::codecs::PivotMode::Center),
+        "bottom_center" | "bottom-center" | "bottom" => {
+            Ok(engine_assets::codecs::PivotMode::BottomCenter)
+        }
+        other => Err(CliErr::validation(format!(
+            "Invalid --pivot-mode '{other}' (expected: keep_origin, center, or bottom_center)"
+        ))),
+    }
+}
+
+fn parse_cli_up_axis(s: &str) -> Result<engine_assets::codecs::UpAxis, CliErr> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(engine_assets::codecs::UpAxis::Auto),
+        "y_up" | "y-up" | "yup" | "y" => Ok(engine_assets::codecs::UpAxis::YUp),
+        "z_up" | "z-up" | "zup" | "z" => Ok(engine_assets::codecs::UpAxis::ZUp),
+        other => Err(CliErr::validation(format!(
+            "Invalid --up-axis '{other}' (expected: auto, y_up, or z_up)"
+        ))),
+    }
+}
+
+fn validate_cli_asset_convert_numeric_args(
+    unit_scale: f32,
+    normalize_extent: Option<f32>,
+    adaptive_detail: Option<f32>,
+    max_tex_dim: Option<u32>,
+) -> Result<(), CliErr> {
+    if !unit_scale.is_finite() || unit_scale <= 0.0 {
+        return Err(CliErr::validation("--unit-scale must be finite and > 0"));
+    }
+    if let Some(ne) = normalize_extent {
+        if !ne.is_finite() || ne <= 0.0 {
+            return Err(CliErr::validation(
+                "--normalize-extent must be finite and > 0",
+            ));
+        }
+    }
+    if let Some(ad) = adaptive_detail {
+        if !ad.is_finite() || ad < 0.0 {
+            return Err(CliErr::validation(
+                "--adaptive-detail must be finite and >= 0",
+            ));
+        }
+    }
+    if max_tex_dim == Some(0) {
+        return Err(CliErr::validation("--max-tex-dim must be >= 1"));
+    }
+    Ok(())
 }
 
 fn validate_cli_asset_import_args(

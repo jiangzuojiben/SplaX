@@ -173,6 +173,12 @@ pub struct SplatAssetRefComp {
     pub up_axis: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anisotropic_fit: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fix_winding: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recompute_normals: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ignore_normal_map: Option<bool>,
 }
 
 impl Default for SplatAssetRefComp {
@@ -193,6 +199,9 @@ impl Default for SplatAssetRefComp {
             pivot_mode: None,
             up_axis: None,
             anisotropic_fit: None,
+            fix_winding: None,
+            recompute_normals: None,
+            ignore_normal_map: None,
         }
     }
 }

@@ -678,10 +678,17 @@ impl ProjectContext {
 }
 
 pub fn find_ancestor_project_root(start: &Path) -> Option<PathBuf> {
-    let mut cur = if start.is_file() {
-        start.parent()?.to_path_buf()
-    } else {
+    let abs = if start.is_absolute() {
         start.to_path_buf()
+    } else {
+        std::fs::canonicalize(start)
+            .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(start)))
+            .unwrap_or_else(|_| start.to_path_buf())
+    };
+    let mut cur = if abs.is_file() || (!abs.exists() && abs.extension().is_some()) {
+        abs.parent()?.to_path_buf()
+    } else {
+        abs
     };
     for _ in 0..16 {
         if cur.join(PROJECT_MANIFEST_FILENAME).is_file() {

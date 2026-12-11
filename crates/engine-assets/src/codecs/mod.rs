@@ -2,6 +2,7 @@ pub mod compressed_ply;
 pub mod fbx_bridge;
 pub mod gltf_codec;
 pub mod mesh_to_splats;
+pub mod normal_orient;
 pub mod obj_codec;
 pub mod ply_codec;
 pub mod spz_codec;
@@ -10,7 +11,7 @@ pub mod vox_codec;
 
 use engine_splat::types::{
     AnimMode, FootprintShape, SplatGpu, WorldBuffer, compute_bounds, covariance_from_quat_scale,
-    decompose_covariance_jacobi,
+    decompose_covariance_jacobi_oriented, unpack_normal_anim,
 };
 use glam::{Mat3, Mat4, Quat, Vec3};
 use schemars::JsonSchema;
@@ -252,6 +253,15 @@ pub struct AssetImportOptions {
     /// Fit anisotropic ellipse covariance aligned to triangle longest edges (default `true`).
     #[serde(default = "default_true")]
     pub anisotropic_fit: bool,
+    /// Unify connected-component triangle winding and align outward orientation before mesh sampling (default `false`).
+    #[serde(default)]
+    pub fix_winding: bool,
+    /// Recompute area- and angle-weighted vertex normals from triangle geometry before sampling (default `false`).
+    #[serde(default)]
+    pub recompute_normals: bool,
+    /// Ignore material `normalTexture` perturbation during mesh sampling (default `false`).
+    #[serde(default)]
+    pub ignore_normal_map: bool,
     /// Optional base directory for resolving sidecar files (`.mtl`, external `.bin`, PNG textures).
     #[serde(skip)]
     pub base_dir: Option<std::path::PathBuf>,
@@ -279,6 +289,9 @@ impl std::fmt::Debug for AssetImportOptions {
             .field("pivot_mode", &self.pivot_mode)
             .field("up_axis", &self.up_axis)
             .field("anisotropic_fit", &self.anisotropic_fit)
+            .field("fix_winding", &self.fix_winding)
+            .field("recompute_normals", &self.recompute_normals)
+            .field("ignore_normal_map", &self.ignore_normal_map)
             .field("base_dir", &self.base_dir)
             .field("has_byte_source", &self.byte_source.is_some())
             .field("base_uri", &self.base_uri)
@@ -301,6 +314,9 @@ impl PartialEq for AssetImportOptions {
             && self.pivot_mode == other.pivot_mode
             && self.up_axis == other.up_axis
             && self.anisotropic_fit == other.anisotropic_fit
+            && self.fix_winding == other.fix_winding
+            && self.recompute_normals == other.recompute_normals
+            && self.ignore_normal_map == other.ignore_normal_map
             && self.base_dir == other.base_dir
             && self.base_uri == other.base_uri
     }
@@ -338,6 +354,9 @@ impl Default for AssetImportOptions {
             pivot_mode: PivotMode::KeepOrigin,
             up_axis: UpAxis::Auto,
             anisotropic_fit: true,
+            fix_winding: false,
+            recompute_normals: false,
+            ignore_normal_map: false,
             base_dir: None,
             byte_source: None,
             base_uri: None,
@@ -381,6 +400,9 @@ impl AssetImportOptions {
             pivot_mode: self.pivot_mode,
             up_axis: self.up_axis,
             anisotropic_fit: self.anisotropic_fit,
+            fix_winding: self.fix_winding,
+            recompute_normals: self.recompute_normals,
+            ignore_normal_map: self.ignore_normal_map,
             base_dir: self.base_dir.clone(),
             byte_source: self.byte_source.clone(),
             base_uri: self.base_uri.clone(),
@@ -469,8 +491,62 @@ impl AssetImportOptions {
             },
         );
         mix(&mut h, u64::from(s.anisotropic_fit));
+        mix(&mut h, u64::from(s.fix_winding));
+        mix(&mut h, u64::from(s.recompute_normals));
+        mix(&mut h, u64::from(s.ignore_normal_map));
         h
     }
+}
+
+/// Produce friendly, actionable warnings when exporting a rich mesh/PBR/skinned `WorldBuffer`
+/// into a lossy 3DGS interchange format (such as `.spz`, `.ply`, `.compressed.ply`, or `.splat`).
+pub fn export_lossiness_warnings(
+    src_fmt: Option<AssetFormat>,
+    world: &WorldBuffer,
+    out_fmt: AssetFormat,
+) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let is_mesh_src = matches!(
+        src_fmt,
+        Some(AssetFormat::Glb | AssetFormat::Gltf | AssetFormat::Obj | AssetFormat::Stl)
+    );
+    let is_lossy_3dgs = matches!(
+        out_fmt,
+        AssetFormat::Spz | AssetFormat::Ply | AssetFormat::CompressedPly | AssetFormat::DotSplat
+    );
+    if !is_lossy_3dgs {
+        return warnings;
+    }
+
+    let mut dropped: Vec<String> = Vec::new();
+    if !world.materials.is_empty() {
+        dropped.push(format!(
+            "PBR material table ({} materials: metallic/roughness/emissive/shading model)",
+            world.materials.len()
+        ));
+    }
+    if world.skeleton.is_some() || !world.skin_weights.is_empty() {
+        dropped.push("skeleton/skinning weights".to_string());
+    }
+    if is_mesh_src || !world.materials.is_empty() {
+        if out_fmt == AssetFormat::Spz {
+            dropped.push(
+                "explicit signed normal channel (normals are reconstructed from canonicalized shortest Z axis on load)"
+                    .to_string(),
+            );
+        } else if out_fmt != AssetFormat::Ply {
+            dropped.push("explicit signed normal channel".to_string());
+        }
+    }
+
+    if !dropped.is_empty() {
+        warnings.push(format!(
+            "Exporting to '{}' drops {}. For lossless explicit normals, PBR materials, and LOD streaming inside SplaX, prefer native '--format spxg2' (.spxg2) or '--format spxg' (.spxg/.bin).",
+            out_fmt.label(),
+            dropped.join(", ")
+        ));
+    }
+    warnings
 }
 
 fn percent_decode_uri(input: &str) -> String {
@@ -593,15 +669,18 @@ pub fn convert_quat(q: Quat, coord: CoordSystem) -> Quat {
 }
 
 /// Compute surface-aligned normal from the shortest principal axis of `(quat, scale)`.
+///
+/// Tie-breaks local `+Z` first so canonicalized exports (`s_x >= s_y >= s_z`, `R * +Z == +n_out`)
+/// recover the exact authored normal even when quantized log-scales round two axes to equal values.
 #[inline]
 pub fn shortest_axis_normal(quat: Quat, scale: Vec3) -> Vec3 {
     let m = Mat3::from_quat(quat);
-    let n = if scale.x <= scale.y && scale.x <= scale.z {
-        m.x_axis
-    } else if scale.y <= scale.z {
+    let n = if scale.z <= scale.x && scale.z <= scale.y {
+        m.z_axis
+    } else if scale.y <= scale.x {
         m.y_axis
     } else {
-        m.z_axis
+        m.x_axis
     };
     let n = n.normalize_or_zero();
     if n.length_squared() > 1e-4 { n } else { Vec3::Y }
@@ -659,9 +738,15 @@ pub fn splat_from_gaussian(
 }
 
 /// Extract canonical 3DGS `(pos, scale, quat, rgb, opacity)` from a `SplatGpu` in target coordinate space.
+///
+/// Guarantees `scale.x >= scale.y >= scale.z` (local `+Z` is shortest axis) and aligns `R * +Z`
+/// with the splat's authored outward normal in `anim_extra[3]` so round-tripping through SPZ/PLY/SPLAT
+/// preserves signed normal orientation with 0% flips.
 #[inline]
 pub fn splat_to_gaussian(s: &SplatGpu, coord: CoordSystem) -> (Vec3, Vec3, Quat, [u8; 3], f32) {
-    let (q_local, scale) = decompose_covariance_jacobi(s.cov3d());
+    let (ref_n, _) = unpack_normal_anim(s.anim_extra[3]);
+    let ref_opt = (ref_n.is_finite() && ref_n.length_squared() > 1e-4).then_some(ref_n);
+    let (q_local, scale) = decompose_covariance_jacobi_oriented(s.cov3d(), ref_opt);
     let pos = convert_pos(s.position(), coord);
     let quat = convert_quat(q_local, coord);
     let (rgb, _) = engine_splat::types::unpack_rgb_ramp(s.cov0_color[3]);
@@ -2668,7 +2753,7 @@ end_header\n".to_vec();
             rgb[0]
         );
         // Check anisotropic covariance along X vs Y
-        let (_, sc) = decompose_covariance_jacobi(wb.splats[0].cov3d());
+        let (_, sc) = engine_splat::types::decompose_covariance_jacobi(wb.splats[0].cov3d());
         let max_s = sc.max_element();
         let mid_s = (sc.x + sc.y + sc.z) - max_s - sc.min_element();
         assert!(
@@ -2919,5 +3004,294 @@ end_header\n".to_vec();
         assert_eq!(flip.tags.len(), 1);
         assert_eq!(flip.tags[0].name, "Idle");
         assert!(!flip.frames[0].splats.is_empty() && !flip.frames[1].splats.is_empty());
+    }
+
+    /// Build a closed outward-wound unit cube with 24 vertices (4 per face, exact face normals).
+    fn build_closed_unit_cube_primitive() -> crate::codecs::mesh_to_splats::MeshPrimitive {
+        let faces: [([Vec3; 4], Vec3); 6] = [
+            (
+                [
+                    Vec3::new(0.5, -0.5, 0.5),
+                    Vec3::new(0.5, -0.5, -0.5),
+                    Vec3::new(0.5, 0.5, -0.5),
+                    Vec3::new(0.5, 0.5, 0.5),
+                ],
+                Vec3::X,
+            ),
+            (
+                [
+                    Vec3::new(-0.5, -0.5, -0.5),
+                    Vec3::new(-0.5, -0.5, 0.5),
+                    Vec3::new(-0.5, 0.5, 0.5),
+                    Vec3::new(-0.5, 0.5, -0.5),
+                ],
+                -Vec3::X,
+            ),
+            (
+                [
+                    Vec3::new(-0.5, 0.5, 0.5),
+                    Vec3::new(0.5, 0.5, 0.5),
+                    Vec3::new(0.5, 0.5, -0.5),
+                    Vec3::new(-0.5, 0.5, -0.5),
+                ],
+                Vec3::Y,
+            ),
+            (
+                [
+                    Vec3::new(-0.5, -0.5, -0.5),
+                    Vec3::new(0.5, -0.5, -0.5),
+                    Vec3::new(0.5, -0.5, 0.5),
+                    Vec3::new(-0.5, -0.5, 0.5),
+                ],
+                -Vec3::Y,
+            ),
+            (
+                [
+                    Vec3::new(-0.5, -0.5, 0.5),
+                    Vec3::new(0.5, -0.5, 0.5),
+                    Vec3::new(0.5, 0.5, 0.5),
+                    Vec3::new(-0.5, 0.5, 0.5),
+                ],
+                Vec3::Z,
+            ),
+            (
+                [
+                    Vec3::new(0.5, -0.5, -0.5),
+                    Vec3::new(-0.5, -0.5, -0.5),
+                    Vec3::new(-0.5, 0.5, -0.5),
+                    Vec3::new(0.5, 0.5, -0.5),
+                ],
+                -Vec3::Z,
+            ),
+        ];
+        let mut positions = Vec::new();
+        let mut normals = Vec::new();
+        let mut uvs = Vec::new();
+        let mut indices = Vec::new();
+        for (quad, n) in faces {
+            let base = positions.len() as u32;
+            positions.extend_from_slice(&quad);
+            normals.extend_from_slice(&[n; 4]);
+            uvs.extend_from_slice(&[
+                glam::Vec2::new(0.0, 0.0),
+                glam::Vec2::new(1.0, 0.0),
+                glam::Vec2::new(1.0, 1.0),
+                glam::Vec2::new(0.0, 1.0),
+            ]);
+            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
+        }
+        crate::codecs::mesh_to_splats::MeshPrimitive {
+            positions,
+            normals,
+            uvs,
+            indices,
+            base_color: [0.8, 0.8, 0.85, 1.0],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn spz_ply_compressed_splat_normal_roundtrip_zero_flips() {
+        let prim = build_closed_unit_cube_primitive();
+        let mut imp = AssetImportOptions::default();
+        imp.res = Some(0.08);
+        imp.max_splats = 4000;
+        imp.stylize_pixel = false;
+        imp.bake_double_sided = false;
+        let wb = crate::codecs::mesh_to_splats::bake_mesh_primitives_with_materials(
+            "Cube",
+            &[prim],
+            &imp,
+            None,
+        )
+        .unwrap();
+        assert!(wb.splats.len() >= 100);
+
+        // Verify splat_to_gaussian canonicalizes shortest axis to local Z for every single splat.
+        for s in &wb.splats {
+            let (_pos, sc, _q, _rgb, _op) = splat_to_gaussian(s, CoordSystem::OpenCvYDown);
+            assert!(
+                sc.z <= sc.x + 1e-6 && sc.z <= sc.y + 1e-6,
+                "Expected local Z shortest axis, got {sc:?}"
+            );
+        }
+
+        // Roundtrip through SPZ v2, SPZ v3, PLY, CompressedPLY, and .splat with 0% flipped normals!
+        for (label, fmt, spz_ver) in [
+            ("spz_v2", AssetFormat::Spz, 2),
+            ("spz_v3", AssetFormat::Spz, 3),
+            ("ply", AssetFormat::Ply, 3),
+            ("compressed_ply", AssetFormat::CompressedPly, 3),
+            ("dot_splat", AssetFormat::DotSplat, 3),
+        ] {
+            let exp_opts = AssetExportOptions {
+                format: fmt,
+                spz_version: spz_ver,
+                morton_sort: false,
+                ..AssetExportOptions::default()
+            };
+            let bytes = export_world_buffer_to_bytes(&wb, &exp_opts).unwrap();
+            let (dec, _) =
+                import_splats_from_bytes(label, &bytes, fmt, &AssetImportOptions::default())
+                    .unwrap();
+            assert_eq!(dec.splats.len(), wb.splats.len(), "{label} count mismatch");
+            let mut flipped = 0usize;
+            for (orig, rt) in wb.splats.iter().zip(dec.splats.iter()) {
+                let (n0, _) = unpack_normal_anim(orig.anim_extra[3]);
+                let (n1, _) = unpack_normal_anim(rt.anim_extra[3]);
+                let d = n0.normalize_or_zero().dot(n1.normalize_or_zero());
+                if d < 0.90 {
+                    flipped += 1;
+                }
+            }
+            assert_eq!(
+                flipped, 0,
+                "{label} had {flipped}/{} flipped/mismatched normals after roundtrip",
+                wb.splats.len()
+            );
+        }
+    }
+
+    #[test]
+    fn external_unoriented_spz_consistency_and_flatness_denoising() {
+        // Build a synthetic external sphere cloud where 50% of flat discs have inverted normals
+        // and ~15% are near-spherical noisy blobs.
+        let mut splats = Vec::new();
+        let mut scales = Vec::new();
+        let mut true_normals = Vec::new();
+        let n_lat = 12usize;
+        let n_lon = 24usize;
+        let mut idx = 0usize;
+        for ia in 1..n_lat {
+            let theta = std::f32::consts::PI * (ia as f32) / (n_lat as f32);
+            for io in 0..n_lon {
+                let phi = 2.0 * std::f32::consts::PI * (io as f32) / (n_lon as f32);
+                let dir = Vec3::new(theta.sin() * phi.cos(), theta.cos(), theta.sin() * phi.sin())
+                    .normalize();
+                let pos = dir * 1.0;
+                let (t1, t2) = engine_splat::types::tangent_basis(dir);
+                let is_noisy_sphere = idx % 7 == 0;
+                let (sc, n_init) = if is_noisy_sphere {
+                    // Near-spherical splat (`flatness ≈ 0.05`) with completely bogus tangent normal
+                    (Vec3::new(0.10, 0.098, 0.095), t1)
+                } else {
+                    // Flat disc with 50% random 180-deg flip
+                    let sign = if idx % 2 == 0 { 1.0 } else { -1.0 };
+                    (Vec3::new(0.11, 0.10, 0.015), dir * sign)
+                };
+                let cov = engine_splat::types::covariance_from_basis(t1, t2, dir, sc.x, sc.y, sc.z);
+                splats.push(SplatGpu::new(
+                    pos,
+                    0.95,
+                    cov,
+                    [200, 200, 200],
+                    0,
+                    1,
+                    FootprintShape::SoftGaussian,
+                    0,
+                    n_init,
+                    AnimMode::Static,
+                    0.0,
+                    0.0,
+                    0.0,
+                ));
+                scales.push(sc);
+                true_normals.push(dir);
+                idx += 1;
+            }
+        }
+
+        crate::codecs::normal_orient::orient_and_denoise_inferred_normals(&mut splats, &scales);
+
+        let mut aligned = 0usize;
+        for (sp, &n_true) in splats.iter().zip(true_normals.iter()) {
+            let (n_fix, _) = unpack_normal_anim(sp.anim_extra[3]);
+            if n_fix.normalize_or_zero().dot(n_true) > 0.75 {
+                aligned += 1;
+            }
+        }
+        let ratio = aligned as f32 / splats.len() as f32;
+        assert!(
+            ratio >= 0.95,
+            "Expected >=95% outward-oriented denoised normals, got {:.1}% ({aligned}/{})",
+            ratio * 100.0,
+            splats.len()
+        );
+    }
+
+    #[test]
+    fn dirty_mesh_fix_winding_recompute_normals_and_ignore_normal_map() {
+        let mut prim = build_closed_unit_cube_primitive();
+        // Corrupt half the triangles' winding and invert vertex normals!
+        let tri_count = prim.indices.len() / 3;
+        for t in (0..tri_count).step_by(2) {
+            prim.indices.swap(t * 3 + 1, t * 3 + 2);
+        }
+        for n in &mut prim.normals {
+            *n = -*n;
+        }
+        // Attach an adversarial normal map that tilts strongly along +X
+        let ntex = crate::codecs::mesh_to_splats::TextureBinding {
+            image: std::sync::Arc::new(crate::codecs::mesh_to_splats::TextureImage {
+                width: 2,
+                height: 2,
+                rgba: vec![255, 128, 128, 255].repeat(4),
+            }),
+            wrap_s: crate::codecs::mesh_to_splats::TextureWrap::Repeat,
+            wrap_t: crate::codecs::mesh_to_splats::TextureWrap::Repeat,
+            transform: Default::default(),
+        };
+        prim.normal_texture = Some(ntex);
+        prim.normal_scale = 1.0;
+
+        let mut opts = AssetImportOptions::default();
+        opts.res = Some(0.12);
+        opts.max_splats = 2000;
+        opts.stylize_pixel = false;
+        opts.bake_double_sided = false;
+        opts.fix_winding = true;
+        opts.recompute_normals = true;
+        opts.ignore_normal_map = true;
+
+        let wb = crate::codecs::mesh_to_splats::bake_mesh_primitives_with_materials(
+            "DirtyCube",
+            &[prim],
+            &opts,
+            None,
+        )
+        .unwrap();
+        assert!(
+            wb.import_warnings.iter().any(|w| w.contains("fix-winding")),
+            "Expected fix-winding diagnostic warning, got {:?}",
+            wb.import_warnings
+        );
+        // Every splat on the cube must point outward (`pos.dot(normal) > 0.2`)!
+        let outward = wb
+            .splats
+            .iter()
+            .filter(|s| {
+                let (n, _) = unpack_normal_anim(s.anim_extra[3]);
+                s.position().dot(n.normalize_or_zero()) > 0.2
+            })
+            .count();
+        assert_eq!(
+            outward,
+            wb.splats.len(),
+            "Expected 100% outward splats after fix_winding + recompute_normals + ignore_normal_map"
+        );
+    }
+
+    #[test]
+    fn export_lossiness_warnings_glb_to_spz_vs_spxg2() {
+        let mut wb = WorldBuffer::from_splats("Mech", Vec::new());
+        wb.materials.push(engine_splat::types::MaterialGpu::default());
+        let spz_w = export_lossiness_warnings(Some(AssetFormat::Glb), &wb, AssetFormat::Spz);
+        assert!(
+            !spz_w.is_empty() && spz_w[0].contains("spxg2") && spz_w[0].contains("PBR material"),
+            "Expected friendly GLB->SPZ lossiness warning, got {:?}",
+            spz_w
+        );
+        let spxg2_w = export_lossiness_warnings(Some(AssetFormat::Glb), &wb, AssetFormat::SpxgV2);
+        assert!(spxg2_w.is_empty(), "SPXG v2 must emit no lossiness warning");
     }
 }

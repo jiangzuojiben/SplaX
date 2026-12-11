@@ -112,6 +112,13 @@ mod tests {
         assert!(pak_ctx.vfs.write_user_bytes("user://../evil.txt", b"x").is_err());
         assert!(pak_ctx.vfs.delete_user("user://saves/slot1.json").unwrap());
 
+        // 4. Upward project root discovery from a nested file path (including non-existent child)
+        let detected = find_ancestor_project_root(&proj.join("scenes/main.ron")).unwrap();
+        assert_eq!(
+            std::fs::canonicalize(&detected).unwrap(),
+            std::fs::canonicalize(&proj).unwrap()
+        );
+
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

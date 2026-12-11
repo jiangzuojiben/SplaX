@@ -664,11 +664,27 @@ pub fn tangent_basis(n: Vec3) -> (Vec3, Vec3) {
 
 /// Decompose a 3×3 symmetric positive-semidefinite covariance matrix (`[c00, c01, c02, c11, c12, c22]`)
 /// into a right-handed unit quaternion `Quat` and positive principal axis semi-scales `Vec3`
-/// such that `covariance_from_quat_scale(q, scale) ≈ cov`.
+/// such that `covariance_from_quat_scale(q, scale) ≈ cov` and `scale.x >= scale.y >= scale.z`
+/// (local +Z is guaranteed to be the shortest axis).
 ///
 /// Uses fixed-iteration cyclic Jacobi eigendecomposition (deterministic, NaN/Inf-guarded,
 /// right-handed determinant enforced).
 pub fn decompose_covariance_jacobi(cov: [f32; 6]) -> (Quat, Vec3) {
+    decompose_covariance_jacobi_oriented(cov, None)
+}
+
+/// Oriented variant of [`decompose_covariance_jacobi`].
+///
+/// Always orders principal axes so `scale.x >= scale.y >= scale.z` (local +Z is the shortest
+/// axis). When `ref_normal` is provided and non-degenerate, guarantees that the constructed
+/// right-handed orthonormal frame satisfies `Mat3::from_quat(q).z_axis.dot(ref_normal) >= 0.0`
+/// (exact `+ref_normal` for disc splats whose covariance shortest axis aligns with `ref_normal`),
+/// while preserving `det(R) = +1` and the reconstructed covariance matrix `R * diag(s^2) * R^T`
+/// identically.
+pub fn decompose_covariance_jacobi_oriented(
+    cov: [f32; 6],
+    ref_normal: Option<Vec3>,
+) -> (Quat, Vec3) {
     let clean = |v: f32, fallback: f32| if v.is_finite() { v } else { fallback };
     let mut a = [
         [clean(cov[0], 1e-4), clean(cov[1], 0.0), clean(cov[2], 0.0)],
@@ -733,37 +749,98 @@ pub fn decompose_covariance_jacobi(cov: [f32; 6]) -> (Quat, Vec3) {
         }
     }
 
-    // Extract eigenvalues & orthonormal columns, enforcing right-handed det == +1
-    let mut cols = [
+    // Extract eigenvalues & orthonormal columns, sorting descending so local Z is ALWAYS shortest.
+    let raw_cols = [
         Vec3::new(v[0][0] as f32, v[1][0] as f32, v[2][0] as f32).normalize_or_zero(),
         Vec3::new(v[0][1] as f32, v[1][1] as f32, v[2][1] as f32).normalize_or_zero(),
         Vec3::new(v[0][2] as f32, v[1][2] as f32, v[2][2] as f32).normalize_or_zero(),
     ];
-    let lambdas = [
+    let raw_lambdas = [
         (ad[0][0] as f32).clamp(1e-8, 1e4),
         (ad[1][1] as f32).clamp(1e-8, 1e4),
         (ad[2][2] as f32).clamp(1e-8, 1e4),
     ];
 
-    // Fallback if degenerate
+    let mut order = [0usize, 1, 2];
+    order.sort_by(|&i, &j| raw_lambdas[j].total_cmp(&raw_lambdas[i]));
+    let lambdas = [
+        raw_lambdas[order[0]],
+        raw_lambdas[order[1]],
+        raw_lambdas[order[2]],
+    ];
+    let mut cols = [raw_cols[order[0]], raw_cols[order[1]], raw_cols[order[2]]];
+    let scale = Vec3::new(
+        lambdas[0].sqrt().clamp(1e-4, 100.0),
+        lambdas[1].sqrt().clamp(1e-4, 100.0),
+        lambdas[2].sqrt().clamp(1e-4, 100.0),
+    );
+
+    let ref_n = ref_normal
+        .filter(|n| n.is_finite())
+        .map(|n| n.normalize_or_zero())
+        .filter(|n| n.length_squared() > 1e-4);
+
+    // Fallback if eigenvectors are degenerate
     if cols[0].length_squared() < 0.5 || cols[1].length_squared() < 0.5 {
-        return (
-            Quat::IDENTITY,
-            Vec3::new(lambdas[0].sqrt(), lambdas[1].sqrt(), lambdas[2].sqrt()),
-        );
+        if let Some(rn) = ref_n {
+            let (t0, t1) = tangent_basis(rn);
+            let rot = Mat3::from_cols(t0, t1, rn);
+            let mut q = Quat::from_mat3(&rot).normalize();
+            if !q.is_finite() {
+                q = Quat::IDENTITY;
+            } else if q.w < 0.0 {
+                q = -q;
+            }
+            return (q, scale);
+        }
+        return (Quat::IDENTITY, scale);
     }
-    // Re-orthogonalize & enforce right-handed basis (det = +1)
-    let c0 = cols[0].normalize();
-    let c1 = (cols[1] - c0 * cols[1].dot(c0)).normalize_or_zero();
-    let c1 = if c1.length_squared() > 0.5 {
-        c1
+
+    // Re-orthogonalize & enforce right-handed basis (det = +1) with optional signed normal alignment.
+    let (c0, mut c1, mut c2) = if let Some(rn) = ref_n {
+        if lambdas[2] > 0.85 * lambdas[0] {
+            // Nearly isotropic 3D sphere: align +Z directly with ref_n while preserving covariance.
+            let (t0, t1) = tangent_basis(rn);
+            (t0, t1, rn)
+        } else if lambdas[2] > 0.85 * lambdas[1] {
+            // Prolate / rod-like degeneracy (s_y ≈ s_z): keep major axis c0, project ref_n into
+            // the orthogonal plane spanned by (c1, c2) so +Z matches ref_n without altering Σ.
+            let e0 = cols[0].normalize();
+            let proj = (rn - e0 * rn.dot(e0)).normalize_or_zero();
+            if proj.length_squared() > 0.25 {
+                let e2 = proj;
+                let e1 = e2.cross(e0).normalize_or_zero();
+                if e1.length_squared() > 0.5 {
+                    (e0, e1, e2)
+                } else {
+                    let e1 = tangent_basis(e0).0;
+                    (e0, e1, e0.cross(e1).normalize())
+                }
+            } else {
+                let e1 = (cols[1] - e0 * cols[1].dot(e0)).normalize_or_zero();
+                let e1 = if e1.length_squared() > 0.5 { e1 } else { tangent_basis(e0).0 };
+                (e0, e1, e0.cross(e1).normalize())
+            }
+        } else {
+            let e0 = cols[0].normalize();
+            let e1 = (cols[1] - e0 * cols[1].dot(e0)).normalize_or_zero();
+            let e1 = if e1.length_squared() > 0.5 { e1 } else { tangent_basis(e0).0 };
+            (e0, e1, e0.cross(e1).normalize())
+        }
     } else {
-        tangent_basis(c0).0
+        let e0 = cols[0].normalize();
+        let e1 = (cols[1] - e0 * cols[1].dot(e0)).normalize_or_zero();
+        let e1 = if e1.length_squared() > 0.5 { e1 } else { tangent_basis(e0).0 };
+        (e0, e1, e0.cross(e1).normalize())
     };
-    let mut c2 = c0.cross(c1).normalize_or_zero();
-    if c2.dot(cols[2]) < 0.0 {
-        // Flip sign of column 2 keeps `c2 * c2^T` identical in covariance while preserving det = +1!
-        c2 = c0.cross(c1).normalize();
+
+    if let Some(rn) = ref_n {
+        if c2.dot(rn) < 0.0 {
+            // Negating BOTH c1 and c2 preserves det([c0, c1, c2]) = +1 and leaves Σ = R S^2 R^T
+            // mathematically identical while flipping R * (0, 0, 1) to +rn.
+            c1 = -c1;
+            c2 = -c2;
+        }
     }
     cols[0] = c0;
     cols[1] = c1;
@@ -776,11 +853,6 @@ pub fn decompose_covariance_jacobi(cov: [f32; 6]) -> (Quat, Vec3) {
     } else if q.w < 0.0 {
         q = -q;
     }
-    let scale = Vec3::new(
-        lambdas[0].sqrt().clamp(1e-4, 100.0),
-        lambdas[1].sqrt().clamp(1e-4, 100.0),
-        lambdas[2].sqrt().clamp(1e-4, 100.0),
-    );
     (q, scale)
 }
 
@@ -1196,5 +1268,62 @@ mod tests {
         assert_eq!(mat.packed_ext[3] & 0xFFFF, 2800);
         assert_eq!((mat.packed_ext[3] >> 24) & 0x3, 2);
         assert_ne!((mat.packed_ext[3] >> 26) & 1, 0);
+    }
+
+    #[test]
+    fn decompose_covariance_oriented_all_octants_and_degenerate() {
+        let normals = [
+            Vec3::X,
+            -Vec3::X,
+            Vec3::Y,
+            -Vec3::Y,
+            Vec3::Z,
+            -Vec3::Z,
+            Vec3::new(1.0, 1.0, 1.0).normalize(),
+            Vec3::new(-1.0, 1.0, 1.0).normalize(),
+            Vec3::new(1.0, -1.0, 1.0).normalize(),
+            Vec3::new(-1.0, -1.0, 1.0).normalize(),
+            Vec3::new(1.0, 1.0, -1.0).normalize(),
+            Vec3::new(-1.0, 1.0, -1.0).normalize(),
+            Vec3::new(1.0, -1.0, -1.0).normalize(),
+            Vec3::new(-1.0, -1.0, -1.0).normalize(),
+        ];
+
+        for &n_out in &normals {
+            let (t1, t2) = tangent_basis(n_out);
+            // 1. Anisotropic flat disc (s_x > s_y > s_z)
+            let cov_disc = covariance_from_basis(t1, t2, n_out, 0.08, 0.05, 0.012);
+            let (q, sc) = decompose_covariance_jacobi_oriented(cov_disc, Some(n_out));
+            assert!(sc.x >= sc.y && sc.y >= sc.z, "scales must be sorted x>=y>=z: {sc:?}");
+            let m = Mat3::from_quat(q);
+            assert!((m.determinant() - 1.0).abs() < 1e-4, "must be right-handed SO(3)");
+            assert!(
+                m.z_axis.dot(n_out) > 0.999,
+                "local +Z ({:?}) must match +n_out ({:?})",
+                m.z_axis,
+                n_out
+            );
+            let rebuilt = covariance_from_quat_scale(q, sc);
+            for k in 0..6 {
+                assert!(
+                    (rebuilt[k] - cov_disc[k]).abs() < 1e-5,
+                    "covariance mismatch at {k}: {} vs {}",
+                    rebuilt[k],
+                    cov_disc[k]
+                );
+            }
+
+            // 2. Prolate/rod degeneracy (s_y == s_z < s_x)
+            let cov_rod = covariance_from_basis(t1, t2, n_out, 0.08, 0.02, 0.02);
+            let (qr, scr) = decompose_covariance_jacobi_oriented(cov_rod, Some(n_out));
+            assert!(scr.x >= scr.y && scr.y >= scr.z);
+            assert!(Mat3::from_quat(qr).z_axis.dot(n_out) > 0.999);
+
+            // 3. Isotropic sphere (s_x == s_y == s_z)
+            let cov_iso = covariance_from_basis(t1, t2, n_out, 0.04, 0.04, 0.04);
+            let (qi, sci) = decompose_covariance_jacobi_oriented(cov_iso, Some(n_out));
+            assert!(sci.x >= sci.y && sci.y >= sci.z);
+            assert!(Mat3::from_quat(qi).z_axis.dot(n_out) > 0.999);
+        }
     }
 }

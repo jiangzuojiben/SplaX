@@ -9,14 +9,18 @@
 
 use crate::layout_solver::compute_entity_world_aabb;
 use engine_assets::asset_server::AssetServer;
+use engine_curve::SplineSweepComp;
+use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, CsgGroupComp, DirectionalLightComp, EntityId, Name, Parent,
-    PointLightComp, RectLightComp, SkyLightComp, SpotLightComp, Tags, Transform,
+    PointLightComp, RectLightComp, SkyLightComp, SplatAssetRefComp, SpotLightComp,
+    Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
 use engine_splat::proc_generators::{
     ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp, VegetationKind,
 };
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_terrain::TerrainComp;
 use glam::Vec3;
 use schemars::JsonSchema;
@@ -131,6 +135,8 @@ pub struct EntityStateNode {
     pub size: Option<[f32; 3]>,
     pub splat_count: usize,
     pub sockets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_error: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -283,6 +289,21 @@ pub fn build_scene_state_graph(world: &GameWorld, assets: &mut AssetServer) -> S
                 (None, None, None, 0)
             };
 
+        let asset_error = if active && splat_count == 0 {
+            world.ecs.get::<&SplatAssetRefComp>(e).ok().and_then(|aref| {
+                if let Some(ref uri) = aref.source_uri {
+                    assets
+                        .last_load_error(uri)
+                        .map(|s| s.to_string())
+                        .or_else(|| Some(format!("SplatAssetRefComp '{uri}' produced 0 splats")))
+                } else {
+                    Some("SplatAssetRefComp has no source_uri and no loaded AssetId".to_string())
+                }
+            })
+        } else {
+            None
+        };
+
         nodes.push(EntityStateNode {
             id: id.0,
             name,
@@ -298,6 +319,7 @@ pub fn build_scene_state_graph(world: &GameWorld, assets: &mut AssetServer) -> S
             size,
             splat_count,
             sockets,
+            asset_error,
         });
     }
 
@@ -417,21 +439,65 @@ pub fn verify_scene(
                 total_splats += cnt;
                 aabbs.insert(id, (lo, hi, cnt));
             } else if enabled.contains(&VerifyCheckKind::Geometry) {
-                let is_geom_comp = world.ecs.get::<&engine_splat::ProceduralSdfComp>(e).is_ok()
-                    || world.ecs.get::<&ArchBuildComp>(e).is_ok()
-                    || world.ecs.get::<&VegetationComp>(e).is_ok()
-                    || world.ecs.get::<&GeoFormComp>(e).is_ok()
-                    || world.ecs.get::<&CableAndClothComp>(e).is_ok();
-                if is_geom_comp {
+                if let Ok(aref) = world.ecs.get::<&SplatAssetRefComp>(e) {
+                    let (diagnosis, suggested_fix) = if let Some(ref uri) = aref.source_uri {
+                        if let Some(err) = assets.last_load_error(uri) {
+                            (
+                                format!(
+                                    "Active SplatAssetRefComp entity '{name}' (#{}) failed to load '{uri}' (0 splats): {err}",
+                                    id.0
+                                ),
+                                "Verify the asset path exists under the project root and pass --project <dir> when running outside the project directory".into(),
+                            )
+                        } else {
+                            (
+                                format!(
+                                    "Active SplatAssetRefComp entity '{name}' (#{}) loaded '{uri}' with 0 splats",
+                                    id.0
+                                ),
+                                "Verify the source asset is valid and non-empty, or re-convert it with `splax asset convert`".into(),
+                            )
+                        }
+                    } else {
+                        (
+                            format!(
+                                "Active SplatAssetRefComp entity '{name}' (#{}) has no source_uri and resolved to 0 splats",
+                                id.0
+                            ),
+                            "Set a valid source_uri (e.g. res://assets/splats/model.spxg2) on SplatAssetRefComp".into(),
+                        )
+                    };
                     issues.push(VerifyIssue {
                         kind: VerifyCheckKind::Geometry,
                         severity: VerifySeverity::Error,
                         entity_ids: vec![id.0],
                         entity_names: vec![name.clone()],
                         metric: 0.0,
-                        diagnosis: format!("Active procedural/SDF entity '{name}' (#{}) produced 0 splats", id.0),
-                        suggested_fix: "Check SDF dimensions/CSG Subtract order or splat resolution".into(),
+                        diagnosis,
+                        suggested_fix,
                     });
+                } else {
+                    let is_geom_comp = world.ecs.get::<&engine_splat::ProceduralSdfComp>(e).is_ok()
+                        || world.ecs.get::<&ArchBuildComp>(e).is_ok()
+                        || world.ecs.get::<&VegetationComp>(e).is_ok()
+                        || world.ecs.get::<&GeoFormComp>(e).is_ok()
+                        || world.ecs.get::<&CableAndClothComp>(e).is_ok()
+                        || world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+                        || world.ecs.get::<&CsgGroupComp>(e).is_ok()
+                        || world.ecs.get::<&TerrainComp>(e).is_ok()
+                        || world.ecs.get::<&SplineSweepComp>(e).is_ok()
+                        || world.ecs.get::<&DestructibleVoxelComp>(e).is_ok();
+                    if is_geom_comp {
+                        issues.push(VerifyIssue {
+                            kind: VerifyCheckKind::Geometry,
+                            severity: VerifySeverity::Error,
+                            entity_ids: vec![id.0],
+                            entity_names: vec![name.clone()],
+                            metric: 0.0,
+                            diagnosis: format!("Active procedural/SDF entity '{name}' (#{}) produced 0 splats", id.0),
+                            suggested_fix: "Check SDF dimensions/CSG Subtract order or splat resolution".into(),
+                        });
+                    }
                 }
             }
         }
@@ -830,6 +896,63 @@ mod tests {
                 .any(|r| r.subject_id == cap.0 && r.target_id == body.0 && r.relation == "on_top_of"),
             "SceneStateGraph must infer on_top_of relation: {:?}",
             graph.relations
+        );
+    }
+
+    #[test]
+    fn verify_splat_asset_ref_missing_fails_with_geometry_error() {
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        let mut assets = AssetServer::new();
+        let eid = world.spawn_blueprint(
+            EntityBlueprint {
+                name: "BrokenMech".into(),
+                ..Default::default()
+            }
+            .with_comp(
+                "splat_asset",
+                &SplatAssetRefComp {
+                    source_uri: Some("res://assets/splats/does_not_exist.spz".to_string()),
+                    ..Default::default()
+                },
+            ),
+        );
+        world.rebuild_children_and_transforms();
+
+        let report = verify_scene(
+            &world,
+            &mut assets,
+            &VerificationConfig {
+                checks: VerifyCheckKind::ALL.to_vec(),
+                ..Default::default()
+            },
+        );
+        assert!(!report.passed, "Missing SplatAssetRefComp must NOT pass verify");
+        assert!(
+            report.score < 100.0 && report.error_count >= 1,
+            "Expected Geometry Error and score penalty, got: {:?}",
+            report
+        );
+        assert!(
+            report.issues.iter().any(|i| {
+                i.kind == VerifyCheckKind::Geometry
+                    && i.severity == VerifySeverity::Error
+                    && i.entity_ids.contains(&eid.0)
+                    && i.diagnosis.contains("does_not_exist.spz")
+            }),
+            "Expected Geometry Error diagnosing missing asset, got: {:?}",
+            report.issues
+        );
+
+        let sg = build_scene_state_graph(&world, &mut assets);
+        let node = sg.entities.iter().find(|n| n.id == eid.0).unwrap();
+        assert_eq!(node.splat_count, 0);
+        assert!(
+            node.asset_error
+                .as_deref()
+                .is_some_and(|e| e.contains("does_not_exist.spz")),
+            "State graph must expose asset_error for failed SplatAssetRefComp: {:?}",
+            node
         );
     }
 }

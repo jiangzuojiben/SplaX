@@ -5,9 +5,8 @@
 //! - `splax pipeline ...` (6-stage harness, human entity locks, spatial pins, Best-of-K branches, 3-tier memory)
 
 use crate::rpc_client::RpcClient;
-use crate::{CliErr, load_offline_state};
+use crate::{CliErr, load_offline_state, load_offline_state_with_project};
 use clap::{Args, Subcommand};
-use engine_assets::asset_server::AssetServer;
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_ecs::components::{EntityId, Name};
@@ -352,8 +351,7 @@ fn build_offline_gpu_bundle(
     height: u32,
 ) -> Result<(GpuContext, SplatRenderer, GpuSplatPool, Vec<engine_splat::types::SplatGpu>, engine_render::settings::RenderSettings), CliErr> {
     let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
-    let mut assets = AssetServer::new();
-    let assembled = assemble_scene_instances(&state.world, &mut assets, None);
+    let assembled = assemble_scene_instances(&state.world, &mut state.assets, None);
     let mut pool = GpuSplatPool::new(&gpu.device, assembled.local_splats.len().max(1));
     pool.upload_rest_instanced(
         &gpu.device,
@@ -395,7 +393,7 @@ fn build_offline_gpu_bundle(
     ));
     renderer.set_scene_volumes(engine_runtime::volume_sync::collect_scene_volumes(
         &state.world,
-        &mut assets,
+        &mut state.assets,
         0.0,
         eff_settings.volume.use_mip1,
     ));
@@ -521,7 +519,7 @@ pub fn run_layout_offline(
     project: Option<&Path>,
 ) -> Result<Value, CliErr> {
     let ws = workspace_root(project);
-    let mut state = load_offline_state(scene, preset)?;
+    let mut state = load_offline_state_with_project(project, scene, preset)?;
     let mut bus = CommandBus::new();
     match action {
         LayoutAction::Solve {
@@ -567,7 +565,7 @@ pub fn run_verify_offline(
     preset: Option<&str>,
     project: Option<&Path>,
 ) -> Result<Value, CliErr> {
-    let mut state = load_offline_state(scene, preset)?;
+    let mut state = load_offline_state_with_project(project, scene, preset)?;
     let cfg = parse_verify_config(args)?;
     let report = verify_scene(&state.world, &mut state.assets, &cfg);
     let rep_val = serde_json::to_value(&report).unwrap_or_default();
@@ -593,6 +591,7 @@ pub fn run_verify_offline(
 
 pub fn run_inspect_offline(
     action: &InspectAction,
+    project: Option<&Path>,
     scene: Option<&Path>,
     preset: Option<&str>,
 ) -> Result<Value, CliErr> {
@@ -608,7 +607,7 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::StateGraph => {
-            let mut state = load_offline_state(scene, preset)?;
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let sg = build_scene_state_graph(&state.world, &mut state.assets);
             Ok(serde_json::to_value(sg).unwrap_or_default())
         }
@@ -619,7 +618,7 @@ pub fn run_inspect_offline(
             tile_h,
             isolate,
         } => {
-            let mut state = load_offline_state(scene, preset)?;
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let default_res = state.world.meta.default_res;
             let eid = resolve_entity_ref_str(&state.world, entity)
                 .ok_or_else(|| CliErr::not_found(format!("Entity '{entity}' not found")))?;
@@ -686,7 +685,7 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::IdMap { out, width, height } => {
-            let mut state = load_offline_state(scene, preset)?;
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let default_res = state.world.meta.default_res;
             let eids: Vec<EntityId> = state.world.entity_ids().to_vec();
             let mut entities = Vec::new();
@@ -728,7 +727,7 @@ pub fn run_inspect_offline(
             }))
         }
         InspectAction::Health { width, height } => {
-            let mut state = load_offline_state(scene, preset)?;
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
             let (gpu, mut renderer, pool, splats, mut eff_settings) =
                 build_offline_gpu_bundle(&mut state, *width, *height)?;
             renderer.ensure_virtual_size(

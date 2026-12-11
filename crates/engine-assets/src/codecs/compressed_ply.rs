@@ -339,6 +339,7 @@ pub fn decode_compressed_ply(
     };
 
     let mut splats = Vec::with_capacity(vertex_count);
+    let mut decoded_scales = Vec::with_capacity(vertex_count);
     for i in 0..vertex_count {
         let ci = i / CHUNK_SIZE;
         let cb = ci * chunk_stride;
@@ -403,6 +404,7 @@ pub fn decode_compressed_ply(
             (col.z.clamp(0.0, 1.0) * 255.0).round() as u8,
         ];
 
+        decoded_scales.push(scale);
         splats.push(splat_from_gaussian(
             pos,
             scale,
@@ -413,6 +415,8 @@ pub fn decode_compressed_ply(
             (i & 0xFF) as u8,
         ));
     }
+
+    crate::codecs::normal_orient::orient_and_denoise_inferred_normals(&mut splats, &decoded_scales);
 
     Ok(WorldBuffer::from_splats(name, splats))
 }

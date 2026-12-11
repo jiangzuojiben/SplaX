@@ -326,6 +326,7 @@ fn decode_gltf_document(
     }
 
     let mut skin_weights: Vec<([u16; 4], [f32; 4])> = Vec::new();
+    let mut bake_warnings: Vec<String> = Vec::new();
     if !mesh_primitives.is_empty() {
         let sampled = bake_mesh_primitives_with_materials(
             &name_str,
@@ -333,6 +334,7 @@ fn decode_gltf_document(
             opts,
             Some(&mut mat_table),
         )?;
+        bake_warnings.extend(sampled.import_warnings);
         if !sampled.skin_weights.is_empty() {
             if !direct_splats.is_empty() {
                 skin_weights.resize(direct_splats.len(), ([0, 0, 0, 0], [1.0, 0.0, 0.0, 0.0]));
@@ -362,6 +364,7 @@ fn decode_gltf_document(
     if mat_table.has_explicit_materials {
         wb.materials = mat_table.materials;
     }
+    wb.import_warnings.extend(bake_warnings);
     if mat_table.merged_overflow_count > 0 {
         wb.import_warnings.push(format!(
             "glTF material table reached 2047-slot GPU limit; merged {} extra material variants to nearest PBR match",
@@ -1270,6 +1273,7 @@ fn decode_gltf_gaussian_primitive(
     let sh_k = sh_coef_vecs.len();
     let mut sh_f32 = Vec::with_capacity(if sh_degree > 0 { n * sh_k * 3 } else { 0 });
     let mut out = Vec::with_capacity(n);
+    let mut decoded_scales = Vec::with_capacity(n);
     for i in 0..n {
         let pos = Vec3::from(positions[i]);
         let quat = rotations
@@ -1329,7 +1333,12 @@ fn decode_gltf_gaussian_primitive(
             FootprintShape::SoftGaussian,
             (i & 0xFF) as u8,
         );
-        out.push(s.transformed(world_m));
+        decoded_scales.push(scale);
+        out.push(s);
+    }
+    crate::codecs::normal_orient::orient_and_denoise_inferred_normals(&mut out, &decoded_scales);
+    for s in &mut out {
+        *s = s.transformed(world_m);
     }
     Ok((out, sh_degree, sh_f32))
 }
@@ -1441,7 +1450,9 @@ fn decode_gltf_triangle_primitive(
     }
 
     let a_mat = glam::Mat3::from_mat4(world_m);
-    let n_mat = if a_mat.determinant().abs() > 1e-6 {
+    let det_a = a_mat.determinant();
+    let mirrored_transform = det_a < -1e-6;
+    let n_mat = if det_a.abs() > 1e-6 {
         a_mat.inverse().transpose()
     } else {
         a_mat
@@ -1468,7 +1479,8 @@ fn decode_gltf_triangle_primitive(
             ts.iter()
                 .map(|t| {
                     let v = (a_mat * Vec3::new(t[0], t[1], t[2])).normalize_or_zero();
-                    let sign = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                    let raw_sign = if t[3] < 0.0 { -1.0 } else { 1.0 };
+                    let sign = if mirrored_transform { -raw_sign } else { raw_sign };
                     [v.x, v.y, v.z, sign]
                 })
                 .collect()
@@ -1528,7 +1540,7 @@ fn decode_gltf_triangle_primitive(
     };
 
     // Expand TRIANGLE_STRIP (5), TRIANGLE_FAN (6), and LINES (1/2/3) into standard TRIANGLES!
-    let indices: Vec<u32> = match mode {
+    let mut indices: Vec<u32> = match mode {
         4 => raw_indices,
         5 => {
             // TRIANGLE_STRIP with alternating winding
@@ -1656,6 +1668,14 @@ fn decode_gltf_triangle_primitive(
     };
     if indices.len() < 3 {
         return Ok(None);
+    }
+
+    // Negative-determinant (mirrored) node transforms invert triangle winding in world space.
+    // Swap (i1, i2) on non-line triangle primitives so geometric face normals match outward normals.
+    if mirrored_transform && !matches!(mode, 1 | 2 | 3) {
+        for tri in indices.chunks_exact_mut(3) {
+            tri.swap(1, 2);
+        }
     }
 
     let mut base_color = [1.0f32; 4];

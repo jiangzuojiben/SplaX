@@ -10,7 +10,7 @@ use crate::agent_cmds::{
     run_verify_offline,
 };
 use crate::rpc_client::RpcClient;
-use crate::{CliErr, load_offline_state};
+use crate::{CliErr, load_offline_state_with_project};
 use engine_command::bus::CommandBus;
 use engine_command::command::{CommandSource, EngineCommand};
 use engine_ecs::components::EntityId;
@@ -74,7 +74,11 @@ impl McpServerContext {
 
     fn ensure_offline_state(&mut self) -> Result<&mut engine_command::bus::EngineState, CliErr> {
         if self.offline_state.is_none() {
-            let st = load_offline_state(self.scene.as_deref(), self.preset.as_deref())?;
+            let st = load_offline_state_with_project(
+                self.project.as_deref(),
+                self.scene.as_deref(),
+                self.preset.as_deref(),
+            )?;
             self.offline_state = Some(st);
         }
         Ok(self.offline_state.as_mut().unwrap())
@@ -428,7 +432,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             if let Some(ref rpc) = live {
                 run_inspect_live(rpc, &act)
             } else {
-                run_inspect_offline(&act, ctx.scene.as_deref(), ctx.preset.as_deref())
+                run_inspect_offline(&act, ctx.project.as_deref(), ctx.scene.as_deref(), ctx.preset.as_deref())
             }
         }
         "splax_inspect_id_map" => {
@@ -445,7 +449,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             if let Some(ref rpc) = live {
                 run_inspect_live(rpc, &act)
             } else {
-                run_inspect_offline(&act, ctx.scene.as_deref(), ctx.preset.as_deref())
+                run_inspect_offline(&act, ctx.project.as_deref(), ctx.scene.as_deref(), ctx.preset.as_deref())
             }
         }
         "splax_inspect_compare" => {
@@ -454,7 +458,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                 after: PathBuf::from(args.get("after").and_then(|v| v.as_str()).ok_or_else(|| CliErr::validation("Missing 'after'"))?),
                 out: PathBuf::from(args.get("out").and_then(|v| v.as_str()).ok_or_else(|| CliErr::validation("Missing 'out'"))?),
             };
-            run_inspect_offline(&act, None, None)
+            run_inspect_offline(&act, None, None, None)
         }
         "splax_render_health" => {
             let act = InspectAction::Health {
@@ -464,7 +468,7 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             if let Some(ref rpc) = live {
                 run_inspect_live(rpc, &act)
             } else {
-                run_inspect_offline(&act, ctx.scene.as_deref(), ctx.preset.as_deref())
+                run_inspect_offline(&act, ctx.project.as_deref(), ctx.scene.as_deref(), ctx.preset.as_deref())
             }
         }
         "splax_spawn_entity" => {

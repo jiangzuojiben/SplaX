@@ -228,7 +228,7 @@ impl TextureImage {
 }
 
 /// Generic indexed triangle mesh primitive in SplaX Y-up space ready for surface splat baking.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct MeshPrimitive {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
@@ -278,6 +278,46 @@ pub struct MeshPrimitive {
     pub material_slot: u16,
     /// Optional secondary material slot used for bright texels when `emissive_texture` is present.
     pub emissive_material_slot: Option<u16>,
+}
+
+impl Default for MeshPrimitive {
+    fn default() -> Self {
+        Self {
+            positions: Vec::new(),
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            uvs: Vec::new(),
+            uvs1: Vec::new(),
+            colors: Vec::new(),
+            joints: Vec::new(),
+            weights: Vec::new(),
+            indices: Vec::new(),
+            base_color: [0.0; 4],
+            texture: None,
+            normal_texture: None,
+            normal_scale: 1.0,
+            emissive_texture: None,
+            emissive_factor: [0.0; 3],
+            metallic_roughness_texture: None,
+            metallic_factor: 0.0,
+            roughness_factor: 0.0,
+            specular_glossiness_texture: None,
+            specular_factor: [0.0; 3],
+            glossiness_factor: 0.0,
+            clearcoat_texture: None,
+            clearcoat_factor: 0.0,
+            transmission_texture: None,
+            transmission_factor: 0.0,
+            occlusion_texture: None,
+            occlusion_strength: 0.0,
+            alpha_mode: AlphaMode::default(),
+            alpha_cutoff: 0.0,
+            double_sided: false,
+            gltf_material_idx: None,
+            material_slot: 0,
+            emissive_material_slot: None,
+        }
+    }
 }
 
 /// Merge 3 vertices' 4-bone skinning influences with barycentric weights into the top-4 normalized pair.
@@ -465,6 +505,291 @@ fn detect_primitive_crease_triangles(prim: &MeshPrimitive, inv_step: f32) -> Vec
     flags
 }
 
+/// Optional dirty-mesh preprocessing pass (`--fix-winding` and/or `--recompute-normals`)
+/// run before crease detection and triangle sampling.
+fn preprocess_mesh_primitive(
+    prim: &mut MeshPrimitive,
+    inv_pos_step: f32,
+    fix_winding: bool,
+    recompute_normals: bool,
+) -> (usize, usize, usize) {
+    use std::collections::VecDeque;
+
+    let tri_count = prim.indices.len() / 3;
+    if tri_count == 0 || prim.positions.is_empty() {
+        return (0, 0, 0);
+    }
+
+    let mut components = 0usize;
+    let mut flipped_tris = 0usize;
+    let mut fixed_v_normals = 0usize;
+
+    if fix_winding {
+        // 1. Weld vertex indices by quantized 3D position so UV/crease-split seams share edges.
+        let mut weld_map: HashMap<(i32, i32, i32), u32> = HashMap::with_capacity(prim.positions.len());
+        let mut weld_id: Vec<u32> = Vec::with_capacity(prim.positions.len());
+        let mut next_wid = 0u32;
+        for &p in &prim.positions {
+            let key = if p.is_finite() {
+                (
+                    (p.x * inv_pos_step).round().clamp(-1e8, 1e8) as i32,
+                    (p.y * inv_pos_step).round().clamp(-1e8, 1e8) as i32,
+                    (p.z * inv_pos_step).round().clamp(-1e8, 1e8) as i32,
+                )
+            } else {
+                (0, 0, 0)
+            };
+            let wid = *weld_map.entry(key).or_insert_with(|| {
+                let id = next_wid;
+                next_wid += 1;
+                id
+            });
+            weld_id.push(wid);
+        }
+
+        // 2. Build undirected edge -> incident `(tri_idx, forward_dir)` adjacency.
+        let mut edge_tris: HashMap<(u32, u32), Vec<(usize, bool)>> =
+            HashMap::with_capacity(tri_count * 2);
+        let mut tri_edges: Vec<[(u32, u32, bool); 3]> = Vec::with_capacity(tri_count);
+        for t in 0..tri_count {
+            let i0 = prim.indices[t * 3] as usize;
+            let i1 = prim.indices[t * 3 + 1] as usize;
+            let i2 = prim.indices[t * 3 + 2] as usize;
+            if i0 >= weld_id.len() || i1 >= weld_id.len() || i2 >= weld_id.len() {
+                tri_edges.push([(0, 0, true); 3]);
+                continue;
+            }
+            let w = [weld_id[i0], weld_id[i1], weld_id[i2]];
+            let pairs = [(w[0], w[1]), (w[1], w[2]), (w[2], w[0])];
+            let mut rec = [(0u32, 0u32, true); 3];
+            for (k, (a, b)) in pairs.into_iter().enumerate() {
+                if a == b {
+                    continue;
+                }
+                let (key, fwd) = if a < b { ((a, b), true) } else { ((b, a), false) };
+                rec[k] = (key.0, key.1, fwd);
+                edge_tris.entry(key).or_default().push((t, fwd));
+            }
+            tri_edges.push(rec);
+        }
+
+        // 3. Connected-component BFS winding unification across manifold edges.
+        let has_orig_nrm = prim.normals.len() == prim.positions.len();
+        let mut visited = vec![false; tri_count];
+        let mut tri_flipped = vec![false; tri_count];
+        let mut queue = VecDeque::new();
+        let mut comp_tris: Vec<usize> = Vec::new();
+
+        for start in 0..tri_count {
+            if visited[start] {
+                continue;
+            }
+            let i0 = prim.indices[start * 3] as usize;
+            let i1 = prim.indices[start * 3 + 1] as usize;
+            let i2 = prim.indices[start * 3 + 2] as usize;
+            if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+                visited[start] = true;
+                continue;
+            }
+
+            components += 1;
+            visited[start] = true;
+            queue.clear();
+            comp_tris.clear();
+            queue.push_back(start);
+            comp_tris.push(start);
+
+            let mut boundary_edges = 0usize;
+            let mut total_edge_refs = 0usize;
+
+            while let Some(u) = queue.pop_front() {
+                let u_flip = tri_flipped[u];
+                for &(ea, eb, fwd_u_orig) in &tri_edges[u] {
+                    if ea == eb {
+                        continue;
+                    }
+                    total_edge_refs += 1;
+                    let Some(inc) = edge_tris.get(&(ea, eb)) else {
+                        continue;
+                    };
+                    if inc.len() == 1 {
+                        boundary_edges += 1;
+                        continue;
+                    }
+                    if inc.len() != 2 {
+                        continue;
+                    }
+                    let eff_u = fwd_u_orig ^ u_flip;
+                    for &(v, fwd_v_orig) in inc {
+                        if v == u || visited[v] {
+                            continue;
+                        }
+                        visited[v] = true;
+                        // Two consistently wound adjacent triangles traverse their shared edge
+                        // in OPPOSITE directions (`eff_v == !eff_u`).
+                        tri_flipped[v] = fwd_v_orig == eff_u;
+                        queue.push_back(v);
+                        comp_tris.push(v);
+                    }
+                }
+            }
+
+            // 4. Determine global outward sign for this connected component.
+            let is_mostly_closed = total_edge_refs > 0 && boundary_edges * 100 < total_edge_refs * 15;
+            let mut signed_vol = 0.0f64;
+            let mut comp_center = Vec3::ZERO;
+            let mut valid_tris = 0usize;
+            for &t in &comp_tris {
+                let (a, mut b, mut c) = (
+                    prim.indices[t * 3] as usize,
+                    prim.indices[t * 3 + 1] as usize,
+                    prim.indices[t * 3 + 2] as usize,
+                );
+                if tri_flipped[t] {
+                    std::mem::swap(&mut b, &mut c);
+                }
+                let (p0, p1, p2) = (prim.positions[a], prim.positions[b], prim.positions[c]);
+                if p0.is_finite() && p1.is_finite() && p2.is_finite() {
+                    signed_vol += (p0.dot(p1.cross(p2))) as f64;
+                    comp_center += (p0 + p1 + p2) * (1.0 / 3.0);
+                    valid_tris += 1;
+                }
+            }
+
+            let invert_component = if is_mostly_closed && signed_vol.abs() > 1e-9 {
+                signed_vol < 0.0
+            } else if valid_tris > 0 {
+                comp_center /= valid_tris as f32;
+                let mut normal_vote = 0.0f64;
+                let mut radial_vote = 0.0f64;
+                let mut has_normal_vote = false;
+                for &t in &comp_tris {
+                    let (a, mut b, mut c) = (
+                        prim.indices[t * 3] as usize,
+                        prim.indices[t * 3 + 1] as usize,
+                        prim.indices[t * 3 + 2] as usize,
+                    );
+                    if tri_flipped[t] {
+                        std::mem::swap(&mut b, &mut c);
+                    }
+                    let (p0, p1, p2) = (prim.positions[a], prim.positions[b], prim.positions[c]);
+                    let cross = (p1 - p0).cross(p2 - p0);
+                    let area = cross.length();
+                    if !area.is_finite() || area <= 1e-8 {
+                        continue;
+                    }
+                    let fnrm = cross / area;
+                    let tri_c = (p0 + p1 + p2) * (1.0 / 3.0);
+                    radial_vote += (fnrm.dot(tri_c - comp_center) * area) as f64;
+                    if !recompute_normals && has_orig_nrm {
+                        let vn = (prim.normals[a] + prim.normals[b] + prim.normals[c]).normalize_or_zero();
+                        if vn.length_squared() > 0.25 {
+                            normal_vote += (fnrm.dot(vn) * area) as f64;
+                            has_normal_vote = true;
+                        }
+                    }
+                }
+                if has_normal_vote && normal_vote.abs() > 1e-6 {
+                    normal_vote < 0.0
+                } else {
+                    radial_vote < 0.0
+                }
+            } else {
+                false
+            };
+
+            if invert_component {
+                for &t in &comp_tris {
+                    tri_flipped[t] = !tri_flipped[t];
+                }
+            }
+        }
+
+        // Apply flips to index buffer.
+        for (t, &flip) in tri_flipped.iter().enumerate() {
+            if flip {
+                prim.indices.swap(t * 3 + 1, t * 3 + 2);
+                flipped_tris += 1;
+            }
+        }
+
+        // If keeping existing vertex normals (`!recompute_normals`), ensure none oppose the unified face normals.
+        if !recompute_normals && prim.normals.len() == prim.positions.len() {
+            let mut acc_face = vec![Vec3::ZERO; prim.positions.len()];
+            for t in 0..tri_count {
+                let i0 = prim.indices[t * 3] as usize;
+                let i1 = prim.indices[t * 3 + 1] as usize;
+                let i2 = prim.indices[t * 3 + 2] as usize;
+                if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+                    continue;
+                }
+                let cross = (prim.positions[i1] - prim.positions[i0])
+                    .cross(prim.positions[i2] - prim.positions[i0]);
+                if cross.is_finite() {
+                    acc_face[i0] += cross;
+                    acc_face[i1] += cross;
+                    acc_face[i2] += cross;
+                }
+            }
+            for (v, fn_acc) in acc_face.into_iter().enumerate() {
+                if fn_acc.length_squared() <= 1e-12 {
+                    continue;
+                }
+                let fn_dir = fn_acc.normalize();
+                let vn = prim.normals[v];
+                if !vn.is_finite() || vn.length_squared() <= 1e-6 {
+                    prim.normals[v] = fn_dir;
+                    fixed_v_normals += 1;
+                } else if vn.dot(fn_dir) < -0.1 {
+                    prim.normals[v] = -vn.normalize();
+                    fixed_v_normals += 1;
+                }
+            }
+        }
+    }
+
+    if recompute_normals {
+        // Area- and corner-angle-weighted smooth vertex normals from (unified) triangle geometry.
+        let mut acc = vec![Vec3::ZERO; prim.positions.len()];
+        for t in 0..tri_count {
+            let i0 = prim.indices[t * 3] as usize;
+            let i1 = prim.indices[t * 3 + 1] as usize;
+            let i2 = prim.indices[t * 3 + 2] as usize;
+            if i0 >= prim.positions.len() || i1 >= prim.positions.len() || i2 >= prim.positions.len() {
+                continue;
+            }
+            let (p0, p1, p2) = (prim.positions[i0], prim.positions[i1], prim.positions[i2]);
+            if !p0.is_finite() || !p1.is_finite() || !p2.is_finite() {
+                continue;
+            }
+            let cross = (p1 - p0).cross(p2 - p0);
+            let len = cross.length();
+            if !len.is_finite() || len <= 1e-10 {
+                continue;
+            }
+            let face_n = cross / len;
+            let area = 0.5 * len;
+            let corner_angle = |a: Vec3, b: Vec3, c: Vec3| -> f32 {
+                let u = (b - a).normalize_or_zero();
+                let v = (c - a).normalize_or_zero();
+                u.dot(v).clamp(-1.0, 1.0).acos()
+            };
+            acc[i0] += face_n * (area * corner_angle(p0, p1, p2));
+            acc[i1] += face_n * (area * corner_angle(p1, p2, p0));
+            acc[i2] += face_n * (area * corner_angle(p2, p0, p1));
+        }
+        prim.normals = acc
+            .into_iter()
+            .map(|n| {
+                let v = n.normalize_or_zero();
+                if v.length_squared() > 1e-4 { v } else { Vec3::Y }
+            })
+            .collect();
+    }
+
+    (components, flipped_tris, fixed_v_normals)
+}
+
 /// Bake `MeshPrimitive`s with optional lazy `MrMaterialSlotResolver` for per-splat `metallicRoughnessTexture` quantization.
 pub fn bake_mesh_primitives_with_materials(
     name: impl Into<String>,
@@ -474,7 +799,7 @@ pub fn bake_mesh_primitives_with_materials(
 ) -> Result<WorldBuffer, String> {
     let s_opts = opts.sanitized();
 
-    // Pass 0: Fast AABB pre-pass to calibrate edge-quantization epsilon for hard-crease detection.
+    // Pass 0: Fast AABB pre-pass to calibrate edge-quantization epsilon for preprocessing & crease detection.
     let mut pre_bmin = Vec3::splat(f32::INFINITY);
     let mut pre_bmax = Vec3::splat(f32::NEG_INFINITY);
     let mut total_tri_est = 0usize;
@@ -493,6 +818,41 @@ pub fn bake_mesh_primitives_with_materials(
         1.0
     };
     let inv_edge_step = 1.0 / (pre_diag * 1e-4).max(1e-5);
+
+    // Optional dirty-mesh sanitization before crease detection and sampling.
+    let mut preprocess_warnings: Vec<String> = Vec::new();
+    let owned_prims: Option<Vec<MeshPrimitive>> = if s_opts.fix_winding || s_opts.recompute_normals {
+        let mut cloned: Vec<MeshPrimitive> = primitives.to_vec();
+        let mut tot_comps = 0usize;
+        let mut tot_flipped = 0usize;
+        let mut tot_fixed_vn = 0usize;
+        for prim in &mut cloned {
+            let (c, f, vn) = preprocess_mesh_primitive(
+                prim,
+                inv_edge_step,
+                s_opts.fix_winding,
+                s_opts.recompute_normals,
+            );
+            tot_comps += c;
+            tot_flipped += f;
+            tot_fixed_vn += vn;
+        }
+        if s_opts.fix_winding {
+            preprocess_warnings.push(format!(
+                "fix-winding: processed {tot_comps} connected component(s), flipped {tot_flipped}/{total_tri_est} triangle(s), realigned {tot_fixed_vn} vertex normal(s)"
+            ));
+        }
+        if s_opts.recompute_normals {
+            preprocess_warnings.push(format!(
+                "recompute-normals: recomputed area/angle-weighted vertex normals across {} primitive(s)",
+                cloned.len()
+            ));
+        }
+        Some(cloned)
+    } else {
+        None
+    };
+    let primitives: &[MeshPrimitive] = owned_prims.as_deref().unwrap_or(primitives);
     // Run dihedral hard-crease & naked-boundary detection when adaptive detail is active
     // and triangle count is within interactive budget (<= 500k tris).
     let crease_flags: Vec<Vec<bool>> = if s_opts.adaptive_detail > 0.0 && total_tri_est <= 500_000 {
@@ -654,11 +1014,14 @@ pub fn bake_mesh_primitives_with_materials(
                 && prim.weights.len() == prim.positions.len()
                 && !prim.joints.is_empty();
             let p_creases = &crease_flags[prim_idx];
-            let nrm_scale = if prim.normal_scale.is_finite() && prim.normal_scale > 0.0 {
+            let nrm_scale = if s_opts.ignore_normal_map {
+                0.0
+            } else if prim.normal_scale.is_finite() && prim.normal_scale >= 0.0 {
                 prim.normal_scale
             } else {
                 1.0
             };
+            let use_normal_map = !s_opts.ignore_normal_map && prim.normal_texture.is_some() && nrm_scale > 1e-5;
             let is_double = s_opts.bake_double_sided && prim.double_sided;
             let is_mask = prim.alpha_mode == AlphaMode::Mask && prim.texture.is_some();
             let occ_strength = prim.occlusion_strength.clamp(0.0, 1.0);
@@ -818,8 +1181,25 @@ pub fn bake_mesh_primitives_with_materials(
                 let c1 = if has_col { prim.colors[i1] } else { [1.0; 4] };
                 let c2 = if has_col { prim.colors[i2] } else { [1.0; 4] };
 
-                let tri_tan = if !has_tan && prim.normal_texture.is_some() && has_uv0 {
-                    triangle_uv_tangent(p0, p1, p2, uv0, uv1, uv2)
+                let tri_tan = if !has_tan && use_normal_map && (has_uv0 || has_uv1) {
+                    if let Some(ref ntex) = prim.normal_texture {
+                        let (tu0, tu1, tu2) = if ntex.transform.tex_coord == 1 && has_uv1 {
+                            (
+                                ntex.transform.apply(uv1_0),
+                                ntex.transform.apply(uv1_1),
+                                ntex.transform.apply(uv1_2),
+                            )
+                        } else {
+                            (
+                                ntex.transform.apply(uv0),
+                                ntex.transform.apply(uv1),
+                                ntex.transform.apply(uv2),
+                            )
+                        };
+                        triangle_uv_tangent(p0, p1, p2, tu0, tu1, tu2)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 };
@@ -885,7 +1265,9 @@ pub fn bake_mesh_primitives_with_materials(
                     }
 
                     // Apply tangent-space normal map perturbation when provided (including 2-channel BC5/RG maps)
+                    if use_normal_map {
                     if let Some(ref ntex) = prim.normal_texture {
+                        let base_n = n;
                         let ns = ntex.sample(uv_0, uv_1);
                         let nx = (ns[0] * 2.0 - 1.0) * nrm_scale;
                         let ny = (ns[1] * 2.0 - 1.0) * nrm_scale;
@@ -914,20 +1296,31 @@ pub fn bake_mesh_primitives_with_materials(
                             } else if let Some((tv, h)) = tri_tan {
                                 (tv, h)
                             } else {
-                                (tangent_basis(n).0, 1.0)
+                                (tangent_basis(base_n).0, 1.0)
                             };
-                            let t_ortho = (tan_dir - n * tan_dir.dot(n)).normalize_or_zero();
+                            let t_ortho = (tan_dir - base_n * tan_dir.dot(base_n)).normalize_or_zero();
                             let t_vec = if t_ortho.length_squared() > 1e-4 {
                                 t_ortho
                             } else {
-                                tangent_basis(n).0
+                                tangent_basis(base_n).0
                             };
-                            let b_vec = n.cross(t_vec).normalize_or_zero() * handedness;
-                            let perturbed = (t_vec * ts.x + b_vec * ts.y + n * ts.z).normalize_or_zero();
+                            let b_vec = base_n.cross(t_vec).normalize_or_zero() * handedness;
+                            let mut perturbed = (t_vec * ts.x + b_vec * ts.y + base_n * ts.z).normalize_or_zero();
                             if perturbed.length_squared() > 1e-4 {
-                                n = perturbed;
+                                // Positive-hemisphere guard: corrupted/gutter normal-map texels
+                                // must never flip a splat normal behind its base surface hemisphere.
+                                let ndot = perturbed.dot(base_n);
+                                if ndot < 0.25 {
+                                    let tang = (perturbed - base_n * ndot).normalize_or_zero();
+                                    // Keep max tilt <= ~75 deg (`cos = 0.25`, `sin ≈ 0.9682`).
+                                    perturbed = (base_n * 0.25 + tang * 0.9682458).normalize_or_zero();
+                                }
+                                if perturbed.length_squared() > 1e-4 {
+                                    n = perturbed;
+                                }
                             }
                         }
+                    }
                     }
 
                     // Apply ambient occlusion texture directly in linear space!
@@ -1100,6 +1493,7 @@ pub fn bake_mesh_primitives_with_materials(
     }
     let mut wb = WorldBuffer::from_splats(name, splats);
     wb.skin_weights = skin_weights;
+    wb.import_warnings.extend(preprocess_warnings);
     Ok(wb)
 }
 

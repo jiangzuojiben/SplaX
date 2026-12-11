@@ -6,7 +6,10 @@ use crate::codecs::{
     CoordSystem, MAX_IMPORT_SPLATS, convert_pos, convert_quat, shortest_axis_normal,
     splat_from_gaussian, splat_to_gaussian,
 };
-use engine_splat::types::{FootprintShape, SplatGpu, SplatShData, WorldBuffer};
+use engine_splat::types::{
+    AnimMode, FootprintShape, SplatGpu, SplatShData, WorldBuffer, pack_normal_anim,
+    unpack_normal_anim,
+};
 use glam::{Quat, Vec3};
 use std::collections::HashMap;
 
@@ -72,7 +75,13 @@ end_header\n",
     let bps = sh_k * 3;
     for (i, s) in splats.iter().enumerate() {
         let (pos, sc, q, rgb, op) = splat_to_gaussian(s, coord);
-        let nrm = shortest_axis_normal(q, sc);
+        let (authored_n, _) = unpack_normal_anim(s.anim_extra[3]);
+        let local_n = if authored_n.is_finite() && authored_n.length_squared() > 1e-4 {
+            authored_n.normalize()
+        } else {
+            shortest_axis_normal(convert_quat(q, coord), sc)
+        };
+        let nrm = convert_pos(local_n, coord);
         let dc0 = (rgb[0] as f32 / 255.0 - 0.5) / SH_C0;
         let dc1 = (rgb[1] as f32 / 255.0 - 0.5) / SH_C0;
         let dc2 = (rgb[2] as f32 / 255.0 - 0.5) / SH_C0;
@@ -246,7 +255,12 @@ pub fn decode_3dgs_ply(
             .filter_map(|idx| col(&format!("f_rest_{idx}")))
             .collect();
         let has_sh = sh_degree > 0 && rest_cols.len() == sh_k * 3;
+        let c_nx = col("nx");
+        let c_ny = col("ny");
+        let c_nz = col("nz");
         let mut splats = Vec::with_capacity(vertex_count.min(payload.len() / 5));
+        let mut decoded_scales = Vec::with_capacity(vertex_count.min(payload.len() / 5));
+        let mut explicit_n_count = 0usize;
         let mut sh_f32: Vec<f32> = Vec::with_capacity(if has_sh { vertex_count * sh_k * 3 } else { 0 });
         let flip = coord == CoordSystem::OpenCvYDown;
 
@@ -309,7 +323,7 @@ pub fn decode_3dgs_ply(
                     sh_f32.push(get_f(rest_cols[sh_k * 2 + j]) * sign);
                 }
             }
-            splats.push(splat_from_gaussian(
+            let mut sp = splat_from_gaussian(
                 pos,
                 scale,
                 quat,
@@ -317,10 +331,28 @@ pub fn decode_3dgs_ply(
                 opacity,
                 FootprintShape::SoftGaussian,
                 (i & 0xFF) as u8,
-            ));
+            );
+            if let (Some(cnx), Some(cny), Some(cnz)) = (c_nx, c_ny, c_nz) {
+                let raw_n = Vec3::new(get_f(cnx), get_f(cny), get_f(cnz));
+                if raw_n.is_finite() && raw_n.length_squared() > 1e-4 {
+                    let n_local = convert_pos(raw_n, coord).normalize_or_zero();
+                    if n_local.length_squared() > 1e-4 {
+                        sp.anim_extra[3] = pack_normal_anim(n_local, AnimMode::Static);
+                        explicit_n_count += 1;
+                    }
+                }
+            }
+            decoded_scales.push(scale);
+            splats.push(sp);
         }
         if splats.is_empty() {
             return Err("ASCII PLY body contained 0 vertex lines".to_string());
+        }
+        if explicit_n_count * 2 < splats.len() {
+            crate::codecs::normal_orient::orient_and_denoise_inferred_normals(
+                &mut splats,
+                &decoded_scales,
+            );
         }
         let mut wb = WorldBuffer::from_splats(name, splats);
         if has_sh && !sh_f32.is_empty() {
@@ -355,6 +387,9 @@ pub fn decode_3dgs_ply(
     let ox = get_off("x").ok_or("PLY missing property 'x'")?;
     let oy = get_off("y").ok_or("PLY missing property 'y'")?;
     let oz = get_off("z").ok_or("PLY missing property 'z'")?;
+    let o_nx = get_off("nx");
+    let o_ny = get_off("ny");
+    let o_nz = get_off("nz");
     let o_dc0 = get_off("f_dc_0");
     let o_dc1 = get_off("f_dc_1");
     let o_dc2 = get_off("f_dc_2");
@@ -377,6 +412,8 @@ pub fn decode_3dgs_ply(
     let flip = coord == CoordSystem::OpenCvYDown;
 
     let mut splats = Vec::with_capacity(vertex_count);
+    let mut decoded_scales = Vec::with_capacity(vertex_count);
+    let mut explicit_n_count = 0usize;
     for i in 0..vertex_count {
         let base = i * stride;
         let read_f32 = |off: usize| -> f32 {
@@ -419,7 +456,7 @@ pub fn decode_3dgs_ply(
             }
         }
 
-        splats.push(splat_from_gaussian(
+        let mut sp = splat_from_gaussian(
             pos,
             scale,
             quat,
@@ -427,7 +464,26 @@ pub fn decode_3dgs_ply(
             opacity,
             FootprintShape::SoftGaussian,
             (i & 0xFF) as u8,
-        ));
+        );
+        if let (Some(onx), Some(ony), Some(onz)) = (o_nx, o_ny, o_nz) {
+            let raw_n = Vec3::new(read_f32(onx), read_f32(ony), read_f32(onz));
+            if raw_n.is_finite() && raw_n.length_squared() > 1e-4 {
+                let n_local = convert_pos(raw_n, coord).normalize_or_zero();
+                if n_local.length_squared() > 1e-4 {
+                    sp.anim_extra[3] = pack_normal_anim(n_local, AnimMode::Static);
+                    explicit_n_count += 1;
+                }
+            }
+        }
+        decoded_scales.push(scale);
+        splats.push(sp);
+    }
+
+    if explicit_n_count * 2 < splats.len() {
+        crate::codecs::normal_orient::orient_and_denoise_inferred_normals(
+            &mut splats,
+            &decoded_scales,
+        );
     }
 
     let mut wb = WorldBuffer::from_splats(name, splats);
@@ -491,6 +547,7 @@ pub fn decode_dot_splat(
         ));
     }
     let mut splats = Vec::with_capacity(count);
+    let mut decoded_scales = Vec::with_capacity(count);
     for i in 0..count {
         let base = i * STRIDE;
         let f = |off: usize| -> f32 {
@@ -506,6 +563,7 @@ pub fn decode_dot_splat(
         let qz = (bytes[base + 31] as f32 - 128.0) / 128.0;
         let quat = convert_quat(Quat::from_xyzw(qx, qy, qz, qw), coord);
 
+        decoded_scales.push(scale);
         splats.push(splat_from_gaussian(
             pos,
             scale,
@@ -516,6 +574,7 @@ pub fn decode_dot_splat(
             (i & 0xFF) as u8,
         ));
     }
+    crate::codecs::normal_orient::orient_and_denoise_inferred_normals(&mut splats, &decoded_scales);
     Ok(WorldBuffer::from_splats(name, splats))
 }
 

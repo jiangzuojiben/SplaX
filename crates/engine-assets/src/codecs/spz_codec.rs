@@ -327,6 +327,7 @@ pub(crate) fn decode_spz_uncompressed(
     let sh_slice = &raw[cur..cur + sh_bytes];
 
     let mut splats = Vec::with_capacity(num_points);
+    let mut decoded_scales = Vec::with_capacity(num_points);
     for i in 0..num_points {
         // 1. Positions (signed 24-bit LE fixed-point)
         let pb = i * 9;
@@ -370,6 +371,7 @@ pub(crate) fn decode_spz_uncompressed(
         };
         let quat = convert_quat(q_raw, coord);
 
+        decoded_scales.push(scale);
         splats.push(splat_from_gaussian(
             pos,
             scale,
@@ -380,6 +382,8 @@ pub(crate) fn decode_spz_uncompressed(
             (i & 0xFF) as u8,
         ));
     }
+
+    crate::codecs::normal_orient::orient_and_denoise_inferred_normals(&mut splats, &decoded_scales);
 
     let mut wb = WorldBuffer::from_splats(name, splats);
     if sh_degree > 0 && sh_bytes > 0 {
