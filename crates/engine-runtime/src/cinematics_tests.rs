@@ -532,6 +532,7 @@ fn sequencer_and_luau_drive_rect_light_and_emissive_o1() {
                 height: 0.6,
                 cast_shadows: false,
                 enabled: true,
+                ..Default::default()
             },
         ),
     );

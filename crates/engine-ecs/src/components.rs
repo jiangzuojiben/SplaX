@@ -591,8 +591,22 @@ impl Default for SpotLightComp {
     }
 }
 
+pub use engine_core::lighting::{AreaLightShadowMode, AreaLightShape};
+
+fn default_tube_radius() -> f32 {
+    0.08
+}
+fn default_barn_door_angle() -> f32 {
+    88.0
+}
+fn default_area_voxel_shadow() -> f32 {
+    0.85
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
 pub struct RectLightComp {
+    #[serde(default)]
+    pub shape: AreaLightShape,
     #[serde(default = "default_light_color")]
     pub color: [f32; 3],
     #[serde(default = "default_point_intensity")]
@@ -603,8 +617,20 @@ pub struct RectLightComp {
     pub width: f32,
     #[serde(default = "default_rect_dim")]
     pub height: f32,
+    #[serde(default = "default_tube_radius")]
+    pub tube_radius: f32,
+    #[serde(default = "default_barn_door_angle")]
+    pub barn_door_angle_deg: f32,
+    #[serde(default)]
+    pub barn_door_length: f32,
+    #[serde(default)]
+    pub two_sided: bool,
     #[serde(default)]
     pub cast_shadows: bool,
+    #[serde(default)]
+    pub shadow_mode: AreaLightShadowMode,
+    #[serde(default = "default_area_voxel_shadow")]
+    pub voxel_shadow_strength: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -612,12 +638,19 @@ pub struct RectLightComp {
 impl Default for RectLightComp {
     fn default() -> Self {
         Self {
+            shape: AreaLightShape::Rect,
             color: [0.92, 0.96, 1.0],
             intensity: default_point_intensity(),
             radius: 8.0,
             width: default_rect_dim(),
             height: default_rect_dim(),
+            tube_radius: default_tube_radius(),
+            barn_door_angle_deg: default_barn_door_angle(),
+            barn_door_length: 0.0,
+            two_sided: false,
             cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::Auto,
+            voxel_shadow_strength: default_area_voxel_shadow(),
             enabled: true,
         }
     }
@@ -835,5 +868,31 @@ impl Default for ScriptComp {
             enabled: true,
             params: BTreeMap::new(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_rect_light_json_deserializes_with_defaults() {
+        let legacy_json = r#"{
+            "color": [1.0, 0.9, 0.8],
+            "intensity": 6.5,
+            "radius": 10.0,
+            "width": 2.0,
+            "height": 1.0,
+            "cast_shadows": true,
+            "enabled": true
+        }"#;
+        let rl: RectLightComp = serde_json::from_str(legacy_json).expect("legacy RectLightComp JSON must parse");
+        assert_eq!(rl.shape, AreaLightShape::Rect);
+        assert!(!rl.two_sided);
+        assert_eq!(rl.shadow_mode, AreaLightShadowMode::Auto);
+        assert!(rl.cast_shadows);
+        assert!((rl.width - 2.0).abs() < 1e-5);
+        assert!((rl.height - 1.0).abs() < 1e-5);
+        assert!((rl.barn_door_angle_deg - 88.0).abs() < 1e-5);
     }
 }

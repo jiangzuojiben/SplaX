@@ -85,6 +85,7 @@ const FIXED_SCALE: f32 = 256.0;
 @group(0) @binding(13) var wrc_c1_sh_prev: texture_3d<f32>;
 @group(0) @binding(14) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(15) var wrc_far_sh_prev: texture_3d<f32>;
+@group(0) @binding(16) var<storage, read> area_lights: array<GpuAreaLight>;
 
 fn srgb_scalar_to_lin(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -190,13 +191,38 @@ fn eval_single_local_light_surfel(l: GpuLight, world_pos: vec3<f32>, n: vec3<f32
     );
     if (kind == 1u) {
         atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
-    } else if (kind == 2u) {
-        atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
     }
     if (atten <= 1e-5) {
         return vec3<f32>(0.0);
     }
     return l.color_intensity.rgb * (atten * l_nol);
+}
+
+fn eval_single_area_light_surfel(al: GpuAreaLight, world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
+    if (al.pos_inv_radius.w <= 0.0) {
+        return vec3<f32>(0.0);
+    }
+    let rep = eval_area_light_rep_point(al, world_pos);
+    if (rep.window_atten <= 1e-5 || rep.facing <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let l_nol = max(dot(n, rep.dir), 0.0);
+    if (l_nol <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let packed = bitcast<u32>(al.normal_packed.w);
+    let shape = packed & 0xFu;
+    let hw = al.right_half_w.w;
+    let hh = al.up_half_h.w;
+    let tube_r = al.area_params.x;
+    var eff_area = 4.0 * hw * hh;
+    if (shape == AREA_SHAPE_DISK) {
+        eff_area = PI * hw * hh;
+    } else if (shape == AREA_SHAPE_TUBE) {
+        eff_area = 4.0 * hw * tube_r + PI * tube_r * tube_r;
+    }
+    let solid_factor = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0);
+    return al.color_intensity.rgb * (solid_factor * rep.window_atten * l_nol);
 }
 
 @compute @workgroup_size(64, 1, 1)
@@ -405,6 +431,39 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         if (res_p > 1e-5) {
             let final_w = w_sum / (f32(cand_n) * res_p);
             direct_bounce = direct_bounce + diffuse_albedo * res_rad * min(final_w, 8.0);
+        }
+    }
+
+    // 2B. Area Lights (Rect / Disk / Tube) -> Surfel GI direct bounce
+    let area_count = min(light_u.shadow_flags.w, arrayLength(&area_lights));
+    if (area_count <= 8u) {
+        for (var ai = 0u; ai < area_count; ai = ai + 1u) {
+            direct_bounce = direct_bounce + diffuse_albedo * eval_single_area_light_surfel(area_lights[ai], world_pos, n);
+        }
+    } else {
+        var ha = surfel_hash_u32(idx ^ 0x85EBCA6Bu);
+        let cand_a = 8u;
+        var res_a = vec3<f32>(0.0);
+        var res_pa = 0.0;
+        var w_suma = 0.0;
+        let inv_pdf_a = f32(area_count);
+        for (var k = 0u; k < cand_a; k = k + 1u) {
+            ha = surfel_hash_u32(ha + k * 0xC2B2AE35u);
+            let ai = ha % area_count;
+            let a_rad = eval_single_area_light_surfel(area_lights[ai], world_pos, n);
+            let lum_a = dot(a_rad, vec3<f32>(0.2126, 0.7152, 0.0722));
+            let tp = log2(max(lum_a, 0.0) + 1.0);
+            let rw = tp * inv_pdf_a;
+            w_suma = w_suma + rw;
+            let ur = f32(surfel_hash_u32(ha ^ 0x7654321u) & 0xFFFFu) / 65536.0;
+            if (rw > 0.0 && ur * w_suma <= rw) {
+                res_a = a_rad;
+                res_pa = tp;
+            }
+        }
+        if (res_pa > 1e-5) {
+            let fw = w_suma / (f32(cand_a) * res_pa);
+            direct_bounce = direct_bounce + diffuse_albedo * res_a * min(fw, 8.0);
         }
     }
 

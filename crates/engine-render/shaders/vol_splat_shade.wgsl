@@ -70,7 +70,7 @@ struct DualDrawIndirectArgs {
     vol: DrawIndirectArgs,
 };
 
-// Group 0: 4 Uniforms + 8/8 Storage Buffers (strictly <= wgpu Limits::default()!)
+// Group 0: 5 Uniforms + 8/8 Storage Buffers (strictly <= wgpu Limits::default()!)
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> light_u: LightingUniform;
 @group(0) @binding(2) var<uniform> vol_u: VolumePassUniform;
@@ -83,6 +83,7 @@ struct DualDrawIndirectArgs {
 @group(0) @binding(9) var<storage, read> cluster_counts: array<u32>;
 @group(0) @binding(10) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(11) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
+@group(0) @binding(12) var<uniform> area_lights: array<GpuAreaLight, 128>;
 
 // Group 1: 5/16 Sampled Textures + 2 Samplers
 @group(1) @binding(0) var surfel_vol: texture_3d<f32>;
@@ -296,12 +297,17 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 2. Clustered Local Lights (16x9x16 Froxel Grid + Spot/Omni MBOIT VolShadows)
-    if (local_count > 0u) {
+    // 2. Clustered Local Lights (Point / Spot) + Area Lights (Rect / Disk / Tube) in 16x9x24 Froxel Grid
+    let area_count = min(light_u.shadow_flags.w, 128u);
+    if (local_count > 0u || area_count > 0u) {
         let c_idx = cluster_index_for_vs(uv, lin_z);
-        let c_count = min(cluster_counts[c_idx], 32u);
-        let base_off = c_idx * 32u;
-        for (var k = 0u; k < c_count; k = k + 1u) {
+        let max_per = light_u.cluster_dims.w;
+        let packed_c = cluster_counts[c_idx];
+        let p_count = min(packed_c & 0xFFFFu, max_per);
+        let a_count = min(packed_c >> 16u, max_per - p_count);
+        let base_off = c_idx * max_per;
+
+        for (var k = 0u; k < p_count; k = k + 1u) {
             let li = cluster_indices[base_off + k];
             if (li >= local_count) {
                 continue;
@@ -310,8 +316,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let to_l = l.pos_inv_radius.xyz - world_pos;
             let dist_sq = dot(to_l, to_l);
             let inv_r = l.pos_inv_radius.w;
-            let d_over_r2 = dist_sq * inv_r * inv_r;
-            if (d_over_r2 >= 1.0) {
+            if (dist_sq * inv_r * inv_r >= 1.0) {
                 continue;
             }
             let dist = sqrt(max(dist_sq, 1e-4));
@@ -328,19 +333,50 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let l_kind = packed_lt & 0xFu;
             if (l_kind == 1u) {
                 atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
-            } else if (l_kind == 2u) {
-                atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
             }
             if (atten <= 1e-4) {
                 continue;
             }
             var vis_l = 1.0;
-            if (receive_shadows) {
+            let vol_slot = (packed_lt >> 12u) & 0xFu;
+            if (receive_shadows && vol_slot < 15u) {
                 vis_l = sample_mboit_vol_shadow_vs(li, world_pos);
             }
             let cos_tl = dot(rd, l_dir);
             let p_l = mix(vol_eval_dual_lobe_phase(cos_tl, phase), 1.0 / (4.0 * VOL_PI), multi_scatter * 0.45);
             in_scatter = in_scatter + (l.color_intensity.rgb * VOL_PI) * (atten * vis_l * p_l);
+        }
+
+        if (a_count > 0u) {
+            for (var k = 0u; k < a_count; k = k + 1u) {
+                let ai = cluster_indices[base_off + (max_per - 1u - k)];
+                if (ai >= area_count) {
+                    continue;
+                }
+                let al = area_lights[ai];
+                if (al.pos_inv_radius.w <= 0.0) {
+                    continue;
+                }
+                let rep = eval_area_light_rep_point(al, world_pos);
+                if (rep.window_atten <= 1e-5 || rep.facing <= 1e-4) {
+                    continue;
+                }
+                let packed_a = bitcast<u32>(al.normal_packed.w);
+                let shape = packed_a & 0xFu;
+                let hw = al.right_half_w.w;
+                let hh = al.up_half_h.w;
+                let tube_r = al.area_params.x;
+                var eff_area = 4.0 * hw * hh;
+                if (shape == AREA_SHAPE_DISK) {
+                    eff_area = VOL_PI * hw * hh;
+                } else if (shape == AREA_SHAPE_TUBE) {
+                    eff_area = 4.0 * hw * tube_r + VOL_PI * tube_r * tube_r;
+                }
+                let solid_atten = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0) * rep.window_atten;
+                let cos_tl = dot(rd, rep.dir);
+                let p_l = mix(vol_eval_dual_lobe_phase(cos_tl, phase), 1.0 / (4.0 * VOL_PI), multi_scatter * 0.45);
+                in_scatter = in_scatter + (al.color_intensity.rgb * VOL_PI) * (solid_atten * p_l);
+            }
         }
     }
 

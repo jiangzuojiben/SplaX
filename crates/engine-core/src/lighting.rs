@@ -1,8 +1,11 @@
 use glam::Vec3;
+use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_LOCAL_LIGHTS: usize = 256;
+pub const MAX_LOCAL_LIGHTS: usize = 1024;
+pub const MAX_AREA_LIGHTS: usize = 128;
 pub const MAX_LOCAL_SHADOW_TILES: usize = 16;
+pub const MAX_LOCAL_SHADOW_SLOTS: usize = 96;
 
 #[repr(u32)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -10,6 +13,80 @@ pub enum LocalLightKind {
     Point = 0,
     Spot = 1,
     Rect = 2,
+}
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaLightShape {
+    #[default]
+    Rect = 0,
+    Disk = 1,
+    Tube = 2,
+}
+
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum AreaLightShadowMode {
+    #[default]
+    Auto = 0,
+    AtlasPcss = 1,
+    VoxelCone = 2,
+    None = 3,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SceneAreaLight {
+    pub shape: AreaLightShape,
+    pub position: [f32; 3],
+    /// Normalized light emission direction (world-space local `-Z`).
+    pub normal: [f32; 3],
+    /// Normalized emitter tangent axis (world-space local `+X`).
+    pub right: [f32; 3],
+    /// Normalized emitter bitangent axis (world-space local `+Y`).
+    pub up: [f32; 3],
+    pub color_srgb: [f32; 3],
+    pub intensity: f32,
+    pub radius: f32,
+    /// Rect width / Disk X diameter / Tube segment length.
+    pub width: f32,
+    /// Rect height / Disk Y diameter.
+    pub height: f32,
+    /// Tube/Capsule cross-section radius (meters).
+    pub tube_radius: f32,
+    /// Barn door opening half-angle in degrees (88 = fully open).
+    pub barn_door_angle_deg: f32,
+    /// Barn door flap length in meters (0 = disabled).
+    pub barn_door_length: f32,
+    pub two_sided: bool,
+    pub cast_shadows: bool,
+    pub shadow_mode: AreaLightShadowMode,
+    pub voxel_shadow_strength: f32,
+}
+
+impl Default for SceneAreaLight {
+    fn default() -> Self {
+        Self {
+            shape: AreaLightShape::Rect,
+            position: [0.0, 2.5, 0.0],
+            normal: [0.0, -1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            color_srgb: [0.92, 0.96, 1.0],
+            intensity: 4.0,
+            radius: 8.0,
+            width: 1.2,
+            height: 1.2,
+            tube_radius: 0.08,
+            barn_door_angle_deg: 88.0,
+            barn_door_length: 0.0,
+            two_sided: false,
+            cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::Auto,
+            voxel_shadow_strength: 0.85,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +156,8 @@ impl Default for SceneSkyLight {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneLightingInput {
     pub local_lights: Vec<SceneLocalLight>,
+    #[serde(default)]
+    pub area_lights: Vec<SceneAreaLight>,
     pub sky: SceneSkyLight,
     pub scene_bounds_min: [f32; 3],
     pub scene_bounds_max: [f32; 3],
@@ -106,6 +185,7 @@ impl Default for SceneLightingInput {
     fn default() -> Self {
         Self {
             local_lights: Vec::new(),
+            area_lights: Vec::new(),
             sky: SceneSkyLight::default(),
             scene_bounds_min: [-6.0, -2.0, -6.0],
             scene_bounds_max: [6.0, 6.0, 6.0],

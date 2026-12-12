@@ -7,10 +7,10 @@ pub mod world;
 pub use hecs;
 
 pub use components::{
-    Active, CameraComp, Children, ClothPinMode, ClothSheetComp, ColliderLayerComp, CsgGroupComp,
-    CustomDataComp, DirectionalLightComp, EffectiveActive, EntityId, ForceFieldComp,
-    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, Parent,
-    ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
+    Active, AreaLightShadowMode, AreaLightShape, CameraComp, Children, ClothPinMode, ClothSheetComp,
+    ColliderLayerComp, CsgGroupComp, CustomDataComp, DirectionalLightComp, EffectiveActive,
+    EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Name,
+    Parent, ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
     ScriptComp, ScriptValue, SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags,
     Transform,
 };

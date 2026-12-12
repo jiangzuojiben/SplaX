@@ -11,9 +11,9 @@ use engine_core::render_settings::FootprintShape;
 use engine_curve::SplineComp;
 use engine_destruct::{DestructibleVoxelComp, VoxelRecipe};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp, PointLightComp,
-    RectLightComp, SkyLightComp, SplatAssetRefComp, SpotLightComp, Transform,
+    AreaLightShape, CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId,
+    ForceFieldComp, ForceFieldKind, MpmBodyComp, MpmMaterialKind, ParticleVolumeComp,
+    PointLightComp, RectLightComp, SkyLightComp, SplatAssetRefComp, SpotLightComp, Transform,
 };
 use engine_ecs::world::EntityBlueprint;
 use engine_gameplay::{CharacterControllerComp, NavGridComp, TriggerVolumeComp};
@@ -709,11 +709,11 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
             label: "Rect Area Light",
             category: ActorCategory::Lights,
             icon: IconKind::Light,
-            tooltip: "Rectangular area light",
+            tooltip: "Rectangular LTC area light with barn doors & soft shadows",
             build: |_, _| {
                 EntityBlueprint {
                     name: "RectLight".into(),
-                    tags: vec!["light".into(), "rect".into()],
+                    tags: vec!["light".into(), "rect".into(), "area".into()],
                     transform: Transform {
                         pos: [0.0, 2.8, 2.0],
                         rot_deg: [-35.0, 0.0, 0.0],
@@ -722,6 +722,63 @@ pub fn actor_catalog() -> &'static [ActorTemplate] {
                     ..Default::default()
                 }
                 .with_comp("rect_light", &RectLightComp::default())
+            },
+        },
+        ActorTemplate {
+            id: "disk_light",
+            label: "Disk Area Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Circular/elliptical softbox LTC area light",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "DiskLight".into(),
+                    tags: vec!["light".into(), "disk".into(), "area".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.8, 2.0],
+                        rot_deg: [-35.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "rect_light",
+                    &RectLightComp {
+                        shape: AreaLightShape::Disk,
+                        width: 1.4,
+                        height: 1.4,
+                        ..Default::default()
+                    },
+                )
+            },
+        },
+        ActorTemplate {
+            id: "tube_light",
+            label: "Tube Area Light",
+            category: ActorCategory::Lights,
+            icon: IconKind::Light,
+            tooltip: "Linear tube / neon capsule LTC area light",
+            build: |_, _| {
+                EntityBlueprint {
+                    name: "TubeLight".into(),
+                    tags: vec!["light".into(), "tube".into(), "area".into()],
+                    transform: Transform {
+                        pos: [0.0, 2.6, 0.0],
+                        rot_deg: [0.0, 0.0, 0.0],
+                        scale: [1.0; 3],
+                    },
+                    ..Default::default()
+                }
+                .with_comp(
+                    "rect_light",
+                    &RectLightComp {
+                        shape: AreaLightShape::Tube,
+                        width: 2.2,
+                        height: 0.16,
+                        tube_radius: 0.08,
+                        ..Default::default()
+                    },
+                )
             },
         },
         ActorTemplate {

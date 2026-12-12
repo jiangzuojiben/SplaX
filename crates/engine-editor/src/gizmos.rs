@@ -3,9 +3,9 @@ use engine_audio::{AudioListenerComp, AudioRoomComp, AudioRoomShape, AudioSource
 use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
-    CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
-    ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent, ParticleVolumeComp,
-    Transform,
+    AreaLightShape, CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId,
+    ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent,
+    ParticleVolumeComp, RectLightComp, Transform,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
 use engine_gameplay::{
@@ -298,6 +298,13 @@ impl GizmoSystem {
             if let Ok(dl) = world.ecs.get::<&DirectionalLightComp>(e) {
                 if is_sel || self.visibility == GizmoVisibility::All {
                     draw_directional_light_gizmo(&painter, &proj, global, &dl, is_sel, active);
+                }
+            }
+
+            // RectLightComp (Area Light): Rect + Barn Doors, Disk ellipse ring, or Tube capsule wireframe
+            if let Ok(al) = world.ecs.get::<&RectLightComp>(e) {
+                if is_sel || self.visibility == GizmoVisibility::All {
+                    draw_area_light_gizmo(&painter, &proj, global, &al, is_sel, active);
                 }
             }
 
@@ -1475,6 +1482,135 @@ fn draw_directional_light_gizmo(
             col,
             width * 0.8,
         );
+    }
+}
+
+fn draw_area_light_gizmo(
+    painter: &egui::Painter,
+    proj: &Projector<'_>,
+    global: Mat4,
+    light: &RectLightComp,
+    selected: bool,
+    active: bool,
+) {
+    let origin = global.transform_point3(Vec3::ZERO);
+    let raw_n = global.transform_vector3(Vec3::NEG_Z).normalize_or_zero();
+    let normal = if raw_n.length_squared() > 1e-4 {
+        raw_n
+    } else {
+        Vec3::NEG_Y
+    };
+    let raw_x = global.transform_vector3(Vec3::X);
+    let raw_y = global.transform_vector3(Vec3::Y);
+    let sx = raw_x.length().max(1e-4);
+    let sy = raw_y.length().max(1e-4);
+    let mut right = (raw_x / sx) - normal * (raw_x / sx).dot(normal);
+    if right.length_squared() < 1e-6 {
+        let up_h = if normal.y.abs() > 0.96 { Vec3::X } else { Vec3::Y };
+        right = up_h.cross(normal);
+    }
+    let right = right.normalize_or_zero();
+    let up = right.cross(normal).normalize_or_zero();
+
+    let hw = (light.width * 0.5 * sx).max(0.025);
+    let hh = (light.height * 0.5 * sy).max(0.025);
+    let tr = (light.tube_radius * sy).clamp(0.01, 4.0);
+
+    let alpha = if !active || !light.enabled {
+        80
+    } else if selected {
+        255
+    } else {
+        175
+    };
+    let col = egui::Color32::from_rgba_unmultiplied(
+        (light.color[0].clamp(0.35, 1.0) * 255.0).round() as u8,
+        (light.color[1].clamp(0.35, 1.0) * 245.0).round() as u8,
+        (light.color[2].clamp(0.35, 1.0) * 255.0).round() as u8,
+        alpha,
+    );
+    let dim_col = egui::Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha / 2);
+    let stroke = egui::Stroke::new(if selected { 2.0 } else { 1.25 }, col);
+    let dim_stroke = egui::Stroke::new(if selected { 1.3 } else { 0.9 }, dim_col);
+
+    match light.shape {
+        AreaLightShape::Rect => {
+            let c0 = origin - right * hw - up * hh;
+            let c1 = origin + right * hw - up * hh;
+            let c2 = origin + right * hw + up * hh;
+            let c3 = origin - right * hw + up * hh;
+            proj.line(painter, c0, c1, stroke);
+            proj.line(painter, c1, c2, stroke);
+            proj.line(painter, c2, c3, stroke);
+            proj.line(painter, c3, c0, stroke);
+            // Diagonal cross to show emitting surface
+            proj.line(painter, c0, c2, dim_stroke);
+            proj.line(painter, c1, c3, dim_stroke);
+
+            let arrow_len = (hw.max(hh) * 0.85).clamp(0.35, 1.6);
+            proj.arrow(painter, origin, origin + normal * arrow_len, col, stroke.width);
+            if light.two_sided {
+                proj.arrow(painter, origin, origin - normal * (arrow_len * 0.7), dim_col, dim_stroke.width);
+            }
+
+            // Barn door flaps
+            if light.barn_door_length > 1e-3 && light.barn_door_angle_deg < 87.5 {
+                let rad = light.barn_door_angle_deg.clamp(10.0, 88.0).to_radians();
+                let (s, c) = rad.sin_cos();
+                let bl = light.barn_door_length;
+                let fwd = normal * (bl * c);
+                let out_x = right * (bl * s);
+                let out_y = up * (bl * s);
+                // Right flap
+                proj.line(painter, c1, c1 + fwd + out_x, dim_stroke);
+                proj.line(painter, c2, c2 + fwd + out_x, dim_stroke);
+                proj.line(painter, c1 + fwd + out_x, c2 + fwd + out_x, dim_stroke);
+                // Left flap
+                proj.line(painter, c0, c0 + fwd - out_x, dim_stroke);
+                proj.line(painter, c3, c3 + fwd - out_x, dim_stroke);
+                proj.line(painter, c0 + fwd - out_x, c3 + fwd - out_x, dim_stroke);
+                // Top flap
+                proj.line(painter, c2, c2 + fwd + out_y, dim_stroke);
+                proj.line(painter, c3, c3 + fwd + out_y, dim_stroke);
+                proj.line(painter, c2 + fwd + out_y, c3 + fwd + out_y, dim_stroke);
+                // Bottom flap
+                proj.line(painter, c0, c0 + fwd - out_y, dim_stroke);
+                proj.line(painter, c1, c1 + fwd - out_y, dim_stroke);
+                proj.line(painter, c0 + fwd - out_y, c1 + fwd - out_y, dim_stroke);
+            }
+        }
+        AreaLightShape::Disk => {
+            const SEGS: usize = 28;
+            for i in 0..SEGS {
+                let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+                let p0 = origin + right * (a0.cos() * hw) + up * (a0.sin() * hh);
+                let p1 = origin + right * (a1.cos() * hw) + up * (a1.sin() * hh);
+                proj.line(painter, p0, p1, stroke);
+            }
+            let arrow_len = (hw.max(hh) * 0.85).clamp(0.35, 1.6);
+            proj.arrow(painter, origin, origin + normal * arrow_len, col, stroke.width);
+            if light.two_sided {
+                proj.arrow(painter, origin, origin - normal * (arrow_len * 0.7), dim_col, dim_stroke.width);
+            }
+        }
+        AreaLightShape::Tube => {
+            let p_l = origin - right * hw;
+            let p_r = origin + right * hw;
+            const SEGS: usize = 16;
+            for i in 0..SEGS {
+                let a0 = (i as f32 / SEGS as f32) * std::f32::consts::TAU;
+                let a1 = ((i + 1) as f32 / SEGS as f32) * std::f32::consts::TAU;
+                let o0 = up * (a0.cos() * tr) + normal * (a0.sin() * tr);
+                let o1 = up * (a1.cos() * tr) + normal * (a1.sin() * tr);
+                proj.line(painter, p_l + o0, p_l + o1, stroke);
+                proj.line(painter, p_r + o0, p_r + o1, stroke);
+            }
+            for dir_o in [up * tr, -up * tr, normal * tr, -normal * tr] {
+                proj.line(painter, p_l + dir_o, p_r + dir_o, stroke);
+            }
+            proj.line(painter, p_l, p_r, dim_stroke);
+        }
     }
 }
 

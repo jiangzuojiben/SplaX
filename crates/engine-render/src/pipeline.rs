@@ -11,13 +11,15 @@ use crate::graph::{
 };
 use engine_core::render_ext::{CustomRenderGraphSpec, CustomRenderHook, DynamicTextureFormat};
 use crate::lighting::{
-    CLUSTER_TOTAL, CachedSceneFarBounds, GpuLight, LightingUniform, MAX_LIGHTS_PER_CLUSTER,
-    SHADOW_ATLAS_SIZE, SURFEL_ATLAS_D, SURFEL_ATLAS_H, SURFEL_ATLAS_W, SURFEL_CASCADES,
-    SURFEL_GRID_DIM, SURFEL_GRID_MIPS, SURFEL_TOTAL_DIRECTED_VOXELS, ShadowDrawJob,
-    ShadowPassUniform, ShadowSlotGpu, WRC_C0_DIM, WRC_C1_DIM, WRC_C2_DIM, WRC_C3_DIM,
-    WRC_FAR_DIM, WRC_MAX_C0_PROBES, WorldRcUniform, compute_near_rc_bounds,
-    compute_world_rc_intervals, prepare_frame_lighting,
+    CLUSTER_TOTAL, CLUSTER_X, CLUSTER_Y, CachedSceneFarBounds, GpuAreaLight, GpuLight,
+    LightingUniform, LocalShadowTileCache, MAX_LIGHTS_PER_CLUSTER, SHADOW_ATLAS_SIZE,
+    SURFEL_ATLAS_D, SURFEL_ATLAS_H, SURFEL_ATLAS_W, SURFEL_CASCADES, SURFEL_GRID_DIM,
+    SURFEL_GRID_MIPS, SURFEL_TOTAL_DIRECTED_VOXELS, ShadowDrawJob, ShadowPassUniform,
+    ShadowSlotGpu, WRC_C0_DIM, WRC_C1_DIM, WRC_C2_DIM, WRC_C3_DIM, WRC_FAR_DIM,
+    WRC_MAX_C0_PROBES, WorldRcUniform, compute_near_rc_bounds, compute_world_rc_intervals,
+    prepare_frame_lighting_with_cache, set_gpu_light_vol_shadow_slot,
 };
+use crate::ltc_lut::create_ltc_lut_texture;
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, DofUniform,
     ExposureUniform, FinalCompositeUniform, GlyphAsciiUniform, HISTOGRAM_BINS, PainterlyUniform,
@@ -39,7 +41,9 @@ use crate::volume_sim::{
     SIM_GRID_DIM, SIM_SLOT_FLUID, SIM_SLOT_INACTIVE, SIM_SLOT_MPM_INJECT,
 };
 use engine_core::camera::{CameraUniform, OrbitCamera, halton_jitter_23_cycle};
-use engine_core::lighting::{MAX_LOCAL_LIGHTS, SceneLightingInput};
+use engine_core::lighting::{
+    MAX_AREA_LIGHTS, MAX_LOCAL_LIGHTS, MAX_LOCAL_SHADOW_SLOTS, SceneLightingInput,
+};
 use engine_core::palette::{
     PALETTE_SHORTLIST_DIM, PalettePreset, PaletteUniform, generate_blue_noise_64,
 };
@@ -52,7 +56,7 @@ use engine_splat::types::{MaterialGpu, SplatGpu};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
-const MAX_SHADOW_JOBS: usize = 68;
+const MAX_SHADOW_JOBS: usize = 98;
 const SHADOW_UNIFORM_STRIDE: u64 = 256;
 const EXTRACTION_DIRECT_HDR: ExtractionSlot = ExtractionSlot::Custom(1);
 const EXTRACTION_AO_BENT: ExtractionSlot = ExtractionSlot::Custom(2);
@@ -62,6 +66,7 @@ const EXTRACTION_VOL_DEBUG: ExtractionSlot = ExtractionSlot::Custom(6);
 
 const PBR_COMMON_WGSL: &str = include_str!("../shaders/common/pbr_brdf.wgsl");
 const LIGHT_EVAL_COMMON_WGSL: &str = include_str!("../shaders/common/light_eval.wgsl");
+const LTC_AREA_COMMON_WGSL: &str = include_str!("../shaders/common/ltc_area.wgsl");
 const SPLAT_ANIM_COMMON_WGSL: &str = include_str!("../shaders/common/splat_anim.wgsl");
 const VOLUME_SHADOW_COMMON_WGSL: &str = include_str!("../shaders/common/volume_shadow.wgsl");
 const VOLUME_COMMON_WGSL: &str = include_str!("../shaders/common/volume_sample.wgsl");
@@ -103,16 +108,19 @@ fn compose_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
         PBR_COMMON_WGSL.len()
             + LIGHT_EVAL_COMMON_WGSL.len()
+            + LTC_AREA_COMMON_WGSL.len()
             + SPLAT_ANIM_COMMON_WGSL.len()
             + SURFEL_CLIPMAP_COMMON_WGSL.len()
             + WORLD_RC_COMMON_WGSL.len()
             + GAUSSIAN_CELL_COMMON_WGSL.len()
             + body.len()
-            + 12,
+            + 14,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
     s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LTC_AREA_COMMON_WGSL);
     s.push('\n');
     s.push_str(SPLAT_ANIM_COMMON_WGSL);
     s.push('\n');
@@ -181,14 +189,17 @@ fn compose_deferred_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
         PBR_COMMON_WGSL.len()
             + LIGHT_EVAL_COMMON_WGSL.len()
+            + LTC_AREA_COMMON_WGSL.len()
             + VOLUME_SHADOW_COMMON_WGSL.len()
             + SURFEL_CLIPMAP_COMMON_WGSL.len()
             + body.len()
-            + 8,
+            + 10,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
     s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LTC_AREA_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
@@ -201,14 +212,17 @@ fn compose_deferred_wgsl(body: &str) -> String {
 fn compose_volume_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
         LIGHT_EVAL_COMMON_WGSL.len()
+            + LTC_AREA_COMMON_WGSL.len()
             + VOLUME_SHADOW_COMMON_WGSL.len()
             + VOLUME_COMMON_WGSL.len()
             + SURFEL_CLIPMAP_COMMON_WGSL.len()
             + WORLD_RC_COMMON_WGSL.len()
             + body.len()
-            + 10,
+            + 12,
     );
     s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LTC_AREA_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
@@ -234,16 +248,19 @@ fn compose_vol_splat_shade_wgsl(body: &str) -> String {
     let mut s = String::with_capacity(
         PBR_COMMON_WGSL.len()
             + LIGHT_EVAL_COMMON_WGSL.len()
+            + LTC_AREA_COMMON_WGSL.len()
             + VOLUME_SHADOW_COMMON_WGSL.len()
             + VOLUME_COMMON_WGSL.len()
             + VOL_SPLAT_MATH_WGSL.len()
             + SURFEL_CLIPMAP_COMMON_WGSL.len()
             + body.len()
-            + 12,
+            + 14,
     );
     s.push_str(PBR_COMMON_WGSL);
     s.push('\n');
     s.push_str(LIGHT_EVAL_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(LTC_AREA_COMMON_WGSL);
     s.push('\n');
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
@@ -308,6 +325,8 @@ struct StaticPhysicalIds {
     palette_buf: PhysicalId,
     lighting_buf: PhysicalId,
     lights_buf: PhysicalId,
+    area_lights_buf: PhysicalId,
+    ltc_lut_tex: PhysicalId,
     shadow_slots_buf: PhysicalId,
     shadow_pass_buf: PhysicalId,
     lut_buf: PhysicalId,
@@ -388,6 +407,8 @@ impl StaticPhysicalIds {
             palette_buf: PhysicalId::next(),
             lighting_buf: PhysicalId::next(),
             lights_buf: PhysicalId::next(),
+            area_lights_buf: PhysicalId::next(),
+            ltc_lut_tex: PhysicalId::next(),
             shadow_slots_buf: PhysicalId::next(),
             shadow_pass_buf: PhysicalId::next(),
             lut_buf: PhysicalId::next(),
@@ -1332,7 +1353,11 @@ struct FramePrep {
     dir_jobs: Vec<ShadowDrawJob>,
     local_jobs: Vec<ShadowDrawJob>,
     shadow_dirty: bool,
-    shadow_static_dirty: bool,
+    dir_shadow_dirty: bool,
+    dir_shadow_static_dirty: bool,
+    local_shadow_dirty: bool,
+    local_shadow_static_dirty: bool,
+    has_active_cluster_lights: bool,
     shadow_static_ranges: Vec<std::ops::Range<u32>>,
     shadow_dynamic_ranges: Vec<std::ops::Range<u32>>,
     run_surfel_gi: bool,
@@ -1794,6 +1819,9 @@ struct StaticPipelines {
     palette_buf: wgpu::Buffer,
     lighting_buf: wgpu::Buffer,
     lights_buf: wgpu::Buffer,
+    area_lights_buf: wgpu::Buffer,
+    _ltc_lut_tex: wgpu::Texture,
+    ltc_lut_view: wgpu::TextureView,
     shadow_slots_buf: wgpu::Buffer,
     shadow_pass_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
@@ -2147,8 +2175,11 @@ pub struct SplatRenderer {
     local_shadow_atlas_view: wgpu::TextureView,
     local_shadow_static_tex: wgpu::Texture,
     local_shadow_static_view: wgpu::TextureView,
-    shadow_maps_never_rendered: bool,
-    last_shadow_signature: u64,
+    dir_shadow_maps_never_rendered: bool,
+    local_shadow_maps_never_rendered: bool,
+    last_dir_shadow_signature: u64,
+    last_local_shadow_signature: u64,
+    local_shadow_cache: LocalShadowTileCache,
     last_static_shadow_ver: (u64, u64),
     last_dynamic_shadow_ver: u64,
     last_had_dynamic_shadows: bool,
@@ -2297,9 +2328,18 @@ impl SplatRenderer {
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let area_lights_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("gpu_area_lights"),
+            size: (MAX_AREA_LIGHTS as u64) * std::mem::size_of::<GpuAreaLight>() as u64,
+            usage: wgpu::BufferUsages::STORAGE
+                | wgpu::BufferUsages::UNIFORM
+                | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let (ltc_lut_tex, ltc_lut_view) = create_ltc_lut_texture(device, queue);
         let shadow_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_shadow_slots"),
-            size: 64 * std::mem::size_of::<ShadowSlotGpu>() as u64,
+            size: (MAX_LOCAL_SHADOW_SLOTS as u64) * std::mem::size_of::<ShadowSlotGpu>() as u64,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
@@ -3494,6 +3534,7 @@ impl SplatRenderer {
                     storage_entry(2, wgpu::ShaderStages::COMPUTE, true),
                     storage_entry(3, wgpu::ShaderStages::COMPUTE, false),
                     storage_entry(4, wgpu::ShaderStages::COMPUTE, false),
+                    storage_entry(5, wgpu::ShaderStages::COMPUTE, true), // area_lights
                 ],
             });
         let cluster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -3726,6 +3767,7 @@ impl SplatRenderer {
                 tex_3d_filterable_entry(13, wgpu::ShaderStages::COMPUTE),
                 uniform_entry(14, wgpu::ShaderStages::COMPUTE),
                 tex_3d_filterable_entry(15, wgpu::ShaderStages::COMPUTE),
+                storage_entry(16, wgpu::ShaderStages::COMPUTE, true), // area_lights
             ],
         });
         let surfel_inject_layout =
@@ -3876,6 +3918,17 @@ impl SplatRenderer {
                 sampler_filter_entry(17, wgpu::ShaderStages::FRAGMENT),
                 tex_unfilterable_entry(18),
                 tex_2d_filterable_entry(19, wgpu::ShaderStages::FRAGMENT),
+                storage_entry(20, wgpu::ShaderStages::FRAGMENT, true), // area_lights (7/8 storage)
+                wgpu::BindGroupLayoutEntry {
+                    binding: 21,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let deferred_pbr_vol_bgl =
@@ -5067,6 +5120,7 @@ impl SplatRenderer {
                 storage_entry(7, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(8, wgpu::ShaderStages::COMPUTE, true),
                 storage_entry(9, wgpu::ShaderStages::COMPUTE, true),
+                storage_entry(10, wgpu::ShaderStages::COMPUTE, true), // area_lights (8/8 storage)
             ],
         });
         let vol_raymarch_bgl1 = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -5248,6 +5302,7 @@ impl SplatRenderer {
                     storage_entry(6, wgpu::ShaderStages::COMPUTE, true),
                     storage_entry(7, wgpu::ShaderStages::COMPUTE, true),
                     uniform_entry(8, wgpu::ShaderStages::COMPUTE),
+                    storage_entry(9, wgpu::ShaderStages::COMPUTE, true), // area_lights (5/8 storage)
                 ],
             });
         let volfog_inject_bgl1 =
@@ -5457,7 +5512,8 @@ impl SplatRenderer {
                     storage_entry(8, wgpu::ShaderStages::COMPUTE, true),  // lights
                     storage_entry(9, wgpu::ShaderStages::COMPUTE, true),  // cluster_counts
                     storage_entry(10, wgpu::ShaderStages::COMPUTE, true), // cluster_indices
-                    storage_entry(11, wgpu::ShaderStages::COMPUTE, true), // vol_shadow_slots
+                    storage_entry(11, wgpu::ShaderStages::COMPUTE, true), // vol_shadow_slots (8/8 storage)
+                    uniform_entry(12, wgpu::ShaderStages::COMPUTE),       // area_lights (12KB uniform!)
                 ],
             });
         let vol_splat_shade_bgl1 =
@@ -5840,6 +5896,9 @@ impl SplatRenderer {
                 palette_buf,
                 lighting_buf,
                 lights_buf,
+                area_lights_buf,
+                _ltc_lut_tex: ltc_lut_tex,
+                ltc_lut_view,
                 shadow_slots_buf,
                 shadow_pass_buf,
                 lut_buf,
@@ -6108,8 +6167,11 @@ impl SplatRenderer {
             local_shadow_atlas_view,
             local_shadow_static_tex,
             local_shadow_static_view,
-            shadow_maps_never_rendered: true,
-            last_shadow_signature: 0,
+            dir_shadow_maps_never_rendered: true,
+            local_shadow_maps_never_rendered: true,
+            last_dir_shadow_signature: 0,
+            last_local_shadow_signature: 0,
+            local_shadow_cache: LocalShadowTileCache::default(),
             last_static_shadow_ver: (0, 0),
             last_dynamic_shadow_ver: 0,
             last_had_dynamic_shadows: false,
@@ -6631,7 +6693,7 @@ impl SplatRenderer {
             self.dir_shadow_static_view = static_view;
             self.dir_shadow_res = desired_shadow_res;
             self.dir_shadow_gen = self.dir_shadow_gen.wrapping_add(1);
-            self.shadow_maps_never_rendered = true;
+            self.dir_shadow_maps_never_rendered = true;
         }
 
         // Snapshot exact 64-bit EntityIds for O(1) picking from RT5 (R32Uint instance_idx + 1)
@@ -6897,14 +6959,17 @@ impl SplatRenderer {
         self.last_compare_mode = effective_compare;
         let compare_active = effective_compare != DebugCompareMode::Single;
 
-        // Prepare Phase 3 lighting, Texel-Snapped CSM cascades, Local Shadow Atlas jobs & Sky L2 SH
+        // Prepare Phase 3 lighting, Texel-Snapped CSM cascades, Dynamic Buddy Shadow Atlas & LTC Area Lights
         let frame_idx = self.frame_counter;
-        let mut prepared = prepare_frame_lighting(
+        let mut prepared = prepare_frame_lighting_with_cache(
             &self.scene_lighting,
             camera,
             settings,
             pool.splat_count,
             frame_idx,
+            Some(&mut self.local_shadow_cache),
+            vw,
+            vh,
         );
         if self.surfel_ready {
             prepared.uniform.surfel_prev_cascades = self.prev_surfel_cascades;
@@ -6913,13 +6978,13 @@ impl SplatRenderer {
             prepared.uniform.surfel_prev_cascades = prepared.uniform.surfel_cascades;
             prepared.uniform.surfel_meta[1] = 1;
         }
-        let max_lights = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
+        let max_area = prepared.gpu_area_lights.len().min(MAX_AREA_LIGHTS);
         queue.write_buffer(
-            &self.res.lights_buf,
+            &self.res.area_lights_buf,
             0,
-            bytemuck::cast_slice(&prepared.gpu_lights[..max_lights]),
+            bytemuck::cast_slice(&prepared.gpu_area_lights[..max_area]),
         );
-        let max_slots = prepared.shadow_slots.len().min(64);
+        let max_slots = prepared.shadow_slots.len().min(MAX_LOCAL_SHADOW_SLOTS);
         queue.write_buffer(
             &self.res.shadow_slots_buf,
             0,
@@ -6930,28 +6995,41 @@ impl SplatRenderer {
         let has_dynamic_shadows = !shadow_dynamic_ranges.is_empty();
         let static_shadow_ver = (pool.generation, pool.static_shadow_ver());
         let dynamic_shadow_ver = pool.dynamic_shadow_ver();
+        let static_geo_changed = self.last_static_shadow_ver != static_shadow_ver;
         let needs_shadows = compare_active
             || (!settings.debug_view.is_gbuffer_only() && !settings.debug_view.is_ao_only());
-        let has_shadow_jobs = !prepared.dir_jobs.is_empty() || !prepared.local_jobs.is_empty();
+        let has_dir_jobs = !prepared.dir_jobs.is_empty();
+        let has_local_jobs = !prepared.local_jobs.is_empty();
         let shader_anim_shadow_tick = settings.animate
             && pool.has_shader_anim_splats()
             && has_dynamic_shadows
             && (elapsed_time.to_bits() != self.last_elapsed_time.to_bits());
-        let shadow_static_dirty = needs_shadows
-            && has_shadow_jobs
-            && (self.shadow_maps_never_rendered
-                || self.last_shadow_signature != prepared.shadow_signature
-                || self.last_static_shadow_ver != static_shadow_ver);
-        let shadow_dynamic_dirty = needs_shadows
-            && has_shadow_jobs
-            && (shadow_static_dirty
-                || shader_anim_shadow_tick
-                || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
-                || (self.last_had_dynamic_shadows && !has_dynamic_shadows));
-        let shadow_dirty = shadow_static_dirty || shadow_dynamic_dirty;
+        let dyn_changed = shader_anim_shadow_tick
+            || (has_dynamic_shadows && self.last_dynamic_shadow_ver != dynamic_shadow_ver)
+            || (self.last_had_dynamic_shadows && !has_dynamic_shadows);
+
+        // Decoupled CSM vs Local Shadow Atlas dirty tracking:
+        // Moving the camera shifts CSM cascade 0 without ever invalidating static local shadows!
+        let dir_shadow_static_dirty = needs_shadows
+            && has_dir_jobs
+            && (self.dir_shadow_maps_never_rendered
+                || self.last_dir_shadow_signature != prepared.dir_shadow_signature
+                || static_geo_changed);
+        let local_shadow_static_dirty = needs_shadows
+            && has_local_jobs
+            && (self.local_shadow_maps_never_rendered
+                || self.last_local_shadow_signature != prepared.local_shadow_signature
+                || static_geo_changed);
+
+        let dir_shadow_dirty =
+            needs_shadows && has_dir_jobs && (dir_shadow_static_dirty || dyn_changed);
+        let local_shadow_dirty =
+            needs_shadows && has_local_jobs && (local_shadow_static_dirty || dyn_changed);
+        let shadow_dirty = dir_shadow_dirty || local_shadow_dirty;
+        let any_static_shadow_dirty = dir_shadow_static_dirty || local_shadow_static_dirty;
 
         if shadow_dirty {
-            if shadow_static_dirty && pool.cluster_count > 0 {
+            if any_static_shadow_dirty && pool.cluster_count > 0 {
                 self.res.shadow_culler.prepare(
                     device,
                     &self.res.shadow_pass_buf,
@@ -6961,43 +7039,74 @@ impl SplatRenderer {
                     pool.cluster_count,
                 );
             }
-            let mut job_idx = 0usize;
-            for job in prepared.dir_jobs.iter().chain(prepared.local_jobs.iter()) {
-                if job_idx >= MAX_SHADOW_JOBS {
-                    break;
-                }
-                queue.write_buffer(
-                    &self.res.shadow_pass_buf,
-                    (job_idx as u64) * SHADOW_UNIFORM_STRIDE,
-                    bytemuck::bytes_of(&job.uniform),
-                );
-                if shadow_static_dirty && pool.cluster_count > 0 {
-                    let is_ortho = job.uniform.params[0] > 0.5;
-                    let texel_ws = if is_ortho {
-                        1.0 / job.uniform.proj_focal[0].max(1e-4)
-                    } else {
-                        0.0
-                    };
-                    self.res.shadow_culler.write_job_config(
-                        queue,
-                        job_idx,
-                        pool.cluster_count,
-                        1, // static_only
-                        texel_ws,
-                        is_ortho,
+            let dir_count = prepared.dir_jobs.len().min(MAX_SHADOW_JOBS);
+            if dir_shadow_dirty {
+                for (j_i, job) in prepared.dir_jobs.iter().take(dir_count).enumerate() {
+                    queue.write_buffer(
+                        &self.res.shadow_pass_buf,
+                        (j_i as u64) * SHADOW_UNIFORM_STRIDE,
+                        bytemuck::bytes_of(&job.uniform),
                     );
+                    if dir_shadow_static_dirty && pool.cluster_count > 0 {
+                        let texel_ws = 1.0 / job.uniform.proj_focal[0].max(1e-4);
+                        self.res.shadow_culler.write_job_config(
+                            queue,
+                            j_i,
+                            pool.cluster_count,
+                            1, // static_only
+                            texel_ws,
+                            0.0,
+                            true,
+                        );
+                    }
                 }
-                job_idx += 1;
             }
-            if shadow_static_dirty {
-                self.last_shadow_signature = prepared.shadow_signature;
+            if local_shadow_dirty {
+                for (l_i, job) in prepared
+                    .local_jobs
+                    .iter()
+                    .take(MAX_SHADOW_JOBS.saturating_sub(dir_count))
+                    .enumerate()
+                {
+                    let job_idx = dir_count + l_i;
+                    queue.write_buffer(
+                        &self.res.shadow_pass_buf,
+                        (job_idx as u64) * SHADOW_UNIFORM_STRIDE,
+                        bytemuck::bytes_of(&job.uniform),
+                    );
+                    if local_shadow_static_dirty && pool.cluster_count > 0 {
+                        // Perspective-aware Sub-Texel culling & Texel-Locked Shadow LOD for local lights!
+                        let persp_inv_focal = 1.0 / job.uniform.proj_focal[0].max(1e-4);
+                        self.res.shadow_culler.write_job_config(
+                            queue,
+                            job_idx,
+                            pool.cluster_count,
+                            1, // static_only
+                            0.0,
+                            persp_inv_focal,
+                            true,
+                        );
+                    }
+                }
+            }
+            if dir_shadow_static_dirty {
+                self.last_dir_shadow_signature = prepared.dir_shadow_signature;
+                self.dir_shadow_maps_never_rendered = false;
+            }
+            if local_shadow_static_dirty {
+                self.last_local_shadow_signature = prepared.local_shadow_signature;
+                self.local_shadow_cache.commit(&prepared.local_tile_keys);
+                self.local_shadow_maps_never_rendered = false;
+            }
+            if any_static_shadow_dirty {
                 self.last_static_shadow_ver = static_shadow_ver;
-                self.shadow_maps_never_rendered = false;
             }
             self.last_dynamic_shadow_ver = dynamic_shadow_ver;
             self.last_had_dynamic_shadows = has_dynamic_shadows;
         }
         self.last_shadow_pass_ran = shadow_dirty;
+        let has_active_cluster_lights =
+            prepared.uniform.gi_flags[2] > 0 || prepared.uniform.shadow_flags[3] > 0;
 
         let needs_surfel = compare_active
             || (!settings.debug_view.is_gbuffer_only()
@@ -7047,8 +7156,12 @@ impl SplatRenderer {
             static_shadow_ver.hash(&mut h);
             dynamic_shadow_ver.hash(&mut h);
             pool.generation.hash(&mut h);
-            for l in prepared.gpu_lights.iter().take(max_lights) {
+            let max_lights_gi = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
+            for l in prepared.gpu_lights.iter().take(max_lights_gi) {
                 bytemuck::bytes_of(l).hash(&mut h);
+            }
+            for al in prepared.gpu_area_lights.iter().take(max_area) {
+                bytemuck::bytes_of(al).hash(&mut h);
             }
             h.finish()
         };
@@ -7295,6 +7408,22 @@ impl SplatRenderer {
         } else {
             (Vec::new(), 0, 0)
         };
+        // Back-patch O(1) `vol_shadow_slot` index into each local `GpuLight` BEFORE uploading `lights_buf`!
+        for (slot_idx, sl) in vol_shadow_slots.iter().enumerate() {
+            let light_idx = sl.meta[0] as usize;
+            if sl.meta[2] != 0 && light_idx < (prepared.uniform.gi_flags[2] as usize) && slot_idx < 15 {
+                if let Some(gl) = prepared.gpu_lights.get_mut(light_idx) {
+                    set_gpu_light_vol_shadow_slot(gl, slot_idx as u32);
+                }
+            }
+        }
+        let max_lights = prepared.gpu_lights.len().min(MAX_LOCAL_LIGHTS + 1);
+        queue.write_buffer(
+            &self.res.lights_buf,
+            0,
+            bytemuck::cast_slice(&prepared.gpu_lights[..max_lights]),
+        );
+
         let vol_shadow_slot_rects: Vec<[u32; 4]> = vol_shadow_slots
             .iter()
             .map(|sl| {
@@ -7625,7 +7754,11 @@ impl SplatRenderer {
             dir_jobs: prepared.dir_jobs,
             local_jobs: prepared.local_jobs,
             shadow_dirty,
-            shadow_static_dirty,
+            dir_shadow_dirty,
+            dir_shadow_static_dirty,
+            local_shadow_dirty,
+            local_shadow_static_dirty,
+            has_active_cluster_lights,
             shadow_static_ranges,
             shadow_dynamic_ranges,
             run_surfel_gi,
@@ -9323,7 +9456,10 @@ impl SplatRenderer {
                 let local_jobs = prep.local_jobs.clone();
                 let splat_count = prep.splat_count;
                 let cluster_count = prep.cluster_count;
-                let shadow_static_dirty = prep.shadow_static_dirty;
+                let dir_shadow_dirty = prep.dir_shadow_dirty;
+                let dir_shadow_static_dirty = prep.dir_shadow_static_dirty;
+                let local_shadow_dirty = prep.local_shadow_dirty;
+                let local_shadow_static_dirty = prep.local_shadow_static_dirty;
                 let static_ranges = prep.shadow_static_ranges.clone();
                 let dynamic_ranges = prep.shadow_dynamic_ranges.clone();
                 graph.add_pass(
@@ -9370,8 +9506,8 @@ impl SplatRenderer {
                             .len()
                             .min(MAX_SHADOW_JOBS.saturating_sub(dir_job_count));
 
-                        // 1. Static Shadow Bake (GPU-Driven Cluster Frustum + Texel-Locked LOD Culling!)
-                        if shadow_static_dirty && splat_count > 0 {
+                        // 1. Decoupled Static Shadow Bake (CSM & Local Atlas invalidated independently!)
+                        if (dir_shadow_static_dirty || local_shadow_static_dirty) && splat_count > 0 {
                             if cluster_count > 0 {
                                 let cl_keys = [
                                     PhysicalBindingKey::buffer(res.ids.shadow_pass_buf, 0),
@@ -9402,115 +9538,119 @@ impl SplatRenderer {
                                         )
                                     },
                                 );
-                                for (j_i, job) in dir_jobs.iter().take(dir_job_count).enumerate() {
-                                    res.shadow_culler.encode_cull_job(
-                                        ctx.encoder,
-                                        j_i,
-                                        cluster_count,
-                                    );
-                                    let mut rpass = ctx.encoder.begin_render_pass(
-                                        &wgpu::RenderPassDescriptor {
-                                            label: Some("dir_csm_shadow_static_clustered_pass"),
-                                            color_attachments: &[],
-                                            depth_stencil_attachment: Some(
-                                                wgpu::RenderPassDepthStencilAttachment {
-                                                    view: shadows.dir_static_view,
-                                                    depth_ops: Some(wgpu::Operations {
-                                                        load: if j_i == 0 {
-                                                            wgpu::LoadOp::Clear(1.0)
-                                                        } else {
-                                                            wgpu::LoadOp::Load
-                                                        },
-                                                        store: wgpu::StoreOp::Store,
-                                                    }),
-                                                    stencil_ops: None,
-                                                },
-                                            ),
-                                            timestamp_writes: res
-                                                .gpu_profiler
-                                                .render_writes("dir_csm_shadow_static"),
-                                            occlusion_query_set: None,
-                                        },
-                                    );
-                                    rpass.set_pipeline(&res.splat_shadow_clustered_pipeline);
-                                    rpass.set_viewport(
-                                        job.viewport[0],
-                                        job.viewport[1],
-                                        job.viewport[2],
-                                        job.viewport[3],
-                                        0.0,
-                                        1.0,
-                                    );
-                                    rpass.set_scissor_rect(
-                                        job.viewport[0] as u32,
-                                        job.viewport[1] as u32,
-                                        job.viewport[2] as u32,
-                                        job.viewport[3] as u32,
-                                    );
-                                    rpass.set_bind_group(
-                                        0,
-                                        bg_clustered.as_ref(),
-                                        &[(j_i as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
-                                    );
-                                    rpass.draw_indirect(res.shadow_culler.draw_indirect_buf(), 0);
+                                if dir_shadow_static_dirty {
+                                    for (j_i, job) in dir_jobs.iter().take(dir_job_count).enumerate() {
+                                        res.shadow_culler.encode_cull_job(
+                                            ctx.encoder,
+                                            j_i,
+                                            cluster_count,
+                                        );
+                                        let mut rpass = ctx.encoder.begin_render_pass(
+                                            &wgpu::RenderPassDescriptor {
+                                                label: Some("dir_csm_shadow_static_clustered_pass"),
+                                                color_attachments: &[],
+                                                depth_stencil_attachment: Some(
+                                                    wgpu::RenderPassDepthStencilAttachment {
+                                                        view: shadows.dir_static_view,
+                                                        depth_ops: Some(wgpu::Operations {
+                                                            load: if j_i == 0 {
+                                                                wgpu::LoadOp::Clear(1.0)
+                                                            } else {
+                                                                wgpu::LoadOp::Load
+                                                            },
+                                                            store: wgpu::StoreOp::Store,
+                                                        }),
+                                                        stencil_ops: None,
+                                                    },
+                                                ),
+                                                timestamp_writes: res
+                                                    .gpu_profiler
+                                                    .render_writes("dir_csm_shadow_static"),
+                                                occlusion_query_set: None,
+                                            },
+                                        );
+                                        rpass.set_pipeline(&res.splat_shadow_clustered_pipeline);
+                                        rpass.set_viewport(
+                                            job.viewport[0],
+                                            job.viewport[1],
+                                            job.viewport[2],
+                                            job.viewport[3],
+                                            0.0,
+                                            1.0,
+                                        );
+                                        rpass.set_scissor_rect(
+                                            job.viewport[0] as u32,
+                                            job.viewport[1] as u32,
+                                            job.viewport[2] as u32,
+                                            job.viewport[3] as u32,
+                                        );
+                                        rpass.set_bind_group(
+                                            0,
+                                            bg_clustered.as_ref(),
+                                            &[(j_i as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
+                                        );
+                                        rpass.draw_indirect(res.shadow_culler.draw_indirect_buf(), 0);
+                                    }
                                 }
-                                for (l_i, job) in
-                                    local_jobs.iter().take(local_job_count).enumerate()
-                                {
-                                    let job_idx = dir_job_count + l_i;
-                                    res.shadow_culler.encode_cull_job(
-                                        ctx.encoder,
-                                        job_idx,
-                                        cluster_count,
-                                    );
-                                    let mut rpass = ctx.encoder.begin_render_pass(
-                                        &wgpu::RenderPassDescriptor {
-                                            label: Some("local_atlas_shadow_static_clustered_pass"),
-                                            color_attachments: &[],
-                                            depth_stencil_attachment: Some(
-                                                wgpu::RenderPassDepthStencilAttachment {
-                                                    view: shadows.local_static_view,
-                                                    depth_ops: Some(wgpu::Operations {
-                                                        load: if l_i == 0 {
-                                                            wgpu::LoadOp::Clear(1.0)
-                                                        } else {
-                                                            wgpu::LoadOp::Load
-                                                        },
-                                                        store: wgpu::StoreOp::Store,
-                                                    }),
-                                                    stencil_ops: None,
-                                                },
-                                            ),
-                                            timestamp_writes: res
-                                                .gpu_profiler
-                                                .render_writes("local_atlas_shadow_static"),
-                                            occlusion_query_set: None,
-                                        },
-                                    );
-                                    rpass.set_pipeline(&res.splat_shadow_clustered_pipeline);
-                                    rpass.set_viewport(
-                                        job.viewport[0],
-                                        job.viewport[1],
-                                        job.viewport[2],
-                                        job.viewport[3],
-                                        0.0,
-                                        1.0,
-                                    );
-                                    rpass.set_scissor_rect(
-                                        job.viewport[0] as u32,
-                                        job.viewport[1] as u32,
-                                        job.viewport[2] as u32,
-                                        job.viewport[3] as u32,
-                                    );
-                                    rpass.set_bind_group(
-                                        0,
-                                        bg_clustered.as_ref(),
-                                        &[(job_idx as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
-                                    );
-                                    rpass.draw_indirect(res.shadow_culler.draw_indirect_buf(), 0);
+                                if local_shadow_static_dirty {
+                                    for (l_i, job) in
+                                        local_jobs.iter().take(local_job_count).enumerate()
+                                    {
+                                        let job_idx = dir_job_count + l_i;
+                                        res.shadow_culler.encode_cull_job(
+                                            ctx.encoder,
+                                            job_idx,
+                                            cluster_count,
+                                        );
+                                        let mut rpass = ctx.encoder.begin_render_pass(
+                                            &wgpu::RenderPassDescriptor {
+                                                label: Some("local_atlas_shadow_static_clustered_pass"),
+                                                color_attachments: &[],
+                                                depth_stencil_attachment: Some(
+                                                    wgpu::RenderPassDepthStencilAttachment {
+                                                        view: shadows.local_static_view,
+                                                        depth_ops: Some(wgpu::Operations {
+                                                            load: if l_i == 0 {
+                                                                wgpu::LoadOp::Clear(1.0)
+                                                            } else {
+                                                                wgpu::LoadOp::Load
+                                                            },
+                                                            store: wgpu::StoreOp::Store,
+                                                        }),
+                                                        stencil_ops: None,
+                                                    },
+                                                ),
+                                                timestamp_writes: res
+                                                    .gpu_profiler
+                                                    .render_writes("local_atlas_shadow_static"),
+                                                occlusion_query_set: None,
+                                            },
+                                        );
+                                        rpass.set_pipeline(&res.splat_shadow_clustered_pipeline);
+                                        rpass.set_viewport(
+                                            job.viewport[0],
+                                            job.viewport[1],
+                                            job.viewport[2],
+                                            job.viewport[3],
+                                            0.0,
+                                            1.0,
+                                        );
+                                        rpass.set_scissor_rect(
+                                            job.viewport[0] as u32,
+                                            job.viewport[1] as u32,
+                                            job.viewport[2] as u32,
+                                            job.viewport[3] as u32,
+                                        );
+                                        rpass.set_bind_group(
+                                            0,
+                                            bg_clustered.as_ref(),
+                                            &[(job_idx as u32) * (SHADOW_UNIFORM_STRIDE as u32)],
+                                        );
+                                        rpass.draw_indirect(res.shadow_culler.draw_indirect_buf(), 0);
+                                    }
                                 }
                             } else {
-                                if dir_job_count > 0 {
+                                if dir_shadow_static_dirty && dir_job_count > 0 {
                                     let mut rpass = ctx.encoder.begin_render_pass(
                                         &wgpu::RenderPassDescriptor {
                                             label: Some("dir_csm_shadow_static_pass"),
@@ -9560,7 +9700,7 @@ impl SplatRenderer {
                                     }
                                 }
 
-                                if local_job_count > 0 {
+                                if local_shadow_static_dirty && local_job_count > 0 {
                                     let mut rpass = ctx.encoder.begin_render_pass(
                                         &wgpu::RenderPassDescriptor {
                                             label: Some("local_atlas_shadow_static_pass"),
@@ -9613,8 +9753,8 @@ impl SplatRenderer {
                             }
                         }
 
-                        // 2. Hardware GPU depth blit: Static Cache -> Active Shadow Map (~0.08 ms)
-                        if dir_job_count > 0 {
+                        // 2. Hardware GPU depth blit: Static Cache -> Active Shadow Map (~0.08 ms, decoupled!)
+                        if dir_shadow_dirty && dir_job_count > 0 {
                             ctx.encoder.copy_texture_to_texture(
                                 shadows.dir_static_tex.as_image_copy(),
                                 shadows.dir_tex.as_image_copy(),
@@ -9625,7 +9765,7 @@ impl SplatRenderer {
                                 },
                             );
                         }
-                        if local_job_count > 0 {
+                        if local_shadow_dirty && local_job_count > 0 {
                             ctx.encoder.copy_texture_to_texture(
                                 shadows.local_static_tex.as_image_copy(),
                                 shadows.local_tex.as_image_copy(),
@@ -9639,7 +9779,7 @@ impl SplatRenderer {
 
                         // 3. Dynamic Shadow Overlay (`LoadOp::Load` preserves cached static depth!)
                         if !dynamic_ranges.is_empty() && splat_count > 0 {
-                            if dir_job_count > 0 {
+                            if dir_shadow_dirty && dir_job_count > 0 {
                                 let mut rpass = ctx.encoder.begin_render_pass(
                                     &wgpu::RenderPassDescriptor {
                                         label: Some("dir_csm_shadow_dynamic_pass"),
@@ -9687,7 +9827,7 @@ impl SplatRenderer {
                                 }
                             }
 
-                            if local_job_count > 0 {
+                            if local_shadow_dirty && local_job_count > 0 {
                                 let mut rpass = ctx.encoder.begin_render_pass(
                                     &wgpu::RenderPassDescriptor {
                                         label: Some("local_atlas_shadow_dynamic_pass"),
@@ -9849,6 +9989,7 @@ impl SplatRenderer {
                                 PhysicalBindingKey::texture(wrc_c1_sh_prev_pid, 0),
                                 PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
                                 PhysicalBindingKey::texture(wrc_far_sh_prev_pid, 0),
+                                PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                             ];
                             let inject_bg = ctx.bind_cache.get_or_create(
                                 res.surfel_inject_layout_key,
@@ -9872,6 +10013,7 @@ impl SplatRenderer {
                                         wrc_c1_sh_prev_view,
                                         &res.world_rc.u_bufs[0],
                                         wrc_far_sh_prev_view,
+                                        &res.area_lights_buf,
                                     )
                                 },
                             );
@@ -9966,15 +10108,16 @@ impl SplatRenderer {
             }
         }
 
-        // ─── Pass 3C: A3 3D Clustered Froxel Light Culling (16x9x16, Ortho+Persp) ──
-        let cluster_counts = graph.create_buffer(RgBufferDesc::new(
-            "cluster_light_counts",
-            (CLUSTER_TOTAL as u64) * 4,
-        ));
+        // ─── Pass 3C: A3 3D Clustered Froxel Light Culling (16x9x24, WG Shared Memory, Ortho+Persp) ──
+        let cluster_counts = graph.create_buffer(
+            RgBufferDesc::new("cluster_light_counts", (CLUSTER_TOTAL as u64) * 4)
+                .with_usage(wgpu::BufferUsages::COPY_DST),
+        );
         let cluster_indices = graph.create_buffer(RgBufferDesc::new(
             "cluster_light_indices",
             (CLUSTER_TOTAL as u64) * (MAX_LIGHTS_PER_CLUSTER as u64) * 4,
         ));
+        let has_active_cluster_lights = prep.has_active_cluster_lights;
         graph.add_pass(
             "cluster_froxel_pass",
             RgPassFlags::NONE,
@@ -9982,12 +10125,18 @@ impl SplatRenderer {
                 pb.write_buf(cluster_counts).write_buf(cluster_indices);
             },
             move |ctx| {
+                if !has_active_cluster_lights {
+                    // Zero-light fast path: clear counts buffer directly on GPU without dispatching compute!
+                    ctx.encoder.clear_buffer(ctx.resources.buffer(cluster_counts), 0, None);
+                    return;
+                }
                 let keys = [
                     PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
                     PhysicalBindingKey::buffer(res.ids.lighting_buf, 0),
                     PhysicalBindingKey::buffer(res.ids.lights_buf, 0),
                     ctx.resources.buf_binding_key(cluster_counts),
                     ctx.resources.buf_binding_key(cluster_indices),
+                    PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.cluster_froxel_layout_key,
@@ -10001,16 +10150,18 @@ impl SplatRenderer {
                             &res.lights_buf,
                             ctx.resources.buffer(cluster_counts),
                             ctx.resources.buffer(cluster_indices),
+                            &res.area_lights_buf,
                         )
                     },
                 );
                 let mut cpass = ctx.encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                     label: Some("cluster_froxel_pass"),
-                    timestamp_writes: None,
+                    timestamp_writes: res.gpu_profiler.compute_writes("cluster_froxel"),
                 });
                 cpass.set_pipeline(&res.cluster_froxel_pipeline);
                 cpass.set_bind_group(0, bg.as_ref(), &[]);
-                cpass.dispatch_workgroups(CLUSTER_TOTAL.div_ceil(64), 1, 1);
+                // 1 workgroup (64 threads) per (cx, cy) tile -> 64x shared-memory View-Space transform reuse!
+                cpass.dispatch_workgroups(CLUSTER_X, CLUSTER_Y, 1);
             },
         );
 
@@ -10805,6 +10956,8 @@ impl SplatRenderer {
                     PhysicalBindingKey::sampler(res.ids.linear_sampler),
                     PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                     dir_cookie_key,
+                    PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                    PhysicalBindingKey::texture(res.ids.ltc_lut_tex, 0),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.deferred_pbr_layout_key,
@@ -10833,6 +10986,8 @@ impl SplatRenderer {
                             &res.linear_sampler,
                             &res.blue_noise_view,
                             dir_cookie_view,
+                            &res.area_lights_buf,
+                            &res.ltc_lut_view,
                         )
                     },
                 );
@@ -11371,6 +11526,8 @@ impl SplatRenderer {
                         PhysicalBindingKey::sampler(res.ids.linear_sampler),
                         PhysicalBindingKey::texture(res.ids.blue_noise_tex, 0),
                         dir_cookie_key,
+                        PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                        PhysicalBindingKey::texture(res.ids.ltc_lut_tex, 0),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.deferred_pbr_layout_key,
@@ -11399,6 +11556,8 @@ impl SplatRenderer {
                                 &res.linear_sampler,
                                 &res.blue_noise_view,
                                 dir_cookie_view,
+                                &res.area_lights_buf,
+                                &res.ltc_lut_view,
                             )
                         },
                     );
@@ -11598,6 +11757,7 @@ impl SplatRenderer {
                             ctx.resources.buf_binding_key(cluster_indices),
                             ctx.resources.buf_binding_key(vol_shadow_slots_rg),
                             PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
+                            PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                         ];
                         let bg0 = ctx.bind_cache.get_or_create(
                             res.volfog_inject_layout0_key,
@@ -11616,6 +11776,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 6, resource: ctx.resources.buffer(cluster_indices).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
                                         wgpu::BindGroupEntry { binding: 8, resource: res.world_rc.u_bufs[0].as_entire_binding() },
+                                        wgpu::BindGroupEntry { binding: 9, resource: res.area_lights_buf.as_entire_binding() },
                                     ],
                                 })
                             },
@@ -11839,6 +12000,7 @@ impl SplatRenderer {
                         ctx.resources.buf_binding_key(cluster_counts),
                         ctx.resources.buf_binding_key(cluster_indices),
                         ctx.resources.buf_binding_key(vol_shadow_slots_rg),
+                        PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                     ];
                     let bg0 = ctx.bind_cache.get_or_create(res.vol_raymarch_layout0_key, &keys0, || {
                         ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -11855,6 +12017,7 @@ impl SplatRenderer {
                                 wgpu::BindGroupEntry { binding: 7, resource: ctx.resources.buffer(cluster_counts).as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 8, resource: ctx.resources.buffer(cluster_indices).as_entire_binding() },
                                 wgpu::BindGroupEntry { binding: 9, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
+                                wgpu::BindGroupEntry { binding: 10, resource: res.area_lights_buf.as_entire_binding() },
                             ],
                         })
                     });
@@ -11961,6 +12124,7 @@ impl SplatRenderer {
                                 ctx.resources.buf_binding_key(cluster_counts),
                                 ctx.resources.buf_binding_key(cluster_indices),
                                 ctx.resources.buf_binding_key(vol_shadow_slots_rg),
+                                PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                             ];
                             let bg0 = ctx.bind_cache.get_or_create(
                                 res.vol_splat_shade_layout0_key,
@@ -11982,6 +12146,7 @@ impl SplatRenderer {
                                             wgpu::BindGroupEntry { binding: 9, resource: ctx.resources.buffer(cluster_counts).as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 10, resource: ctx.resources.buffer(cluster_indices).as_entire_binding() },
                                             wgpu::BindGroupEntry { binding: 11, resource: ctx.resources.buffer(vol_shadow_slots_rg).as_entire_binding() },
+                                            wgpu::BindGroupEntry { binding: 12, resource: res.area_lights_buf.as_entire_binding() },
                                         ],
                                     })
                                 },
@@ -16121,7 +16286,11 @@ impl SplatRenderer {
             dir_jobs: Vec::new(),
             local_jobs: Vec::new(),
             shadow_dirty: false,
-            shadow_static_dirty: false,
+            dir_shadow_dirty: false,
+            dir_shadow_static_dirty: false,
+            local_shadow_dirty: false,
+            local_shadow_static_dirty: false,
+            has_active_cluster_lights: false,
             shadow_static_ranges: Vec::new(),
             shadow_dynamic_ranges: Vec::new(),
             run_surfel_gi: false,
@@ -17148,6 +17317,7 @@ fn make_cluster_froxel_bg(
     lights: &wgpu::Buffer,
     counts: &wgpu::Buffer,
     indices: &wgpu::Buffer,
+    area_lights: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("cluster_froxel_bg"),
@@ -17158,6 +17328,7 @@ fn make_cluster_froxel_bg(
             wgpu::BindGroupEntry { binding: 2, resource: lights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 3, resource: counts.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 4, resource: indices.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 5, resource: area_lights.as_entire_binding() },
         ],
     })
 }
@@ -17246,6 +17417,7 @@ fn make_surfel_inject_bg(
     wrc_c1_sh_prev: &wgpu::TextureView,
     wrc_u: &wgpu::Buffer,
     wrc_far_sh_prev: &wgpu::TextureView,
+    area_lights: &wgpu::Buffer,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("surfel_inject_bg"),
@@ -17266,6 +17438,7 @@ fn make_surfel_inject_bg(
             wgpu::BindGroupEntry { binding: 13, resource: wgpu::BindingResource::TextureView(wrc_c1_sh_prev) },
             wgpu::BindGroupEntry { binding: 14, resource: wrc_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(wrc_far_sh_prev) },
+            wgpu::BindGroupEntry { binding: 16, resource: area_lights.as_entire_binding() },
         ],
     })
 }
@@ -17631,6 +17804,8 @@ fn make_deferred_pbr_bg(
     linear_sampler: &wgpu::Sampler,
     blue_noise: &wgpu::TextureView,
     dir_cookie: &wgpu::TextureView,
+    area_lights: &wgpu::Buffer,
+    ltc_lut: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("deferred_pbr_bg"),
@@ -17656,6 +17831,8 @@ fn make_deferred_pbr_bg(
             wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::Sampler(linear_sampler) },
             wgpu::BindGroupEntry { binding: 18, resource: wgpu::BindingResource::TextureView(blue_noise) },
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(dir_cookie) },
+            wgpu::BindGroupEntry { binding: 20, resource: area_lights.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(ltc_lut) },
         ],
     })
 }
@@ -18022,6 +18199,7 @@ fn make_debug_resolve_bg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::lighting::prepare_frame_lighting;
     use engine_core::palette::builtin_palettes;
     use engine_gpu::context::GpuContext;
     use engine_splat::baker::{bake_scene_script, preset_floating_island};
@@ -23972,6 +24150,292 @@ mod tests {
         assert!(
             blue_ok > total_samples * 8 / 10,
             "Backdrop must remain cleanly blue (blue_ok={blue_ok}/{total_samples})"
+        );
+    }
+
+    #[test]
+    fn punctual_128_lights_decoupled_shadow_cache_and_froxel_verify() {
+        use engine_core::lighting::{LocalLightKind, SceneLightingInput, SceneLocalLight};
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.pixel_scale = 2;
+        settings.sun_intensity = 0.0;
+        settings.ambient_strength = 0.0;
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        settings.use_color_ramps = false;
+
+        let world = bake_scene_script(&preset_floating_island(), None);
+        let mut pool = GpuSplatPool::new(&gpu.device, world.splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &world.splats);
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.frame_bounds(world.center(), world.radius());
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            settings.pixel_scale,
+            &palettes[0],
+            &settings,
+        );
+
+        let c = world.center();
+        let mut lit = SceneLightingInput::default();
+        lit.sky.enabled = false;
+        lit.sun_cast_shadows = true;
+        lit.scene_bounds_min = world.bounds_min.to_array();
+        lit.scene_bounds_max = world.bounds_max.to_array();
+
+        // Populate 128 Punctual Lights (Point + Spot, 6 shadow casters)
+        for i in 0..128u32 {
+            let angle = (i as f32) * 0.45;
+            let ring_r = 0.8 + ((i % 6) as f32) * 0.55;
+            let pos = [
+                c.x + angle.cos() * ring_r,
+                c.y + 1.4 + ((i % 3) as f32) * 0.4,
+                c.z + angle.sin() * ring_r,
+            ];
+            let is_spot = (i % 3) == 0;
+            lit.local_lights.push(SceneLocalLight {
+                kind: if is_spot {
+                    LocalLightKind::Spot
+                } else {
+                    LocalLightKind::Point
+                },
+                position: pos,
+                direction: [0.0, -1.0, 0.0],
+                color_srgb: if i % 2 == 0 {
+                    [1.0, 0.72, 0.42]
+                } else {
+                    [0.45, 0.78, 1.0]
+                },
+                intensity: 3.5,
+                radius: 5.5,
+                source_radius: 0.06,
+                inner_cone_deg: 20.0,
+                outer_cone_deg: 45.0,
+                cast_shadows: i < 6,
+                ..Default::default()
+            });
+        }
+        renderer.set_scene_lighting(lit);
+
+        // Render frame 1 (populates both CSM & Local Shadow Atlas)
+        let (_, _, rgba1) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let avg1: f64 = rgba1
+            .chunks_exact(4)
+            .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+            .sum::<f64>()
+            / (rgba1.len() / 4) as f64;
+        assert!(
+            avg1 > 20.0,
+            "128 punctual lights should strongly illuminate scene (avg luma={avg1:.2})"
+        );
+        let local_sig_before = renderer.last_local_shadow_signature;
+        let dir_sig_before = renderer.last_dir_shadow_signature;
+
+        // Pan camera slightly so CSM cascade 0 shifts, while static local lights stay untouched!
+        camera.target += glam::Vec3::new(0.45, 0.0, -0.35);
+        let (_, _, rgba2) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let avg2: f64 = rgba2
+            .chunks_exact(4)
+            .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+            .sum::<f64>()
+            / (rgba2.len() / 4) as f64;
+        assert!(avg2 > 15.0, "Panned frame must remain illuminated (avg2={avg2:.2})");
+        assert_ne!(
+            dir_sig_before, renderer.last_dir_shadow_signature,
+            "Camera pan should update directional CSM signature"
+        );
+        assert_eq!(
+            local_sig_before, renderer.last_local_shadow_signature,
+            "Camera pan must NOT invalidate static Local Shadow Atlas signature!"
+        );
+    }
+
+    #[test]
+    fn area_lights_rect_disk_tube_ltc_and_dual_track_shadows_verify() {
+        use engine_core::lighting::{
+            AreaLightShadowMode, AreaLightShape, SceneAreaLight, SceneLightingInput,
+        };
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.pixel_scale = 2;
+        settings.sun_intensity = 0.0;
+        settings.ambient_strength = 0.0;
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        settings.use_color_ramps = false;
+
+        let world = bake_scene_script(&preset_floating_island(), None);
+        let mut pool = GpuSplatPool::new(&gpu.device, world.splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &world.splats);
+
+        let mut camera = OrbitCamera::new_isometric();
+        camera.frame_bounds(world.center(), world.radius());
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            320,
+            200,
+            settings.pixel_scale,
+            &palettes[0],
+            &settings,
+        );
+
+        let c = world.center();
+        let avg_luma = |rgba: &[u8]| -> f64 {
+            rgba.chunks_exact(4)
+                .map(|p| 0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64)
+                .sum::<f64>()
+                / (rgba.len() / 4).max(1) as f64
+        };
+
+        // 0. Dark baseline (no lights, no sky)
+        let mut base_lit = SceneLightingInput::default();
+        base_lit.sky.enabled = false;
+        base_lit.sun_cast_shadows = false;
+        base_lit.scene_bounds_min = world.bounds_min.to_array();
+        base_lit.scene_bounds_max = world.bounds_max.to_array();
+        renderer.set_scene_lighting(base_lit.clone());
+        let (_, _, dark_rgba) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let dark_luma = avg_luma(&dark_rgba);
+
+        // 1. Test Rect (Atlas PCSS), Disk (Voxel Cone), and Tube (Voxel Cone) Area Lights individually
+        for (label, shape, shadow_mode) in [
+            ("Rect+AtlasPCSS", AreaLightShape::Rect, AreaLightShadowMode::AtlasPcss),
+            ("Disk+VoxelCone", AreaLightShape::Disk, AreaLightShadowMode::VoxelCone),
+            ("Tube+VoxelCone", AreaLightShape::Tube, AreaLightShadowMode::VoxelCone),
+        ] {
+            let mut lit = base_lit.clone();
+            lit.area_lights.push(SceneAreaLight {
+                shape,
+                position: [c.x, c.y + 2.2, c.z + 0.6],
+                normal: [0.0, -1.0, 0.0],
+                right: [0.866, 0.0, 0.5], // Rolled 30 deg to verify 3D basis handling
+                up: [-0.5, 0.0, 0.866],
+                color_srgb: [1.0, 0.92, 0.82],
+                intensity: 12.0,
+                radius: 10.0,
+                width: 2.0,
+                height: 1.2,
+                tube_radius: 0.14,
+                barn_door_angle_deg: 65.0,
+                barn_door_length: if shape == AreaLightShape::Rect { 0.4 } else { 0.0 },
+                two_sided: false,
+                cast_shadows: true,
+                shadow_mode,
+                voxel_shadow_strength: 0.75,
+            });
+            renderer.set_scene_lighting(lit);
+            let (_, _, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &world.splats,
+                &camera,
+                &settings,
+                0.0,
+                1,
+            );
+            let luma = avg_luma(&rgba);
+            assert!(
+                luma > dark_luma + 8.0,
+                "Area light {label} must illuminate scene significantly above dark baseline ({dark_luma:.2}), got {luma:.2}"
+            );
+        }
+
+        // 2. Verify Single-Sided vs Two-Sided on an upward-facing Rect above the island:
+        //    When facing AWAY (+Y) and single-sided, it must emit ~0 direct light; when two_sided=true, it lights up!
+        let mut back_single = base_lit.clone();
+        back_single.area_lights.push(SceneAreaLight {
+            shape: AreaLightShape::Rect,
+            position: [c.x, c.y + 2.2, c.z],
+            normal: [0.0, 1.0, 0.0], // Facing UP, away from island below!
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, 1.0],
+            color_srgb: [1.0, 0.95, 0.9],
+            intensity: 14.0,
+            radius: 10.0,
+            width: 2.0,
+            height: 2.0,
+            two_sided: false,
+            cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::None,
+            ..Default::default()
+        });
+        renderer.set_scene_lighting(back_single.clone());
+        let (_, _, single_rgba) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let single_luma = avg_luma(&single_rgba);
+
+        back_single.area_lights[0].two_sided = true;
+        renderer.set_scene_lighting(back_single);
+        let (_, _, two_rgba) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let two_luma = avg_luma(&two_rgba);
+        assert!(
+            two_luma > single_luma + 8.0,
+            "Two-sided Rect area light ({two_luma:.2}) must illuminate behind its normal, unlike single-sided ({single_luma:.2})"
         );
     }
 }

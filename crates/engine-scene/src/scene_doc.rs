@@ -2878,11 +2878,13 @@ pub fn collect_scene_lighting_input(
     settings: &RenderSettings,
 ) -> engine_core::lighting::SceneLightingInput {
     use engine_core::lighting::{
-        LocalLightKind, MAX_LOCAL_LIGHTS, SceneLightingInput, SceneLocalLight, SceneSkyLight,
+        LocalLightKind, MAX_AREA_LIGHTS, MAX_LOCAL_LIGHTS, SceneAreaLight, SceneLightingInput,
+        SceneLocalLight, SceneSkyLight,
     };
 
     let mut out = SceneLightingInput {
         local_lights: Vec::new(),
+        area_lights: Vec::new(),
         sky: SceneSkyLight {
             zenith_srgb: [
                 (settings.background_srgb[0] * 1.4 + 0.12).min(1.0),
@@ -2973,7 +2975,8 @@ pub fn collect_scene_lighting_input(
             }
         }
 
-        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+        let max_collect_local = MAX_LOCAL_LIGHTS * 4;
+        if out.local_lights.len() < max_collect_local {
             if let Ok(pl) = world.ecs.get::<&PointLightComp>(e) {
                 if pl.enabled && pl.intensity > 0.0 && pl.radius > 0.01 {
                     out.local_lights.push(SceneLocalLight {
@@ -2996,7 +2999,7 @@ pub fn collect_scene_lighting_input(
             }
         }
 
-        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+        if out.local_lights.len() < max_collect_local {
             if let Ok(sl) = world.ecs.get::<&SpotLightComp>(e) {
                 if sl.enabled && sl.intensity > 0.0 && sl.radius > 0.01 {
                     out.local_lights.push(SceneLocalLight {
@@ -3019,24 +3022,45 @@ pub fn collect_scene_lighting_input(
             }
         }
 
-        if out.local_lights.len() < MAX_LOCAL_LIGHTS {
+        if out.area_lights.len() < MAX_AREA_LIGHTS * 2 {
             if let Ok(rl) = world.ecs.get::<&RectLightComp>(e) {
                 if rl.enabled && rl.intensity > 0.0 && rl.radius > 0.01 {
-                    out.local_lights.push(SceneLocalLight {
-                        kind: LocalLightKind::Rect,
+                    // Extract full orthonormal world basis (normal = -Z, right = +X, up = +Y)
+                    // respecting arbitrary 3D roll / pitch / yaw and scale on the light entity.
+                    let raw_x = global.transform_vector3(Vec3::X);
+                    let raw_y = global.transform_vector3(Vec3::Y);
+                    let scale_x = raw_x.length().max(1e-4);
+                    let scale_y = raw_y.length().max(1e-4);
+                    let mut right = (raw_x / scale_x) - emit_dir * (raw_x / scale_x).dot(emit_dir);
+                    if right.length_squared() < 1e-6 {
+                        let fallback_up = if emit_dir.y.abs() > 0.96 {
+                            Vec3::X
+                        } else {
+                            Vec3::Y
+                        };
+                        right = fallback_up.cross(emit_dir);
+                    }
+                    let right = right.normalize_or_zero();
+                    let up = right.cross(emit_dir).normalize_or_zero();
+
+                    out.area_lights.push(SceneAreaLight {
+                        shape: rl.shape,
                         position: world_pos.to_array(),
-                        direction: emit_dir.to_array(),
+                        normal: emit_dir.to_array(),
+                        right: right.to_array(),
+                        up: up.to_array(),
                         color_srgb: rl.color,
                         intensity: rl.intensity,
                         radius: rl.radius,
-                        source_radius: 0.5 * rl.width.max(rl.height),
-                        inner_cone_deg: 0.0,
-                        outer_cone_deg: 89.0,
-                        falloff_exponent: 2.0,
-                        use_inverse_squared: true,
-                        rect_width: rl.width.max(0.05),
-                        rect_height: rl.height.max(0.05),
-                        cast_shadows: false,
+                        width: (rl.width * scale_x).max(0.05),
+                        height: (rl.height * scale_y).max(0.05),
+                        tube_radius: (rl.tube_radius * scale_y).clamp(0.01, 4.0),
+                        barn_door_angle_deg: rl.barn_door_angle_deg.clamp(10.0, 88.0),
+                        barn_door_length: rl.barn_door_length.max(0.0),
+                        two_sided: rl.two_sided,
+                        cast_shadows: settings.lighting.shadows_enabled && rl.cast_shadows,
+                        shadow_mode: rl.shadow_mode,
+                        voxel_shadow_strength: rl.voxel_shadow_strength.clamp(0.0, 1.0),
                     });
                 }
             }

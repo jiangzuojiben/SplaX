@@ -2,7 +2,7 @@ use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::{CLUSTER_SIZE, SplatClusterGpu};
 
 const MAX_HIZ_MIPS: usize = 12;
-const MAX_SHADOW_CULL_SLOTS: usize = 68;
+const MAX_SHADOW_CULL_SLOTS: usize = 98;
 const SHADOW_CULL_STRIDE: u64 = 256;
 
 #[repr(C)]
@@ -30,7 +30,7 @@ pub struct ClusterCullUniform {
 pub struct ShadowCullUniform {
     /// `[cluster_count, num_wgs, mode (0=all, 1=static_only, 2=dynamic_only), lod_enabled]`
     pub counts_mode: [u32; 4],
-    /// `[texel_world_size, min_texel_ratio, 0.0, 0.0]`
+    /// `[ortho_texel_world_size, min_texel_ratio, persp_inv_focal, 0.0]`
     pub params: [f32; 4],
 }
 
@@ -983,6 +983,7 @@ impl GpuShadowClusterCuller {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn write_job_config(
         &self,
         queue: &wgpu::Queue,
@@ -990,6 +991,7 @@ impl GpuShadowClusterCuller {
         cluster_count: u32,
         mode: u32,
         texel_world_size: f32,
+        persp_inv_focal: f32,
         lod_enabled: bool,
     ) {
         if job_slot >= MAX_SHADOW_CULL_SLOTS {
@@ -998,7 +1000,7 @@ impl GpuShadowClusterCuller {
         let num_wgs = cluster_count.div_ceil(CLUSTER_SIZE).max(1);
         let u = ShadowCullUniform {
             counts_mode: [cluster_count, num_wgs, mode, if lod_enabled { 1 } else { 0 }],
-            params: [texel_world_size.max(0.0), 0.35, 0.0, 0.0],
+            params: [texel_world_size.max(0.0), 0.35, persp_inv_focal.max(0.0), 0.0],
         };
         queue.write_buffer(
             &self.cfg_buf,

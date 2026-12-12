@@ -261,8 +261,73 @@ fn build_surface_pbr(
     );
 }
 
-fn eval_ue5_direct_bxdf_area(
+struct SurfaceViewCache {
+    NoV: f32,
+    a: f32,
+    a2: f32,
+    cc_a2: f32,
+    energy_w_ms: vec3<f32>,
+    energy_diff_preserve: f32,
+    eon_r: f32,
+    eon_af: f32,
+    eon_one_minus_ev: f32,
+    eon_ms_coeff: vec3<f32>,
+};
+
+// Precompute all view-only PBR, Multi-Scattering Energy Conservation (3x pow!), and EON diffuse
+// terms ONCE per pixel instead of repeating them for the Sun + every clustered local light.
+fn prepare_surface_view_cache(s: SurfacePbr, n: vec3<f32>, v: vec3<f32>) -> SurfaceViewCache {
+    let NoV = clamp(abs(dot(n, v)) + 1e-5, 1e-5, 1.0);
+    let a = s.roughness * s.roughness;
+    let a2 = max(a * a, 1e-5);
+    let cc_a = s.clear_coat_roughness * s.clear_coat_roughness;
+    let cc_a2 = max(cc_a * cc_a, 1e-5);
+    let energy = compute_energy_conservation(s.f0, s.f90, s.roughness, NoV);
+
+    let r = clamp(s.roughness * 0.4, 0.0, 1.0);
+    let af = 1.0 / (1.0 + (0.5 - 2.0 / (3.0 * PI)) * r);
+    let nv2 = NoV * NoV;
+    let g_v = 0.0571085289 * NoV + 0.491881867 * nv2 - 0.332181442 * nv2 * NoV + 0.0714429953 * nv2 * nv2;
+    let e_v = af * (1.0 + r * g_v);
+    let avg_e = af * (1.0 + r * (2.0 / 3.0 - 28.0 / (15.0 * PI)));
+    let rho_ms = (s.diffuse_color * s.diffuse_color)
+        * (avg_e / max(vec3<f32>(1.0) - s.diffuse_color * (1.0 - avg_e), vec3<f32>(1e-4)));
+    let one_minus_ev = max(1.0 - e_v, 0.0);
+    let ms_coeff = rho_ms * (INV_PI * one_minus_ev / max(1.0 - avg_e, 1e-4));
+
+    return SurfaceViewCache(
+        NoV,
+        a,
+        a2,
+        cc_a2,
+        energy.w_multiscatter,
+        energy.diffuse_preserve,
+        r,
+        af,
+        one_minus_ev,
+        ms_coeff
+    );
+}
+
+fn diffuse_eon_cached(
+    diffuse_color: vec3<f32>,
+    vc: SurfaceViewCache,
+    NoL: f32,
+    VoL: f32
+) -> vec3<f32> {
+    let s = VoL - NoL * vc.NoV;
+    let stinv = select(s, s / max(max(NoL, vc.NoV), 1e-4), s > 0.0);
+    let f_ss = diffuse_color * (vc.eon_af * INV_PI * (1.0 + vc.eon_r * stinv));
+    let nl2 = NoL * NoL;
+    let g_l = 0.0571085289 * NoL + 0.491881867 * nl2 - 0.332181442 * nl2 * NoL + 0.0714429953 * nl2 * nl2;
+    let e_l = vc.eon_af * (1.0 + vc.eon_r * g_l);
+    let f_ms = vc.eon_ms_coeff * max(1.0 - e_l, 0.0);
+    return max(f_ss + f_ms, vec3<f32>(0.0));
+}
+
+fn eval_ue5_direct_bxdf_cached(
     s: SurfacePbr,
+    vc: SurfaceViewCache,
     n: vec3<f32>,
     v: vec3<f32>,
     l_diff: vec3<f32>,
@@ -276,11 +341,8 @@ fn eval_ue5_direct_bxdf_area(
     let NoL_raw = dot(n, l_diff);
     let NoL_diff = max(NoL_raw, 0.0);
     let NoL_spec = max(dot(n, l_spec), 0.0);
-    let NoV_raw = dot(n, v);
-    let NoV = clamp(abs(NoV_raw) + 1e-5, 1e-5, 1.0);
     let VoL_diff = dot(v, l_diff);
 
-    // Compute true signed half-vector dot products (avoids fake silhouette rims when dot(n, v) < 0)
     let h_raw = l_spec + v;
     let h_len_sq = dot(h_raw, h_raw);
     var NoH = 0.0;
@@ -291,26 +353,21 @@ fn eval_ue5_direct_bxdf_area(
         VoH = clamp(dot(v, h), 0.0, 1.0);
     }
 
-    let a = s.roughness * s.roughness;
-    let a2 = max(a * a, 1e-5);
-    let a2_spec = clamp(a2 + spec_a2_light, 1e-5, 1.0);
-    let spec_energy_norm = a2 / a2_spec;
-    let energy = compute_energy_conservation(s.f0, s.f90, s.roughness, NoV);
+    let a2_spec = clamp(vc.a2 + spec_a2_light, 1e-5, 1.0);
+    let spec_energy_norm = vc.a2 / a2_spec;
 
-    let base_diff = diffuse_eon(s.diffuse_color, s.roughness, NoV, NoL_diff, VoL_diff) * energy.diffuse_preserve;
-    let base_spec = (d_ggx(a2_spec, NoH) * spec_energy_norm * vis_smith_joint_approx(a2_spec, NoV, NoL_spec))
+    let base_diff = diffuse_eon_cached(s.diffuse_color, vc, NoL_diff, VoL_diff) * vc.energy_diff_preserve;
+    let base_spec = (d_ggx(a2_spec, NoH) * spec_energy_norm * vis_smith_joint_approx(a2_spec, vc.NoV, NoL_spec))
         * f_schlick(s.f0, s.f90, VoH)
-        * energy.w_multiscatter;
+        * vc.energy_w_ms;
 
     switch (s.shading_model) {
         case SHADING_CLEAR_COAT: {
             let cc = clamp(s.clear_coat, 0.0, 1.0);
-            let cc_a = s.clear_coat_roughness * s.clear_coat_roughness;
-            let cc_a2 = max(cc_a * cc_a, 1e-5);
-            let cc_a2_spec = clamp(cc_a2 + spec_a2_light, 1e-5, 1.0);
-            let cc_energy_norm = cc_a2 / cc_a2_spec;
+            let cc_a2_spec = clamp(vc.cc_a2 + spec_a2_light, 1e-5, 1.0);
+            let cc_energy_norm = vc.cc_a2 / cc_a2_spec;
             let f_cc = f_schlick(vec3<f32>(0.04), 1.0, VoH);
-            let spec_cc = (d_ggx(cc_a2_spec, NoH) * cc_energy_norm * vis_smith_joint_approx(cc_a2_spec, NoV, NoL_spec)) * f_cc * cc;
+            let spec_cc = (d_ggx(cc_a2_spec, NoH) * cc_energy_norm * vis_smith_joint_approx(cc_a2_spec, vc.NoV, NoL_spec)) * f_cc * cc;
             let coat_atten = 1.0 - cc * f_cc.x;
             return DirectLighting(
                 base_diff * NoL_diff * coat_atten,
@@ -335,15 +392,26 @@ fn eval_ue5_direct_bxdf_area(
         case SHADING_CLOTH: {
             let cloth_weight = clamp(s.subsurface_opacity, 0.0, 1.0);
             let f_cloth = f_schlick(s.subsurface_color, 1.0, VoH);
-            let spec_cloth = (d_inv_ggx(a2, NoH) * vis_cloth(NoV, NoL_spec)) * f_cloth;
+            let spec_cloth = (d_inv_ggx(vc.a2, NoH) * vis_cloth(vc.NoV, NoL_spec)) * f_cloth;
             let spec = mix(base_spec, spec_cloth, cloth_weight);
             return DirectLighting(base_diff * NoL_diff, spec * NoL_spec, vec3<f32>(0.0));
         }
         default: {
-            // SHADING_DEFAULT_LIT
             return DirectLighting(base_diff * NoL_diff, base_spec * NoL_spec, vec3<f32>(0.0));
         }
     }
+}
+
+fn eval_ue5_direct_bxdf_area(
+    s: SurfacePbr,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    l_diff: vec3<f32>,
+    l_spec: vec3<f32>,
+    spec_a2_light: f32
+) -> DirectLighting {
+    let vc = prepare_surface_view_cache(s, n, v);
+    return eval_ue5_direct_bxdf_cached(s, vc, n, v, l_diff, l_spec, spec_a2_light);
 }
 
 fn eval_ue5_direct_bxdf(s: SurfacePbr, n: vec3<f32>, v: vec3<f32>, l: vec3<f32>) -> DirectLighting {

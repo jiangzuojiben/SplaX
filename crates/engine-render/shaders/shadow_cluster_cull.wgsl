@@ -13,7 +13,7 @@ struct ShadowPassUniform {
 struct ShadowCullUniform {
     // x = cluster_count, y = num_wgs, z = mode (0=all, 1=static_only, 2=dynamic_only), w = lod_enabled
     counts_mode: vec4<u32>,
-    // x = texel_world_size, y = min_texel_ratio, z = _pad0, w = _pad1
+    // x = ortho texel_world_size, y = min_texel_ratio, z = perspective inv_focal (1.0 / proj_focal.x), w = _pad1
     params: vec4<f32>,
 };
 
@@ -142,7 +142,13 @@ fn cs_shadow_cull_eval(
                     }
 
                     // Texel-Locked sub-texel cull & shadow LOD (zero camera dependence -> zero shadow swimming!)
-                    if (frustum_vis && cfg.params.x > 1e-6) {
+                    // Ortho CSM uses constant `cfg.params.x`; Perspective local lights use `max(min_d, near) * inv_focal`!
+                    let local_texel_ws = select(
+                        max(min_d, near) * cfg.params.z,
+                        cfg.params.x,
+                        is_ortho
+                    );
+                    if (frustum_vis && local_texel_ws > 1e-6) {
                         var inst_scale = 1.0;
                         if (!is_world_live) {
                             inst_scale = max(
@@ -151,12 +157,12 @@ fn cs_shadow_cull_eval(
                             );
                         }
                         let world_max_r = c.max_scale * inst_scale * s_mult;
-                        if (world_max_r < cfg.params.y * cfg.params.x) {
+                        if (world_max_r < cfg.params.y * local_texel_ws) {
                             frustum_vis = false;
                         } else if (lod_enabled && count >= 64u) {
-                            // Fixed texel-locked budget based purely on world cluster radius / cascade texel size
+                            // Fixed texel-locked budget based purely on world cluster radius / local texel size
                             let world_cluster_r = max(c.sphere_radius * inst_scale, 1e-3);
-                            let texel_diameter = (2.0 * world_cluster_r) / cfg.params.x;
+                            let texel_diameter = (2.0 * world_cluster_r) / local_texel_ws;
                             let texel_area = texel_diameter * texel_diameter;
                             lod_k = clamp(texel_area * 1.5, 32.0, f32(count));
                         }

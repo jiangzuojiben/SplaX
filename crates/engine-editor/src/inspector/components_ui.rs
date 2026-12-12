@@ -2685,7 +2685,7 @@ impl ComponentInspector for RectLightInspector {
         "rect_light"
     }
     fn title(&self) -> &'static str {
-        "Rect Area Light"
+        "Area Light (LTC)"
     }
     fn icon(&self) -> &'static str {
         "▭"
@@ -2707,24 +2707,103 @@ impl ComponentInspector for RectLightInspector {
         _world_pos: Option<Vec3>,
         _ui_state: &mut InspectorUiState,
     ) -> ComponentEditOut {
+        use engine_ecs::components::{AreaLightShadowMode, AreaLightShape};
         let Some(mut rl) = bp.get_comp::<RectLightComp>("rect_light") else {
             return ComponentEditOut::default();
         };
         let mut changed = false;
         changed |= ui.checkbox(&mut rl.enabled, "Enabled").changed();
+
+        ui.horizontal(|ui| {
+            ui.label("Shape:");
+            egui::ComboBox::from_id_salt(("area_shape", id.0))
+                .selected_text(match rl.shape {
+                    AreaLightShape::Rect => "Rect",
+                    AreaLightShape::Disk => "Disk",
+                    AreaLightShape::Tube => "Tube",
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Rect, "Rect").changed();
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Disk, "Disk").changed();
+                    changed |= ui.selectable_value(&mut rl.shape, AreaLightShape::Tube, "Tube").changed();
+                });
+        });
+
         changed |= edit_rgb_f32(ui, "Color:", &mut rl.color);
         changed |= ui
             .add(egui::Slider::new(&mut rl.intensity, 0.0..=50.0).text("Intensity"))
             .changed();
         changed |= ui
-            .add(egui::Slider::new(&mut rl.radius, 0.5..=40.0).text("Range"))
+            .add(egui::Slider::new(&mut rl.radius, 0.5..=60.0).text("Range"))
             .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut rl.width, 0.1..=10.0).text("Width"))
-            .changed();
-        changed |= ui
-            .add(egui::Slider::new(&mut rl.height, 0.1..=10.0).text("Height"))
-            .changed();
+
+        match rl.shape {
+            AreaLightShape::Rect => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text("Width"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text("Height"))
+                    .changed();
+            }
+            AreaLightShape::Disk => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.width, 0.05..=20.0).text("Diameter X"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.height, 0.05..=20.0).text("Diameter Y"))
+                    .changed();
+            }
+            AreaLightShape::Tube => {
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.width, 0.1..=20.0).text("Length"))
+                    .changed();
+                changed |= ui
+                    .add(egui::Slider::new(&mut rl.tube_radius, 0.01..=2.0).text("Tube Radius"))
+                    .changed();
+            }
+        }
+
+        if rl.shape != AreaLightShape::Tube {
+            changed |= ui.checkbox(&mut rl.two_sided, "Two-Sided").changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut rl.barn_door_angle_deg, 10.0..=88.0).text("Barn Door Angle"))
+                .changed();
+            changed |= ui
+                .add(egui::Slider::new(&mut rl.barn_door_length, 0.0..=4.0).text("Barn Door Length"))
+                .changed();
+        }
+
+        changed |= ui.checkbox(&mut rl.cast_shadows, "Cast Shadows").changed();
+        ui.horizontal(|ui| {
+            ui.label("Shadow Mode:");
+            egui::ComboBox::from_id_salt(("area_shadow_mode", id.0))
+                .selected_text(match rl.shadow_mode {
+                    AreaLightShadowMode::Auto => "Auto (Atlas + Voxel)",
+                    AreaLightShadowMode::AtlasPcss => "Atlas Soft PCSS",
+                    AreaLightShadowMode::VoxelCone => "Surfel Voxel Cone",
+                    AreaLightShadowMode::None => "None",
+                })
+                .show_ui(ui, |ui| {
+                    changed |= ui
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::Auto, "Auto (Atlas + Voxel)")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::AtlasPcss, "Atlas Soft PCSS")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::VoxelCone, "Surfel Voxel Cone")
+                        .changed();
+                    changed |= ui
+                        .selectable_value(&mut rl.shadow_mode, AreaLightShadowMode::None, "None")
+                        .changed();
+                });
+        });
+        if rl.shadow_mode != AreaLightShadowMode::None {
+            changed |= ui
+                .add(egui::Slider::new(&mut rl.voxel_shadow_strength, 0.0..=1.0).text("Voxel Shadow Strength"))
+                .changed();
+        }
 
         if changed {
             ComponentEditOut {

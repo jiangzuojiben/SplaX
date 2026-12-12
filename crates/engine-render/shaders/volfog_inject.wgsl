@@ -68,6 +68,7 @@ struct VolFogUniform {
 @group(0) @binding(6) var<storage, read> cluster_indices: array<u32>;
 @group(0) @binding(7) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 @group(0) @binding(8) var<uniform> wrc_u: WorldRcUniform;
+@group(0) @binding(9) var<storage, read> area_lights: array<GpuAreaLight>;
 
 // Group 1: 6/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
 @group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
@@ -139,6 +140,54 @@ fn fog_sample_dir_csm_shadow(world_pos: vec3<f32>, linear_depth: f32) -> f32 {
     let atlas_uv = vec2<f32>(x_base + uv.x * 0.5, uv.y);
     let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.5, 0.0, 1.0);
     return textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, atlas_uv, cmp_z);
+}
+
+fn fog_sample_vol_shadow_slot_direct(vol_slot: u32, world_pos: vec3<f32>) -> f32 {
+    if (vol_slot >= 15u || (fog_u.dims_flags.w & 4u) == 0u || (vol_u.counts.z & 4u) == 0u) {
+        return 1.0;
+    }
+    let slot_count = arrayLength(&vol_shadow_slots);
+    if (vol_slot >= slot_count) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[vol_slot];
+    if (sl.slot_meta.z == 0u) {
+        return 1.0;
+    }
+    var uv = vec2<f32>(0.0);
+    var depth01 = 0.0;
+    if (sl.slot_meta.y == 2u) {
+        let dvec = world_pos - sl.light_pos_range.xyz;
+        let dist = length(dvec);
+        let range = max(sl.light_pos_range.w, 0.1);
+        if (dist >= range || dist < 1e-4) {
+            return 1.0;
+        }
+        uv = vol_oct_encode(dvec / dist);
+        depth01 = clamp(dist / range, 0.0, 1.0);
+    } else {
+        let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
+        if (abs(clip.w) < 1e-5) {
+            return 1.0;
+        }
+        let ndc = clip.xyz / clip.w;
+        uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            return 1.0;
+        }
+        depth01 = clamp(ndc.z, 0.0, 1.0);
+    }
+    let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+    let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+    let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+    if (m0.r < 1e-4 || depth01 <= m0.g) {
+        return 1.0;
+    }
+    if (depth01 >= m0.b) {
+        return exp(-m0.r);
+    }
+    let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+    return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
 }
 
 fn fog_sample_vol_shadow(light_idx: u32, world_pos: vec3<f32>) -> f32 {
@@ -273,12 +322,17 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 2. Clustered Local Lights (Point / Spot / Rect) + Local Volumetric Shadows
-    if (local_count > 0u) {
+    // 2. Clustered Local Lights (Point / Spot) + Area Lights (Rect / Disk / Tube) + Local Volumetric Shadows
+    let area_count = light_u.shadow_flags.w;
+    if (local_count > 0u || area_count > 0u) {
         let cid = fog_cluster_id(uv, lin_z);
-        let c_count = min(cluster_counts[cid], 32u);
-        let base_off = cid * 32u;
-        for (var k = 0u; k < c_count; k = k + 1u) {
+        let max_per = light_u.cluster_dims.w;
+        let packed_c = cluster_counts[cid];
+        let p_count = min(packed_c & 0xFFFFu, max_per);
+        let a_count = min(packed_c >> 16u, max_per - p_count);
+        let base_off = cid * max_per;
+
+        for (var k = 0u; k < p_count; k = k + 1u) {
             let li = cluster_indices[base_off + k];
             if (li >= local_count) {
                 continue;
@@ -287,8 +341,7 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             let to_l = l.pos_inv_radius.xyz - wpos;
             let dist_sq = dot(to_l, to_l);
             let inv_r = l.pos_inv_radius.w;
-            let dr2 = dist_sq * inv_r * inv_r;
-            if (dr2 >= 1.0) {
+            if (dist_sq * inv_r * inv_r >= 1.0) {
                 continue;
             }
             let dist = sqrt(max(dist_sq, 1e-4));
@@ -305,15 +358,48 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             let l_kind = packed & 0xFu;
             if (l_kind == 1u) {
                 atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
-            } else if (l_kind == 2u) {
-                atten = atten * eval_rect_light_facing(l_dir, l.dir_type_flags.xyz);
             }
             if (atten <= 1e-5) {
                 continue;
             }
-            let l_vis = fog_sample_vol_shadow(li, wpos);
+            let vol_slot = (packed >> 12u) & 0xFu;
+            let l_vis = fog_sample_vol_shadow_slot_direct(vol_slot, wpos);
             let phase = vol_eval_hg(dot(rd, l_dir), aniso);
             in_light = in_light + (l.color_intensity.rgb * VOL_PI) * (atten * l_vis * phase);
+        }
+
+        if (a_count > 0u) {
+            let area_len = arrayLength(&area_lights);
+            for (var k = 0u; k < a_count; k = k + 1u) {
+                let ai = cluster_indices[base_off + (max_per - 1u - k)];
+                if (ai >= area_len) {
+                    continue;
+                }
+                let al = area_lights[ai];
+                if (al.pos_inv_radius.w <= 0.0) {
+                    continue;
+                }
+                let rep = eval_area_light_rep_point(al, wpos);
+                if (rep.window_atten <= 1e-5 || rep.facing <= 1e-4) {
+                    continue;
+                }
+                let packed = bitcast<u32>(al.normal_packed.w);
+                let shape = packed & 0xFu;
+                let hw = al.right_half_w.w;
+                let hh = al.up_half_h.w;
+                let tube_r = al.area_params.x;
+                var eff_area = 4.0 * hw * hh;
+                if (shape == AREA_SHAPE_DISK) {
+                    eff_area = VOL_PI * hw * hh;
+                } else if (shape == AREA_SHAPE_TUBE) {
+                    eff_area = 4.0 * hw * tube_r + VOL_PI * tube_r * tube_r;
+                }
+                let solid_atten = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0) * rep.window_atten;
+                let vol_slot = (packed >> 12u) & 0xFu;
+                let l_vis = fog_sample_vol_shadow_slot_direct(vol_slot, wpos);
+                let phase = vol_eval_hg(dot(rd, rep.dir), aniso);
+                in_light = in_light + (al.color_intensity.rgb * VOL_PI) * (solid_atten * l_vis * phase);
+            }
         }
     }
 
