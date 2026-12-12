@@ -118,7 +118,11 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.harness_monitor", "Inspect live Agent Harness invocation telemetry ring buffer, KPI stats, and active CapabilityScope", "object"),
         ("engine.harness_set_scope", "Update live Agent Harness CapabilityScope (e.g. emergency ReadOnly freeze or resume FullControl) from external splax-harness", "object"),
         ("engine.harness_focus_entity", "Select an EntityId in Studio Outliner/Details and optionally frame the Viewport camera on it (external Harness deep-link)", "object"),
-        ("engine.harness_workflow", "Manage extensible Harness Workflows (list_templates, status, init, add_requirement, attach_artifact, approve_node, advance, rework, override, move_card, export_template)", "object"),
+        ("engine.harness_workflow", "Manage extensible Harness Workflows (list_templates, status, init, add_requirement, attach_artifact, approve_node, advance, rework, override, move_card, export_template, lock_baseline)", "object"),
+        ("engine.render_debug_sheet", "Render 3x3 AOV diagnostic contact sheet (lighting incl. FalseColorExposure & LightComplexity, gi, or material) to PNG", "object"),
+        ("engine.lighting_lookdev_rig", "Spawn, remove, or inspect the temporary 18% Matte Grey Ball + Mirror Chrome Ball Lookdev Calibration Rig", "object"),
+        ("engine.lighting_audit", "Run style-agnostic Film+Game Lighting QC (NaN/budget, LightComplexity, 18% Grey Ball Key-to-Fill, Hero readability, Color Script drift advisory)", "object"),
+        ("engine.lighting_rig_preset", "Save, apply, or list reusable Master Light Rig presets (.splax/memory/light_rigs/<id>.lightrig.json) without touching scene geometry", "object"),
     ];
 
     let methods: Vec<serde_json::Value> = method_specs
@@ -225,6 +229,10 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.harness_set_scope",
     "engine.harness_focus_entity",
     "engine.harness_workflow",
+    "engine.render_debug_sheet",
+    "engine.lighting_lookdev_rig",
+    "engine.lighting_audit",
+    "engine.lighting_rig_preset",
 ];
 
 impl EngineHost {
@@ -2437,6 +2445,205 @@ impl EngineHost {
                 self.handle_harness_workflow_rpc(device, queue, params)
             }
 
+            "engine.render_debug_sheet" => (|| {
+                let preset_name = params
+                    .get("preset")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("lighting");
+                let preset = engine_render::observability::DebugSheetPreset::from_name(preset_name)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            format!(
+                                "Unknown debug sheet preset '{preset_name}'. Valid: lighting, gi, material"
+                            ),
+                        )
+                    })?;
+                let out_str = params
+                    .get("out")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'out' PNG path".to_string()))?;
+                let tile_w = params.get("tile_w").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
+                let tile_h = params.get("tile_h").and_then(|v| v.as_u64()).unwrap_or(180) as u32;
+                self.flush_pending_gpu_state(device, queue);
+                let eff_cam = self.effective_camera();
+                let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                let out_path = PathBuf::from(out_str);
+                let (sw, sh, tiles) = engine_render::observability::render_debug_contact_sheet(
+                    device,
+                    queue,
+                    &mut self.renderer,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    preset,
+                    tile_w,
+                    tile_h,
+                    self.elapsed_anim,
+                    &out_path,
+                )
+                .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "preset": preset_name,
+                    "output": out_path.display().to_string(),
+                    "width": sw,
+                    "height": sh,
+                    "tiles": tiles,
+                }))
+            })(),
+
+            "engine.lighting_lookdev_rig" => (|| {
+                let action = params
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("status");
+                match action {
+                    "spawn" => {
+                        let target = params.get("target_entity").and_then(|v| v.as_str());
+                        let radius = params
+                            .get("radius")
+                            .and_then(|v| v.as_f64())
+                            .unwrap_or(0.32) as f32;
+                        self.spawn_lookdev_calibration_rig(device, queue, target, radius)
+                            .map_err(|e| (-32000, e))
+                    }
+                    "remove" => self
+                        .remove_lookdev_calibration_rig(device, queue)
+                        .map_err(|e| (-32000, e)),
+                    "status" => {
+                        let count = crate::lighting_harness::count_lookdev_probes(&self.state.world);
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "lookdev_probes_present": count,
+                        }))
+                    }
+                    other => Err((
+                        -32602,
+                        format!("Invalid lookdev rig action '{other}'. Valid: spawn, remove, status"),
+                    )),
+                }
+            })(),
+
+            "engine.lighting_audit" => (|| {
+                let mut cfg: engine_render::observability::LightingQcConfig = if params.is_object() {
+                    serde_json::from_value(params.clone()).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                // Auto-discover approved Color Script from active workflow if caller didn't pass one
+                if cfg.color_script_path.is_none() {
+                    let ws = self.harness_workspace_root();
+                    if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                        if let Some(ref wf) = sess.workflow {
+                            let cs = wf
+                                .artifacts_of_kind(engine_pipeline::ArtifactKind::ColorScript)
+                                .into_iter()
+                                .chain(wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ReferenceImage))
+                                .find_map(|(_, a)| a.path.clone());
+                            cfg.color_script_path = cs;
+                        }
+                    }
+                }
+                let report = self
+                    .run_lighting_qc(device, queue, &cfg)
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(report).map_err(|e| (-32000, e.to_string()))
+            })(),
+
+            "engine.lighting_rig_preset" => (|| {
+                let ws = self.harness_workspace_root();
+                let action = params
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list");
+                match action {
+                    "list" => {
+                        let rigs = engine_pipeline::list_light_rigs(&ws);
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "dir": engine_pipeline::light_rigs_dir(&ws).display().to_string(),
+                            "rigs": rigs,
+                        }))
+                    }
+                    "save" => {
+                        let id = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("master_light_rig");
+                        let name = params
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id);
+                        let desc = params
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let tags: Vec<String> = params
+                            .get("tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_string))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let rig = engine_pipeline::extract_light_rig_from_world(
+                            &self.state.world,
+                            &self.state.settings,
+                            id,
+                            name,
+                            desc,
+                            tags,
+                        );
+                        let path = engine_pipeline::save_light_rig(&ws, &rig)
+                            .map_err(|e| (-32000, e))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "path": path.display().to_string(),
+                            "lights_saved": rig.lights.len(),
+                            "rig": rig,
+                        }))
+                    }
+                    "apply" => {
+                        let id = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| (-32602, "Missing required 'id' field".to_string()))?;
+                        let rig = engine_pipeline::load_light_rig(&ws, id)
+                            .map_err(|e| (-32000, e))?;
+                        let cmds =
+                            engine_pipeline::build_apply_light_rig_commands(&self.state.world, &rig);
+                        let policy = self.active_execution_policy(false, false);
+                        let rec = self
+                            .execute_batch_with_policy(
+                                device,
+                                queue,
+                                CommandSource::Agent,
+                                format!("Apply Master Light Rig '{}'", rig.name),
+                                cmds,
+                                &policy,
+                            )
+                            .map_err(|e| (-32000, e))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "applied_id": rig.id,
+                            "applied_name": rig.name,
+                            "lights_applied": rig.lights.len(),
+                            "receipt": rec,
+                        }))
+                    }
+                    other => Err((
+                        -32602,
+                        format!("Invalid lighting_rig_preset action '{other}'. Valid: save, apply, list"),
+                    )),
+                }
+            })(),
+
             _ => return None,
         };
         Some(res)
@@ -2619,12 +2826,16 @@ impl EngineHost {
                     .get("capture_viewport")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
+                let capture_pass = params
+                    .get("capture_pass")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.trim().to_ascii_lowercase());
 
                 let mut path_opt = params
                     .get("path")
                     .and_then(|v| v.as_str())
                     .map(str::to_string);
-                if capture_vp {
+                if capture_vp || capture_pass.is_some() {
                     let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
                     let _ = std::fs::create_dir_all(&art_dir);
                     let seq = sess
@@ -2632,13 +2843,55 @@ impl EngineHost {
                         .as_ref()
                         .map(|w| w.next_artifact_seq)
                         .unwrap_or(1);
-                    let out_path = art_dir.join(format!("viewport_capture_{seq:04}.png"));
-                    let _ = self.handle_rpc_inner(
-                        device,
-                        queue,
-                        "engine.render_shot",
-                        serde_json::json!({ "out": out_path.display().to_string(), "scale": 1 }),
-                    )?;
+                    let mode_tag = capture_pass.as_deref().unwrap_or("final");
+                    let out_path = art_dir.join(format!("capture_{mode_tag}_{seq:04}.png"));
+                    match mode_tag {
+                        "lighting_aov_sheet" | "aov" => {
+                            let _ = self.handle_rpc_extension(
+                                device,
+                                queue,
+                                "engine.render_debug_sheet",
+                                serde_json::json!({
+                                    "preset": "lighting",
+                                    "out": out_path.display().to_string(),
+                                    "tile_w": 320,
+                                    "tile_h": 180
+                                }),
+                            ).transpose()?;
+                        }
+                        "lighting_only" | "clay" => {
+                            let _ = self.handle_rpc_inner(
+                                device,
+                                queue,
+                                "engine.render_shot",
+                                serde_json::json!({
+                                    "out": out_path.display().to_string(),
+                                    "scale": 1,
+                                    "pass": "lighting_only"
+                                }),
+                            )?;
+                        }
+                        "false_color" | "ev" => {
+                            let _ = self.handle_rpc_inner(
+                                device,
+                                queue,
+                                "engine.render_shot",
+                                serde_json::json!({
+                                    "out": out_path.display().to_string(),
+                                    "scale": 1,
+                                    "pass": "false_color_exposure"
+                                }),
+                            )?;
+                        }
+                        _ => {
+                            let _ = self.handle_rpc_inner(
+                                device,
+                                queue,
+                                "engine.render_shot",
+                                serde_json::json!({ "out": out_path.display().to_string(), "scale": 1 }),
+                            )?;
+                        }
+                    }
                     path_opt = Some(out_path.display().to_string());
                 }
 
@@ -2737,32 +2990,112 @@ impl EngineHost {
                 let mut verify_report = None;
                 let mut render_health_ok = None;
                 let mut script_check_ok = None;
+                let mut lighting_qc_report = None;
+                let mut lighting_qc_passed = None;
+                let mut lighting_qc_issues: Vec<String> = Vec::new();
+                let lookdev_probes_present =
+                    Some(crate::lighting_harness::count_lookdev_probes(&self.state.world));
+
                 if current_node.kind == engine_pipeline::WorkflowNodeKind::VerificationGate {
-                    let checks = if current_node.exit_gate.verify_checks.is_empty() {
-                        engine_scene::verifier::VerifyCheckKind::DEFAULT_FAST.to_vec()
-                    } else {
-                        current_node.exit_gate.verify_checks.clone()
-                    };
-                    let cfg = engine_scene::verifier::VerificationConfig {
-                        checks,
-                        ..Default::default()
-                    };
-                    let vfs_ref = self.project.vfs.as_ref();
-                    let rep = engine_scene::verifier::verify_scene_with_vfs(
-                        &self.state.world,
-                        &mut self.state.assets,
-                        Some(vfs_ref),
-                        &cfg,
-                    );
-                    let ckpt_label = format!("wf_verify_{}", sess.history.len() + 1);
-                    let _ = sess.record_verification_and_guard(
-                        &ckpt_label,
-                        rep.clone(),
-                        None,
-                        note.unwrap_or("Workflow verification gate"),
-                        5.0,
-                    );
-                    verify_report = Some(rep);
+                    if current_node.exit_gate.require_lighting_qc {
+                        let color_script_path = sess.workflow.as_ref().and_then(|wf| {
+                            wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ColorScript)
+                                .into_iter()
+                                .chain(wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ReferenceImage))
+                                .find_map(|(_, a)| a.path.clone())
+                        });
+                        let lcfg = engine_render::observability::LightingQcConfig {
+                            color_script_path,
+                            require_lookdev_removed: current_node.exit_gate.require_lookdev_removed,
+                            ..Default::default()
+                        };
+                        let lrep = self
+                            .run_lighting_qc(device, queue, &lcfg)
+                            .map_err(|e| (-32000, e))?;
+                        lighting_qc_passed = Some(lrep.passed);
+                        lighting_qc_issues = lrep.hard_errors.clone();
+
+                        // Auto-capture Dailies visual review package (3x3 Lighting AOV + Clay + Before/After Diff)
+                        let before_path = sess.workflow.as_ref().and_then(|wf| {
+                            wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ViewportCapture)
+                                .into_iter()
+                                .find_map(|(_, a)| a.path.as_deref().map(PathBuf::from))
+                        });
+                        let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
+                        let seq = sess
+                            .workflow
+                            .as_ref()
+                            .map(|w| w.next_artifact_seq)
+                            .unwrap_or(1);
+                        if let Ok(dailies) = self.capture_dailies_package(
+                            device,
+                            queue,
+                            &art_dir,
+                            seq,
+                            before_path.as_deref(),
+                        ) {
+                            if let Some(ref mut wf) = sess.workflow {
+                                let _ = wf.attach_artifact(
+                                    Some(&current_node.id),
+                                    engine_pipeline::ArtifactKind::LightingAovSheet,
+                                    "Dailies 3x3 Lighting AOV (incl. FalseColor EV)",
+                                    Some(dailies.aov_sheet_path.display().to_string()),
+                                    None,
+                                    "lighting_qc",
+                                );
+                                let _ = wf.attach_artifact(
+                                    Some(&current_node.id),
+                                    engine_pipeline::ArtifactKind::ClayPass,
+                                    "Dailies Clay (LightingOnly)",
+                                    Some(dailies.clay_pass_path.display().to_string()),
+                                    None,
+                                    "lighting_qc",
+                                );
+                                if let Some(diff_p) = dailies.before_after_diff_path {
+                                    let _ = wf.attach_artifact(
+                                        Some(&current_node.id),
+                                        engine_pipeline::ArtifactKind::BeforeAfterDiff,
+                                        "Before | After | Diff Triptych",
+                                        Some(diff_p.display().to_string()),
+                                        None,
+                                        "lighting_qc",
+                                    );
+                                }
+                            }
+                        }
+                        lighting_qc_report = Some(lrep);
+                    }
+
+                    let needs_scene_verifier = !current_node.exit_gate.verify_checks.is_empty()
+                        || current_node.exit_gate.min_verify_score.is_some()
+                        || current_node.exit_gate.require_zero_errors;
+                    if needs_scene_verifier {
+                        let checks = if current_node.exit_gate.verify_checks.is_empty() {
+                            engine_scene::verifier::VerifyCheckKind::DEFAULT_FAST.to_vec()
+                        } else {
+                            current_node.exit_gate.verify_checks.clone()
+                        };
+                        let cfg = engine_scene::verifier::VerificationConfig {
+                            checks,
+                            ..Default::default()
+                        };
+                        let vfs_ref = self.project.vfs.as_ref();
+                        let rep = engine_scene::verifier::verify_scene_with_vfs(
+                            &self.state.world,
+                            &mut self.state.assets,
+                            Some(vfs_ref),
+                            &cfg,
+                        );
+                        let ckpt_label = format!("wf_verify_{}", sess.history.len() + 1);
+                        let _ = sess.record_verification_and_guard(
+                            &ckpt_label,
+                            rep.clone(),
+                            None,
+                            note.unwrap_or("Workflow verification gate"),
+                            5.0,
+                        );
+                        verify_report = Some(rep);
+                    }
 
                     if current_node.exit_gate.require_render_health {
                         if let Ok(hval) = self.handle_rpc_inner(
@@ -2797,6 +3130,9 @@ impl EngineHost {
                         render_health_ok,
                         script_check_ok,
                         playtest_ok: None,
+                        lighting_qc_passed,
+                        lighting_qc_issues: &lighting_qc_issues,
+                        lookdev_probes_present,
                         actor,
                         note,
                     })
@@ -2808,7 +3144,80 @@ impl EngineHost {
                     "ok": matches!(outcome, engine_pipeline::WorkflowTransitionOutcome::Advanced { .. }),
                     "transition": outcome,
                     "verification_report": verify_report,
+                    "lighting_qc_report": lighting_qc_report,
                     "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "lock_baseline" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                // 1. Lock Manual EV100 Exposure + UE 5.9 ACES Filmic tonemapper
+                let mut color = self.state.settings.color.clone();
+                color.tonemapper = engine_core::render_settings::TonemapperKind::AcesFilmic;
+                let mut post = self.state.settings.post.clone();
+                post.exposure_mode = engine_core::render_settings::ExposureMode::Manual;
+                let policy = self.active_execution_policy(false, false);
+                let _ = self
+                    .execute_command_with_policy(
+                        device,
+                        queue,
+                        CommandSource::Agent,
+                        EngineCommand::SetRenderSettings {
+                            patch: engine_command::command::RenderSettingsPatch {
+                                color: Some(color),
+                                post: Some(post),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                        &policy,
+                    )
+                    .map_err(|e| (-32000, e))?;
+
+                // 2. Capture Before Baseline Viewport PNG onto `baseline_lookdev` (or current node)
+                let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
+                let _ = std::fs::create_dir_all(&art_dir);
+                let seq = sess
+                    .workflow
+                    .as_ref()
+                    .map(|w| w.next_artifact_seq)
+                    .unwrap_or(1);
+                let out_path = art_dir.join(format!("before_baseline_{seq:04}.png"));
+                let _ = self.handle_rpc_inner(
+                    device,
+                    queue,
+                    "engine.render_shot",
+                    serde_json::json!({ "out": out_path.display().to_string(), "scale": 1 }),
+                )?;
+                let target_node = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("baseline_lookdev");
+                if let Some(ref mut wf) = sess.workflow {
+                    let node_arg = if wf.template.node(target_node).is_some() {
+                        Some(target_node)
+                    } else {
+                        None
+                    };
+                    let _ = wf.attach_artifact(
+                        node_arg,
+                        engine_pipeline::ArtifactKind::ViewportCapture,
+                        "Before Baseline (Manual EV100 + ACES)",
+                        Some(out_path.display().to_string()),
+                        None,
+                        "harness",
+                    );
+                }
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "baseline_path": out_path.display().to_string(),
+                    "exposure_mode": "manual",
+                    "tonemapper": "aces_filmic",
                     "session": sess,
                 }))
             }
@@ -3152,5 +3561,62 @@ return M"#,
             .expect("engine.harness_focus_entity");
         assert_eq!(focus["focused"], true);
         assert_eq!(host.pending_editor_select_entity, Some(EntityId(eid)));
+
+        // 8. Cinematic Lighting Workflow RPCs: Lookdev Rig, LightingAuthor geometry lock in PTC, and Lighting Audit
+        host.active_scope = engine_command::CapabilityScope::LightingAuthor;
+        let rig_spawn = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.lighting_lookdev_rig",
+                serde_json::json!({ "action": "spawn", "radius": 0.3 }),
+            )
+            .expect("spawn lookdev rig under LightingAuthor");
+        assert_eq!(rig_spawn["ok"], true);
+
+        // Under LightingAuthor, PTC MUST block spawning geometry, while allowing Light entities!
+        let ptc_geom_err = host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.ptc_run",
+            serde_json::json!({
+                "script": "return ptc.spawn({ name = 'IllegalBox', components = { sdf = { shape = { Sphere = { radius = 1.0 } } } } })"
+            }),
+        );
+        assert!(ptc_geom_err.is_err());
+        assert!(ptc_geom_err.unwrap_err().1.contains("LIGHTING_SCOPE_GEOMETRY_PROTECTED"));
+
+        let ptc_light_ok = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.ptc_run",
+                serde_json::json!({
+                    "script": "local id = ptc.spawn({ name = 'LGT_Rim_Test', components = { point_light = { intensity = 4.0, radius = 8.0 } } })\nreturn { id = id }"
+                }),
+            )
+            .expect("PTC light spawn allowed under LightingAuthor");
+        assert_eq!(ptc_light_ok["spawned_ids"].as_array().unwrap().len(), 1);
+
+        let audit = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.lighting_audit",
+                serde_json::json!({}),
+            )
+            .expect("engine.lighting_audit");
+        assert!(audit["rig_audit"]["lookdev_probes_present"].as_u64().unwrap() >= 2);
+
+        let rig_rm = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.lighting_lookdev_rig",
+                serde_json::json!({ "action": "remove" }),
+            )
+            .expect("remove lookdev rig");
+        assert!(rig_rm["removed_count"].as_u64().unwrap() >= 2);
+        host.active_scope = engine_command::CapabilityScope::FullControl;
     }
 }

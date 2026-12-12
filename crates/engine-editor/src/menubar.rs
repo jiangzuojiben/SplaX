@@ -829,6 +829,7 @@ pub fn draw_main_toolbar(
                 let (eff_scope, _) = host.effective_agent_scope();
                 let scope_col = match eff_scope {
                     engine_command::CapabilityScope::ReadOnly => theme::ERROR_RED,
+                    engine_command::CapabilityScope::LightingAuthor => egui::Color32::from_rgb(95, 205, 240),
                     engine_command::CapabilityScope::SceneAuthor => theme::PAUSE_AMBER,
                     engine_command::CapabilityScope::ScriptAuthor => egui::Color32::from_rgb(185, 145, 250),
                     engine_command::CapabilityScope::FullControl => theme::PLAY_GREEN,

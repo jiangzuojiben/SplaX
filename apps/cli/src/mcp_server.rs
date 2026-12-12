@@ -289,6 +289,11 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
                     "mimeType": "text/markdown"
                 },
                 {
+                    "uri": "splax://skill/lighting",
+                    "name": "SplaX Film + Game Cinematic Lighting Workflow SOP",
+                    "mimeType": "text/markdown"
+                },
+                {
                     "uri": "splax://session/active",
                     "name": "Active Unified Harness Session & FeatureContracts",
                     "mimeType": "application/json"
@@ -349,6 +354,21 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
                         "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
                     }))
                 }
+                "splax://skill/lighting" => {
+                    let text = std::fs::read_to_string(
+                        ws.join(".splax")
+                            .join("skills")
+                            .join("splax-lighting")
+                            .join("SKILL.md"),
+                    )
+                    .unwrap_or_else(|_| {
+                        "# SplaX Cinematic Lighting Skill\nFollow lighting_cinematic: Color Script -> Lookdev Baseline & 18% Grey/Chrome Balls -> Master Key/Fill/Rim (LightingOnly Clay) -> Practicals/Fog/Grading -> Lighting QC & Dailies -> Master Light Rig."
+                            .into()
+                    });
+                    Ok(json!({
+                        "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
+                    }))
+                }
                 "splax://session/active" => {
                     let sess = HarnessSession::load_active(&ws).unwrap_or(None);
                     let text = serde_json::to_string_pretty(&sess).unwrap_or_else(|_| "null".into());
@@ -383,7 +403,9 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
             let is_wf_tool = name.starts_with("splax_workflow_");
             let call_res = if ctx.attach.is_none() && !is_wf_tool {
                 let (eff_scope, wf_hint) = ctx.effective_offline_scope();
-                if !eff_scope.allows(access_mode) {
+                let allowed = eff_scope.allows(access_mode)
+                    || (eff_scope == CapabilityScope::LightingAuthor && name == "splax_ptc_luau");
+                if !allowed {
                     let code = if ctx.active_scope.allows(access_mode) && wf_hint.is_some() {
                         "WORKFLOW_STAGE_GATE_BLOCKED"
                     } else {
@@ -1195,6 +1217,208 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
             }
         }
 
+        // ── Film + Game Cinematic Lighting & AOV Tools ────────────────────
+        "splax_lighting_lookdev_rig" => {
+            let action = args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("status");
+            let target_entity = args.get("target_entity").and_then(|v| v.as_str());
+            let radius = args.get("radius").and_then(|v| v.as_f64()).unwrap_or(0.32) as f32;
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.lighting_lookdev_rig",
+                    json!({
+                        "action": action,
+                        "target_entity": target_entity,
+                        "radius": radius,
+                        "_source": "mcp",
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let policy = ctx.offline_policy(false, false);
+                let mut bus = std::mem::take(&mut ctx.offline_bus);
+                let res = (|| {
+                    let st = ctx.ensure_offline_state()?;
+                    match action {
+                        "status" => Ok(json!({
+                            "ok": true,
+                            "lookdev_probes_present": engine_runtime::lighting_harness::count_lookdev_probes(&st.world),
+                        })),
+                        "spawn" => {
+                            let (fwd, right, _) = st.camera.basis();
+                            let center = st.camera.eye_position() + fwd * (st.camera.distance * 0.52).clamp(2.2, 6.0);
+                            let (g_bp, c_bp) = engine_runtime::lighting_harness::build_lookdev_probe_blueprints(
+                                center,
+                                right,
+                                radius,
+                            );
+                            let (r1, _) = bus
+                                .execute_with_policy(st, CommandSource::Agent, EngineCommand::SpawnEntity { blueprint: g_bp }, None, &policy)
+                                .map_err(CliErr::validation)?;
+                            let (r2, _) = bus
+                                .execute_with_policy(st, CommandSource::Agent, EngineCommand::SpawnEntity { blueprint: c_bp }, None, &policy)
+                                .map_err(CliErr::validation)?;
+                            Ok(json!({
+                                "ok": true,
+                                "action": "spawn",
+                                "grey_entity_id": r1.affected_entity.map(|e| e.0),
+                                "chrome_entity_id": r2.affected_entity.map(|e| e.0),
+                            }))
+                        }
+                        "remove" => {
+                            let ids: Vec<EntityId> = st
+                                .world
+                                .entity_ids()
+                                .iter()
+                                .copied()
+                                .filter(|&id| engine_command::is_lookdev_probe_in_world(&st.world, id))
+                                .collect();
+                            let mut removed = Vec::new();
+                            for id in ids {
+                                let _ = bus
+                                    .execute_with_policy(st, CommandSource::Agent, EngineCommand::DeleteEntity { id }, None, &policy)
+                                    .map_err(CliErr::validation)?;
+                                removed.push(id.0);
+                            }
+                            Ok(json!({ "ok": true, "action": "remove", "removed_count": removed.len(), "removed_ids": removed }))
+                        }
+                        other => Err(CliErr::validation(format!("Invalid lookdev action '{other}'"))),
+                    }
+                })();
+                ctx.offline_bus = bus;
+                res
+            }
+        }
+        "splax_lighting_audit" => {
+            if let Some(ref rpc) = live {
+                let mut payload = if args.is_object() { args.clone() } else { json!({}) };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_source".into(), json!("mcp"));
+                }
+                rpc.call("engine.lighting_audit", payload).map_err(CliErr::from_rpc)
+            } else {
+                let st = ctx.ensure_offline_state()?;
+                let audit = engine_runtime::lighting_harness::audit_ecs_light_rig(&st.world);
+                let max_lights = args.get("max_enabled_lights").and_then(|v| v.as_u64()).unwrap_or(32) as usize;
+                let max_shadows = args.get("max_shadow_casters").and_then(|v| v.as_u64()).unwrap_or(6) as usize;
+                let req_rm = args.get("require_lookdev_removed").and_then(|v| v.as_bool()).unwrap_or(false);
+                let mut hard_errors = Vec::new();
+                if audit.enabled_lights > max_lights {
+                    hard_errors.push(format!("Light budget exceeded: {} > {max_lights}", audit.enabled_lights));
+                }
+                if audit.shadow_casters > max_shadows {
+                    hard_errors.push(format!("Shadow-caster budget exceeded: {} > {max_shadows}", audit.shadow_casters));
+                }
+                if req_rm && audit.lookdev_probes_present > 0 {
+                    hard_errors.push(format!("{} Lookdev probe(s) still present", audit.lookdev_probes_present));
+                }
+                for d in &audit.degenerate_lights {
+                    hard_errors.push(format!("Degenerate light: {d}"));
+                }
+                Ok(json!({
+                    "passed": hard_errors.is_empty(),
+                    "mode": "offline_structural_audit",
+                    "hard_errors": hard_errors,
+                    "rig_audit": audit,
+                }))
+            }
+        }
+        "splax_lighting_rig_preset" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            if let Some(ref rpc) = live {
+                let mut payload = if args.is_object() { args.clone() } else { json!({}) };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_source".into(), json!("mcp"));
+                }
+                rpc.call("engine.lighting_rig_preset", payload).map_err(CliErr::from_rpc)
+            } else {
+                match action {
+                    "list" => Ok(json!({
+                        "ok": true,
+                        "rigs": engine_pipeline::list_light_rigs(&ws),
+                    })),
+                    "save" => {
+                        let st = ctx.ensure_offline_state()?;
+                        let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("master_light_rig");
+                        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                        let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let tags: Vec<String> = args
+                            .get("tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        let rig = engine_pipeline::extract_light_rig_from_world(&st.world, &st.settings, id, name, desc, tags);
+                        let path = engine_pipeline::save_light_rig(&ws, &rig).map_err(CliErr::internal)?;
+                        Ok(json!({ "ok": true, "path": path.display().to_string(), "lights_saved": rig.lights.len(), "rig": rig }))
+                    }
+                    "apply" => {
+                        let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| CliErr::validation("Missing 'id'"))?;
+                        let rig = engine_pipeline::load_light_rig(&ws, id).map_err(CliErr::not_found)?;
+                        let policy = ctx.offline_policy(false, false);
+                        let mut bus = std::mem::take(&mut ctx.offline_bus);
+                        let res = (|| {
+                            let st = ctx.ensure_offline_state()?;
+                            let cmds = engine_pipeline::build_apply_light_rig_commands(&st.world, &rig);
+                            let (rec, _) = bus
+                                .execute_batch_with_policy(st, CommandSource::Agent, format!("Apply Light Rig '{}'", rig.name), cmds, &policy)
+                                .map_err(CliErr::validation)?;
+                            Ok(json!({ "ok": true, "applied_id": rig.id, "lights_applied": rig.lights.len(), "receipt": rec }))
+                        })();
+                        ctx.offline_bus = bus;
+                        res
+                    }
+                    other => Err(CliErr::validation(format!("Invalid lighting rig action '{other}'"))),
+                }
+            }
+        }
+        "splax_render_debug_sheet" => {
+            let preset_name = args.get("preset").and_then(|v| v.as_str()).unwrap_or("lighting");
+            let out_str = args
+                .get("out")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliErr::validation("Missing required 'out' PNG path"))?;
+            let tile_w = args.get("tile_w").and_then(|v| v.as_u64()).unwrap_or(320) as u32;
+            let tile_h = args.get("tile_h").and_then(|v| v.as_u64()).unwrap_or(180) as u32;
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.render_debug_sheet",
+                    json!({
+                        "preset": preset_name,
+                        "out": out_str,
+                        "tile_w": tile_w,
+                        "tile_h": tile_h,
+                        "_source": "mcp",
+                    }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let preset = engine_render::observability::DebugSheetPreset::from_name(preset_name)
+                    .ok_or_else(|| CliErr::validation(format!("Invalid preset '{preset_name}'")))?;
+                let st = ctx.ensure_offline_state()?;
+                let (gpu, mut renderer, pool, splats, eff_settings) =
+                    crate::agent_cmds::build_offline_gpu_bundle(st, tile_w, tile_h)?;
+                let out_path = PathBuf::from(out_str);
+                let (sw, sh, tiles) = engine_render::observability::render_debug_contact_sheet(
+                    &gpu.device,
+                    &gpu.queue,
+                    &mut renderer,
+                    &pool,
+                    &splats,
+                    &st.camera,
+                    &eff_settings,
+                    preset,
+                    tile_w,
+                    tile_h,
+                    0.0,
+                    &out_path,
+                )
+                .map_err(CliErr::internal)?;
+                Ok(json!({ "ok": true, "preset": preset_name, "output": out_path.display().to_string(), "width": sw, "height": sh, "tiles": tiles }))
+            }
+        }
+
         // ── Durable Checkpoints & Rollback ────────────────────────────────
         "splax_checkpoint" => {
             let ckpt = args
@@ -1390,7 +1614,7 @@ mod tests {
         )
         .expect("tools/list reply");
         let list = tools["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(list.len(), 25, "expected 25 SSOT SplaX Harness MCP tools");
+        assert_eq!(list.len(), 29, "expected 29 SSOT SplaX Harness MCP tools");
 
         // Call splax_state_graph against modeling_showcase preset
         let sg = handle_mcp_request(

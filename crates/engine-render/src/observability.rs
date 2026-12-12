@@ -1127,3 +1127,657 @@ pub fn analyze_rgba_render_health(
         diagnosis,
     }
 }
+
+// ── Film + Game Cinematic Lighting QC & Color Script Statistical Analyzers ───
+
+/// Style-agnostic Film + Game Lighting QC configuration (zero hardcoded Mood Presets).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct LightingQcConfig {
+    /// Maximum active (enabled) lights before flagging a game performance error.
+    pub max_enabled_lights: usize,
+    /// Maximum shadow-casting lights before flagging a game performance error.
+    pub max_shadow_casters: usize,
+    /// Maximum % of viewport pixels in high Froxel LightComplexity (orange/red) before error.
+    pub max_light_complexity_hotspot_pct: f32,
+    /// Safety cap for extreme blown-white frames (generous so legitimate high-contrast art passes).
+    pub max_extreme_clip_pct: f32,
+    /// Minimum luminance contrast between Hero entity and surrounding background ring for readability advisory.
+    pub min_hero_luma_contrast: f32,
+    /// Optional focus/hero entity names to audit for Gameplay Subject-Background Separation.
+    pub hero_entities: Vec<String>,
+    /// Optional approved Color Script PNG path for reference-driven statistical drift advisory.
+    pub color_script_path: Option<String>,
+    /// Require all temporary `splax_lookdev_probe` spheres to be removed before delivery.
+    pub require_lookdev_removed: bool,
+}
+
+impl Default for LightingQcConfig {
+    fn default() -> Self {
+        Self {
+            max_enabled_lights: 32,
+            max_shadow_casters: 6,
+            max_light_complexity_hotspot_pct: 18.0,
+            max_extreme_clip_pct: 45.0,
+            min_hero_luma_contrast: 0.08,
+            hero_entities: Vec::new(),
+            color_script_path: None,
+            require_lookdev_removed: false,
+        }
+    }
+}
+
+/// Physical calibration readings sampled directly from the 18% Matte Grey Ball & Chrome Ball.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct GreyBallCalibrationMetrics {
+    pub grey_ball_detected: bool,
+    pub lit_p90_luma: f32,
+    pub shadow_p10_luma: f32,
+    pub key_to_fill_ratio: f32,
+    pub lit_clipped_pct: f32,
+    pub lit_clipped: bool,
+    pub chrome_ball_detected: bool,
+    pub chrome_mean_luma: f32,
+    pub summary: String,
+}
+
+/// Screen-space Hero / Subject-Background luminance separation readability check.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct SubjectSeparationMetric {
+    pub entity_id: u64,
+    pub entity_name: String,
+    pub hero_mean_luma: f32,
+    pub ring_mean_luma: f32,
+    pub luma_contrast: f32,
+    pub readable: bool,
+    pub suggestion: String,
+}
+
+/// Reference-driven statistical drift comparing rendered frame against approved Color Script PNG.
+/// Always advisory (non-blocking) because 3D camera framing need not match 2D concept paintings pixel-for-pixel.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ColorScriptDriftReport {
+    pub reference_path: String,
+    pub ref_percentiles: [f32; 3],
+    pub render_percentiles: [f32; 3],
+    pub ref_warm_cool_split: [f32; 2],
+    pub render_warm_cool_split: [f32; 2],
+    pub luma_hist_l1: f32,
+    pub advisory_notes: Vec<String>,
+}
+
+/// Deterministic ECS-level Light Rig structural & game-budget audit.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct LightRigStructuralAudit {
+    pub enabled_lights: usize,
+    pub shadow_casters: usize,
+    pub lookdev_probes_present: usize,
+    pub has_sky_or_directional: bool,
+    pub degenerate_lights: Vec<String>,
+    pub overlapping_lights: Vec<String>,
+    pub unmotivated_white_lights: Vec<String>,
+}
+
+/// Unified Film + Game Lighting QC Report (zero Mood Presets).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct LightingQcReport {
+    pub passed: bool,
+    pub score: f32,
+    pub hard_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub advisories: Vec<String>,
+    pub render_health: RenderHealthReport,
+    pub light_complexity_hotspot_pct: f32,
+    pub rig_audit: LightRigStructuralAudit,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grey_ball: Option<GreyBallCalibrationMetrics>,
+    #[serde(default)]
+    pub subject_separations: Vec<SubjectSeparationMetric>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub color_script_drift: Option<ColorScriptDriftReport>,
+    pub summary: String,
+}
+
+/// Screen-space bounding rectangle `[x0, y0, x1, y1]` in pixel coordinates for an entity.
+#[derive(Clone, Debug)]
+pub struct ProjectedEntityRect {
+    pub entity_id: u64,
+    pub entity_name: String,
+    pub rect_px: [u32; 4],
+}
+
+fn rgb_luma(r: u8, g: u8, b: u8) -> f32 {
+    (0.2126 * r as f32 + 0.7152 * g as f32 + 0.0722 * b as f32) / 255.0
+}
+
+/// Compute % of pixels in a `DebugView::LightComplexity` heatmap showing heavy orange/red froxel density.
+pub fn analyze_light_complexity_heatmap(width: u32, height: u32, rgba: &[u8]) -> f32 {
+    let total = ((width as u64) * (height as u64)).max(1);
+    let mut hot = 0u64;
+    for px in rgba.chunks_exact(4) {
+        // LightComplexity maps overloaded clusters to high red + low blue (orange/red/magenta)
+        if px[0] >= 210 && px[1] <= 125 && px[2] <= 90 {
+            hot += 1;
+        }
+    }
+    (100.0 * hot as f64 / total as f64) as f32
+}
+
+/// Sample 18% Matte Grey Ball & Mirror Chrome Ball screen-space projections for objective physical lighting calibration.
+pub fn sample_lookdev_balls(
+    width: u32,
+    height: u32,
+    final_rgba: &[u8],
+    grey_ball_rect: Option<[u32; 4]>,
+    chrome_ball_rect: Option<[u32; 4]>,
+) -> Option<GreyBallCalibrationMetrics> {
+    if grey_ball_rect.is_none() && chrome_ball_rect.is_none() {
+        return None;
+    }
+
+    let mut grey_lumas = Vec::new();
+    let mut grey_clipped = 0u64;
+    if let Some([x0, y0, x1, y1]) = grey_ball_rect {
+        let cx = (x0 + x1) as f32 * 0.5;
+        let cy = (y0 + y1) as f32 * 0.5;
+        let rx = ((x1.saturating_sub(x0)) as f32 * 0.42).max(1.0);
+        let ry = ((y1.saturating_sub(y0)) as f32 * 0.42).max(1.0);
+        for y in y0.min(height)..y1.min(height) {
+            for x in x0.min(width)..x1.min(width) {
+                let nx = (x as f32 - cx) / rx;
+                let ny = (y as f32 - cy) / ry;
+                if nx * nx + ny * ny <= 1.0 {
+                    let idx = ((y * width + x) * 4) as usize;
+                    if idx + 3 < final_rgba.len() {
+                        let (r, g, b) = (final_rgba[idx], final_rgba[idx + 1], final_rgba[idx + 2]);
+                        grey_lumas.push(rgb_luma(r, g, b));
+                        if r >= 252 && g >= 252 && b >= 252 {
+                            grey_clipped += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let grey_ball_detected = !grey_lumas.is_empty();
+    let (lit_p90, shadow_p10, ratio, clipped_pct, lit_clipped) = if grey_ball_detected {
+        grey_lumas.sort_by(|a, b| a.total_cmp(b));
+        let n = grey_lumas.len();
+        let p10 = grey_lumas[(n * 10 / 100).min(n - 1)];
+        let p90 = grey_lumas[(n * 90 / 100).min(n - 1)];
+        let ratio = p90 / p10.max(0.015);
+        let c_pct = 100.0 * grey_clipped as f32 / n as f32;
+        (p90, p10, ratio, c_pct, c_pct > 15.0)
+    } else {
+        (0.0, 0.0, 1.0, 0.0, false)
+    };
+
+    let mut chrome_sum = 0.0f64;
+    let mut chrome_cnt = 0u64;
+    if let Some([x0, y0, x1, y1]) = chrome_ball_rect {
+        let cx = (x0 + x1) as f32 * 0.5;
+        let cy = (y0 + y1) as f32 * 0.5;
+        let rx = ((x1.saturating_sub(x0)) as f32 * 0.42).max(1.0);
+        let ry = ((y1.saturating_sub(y0)) as f32 * 0.42).max(1.0);
+        for y in y0.min(height)..y1.min(height) {
+            for x in x0.min(width)..x1.min(width) {
+                let nx = (x as f32 - cx) / rx;
+                let ny = (y as f32 - cy) / ry;
+                if nx * nx + ny * ny <= 1.0 {
+                    let idx = ((y * width + x) * 4) as usize;
+                    if idx + 3 < final_rgba.len() {
+                        chrome_sum += rgb_luma(final_rgba[idx], final_rgba[idx + 1], final_rgba[idx + 2]) as f64;
+                        chrome_cnt += 1;
+                    }
+                }
+            }
+        }
+    }
+    let chrome_ball_detected = chrome_cnt > 0;
+    let chrome_mean = if chrome_ball_detected {
+        (chrome_sum / chrome_cnt as f64) as f32
+    } else {
+        0.0
+    };
+
+    let summary = if lit_clipped {
+        format!(
+            "FAIL: 18% Grey Ball clipped ({clipped_pct:.1}% white, lit_p90={lit_p90:.2}) — reduce Key intensity or Manual EV100"
+        )
+    } else if grey_ball_detected {
+        format!(
+            "18% Grey Ball OK: Key-to-Fill ≈ {ratio:.1}:1 (lit_p90={lit_p90:.2}, shadow_p10={shadow_p10:.2}, chrome={chrome_mean:.2})"
+        )
+    } else {
+        format!("Chrome Ball sampled (mean_luma={chrome_mean:.2})")
+    };
+
+    Some(GreyBallCalibrationMetrics {
+        grey_ball_detected,
+        lit_p90_luma: lit_p90,
+        shadow_p10_luma: shadow_p10,
+        key_to_fill_ratio: ratio,
+        lit_clipped_pct: clipped_pct,
+        lit_clipped,
+        chrome_ball_detected,
+        chrome_mean_luma: chrome_mean,
+        summary,
+    })
+}
+
+/// Measure Hero / Focus entity vs surrounding background ring luminance separation.
+pub fn analyze_subject_separation(
+    width: u32,
+    height: u32,
+    final_rgba: &[u8],
+    heroes: &[ProjectedEntityRect],
+    min_contrast: f32,
+) -> Vec<SubjectSeparationMetric> {
+    let mut out = Vec::new();
+    for h in heroes {
+        let [x0, y0, x1, y1] = h.rect_px;
+        let bx0 = x0.min(width);
+        let by0 = y0.min(height);
+        let bx1 = x1.min(width);
+        let by1 = y1.min(height);
+        if bx1 <= bx0 + 2 || by1 <= by0 + 2 {
+            continue;
+        }
+        let pad_x = ((bx1 - bx0) as f32 * 0.35).max(6.0) as u32;
+        let pad_y = ((by1 - by0) as f32 * 0.35).max(6.0) as u32;
+        let rx0 = bx0.saturating_sub(pad_x);
+        let ry0 = by0.saturating_sub(pad_y);
+        let rx1 = (bx1 + pad_x).min(width);
+        let ry1 = (by1 + pad_y).min(height);
+
+        let mut hero_sum = 0.0f64;
+        let mut hero_cnt = 0u64;
+        let mut ring_sum = 0.0f64;
+        let mut ring_cnt = 0u64;
+        for y in ry0..ry1 {
+            for x in rx0..rx1 {
+                let idx = ((y * width + x) * 4) as usize;
+                if idx + 3 >= final_rgba.len() {
+                    continue;
+                }
+                let luma = rgb_luma(final_rgba[idx], final_rgba[idx + 1], final_rgba[idx + 2]) as f64;
+                if x >= bx0 && x < bx1 && y >= by0 && y < by1 {
+                    hero_sum += luma;
+                    hero_cnt += 1;
+                } else {
+                    ring_sum += luma;
+                    ring_cnt += 1;
+                }
+            }
+        }
+        if hero_cnt == 0 || ring_cnt == 0 {
+            continue;
+        }
+        let hero_mean = (hero_sum / hero_cnt as f64) as f32;
+        let ring_mean = (ring_sum / ring_cnt as f64) as f32;
+        let contrast = (hero_mean - ring_mean).abs();
+        let readable = contrast >= min_contrast;
+        let suggestion = if readable {
+            format!(
+                "Hero '{}' separates cleanly from background (Δluma={contrast:.2})",
+                h.entity_name
+            )
+        } else {
+            format!(
+                "Hero '{}' blends into background (hero={hero_mean:.2}, bg={ring_mean:.2}, Δ={contrast:.2} < {min_contrast:.2}) — add LGT_Rim_* kicker or deepen background separation",
+                h.entity_name
+            )
+        };
+        out.push(SubjectSeparationMetric {
+            entity_id: h.entity_id,
+            entity_name: h.entity_name.clone(),
+            hero_mean_luma: hero_mean,
+            ring_mean_luma: ring_mean,
+            luma_contrast: contrast,
+            readable,
+            suggestion,
+        });
+    }
+    out
+}
+
+fn compute_image_fingerprint(rgba: &[u8]) -> ([f32; 3], [f32; 10], [f32; 2]) {
+    let mut lumas = Vec::with_capacity(rgba.len() / 4);
+    let mut hist = [0u64; 10];
+    let mut pixels = Vec::with_capacity(rgba.len() / 4);
+    for px in rgba.chunks_exact(4) {
+        let l = rgb_luma(px[0], px[1], px[2]);
+        lumas.push(l);
+        let bin = ((l * 10.0) as usize).min(9);
+        hist[bin] += 1;
+        pixels.push((l, (px[0] as f32 - px[2] as f32) / 255.0));
+    }
+    if lumas.is_empty() {
+        return ([0.0, 0.0, 0.0], [0.0; 10], [0.0, 0.0]);
+    }
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let n = lumas.len();
+    let p05 = lumas[(n * 5 / 100).min(n - 1)];
+    let p25 = lumas[(n * 25 / 100).min(n - 1)];
+    let p50 = lumas[(n * 50 / 100).min(n - 1)];
+    let p75 = lumas[(n * 75 / 100).min(n - 1)];
+    let p95 = lumas[(n * 95 / 100).min(n - 1)];
+
+    let mut hist_norm = [0.0f32; 10];
+    for i in 0..10 {
+        hist_norm[i] = hist[i] as f32 / n as f32;
+    }
+
+    let (mut dark_rb, mut dark_n) = (0.0f64, 0u64);
+    let (mut bright_rb, mut bright_n) = (0.0f64, 0u64);
+    for &(l, rb) in &pixels {
+        if l <= p25 {
+            dark_rb += rb as f64;
+            dark_n += 1;
+        } else if l >= p75 {
+            bright_rb += rb as f64;
+            bright_n += 1;
+        }
+    }
+    let dark_temp = if dark_n > 0 { (dark_rb / dark_n as f64) as f32 } else { 0.0 };
+    let bright_temp = if bright_n > 0 { (bright_rb / bright_n as f64) as f32 } else { 0.0 };
+
+    ([p05, p50, p95], hist_norm, [dark_temp, bright_temp])
+}
+
+/// Compare rendered `final_rgba` against an approved Color Script PNG to produce an advisory statistical drift report.
+pub fn analyze_color_script_drift(
+    color_script_path: &Path,
+    final_rgba: &[u8],
+) -> Result<ColorScriptDriftReport, String> {
+    let ref_img = image::open(color_script_path)
+        .map_err(|e| format!("Failed loading color script '{}': {e}", color_script_path.display()))?
+        .to_rgba8();
+    let (ref_pcts, ref_hist, ref_wc) = compute_image_fingerprint(ref_img.as_raw());
+    let (ren_pcts, ren_hist, ren_wc) = compute_image_fingerprint(final_rgba);
+
+    let mut l1 = 0.0f32;
+    for i in 0..10 {
+        l1 += (ref_hist[i] - ren_hist[i]).abs();
+    }
+    let mut notes = Vec::new();
+    let mid_delta = ren_pcts[1] - ref_pcts[1];
+    if mid_delta.abs() > 0.16 {
+        let dir = if mid_delta > 0.0 { "brighter" } else { "darker" };
+        notes.push(format!(
+            "Midtone p50 is {mid_delta:+.2} ({dir}) vs Color Script (ref={:.2}, render={:.2})",
+            ref_pcts[1], ren_pcts[1]
+        ));
+    }
+    let ref_spread = ref_pcts[2] - ref_pcts[0];
+    let ren_spread = ren_pcts[2] - ren_pcts[0];
+    if (ren_spread - ref_spread).abs() > 0.20 {
+        let desc = if ren_spread < ref_spread {
+            "flatter/lower contrast"
+        } else {
+            "higher contrast"
+        };
+        notes.push(format!(
+            "Dynamic value spread is {desc} than Color Script (ref={ref_spread:.2}, render={ren_spread:.2})"
+        ));
+    }
+    if ref_wc[0] < -0.05 && ren_wc[0] > 0.04 {
+        notes.push("Color Script has cool shadows (blue-leaning), while render shadows lean warm — consider cooler SkyLight/Shadow tint".into());
+    } else if ref_wc[0] > 0.05 && ren_wc[0] < -0.04 {
+        notes.push("Color Script has warm shadows, while render shadows lean cool".into());
+    }
+    if ref_wc[1] > 0.06 && ren_wc[1] < -0.03 {
+        notes.push("Color Script has warm highlights, while render highlights lean cool — consider warmer Key Light Kelvin".into());
+    }
+    if notes.is_empty() {
+        notes.push(format!(
+            "Luminance & warm-cool balance closely tracks Color Script (hist_L1={l1:.2})"
+        ));
+    }
+
+    Ok(ColorScriptDriftReport {
+        reference_path: color_script_path.display().to_string(),
+        ref_percentiles: ref_pcts,
+        render_percentiles: ren_pcts,
+        ref_warm_cool_split: ref_wc,
+        render_warm_cool_split: ren_wc,
+        luma_hist_l1: l1,
+        advisory_notes: notes,
+    })
+}
+
+/// Assemble a complete deterministic Film + Game `LightingQcReport` combining Hard Technical Invariants,
+/// 18% Grey Ball physical calibration, Hero-Background readability, and advisory Color Script drift.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_lighting_qc(
+    width: u32,
+    height: u32,
+    final_rgba: &[u8],
+    nan_rgba: Option<&[u8]>,
+    light_complexity_rgba: Option<&[u8]>,
+    rig_audit: LightRigStructuralAudit,
+    grey_ball_rect: Option<[u32; 4]>,
+    chrome_ball_rect: Option<[u32; 4]>,
+    hero_rects: &[ProjectedEntityRect],
+    cfg: &LightingQcConfig,
+) -> LightingQcReport {
+    let render_health = analyze_rgba_render_health(width, height, final_rgba, nan_rgba);
+    let lc_hotspot = light_complexity_rgba
+        .map(|buf| analyze_light_complexity_heatmap(width, height, buf))
+        .unwrap_or(0.0);
+    let grey_ball = sample_lookdev_balls(width, height, final_rgba, grey_ball_rect, chrome_ball_rect);
+    let subject_separations =
+        analyze_subject_separation(width, height, final_rgba, hero_rects, cfg.min_hero_luma_contrast);
+    let color_script_drift = cfg
+        .color_script_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.exists())
+        .and_then(|p| analyze_color_script_drift(p, final_rgba).ok());
+
+    let mut hard_errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut advisories = Vec::new();
+
+    // ── Tier 1: Hard Style-Agnostic Technical & Game Performance Invariants ──
+    if render_health.nan_alert_pixels > 0 {
+        hard_errors.push(format!(
+            "NaN/Inf corruption: {} invalid pixel(s) detected — inspect light intensities & fog parameters",
+            render_health.nan_alert_pixels
+        ));
+    }
+    if render_health.mean_luma <= 0.015 {
+        hard_errors.push(format!(
+            "Dead black frame (mean_luma={:.3}) — check enabled lights & Manual EV100 exposure",
+            render_health.mean_luma
+        ));
+    } else if render_health.mean_luma >= 0.97 || render_health.overexposed_pct >= cfg.max_extreme_clip_pct {
+        hard_errors.push(format!(
+            "Extreme overexposure/whiteout (mean_luma={:.2}, clipped={:.1}% >= {:.1}%)",
+            render_health.mean_luma, render_health.overexposed_pct, cfg.max_extreme_clip_pct
+        ));
+    }
+
+    if rig_audit.enabled_lights > cfg.max_enabled_lights {
+        hard_errors.push(format!(
+            "Light count budget exceeded: {} enabled lights > max {}",
+            rig_audit.enabled_lights, cfg.max_enabled_lights
+        ));
+    }
+    if rig_audit.shadow_casters > cfg.max_shadow_casters {
+        hard_errors.push(format!(
+            "Shadow-caster budget exceeded: {} shadow-casting lights > max {}",
+            rig_audit.shadow_casters, cfg.max_shadow_casters
+        ));
+    }
+    if lc_hotspot > cfg.max_light_complexity_hotspot_pct {
+        hard_errors.push(format!(
+            "Froxel LightComplexity hotspot {:.1}% exceeds game budget {:.1}% — reduce overlapping light radii",
+            lc_hotspot, cfg.max_light_complexity_hotspot_pct
+        ));
+    }
+    for deg in &rig_audit.degenerate_lights {
+        hard_errors.push(format!("Degenerate light parameter: {deg}"));
+    }
+    if cfg.require_lookdev_removed && rig_audit.lookdev_probes_present > 0 {
+        hard_errors.push(format!(
+            "{} temporary Lookdev calibration sphere(s) (`splax_lookdev_probe`) still in scene — remove before delivery",
+            rig_audit.lookdev_probes_present
+        ));
+    }
+
+    // ── Tier 2: 18% Grey Ball Physical Calibration & Game Readability ──
+    if let Some(ref gb) = grey_ball {
+        if gb.lit_clipped {
+            hard_errors.push(gb.summary.clone());
+        } else {
+            advisories.push(gb.summary.clone());
+        }
+        if gb.chrome_ball_detected && gb.chrome_mean_luma < 0.02 {
+            warnings.push("Lookdev Chrome Ball is nearly black — verify SkyLight / IBL is enabled".into());
+        }
+    }
+    for dup in &rig_audit.overlapping_lights {
+        warnings.push(format!("Coincident overlapping lights: {dup}"));
+    }
+    if !rig_audit.unmotivated_white_lights.is_empty() {
+        advisories.push(format!(
+            "Pure [1,1,1] neutral white lights detected ({}) — consider Kelvin color temperature contrast",
+            rig_audit.unmotivated_white_lights.join(", ")
+        ));
+    }
+    for sep in &subject_separations {
+        if !sep.readable {
+            warnings.push(sep.suggestion.clone());
+        } else {
+            advisories.push(sep.suggestion.clone());
+        }
+    }
+    if let Some(ref drift) = color_script_drift {
+        for n in &drift.advisory_notes {
+            advisories.push(format!("[ColorScript] {n}"));
+        }
+    }
+
+    let passed = hard_errors.is_empty();
+    let score = (100.0 - (hard_errors.len() as f32 * 25.0) - (warnings.len() as f32 * 6.0))
+        .clamp(0.0, 100.0);
+    let summary = if passed {
+        format!(
+            "Lighting QC PASSED (score={score:.0}/100, lights={}, shadows={}, lc_hot={lc_hotspot:.1}%, warnings={})",
+            rig_audit.enabled_lights,
+            rig_audit.shadow_casters,
+            warnings.len()
+        )
+    } else {
+        format!(
+            "Lighting QC FAILED ({} hard error(s), score={score:.0}/100): {}",
+            hard_errors.len(),
+            hard_errors.first().map(String::as_str).unwrap_or("")
+        )
+    };
+
+    LightingQcReport {
+        passed,
+        score,
+        hard_errors,
+        warnings,
+        advisories,
+        render_health,
+        light_complexity_hotspot_pct: lc_hotspot,
+        rig_audit,
+        grey_ball,
+        subject_separations,
+        color_script_drift,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod lighting_qc_tests {
+    use super::*;
+
+    #[test]
+    fn lighting_qc_samples_grey_ball_ratio_hero_separation_and_color_script_drift() {
+        let (w, h) = (64u32, 64u32);
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        // Background mid-dark blue-grey (luma ~0.18)
+        for px in rgba.chunks_exact_mut(4) {
+            px[0] = 35;
+            px[1] = 45;
+            px[2] = 65;
+            px[3] = 255;
+        }
+        // Paint a synthetic 18% Grey Ball at [4..24, 4..24] with left lit (~160) & right shadow (~40) -> ratio ~4:1
+        for y in 4..24 {
+            for x in 4..24 {
+                let idx = ((y * w + x) * 4) as usize;
+                let v = if x < 14 { 165 } else { 42 };
+                rgba[idx] = v;
+                rgba[idx + 1] = v;
+                rgba[idx + 2] = v;
+            }
+        }
+        // Paint a bright Hero at [36..52, 20..44] (luma ~0.78 -> strong separation from ~0.18 background)
+        for y in 20..44 {
+            for x in 36..52 {
+                let idx = ((y * w + x) * 4) as usize;
+                rgba[idx] = 215;
+                rgba[idx + 1] = 190;
+                rgba[idx + 2] = 160;
+            }
+        }
+
+        let rig = LightRigStructuralAudit {
+            enabled_lights: 4,
+            shadow_casters: 2,
+            lookdev_probes_present: 1,
+            has_sky_or_directional: true,
+            ..Default::default()
+        };
+        let heroes = vec![ProjectedEntityRect {
+            entity_id: 7,
+            entity_name: "HeroArch".into(),
+            rect_px: [36, 20, 52, 44],
+        }];
+        let rep = evaluate_lighting_qc(
+            w,
+            h,
+            &rgba,
+            None,
+            None,
+            rig.clone(),
+            Some([4, 4, 24, 24]),
+            None,
+            &heroes,
+            &LightingQcConfig::default(),
+        );
+        assert!(rep.passed, "Expected passing lighting QC: {}", rep.summary);
+        let gb = rep.grey_ball.expect("grey ball sampled");
+        assert!(gb.grey_ball_detected);
+        assert!(!gb.lit_clipped);
+        assert!(gb.key_to_fill_ratio > 2.5 && gb.key_to_fill_ratio < 5.5);
+        assert_eq!(rep.subject_separations.len(), 1);
+        assert!(rep.subject_separations[0].readable);
+
+        // Require lookdev removed -> MUST fail hard error when probe still present
+        let strict_cfg = LightingQcConfig {
+            require_lookdev_removed: true,
+            ..Default::default()
+        };
+        let rep_delivery = evaluate_lighting_qc(
+            w,
+            h,
+            &rgba,
+            None,
+            None,
+            rig,
+            Some([4, 4, 24, 24]),
+            None,
+            &heroes,
+            &strict_cfg,
+        );
+        assert!(!rep_delivery.passed, "Must block delivery while Lookdev probes remain");
+    }
+}

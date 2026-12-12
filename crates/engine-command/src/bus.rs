@@ -709,9 +709,18 @@ impl CommandBus {
                         policy.scope
                     ),
                     Vec::new(),
-                    "Switch Studio Agent Harness scope or execute read-only inspection tools instead.",
+                    "Switch Agent Harness scope or execute read-only inspection tools instead.",
                 );
                 return Err(diag.to_tagged_string());
+            }
+            if policy.scope == crate::tool_registry::CapabilityScope::LightingAuthor {
+                if let Err(diag) = crate::tool_registry::check_command_allowed_in_lighting_scope(
+                    &state.world,
+                    cmd,
+                    &format!("commands[{idx}]"),
+                ) {
+                    return Err(diag.to_tagged_string());
+                }
             }
             if !policy.allow_locked_override && !policy.locked_entities.is_empty() {
                 for eid in cmd.mutated_entity_ids() {

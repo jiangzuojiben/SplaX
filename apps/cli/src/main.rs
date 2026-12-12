@@ -553,6 +553,11 @@ enum Commands {
         #[command(subcommand)]
         action: agent_cmds::HarnessAction,
     },
+    /// Film + Game Cinematic Lighting tools (Lookdev 18% Grey/Chrome Balls, Lighting QC audit, Master Light Rigs)
+    Lighting {
+        #[command(subcommand)]
+        action: agent_cmds::LightingAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2950,6 +2955,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
         Commands::Harness { action } => {
             agent_cmds::run_harness_open(action, cli.project.as_deref())
         }
+        Commands::Lighting { action } => agent_cmds::run_lighting_live(&rpc, action),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
@@ -4923,6 +4929,14 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
         Commands::Harness { action } => {
             agent_cmds::run_harness_open(action, cli.project.as_deref())
         }
+        Commands::Lighting { action } => agent_cmds::run_lighting_offline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+            cli.in_place,
+            cli.out.as_deref(),
+        ),
         Commands::Contact { action } => vfx_cmds::run_contact_offline(action),
         Commands::Cam { action } => {
             cinematics_cmds::run_cam_offline(action, cli.scene.as_deref(), cli.preset.as_deref())

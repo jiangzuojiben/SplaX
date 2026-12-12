@@ -326,6 +326,45 @@ pub enum HarnessAction {
     },
 }
 
+#[derive(Subcommand)]
+pub enum LightingAction {
+    /// Spawn, remove, or inspect temporary Lookdev 18% Matte Grey Ball + Mirror Chrome Ball probes
+    LookdevRig {
+        /// `spawn` | `remove` | `status`
+        action: String,
+        #[arg(long)]
+        target_entity: Option<String>,
+        #[arg(long, default_value_t = 0.32)]
+        radius: f32,
+    },
+    /// Run style-agnostic Film+Game Lighting QC (NaN/budget, 18% Grey Ball ratio, Hero readability, Color Script drift)
+    Audit {
+        #[arg(long = "hero")]
+        hero_entities: Vec<String>,
+        #[arg(long)]
+        color_script: Option<PathBuf>,
+        #[arg(long, default_value_t = 32)]
+        max_lights: usize,
+        #[arg(long, default_value_t = 6)]
+        max_shadow_lights: usize,
+        #[arg(long)]
+        require_lookdev_removed: bool,
+    },
+    /// Save, apply, or list reusable Master Light Rig presets (`.splax/memory/light_rigs/<id>.lightrig.json`)
+    Rig {
+        /// `save` | `apply` | `list`
+        action: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+    },
+}
+
 fn workspace_root(project: Option<&Path>) -> PathBuf {
     if let Some(p) = project {
         return p.to_path_buf();
@@ -410,7 +449,7 @@ fn resolve_entity_ref_str(world: &engine_ecs::world::GameWorld, raw: &str) -> Op
     }
 }
 
-fn build_offline_gpu_bundle(
+pub(crate) fn build_offline_gpu_bundle(
     state: &mut EngineState,
     width: u32,
     height: u32,
@@ -1505,6 +1544,232 @@ pub fn run_workflow_offline(
                 .map_err(CliErr::internal)?;
             Ok(json!({ "ok": true, "path": p.display().to_string(), "template": tpl }))
         }
+    }
+}
+
+pub fn run_lighting_live(rpc: &RpcClient, action: &LightingAction) -> Result<Value, CliErr> {
+    match action {
+        LightingAction::LookdevRig {
+            action,
+            target_entity,
+            radius,
+        } => rpc
+            .call(
+                "engine.lighting_lookdev_rig",
+                json!({
+                    "action": action,
+                    "target_entity": target_entity,
+                    "radius": radius,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        LightingAction::Audit {
+            hero_entities,
+            color_script,
+            max_lights,
+            max_shadow_lights,
+            require_lookdev_removed,
+        } => rpc
+            .call(
+                "engine.lighting_audit",
+                json!({
+                    "hero_entities": hero_entities,
+                    "color_script_path": color_script.as_ref().map(|p| p.display().to_string()),
+                    "max_enabled_lights": max_lights,
+                    "max_shadow_casters": max_shadow_lights,
+                    "require_lookdev_removed": require_lookdev_removed,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        LightingAction::Rig {
+            action,
+            id,
+            name,
+            description,
+            tags,
+        } => {
+            let tag_list: Vec<String> = tags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            rpc.call(
+                "engine.lighting_rig_preset",
+                json!({
+                    "action": action,
+                    "id": id,
+                    "name": name,
+                    "description": description,
+                    "tags": tag_list,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc)
+        }
+    }
+}
+
+pub fn run_lighting_offline(
+    action: &LightingAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    project: Option<&Path>,
+    in_place: bool,
+    out: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    match action {
+        LightingAction::LookdevRig { action, radius, .. } => {
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
+            let mut bus = CommandBus::default();
+            match action.trim().to_ascii_lowercase().as_str() {
+                "status" => Ok(json!({
+                    "ok": true,
+                    "lookdev_probes_present": engine_runtime::lighting_harness::count_lookdev_probes(&state.world),
+                })),
+                "spawn" => {
+                    let (fwd, right, _) = state.camera.basis();
+                    let center = state.camera.eye_position() + fwd * (state.camera.distance * 0.52).clamp(2.2, 6.0);
+                    let (g_bp, c_bp) = engine_runtime::lighting_harness::build_lookdev_probe_blueprints(
+                        center,
+                        right,
+                        *radius,
+                    );
+                    let (r1, _) = bus
+                        .execute(&mut state, CommandSource::Cli, EngineCommand::SpawnEntity { blueprint: g_bp }, None)
+                        .map_err(CliErr::internal)?;
+                    let (r2, _) = bus
+                        .execute(&mut state, CommandSource::Cli, EngineCommand::SpawnEntity { blueprint: c_bp }, None)
+                        .map_err(CliErr::internal)?;
+                    let saved = save_offline_if_needed(&state, scene, in_place, out)?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "spawn",
+                        "grey_entity_id": r1.affected_entity.map(|e| e.0),
+                        "chrome_entity_id": r2.affected_entity.map(|e| e.0),
+                        "saved_to": saved,
+                    }))
+                }
+                "remove" => {
+                    let ids: Vec<EntityId> = state
+                        .world
+                        .entity_ids()
+                        .iter()
+                        .copied()
+                        .filter(|&id| engine_command::is_lookdev_probe_in_world(&state.world, id))
+                        .collect();
+                    let mut removed = Vec::new();
+                    for id in ids {
+                        let _ = bus.execute(&mut state, CommandSource::Cli, EngineCommand::DeleteEntity { id }, None);
+                        removed.push(id.0);
+                    }
+                    let saved = save_offline_if_needed(&state, scene, in_place, out)?;
+                    Ok(json!({
+                        "ok": true,
+                        "action": "remove",
+                        "removed_count": removed.len(),
+                        "removed_ids": removed,
+                        "saved_to": saved,
+                    }))
+                }
+                other => Err(CliErr::validation(format!(
+                    "Invalid lookdev-rig action '{other}'. Valid: spawn, remove, status"
+                ))),
+            }
+        }
+        LightingAction::Audit {
+            max_lights,
+            max_shadow_lights,
+            require_lookdev_removed,
+            ..
+        } => {
+            let state = load_offline_state_with_project(project, scene, preset)?;
+            let audit = engine_runtime::lighting_harness::audit_ecs_light_rig(&state.world);
+            let mut hard_errors = Vec::new();
+            if audit.enabled_lights > *max_lights {
+                hard_errors.push(format!("Light budget exceeded: {} > {}", audit.enabled_lights, max_lights));
+            }
+            if audit.shadow_casters > *max_shadow_lights {
+                hard_errors.push(format!("Shadow-caster budget exceeded: {} > {}", audit.shadow_casters, max_shadow_lights));
+            }
+            if *require_lookdev_removed && audit.lookdev_probes_present > 0 {
+                hard_errors.push(format!("{} Lookdev calibration sphere(s) still present", audit.lookdev_probes_present));
+            }
+            for d in &audit.degenerate_lights {
+                hard_errors.push(format!("Degenerate light: {d}"));
+            }
+            Ok(json!({
+                "passed": hard_errors.is_empty(),
+                "mode": "offline_structural_audit",
+                "hard_errors": hard_errors,
+                "rig_audit": audit,
+            }))
+        }
+        LightingAction::Rig {
+            action,
+            id,
+            name,
+            description,
+            tags,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "list" => Ok(json!({
+                "ok": true,
+                "dir": engine_pipeline::light_rigs_dir(&ws).display().to_string(),
+                "rigs": engine_pipeline::list_light_rigs(&ws),
+            })),
+            "save" => {
+                let state = load_offline_state_with_project(project, scene, preset)?;
+                let rid = id.as_deref().unwrap_or("master_light_rig");
+                let rname = name.as_deref().unwrap_or(rid);
+                let tag_list: Vec<String> = tags
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let rig = engine_pipeline::extract_light_rig_from_world(
+                    &state.world,
+                    &state.settings,
+                    rid,
+                    rname,
+                    description,
+                    tag_list,
+                );
+                let path = engine_pipeline::save_light_rig(&ws, &rig).map_err(CliErr::internal)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": path.display().to_string(),
+                    "lights_saved": rig.lights.len(),
+                    "rig": rig,
+                }))
+            }
+            "apply" => {
+                let rid = id.as_deref().ok_or_else(|| CliErr::validation("Missing --id"))?;
+                let rig = engine_pipeline::load_light_rig(&ws, rid).map_err(CliErr::not_found)?;
+                let mut state = load_offline_state_with_project(project, scene, preset)?;
+                let mut bus = CommandBus::default();
+                let cmds = engine_pipeline::build_apply_light_rig_commands(&state.world, &rig);
+                let _ = bus
+                    .execute_batch(
+                        &mut state,
+                        CommandSource::Cli,
+                        format!("Apply Light Rig '{}'", rig.name),
+                        cmds,
+                    )
+                    .map_err(CliErr::internal)?;
+                let saved = save_offline_if_needed(&state, scene, in_place, out)?;
+                Ok(json!({
+                    "ok": true,
+                    "applied_id": rig.id,
+                    "lights_applied": rig.lights.len(),
+                    "saved_to": saved,
+                }))
+            }
+            other => Err(CliErr::validation(format!(
+                "Invalid lighting rig action '{other}'. Valid: save, apply, list"
+            ))),
+        },
     }
 }
 

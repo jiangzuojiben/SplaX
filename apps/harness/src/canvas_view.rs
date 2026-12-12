@@ -80,6 +80,7 @@ pub struct CanvasViewState {
     pub drag_moved: bool,
     pub new_req_input: String,
     pub ref_gen_prompt: String,
+    pub rig_save_id: String,
     pub selected_provider_idx: usize,
     pub lightbox_image: Option<(String, PathBuf)>,
     // Modal states for Manual Rework & Audited Admin Override
@@ -102,6 +103,7 @@ impl Default for CanvasViewState {
             drag_moved: false,
             new_req_input: String::new(),
             ref_gen_prompt: String::new(),
+            rig_save_id: "master_light_rig".to_string(),
             selected_provider_idx: 0,
             lightbox_image: None,
             show_rework_modal: false,
@@ -130,6 +132,11 @@ pub struct CanvasActions {
     pub move_card: Option<(String, [f32; 2])>,
     pub focus_entity_in_studio: Option<u64>,
     pub copy_prompt_feedback: Option<String>,
+    pub lock_lighting_baseline: Option<String>,
+    pub lookdev_rig_action: Option<&'static str>,
+    pub capture_pass_artifact: Option<(String, &'static str, &'static str, &'static str)>,
+    pub run_lighting_audit: bool,
+    pub save_light_rig_preset: Option<(String, String)>,
 }
 
 fn node_status_color(st: NodeStatus) -> egui::Color32 {
@@ -157,6 +164,7 @@ fn node_kind_accent(kind: WorkflowNodeKind) -> egui::Color32 {
 fn scope_badge_color(scope: CapabilityScope) -> egui::Color32 {
     match scope {
         CapabilityScope::ReadOnly => egui::Color32::from_rgb(240, 105, 100),
+        CapabilityScope::LightingAuthor => egui::Color32::from_rgb(95, 205, 240),
         CapabilityScope::SceneAuthor => egui::Color32::from_rgb(245, 190, 85),
         CapabilityScope::ScriptAuthor => egui::Color32::from_rgb(185, 145, 250),
         CapabilityScope::FullControl => egui::Color32::from_rgb(90, 215, 135),
@@ -178,6 +186,7 @@ pub fn draw_canvas_view(
     workspace_root: &Path,
     session: Option<&mut HarnessSession>,
     providers: &HarnessProvidersFile,
+    last_lighting_qc: Option<&serde_json::Value>,
     connected: bool,
     state: &mut CanvasViewState,
 ) -> CanvasActions {
@@ -596,13 +605,20 @@ pub fn draw_canvas_view(
                 child_ui.horizontal_wrapped(|ui| {
                     let approve_lbl = if node_st.approved_by_human {
                         "Approved ✓"
+                    } else if nid == "color_script" {
+                        "Approve ColorScript"
                     } else {
                         "Approve Refs"
                     };
                     if ui.small_button(approve_lbl).clicked() {
                         actions.approve_node = Some((nid.clone(), !node_st.approved_by_human));
                     }
-                    if is_current && ui.small_button("Unlock Modeling →").clicked() {
+                    let next_lbl = if nid == "color_script" {
+                        "Unlock Lookdev →"
+                    } else {
+                        "Unlock Modeling →"
+                    };
+                    if is_current && ui.small_button(next_lbl).clicked() {
                         actions.advance_current_node = true;
                     }
                 });
@@ -635,6 +651,66 @@ pub fn draw_canvas_view(
                 } else {
                     child_ui.label(egui::RichText::new(&node_def.subtitle).small().weak());
                 }
+                // Lighting-specific stage controls (Unreal Canvas Action Buttons)
+                if nid == "baseline_lookdev" {
+                    child_ui.add_space(3.0);
+                    child_ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Lock EV100/ACES + Before").small())
+                            .clicked()
+                        {
+                            actions.lock_lighting_baseline = Some(nid.clone());
+                        }
+                        if ui
+                            .add_enabled(connected, egui::Button::new("+ 18% Grey/Chrome Balls").small())
+                            .clicked()
+                        {
+                            actions.lookdev_rig_action = Some("spawn");
+                        }
+                    });
+                } else if nid == "master_key" {
+                    child_ui.add_space(3.0);
+                    child_ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Capture Clay Pass").small())
+                            .clicked()
+                        {
+                            actions.capture_pass_artifact = Some((
+                                nid.clone(),
+                                "clay_pass",
+                                "Clay (LightingOnly)",
+                                "lighting_only",
+                            ));
+                        }
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Audit Grey Ball").small())
+                            .clicked()
+                        {
+                            actions.run_lighting_audit = true;
+                        }
+                    });
+                } else if nid == "atmosphere_grading" {
+                    child_ui.add_space(3.0);
+                    child_ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Remove Lookdev Balls").small())
+                            .clicked()
+                        {
+                            actions.lookdev_rig_action = Some("remove");
+                        }
+                        if ui
+                            .add_enabled(connected, egui::Button::new("3x3 Lighting AOV").small())
+                            .clicked()
+                        {
+                            actions.capture_pass_artifact = Some((
+                                nid.clone(),
+                                "lighting_aov_sheet",
+                                "3x3 Lighting AOV",
+                                "lighting_aov_sheet",
+                            ));
+                        }
+                    });
+                }
                 if let Some(ref ckpt) = node_st.last_checkpoint {
                     child_ui.label(
                         egui::RichText::new(format!("Last ckpt: {ckpt}"))
@@ -646,7 +722,14 @@ pub fn draw_canvas_view(
                 if is_current {
                     child_ui.add_space(4.0);
                     child_ui.horizontal_wrapped(|ui| {
-                        if ui.small_button("Submit → Verify").clicked() {
+                        let submit_lbl = if nid == "baseline_lookdev" {
+                            "Next → Master Key"
+                        } else if nid == "master_key" {
+                            "Next → Grading"
+                        } else {
+                            "Submit → Verify"
+                        };
+                        if ui.small_button(submit_lbl).clicked() {
                             actions.advance_current_node = true;
                         }
                         if ui
@@ -660,7 +743,60 @@ pub fn draw_canvas_view(
                 }
             }
             WorkflowNodeKind::VerificationGate => {
-                if let Some(ref rep) = sess.last_report {
+                if node_def.exit_gate.require_lighting_qc {
+                    if let Some(lqc) = last_lighting_qc {
+                        let passed = lqc.get("passed").and_then(|v| v.as_bool()).unwrap_or(false);
+                        let score = lqc.get("score").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                        let col = if passed {
+                            egui::Color32::from_rgb(90, 220, 135)
+                        } else {
+                            egui::Color32::from_rgb(245, 100, 95)
+                        };
+                        child_ui.label(
+                            egui::RichText::new(format!(
+                                "Lighting QC: {} ({:.0}/100)",
+                                if passed { "PASS" } else { "FAIL" },
+                                score
+                            ))
+                            .strong()
+                            .color(col),
+                        );
+                    } else {
+                        child_ui.label(egui::RichText::new("Run Lighting QC & Dailies Pack").small().weak());
+                    }
+                    // Render Dailies thumbnails directly on the Verify card!
+                    let imgs: Vec<_> = node_st
+                        .artifacts
+                        .iter()
+                        .filter(|a| a.kind.is_image() && a.path.is_some())
+                        .collect();
+                    if !imgs.is_empty() {
+                        child_ui.horizontal_wrapped(|ui| {
+                            let thumb_sz = (60.0 * state.zoom).clamp(36.0, 90.0);
+                            for art in imgs.iter().rev().take(3) {
+                                let full_p = resolve_artifact_path(
+                                    workspace_root,
+                                    art.path.as_deref().unwrap_or(""),
+                                );
+                                if let Some(tex) = state.textures.get_or_load(ctx, &full_p) {
+                                    let r = ui
+                                        .add(
+                                            egui::Image::new((
+                                                tex.handle.id(),
+                                                egui::vec2(thumb_sz, thumb_sz * 0.65),
+                                            ))
+                                            .corner_radius(3.0)
+                                            .sense(egui::Sense::click()),
+                                        )
+                                        .on_hover_text(format!("{} (click to inspect)", art.title));
+                                    if r.clicked() {
+                                        state.lightbox_image = Some((art.title.clone(), full_p));
+                                    }
+                                }
+                            }
+                        });
+                    }
+                } else if let Some(ref rep) = sess.last_report {
                     let sc_col = if rep.passed {
                         egui::Color32::from_rgb(90, 220, 135)
                     } else {
@@ -688,18 +824,49 @@ pub fn draw_canvas_view(
                 if is_current {
                     child_ui.add_space(4.0);
                     child_ui.horizontal_wrapped(|ui| {
-                        if ui
-                            .button(egui::RichText::new("Run Verify Gate").strong())
-                            .clicked()
-                        {
+                        let run_lbl = if node_def.exit_gate.require_lighting_qc {
+                            "Run QC & Dailies"
+                        } else {
+                            "Run Verify Gate"
+                        };
+                        if ui.button(egui::RichText::new(run_lbl).strong()).clicked() {
                             actions.advance_current_node = true;
+                        }
+                        if node_def.exit_gate.require_human_approval {
+                            let app_lbl = if node_st.approved_by_human {
+                                "Approved ✓"
+                            } else {
+                                "Approve Dailies"
+                            };
+                            if ui.small_button(app_lbl).clicked() {
+                                actions.approve_node =
+                                    Some((nid.clone(), !node_st.approved_by_human));
+                            }
                         }
                     });
                 }
             }
             WorkflowNodeKind::FinalizeCurate => {
                 child_ui.label(egui::RichText::new(&node_def.subtitle).small().weak());
-                if let Some(ref best) = sess.best_verified_checkpoint {
+                if nid == "finalize_rig" {
+                    child_ui.horizontal_wrapped(|ui| {
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Clean Lookdev Balls").small())
+                            .clicked()
+                        {
+                            actions.lookdev_rig_action = Some("remove");
+                        }
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Save Master Rig").small())
+                            .clicked()
+                        {
+                            actions.save_light_rig_preset = Some((
+                                state.rig_save_id.clone(),
+                                sess.spec.goal.clone(),
+                            ));
+                        }
+                    });
+                } else if let Some(ref best) = sess.best_verified_checkpoint {
                     child_ui.label(
                         egui::RichText::new(format!(
                             "Best Ckpt: {} ({:.1})",
@@ -856,6 +1023,74 @@ pub fn draw_canvas_view(
                             );
                         }
                         ui.separator();
+                    }
+
+                    // Lighting QC Telemetry & Master Rig Inspector section
+                    if sel_node.exit_gate.require_lighting_qc
+                        || sel_node.id == "master_key"
+                        || sel_node.id == "atmosphere_grading"
+                        || sel_node.id == "finalize_rig"
+                    {
+                        if let Some(lqc) = last_lighting_qc {
+                            ui.strong("Latest Lighting QC Telemetry");
+                            if let Some(sum) = lqc.get("summary").and_then(|v| v.as_str()) {
+                                ui.label(egui::RichText::new(sum).small());
+                            }
+                            if let Some(gb) = lqc.get("grey_ball").and_then(|v| v.get("summary")).and_then(|v| v.as_str()) {
+                                ui.label(
+                                    egui::RichText::new(format!("• {gb}"))
+                                        .small()
+                                        .color(egui::Color32::from_rgb(130, 210, 245)),
+                                );
+                            }
+                            if let Some(errs) = lqc.get("hard_errors").and_then(|v| v.as_array()) {
+                                for e in errs {
+                                    if let Some(s) = e.as_str() {
+                                        ui.label(
+                                            egui::RichText::new(format!("✖ {s}"))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(245, 105, 100)),
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(warns) = lqc.get("warnings").and_then(|v| v.as_array()) {
+                                for w in warns {
+                                    if let Some(s) = w.as_str() {
+                                        ui.label(
+                                            egui::RichText::new(format!("⚠ {s}"))
+                                                .small()
+                                                .color(egui::Color32::from_rgb(245, 195, 85)),
+                                        );
+                                    }
+                                }
+                            }
+                            if let Some(advs) = lqc.get("advisories").and_then(|v| v.as_array()) {
+                                for a in advs.iter().take(4) {
+                                    if let Some(s) = a.as_str() {
+                                        ui.label(egui::RichText::new(format!("ℹ {s}")).small().weak());
+                                    }
+                                }
+                            }
+                            ui.separator();
+                        }
+                        if sel_node.id == "finalize_rig" {
+                            ui.strong("Export Master Light Rig Preset");
+                            ui.horizontal(|ui| {
+                                ui.label("ID:");
+                                ui.add(egui::TextEdit::singleline(&mut state.rig_save_id).desired_width(140.0));
+                                if ui
+                                    .add_enabled(connected, egui::Button::new("Save").small())
+                                    .clicked()
+                                {
+                                    actions.save_light_rig_preset = Some((
+                                        state.rig_save_id.clone(),
+                                        sess.spec.goal.clone(),
+                                    ));
+                                }
+                            });
+                            ui.separator();
+                        }
                     }
 
                     // Artifacts List + Image Previews

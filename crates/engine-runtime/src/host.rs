@@ -8776,8 +8776,14 @@ impl EngineHost {
                 | "engine.harness_workflow"
         );
 
-        // CapabilityScope + strict Workflow stage fence BEFORE execution
-        let res = if !is_harness_control_plane && !req_scope.allows(access_mode) {
+        // CapabilityScope + strict Workflow stage fence BEFORE execution.
+        // Note: `engine.ptc_run` is permitted under `LightingAuthor` so Lighting Agents can run
+        // batched Luau light-rig scripts; `EngineStatePtcHost` enforces strict per-entity geometry
+        // protection inside the sandboxed transaction!
+        let allowed_by_scope = req_scope.allows(access_mode)
+            || (req_scope == engine_command::CapabilityScope::LightingAuthor
+                && method == "engine.ptc_run");
+        let res = if !is_harness_control_plane && !allowed_by_scope {
             let is_wf_blocked = self.active_scope.allows(access_mode) && wf_gate_hint.is_some();
             let diag = if is_wf_blocked {
                 engine_ecs::validation::AgentDiagnostic::new(

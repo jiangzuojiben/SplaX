@@ -1,8 +1,8 @@
 //! Extensible Workflow Templates, Reference-Image Provider Config & 3-Tier Memory Browser.
 
 use engine_pipeline::{
-    HarnessProvidersFile, ImageGenProvider, ImageGenProviderKind, MemorySearchResult,
-    WorkflowDefinition, search_memory,
+    HarnessProvidersFile, ImageGenProvider, ImageGenProviderKind, MasterLightRigPreset,
+    MemorySearchResult, WorkflowDefinition, search_memory,
 };
 use std::path::Path;
 
@@ -45,6 +45,7 @@ pub struct TemplatesViewActions {
     pub reload_templates: bool,
     pub add_provider: Option<ImageGenProvider>,
     pub remove_provider_idx: Option<usize>,
+    pub apply_light_rig_id: Option<String>,
 }
 
 pub fn draw_templates_view(
@@ -52,6 +53,8 @@ pub fn draw_templates_view(
     workspace_root: &Path,
     templates: &[WorkflowDefinition],
     providers: &HarnessProvidersFile,
+    light_rigs: &[MasterLightRigPreset],
+    connected: bool,
     state: &mut TemplatesViewState,
 ) -> TemplatesViewActions {
     let mut actions = TemplatesViewActions::default();
@@ -245,6 +248,46 @@ pub fn draw_templates_view(
                         });
                     }
                 });
+
+            ui.add_space(12.0);
+            ui.separator();
+
+            // ── Section 2.5: Master Light Rig Presets (Master -> Shot Propagation) ──
+            ui.heading(format!("Master Light Rig Presets ({})", light_rigs.len()));
+            ui.label(
+                egui::RichText::new(format!(
+                    "Reusable film/game lighting rigs stored in `{}`. Applying replaces lights & grading without touching geometry.",
+                    engine_pipeline::light_rigs_dir(workspace_root).display()
+                ))
+                .small()
+                .weak(),
+            );
+            if light_rigs.is_empty() {
+                ui.label(egui::RichText::new("No Master Light Rigs saved yet. Export one from `lighting_cinematic` Finalize stage.").small().weak());
+            } else {
+                for rig in light_rigs {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.strong(&rig.name);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "[{}] · {} lights · {:?}",
+                                rig.id,
+                                rig.lights.len(),
+                                rig.render_settings.color.tonemapper
+                            ))
+                            .monospace()
+                            .small()
+                            .weak(),
+                        );
+                        if ui
+                            .add_enabled(connected, egui::Button::new("Apply Rig to Studio").small())
+                            .clicked()
+                        {
+                            actions.apply_light_rig_id = Some(rig.id.clone());
+                        }
+                    });
+                }
+            }
 
             ui.add_space(12.0);
             ui.separator();

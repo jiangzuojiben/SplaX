@@ -23,8 +23,9 @@ use canvas_view::{CanvasViewState, draw_canvas_view};
 use engine_command::CapabilityScope;
 use engine_pipeline::{
     AgentCallEvent, ArtifactKind, GateEvalContext, HarnessMonitorStats, HarnessProvidersFile,
-    HarnessSession, WorkflowDefinition, discover_workflow_templates, load_providers_config,
-    load_trajectory_events, run_artifacts_dir, save_providers_config, save_workflow_template,
+    HarnessSession, MasterLightRigPreset, WorkflowDefinition, discover_workflow_templates,
+    list_light_rigs, load_providers_config, load_trajectory_events, run_artifacts_dir,
+    save_providers_config, save_workflow_template,
 };
 use ipc_bridge::{AsyncIpcBridge, BridgeReply, ConnectionTarget, InstanceDescriptor, discover_instances};
 use monitor_view::{MonitorViewState, draw_monitor_view};
@@ -113,6 +114,8 @@ struct HarnessAppState {
     session: Option<HarnessSession>,
     templates: Vec<WorkflowDefinition>,
     providers: HarnessProvidersFile,
+    light_rigs: Vec<MasterLightRigPreset>,
+    last_lighting_qc: Option<serde_json::Value>,
 
     active_tab: TopTab,
     canvas_ui: CanvasViewState,
@@ -197,6 +200,7 @@ impl HarnessAppState {
 
         let templates = discover_workflow_templates(&workspace_root);
         let providers = load_providers_config(&workspace_root);
+        let light_rigs = list_light_rigs(&workspace_root);
         let session = HarnessSession::load_active(&workspace_root).ok().flatten();
         let mut monitor_events = Vec::new();
         if let Some(ref s) = session {
@@ -230,6 +234,8 @@ impl HarnessAppState {
             session,
             templates,
             providers,
+            light_rigs,
+            last_lighting_qc: None,
             active_tab: TopTab::CanvasWorkflow,
             canvas_ui: CanvasViewState::default(),
             monitor_ui: MonitorViewState::default(),
@@ -454,6 +460,11 @@ impl HarnessAppState {
                 self.status_banner = format!("Focused #{eid} ({name}) in SplaX Studio");
             }
             "workflow_mut" => {
+                if let Some(lqc) = val.get("lighting_qc_report") {
+                    if !lqc.is_null() {
+                        self.last_lighting_qc = Some(lqc.clone());
+                    }
+                }
                 if let Some(sess_v) = val.get("session") {
                     if let Ok(sess) = serde_json::from_value::<HarnessSession>(sess_v.clone()) {
                         if let Some(ref wf) = sess.workflow {
@@ -486,6 +497,27 @@ impl HarnessAppState {
             }
             "checkpoint" => {
                 self.status_banner = "Saved scene checkpoint in SplaX Studio".to_string();
+            }
+            "lighting_audit" => {
+                let sum = val
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Lighting QC completed")
+                    .to_string();
+                self.last_lighting_qc = Some(val);
+                self.status_banner = sum;
+            }
+            "lookdev_rig" => {
+                let act = val.get("action").and_then(|v| v.as_str()).unwrap_or("ok");
+                self.status_banner = format!("Lookdev Calibration Rig ({act}) updated in Studio");
+            }
+            "light_rig_preset" => {
+                self.light_rigs = list_light_rigs(&self.workspace_root);
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.status_banner = format!("Saved Master Light Rig -> {p}");
+                } else if let Some(n) = val.get("applied_name").and_then(|v| v.as_str()) {
+                    self.status_banner = format!("Applied Master Light Rig '{n}' to Studio");
+                }
             }
             _ => {}
         }
@@ -728,7 +760,9 @@ impl HarnessAppState {
                         .as_ref()
                         .and_then(|s| s.workflow.as_ref())
                         .map(|wf| {
-                            if wf.template.node("reference").is_some() {
+                            if wf.template.node("color_script").is_some() {
+                                "color_script".to_string()
+                            } else if wf.template.node("reference").is_some() {
                                 "reference".to_string()
                             } else {
                                 wf.current_node_id.clone()
@@ -981,6 +1015,7 @@ impl HarnessAppState {
                     &self.workspace_root,
                     self.session.as_mut(),
                     &self.providers,
+                    self.last_lighting_qc.as_ref(),
                     connected,
                     &mut self.canvas_ui,
                 );
@@ -1106,6 +1141,52 @@ impl HarnessAppState {
                 if let Some(msg) = actions.copy_prompt_feedback {
                     self.status_banner = msg;
                 }
+                if let Some(node_id) = actions.lock_lighting_baseline {
+                    self.dispatch_workflow_action(json!({
+                        "action": "lock_baseline",
+                        "node": node_id,
+                    }));
+                }
+                if let Some(act) = actions.lookdev_rig_action {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "lookdev_rig",
+                            target,
+                            "engine.lighting_lookdev_rig",
+                            json!({ "action": act, "radius": 0.32 }),
+                        );
+                    }
+                }
+                if let Some((node_id, kind, title, pass)) = actions.capture_pass_artifact {
+                    self.dispatch_workflow_action(json!({
+                        "action": "attach_artifact",
+                        "node": node_id,
+                        "kind": kind,
+                        "title": title,
+                        "capture_pass": pass,
+                        "actor": "harness",
+                    }));
+                }
+                if actions.run_lighting_audit {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "lighting_audit",
+                            target,
+                            "engine.lighting_audit",
+                            json!({}),
+                        );
+                    }
+                }
+                if let Some((rig_id, rig_name)) = actions.save_light_rig_preset {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "light_rig_preset",
+                            target,
+                            "engine.lighting_rig_preset",
+                            json!({ "action": "save", "id": rig_id, "name": rig_name }),
+                        );
+                    }
+                }
             }
             TopTab::LiveMonitor => {
                 let actions = draw_monitor_view(
@@ -1133,12 +1214,25 @@ impl HarnessAppState {
                     &self.workspace_root,
                     &self.templates,
                     &self.providers,
+                    &self.light_rigs,
+                    connected,
                     &mut self.templates_ui,
                 );
                 if actions.reload_templates {
                     self.templates = discover_workflow_templates(&self.workspace_root);
+                    self.light_rigs = list_light_rigs(&self.workspace_root);
                     self.status_banner =
-                        format!("Reloaded {} workflow templates", self.templates.len());
+                        format!("Reloaded {} workflow templates & {} light rigs", self.templates.len(), self.light_rigs.len());
+                }
+                if let Some(rig_id) = actions.apply_light_rig_id {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "light_rig_preset",
+                            target,
+                            "engine.lighting_rig_preset",
+                            json!({ "action": "apply", "id": rig_id }),
+                        );
+                    }
                 }
                 if let Some(tpl_id) = actions.start_run_with_template {
                     self.new_wf_template_id = tpl_id;

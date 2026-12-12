@@ -3,12 +3,18 @@
 //!
 //! Pure Rust & WASM-compatible (`no wgpu`, `no winit`, `no egui`).
 
+pub mod light_rig;
 pub mod memory;
 pub mod monitor;
 pub mod session;
 pub mod spec;
 pub mod trajectory;
 pub mod workflow;
+
+pub use light_rig::{
+    MasterLightRigPreset, build_apply_light_rig_commands, extract_light_rig_from_world,
+    light_rigs_dir, list_light_rigs, load_light_rig, save_light_rig,
+};
 
 pub use memory::{
     DiagnosticLesson, MemorySearchResult, ModelingRecipe, append_lesson, builtin_seed_lessons,
@@ -34,7 +40,8 @@ pub use workflow::{
     ImageGenProviderKind, NodeGateRule, NodeStatus, ReworkTicket, ReworkTrigger,
     WorkflowArtifact, WorkflowAuditEntry, WorkflowAuditKind, WorkflowDefinition, WorkflowEdgeDef,
     WorkflowEdgeKind, WorkflowNodeDef, WorkflowNodeKind, WorkflowNodeState, WorkflowRun,
-    WorkflowTransitionOutcome, builtin_gameplay_feature_template, builtin_modeling_strict_template,
+    WorkflowTransitionOutcome, builtin_gameplay_feature_template,
+    builtin_lighting_cinematic_template, builtin_modeling_strict_template,
     builtin_workflow_templates, discover_workflow_templates, find_workflow_template,
     load_providers_config, providers_config_path, run_artifacts_dir, save_providers_config,
     save_workflow_template, workflows_dir,
@@ -433,8 +440,219 @@ mod tests {
         assert!(tpl_path.exists());
         let templates = discover_workflow_templates(&tmp);
         assert!(templates.iter().any(|t| t.id == "modeling_strict"));
+        assert!(templates.iter().any(|t| t.id == "lighting_cinematic"));
         assert!(templates.iter().any(|t| t.id == "gameplay_feature"));
         assert!(templates.iter().any(|t| t.id == "custom_vfx_pipeline"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn lighting_cinematic_workflow_and_master_light_rig_roundtrip() {
+        use engine_command::CapabilityScope;
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_lighting_wf_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+
+        let mut sess = HarnessSession::new_with_workflow(
+            "wf_light_01",
+            "Dusk courtyard cinematic lighting",
+            builtin_lighting_cinematic_template(),
+        );
+        sess.add_requirement("lgt_1", "Hero archway separates cleanly from dusk sky", vec![]);
+        // Stage 1: color_script -> ReadOnly
+        assert_eq!(sess.effective_scope(CapabilityScope::FullControl), CapabilityScope::ReadOnly);
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .attach_artifact(
+                Some("color_script"),
+                ArtifactKind::ColorScript,
+                "Dusk Color Script",
+                Some("refs/dusk_script.png".into()),
+                None,
+                "director",
+            )
+            .unwrap();
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .approve_node(Some("color_script"), true, "director", None)
+            .unwrap();
+        let out_s2 = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_s2,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("baseline_lookdev")
+        ));
+        // Stage 2: baseline_lookdev -> LightingAuthor (Geometry Protected!)
+        assert_eq!(
+            sess.effective_scope(CapabilityScope::FullControl),
+            CapabilityScope::LightingAuthor
+        );
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .attach_artifact(
+                Some("baseline_lookdev"),
+                ArtifactKind::ViewportCapture,
+                "Before Baseline",
+                Some("before.png".into()),
+                None,
+                "harness",
+            )
+            .unwrap();
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert_eq!(sess.workflow.as_ref().unwrap().current_node_id, "master_key");
+
+        // Stage 3: master_key blocks without ClayPass!
+        let blk_clay = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert!(matches!(blk_clay, WorkflowTransitionOutcome::Blocked { .. }));
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .attach_artifact(
+                Some("master_key"),
+                ArtifactKind::ClayPass,
+                "LightingOnly Pass",
+                Some("clay.png".into()),
+                None,
+                "agent",
+            )
+            .unwrap();
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert_eq!(sess.workflow.as_ref().unwrap().current_node_id, "atmosphere_grading");
+
+        // Submit -> verify_dailies
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        assert_eq!(sess.workflow.as_ref().unwrap().current_node_id, "verify_dailies");
+
+        // Hard Lighting QC FAILS -> auto rework back to `master_key`!
+        let issues = vec!["18% Grey Ball clipped white".to_string()];
+        let out_rw = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            lighting_qc_passed: Some(false),
+            lighting_qc_issues: &issues,
+            actor: "lighting_qc",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_rw,
+            WorkflowTransitionOutcome::ReworkTriggered { ref to_node, .. } if to_node == "master_key"
+        ));
+
+        // Re-submit back to verify_dailies, now hard QC PASSES -> awaits human Dailies approval
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        let _ = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "agent",
+            ..Default::default()
+        });
+        let out_wait = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            lighting_qc_passed: Some(true),
+            actor: "lighting_qc",
+            ..Default::default()
+        });
+        assert!(matches!(out_wait, WorkflowTransitionOutcome::Blocked { .. }));
+        assert_eq!(
+            sess.workflow.as_ref().unwrap().current_state().unwrap().status,
+            NodeStatus::AwaitingApproval
+        );
+
+        // Human approves Dailies -> finalize_rig!
+        sess.workflow
+            .as_mut()
+            .unwrap()
+            .approve_node(Some("verify_dailies"), true, "director", Some("Great dusk contrast"))
+            .unwrap();
+        let out_fin = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            lighting_qc_passed: Some(true),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_fin,
+            WorkflowTransitionOutcome::Advanced { ref to_node, .. } if to_node.as_deref() == Some("finalize_rig")
+        ));
+
+        // Finalize blocks while Lookdev probes remain!
+        let blk_probe = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            lookdev_probes_present: Some(2),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(blk_probe, WorkflowTransitionOutcome::Blocked { .. }));
+
+        // Once removed -> completes cleanly!
+        let out_done = sess.workflow.as_mut().unwrap().evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            lookdev_probes_present: Some(0),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_done,
+            WorkflowTransitionOutcome::Advanced { completed: true, .. }
+        ));
+
+        // MasterLightRigPreset extract / save / load / apply commands roundtrip
+        let mut world = engine_ecs::world::GameWorld::default();
+        let mut lcomps = std::collections::BTreeMap::new();
+        lcomps.insert("point_light".into(), serde_json::json!({ "intensity": 5.0 }));
+        world.spawn_blueprint(EntityBlueprint {
+            name: "LGT_Key_Main".into(),
+            components: lcomps,
+            ..Default::default()
+        });
+        let settings = engine_core::render_settings::RenderSettings::default();
+        let rig = extract_light_rig_from_world(&world, &settings, "dusk_master", "Dusk Master", "Warm key + cool sky", vec!["dusk".into()]);
+        assert_eq!(rig.lights.len(), 1);
+        save_light_rig(&tmp, &rig).expect("save light rig");
+        let loaded = load_light_rig(&tmp, "dusk_master").expect("load light rig");
+        assert_eq!(loaded.lights.len(), 1);
+        assert_eq!(list_light_rigs(&tmp).len(), 1);
+        let cmds = build_apply_light_rig_commands(&world, &loaded);
+        assert!(cmds.len() >= 3);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

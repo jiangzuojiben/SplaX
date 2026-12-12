@@ -7,7 +7,11 @@
 use crate::script_shim::{AuthoringPtcHost, PtcLimits, PtcRunOutput, run_authoring_ptc};
 use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{CameraPatch, CommandSource, RenderSettingsPatch};
-use engine_command::{ExecutionPolicy, ToolAccessMode, ToolRegistry};
+use engine_command::{
+    CapabilityScope, ExecutionPolicy, ToolAccessMode, ToolRegistry,
+    is_lighting_allowed_component, is_lighting_entity_blueprint, is_lighting_entity_in_world,
+    is_lookdev_probe_in_world,
+};
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_ecs::components::{EntityId, Name};
 use engine_ecs::validation::{AgentDiagnostic, ValidationMode};
@@ -179,6 +183,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
             )
             .to_tagged_string()
         })?;
+        if self.policy.scope == CapabilityScope::LightingAuthor && !is_lighting_entity_blueprint(&bp) {
+            return Err(AgentDiagnostic::new(
+                "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+                "ptc.spawn",
+                format!("Cannot spawn non-lighting entity '{}' under LightingAuthor scope.", bp.name),
+                Vec::new(),
+                "Only Light entities (directional/point/spot/rect/sky_light) or Lookdev probes (`splax_lookdev_probe`) may be spawned during lighting.",
+            )
+            .to_tagged_string());
+        }
         let id = self
             .state
             .world
@@ -205,6 +219,31 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
             .to_tagged_string()
         })?;
         p.merge_components = merge_components;
+        if self.policy.scope == CapabilityScope::LightingAuthor {
+            if !is_lighting_entity_in_world(&self.state.world, EntityId(id)) {
+                return Err(AgentDiagnostic::new(
+                    "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+                    format!("ptc.patch.{id}"),
+                    format!("Cannot patch non-lighting geometry entity #{id} under LightingAuthor scope."),
+                    Vec::new(),
+                    "Only Light entities and tagged Lookdev probes may be modified during lighting.",
+                )
+                .to_tagged_string());
+            }
+            let is_probe = is_lookdev_probe_in_world(&self.state.world, EntityId(id));
+            for k in p.components.keys() {
+                if !is_lighting_allowed_component(k) && !(is_probe && (k == "sdf" || k == "material")) {
+                    return Err(AgentDiagnostic::new(
+                        "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+                        format!("ptc.patch.{id}.{k}"),
+                        format!("Cannot attach non-lighting component '{k}' under LightingAuthor scope."),
+                        Vec::new(),
+                        "Attach only Light components under LightingAuthor scope.",
+                    )
+                    .to_tagged_string());
+                }
+            }
+        }
         self.state
             .world
             .try_patch_entity_with_mode(EntityId(id), p, ValidationMode::Strict)
@@ -218,6 +257,18 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
     fn delete(&mut self, id: u64) -> Result<bool, String> {
         self.check_write("ptc.delete")?;
         self.check_lock("ptc.delete", id)?;
+        if self.policy.scope == CapabilityScope::LightingAuthor
+            && !is_lighting_entity_in_world(&self.state.world, EntityId(id))
+        {
+            return Err(AgentDiagnostic::new(
+                "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+                format!("ptc.delete.{id}"),
+                format!("Cannot delete non-lighting geometry entity #{id} under LightingAuthor scope."),
+                Vec::new(),
+                "Only Light entities and Lookdev probes may be deleted during lighting.",
+            )
+            .to_tagged_string());
+        }
         let existed = self.state.world.despawn(EntityId(id)).is_some();
         if existed {
             self.dirty.flags |= DirtyFlags::REBAKE_SDF | DirtyFlags::UPLOAD_WORLD | DirtyFlags::REBUILD_MPM;
@@ -229,6 +280,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
 
     fn layout_solve(&mut self, constraints: Value, iterations: Option<usize>) -> Result<Value, String> {
         self.check_write("ptc.layout_solve")?;
+        if self.policy.scope == CapabilityScope::LightingAuthor {
+            return Err(AgentDiagnostic::new(
+                "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+                "ptc.layout_solve",
+                "Cannot run spatial layout_solve under LightingAuthor scope (modeled geometry is protected).",
+                Vec::new(),
+                "Adjust Light transforms directly with ptc.patch instead of moving geometry.",
+            )
+            .to_tagged_string());
+        }
         let parsed: Vec<SpatialConstraint> = serde_json::from_value(constraints).map_err(|e| {
             AgentDiagnostic::new(
                 "INVALID_CONSTRAINTS",
@@ -314,7 +375,9 @@ pub fn execute_ptc_on_state(
     script: &str,
     limits: PtcLimits,
 ) -> Result<(PtcRunOutput, DirtyFlags), String> {
-    if !policy.scope.allows(ToolAccessMode::ScriptExec) {
+    if !policy.scope.allows(ToolAccessMode::ScriptExec)
+        && policy.scope != CapabilityScope::LightingAuthor
+    {
         let d = AgentDiagnostic::new(
             "SCOPE_DENIED",
             "splax_ptc_luau",

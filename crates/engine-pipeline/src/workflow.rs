@@ -80,10 +80,16 @@ pub enum WorkflowEdgeKind {
 pub enum ArtifactKind {
     DesignDoc,
     ReferenceImage,
+    ColorScript,
     ViewportCapture,
     EntitySheet,
+    LightingAovSheet,
+    ClayPass,
+    FalseColorPass,
+    BeforeAfterDiff,
     VerificationReport,
     Checkpoint,
+    LightRigPreset,
     ScriptFile,
     Note,
 }
@@ -93,10 +99,18 @@ impl ArtifactKind {
         match s.trim().to_ascii_lowercase().as_str() {
             "design" | "design_doc" | "spec" => Some(Self::DesignDoc),
             "ref" | "reference" | "reference_image" | "image" => Some(Self::ReferenceImage),
+            "color_script" | "colorscript" | "mood_board" => Some(Self::ColorScript),
             "viewport" | "viewport_capture" | "shot" => Some(Self::ViewportCapture),
             "sheet" | "entity_sheet" | "multiview" => Some(Self::EntitySheet),
+            "lighting_aov_sheet" | "aov" | "aov_sheet" | "debug_sheet" => {
+                Some(Self::LightingAovSheet)
+            }
+            "clay" | "clay_pass" | "lighting_only" => Some(Self::ClayPass),
+            "false_color" | "false_color_pass" | "ev" => Some(Self::FalseColorPass),
+            "before_after" | "before_after_diff" | "diff" => Some(Self::BeforeAfterDiff),
             "verify" | "verification_report" | "report" => Some(Self::VerificationReport),
             "checkpoint" | "ckpt" => Some(Self::Checkpoint),
+            "light_rig" | "light_rig_preset" | "rig" => Some(Self::LightRigPreset),
             "script" | "script_file" | "luau" => Some(Self::ScriptFile),
             "note" | "comment" => Some(Self::Note),
             _ => None,
@@ -107,10 +121,16 @@ impl ArtifactKind {
         match self {
             Self::DesignDoc => "Design Doc",
             Self::ReferenceImage => "Reference Image",
+            Self::ColorScript => "Color Script",
             Self::ViewportCapture => "Viewport Capture",
             Self::EntitySheet => "Entity Sheet",
+            Self::LightingAovSheet => "3x3 Lighting AOV",
+            Self::ClayPass => "Clay (LightingOnly)",
+            Self::FalseColorPass => "False Color EV",
+            Self::BeforeAfterDiff => "Before/After Diff",
             Self::VerificationReport => "Verify Report",
             Self::Checkpoint => "Checkpoint",
+            Self::LightRigPreset => "Master Light Rig",
             Self::ScriptFile => "Luau Script",
             Self::Note => "Note",
         }
@@ -119,7 +139,14 @@ impl ArtifactKind {
     pub fn is_image(self) -> bool {
         matches!(
             self,
-            Self::ReferenceImage | Self::ViewportCapture | Self::EntitySheet
+            Self::ReferenceImage
+                | Self::ColorScript
+                | Self::ViewportCapture
+                | Self::EntitySheet
+                | Self::LightingAovSheet
+                | Self::ClayPass
+                | Self::FalseColorPass
+                | Self::BeforeAfterDiff
         )
     }
 }
@@ -164,6 +191,12 @@ pub struct NodeGateRule {
     /// Require headless playtest zero errors.
     #[serde(default)]
     pub require_playtest_pass: bool,
+    /// Require style-agnostic Film+Game Lighting QC sensor pass (NaN, performance budget, Grey Ball clipping).
+    #[serde(default)]
+    pub require_lighting_qc: bool,
+    /// Require all temporary Lookdev calibration spheres (`splax_lookdev_probe`) to be removed before leaving.
+    #[serde(default)]
+    pub require_lookdev_removed: bool,
 }
 
 /// Declarative node definition inside a `WorkflowDefinition`.
@@ -436,6 +469,9 @@ pub struct GateEvalContext<'a> {
     pub render_health_ok: Option<bool>,
     pub script_check_ok: Option<bool>,
     pub playtest_ok: Option<bool>,
+    pub lighting_qc_passed: Option<bool>,
+    pub lighting_qc_issues: &'a [String],
+    pub lookdev_probes_present: Option<usize>,
     pub actor: &'a str,
     pub note: Option<&'a str>,
 }
@@ -743,7 +779,11 @@ impl WorkflowRun {
             let count = state
                 .artifacts
                 .iter()
-                .filter(|a| a.kind == req.kind)
+                .filter(|a| {
+                    a.kind == req.kind
+                        || (req.kind == ArtifactKind::ColorScript
+                            && a.kind == ArtifactKind::ReferenceImage)
+                })
                 .count();
             if count < req.min_count {
                 missing.push(format!(
@@ -753,6 +793,15 @@ impl WorkflowRun {
                     node.id,
                     count
                 ));
+            }
+        }
+        if gate.require_lookdev_removed {
+            if let Some(cnt) = ctx.lookdev_probes_present {
+                if cnt > 0 {
+                    missing.push(format!(
+                        "Remove {cnt} temporary Lookdev calibration sphere(s) (`splax_lookdev_probe`) before finalizing"
+                    ));
+                }
             }
         }
 
@@ -837,6 +886,23 @@ impl WorkflowRun {
                 None => {
                     sensor_failed = true;
                     sensor_issues.push("Headless playtest has not been executed".into());
+                }
+            }
+        }
+        if gate.require_lighting_qc {
+            match ctx.lighting_qc_passed {
+                Some(true) => {}
+                Some(false) => {
+                    sensor_failed = true;
+                    if ctx.lighting_qc_issues.is_empty() {
+                        sensor_issues.push("Lighting QC gate failed".into());
+                    } else {
+                        sensor_issues.extend(ctx.lighting_qc_issues.iter().cloned());
+                    }
+                }
+                None => {
+                    sensor_failed = true;
+                    sensor_issues.push("Lighting QC audit has not been executed yet".into());
                 }
             }
         }
@@ -1414,9 +1480,195 @@ pub fn builtin_gameplay_feature_template() -> WorkflowDefinition {
     }
 }
 
+/// Built-in Template #3: Film + Game Cinematic Lighting Workflow (`lighting_cinematic`)
+/// `1. 色稿与企划` -> `2. 基线校准与锁定 (Lookdev 灰球/镜面球 + 几何硬锁)` -> `3. 主光与影调塑形 (白模优先)`
+/// -> `4. 实用光、氛围与调色` -> `5. 仪器质检 & Dailies 审片` (⟲ fail -> `3. 主光塑形`) -> `6. 交付与母版沉淀`
+pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
+    WorkflowDefinition {
+        id: "lighting_cinematic".to_string(),
+        name: "影视级游戏打光工作流 (ColorScript → Lookdev → Key → Grade → Dailies)".to_string(),
+        version: 1,
+        description: "Film & AAA game layered lighting pipeline with engine-enforced LightingAuthor geometry lock, 18% Grey/Chrome Lookdev calibration balls, Clay (LightingOnly) master key pass, style-agnostic Lighting QC + 3x3 AOV Dailies review, and Master Light Rig preset export.".to_string(),
+        strict_mode: true,
+        entry_node: "color_script".to_string(),
+        nodes: vec![
+            WorkflowNodeDef {
+                id: "color_script".to_string(),
+                title: "1. 色稿与企划 (Color Script)".to_string(),
+                subtitle: "叙事情绪、焦点主体、色稿参考图与人工确认".to_string(),
+                kind: WorkflowNodeKind::ReferenceBoard,
+                canvas_pos: [40.0, 140.0],
+                card_size: [295.0, 260.0],
+                allowed_scope: CapabilityScope::ReadOnly,
+                suggested_tools: vec![
+                    "splax_workflow_attach_artifact".into(),
+                    "splax_workflow_status".into(),
+                    "splax_lighting_rig_preset".into(),
+                ],
+                exit_gate: NodeGateRule {
+                    require_goal: true,
+                    min_requirements: 1,
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ColorScript,
+                        min_count: 1,
+                    }],
+                    require_human_approval: true,
+                    ..Default::default()
+                },
+                max_rework_cycles: 5,
+            },
+            WorkflowNodeDef {
+                id: "baseline_lookdev".to_string(),
+                title: "2. 基线校准与锁定 (Lookdev)".to_string(),
+                subtitle: "锁定几何体 · 锁Manual EV100/ACES · 拍Before基线 · 放18%灰球/镜面球".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [400.0, 140.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::LightingAuthor,
+                suggested_tools: vec![
+                    "splax_lighting_lookdev_rig".into(),
+                    "splax_render".into(),
+                    "splax_exec".into(),
+                ],
+                exit_gate: NodeGateRule {
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ViewportCapture,
+                        min_count: 1,
+                    }],
+                    ..Default::default()
+                },
+                max_rework_cycles: 3,
+            },
+            WorkflowNodeDef {
+                id: "master_key".to_string(),
+                title: "3. 主光与影调塑形 (Master Key)".to_string(),
+                subtitle: "LGT_Sky/Key/Fill/Rim 分层布光 · 先过白模(LightingOnly)与灰球光比".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [770.0, 140.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::LightingAuthor,
+                suggested_tools: vec![
+                    "splax_ptc_luau".into(),
+                    "splax_lighting_audit".into(),
+                    "splax_render".into(),
+                    "splax_workflow_attach_artifact".into(),
+                ],
+                exit_gate: NodeGateRule {
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ClayPass,
+                        min_count: 1,
+                    }],
+                    ..Default::default()
+                },
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "atmosphere_grading".to_string(),
+                title: "4. 实用光、氛围与调色 (Grading)".to_string(),
+                subtitle: "LGT_Practical · Froxel体积雾 · 32³ LUT调色 · 清理校准球".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [1140.0, 140.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::LightingAuthor,
+                suggested_tools: vec![
+                    "splax_exec".into(),
+                    "splax_lighting_lookdev_rig".into(),
+                    "splax_render_debug_sheet".into(),
+                ],
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "verify_dailies".to_string(),
+                title: "5. 仪器质检 & Dailies 审片".to_string(),
+                subtitle: "硬红线QC + 灰球/可读性 + 3x3 AOV/FalseColor/Before-After审片".to_string(),
+                kind: WorkflowNodeKind::VerificationGate,
+                canvas_pos: [1510.0, 140.0],
+                card_size: [320.0, 280.0],
+                allowed_scope: CapabilityScope::ReadOnly,
+                suggested_tools: vec![
+                    "splax_lighting_audit".into(),
+                    "splax_render_debug_sheet".into(),
+                    "splax_workflow_advance".into(),
+                ],
+                exit_gate: NodeGateRule {
+                    require_lighting_qc: true,
+                    require_human_approval: true,
+                    ..Default::default()
+                },
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "finalize_rig".to_string(),
+                title: "6. 交付与母版沉淀 (Master Rig)".to_string(),
+                subtitle: "确认校准球零残留 · 保存场景 · 导出可复用 Master Light Rig".to_string(),
+                kind: WorkflowNodeKind::FinalizeCurate,
+                canvas_pos: [1895.0, 140.0],
+                card_size: [285.0, 230.0],
+                allowed_scope: CapabilityScope::LightingAuthor,
+                suggested_tools: vec![
+                    "splax_lighting_rig_preset".into(),
+                    "splax_lighting_lookdev_rig".into(),
+                    "splax_save_scene".into(),
+                ],
+                exit_gate: NodeGateRule {
+                    require_lookdev_removed: true,
+                    ..Default::default()
+                },
+                max_rework_cycles: 2,
+            },
+        ],
+        edges: vec![
+            WorkflowEdgeDef {
+                from: "color_script".into(),
+                to: "baseline_lookdev".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "色稿批准 · 锁几何体".into(),
+            },
+            WorkflowEdgeDef {
+                from: "baseline_lookdev".into(),
+                to: "master_key".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "基线 & 校准球就绪".into(),
+            },
+            WorkflowEdgeDef {
+                from: "master_key".into(),
+                to: "atmosphere_grading".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "白模光影通过".into(),
+            },
+            WorkflowEdgeDef {
+                from: "atmosphere_grading".into(),
+                to: "verify_dailies".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "提交 Dailies".into(),
+            },
+            WorkflowEdgeDef {
+                from: "verify_dailies".into(),
+                to: "finalize_rig".into(),
+                kind: WorkflowEdgeKind::OnPass,
+                label: "QC + 导演批准 (Pass)".into(),
+            },
+            WorkflowEdgeDef {
+                from: "verify_dailies".into(),
+                to: "master_key".into(),
+                kind: WorkflowEdgeKind::OnFailRework,
+                label: "硬 QC 不通过 → 自动返工主光".into(),
+            },
+            WorkflowEdgeDef {
+                from: "color_script".into(),
+                to: "verify_dailies".into(),
+                kind: WorkflowEdgeKind::ArtifactFlow,
+                label: "色稿参考指纹".into(),
+            },
+        ],
+    }
+}
+
 pub fn builtin_workflow_templates() -> Vec<WorkflowDefinition> {
     vec![
         builtin_modeling_strict_template(),
+        builtin_lighting_cinematic_template(),
         builtin_gameplay_feature_template(),
     ]
 }

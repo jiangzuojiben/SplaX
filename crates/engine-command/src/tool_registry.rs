@@ -6,9 +6,10 @@
 //! never suffer from 2,000-tool context bloat or opaque `{ "type": "object" }` schemas.
 
 use crate::command::{CameraPatch, EngineCommand, EngineQuery, RenderSettingsPatch};
+use engine_ecs::components::{EntityId, Tags};
 use engine_ecs::registry::global_component_registry;
 use engine_ecs::validation::{AgentDiagnostic, ValidationMode, suggest_closest};
-use engine_ecs::world::{EntityBlueprint, EntityPatch};
+use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_scene::layout_solver::SpatialConstraint;
 use engine_scene::verifier::VerificationConfig;
 use schemars::{JsonSchema, schema_for};
@@ -44,6 +45,137 @@ impl ToolAccessMode {
     }
 }
 
+/// Canonical tag attached to temporary 18% Grey / Chrome Lookdev calibration probe spheres.
+pub const LOOKDEV_PROBE_TAG: &str = "splax_lookdev_probe";
+
+/// Registered ECS component type IDs exclusively belonging to the Lighting Department.
+pub const LIGHTING_COMPONENT_KEYS: &[&str] = &[
+    "directional_light",
+    "point_light",
+    "spot_light",
+    "rect_light",
+    "sky_light",
+];
+
+/// Returns true if `key` is a registered Light component key.
+pub fn is_lighting_allowed_component(key: &str) -> bool {
+    LIGHTING_COMPONENT_KEYS.contains(&key)
+}
+
+/// Returns true if `bp` is a pure Lighting entity (or a tagged Lookdev calibration probe sphere)
+/// permitted to be spawned/edited under `CapabilityScope::LightingAuthor`.
+pub fn is_lighting_entity_blueprint(bp: &EntityBlueprint) -> bool {
+    let is_probe = bp.tags.iter().any(|t| t == LOOKDEV_PROBE_TAG);
+    if is_probe {
+        return bp
+            .components
+            .keys()
+            .all(|k| k == "sdf" || k == "material" || is_lighting_allowed_component(k));
+    }
+    if bp.components.is_empty() {
+        // Allow empty light-rig group folder/root entities (e.g. `LGT_MasterRig`)
+        return bp.name.starts_with("LGT_") || bp.tags.iter().any(|t| t == "light_rig");
+    }
+    bp.components.keys().all(|k| is_lighting_allowed_component(k))
+}
+
+/// Returns true if an existing ECS entity is a Lighting entity or Lookdev calibration probe.
+pub fn is_lighting_entity_in_world(world: &GameWorld, id: EntityId) -> bool {
+    let Some(bp) = world.export_blueprint(id) else {
+        return false;
+    };
+    is_lighting_entity_blueprint(&bp)
+}
+
+/// Returns true if an entity carries the temporary Lookdev calibration probe tag.
+pub fn is_lookdev_probe_in_world(world: &GameWorld, id: EntityId) -> bool {
+    world
+        .hecs_entity(id)
+        .and_then(|e| {
+            world
+                .ecs
+                .get::<&Tags>(e)
+                .ok()
+                .map(|t| t.0.iter().any(|tag| tag == LOOKDEV_PROBE_TAG))
+        })
+        .unwrap_or(false)
+}
+
+/// Validate a single `EngineCommand` against `CapabilityScope::LightingAuthor` department rules:
+/// protects all modeled geometry while permitting Lights, Lookdev calibration probes, RenderSettings,
+/// Camera, and Checkpoint/Undo/Redo.
+pub fn check_command_allowed_in_lighting_scope(
+    world: &GameWorld,
+    cmd: &EngineCommand,
+    path: &str,
+) -> Result<(), AgentDiagnostic> {
+    let deny = |detail: String| -> AgentDiagnostic {
+        AgentDiagnostic::new(
+            "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
+            path,
+            detail,
+            Vec::new(),
+            "Active CapabilityScope is LightingAuthor (geometry protected). Only Light entities (directional/point/spot/rect/sky_light), tagged Lookdev probes (`splax_lookdev_probe`), RenderSettings, Camera, and Checkpoints may be modified.",
+        )
+    };
+    match cmd {
+        EngineCommand::SetRenderSettings { .. }
+        | EngineCommand::SetCamera { .. }
+        | EngineCommand::SetCameraPreset { .. }
+        | EngineCommand::FrameCamera
+        | EngineCommand::Checkpoint { .. }
+        | EngineCommand::Rollback { .. }
+        | EngineCommand::Undo { .. }
+        | EngineCommand::Redo { .. } => Ok(()),
+
+        EngineCommand::SpawnEntity { blueprint } => {
+            if is_lighting_entity_blueprint(blueprint) {
+                Ok(())
+            } else {
+                Err(deny(format!(
+                    "Cannot spawn non-lighting entity '{}' under LightingAuthor scope.",
+                    blueprint.name
+                )))
+            }
+        }
+        EngineCommand::PatchEntity { id, patch } => {
+            if !is_lighting_entity_in_world(world, *id) {
+                return Err(deny(format!(
+                    "Cannot patch non-lighting geometry entity #{} under LightingAuthor scope.",
+                    id.0
+                )));
+            }
+            let is_probe = is_lookdev_probe_in_world(world, *id);
+            for key in patch.components.keys() {
+                let ok = is_lighting_allowed_component(key)
+                    || (is_probe && (key == "sdf" || key == "material"));
+                if !ok {
+                    return Err(deny(format!(
+                        "Cannot attach non-lighting component '{key}' to entity #{} under LightingAuthor scope.",
+                        id.0
+                    )));
+                }
+            }
+            Ok(())
+        }
+        EngineCommand::DeleteEntity { id } => {
+            if is_lighting_entity_in_world(world, *id) {
+                Ok(())
+            } else {
+                Err(deny(format!(
+                    "Cannot delete non-lighting geometry entity #{} under LightingAuthor scope.",
+                    id.0
+                )))
+            }
+        }
+        EngineCommand::SelectPalette { .. } | EngineCommand::SetPaletteSwatch { .. } => Ok(()),
+        _ => Err(deny(format!(
+            "Command {:?} is not permitted under LightingAuthor scope (only lighting entities, Lookdev probes, RenderSettings, Camera, and Checkpoints are allowed).",
+            cmd.access_mode()
+        ))),
+    }
+}
+
 /// Session-level capability fence enforced inside `CommandBus` & `EngineHost::handle_rpc`
 /// (prevents local control-plane privilege escalation / CVE-2026-82533 class bypasses).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
@@ -51,6 +183,9 @@ impl ToolAccessMode {
 pub enum CapabilityScope {
     /// Strictly read-only: blocks all scene/script/asset mutations (also serves as Studio Emergency Freeze).
     ReadOnly,
+    /// Film/Game Lighting Department fence: allows Lights, Lookdev calibration probes, RenderSettings
+    /// (Exposure/Grading/Fog/GI/Bloom), Camera & Checkpoints while strictly protecting modeled geometry!
+    LightingAuthor,
     /// Allows read + scene authoring (spawn/patch/delete/layout/checkpoint/rollback), blocks script exec & disk writes.
     SceneAuthor,
     /// Allows read + scene authoring + sandboxed Luau PTC & script execution/testing.
@@ -61,8 +196,9 @@ pub enum CapabilityScope {
 }
 
 impl CapabilityScope {
-    pub const ALL: [CapabilityScope; 4] = [
+    pub const ALL: [CapabilityScope; 5] = [
         Self::ReadOnly,
+        Self::LightingAuthor,
         Self::SceneAuthor,
         Self::ScriptAuthor,
         Self::FullControl,
@@ -71,6 +207,7 @@ impl CapabilityScope {
     pub fn allows(self, mode: ToolAccessMode) -> bool {
         match self {
             Self::ReadOnly => matches!(mode, ToolAccessMode::Read),
+            Self::LightingAuthor => matches!(mode, ToolAccessMode::Read | ToolAccessMode::SceneWrite),
             Self::SceneAuthor => matches!(mode, ToolAccessMode::Read | ToolAccessMode::SceneWrite),
             Self::ScriptAuthor => matches!(
                 mode,
@@ -88,6 +225,7 @@ impl CapabilityScope {
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadOnly => "ReadOnly (Freeze)",
+            Self::LightingAuthor => "LightingAuthor (Geom Locked)",
             Self::SceneAuthor => "SceneAuthor",
             Self::ScriptAuthor => "ScriptAuthor (+PTC)",
             Self::FullControl => "FullControl",
@@ -97,6 +235,7 @@ impl CapabilityScope {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read_only",
+            Self::LightingAuthor => "lighting_author",
             Self::SceneAuthor => "scene_author",
             Self::ScriptAuthor => "script_author",
             Self::FullControl => "full_control",
@@ -106,6 +245,7 @@ impl CapabilityScope {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "read_only" | "readonly" | "read" | "freeze" => Some(Self::ReadOnly),
+            "lighting_author" | "lighting" | "light" => Some(Self::LightingAuthor),
             "scene_author" | "scene" | "author" => Some(Self::SceneAuthor),
             "script_author" | "script" | "ptc" => Some(Self::ScriptAuthor),
             "full_control" | "full" | "admin" => Some(Self::FullControl),
@@ -654,6 +794,87 @@ impl ToolRegistry {
             minimal_example: json!({ "note": "Completed initial blockout and silhouette" }),
         });
 
+        // ── Film + Game Cinematic Lighting & Lookdev Tools ────────────────
+        reg.register(ToolDescriptor {
+            name: "splax_lighting_audit".into(),
+            domain: "lighting".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Run style-agnostic Film+Game Lighting QC: NaN/dead-frame safety, Light/Shadow/LightComplexity performance budget, 18% Grey Ball Key-to-Fill calibration, Hero-background readability, and Color Script statistical drift advisory.".into(),
+            rpc_method: Some("engine.lighting_audit".into()),
+            cli_hint: Some("splax lighting audit --hero HeroStoneArch".into()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "hero_entities": { "type": "array", "items": { "type": "string" } },
+                    "color_script_path": { "type": "string" },
+                    "max_enabled_lights": { "type": "integer", "default": 32 },
+                    "max_shadow_casters": { "type": "integer", "default": 6 },
+                    "require_lookdev_removed": { "type": "boolean", "default": false }
+                }
+            }),
+            minimal_example: json!({ "hero_entities": ["HeroStoneArch"], "max_shadow_casters": 6 }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_lighting_lookdev_rig".into(),
+            domain: "lighting".into(),
+            access_mode: ToolAccessMode::SceneWrite,
+            summary: "Spawn, remove, or inspect the temporary Lookdev Calibration Rig (18% Matte Grey Ball + Mirror Chrome Ball tagged `splax_lookdev_probe`).".into(),
+            rpc_method: Some("engine.lighting_lookdev_rig".into()),
+            cli_hint: Some("splax lighting lookdev-rig spawn".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["spawn", "remove", "status"] },
+                    "target_entity": { "type": "string", "description": "Optional hero entity name/id to place spheres near" },
+                    "radius": { "type": "number", "default": 0.32 }
+                }
+            }),
+            minimal_example: json!({ "action": "spawn", "radius": 0.32 }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_lighting_rig_preset".into(),
+            domain: "lighting".into(),
+            access_mode: ToolAccessMode::SceneWrite,
+            summary: "Save, apply, or list reusable Master Light Rig presets (`.splax/memory/light_rigs/<id>.lightrig.json`) containing all lights + Exposure/Grading/Fog/GI RenderSettings without modifying scene geometry.".into(),
+            rpc_method: Some("engine.lighting_rig_preset".into()),
+            cli_hint: Some("splax lighting rig save --id courtyard_dusk --name \"Courtyard Dusk Master\"".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "apply", "list"] },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            minimal_example: json!({ "action": "save", "id": "courtyard_master", "name": "Courtyard Master Rig" }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_render_debug_sheet".into(),
+            domain: "lighting".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Render a 3x3 AOV diagnostic contact sheet (`lighting` incl. FalseColorExposure & LightComplexity, `gi`, or `material`) to PNG.".into(),
+            rpc_method: Some("engine.render_debug_sheet".into()),
+            cli_hint: Some("splax render debug-sheet --preset lighting --out lighting_aov.png".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["out"],
+                "properties": {
+                    "preset": { "type": "string", "enum": ["lighting", "gi", "material"], "default": "lighting" },
+                    "out": { "type": "string" },
+                    "tile_w": { "type": "integer", "default": 320 },
+                    "tile_h": { "type": "integer", "default": 180 }
+                }
+            }),
+            minimal_example: json!({ "preset": "lighting", "out": "lighting_aov_sheet.png" }),
+        });
+
         reg
     }
 
@@ -916,7 +1137,9 @@ pub fn classify_rpc_access_mode(method: &str) -> ToolAccessMode {
         | "engine.tool_describe"
         | "engine.harness_monitor"
         | "engine.harness_focus_entity"
-        | "engine.harness_workflow" => ToolAccessMode::Read,
+        | "engine.harness_workflow"
+        | "engine.render_debug_sheet"
+        | "engine.lighting_audit" => ToolAccessMode::Read,
 
         "engine.exec"
         | "engine.batch"
@@ -953,7 +1176,9 @@ pub fn classify_rpc_access_mode(method: &str) -> ToolAccessMode {
         | "engine.seq_scrub"
         | "engine.ui_click"
         | "engine.ui_set_text"
-        | "engine.prefab_instantiate" => ToolAccessMode::SceneWrite,
+        | "engine.prefab_instantiate"
+        | "engine.lighting_lookdev_rig"
+        | "engine.lighting_rig_preset" => ToolAccessMode::SceneWrite,
 
         "engine.ptc_run" | "engine.script_run" | "engine.script_reload" => {
             ToolAccessMode::ScriptExec
@@ -1041,8 +1266,48 @@ pub fn rpc_params_schema_for_method(method: &str) -> Value {
             "type": "object",
             "required": ["scope"],
             "properties": {
-                "scope": { "type": "string", "enum": ["read_only", "scene_author", "script_author", "full_control"] },
+                "scope": { "type": "string", "enum": ["read_only", "lighting_author", "scene_author", "script_author", "full_control"] },
                 "reason": { "type": "string" }
+            }
+        }),
+        "engine.render_debug_sheet" => json!({
+            "type": "object",
+            "required": ["out"],
+            "properties": {
+                "preset": { "type": "string", "enum": ["lighting", "gi", "material"], "default": "lighting" },
+                "out": { "type": "string" },
+                "tile_w": { "type": "integer", "default": 320 },
+                "tile_h": { "type": "integer", "default": 180 }
+            }
+        }),
+        "engine.lighting_lookdev_rig" => json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["spawn", "remove", "status"] },
+                "target_entity": { "type": "string" },
+                "radius": { "type": "number", "default": 0.32 }
+            }
+        }),
+        "engine.lighting_audit" => json!({
+            "type": "object",
+            "properties": {
+                "hero_entities": { "type": "array", "items": { "type": "string" } },
+                "color_script_path": { "type": "string" },
+                "max_enabled_lights": { "type": "integer", "default": 32 },
+                "max_shadow_casters": { "type": "integer", "default": 6 },
+                "require_lookdev_removed": { "type": "boolean", "default": false }
+            }
+        }),
+        "engine.lighting_rig_preset" => json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["save", "apply", "list"] },
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "tags": { "type": "array", "items": { "type": "string" } }
             }
         }),
         "engine.harness_focus_entity" => json!({
@@ -1152,5 +1417,132 @@ mod tests {
 
         let found = reg.search("ptc", None, 10);
         assert!(!found["tools"].as_array().unwrap().is_empty());
+        assert_eq!(reg.names().len(), 29, "expected 29 SSOT tools including 4 lighting tools");
+    }
+
+    #[test]
+    fn lighting_author_scope_protects_geometry_and_permits_lights_and_lookdev_probes() {
+        use crate::bus::{CommandBus, EngineState};
+        use crate::command::{CommandSource, EngineCommand, RenderSettingsPatch};
+        use engine_ecs::world::EntityBlueprint;
+        use std::collections::BTreeMap;
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::default();
+
+        // Spawn a geometry entity under FullControl first
+        let mut geom_comps = BTreeMap::new();
+        geom_comps.insert("sdf".to_string(), json!({ "shape": { "Sphere": { "radius": 1.0 } } }));
+        let geom_bp = EntityBlueprint {
+            name: "HeroArch".into(),
+            components: geom_comps,
+            ..Default::default()
+        };
+        let (geom_rec, _) = bus
+            .execute(
+                &mut state,
+                CommandSource::Ui,
+                EngineCommand::SpawnEntity { blueprint: geom_bp.clone() },
+                None,
+            )
+            .expect("spawn geometry");
+        let geom_id = geom_rec.affected_entity.unwrap();
+
+        let lighting_policy = ExecutionPolicy {
+            scope: CapabilityScope::LightingAuthor,
+            ..ExecutionPolicy::default()
+        };
+
+        // 1. Spawning, patching, or deleting non-light geometry MUST be rejected!
+        let err_spawn = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::SpawnEntity { blueprint: geom_bp },
+                None,
+                &lighting_policy,
+            )
+            .expect_err("LightingAuthor must block spawning geometry");
+        assert!(err_spawn.contains("LIGHTING_SCOPE_GEOMETRY_PROTECTED"));
+
+        let err_del = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::DeleteEntity { id: geom_id },
+                None,
+                &lighting_policy,
+            )
+            .expect_err("LightingAuthor must block deleting geometry");
+        assert!(err_del.contains("LIGHTING_SCOPE_GEOMETRY_PROTECTED"));
+
+        // 2. Spawning a Light entity, a Lookdev probe sphere, and patching RenderSettings MUST succeed!
+        let mut light_comps = BTreeMap::new();
+        light_comps.insert("point_light".to_string(), json!({ "intensity": 6.0, "radius": 8.0 }));
+        let (light_rec, _) = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "LGT_Key_Main".into(),
+                        components: light_comps,
+                        ..Default::default()
+                    },
+                },
+                None,
+                &lighting_policy,
+            )
+            .expect("LightingAuthor must permit spawning Light entity");
+        let light_id = light_rec.affected_entity.unwrap();
+
+        let mut probe_comps = BTreeMap::new();
+        probe_comps.insert("sdf".to_string(), json!({ "shape": { "Sphere": { "radius": 0.32 } } }));
+        let (probe_rec, _) = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "LGT_Lookdev_Grey18".into(),
+                        tags: vec![LOOKDEV_PROBE_TAG.to_string()],
+                        components: probe_comps,
+                        ..Default::default()
+                    },
+                },
+                None,
+                &lighting_policy,
+            )
+            .expect("LightingAuthor must permit spawning Lookdev probe");
+        let probe_id = probe_rec.affected_entity.unwrap();
+
+        bus.execute_with_policy(
+            &mut state,
+            CommandSource::Agent,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch::default(),
+            },
+            None,
+            &lighting_policy,
+        )
+        .expect("LightingAuthor must permit SetRenderSettings");
+
+        // Deleting our own Light and Lookdev probe MUST succeed
+        bus.execute_with_policy(
+            &mut state,
+            CommandSource::Agent,
+            EngineCommand::DeleteEntity { id: light_id },
+            None,
+            &lighting_policy,
+        )
+        .expect("LightingAuthor must permit deleting Light entity");
+        bus.execute_with_policy(
+            &mut state,
+            CommandSource::Agent,
+            EngineCommand::DeleteEntity { id: probe_id },
+            None,
+            &lighting_policy,
+        )
+        .expect("LightingAuthor must permit deleting Lookdev probe");
     }
 }
