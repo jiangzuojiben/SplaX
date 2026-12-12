@@ -1,6 +1,6 @@
-# SplaX Engine v0.6.2 接口参考文档 (API Reference)
+# SplaX Engine v0.6.3 接口参考文档 (API Reference)
 
-> **适用版本**：SplaX Engine `v0.6.2`（涵盖 `v0.4.0`–`v0.6.2` 全部公开接口演进）  
+> **适用版本**：SplaX Engine `v0.6.3`（涵盖 `v0.4.0`–`v0.6.3` 全部公开接口演进）  
 > **定位**：本文档面向游戏项目开发者、脚本作者、工具链开发者及 Coding Agent，汇总 SplaX Engine 当前版本的全部外部与跨层公开接口，所有签名、字段与限制均与引擎源码一一对应。  
 > **关联文档**：[ARCHITECTURE.md](./ARCHITECTURE.md) · [SCRIPTING_GUIDE.md](./SCRIPTING_GUIDE.md) · [CLI_AND_DEBUGGING.md](./CLI_AND_DEBUGGING.md) · [AGENT_MODELING_SKILL.md](./AGENT_MODELING_SKILL.md) · [BUILD_AND_PACKAGING.md](./BUILD_AND_PACKAGING.md)
 
@@ -36,7 +36,7 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
-> **v0.4.0 → v0.6.2 主要接口演进速览**：
+> **v0.4.0 → v0.6.3 主要接口演进速览**：
 > - **全局光照与阴影**：以 **World-Space 3D Radiance Cascades + 4 级 Surfel Clipmap 全场景远景 GI** 替代旧版 2.5D SSRC / SSGI（`GiTier::WorldRcVctSsr`、`DebugView::WorldRc`、`RenderShowFlags.world_rc`）；以确定性 **Voxel Cone AO (VCAO)** 与 **Soft Vogel PCF / PCSS + 方向光 Cookie** 替代 Contact Shadow & Bitmask GTAO，并支持阴影动静分离缓存。
 > - **GPU-Driven 3DGS 与超分/景深**：新增 `NormalFilterMode::ScreenBilateral`（默认）、`EdgeSupersampleMode`（边缘 2×2 超采样）、`UpscalerMode`（TAA / FSR 1.0 / FSR 2）、`DepthOfFieldSettings`（物理薄透镜 + 移轴）、`VolumetricFogSettings.start_distance`、`sh_max_degree`/`sh_strength`（SH 1-3 阶球谐）以及 254 色 `32³` Oklab Shortlist LUT 调色板。
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
@@ -45,6 +45,9 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 >   - **统一 Agent-Native Harness、L2.5 沙箱 Luau PTC 与独立 `splax-harness` 桌面端**：SSOT `ToolRegistry`（25 个 MCP 工具 + 5 个 MCP 资源）、`ValidationMode::Strict` + `AgentDiagnostic`（`did_you_mean` / `minimal_example`）、RFC-7396 原子 `merge_components` 补丁、L2.5 沙箱 Luau Authoring PTC（`splax ptc run` / `engine.ptc_run` / `splax_ptc_luau`）、可扩展 2D 画布工作流引擎（`splax workflow` / `engine.harness_workflow` / `splax_workflow_*`）与与 Studio 解耦的独立 **`splax-harness`** 桌面端（Unreal-Canvas 风格 2D 节点画布 + Live Monitor + 紧急 `ReadOnly` 冻结 + `#EntityId` 深链聚焦）。
 >   - **Niagara 风格模块化 VFX 2.0 与零拷贝 GPU Compute VFX**：新增 `VfxSystemAsset`（`System → Emitter[] → Spawn/Init/Update/Renderer`）、双轨 `SimTarget::{Cpu, GpuCompute}`（`GpuVfxSim` 4/8 Storage Buffers 零拷贝直写 `live_splats_buf` 与 `motion_delta_buf`）、`prewarm_time`、`BoxWrapVolume` 无缝循环、每粒子 3D 拖尾（`ParticleTrailRenderer`）及 `VfxEmitterComp` 的 `preview_in_edit` / `user_params` / `sim_target_override`。
 >   - **GPU 语义多模微动、逐对象自定义法线贴图与纯 Splat 管线净化**：新增 `SemanticMotionComp`（16 槽 / 7 种物理微动原语 `GpuSemanticMotion`，写入精确 `gbuf_velocity` 运动矢量并保持 `SplatGpu` 严格 64 字节）、`CustomNormalMapComp`（`ObjectSpace`/`TangentSpace` + `PlanarCamera`/`BoxPlanar`/`Triplanar` 投影、`depth-to-splat --normal-map --semantic-mask`）、`diorama_micro_motion_lab` 实验室场景，并移除旧版三角面 `TexturedSurfaceComp` 以贯彻纯粹 3DGS 管线。
+> - **v0.6.3 增量更新**：
+>   - **Punctual Light 全链路性能优化 & 生产级 LTC 面光源**：`MAX_LOCAL_LIGHTS` 扩至 `1024`、`MAX_AREA_LIGHTS = 128`、`MAX_LOCAL_SHADOW_SLOTS = 96`；解耦 CSM 与动态 `BuddyShadowAtlas`（512/256/128 分级滞回缓存 + 点光视锥单面剔除 + 局部透视 Shadow Cluster LOD）；`16×9×24` 两级共享内存 Tile Froxel 剔除与逐像素 `SurfaceViewCache` 提升；完整支持 `Rect`（含 Barn Doors）/ `Disk` / `Tube` 解析 LTC 与 Atlas PCSS + Surfel Voxel Cone 双轨软阴影。
+>   - **演播厅级光照升级（纹理/视频面光源、可见发光体与 Spot Gobo）**：新增 `512×512×16` 线性空间 10 级 GPU Mipmap `LightTextureArray`、`RectLightComp` 扩展 `texture_uri` / `texture_uv_scale` / `visible_to_camera` / `camera_visibility_scale` / `softbox_vignette`（支持同实体 `VideoSourceComp` 自动联动、流式 `ffmpeg` 管道、UI RTT、虚拟相机与 Web `<video>` 实时更新）、`area_light_vis_pass` 直接可见发光面渲染、`SpotLightComp` 新增 `cookie_uri` / `cookie_rotation_deg`（表面与体积雾同步投射）及非方形面光阴影视锥宽高比自适应，并集成 Film+Game 电影级布光工作流与 Lookdev QC 门禁。
 
 ---
 
@@ -632,7 +635,7 @@ export type WindSample = {
 
 ### 5.2 全量 101 个 OpenRPC 方法目录
 
-按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.2`）：
+按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.3`）：
 
 | 子系统 | 方法名 (`method`) |
 | --- | --- |
