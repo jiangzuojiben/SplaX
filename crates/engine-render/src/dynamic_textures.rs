@@ -25,6 +25,9 @@ pub struct DynamicTextureEntry {
     pub wgpu_format: wgpu::TextureFormat,
     pub physical_id: PhysicalId,
     pub generation: u64,
+    /// Monotonically incremented whenever texel contents are uploaded/modified in-place
+    /// (keeps `generation` stable for `BindGroupCache` while alerting `LightTextureArray` mipgen).
+    pub content_version: u64,
     pub persistent_cache: bool,
     pub last_used_tick: u64,
 }
@@ -191,6 +194,14 @@ impl DynamicTexturePool {
         self.slots.contains_key(key)
     }
 
+    /// Increment `content_version` when a slot's GPU texture is updated externally (e.g. RTT render or Web `<video>` copy).
+    pub fn mark_content_dirty(&mut self, name: &str) {
+        let key = normalize_slot_name(name);
+        if let Some(entry) = self.slots.get_mut(key) {
+            entry.content_version = entry.content_version.wrapping_add(1).max(1);
+        }
+    }
+
     pub fn slot_count(&self) -> usize {
         self.slots.len()
     }
@@ -328,6 +339,7 @@ impl DynamicTexturePool {
                 wgpu_format,
                 physical_id,
                 generation: next_gen,
+                content_version: 1,
                 persistent_cache,
                 last_used_tick: cur_tick,
             },
@@ -379,6 +391,7 @@ impl DynamicTexturePool {
                 depth_or_array_layers: 1,
             },
         );
+        self.mark_content_dirty(name);
         Ok(())
     }
 
@@ -420,6 +433,7 @@ impl DynamicTexturePool {
                 depth_or_array_layers: 1,
             },
         );
+        self.mark_content_dirty(name);
         Ok(())
     }
 
@@ -465,6 +479,7 @@ impl DynamicTexturePool {
                 depth_or_array_layers: 1,
             },
         );
+        self.mark_content_dirty(name);
         Ok((w, h))
     }
 

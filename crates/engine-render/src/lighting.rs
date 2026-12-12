@@ -50,14 +50,16 @@ pub struct GpuLight {
     /// - bits `0..=3`: kind (0=Point, 1=Spot, 3=SunSentinel)
     /// - bits `4..=11`: shadow_slot_id (0..254, 0xFF = none)
     /// - bits `12..=15`: vol_shadow_slot_id (0..14, 0xF = none)
-    /// - bits `16..=23`: flags (bit0=has_source_radius, bit1=shadow_low_res)
-    /// - bits `24..=31`: reserved
+    /// - bits `16..=17`: flags (bit0=has_source_radius, bit1=shadow_low_res)
+    /// - bits `18..=22`: cookie_slot (0..15 valid `LightTextureArray` layer, 31 = none)
+    /// - bits `23..=30`: cookie_rot_q8 (0..255 => 0..360 deg Spot Gobo rotation)
     pub dir_type_flags: [f32; 4],
     /// `[cos_outer, inv_cos_diff, falloff_exponent, use_inverse_squared]`
     pub spot_params: [f32; 4],
 }
 
-/// 96-byte (`6 x vec4`) GPU Area Light (Rect / Disk / Tube) with full 3D orthonormal frame.
+/// 112-byte (`7 x vec4`) GPU Area Light (Rect / Disk / Tube) with full 3D orthonormal frame,
+/// LTC textured emitter slot, and direct camera visibility parameters.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
 pub struct GpuAreaLight {
@@ -70,7 +72,9 @@ pub struct GpuAreaLight {
     /// - bits `0..=3`: shape (0=Rect, 1=Disk, 2=Tube)
     /// - bits `4..=11`: shadow_slot_id (0..254, 0xFF = none)
     /// - bits `12..=15`: vol_shadow_slot_id (0..14, 0xF = none)
-    /// - bits `16..=23`: flags (bit0=two_sided, bit1=use_voxel_cone, bit2=has_barn_doors)
+    /// - bits `16..=23`: flags (bit0=two_sided, bit1=use_voxel_cone, bit2=has_barn_doors,
+    ///                          bit3=visible_to_camera, bit4=has_texture)
+    /// - bits `24..=28`: tex_slot (0..15 valid `LightTextureArray` layer, 31 = none)
     pub normal_packed: [f32; 4],
     /// `[right.x, right.y, right.z, half_width]` (Tube: half segment length)
     pub right_half_w: [f32; 4],
@@ -78,6 +82,8 @@ pub struct GpuAreaLight {
     pub up_half_h: [f32; 4],
     /// `[tube_radius, cos_barn_angle, barn_door_length, pcss_emitter_size]`
     pub area_params: [f32; 4],
+    /// `[camera_visibility_scale, softbox_vignette, uv_scale_x, uv_scale_y]`
+    pub vis_tex_params: [f32; 4],
 }
 
 /// 96-byte GPU shadow atlas slot descriptor (Spot/Area = 1 slot, Point = 6 consecutive cube-face slots).
@@ -321,6 +327,8 @@ pub struct PreparedFrameLighting {
     pub local_shadow_signature: u64,
     /// Combined deterministic signature (dir + local) retained for diagnostic compatibility.
     pub shadow_signature: u64,
+    /// True when at least one active Area Light has `visible_to_camera == true` (schedules `area_light_vis_pass`).
+    pub has_visible_area_lights: bool,
 }
 
 /// Build an orthonormal light-space basis `(right, up, light_forward = -sun_dir)` and
@@ -439,9 +447,36 @@ pub fn prepare_frame_lighting_with_cache(
     settings: &RenderSettings,
     total_splats: u32,
     frame_index: u64,
+    shadow_cache: Option<&mut LocalShadowTileCache>,
+    viewport_w: u32,
+    viewport_h: u32,
+) -> PreparedFrameLighting {
+    prepare_frame_lighting_full(
+        input,
+        camera,
+        settings,
+        total_splats,
+        frame_index,
+        shadow_cache,
+        viewport_w,
+        viewport_h,
+        None,
+    )
+}
+
+/// Complete frame-lighting builder including resolved `LightTextureArray` layer indices (`uri -> 0..15`)
+/// for LTC textured Area Lights and SpotLight Gobo cookies.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_frame_lighting_full(
+    input: &SceneLightingInput,
+    camera: &OrbitCamera,
+    settings: &RenderSettings,
+    total_splats: u32,
+    frame_index: u64,
     mut shadow_cache: Option<&mut LocalShadowTileCache>,
     viewport_w: u32,
     viewport_h: u32,
+    light_tex_layers: Option<&std::collections::HashMap<String, u32>>,
 ) -> PreparedFrameLighting {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
@@ -594,6 +629,7 @@ pub fn prepare_frame_lighting_with_cache(
                 cast_shadows: light.cast_shadows,
                 shadow_mode: AreaLightShadowMode::Auto,
                 voxel_shadow_strength: 0.85,
+                ..Default::default()
             });
             continue;
         }
@@ -840,10 +876,29 @@ pub fn prepare_frame_lighting_with_cache(
         if shadow_low_res {
             flags |= 2;
         }
+        let cookie_slot: u32 = if light.kind == LocalLightKind::Spot {
+            let trimmed = light.cookie_uri.trim();
+            if trimmed.is_empty() {
+                31
+            } else {
+                light_tex_layers
+                    .and_then(|m| m.get(trimmed).copied())
+                    .filter(|&layer| layer < 16)
+                    .unwrap_or(31)
+            }
+        } else {
+            31
+        };
+        let cookie_rot_q8: u32 = ((light.cookie_rotation_deg.rem_euclid(360.0) / 360.0) * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u32;
+
         let packed_bits = ((light.kind as u32) & 0xF)
             | ((shadow_slot_id & 0xFF) << 4)
             | (0xFu32 << 12) // vol_shadow_slot = 0xF (none; patched in pipeline.rs if volume shadow exists)
-            | ((flags & 0xFF) << 16);
+            | ((flags & 0x3) << 16)
+            | ((cookie_slot & 0x1F) << 18)
+            | ((cookie_rot_q8 & 0xFF) << 23);
 
         // Warp-coherence group key: [Point NoShadow(0), Point Shadow(1), Spot NoShadow(2), Spot Shadow(3)]
         let group_key = ((light.kind as u8) << 1) | u8::from(shadow_slot_id != 0xFF);
@@ -880,12 +935,18 @@ pub fn prepare_frame_lighting_with_cache(
             sun_lin.z * sun_strength * std::f32::consts::PI,
             sun_strength,
         ],
-        dir_type_flags: [sun_dir.x, sun_dir.y, sun_dir.z, f32::from_bits(3u32 | (0xFu32 << 12))],
+        dir_type_flags: [
+            sun_dir.x,
+            sun_dir.y,
+            sun_dir.z,
+            f32::from_bits(3u32 | (0xFu32 << 12) | (31u32 << 18)),
+        ],
         spot_params: [0.0; 4],
     });
 
     // 2. Pack Area Lights (Rect / Disk / Tube) + Dual-Track Shadows (Atlas PCSS + Surfel Voxel Cone)
     let mut gpu_area_lights = Vec::with_capacity(area_candidates.len().max(1));
+    let mut has_visible_area_lights = false;
     for (al, in_frustum, cov, _score) in area_candidates {
         let pos = Vec3::from(al.position);
         let normal = {
@@ -899,7 +960,11 @@ pub fn prepare_frame_lighting_with_cache(
             right = up_h.cross(normal);
         }
         let right = right.normalize_or_zero();
-        let up = right.cross(normal).normalize_or_zero();
+        let mut up = right.cross(normal).normalize_or_zero();
+        let hinted_up = Vec3::from(al.up);
+        if hinted_up.length_squared() > 1e-4 && up.dot(hinted_up) < 0.0 {
+            up = -up;
+        }
 
         let radius = al.radius.max(0.05);
         let half_w = (al.width * 0.5).max(0.025);
@@ -959,7 +1024,7 @@ pub fn prepare_frame_lighting_with_cache(
                             settings.splat_scale,
                             tile_f,
                         ],
-                        proj_focal: [fr.focal_px, fr.focal_px, fr.near, fr.far],
+                        proj_focal: [fr.focal_x_px, fr.focal_y_px, fr.near, fr.far],
                         counts: [
                             total_splats,
                             fp_override,
@@ -986,6 +1051,22 @@ pub fn prepare_frame_lighting_with_cache(
                 }
             };
 
+        let tex_slot: u32 = {
+            let trimmed = al.texture_uri.trim();
+            if trimmed.is_empty() {
+                31
+            } else {
+                light_tex_layers
+                    .and_then(|m| m.get(trimmed).copied())
+                    .filter(|&layer| layer < 16)
+                    .unwrap_or(31)
+            }
+        };
+        let has_texture = tex_slot < 16;
+        if al.visible_to_camera {
+            has_visible_area_lights = true;
+        }
+
         let mut flags: u32 = 0;
         if al.two_sided {
             flags |= 1;
@@ -996,11 +1077,29 @@ pub fn prepare_frame_lighting_with_cache(
         if has_barn {
             flags |= 4;
         }
+        if al.visible_to_camera {
+            flags |= 8;
+        }
+        if has_texture {
+            flags |= 16;
+        }
 
         let packed_bits = ((al.shape as u32) & 0xF)
             | ((shadow_slot_id & 0xFF) << 4)
             | (0xFu32 << 12) // vol_shadow_slot = 0xF (none)
-            | ((flags & 0xFF) << 16);
+            | ((flags & 0xFF) << 16)
+            | ((tex_slot & 0x1F) << 24);
+
+        let uv_sx = if al.texture_uv_scale[0].abs() > 1e-4 {
+            al.texture_uv_scale[0]
+        } else {
+            1.0
+        };
+        let uv_sy = if al.texture_uv_scale[1].abs() > 1e-4 {
+            al.texture_uv_scale[1]
+        } else {
+            1.0
+        };
 
         gpu_area_lights.push(GpuAreaLight {
             pos_inv_radius: [pos.x, pos.y, pos.z, 1.0 / radius],
@@ -1014,6 +1113,12 @@ pub fn prepare_frame_lighting_with_cache(
             right_half_w: [right.x, right.y, right.z, half_w],
             up_half_h: [up.x, up.y, up.z, half_h],
             area_params: [tube_r, cos_barn, barn_len, emitter_size],
+            vis_tex_params: [
+                al.camera_visibility_scale.clamp(0.0, 100.0),
+                al.softbox_vignette.clamp(0.0, 1.0),
+                uv_sx,
+                uv_sy,
+            ],
         });
     }
 
@@ -1201,6 +1306,7 @@ pub fn prepare_frame_lighting_with_cache(
         dir_shadow_signature,
         local_shadow_signature,
         shadow_signature,
+        has_visible_area_lights,
     }
 }
 
@@ -1211,7 +1317,7 @@ mod tests {
     #[test]
     fn gpu_lighting_structs_match_wgsl_alignment() {
         assert_eq!(std::mem::size_of::<GpuLight>(), 64);
-        assert_eq!(std::mem::size_of::<GpuAreaLight>(), 96);
+        assert_eq!(std::mem::size_of::<GpuAreaLight>(), 112);
         assert_eq!(std::mem::size_of::<ShadowSlotGpu>(), 96);
         assert_eq!(std::mem::size_of::<ShadowPassUniform>() % 16, 0);
         assert_eq!(std::mem::size_of::<LightingUniform>() % 16, 0);

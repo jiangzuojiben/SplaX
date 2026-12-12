@@ -8,7 +8,7 @@ use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
     CameraComp, ClothSheetComp, CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform,
     Name, ParticleVolumeComp, PointLightComp, PrefabRefComp, ProceduralAnimComp, RectLightComp,
-    SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform,
+    SkyLightComp, SkyLightMode, SplatAssetRefComp, SpotLightComp, Tags, Transform, VideoSourceComp,
 };
 use engine_ecs::world::{EntityBlueprint, EntitySummary, GameWorld, SceneMeta};
 use engine_splat::baker::bake_scene_script;
@@ -2994,6 +2994,8 @@ pub fn collect_scene_lighting_input(
                         rect_width: 0.0,
                         rect_height: 0.0,
                         cast_shadows: settings.lighting.shadows_enabled && pl.cast_shadows,
+                        cookie_uri: String::new(),
+                        cookie_rotation_deg: 0.0,
                     });
                 }
             }
@@ -3002,6 +3004,15 @@ pub fn collect_scene_lighting_input(
         if out.local_lights.len() < max_collect_local {
             if let Ok(sl) = world.ecs.get::<&SpotLightComp>(e) {
                 if sl.enabled && sl.intensity > 0.0 && sl.radius > 0.01 {
+                    let mut cookie_uri = sl.cookie_uri.trim().to_string();
+                    if cookie_uri.is_empty() {
+                        if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
+                            let slot = vs.target_slot.trim();
+                            if !slot.is_empty() {
+                                cookie_uri = format!("dyn://{slot}");
+                            }
+                        }
+                    }
                     out.local_lights.push(SceneLocalLight {
                         kind: LocalLightKind::Spot,
                         position: world_pos.to_array(),
@@ -3017,6 +3028,8 @@ pub fn collect_scene_lighting_input(
                         rect_width: 0.0,
                         rect_height: 0.0,
                         cast_shadows: settings.lighting.shadows_enabled && sl.cast_shadows,
+                        cookie_uri,
+                        cookie_rotation_deg: sl.cookie_rotation_deg,
                     });
                 }
             }
@@ -3043,6 +3056,17 @@ pub fn collect_scene_lighting_input(
                     let right = right.normalize_or_zero();
                     let up = right.cross(emit_dir).normalize_or_zero();
 
+                    // Auto-link same-entity VideoSourceComp if `texture_uri` was left empty!
+                    let mut texture_uri = rl.texture_uri.trim().to_string();
+                    if texture_uri.is_empty() {
+                        if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
+                            let slot = vs.target_slot.trim();
+                            if !slot.is_empty() {
+                                texture_uri = format!("dyn://{slot}");
+                            }
+                        }
+                    }
+
                     out.area_lights.push(SceneAreaLight {
                         shape: rl.shape,
                         position: world_pos.to_array(),
@@ -3061,6 +3085,11 @@ pub fn collect_scene_lighting_input(
                         cast_shadows: settings.lighting.shadows_enabled && rl.cast_shadows,
                         shadow_mode: rl.shadow_mode,
                         voxel_shadow_strength: rl.voxel_shadow_strength.clamp(0.0, 1.0),
+                        texture_uri,
+                        texture_uv_scale: rl.texture_uv_scale,
+                        visible_to_camera: rl.visible_to_camera,
+                        camera_visibility_scale: rl.camera_visibility_scale.clamp(0.0, 16.0),
+                        softbox_vignette: rl.softbox_vignette.clamp(0.0, 1.0),
                     });
                 }
             }
@@ -4006,5 +4035,83 @@ mod tests {
                 "Expected imported glTF bone 1 weight > 0.7, got joints={j:?} weights={w:?}"
             );
         }
+    }
+
+    #[test]
+    fn collect_scene_lighting_auto_links_video_source_to_rect_light_and_spot_gobo() {
+        crate::plugins::ensure_builtin_components_registered();
+        let mut world = GameWorld::new(SceneMeta::default());
+        // 1. RectLightComp + VideoSourceComp on same entity with empty texture_uri -> auto-links `dyn://led_wall`
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StudioLedWall".into(),
+                transform: Transform {
+                    pos: [0.0, 2.5, -4.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "rect_light",
+                &RectLightComp {
+                    width: 6.0,
+                    height: 3.0,
+                    intensity: 8.0,
+                    visible_to_camera: true,
+                    camera_visibility_scale: 0.45,
+                    softbox_vignette: 0.2,
+                    ..Default::default()
+                },
+            )
+            .with_comp(
+                "video_source",
+                &VideoSourceComp {
+                    target_slot: "led_wall".into(),
+                    ..Default::default()
+                },
+            ),
+        );
+
+        // 2. SpotLightComp with Gobo cookie URI + rotation
+        world.spawn_blueprint(
+            EntityBlueprint {
+                name: "StageGoboSpot".into(),
+                transform: Transform {
+                    pos: [0.0, 5.0, 0.0],
+                    ..Default::default()
+                },
+                ..Default::default()
+            }
+            .with_comp(
+                "spot_light",
+                &SpotLightComp {
+                    intensity: 16.0,
+                    cookie_uri: "textures/blinds_gobo.png".into(),
+                    cookie_rotation_deg: 45.0,
+                    ..Default::default()
+                },
+            ),
+        );
+
+        world.rebuild_children_and_transforms();
+        let settings = RenderSettings::default();
+        let input = collect_scene_lighting_input(
+            &world,
+            Vec3::splat(-10.0),
+            Vec3::splat(10.0),
+            &settings,
+        );
+
+        assert_eq!(input.area_lights.len(), 1);
+        let al = &input.area_lights[0];
+        assert_eq!(al.texture_uri, "dyn://led_wall");
+        assert!(al.visible_to_camera);
+        assert!((al.camera_visibility_scale - 0.45).abs() < 1e-5);
+        assert!((al.softbox_vignette - 0.2).abs() < 1e-5);
+
+        assert_eq!(input.local_lights.len(), 1);
+        let sl = &input.local_lights[0];
+        assert_eq!(sl.cookie_uri, "textures/blinds_gobo.png");
+        assert!((sl.cookie_rotation_deg - 45.0).abs() < 1e-5);
     }
 }

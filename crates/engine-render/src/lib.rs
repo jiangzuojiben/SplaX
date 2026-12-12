@@ -5,6 +5,7 @@ pub mod dynamic_textures;
 pub mod gpu_profiler;
 pub mod graph;
 pub mod lighting;
+pub mod light_tex_array;
 pub mod ltc_lut;
 pub mod observability;
 pub mod pipeline;

@@ -36,6 +36,7 @@ struct GpuAreaLight {
     right_half_w: vec4<f32>,
     up_half_h: vec4<f32>,
     area_params: vec4<f32>,
+    vis_tex_params: vec4<f32>,
 };
 
 struct LightingUniform {

@@ -2664,6 +2664,25 @@ impl ComponentInspector for SpotLightInspector {
         changed |= ui
             .checkbox(&mut sl.cast_shadows, "Cast Spot Shadow (Atlas)")
             .changed();
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Gobo / Cookie URI:");
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut sl.cookie_uri)
+                        .hint_text("gobo.png / .mp4 / dyn://slot")
+                        .desired_width(170.0),
+                )
+                .changed();
+        });
+        if !sl.cookie_uri.trim().is_empty() {
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut sl.cookie_rotation_deg, 0.0..=360.0)
+                        .text("Gobo Rotation °"),
+                )
+                .changed();
+        }
 
         if changed {
             ComponentEditOut {
@@ -2802,6 +2821,50 @@ impl ComponentInspector for RectLightInspector {
         if rl.shadow_mode != AreaLightShadowMode::None {
             changed |= ui
                 .add(egui::Slider::new(&mut rl.voxel_shadow_strength, 0.0..=1.0).text("Voxel Shadow Strength"))
+                .changed();
+        }
+
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Texture / Video URI:");
+            changed |= ui
+                .add(
+                    egui::TextEdit::singleline(&mut rl.texture_uri)
+                        .hint_text("screen.mp4 / .gif / .png / dyn://slot")
+                        .desired_width(170.0),
+                )
+                .changed();
+        });
+        if rl.texture_uri.trim().is_empty() && bp.has_comp("video_source") {
+            ui.small("↳ Auto-linked to same-entity VideoSourceComp");
+        }
+        if !rl.texture_uri.trim().is_empty() || bp.has_comp("video_source") {
+            ui.horizontal(|ui| {
+                ui.label("UV Scale:");
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rl.texture_uv_scale[0]).speed(0.05).prefix("U:"))
+                    .changed();
+                changed |= ui
+                    .add(egui::DragValue::new(&mut rl.texture_uv_scale[1]).speed(0.05).prefix("V:"))
+                    .changed();
+            });
+        }
+
+        changed |= ui
+            .checkbox(&mut rl.visible_to_camera, "Visible to Camera (Emissive)")
+            .changed();
+        if rl.visible_to_camera {
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut rl.camera_visibility_scale, 0.0..=10.0)
+                        .text("Camera Brightness"),
+                )
+                .changed();
+            changed |= ui
+                .add(
+                    egui::Slider::new(&mut rl.softbox_vignette, 0.0..=1.0)
+                        .text("Softbox Vignette"),
+                )
                 .changed();
         }
 

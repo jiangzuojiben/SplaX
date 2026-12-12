@@ -14,10 +14,11 @@ const AREA_SHAPE_TUBE: u32 = 2u;
 struct GpuAreaLight {
     pos_inv_radius: vec4<f32>,  // xyz = pos, w = 1 / radius
     color_intensity: vec4<f32>, // rgb = lin_color * intensity, w = voxel_shadow_strength
-    normal_packed: vec4<f32>,   // xyz = normal, w = packed(shape:4 | shadow_slot:8 | vol_slot:4 | flags:8)
+    normal_packed: vec4<f32>,   // xyz = normal, w = packed(shape:4 | shadow_slot:8 | vol_slot:4 | flags:8 | tex_slot:5)
     right_half_w: vec4<f32>,    // xyz = right, w = half_width (Tube: half segment length)
     up_half_h: vec4<f32>,       // xyz = up, w = half_height
     area_params: vec4<f32>,     // x = tube_radius, y = cos_barn_angle, z = barn_door_length, w = pcss_emitter_size
+    vis_tex_params: vec4<f32>,  // x = camera_visibility_scale, y = softbox_vignette, z = uv_scale_x, w = uv_scale_y
 };
 
 struct AreaLightRepPoint {
@@ -393,15 +394,148 @@ fn ltc_eval_tube_form_factor(
     return clamp(tube_ff + cap_ff, 0.0, 1.0);
 }
 
+const LIGHT_TEX_ARRAY_DIM_F: f32 = 512.0;
+const LIGHT_TEX_MAX_MIP_F: f32 = 9.0;
+
+fn apply_area_tex_uv_scale(uv: vec2<f32>, uv_scale: vec2<f32>) -> vec2<f32> {
+    let uvc = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    if (abs(uv_scale.x - 1.0) > 1e-3 || abs(uv_scale.y - 1.0) > 1e-3) {
+        return fract((uvc - vec2<f32>(0.5)) * uv_scale + vec2<f32>(0.5));
+    }
+    return uvc;
+}
+
+// Heitz et al. 2016 Section 5 — Mip-Filtered Textured Polygonal Area Light Lookup.
+// `p_tl`, `p_tr`, `p_bl` are the top-left (0,0), top-right (1,0), bottom-left (0,1) corners
+// in LTC cosine space (identity for diffuse, `M^{-1}` transformed for glossy specular).
+fn ltc_fetch_filtered_polygon_tex(
+    light_tex_array: texture_2d_array<f32>,
+    samp: sampler,
+    tex_slot: u32,
+    uv_scale: vec2<f32>,
+    p_tl: vec3<f32>,
+    p_tr: vec3<f32>,
+    p_bl: vec3<f32>
+) -> vec3<f32> {
+    let v1 = p_tr - p_tl; // +u (left -> right)
+    let v2 = p_bl - p_tl; // +v (top -> bottom)
+    let plane_ortho = cross(v1, v2);
+    let plane_area_sq = dot(plane_ortho, plane_ortho);
+    if (plane_area_sq <= 1e-12) {
+        return textureSampleLevel(
+            light_tex_array,
+            samp,
+            vec2<f32>(0.5, 0.5),
+            i32(tex_slot),
+            LIGHT_TEX_MAX_MIP_F
+        ).rgb;
+    }
+    let plane_dist_x_area = dot(plane_ortho, p_tl);
+    // Closest point on the transformed emitter plane to origin (converges to reflection ray hit as roughness -> 0)
+    let p_proj = (plane_dist_x_area / plane_area_sq) * plane_ortho - p_tl;
+
+    let d11 = dot(v1, v1);
+    let d22 = dot(v2, v2);
+    let d12 = dot(v1, v2);
+    let b1 = dot(p_proj, v1);
+    let b2 = dot(p_proj, v2);
+    let inv_det = 1.0 / max(d11 * d22 - d12 * d12, 1e-10);
+    let raw_uv = vec2<f32>((d22 * b1 - d12 * b2) * inv_det, (d11 * b2 - d12 * b1) * inv_det);
+    let tex_uv = apply_area_tex_uv_scale(raw_uv, uv_scale);
+
+    // Dimensionless distance-to-area ratio drives smooth roughness- and distance-aware mip LOD
+    let dist_ratio = abs(plane_dist_x_area) / max(pow(plane_area_sq, 0.75), 1e-9);
+    let lod = clamp(log2(max(LIGHT_TEX_ARRAY_DIM_F * 0.5 * dist_ratio, 1.0)), 0.0, LIGHT_TEX_MAX_MIP_F);
+    return textureSampleLevel(light_tex_array, samp, tex_uv, i32(tex_slot), lod).rgb;
+}
+
+// Coarse textured Area Light sample at a representative point (for Surfel GI & Froxel VolFog).
+fn eval_area_light_coarse_tex(
+    light_tex_array: texture_2d_array<f32>,
+    samp: sampler,
+    al: GpuAreaLight,
+    rep_pos: vec3<f32>,
+    mip_level: f32
+) -> vec3<f32> {
+    let packed = bitcast<u32>(al.normal_packed.w);
+    let tex_slot = (packed >> 24u) & 0x1Fu;
+    if (tex_slot >= 16u) {
+        return vec3<f32>(1.0);
+    }
+    let rel = rep_pos - al.pos_inv_radius.xyz;
+    let hw = max(al.right_half_w.w, 1e-4);
+    let hh = max(al.up_half_h.w, 1e-4);
+    let u = dot(rel, al.right_half_w.xyz) / (2.0 * hw) + 0.5;
+    let v = 0.5 - dot(rel, al.up_half_h.xyz) / (2.0 * hh);
+    let tex_uv = apply_area_tex_uv_scale(vec2<f32>(u, v), al.vis_tex_params.zw);
+    return textureSampleLevel(light_tex_array, samp, tex_uv, i32(tex_slot), clamp(mip_level, 0.0, LIGHT_TEX_MAX_MIP_F)).rgb;
+}
+
+// SpotLight Gobo / Cookie Projection from `LightTextureArray` (zero GpuLight struct bloat).
+// `packed_bits`: bits 18..=22 = cookie_slot (0..15 valid, 31 = none), bits 23..=30 = cookie_rot_q8.
+fn eval_spot_gobo(
+    light_tex_array: texture_2d_array<f32>,
+    samp: sampler,
+    spot_dir: vec3<f32>,
+    dir_from_light: vec3<f32>,
+    cos_outer: f32,
+    packed_bits: u32,
+    mip_level: f32
+) -> vec3<f32> {
+    let cookie_slot = (packed_bits >> 18u) & 0x1Fu;
+    if (cookie_slot >= 16u) {
+        return vec3<f32>(1.0);
+    }
+    let z = dot(dir_from_light, spot_dir);
+    if (z <= 1e-4) {
+        return vec3<f32>(0.0);
+    }
+    let up_h = select(vec3<f32>(0.0, 1.0, 0.0), vec3<f32>(1.0, 0.0, 0.0), abs(spot_dir.y) > 0.96);
+    let base_r = normalize(cross(up_h, spot_dir));
+    let base_u = cross(spot_dir, base_r);
+
+    let sin_outer = sqrt(max(1.0 - cos_outer * cos_outer, 1e-5));
+    let tan_outer = max(sin_outer / max(cos_outer, 1e-3), 0.05);
+    let p_plane = dir_from_light / z - spot_dir;
+    var gx = dot(p_plane, base_r) / tan_outer;
+    var gy = dot(p_plane, base_u) / tan_outer;
+
+    let rot_q8 = (packed_bits >> 23u) & 0xFFu;
+    if (rot_q8 != 0u) {
+        let ang = (f32(rot_q8) / 255.0) * 6.2831853;
+        let ca = cos(ang);
+        let sa = sin(ang);
+        let rx = gx * ca - gy * sa;
+        let ry = gx * sa + gy * ca;
+        gx = rx;
+        gy = ry;
+    }
+
+    let uv = vec2<f32>(gx * 0.5 + 0.5, 0.5 - gy * 0.5);
+    if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
+        return vec3<f32>(0.0);
+    }
+    return textureSampleLevel(
+        light_tex_array,
+        samp,
+        uv,
+        i32(cookie_slot),
+        clamp(mip_level, 0.0, LIGHT_TEX_MAX_MIP_F)
+    ).rgb;
+}
+
 struct LtcAreaResult {
     diffuse_ff: f32,
     specular_ff: f32,
     spec_fresnel: vec3<f32>,
+    diff_tex_rgb: vec3<f32>,
+    spec_tex_rgb: vec3<f32>,
 };
 
-// Unified Area Light LTC Evaluator (Rect / Disk / Tube) in Deferred PBR
+// Unified Area Light LTC Evaluator (Rect / Disk / Tube + Textured LTC Convolution) in Deferred PBR
 fn eval_ltc_area_light(
     ltc_lut: texture_2d_array<f32>,
+    light_tex_array: texture_2d_array<f32>,
     samp: sampler,
     al: GpuAreaLight,
     world_pos: vec3<f32>,
@@ -417,6 +551,8 @@ fn eval_ltc_area_light(
     let flags = (packed >> 16u) & 0xFFu;
     let two_sided = (flags & 1u) != 0u;
     let has_barn = (flags & 4u) != 0u;
+    let tex_slot = (packed >> 24u) & 0x1Fu;
+    let has_tex = tex_slot < 16u;
 
     let l_pos = al.pos_inv_radius.xyz;
     let l_n = al.normal_packed.xyz;
@@ -428,7 +564,7 @@ fn eval_ltc_area_light(
     // Front-side culling for single-sided Rect / Disk
     let rel_from_light = world_pos - l_pos;
     if (shape != AREA_SHAPE_TUBE && !two_sided && dot(rel_from_light, l_n) <= 1e-4) {
-        return LtcAreaResult(0.0, 0.0, vec3<f32>(0.0));
+        return LtcAreaResult(0.0, 0.0, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0));
     }
 
     // Lookup LTC M^{-1} (layer 0) and GGX split-sum Fresnel `[A, B]` (layer 1)
@@ -461,6 +597,9 @@ fn eval_ltc_area_light(
 
     var diff_ff = 0.0;
     var spec_ff = 0.0;
+    var diff_tex_rgb = vec3<f32>(1.0);
+    var spec_tex_rgb = vec3<f32>(1.0);
+    let uv_scale = al.vis_tex_params.zw;
 
     if (shape == AREA_SHAPE_RECT) {
         let ex = l_r * hw;
@@ -469,19 +608,49 @@ fn eval_ltc_area_light(
         let ex_t = w2t * ex;
         let ey_t = w2t * ey;
 
-        let q0 = c_t - ex_t - ey_t;
-        let q1 = c_t + ex_t - ey_t;
-        let q2 = c_t + ex_t + ey_t;
-        let q3 = c_t - ex_t + ey_t;
+        let q0 = c_t - ex_t - ey_t; // bottom-left (u=0, v=1)
+        let q1 = c_t + ex_t - ey_t; // bottom-right (u=1, v=1)
+        let q2 = c_t + ex_t + ey_t; // top-right (u=1, v=0)
+        let q3 = c_t - ex_t + ey_t; // top-left (u=0, v=0)
+
+        let m0 = minv * q0;
+        let m1 = minv * q1;
+        let m2 = minv * q2;
+        let m3 = minv * q3;
 
         diff_ff = ltc_eval_quad_form_factor(q0, q1, q2, q3);
-        spec_ff = ltc_eval_quad_form_factor(minv * q0, minv * q1, minv * q2, minv * q3);
+        spec_ff = ltc_eval_quad_form_factor(m0, m1, m2, m3);
+        if (has_tex) {
+            if (diff_ff > 1e-5) {
+                diff_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, q3, q2, q0);
+            }
+            if (spec_ff > 1e-5) {
+                spec_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, m3, m2, m0);
+            }
+        }
     } else if (shape == AREA_SHAPE_DISK) {
         let c_t = w2t * (l_pos - world_pos);
         let v1_t = w2t * (l_r * hw);
         let v2_t = w2t * (l_u * hh);
+        let mc = minv * c_t;
+        let mv1 = minv * v1_t;
+        let mv2 = minv * v2_t;
         diff_ff = ltc_eval_disk_form_factor(ltc_lut, samp, c_t, v1_t, v2_t);
-        spec_ff = ltc_eval_disk_form_factor(ltc_lut, samp, minv * c_t, minv * v1_t, minv * v2_t);
+        spec_ff = ltc_eval_disk_form_factor(ltc_lut, samp, mc, mv1, mv2);
+        if (has_tex) {
+            if (diff_ff > 1e-5) {
+                diff_tex_rgb = ltc_fetch_filtered_polygon_tex(
+                    light_tex_array, samp, tex_slot, uv_scale,
+                    c_t - v1_t + v2_t, c_t + v1_t + v2_t, c_t - v1_t - v2_t
+                );
+            }
+            if (spec_ff > 1e-5) {
+                spec_tex_rgb = ltc_fetch_filtered_polygon_tex(
+                    light_tex_array, samp, tex_slot, uv_scale,
+                    mc - mv1 + mv2, mc + mv1 + mv2, mc - mv1 - mv2
+                );
+            }
+        }
     } else {
         // AREA_SHAPE_TUBE
         let half_seg = l_r * hw;
@@ -498,6 +667,18 @@ fn eval_ltc_area_light(
         let ortho_dir = select(vec3<f32>(0.0, 1.0, 0.0), ortho_raw * inverseSqrt(ortho_len_sq), ortho_len_sq > 1e-6);
         let r_scale = clamp(length(minv * ortho_dir), 0.1, 16.0);
         spec_ff = ltc_eval_tube_form_factor(minv * p1_t, minv * p2_t, tube_r * r_scale);
+
+        if (has_tex) {
+            let proj = clamp(dot(rel_from_light, l_r) / max(2.0 * hw, 1e-4) + 0.5, 0.0, 1.0);
+            let tube_uv = apply_area_tex_uv_scale(vec2<f32>(proj, 0.5), uv_scale);
+            if (diff_ff > 1e-5) {
+                diff_tex_rgb = textureSampleLevel(light_tex_array, samp, tube_uv, i32(tex_slot), 5.0).rgb;
+            }
+            if (spec_ff > 1e-5) {
+                let s_lod = clamp(roughness * 6.0, 0.0, LIGHT_TEX_MAX_MIP_F);
+                spec_tex_rgb = textureSampleLevel(light_tex_array, samp, tube_uv, i32(tex_slot), s_lod).rgb;
+            }
+        }
     }
 
     // Apply Barn Door directional shaping if enabled (Rect / Disk)
@@ -518,5 +699,5 @@ fn eval_ltc_area_light(
         spec_ff = spec_ff * barn_atten;
     }
 
-    return LtcAreaResult(diff_ff, spec_ff, spec_fresnel);
+    return LtcAreaResult(diff_ff, spec_ff, spec_fresnel, diff_tex_rgb, spec_tex_rgb);
 }

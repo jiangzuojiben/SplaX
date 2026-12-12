@@ -86,6 +86,7 @@ const FIXED_SCALE: f32 = 256.0;
 @group(0) @binding(14) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(15) var wrc_far_sh_prev: texture_3d<f32>;
 @group(0) @binding(16) var<storage, read> area_lights: array<GpuAreaLight>;
+@group(0) @binding(17) var light_tex_array: texture_2d_array<f32>;
 
 fn srgb_scalar_to_lin(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -189,13 +190,17 @@ fn eval_single_local_light_surfel(l: GpuLight, world_pos: vec3<f32>, n: vec3<f32
         l.spot_params.z,
         l.spot_params.w > 0.5
     );
+    var gobo_tint = vec3<f32>(1.0);
     if (kind == 1u) {
         atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
+        if (atten > 1e-5) {
+            gobo_tint = eval_spot_gobo(light_tex_array, linear_sampler, l.dir_type_flags.xyz, -l_dir, l.spot_params.x, packed, 4.0);
+        }
     }
     if (atten <= 1e-5) {
         return vec3<f32>(0.0);
     }
-    return l.color_intensity.rgb * (atten * l_nol);
+    return l.color_intensity.rgb * gobo_tint * (atten * l_nol);
 }
 
 fn eval_single_area_light_surfel(al: GpuAreaLight, world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -222,7 +227,8 @@ fn eval_single_area_light_surfel(al: GpuAreaLight, world_pos: vec3<f32>, n: vec3
         eff_area = 4.0 * hw * tube_r + PI * tube_r * tube_r;
     }
     let solid_factor = clamp((eff_area * rep.facing) / max(rep.dist * rep.dist + eff_area * 0.25, 0.08), 0.0, 2.0);
-    return al.color_intensity.rgb * (solid_factor * rep.window_atten * l_nol);
+    let tex_rgb = eval_area_light_coarse_tex(light_tex_array, linear_sampler, al, rep.rep_pos, 6.0);
+    return al.color_intensity.rgb * tex_rgb * (solid_factor * rep.window_atten * l_nol);
 }
 
 @compute @workgroup_size(64, 1, 1)

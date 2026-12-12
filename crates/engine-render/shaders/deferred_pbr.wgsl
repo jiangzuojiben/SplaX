@@ -85,12 +85,13 @@ struct LightingUniform {
 @group(0) @binding(15) var shadow_cmp_sampler: sampler_comparison;
 @group(0) @binding(16) var surfel_vol: texture_3d<f32>;
 @group(0) @binding(17) var linear_sampler: sampler;
-// 11/16 sampled textures (Group 1 adds 2 -> 13/16 total, WebGPU Limits::default() compliant)
-// 6/8 storage buffers (Group 1 adds 1 -> 7/8 total, WebGPU Limits::default() compliant)
+// 12/16 sampled textures in Group 0 (Group 1 adds 2 -> 14/16 total, WebGPU Limits::default() compliant)
+// 6/8 storage buffers in Group 0 (Group 1 adds 1 -> 7/8 total, WebGPU Limits::default() compliant)
 @group(0) @binding(18) var blue_noise: texture_2d<f32>;
 @group(0) @binding(19) var dir_cookie_tex: texture_2d<f32>;
 @group(0) @binding(20) var<storage, read> area_lights: array<GpuAreaLight>;
 @group(0) @binding(21) var ltc_lut: texture_2d_array<f32>;
+@group(0) @binding(22) var light_tex_array: texture_2d_array<f32>;
 
 fn eval_dir_cookie(world_pos: vec3<f32>) -> vec3<f32> {
     if (light_u.pcss_params.w < 0.5) {
@@ -925,13 +926,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let packed = bitcast<u32>(l.dir_type_flags.w);
             let kind = packed & 0xFu;
 
-            // Spot angular cone attenuation (early-out before shadow PCF!)
+            // Spot angular cone attenuation + optional Gobo/Cookie projection (early-out before shadow PCF!)
             var spot_atten = 1.0;
+            var gobo_tint = vec3<f32>(1.0);
             if (kind == 1u) {
                 let cos_theta = dot(-l_vec, l.dir_type_flags.xyz);
                 let spot_t = clamp((cos_theta - l.spot_params.x) * l.spot_params.y, 0.0, 1.0);
                 spot_atten = spot_t * spot_t;
                 if (spot_atten <= 1e-5) {
+                    continue;
+                }
+                gobo_tint = eval_spot_gobo(
+                    light_tex_array,
+                    linear_sampler,
+                    l.dir_type_flags.xyz,
+                    -l_vec,
+                    l.spot_params.x,
+                    packed,
+                    0.0
+                );
+                if (dot(gobo_tint, gobo_tint) <= 1e-7) {
                     continue;
                 }
             }
@@ -972,7 +986,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             }
 
             let bxdf = eval_ue5_direct_bxdf_cached(surf, view_cache, n, v, l_vec, l_spec, spec_a2_light);
-            let w_rad = (l.color_intensity.rgb * PI) * (atten * l_vis);
+            let w_rad = (l.color_intensity.rgb * gobo_tint * PI) * (atten * l_vis);
             direct_diff = direct_diff + bxdf.diffuse * w_rad;
             direct_spec = direct_spec + bxdf.specular * w_rad;
             direct_trans = direct_trans + bxdf.transmission * w_rad;
@@ -998,6 +1012,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
                 let ltc = eval_ltc_area_light(
                     ltc_lut,
+                    light_tex_array,
                     linear_sampler,
                     al,
                     world_pos,
@@ -1038,14 +1053,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
 
                 // Energy-calibrated area radiance (`color_intensity * PI` matches 1m^2 far-field PointLight)
                 let a_rad = (al.color_intensity.rgb * PI) * (rep.window_atten * a_vis);
-                var diff_term = surf.diffuse_color * (view_cache.energy_diff_preserve * ltc.diffuse_ff);
-                var spec_term = ltc.spec_fresnel * (view_cache.energy_w_ms * ltc.specular_ff);
+                var diff_term = surf.diffuse_color * ltc.diff_tex_rgb * (view_cache.energy_diff_preserve * ltc.diffuse_ff);
+                var spec_term = ltc.spec_fresnel * ltc.spec_tex_rgb * (view_cache.energy_w_ms * ltc.specular_ff);
 
                 // Shading model specialization for ClearCoat / Cloth / Subsurface / Two-Sided Foliage
                 if (shading_model == SHADING_CLEAR_COAT) {
                     let cc = clamp(surf.clear_coat, 0.0, 1.0);
                     let cc_ltc = eval_ltc_area_light(
                         ltc_lut,
+                        light_tex_array,
                         linear_sampler,
                         al,
                         world_pos,
@@ -1058,16 +1074,16 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                     );
                     let coat_atten = 1.0 - cc * clamp(cc_ltc.spec_fresnel.x, 0.0, 1.0);
                     diff_term = diff_term * coat_atten;
-                    spec_term = spec_term * (coat_atten * coat_atten) + cc_ltc.spec_fresnel * (cc_ltc.specular_ff * cc);
+                    spec_term = spec_term * (coat_atten * coat_atten) + cc_ltc.spec_fresnel * cc_ltc.spec_tex_rgb * (cc_ltc.specular_ff * cc);
                 } else if (shading_model == SHADING_SUBSURFACE) {
                     let opacity = clamp(surf.subsurface_opacity, 0.0, 1.0);
                     let wrapped = pow(clamp((dot(n, rep.dir) + 0.5) / 1.5, 0.0, 1.0), 1.5) * (2.5 / 1.5);
                     let rep_atten = rep.facing / max(rep.dist * rep.dist + al.area_params.w * al.area_params.w, 0.0625);
-                    direct_trans = direct_trans + surf.subsurface_color * (surf.ao * mix(1.0, wrapped, opacity) * (0.5 * INV_PI) * rep_atten) * a_rad;
+                    direct_trans = direct_trans + surf.subsurface_color * ltc.diff_tex_rgb * (surf.ao * mix(1.0, wrapped, opacity) * (0.5 * INV_PI) * rep_atten) * a_rad;
                 } else if (shading_model == SHADING_TWOSIDED_FOLIAGE) {
                     let wrap_nol = clamp((-dot(n, rep.dir) + 0.5) / 2.25, 0.0, 1.0);
                     let rep_atten = rep.facing / max(rep.dist * rep.dist + al.area_params.w * al.area_params.w, 0.0625);
-                    direct_trans = direct_trans + surf.subsurface_color * (wrap_nol * 0.30 * surf.subsurface_opacity * rep_atten) * a_rad;
+                    direct_trans = direct_trans + surf.subsurface_color * ltc.diff_tex_rgb * (wrap_nol * 0.30 * surf.subsurface_opacity * rep_atten) * a_rad;
                 }
 
                 direct_diff = direct_diff + diff_term * a_rad;

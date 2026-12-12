@@ -36,6 +36,13 @@ pub enum AreaLightShadowMode {
     None = 3,
 }
 
+fn default_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+fn default_cam_vis_scale() -> f32 {
+    1.0
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SceneAreaLight {
     pub shape: AreaLightShape,
@@ -63,6 +70,21 @@ pub struct SceneAreaLight {
     pub cast_shadows: bool,
     pub shadow_mode: AreaLightShadowMode,
     pub voxel_shadow_strength: f32,
+    /// Optional 2D texture/video/RTT URI (`dyn://<slot>`, VFS `.png`/`.jpg`/`.webp`/`.mp4`).
+    #[serde(default)]
+    pub texture_uri: String,
+    /// UV scale applied to emitter texture (negative flips axis).
+    #[serde(default = "default_uv_scale")]
+    pub texture_uv_scale: [f32; 2],
+    /// Render the emitting Rect/Disk/Tube panel visibly into `scene_hdr` (zero SSR double-count).
+    #[serde(default)]
+    pub visible_to_camera: bool,
+    /// Independent brightness multiplier for direct camera view of the emitting surface.
+    #[serde(default = "default_cam_vis_scale")]
+    pub camera_visibility_scale: f32,
+    /// Softbox edge darkening / scrim vignette strength (`0.0 = uniform`, `1.0 = heavy softbox falloff`).
+    #[serde(default)]
+    pub softbox_vignette: f32,
 }
 
 impl Default for SceneAreaLight {
@@ -85,6 +107,11 @@ impl Default for SceneAreaLight {
             cast_shadows: false,
             shadow_mode: AreaLightShadowMode::Auto,
             voxel_shadow_strength: 0.85,
+            texture_uri: String::new(),
+            texture_uv_scale: [1.0, 1.0],
+            visible_to_camera: false,
+            camera_visibility_scale: 1.0,
+            softbox_vignette: 0.0,
         }
     }
 }
@@ -106,6 +133,12 @@ pub struct SceneLocalLight {
     pub rect_width: f32,
     pub rect_height: f32,
     pub cast_shadows: bool,
+    /// Optional SpotLight Gobo / Cookie texture URI (`dyn://<slot>` or VFS image/video).
+    #[serde(default)]
+    pub cookie_uri: String,
+    /// SpotLight Gobo projection roll angle in degrees.
+    #[serde(default)]
+    pub cookie_rotation_deg: f32,
 }
 
 impl Default for SceneLocalLight {
@@ -125,6 +158,8 @@ impl Default for SceneLocalLight {
             rect_width: 1.0,
             rect_height: 1.0,
             cast_shadows: false,
+            cookie_uri: String::new(),
+            cookie_rotation_deg: 0.0,
         }
     }
 }

@@ -392,6 +392,7 @@ mod web_app {
                         depth_or_array_layers: 1,
                     },
                 );
+                pool.mark_content_dirty(&slot);
             }
         }
 

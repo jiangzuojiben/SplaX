@@ -296,6 +296,9 @@ pub struct AreaShadowFrustum {
     pub near: f32,
     pub far: f32,
     pub fov_y: f32,
+    pub aspect: f32,
+    pub focal_x_px: f32,
+    pub focal_y_px: f32,
     pub focal_px: f32,
 }
 
@@ -309,10 +312,17 @@ pub fn build_area_light_shadow_frustum(
     barn_door_angle_deg: f32,
     tile_px: f32,
 ) -> AreaShadowFrustum {
-    let half_max = half_w.max(half_h).max(0.05);
+    let hw = half_w.max(0.025);
+    let hh = half_h.max(0.025);
+    let aspect = (hw / hh).clamp(0.35, 2.85);
     let fov_y = (barn_door_angle_deg * 2.0).clamp(40.0, 126.0).to_radians();
-    let tan_half = (fov_y * 0.5).tan().max(0.15);
-    let d_back = (half_max * 1.15 / tan_half).clamp(0.12, (radius * 0.65).max(0.2));
+    let tan_half_y = (fov_y * 0.5).tan().max(0.15);
+    let tan_half_x = (tan_half_y * aspect).max(0.15);
+    let d_back_y = hh * 1.15 / tan_half_y;
+    let d_back_x = hw * 1.15 / tan_half_x;
+    let d_back = d_back_y
+        .max(d_back_x)
+        .clamp(0.12, (radius * 0.65).max(0.2));
     let eye = pos - normal * d_back;
     let safe_up = if up.cross(normal).length_squared() > 1e-4 {
         up
@@ -324,9 +334,10 @@ pub fn build_area_light_shadow_frustum(
     let view = Mat4::look_at_rh(eye, pos + normal, safe_up);
     let near = (d_back * 0.85).max(0.05);
     let far = (d_back + radius).max(near + 0.25);
-    let proj = Mat4::perspective_rh(fov_y, 1.0, near, far);
+    let proj = Mat4::perspective_rh(fov_y, aspect, near, far);
     let view_proj = proj * view;
-    let focal_px = 0.5 * tile_px / tan_half;
+    let focal_y_px = 0.5 * tile_px / tan_half_y;
+    let focal_x_px = 0.5 * tile_px / tan_half_x;
     AreaShadowFrustum {
         view,
         proj,
@@ -334,7 +345,10 @@ pub fn build_area_light_shadow_frustum(
         near,
         far,
         fov_y,
-        focal_px,
+        aspect,
+        focal_x_px,
+        focal_y_px,
+        focal_px: focal_y_px,
     }
 }
 
@@ -405,5 +419,32 @@ mod tests {
         assert!(fr.intersects_sphere(Vec3::ZERO, 1.0));
         assert!(!fr.intersects_sphere(Vec3::new(0.0, 0.0, 15.0), 1.0));
         assert!(!fr.intersects_sphere(Vec3::new(50.0, 0.0, 0.0), 1.0));
+    }
+
+    #[test]
+    fn wide_area_light_frustum_matches_emitter_aspect_and_bounds() {
+        let fr = build_area_light_shadow_frustum(
+            Vec3::new(0.0, 2.0, -4.0),
+            Vec3::Z,
+            Vec3::Y,
+            3.2, // 6.4m wide LED wall
+            1.6, // 3.2m tall -> 2:1 aspect
+            14.0,
+            60.0,
+            512.0,
+        );
+        assert!((fr.aspect - 2.0).abs() < 1e-4);
+        assert!((fr.focal_y_px / fr.focal_x_px - 2.0).abs() < 1e-4);
+        // Corners of the emitter rectangle must stay inside NDC [-1, 1] and in front of near plane
+        for sx in [-3.2f32, 3.2] {
+            for sy in [-1.6f32, 1.6] {
+                let corner = Vec3::new(sx, 2.0 + sy, -4.0);
+                let ndc = fr.view_proj.project_point3(corner);
+                assert!(
+                    ndc.x.abs() <= 1.0 && ndc.y.abs() <= 1.0 && ndc.z >= 0.0 && ndc.z <= 1.0,
+                    "Emitter corner {corner:?} fell outside shadow frustum: {ndc:?}"
+                );
+            }
+        }
     }
 }

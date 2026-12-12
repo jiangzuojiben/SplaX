@@ -570,6 +570,12 @@ pub struct SpotLightComp {
     pub use_inverse_squared: bool,
     #[serde(default = "default_true")]
     pub cast_shadows: bool,
+    /// Optional Gobo / Cookie texture URI (`dyn://<slot>` or VFS image/video path).
+    #[serde(default)]
+    pub cookie_uri: String,
+    /// Gobo projection rotation in degrees around the spot emission axis.
+    #[serde(default)]
+    pub cookie_rotation_deg: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -586,6 +592,8 @@ impl Default for SpotLightComp {
             falloff_exponent: default_falloff_exp(),
             use_inverse_squared: true,
             cast_shadows: true,
+            cookie_uri: String::new(),
+            cookie_rotation_deg: 0.0,
             enabled: true,
         }
     }
@@ -601,6 +609,12 @@ fn default_barn_door_angle() -> f32 {
 }
 fn default_area_voxel_shadow() -> f32 {
     0.85
+}
+fn default_area_uv_scale() -> [f32; 2] {
+    [1.0, 1.0]
+}
+fn default_camera_vis_scale() -> f32 {
+    1.0
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
@@ -631,6 +645,18 @@ pub struct RectLightComp {
     pub shadow_mode: AreaLightShadowMode,
     #[serde(default = "default_area_voxel_shadow")]
     pub voxel_shadow_strength: f32,
+    /// Optional 2D texture/video/RTT URI (`dyn://<slot>`, `.png`/`.jpg`/`.webp`/`.mp4`).
+    /// When empty on an entity that also has `VideoSourceComp`, auto-binds `dyn://{target_slot}`!
+    #[serde(default)]
+    pub texture_uri: String,
+    #[serde(default = "default_area_uv_scale")]
+    pub texture_uv_scale: [f32; 2],
+    #[serde(default)]
+    pub visible_to_camera: bool,
+    #[serde(default = "default_camera_vis_scale")]
+    pub camera_visibility_scale: f32,
+    #[serde(default)]
+    pub softbox_vignette: f32,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -651,6 +677,11 @@ impl Default for RectLightComp {
             cast_shadows: false,
             shadow_mode: AreaLightShadowMode::Auto,
             voxel_shadow_strength: default_area_voxel_shadow(),
+            texture_uri: String::new(),
+            texture_uv_scale: default_area_uv_scale(),
+            visible_to_camera: false,
+            camera_visibility_scale: default_camera_vis_scale(),
+            softbox_vignette: 0.0,
             enabled: true,
         }
     }
@@ -894,5 +925,28 @@ mod tests {
         assert!((rl.width - 2.0).abs() < 1e-5);
         assert!((rl.height - 1.0).abs() < 1e-5);
         assert!((rl.barn_door_angle_deg - 88.0).abs() < 1e-5);
+        assert!(rl.texture_uri.is_empty());
+        assert_eq!(rl.texture_uv_scale, [1.0, 1.0]);
+        assert!(!rl.visible_to_camera);
+        assert!((rl.camera_visibility_scale - 1.0).abs() < 1e-5);
+        assert!((rl.softbox_vignette - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn legacy_spot_light_json_deserializes_with_gobo_defaults() {
+        let legacy_json = r#"{
+            "color": [1.0, 0.8, 0.6],
+            "intensity": 12.0,
+            "radius": 15.0,
+            "inner_cone_deg": 20.0,
+            "outer_cone_deg": 40.0,
+            "cast_shadows": true,
+            "enabled": true
+        }"#;
+        let sl: SpotLightComp = serde_json::from_str(legacy_json).expect("legacy SpotLightComp JSON must parse");
+        assert!(sl.cookie_uri.is_empty());
+        assert!((sl.cookie_rotation_deg - 0.0).abs() < 1e-5);
+        assert!(sl.cast_shadows);
+        assert!((sl.outer_cone_deg - 40.0).abs() < 1e-5);
     }
 }

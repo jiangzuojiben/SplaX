@@ -17,8 +17,9 @@ use crate::lighting::{
     SURFEL_GRID_MIPS, SURFEL_TOTAL_DIRECTED_VOXELS, ShadowDrawJob, ShadowPassUniform,
     ShadowSlotGpu, WRC_C0_DIM, WRC_C1_DIM, WRC_C2_DIM, WRC_C3_DIM, WRC_FAR_DIM,
     WRC_MAX_C0_PROBES, WorldRcUniform, compute_near_rc_bounds, compute_world_rc_intervals,
-    prepare_frame_lighting_with_cache, set_gpu_light_vol_shadow_slot,
+    prepare_frame_lighting_full, set_gpu_light_vol_shadow_slot,
 };
+use crate::light_tex_array::{LightTexSlotTracker, LightTextureArray};
 use crate::ltc_lut::create_ltc_lut_texture;
 use crate::postfx::{
     BloomRoi, COLOR_LUT_DIM, CombineLutUniform, ConvolutionBloomUniform, DofUniform,
@@ -204,6 +205,14 @@ fn compose_deferred_wgsl(body: &str) -> String {
     s.push_str(VOLUME_SHADOW_COMMON_WGSL);
     s.push('\n');
     s.push_str(SURFEL_CLIPMAP_COMMON_WGSL);
+    s.push('\n');
+    s.push_str(body);
+    s
+}
+
+fn compose_area_light_vis_wgsl(body: &str) -> String {
+    let mut s = String::with_capacity(LTC_AREA_COMMON_WGSL.len() + body.len() + 4);
+    s.push_str(LTC_AREA_COMMON_WGSL);
     s.push('\n');
     s.push_str(body);
     s
@@ -1358,6 +1367,8 @@ struct FramePrep {
     local_shadow_dirty: bool,
     local_shadow_static_dirty: bool,
     has_active_cluster_lights: bool,
+    has_visible_area_lights: bool,
+    area_light_count: u32,
     shadow_static_ranges: Vec<std::ops::Range<u32>>,
     shadow_dynamic_ranges: Vec<std::ops::Range<u32>>,
     run_surfel_gi: bool,
@@ -1822,6 +1833,7 @@ struct StaticPipelines {
     area_lights_buf: wgpu::Buffer,
     _ltc_lut_tex: wgpu::Texture,
     ltc_lut_view: wgpu::TextureView,
+    light_tex_array: LightTextureArray,
     shadow_slots_buf: wgpu::Buffer,
     shadow_pass_buf: wgpu::Buffer,
     lut_buf: wgpu::Buffer,
@@ -1958,6 +1970,9 @@ struct StaticPipelines {
     gi_ssr_bgl: wgpu::BindGroupLayout,
     gi_ssr_layout_key: LayoutKey,
     gi_ssr_pipeline: wgpu::RenderPipeline,
+    area_light_vis_bgl: wgpu::BindGroupLayout,
+    area_light_vis_layout_key: LayoutKey,
+    area_light_vis_pipeline: wgpu::RenderPipeline,
     world_rc: WorldRcPipelines,
     gpu_profiler: GpuTimestampProfiler,
 
@@ -2272,6 +2287,8 @@ pub struct SplatRenderer {
     prev_view_proj: glam::Mat4,
     prev_frame_time: f32,
     resolved_dir_cookie_slot: Option<String>,
+    light_tex_tracker: LightTexSlotTracker,
+    light_tex_uri_map: std::collections::HashMap<String, String>,
     pub last_visible_estimate: u32,
 }
 
@@ -2337,6 +2354,7 @@ impl SplatRenderer {
             mapped_at_creation: false,
         });
         let (ltc_lut_tex, ltc_lut_view) = create_ltc_lut_texture(device, queue);
+        let light_tex_array = LightTextureArray::new(device);
         let shadow_slots_buf = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("gpu_shadow_slots"),
             size: (MAX_LOCAL_SHADOW_SLOTS as u64) * std::mem::size_of::<ShadowSlotGpu>() as u64,
@@ -3768,6 +3786,16 @@ impl SplatRenderer {
                 uniform_entry(14, wgpu::ShaderStages::COMPUTE),
                 tex_3d_filterable_entry(15, wgpu::ShaderStages::COMPUTE),
                 storage_entry(16, wgpu::ShaderStages::COMPUTE, true), // area_lights
+                wgpu::BindGroupLayoutEntry {
+                    binding: 17,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let surfel_inject_layout =
@@ -3929,6 +3957,16 @@ impl SplatRenderer {
                     },
                     count: None,
                 },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 22,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2Array,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
             ],
         });
         let deferred_pbr_vol_bgl =
@@ -3968,6 +4006,76 @@ impl SplatRenderer {
                 }),
                 primitive: wgpu::PrimitiveState::default(),
                 depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview: None,
+                cache: None,
+            });
+
+        // ─── Pass 4b-Vis: Emissive Visible-to-Camera Area Lights (Rect / Disk / Tube) ───
+        let area_light_vis_src =
+            compose_area_light_vis_wgsl(include_str!("../shaders/area_light_vis.wgsl"));
+        let area_light_vis_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("area_light_vis_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(area_light_vis_src.into()),
+        });
+        let area_light_vis_bgl =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("area_light_vis_bgl"),
+                entries: &[
+                    uniform_entry(0, wgpu::ShaderStages::VERTEX_FRAGMENT),
+                    storage_entry(1, wgpu::ShaderStages::VERTEX_FRAGMENT, true),
+                    tex_unfilterable_entry(2),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    sampler_filter_entry(4, wgpu::ShaderStages::FRAGMENT),
+                ],
+            });
+        let area_light_vis_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("area_light_vis_layout"),
+                bind_group_layouts: &[&area_light_vis_bgl],
+                push_constant_ranges: &[],
+            });
+        let area_light_vis_pipeline =
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("area_light_vis_pipeline"),
+                layout: Some(&area_light_vis_layout),
+                vertex: wgpu::VertexState {
+                    module: &area_light_vis_shader,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &area_light_vis_shader,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: VirtualTargets::SCENE_HDR_FORMAT,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: Some(wgpu::DepthStencilState {
+                    format: wgpu::TextureFormat::Depth32Float,
+                    depth_write_enabled: true,
+                    depth_compare: wgpu::CompareFunction::LessEqual,
+                    stencil: wgpu::StencilState::default(),
+                    bias: wgpu::DepthBiasState::default(),
+                }),
                 multisample: wgpu::MultisampleState::default(),
                 multiview: None,
                 cache: None,
@@ -5328,6 +5436,16 @@ impl SplatRenderer {
                     tex_2d_filterable_entry(7, wgpu::ShaderStages::COMPUTE),
                     tex_3d_filterable_entry(8, wgpu::ShaderStages::COMPUTE),
                     tex_3d_filterable_entry(9, wgpu::ShaderStages::COMPUTE),
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 10,
+                        visibility: wgpu::ShaderStages::COMPUTE,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2Array,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
                 ],
             });
         let volfog_inject_layout =
@@ -5899,6 +6017,7 @@ impl SplatRenderer {
                 area_lights_buf,
                 _ltc_lut_tex: ltc_lut_tex,
                 ltc_lut_view,
+                light_tex_array,
                 shadow_slots_buf,
                 shadow_pass_buf,
                 lut_buf,
@@ -6013,6 +6132,9 @@ impl SplatRenderer {
                 gi_ssr_bgl,
                 gi_ssr_layout_key: LayoutKey::next(),
                 gi_ssr_pipeline,
+                area_light_vis_bgl,
+                area_light_vis_layout_key: LayoutKey::next(),
+                area_light_vis_pipeline,
                 world_rc,
                 gpu_profiler: GpuTimestampProfiler::new(device),
                 combine_lut_bgl,
@@ -6259,6 +6381,8 @@ impl SplatRenderer {
             prev_view_proj: glam::Mat4::IDENTITY,
             prev_frame_time: 0.0,
             resolved_dir_cookie_slot: None,
+            light_tex_tracker: LightTexSlotTracker::new(),
+            light_tex_uri_map: std::collections::HashMap::new(),
             last_visible_estimate: 0,
         }
     }
@@ -6393,6 +6517,9 @@ impl SplatRenderer {
         }
         self.ui_overlay_live
             .render_rtt_batches(device, queue, encoder, &draw_list);
+        for batch in &self.pending_rtt_ui {
+            self.dynamic_textures.mark_content_dirty(&batch.target_slot);
+        }
     }
 
     /// Update live scene lights (Point, Spot, Rect, SkyLight, Directional shadow params, scene AABB)
@@ -6420,6 +6547,56 @@ impl SplatRenderer {
         self.resolved_dir_cookie_slot = slot
             .map(|s| s.trim().strip_prefix("dyn://").unwrap_or(s.trim()).to_string())
             .filter(|s| !s.is_empty());
+    }
+
+    /// Update the runtime URI -> dynamic texture slot mapping for Area Light textures/videos
+    /// and SpotLight Gobo/Cookie projections.
+    pub fn set_light_texture_uri_map(&mut self, map: std::collections::HashMap<String, String>) {
+        self.light_tex_uri_map = map;
+    }
+
+    /// Resolve a light texture or cookie URI to a `DynamicTexturePool` slot name (supporting
+    /// `light_tex_uri_map` from `video_bridge`, explicit `dyn://<slot>`, or direct bare slot names).
+    fn resolve_light_tex_slot_name<'a>(&'a self, uri: &'a str) -> Option<&'a str> {
+        let trimmed = uri.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(mapped) = self.light_tex_uri_map.get(trimmed) {
+            let m = mapped.trim();
+            if !m.is_empty() {
+                return Some(m);
+            }
+        }
+        if let Some(slot) = trimmed.strip_prefix("dyn://") {
+            let s = slot.trim();
+            if !s.is_empty() {
+                return Some(s);
+            }
+        }
+        if self.dynamic_textures.contains(trimmed) {
+            return Some(trimmed);
+        }
+        None
+    }
+
+    /// Blit and generate 10-level linear-space mipmaps ONLY for dirty `LightTextureArray` layers.
+    fn encode_dirty_light_textures(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+    ) {
+        let dirty = self
+            .light_tex_tracker
+            .collect_dirty_layers(&self.dynamic_textures);
+        if !dirty.is_empty() {
+            self.res.light_tex_array.encode_update_dirty_layers(
+                device,
+                encoder,
+                &self.dynamic_textures,
+                &dirty,
+            );
+        }
     }
 
     /// Update live Smolder volumes (`VolumeComp` entities + `.cvol` sparse brick frames)
@@ -6961,7 +7138,49 @@ impl SplatRenderer {
 
         // Prepare Phase 3 lighting, Texel-Snapped CSM cascades, Dynamic Buddy Shadow Atlas & LTC Area Lights
         let frame_idx = self.frame_counter;
-        let mut prepared = prepare_frame_lighting_with_cache(
+        // Pre-ensure any pending RTT UI target slots exist so textured Area Lights referencing them
+        // resolve cleanly on frame 0 as well as subsequent frames.
+        for batch in &self.pending_rtt_ui {
+            let _ = self.dynamic_textures.ensure_slot(
+                device,
+                &batch.target_slot,
+                batch.width,
+                batch.height,
+                DynamicTextureFormat::Rgba8UnormSrgb,
+            );
+        }
+        let mut resolved_light_tex_layers: std::collections::HashMap<String, u32> =
+            std::collections::HashMap::new();
+        {
+            let mut uris_to_resolve: Vec<String> = Vec::new();
+            for al in &self.scene_lighting.area_lights {
+                let t = al.texture_uri.trim();
+                if !t.is_empty() {
+                    uris_to_resolve.push(t.to_string());
+                }
+            }
+            for ll in &self.scene_lighting.local_lights {
+                let t = ll.cookie_uri.trim();
+                if !t.is_empty() {
+                    uris_to_resolve.push(t.to_string());
+                }
+            }
+            for uri in uris_to_resolve {
+                if resolved_light_tex_layers.contains_key(&uri) {
+                    continue;
+                }
+                if let Some(slot_name) = self.resolve_light_tex_slot_name(&uri).map(|s| s.to_string()) {
+                    if let Some(layer) = self.light_tex_tracker.resolve_slot(
+                        &slot_name,
+                        &self.dynamic_textures,
+                        frame_idx + 1,
+                    ) {
+                        resolved_light_tex_layers.insert(uri, layer);
+                    }
+                }
+            }
+        }
+        let mut prepared = prepare_frame_lighting_full(
             &self.scene_lighting,
             camera,
             settings,
@@ -6970,7 +7189,14 @@ impl SplatRenderer {
             Some(&mut self.local_shadow_cache),
             vw,
             vh,
+            if resolved_light_tex_layers.is_empty() {
+                None
+            } else {
+                Some(&resolved_light_tex_layers)
+            },
         );
+        let has_visible_area_lights = prepared.has_visible_area_lights;
+        let area_light_count = prepared.uniform.shadow_flags[3];
         if self.surfel_ready {
             prepared.uniform.surfel_prev_cascades = self.prev_surfel_cascades;
             prepared.uniform.surfel_meta[1] = 0;
@@ -7759,6 +7985,8 @@ impl SplatRenderer {
             local_shadow_dirty,
             local_shadow_static_dirty,
             has_active_cluster_lights,
+            has_visible_area_lights,
+            area_light_count,
             shadow_static_ranges,
             shadow_dynamic_ranges,
             run_surfel_gi,
@@ -9990,6 +10218,7 @@ impl SplatRenderer {
                                 PhysicalBindingKey::buffer(res.world_rc.u_pids[0], 0),
                                 PhysicalBindingKey::texture(wrc_far_sh_prev_pid, 0),
                                 PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                                PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
                             ];
                             let inject_bg = ctx.bind_cache.get_or_create(
                                 res.surfel_inject_layout_key,
@@ -10014,6 +10243,7 @@ impl SplatRenderer {
                                         &res.world_rc.u_bufs[0],
                                         wrc_far_sh_prev_view,
                                         &res.area_lights_buf,
+                                        res.light_tex_array.array_view(),
                                     )
                                 },
                             );
@@ -10958,6 +11188,7 @@ impl SplatRenderer {
                     dir_cookie_key,
                     PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                     PhysicalBindingKey::texture(res.ids.ltc_lut_tex, 0),
+                    PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
                 ];
                 let bg = ctx.bind_cache.get_or_create(
                     res.deferred_pbr_layout_key,
@@ -10988,6 +11219,7 @@ impl SplatRenderer {
                             dir_cookie_view,
                             &res.area_lights_buf,
                             &res.ltc_lut_view,
+                            res.light_tex_array.array_view(),
                         )
                     },
                 );
@@ -11470,6 +11702,106 @@ impl SplatRenderer {
         } else {
             gi_target
         };
+
+        // Pass 4b-Vis: Emissive Visible-to-Camera Area Lights (Rect / Disk / Tube)
+        // Scheduled ONLY when at least one active Area Light has `visible_to_camera == true`,
+        // keeping 0 overhead and preserving RenderGraph surgical-culling tests otherwise.
+        if prep.has_visible_area_lights
+            && prep.area_light_count > 0
+            && !debug_view.is_gbuffer_only()
+            && !debug_view.is_direct_only()
+            && !debug_view.is_ao_only()
+            && !debug_view.is_volume_debug()
+        {
+            let vis_depth = graph.create_texture(RgTextureDesc::d2(
+                "area_light_vis_depth",
+                virtual_w,
+                virtual_h,
+                wgpu::TextureFormat::Depth32Float,
+            ));
+            let vis_area_count = prep.area_light_count;
+            graph.add_pass(
+                "area_light_vis_pass",
+                RgPassFlags::NONE,
+                |pb| {
+                    pb.sample_tex(gbuf.depth)
+                        .color_target_blend(scene_hdr)
+                        .depth_target(vis_depth);
+                },
+                move |ctx| {
+                    let keys = [
+                        PhysicalBindingKey::buffer(res.ids.cam_buf, 0),
+                        PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
+                        ctx.resources.tex_binding_key(gbuf.depth),
+                        PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
+                        PhysicalBindingKey::sampler(res.ids.linear_sampler),
+                    ];
+                    let bg = ctx.bind_cache.get_or_create(
+                        res.area_light_vis_layout_key,
+                        &keys,
+                        || {
+                            ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some("area_light_vis_bg"),
+                                layout: &res.area_light_vis_bgl,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: res.cam_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: res.area_lights_buf.as_entire_binding(),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            ctx.resources.texture_view(gbuf.depth),
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: wgpu::BindingResource::TextureView(
+                                            res.light_tex_array.array_view(),
+                                        ),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::Sampler(
+                                            &res.linear_sampler,
+                                        ),
+                                    },
+                                ],
+                            })
+                        },
+                    );
+                    let mut rpass = ctx.encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: Some("area_light_vis_pass"),
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: ctx.resources.texture_view(scene_hdr),
+                            resolve_target: None,
+                            ops: wgpu::Operations {
+                                load: wgpu::LoadOp::Load,
+                                store: wgpu::StoreOp::Store,
+                            },
+                        })],
+                        depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                            view: ctx.resources.texture_view(vis_depth),
+                            depth_ops: Some(wgpu::Operations {
+                                load: wgpu::LoadOp::Clear(1.0),
+                                store: wgpu::StoreOp::Discard,
+                            }),
+                            stencil_ops: None,
+                        }),
+                        timestamp_writes: res.gpu_profiler.render_writes("area_light_vis"),
+                        occlusion_query_set: None,
+                    });
+                    rpass.set_pipeline(&res.area_light_vis_pipeline);
+                    rpass.set_bind_group(0, bg.as_ref(), &[]);
+                    rpass.draw(0..6, 0..vis_area_count);
+                },
+            );
+        }
+
         if allow_extract && !prep.volumes_active && needs_scene_hdr_extract {
             graph.extract_texture(scene_hdr, ExtractionSlot::SceneHdr);
         }
@@ -11528,6 +11860,7 @@ impl SplatRenderer {
                         dir_cookie_key,
                         PhysicalBindingKey::buffer(res.ids.area_lights_buf, 0),
                         PhysicalBindingKey::texture(res.ids.ltc_lut_tex, 0),
+                        PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
                     ];
                     let bg = ctx.bind_cache.get_or_create(
                         res.deferred_pbr_layout_key,
@@ -11558,6 +11891,7 @@ impl SplatRenderer {
                                 dir_cookie_view,
                                 &res.area_lights_buf,
                                 &res.ltc_lut_view,
+                                res.light_tex_array.array_view(),
                             )
                         },
                     );
@@ -11792,6 +12126,7 @@ impl SplatRenderer {
                             dir_cookie_key,
                             ctx.resources.tex_binding_key(wrc_c1_sh_active_rg),
                             ctx.resources.tex_binding_key(wrc_far_sh_active_rg),
+                            PhysicalBindingKey::texture(res.light_tex_array.array_view_id(), 0),
                         ];
                         let bg1 = ctx.bind_cache.get_or_create(
                             res.volfog_inject_layout1_key,
@@ -11811,6 +12146,7 @@ impl SplatRenderer {
                                         wgpu::BindGroupEntry { binding: 7, resource: wgpu::BindingResource::TextureView(dir_cookie_view) },
                                         wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(wrc_c1_sh_active_rg)) },
                                         wgpu::BindGroupEntry { binding: 9, resource: wgpu::BindingResource::TextureView(ctx.resources.texture_view(wrc_far_sh_active_rg)) },
+                                        wgpu::BindGroupEntry { binding: 10, resource: wgpu::BindingResource::TextureView(res.light_tex_array.array_view()) },
                                     ],
                                 })
                             },
@@ -15449,6 +15785,7 @@ impl SplatRenderer {
             false,
         );
         self.encode_pending_rtt_ui(device, queue, encoder);
+        self.encode_dirty_light_textures(device, encoder);
 
         let vw = self.virtual_w;
         let vh = self.virtual_h;
@@ -15761,6 +16098,7 @@ impl SplatRenderer {
         prep.wrc_ping = saved_wrc_ping;
         prep.wrc_far_ping = saved_wrc_far_ping;
         prep.far_rc_z_count = 0;
+        self.encode_dirty_light_textures(device, encoder);
 
         let res = &self.res;
         let dyn_tex = &self.dynamic_textures;
@@ -15877,6 +16215,7 @@ impl SplatRenderer {
         if prep.cluster_cull_active {
             self.res.cluster_culler.finish_frame();
         }
+        self.dynamic_textures.mark_content_dirty(slot);
     }
 
     /// Execute a complete single-submission RenderGraph frame directly into an RGBA8 byte buffer.
@@ -15936,6 +16275,7 @@ impl SplatRenderer {
             label: Some("rg_frame_to_rgba8_encoder"),
         });
         self.encode_pending_rtt_ui(device, queue, &mut encoder);
+        self.encode_dirty_light_textures(device, &mut encoder);
 
         let ui_overlay_export = &self.ui_overlay_export;
         let res = &self.res;
@@ -16291,6 +16631,8 @@ impl SplatRenderer {
             local_shadow_dirty: false,
             local_shadow_static_dirty: false,
             has_active_cluster_lights: false,
+            has_visible_area_lights: false,
+            area_light_count: 0,
             shadow_static_ranges: Vec::new(),
             shadow_dynamic_ranges: Vec::new(),
             run_surfel_gi: false,
@@ -17418,6 +17760,7 @@ fn make_surfel_inject_bg(
     wrc_u: &wgpu::Buffer,
     wrc_far_sh_prev: &wgpu::TextureView,
     area_lights: &wgpu::Buffer,
+    light_tex_array: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("surfel_inject_bg"),
@@ -17439,6 +17782,7 @@ fn make_surfel_inject_bg(
             wgpu::BindGroupEntry { binding: 14, resource: wrc_u.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 15, resource: wgpu::BindingResource::TextureView(wrc_far_sh_prev) },
             wgpu::BindGroupEntry { binding: 16, resource: area_lights.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 17, resource: wgpu::BindingResource::TextureView(light_tex_array) },
         ],
     })
 }
@@ -17806,6 +18150,7 @@ fn make_deferred_pbr_bg(
     dir_cookie: &wgpu::TextureView,
     area_lights: &wgpu::Buffer,
     ltc_lut: &wgpu::TextureView,
+    light_tex_array: &wgpu::TextureView,
 ) -> wgpu::BindGroup {
     device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("deferred_pbr_bg"),
@@ -17833,6 +18178,7 @@ fn make_deferred_pbr_bg(
             wgpu::BindGroupEntry { binding: 19, resource: wgpu::BindingResource::TextureView(dir_cookie) },
             wgpu::BindGroupEntry { binding: 20, resource: area_lights.as_entire_binding() },
             wgpu::BindGroupEntry { binding: 21, resource: wgpu::BindingResource::TextureView(ltc_lut) },
+            wgpu::BindGroupEntry { binding: 22, resource: wgpu::BindingResource::TextureView(light_tex_array) },
         ],
     })
 }
@@ -24369,6 +24715,7 @@ mod tests {
                 cast_shadows: true,
                 shadow_mode,
                 voxel_shadow_strength: 0.75,
+                ..Default::default()
             });
             renderer.set_scene_lighting(lit);
             let (_, _, rgba) = renderer.render_frame_to_rgba8(
@@ -24437,5 +24784,405 @@ mod tests {
             two_luma > single_luma + 8.0,
             "Two-sided Rect area light ({two_luma:.2}) must illuminate behind its normal, unlike single-sided ({single_luma:.2})"
         );
+    }
+
+    #[test]
+    fn area_lights_textured_visible_and_spot_gobo_verify() {
+        use engine_core::lighting::{
+            AreaLightShadowMode, AreaLightShape, LocalLightKind, SceneAreaLight,
+            SceneLightingInput, SceneLocalLight,
+        };
+        use engine_splat::scene_script::SceneScript;
+
+        let gpu = match GpuContext::new_headless() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+
+        // Build a clean neutral-white studio floor (`x in [-3, 3], z in [-2, 2], y = 0`)
+        let floor_script: SceneScript = serde_json::from_str(
+            r#"{
+                "name": "WhiteStudioFloor",
+                "default_res": 0.14,
+                "solids": [{
+                    "name": "Floor",
+                    "shape": { "Box": { "half_extents": [3.0, 0.12, 2.0] } },
+                    "pos": [0.0, -0.12, 0.0],
+                    "color": [235, 235, 235]
+                }]
+            }"#,
+        )
+        .expect("floor SceneScript json");
+        let world = bake_scene_script(&floor_script, None);
+        let mut pool = GpuSplatPool::new(&gpu.device, world.splats.len());
+        pool.upload_rest(&gpu.device, &gpu.queue, &world.splats);
+
+        let palettes = builtin_palettes();
+        let mut settings = RenderSettings::default();
+        settings.pipeline_mode = StylizationPipelineMode::None;
+        settings.pixel_scale = 1;
+        settings.sun_intensity = 0.0;
+        settings.ambient_strength = 0.0;
+        settings.background_srgb = [0.0, 0.0, 0.0];
+        settings.dither_strength = 0.0;
+        settings.outline_enabled = false;
+        settings.use_color_ramps = false;
+        settings.post.bloom_enabled = false;
+        settings.lighting.sky_intensity = 0.0;
+        settings.lighting.gi_tier = GiTier::SkyShOnly;
+        settings.lighting.ao_enabled = false;
+
+        // Perspective camera looking straight down/forward at the white studio floor from +Z
+        let mut camera = OrbitCamera::new_isometric();
+        camera.projection = engine_core::camera::ProjectionMode::Perspective;
+        camera.target = glam::Vec3::new(0.0, 0.0, 0.0);
+        camera.distance = 6.0;
+        camera.yaw = 0.0;
+        camera.pitch = 0.85; // ~48 deg looking down onto floor (-X = left, +X = right)
+        camera.fov_y_deg = 45.0;
+
+        let mut renderer = SplatRenderer::new(
+            &gpu.device,
+            &gpu.queue,
+            wgpu::TextureFormat::Rgba8UnormSrgb,
+            160,
+            120,
+            1,
+            &palettes[0],
+            &settings,
+        );
+
+        let base_lit = SceneLightingInput {
+            scene_bounds_min: [-4.0, -1.0, -4.0],
+            scene_bounds_max: [4.0, 5.0, 4.0],
+            ..Default::default()
+        };
+
+        let sample_region_rgb = |rgba: &[u8], w: u32, x0: u32, x1: u32, y0: u32, y1: u32| -> [f64; 3] {
+            let mut sum = [0.0f64; 3];
+            let mut cnt = 0.0f64;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let off = ((y * w + x) * 4) as usize;
+                    sum[0] += rgba[off] as f64;
+                    sum[1] += rgba[off + 1] as f64;
+                    sum[2] += rgba[off + 2] as f64;
+                    cnt += 1.0;
+                }
+            }
+            [sum[0] / cnt, sum[1] / cnt, sum[2] / cnt]
+        };
+
+        // ─── 1. Textured / Video LTC Area Light (Red-Left / Blue-Right -> Live Green Video Frame) ───
+        let mut split_rb = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                if x < 32 {
+                    split_rb[off..off + 4].copy_from_slice(&[255, 16, 16, 255]); // Left = Red
+                } else {
+                    split_rb[off..off + 4].copy_from_slice(&[16, 16, 255, 255]); // Right = Blue
+                }
+            }
+        }
+        renderer
+            .dynamic_textures_mut()
+            .upload_rgba8(&gpu.device, &gpu.queue, "studio_led_wall", 64, 64, true, &split_rb)
+            .expect("upload studio_led_wall");
+
+        let mut tex_lit = base_lit.clone();
+        tex_lit.area_lights.push(SceneAreaLight {
+            shape: AreaLightShape::Rect,
+            position: [0.0, 1.35, 0.0],
+            normal: [0.0, -1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, -1.0],
+            color_srgb: [1.0, 1.0, 1.0],
+            intensity: 14.0,
+            radius: 12.0,
+            width: 5.0,
+            height: 2.5,
+            cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::None,
+            texture_uri: "dyn://studio_led_wall".to_string(),
+            visible_to_camera: false,
+            ..Default::default()
+        });
+        renderer.set_scene_lighting(tex_lit);
+
+        let (rw, _rh, rgba_rb) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let left_rgb = sample_region_rgb(&rgba_rb, rw, 25, 60, 45, 75);
+        let right_rgb = sample_region_rgb(&rgba_rb, rw, 100, 135, 45, 75);
+        assert!(
+            left_rgb[0] > left_rgb[2] + 25.0,
+            "Left floor under red half of textured Area Light must be red-dominant: {left_rgb:?}"
+        );
+        assert!(
+            right_rgb[2] > right_rgb[0] + 25.0,
+            "Right floor under blue half of textured Area Light must be blue-dominant: {right_rgb:?}"
+        );
+
+        // Simulate a live video frame arriving in-place -> solid Green! (same SceneLightingInput!)
+        let mut solid_green = vec![0u8; 64 * 64 * 4];
+        for px in solid_green.chunks_exact_mut(4) {
+            px.copy_from_slice(&[16, 255, 16, 255]);
+        }
+        renderer
+            .dynamic_textures_mut()
+            .upload_rgba8(&gpu.device, &gpu.queue, "studio_led_wall", 64, 64, true, &solid_green)
+            .expect("upload green video frame");
+
+        let (_, _, rgba_g) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.033,
+            1,
+        );
+        let center_g = sample_region_rgb(&rgba_g, rw, 50, 110, 45, 75);
+        assert!(
+            center_g[1] > center_g[0] + 35.0 && center_g[1] > center_g[2] + 35.0,
+            "In-place dynamic texture/video update must automatically refresh LightTextureArray mips: {center_g:?}"
+        );
+
+        // ─── 2. Visible-to-Camera Area Lights (Rect, Disk, Tube + camera_visibility_scale + gbuf occlusion) ───
+        let mut vis_cam = OrbitCamera::new_isometric();
+        vis_cam.projection = engine_core::camera::ProjectionMode::Perspective;
+        vis_cam.target = glam::Vec3::new(0.0, 1.5, -2.0);
+        vis_cam.distance = 5.0;
+        vis_cam.yaw = 0.0;
+        vis_cam.pitch = 0.0; // Eye at (0, 1.5, +3.0) looking directly at (0, 1.5, -2.0) above the floor!
+        vis_cam.fov_y_deg = 45.0;
+
+        for shape in [AreaLightShape::Rect, AreaLightShape::Disk, AreaLightShape::Tube] {
+            let mut vis_lit = base_lit.clone();
+            vis_lit.area_lights.push(SceneAreaLight {
+                shape,
+                position: [0.0, 1.5, -2.0],
+                normal: [0.0, 0.0, 1.0], // Facing viewer at +Z
+                right: [1.0, 0.0, 0.0],
+                up: [0.0, 1.0, 0.0],
+                color_srgb: [1.0, 0.65, 0.2],
+                intensity: 3.0,
+                radius: 10.0,
+                width: 2.2,
+                height: 1.4,
+                tube_radius: 0.35,
+                cast_shadows: false,
+                shadow_mode: AreaLightShadowMode::None,
+                visible_to_camera: true,
+                camera_visibility_scale: 1.5,
+                softbox_vignette: 0.25,
+                ..Default::default()
+            });
+            renderer.set_scene_lighting(vis_lit);
+            let (vw_out, _, rgba_vis) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &world.splats,
+                &vis_cam,
+                &settings,
+                0.0,
+                1,
+            );
+            let center_vis = sample_region_rgb(&rgba_vis, vw_out, 72, 88, 52, 68);
+            assert!(
+                center_vis[0] > 100.0,
+                "Visible-to-camera {shape:?} Area Light must render brightly at viewport center: {center_vis:?}"
+            );
+        }
+
+        // Verify `camera_visibility_scale` controls emitter brightness independently
+        let mut dim_vis_lit = base_lit.clone();
+        dim_vis_lit.area_lights.push(SceneAreaLight {
+            shape: AreaLightShape::Rect,
+            position: [0.0, 1.5, -2.0],
+            normal: [0.0, 0.0, 1.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 1.0, 0.0],
+            color_srgb: [0.9, 0.9, 0.9],
+            intensity: 2.0,
+            radius: 10.0,
+            width: 2.2,
+            height: 1.4,
+            cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::None,
+            visible_to_camera: true,
+            camera_visibility_scale: 0.12,
+            ..Default::default()
+        });
+        renderer.set_scene_lighting(dim_vis_lit.clone());
+        let (vw_out, _, rgba_dim) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &vis_cam,
+            &settings,
+            0.0,
+            1,
+        );
+        let dim_c = sample_region_rgb(&rgba_dim, vw_out, 72, 88, 52, 68);
+        dim_vis_lit.area_lights[0].camera_visibility_scale = 2.0;
+        renderer.set_scene_lighting(dim_vis_lit);
+        let (_, _, rgba_bright) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &vis_cam,
+            &settings,
+            0.0,
+            1,
+        );
+        let bright_c = sample_region_rgb(&rgba_bright, vw_out, 72, 88, 52, 68);
+        assert!(
+            bright_c[0] > dim_c[0] + 60.0,
+            "camera_visibility_scale must scale visible emitter brightness: bright={bright_c:?} vs dim={dim_c:?}"
+        );
+
+        // Verify gbuf_depth occlusion: place a visible emitter BELOW the opaque white floor (`y = -1.0`),
+        // viewed from above via `camera` -> must be completely occluded by the floor (0 bright orange bleed)!
+        let mut occ_lit = base_lit.clone();
+        occ_lit.area_lights.push(SceneAreaLight {
+            shape: AreaLightShape::Rect,
+            position: [0.0, -1.2, 0.0],
+            normal: [0.0, 1.0, 0.0],
+            right: [1.0, 0.0, 0.0],
+            up: [0.0, 0.0, -1.0],
+            color_srgb: [1.0, 0.2, 0.0],
+            intensity: 8.0,
+            radius: 0.5, // Too short to reach floor at y=0, only visible directly if unoccluded
+            width: 3.0,
+            height: 2.0,
+            cast_shadows: false,
+            shadow_mode: AreaLightShadowMode::None,
+            visible_to_camera: true,
+            camera_visibility_scale: 4.0,
+            ..Default::default()
+        });
+        renderer.set_scene_lighting(occ_lit);
+        let (_, _, rgba_occ) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let occ_c = sample_region_rgb(&rgba_occ, rw, 60, 100, 45, 75);
+        assert!(
+            occ_c[0] < 15.0,
+            "Visible Area Light behind opaque floor must be occluded by gbuf_depth: {occ_c:?}"
+        );
+
+        // ─── 3. SpotLight Gobo / Cookie Projection + Rotation + VolFog Compatibility ───
+        let mut gobo_px = vec![0u8; 64 * 64 * 4];
+        for y in 0..64 {
+            for x in 0..64 {
+                let off = (y * 64 + x) * 4;
+                if x < 32 {
+                    gobo_px[off..off + 4].copy_from_slice(&[255, 255, 255, 255]); // Left half open
+                } else {
+                    gobo_px[off..off + 4].copy_from_slice(&[0, 0, 0, 255]); // Right half blocked
+                }
+            }
+        }
+        renderer
+            .dynamic_textures_mut()
+            .upload_rgba8(&gpu.device, &gpu.queue, "spot_gobo_half", 64, 64, true, &gobo_px)
+            .expect("upload spot_gobo_half");
+
+        let mut gobo_lit = base_lit.clone();
+        gobo_lit.local_lights.push(SceneLocalLight {
+            kind: LocalLightKind::Spot,
+            position: [0.0, 3.0, 0.0],
+            direction: [0.0, -1.0, 0.0],
+            color_srgb: [1.0, 1.0, 1.0],
+            intensity: 35.0,
+            radius: 12.0,
+            inner_cone_deg: 42.0,
+            outer_cone_deg: 55.0,
+            cast_shadows: false,
+            cookie_uri: "dyn://spot_gobo_half".to_string(),
+            cookie_rotation_deg: 0.0,
+            ..Default::default()
+        });
+        renderer.set_scene_lighting(gobo_lit.clone());
+        let (_, _, rgba_gobo0) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        // Check horizontal (left vs right) AND vertical (top vs bottom) asymmetry, since spot_dir=(0,-1,0) uses +X as up_h!
+        let g0_left = sample_region_rgb(&rgba_gobo0, rw, 35, 65, 45, 75)[0];
+        let g0_right = sample_region_rgb(&rgba_gobo0, rw, 95, 125, 45, 75)[0];
+        let g0_top = sample_region_rgb(&rgba_gobo0, rw, 60, 100, 35, 55)[0];
+        let g0_bot = sample_region_rgb(&rgba_gobo0, rw, 60, 100, 65, 85)[0];
+        let diff0_h = g0_left - g0_right;
+        let diff0_v = g0_top - g0_bot;
+        assert!(
+            diff0_h.abs() > 30.0 || diff0_v.abs() > 30.0,
+            "Half-blocked SpotLight Gobo must create strong light/shadow split on floor: L={g0_left:.1}, R={g0_right:.1}, T={g0_top:.1}, B={g0_bot:.1}"
+        );
+
+        // Rotate Gobo by 180 deg -> dominant lit half must flip sign!
+        gobo_lit.local_lights[0].cookie_rotation_deg = 180.0;
+        renderer.set_scene_lighting(gobo_lit.clone());
+        let (_, _, rgba_gobo180) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        let g180_left = sample_region_rgb(&rgba_gobo180, rw, 35, 65, 45, 75)[0];
+        let g180_right = sample_region_rgb(&rgba_gobo180, rw, 95, 125, 45, 75)[0];
+        let g180_top = sample_region_rgb(&rgba_gobo180, rw, 60, 100, 35, 55)[0];
+        let g180_bot = sample_region_rgb(&rgba_gobo180, rw, 60, 100, 65, 85)[0];
+        let diff180_h = g180_left - g180_right;
+        let diff180_v = g180_top - g180_bot;
+        assert!(
+            (diff0_h * diff180_h < -400.0) || (diff0_v * diff180_v < -400.0),
+            "Rotating SpotLight Gobo 180 deg must flip lit half! 0deg=(dh:{diff0_h:.1}, dv:{diff0_v:.1}) 180deg=(dh:{diff180_h:.1}, dv:{diff180_v:.1})"
+        );
+
+        // Enable VolFog + Gobo SpotLight to confirm `volfog_inject.wgsl` + `light_tex_array` execute cleanly
+        settings.volumetric_fog.enabled = true;
+        settings.volumetric_fog.density = 0.08;
+        let (_, _, rgba_fog) = renderer.render_frame_to_rgba8(
+            &gpu.device,
+            &gpu.queue,
+            &pool,
+            &world.splats,
+            &camera,
+            &settings,
+            0.0,
+            1,
+        );
+        assert!(rgba_fog.len() == (rw * 120 * 4) as usize);
     }
 }

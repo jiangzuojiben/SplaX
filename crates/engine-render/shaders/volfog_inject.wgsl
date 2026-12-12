@@ -70,7 +70,7 @@ struct VolFogUniform {
 @group(0) @binding(8) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(9) var<storage, read> area_lights: array<GpuAreaLight>;
 
-// Group 1: 6/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
+// Group 1: 8/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
 @group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
 @group(1) @binding(1) var shadow_cmp_sampler: sampler_comparison;
 @group(1) @binding(2) var surfel_vol: texture_3d<f32>;
@@ -81,6 +81,7 @@ struct VolFogUniform {
 @group(1) @binding(7) var dir_cookie_tex: texture_2d<f32>;
 @group(1) @binding(8) var wrc_c1_sh: texture_3d<f32>;
 @group(1) @binding(9) var wrc_far_sh: texture_3d<f32>;
+@group(1) @binding(10) var light_tex_array: texture_2d_array<f32>;
 
 fn eval_dir_cookie_fog(world_pos: vec3<f32>) -> vec3<f32> {
     if (light_u.pcss_params.w < 0.5) {
@@ -356,16 +357,20 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
 
             let packed = bitcast<u32>(l.dir_type_flags.w);
             let l_kind = packed & 0xFu;
+            var gobo_tint = vec3<f32>(1.0);
             if (l_kind == 1u) {
                 atten = atten * eval_spot_cone_attenuation(l_dir, l.dir_type_flags.xyz, l.spot_params.x, l.spot_params.y);
+                if (atten > 1e-5) {
+                    gobo_tint = eval_spot_gobo(light_tex_array, linear_sampler, l.dir_type_flags.xyz, -l_dir, l.spot_params.x, packed, 1.5);
+                }
             }
-            if (atten <= 1e-5) {
+            if (atten <= 1e-5 || dot(gobo_tint, gobo_tint) <= 1e-7) {
                 continue;
             }
             let vol_slot = (packed >> 12u) & 0xFu;
             let l_vis = fog_sample_vol_shadow_slot_direct(vol_slot, wpos);
             let phase = vol_eval_hg(dot(rd, l_dir), aniso);
-            in_light = in_light + (l.color_intensity.rgb * VOL_PI) * (atten * l_vis * phase);
+            in_light = in_light + (l.color_intensity.rgb * gobo_tint * VOL_PI) * (atten * l_vis * phase);
         }
 
         if (a_count > 0u) {
@@ -398,7 +403,8 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                 let vol_slot = (packed >> 12u) & 0xFu;
                 let l_vis = fog_sample_vol_shadow_slot_direct(vol_slot, wpos);
                 let phase = vol_eval_hg(dot(rd, rep.dir), aniso);
-                in_light = in_light + (al.color_intensity.rgb * VOL_PI) * (solid_atten * l_vis * phase);
+                let tex_rgb = eval_area_light_coarse_tex(light_tex_array, linear_sampler, al, rep.rep_pos, 5.0);
+                in_light = in_light + (al.color_intensity.rgb * tex_rgb * VOL_PI) * (solid_atten * l_vis * phase);
             }
         }
     }
