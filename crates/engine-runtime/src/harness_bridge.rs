@@ -9,8 +9,8 @@ use engine_command::bus::{CommandBus, EngineState};
 use engine_command::command::{CameraPatch, CommandSource, RenderSettingsPatch};
 use engine_command::{
     CapabilityScope, ExecutionPolicy, ToolAccessMode, ToolRegistry,
-    is_lighting_allowed_component, is_lighting_entity_blueprint, is_lighting_entity_in_world,
-    is_lookdev_probe_in_world,
+    check_render_settings_patch_allowed_in_grading_scope, is_lighting_allowed_component,
+    is_lighting_entity_blueprint, is_lighting_entity_in_world, is_lookdev_probe_in_world,
 };
 use engine_core::dirty::{DirtyFlags, DirtySet};
 use engine_ecs::components::{EntityId, Name};
@@ -173,6 +173,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
 
     fn spawn(&mut self, blueprint: Value) -> Result<u64, String> {
         self.check_write("ptc.spawn")?;
+        if self.policy.scope == CapabilityScope::GradingAuthor {
+            return Err(AgentDiagnostic::new(
+                "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+                "ptc.spawn",
+                "Cannot spawn entities under GradingAuthor scope (both geometry & 3D lights are locked).",
+                Vec::new(),
+                "Use ptc.set_render_settings({ color = ..., post = ... }) during DI color grading.",
+            )
+            .to_tagged_string());
+        }
         let bp: EntityBlueprint = serde_json::from_value(blueprint).map_err(|e| {
             AgentDiagnostic::new(
                 "INVALID_BLUEPRINT",
@@ -208,6 +218,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
     fn patch(&mut self, id: u64, patch: Value, merge_components: bool) -> Result<Value, String> {
         self.check_write("ptc.patch")?;
         self.check_lock("ptc.patch", id)?;
+        if self.policy.scope == CapabilityScope::GradingAuthor {
+            return Err(AgentDiagnostic::new(
+                "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+                format!("ptc.patch.{id}"),
+                format!("Cannot patch entity #{id} under GradingAuthor scope (both geometry & 3D lights are locked)."),
+                Vec::new(),
+                "Use ptc.set_render_settings({ color = ..., post = ... }) during DI color grading.",
+            )
+            .to_tagged_string());
+        }
         let mut p: EntityPatch = serde_json::from_value(patch).map_err(|e| {
             AgentDiagnostic::new(
                 "INVALID_PATCH",
@@ -257,6 +277,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
     fn delete(&mut self, id: u64) -> Result<bool, String> {
         self.check_write("ptc.delete")?;
         self.check_lock("ptc.delete", id)?;
+        if self.policy.scope == CapabilityScope::GradingAuthor {
+            return Err(AgentDiagnostic::new(
+                "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+                format!("ptc.delete.{id}"),
+                format!("Cannot delete entity #{id} under GradingAuthor scope (both geometry & 3D lights are locked)."),
+                Vec::new(),
+                "Use ptc.set_render_settings({ color = ..., post = ... }) during DI color grading.",
+            )
+            .to_tagged_string());
+        }
         if self.policy.scope == CapabilityScope::LightingAuthor
             && !is_lighting_entity_in_world(&self.state.world, EntityId(id))
         {
@@ -280,6 +310,16 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
 
     fn layout_solve(&mut self, constraints: Value, iterations: Option<usize>) -> Result<Value, String> {
         self.check_write("ptc.layout_solve")?;
+        if self.policy.scope == CapabilityScope::GradingAuthor {
+            return Err(AgentDiagnostic::new(
+                "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+                "ptc.layout_solve",
+                "Cannot run layout_solve under GradingAuthor scope (geometry & 3D lights are locked).",
+                Vec::new(),
+                "Use ptc.set_render_settings({ color = ..., post = ... }) during DI color grading.",
+            )
+            .to_tagged_string());
+        }
         if self.policy.scope == CapabilityScope::LightingAuthor {
             return Err(AgentDiagnostic::new(
                 "LIGHTING_SCOPE_GEOMETRY_PROTECTED",
@@ -358,6 +398,10 @@ impl<'a> AuthoringPtcHost for EngineStatePtcHost<'a> {
             )
             .to_tagged_string()
         })?;
+        if self.policy.scope == CapabilityScope::GradingAuthor {
+            check_render_settings_patch_allowed_in_grading_scope(&rp, "ptc.set_render_settings")
+                .map_err(|d| d.to_tagged_string())?;
+        }
         let d = rp.apply_to(&mut self.state.settings);
         self.dirty.flags |= d;
         Ok(true)
@@ -377,6 +421,7 @@ pub fn execute_ptc_on_state(
 ) -> Result<(PtcRunOutput, DirtyFlags), String> {
     if !policy.scope.allows(ToolAccessMode::ScriptExec)
         && policy.scope != CapabilityScope::LightingAuthor
+        && policy.scope != CapabilityScope::GradingAuthor
     {
         let d = AgentDiagnostic::new(
             "SCOPE_DENIED",

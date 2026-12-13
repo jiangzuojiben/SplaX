@@ -3,7 +3,9 @@
 //! with deterministic content hashing so unchanged frames incur zero GPU buffer re-uploads.
 
 use engine_assets::asset_server::AssetServer;
-use engine_ecs::components::{ForceFieldComp, ForceFieldKind, GlobalTransform};
+use engine_ecs::components::{
+    EffectiveActive, EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform,
+};
 use engine_ecs::world::GameWorld;
 use engine_volume::{VolumeComp, VolumeSourceKind};
 use engine_wind::{WindFieldComp, WindMotorComp, WindMotorKind};
@@ -15,7 +17,6 @@ use engine_render::volume_sim::SceneVolumeForce;
 use glam::{Mat4, Vec3};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 
 pub fn collect_scene_volumes(
     world: &GameWorld,
@@ -27,24 +28,16 @@ pub fn collect_scene_volumes(
     let mut hasher = DefaultHasher::new();
     let mut next_sim_slot = 0u32;
 
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(vc) = world.ecs.get::<&VolumeComp>(e) else {
-            continue;
-        };
-        if !vc.enabled {
-            continue;
-        }
-        let model = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
+    let mut vol_q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &VolumeComp)>();
+    let mut volume_entries: Vec<(EntityId, Mat4, &VolumeComp)> = vol_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, vc))| (eff.0 && vc.enabled).then_some((id, gt.0, vc)))
+        .collect();
+    volume_entries.sort_unstable_by_key(|(id, _, _)| id.0);
+
+    for (id, model, vc) in volume_entries {
 
         let source_kind: u32;
         let mut shape_or_sim_slot = 0u32;
@@ -114,9 +107,7 @@ pub fn collect_scene_volumes(
                 frame_key = (mip_idx << 16) | fi;
                 if let Some(mip) = asset.mip(mip_idx) {
                     voxel_size_local = mip.voxel_size.max(1.0 / 128.0);
-                    if let Some(f) = mip.frames.get(fi) {
-                        sparse_frame = Some(Arc::new(f.clone()));
-                    }
+                    sparse_frame = mip.frame_arc(fi);
                 }
             }
             VolumeSourceKind::FluidSim {
@@ -229,24 +220,17 @@ pub fn collect_scene_volumes(
 
     // Collect active ForceFieldComp entities to couple Wind / Vortex / Radial forces into GPU FluidSim!
     let mut forces = Vec::new();
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(ff) = world.ecs.get::<&ForceFieldComp>(e) else {
-            continue;
-        };
-        if !ff.enabled || ff.strength.abs() <= 1e-4 {
-            continue;
-        }
-        let model = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
+    let mut ff_q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &ForceFieldComp)>();
+    let mut ff_entries: Vec<(EntityId, Mat4, &ForceFieldComp)> = ff_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, ff))| {
+            (eff.0 && ff.enabled && ff.strength.abs() > 1e-4).then_some((id, gt.0, ff))
+        })
+        .collect();
+    ff_entries.sort_unstable_by_key(|(id, _, _)| id.0);
+    for (_, model, ff) in ff_entries {
         let pos = model.transform_point3(Vec3::ZERO);
         let kind = match ff.kind {
             ForceFieldKind::Wind => 0u32,
@@ -274,58 +258,65 @@ pub fn collect_scene_volumes(
     }
 
     // Also couple unified WindFieldComp global breeze & WindMotorComp forces into GPU FluidSim plumes!
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(wf) = world.ecs.get::<&WindFieldComp>(e) {
-            if wf.enabled && wf.global_speed > 0.05 {
-                let d = Vec3::from(wf.global_direction).normalize_or_zero();
-                let dir = if d.length_squared() > 1e-4 { d } else { Vec3::X };
-                forces.push(SceneVolumeForce {
+    let mut wind_forces: Vec<(u64, u8, SceneVolumeForce)> = Vec::new();
+    for (_, (&id, &eff, wf)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &WindFieldComp)>()
+        .iter()
+    {
+        if eff.0 && wf.enabled && wf.global_speed > 0.05 {
+            let d = Vec3::from(wf.global_direction).normalize_or_zero();
+            let dir = if d.length_squared() > 1e-4 { d } else { Vec3::X };
+            wind_forces.push((
+                id.0,
+                0,
+                SceneVolumeForce {
                     position: [0.0, 0.0, 0.0],
                     radius: 100.0, // >= 50 triggers uniform global wind in volume_fluid_sim.wgsl
                     direction: dir.to_array(),
                     strength: wf.global_speed * 0.65,
                     kind: 0,
-                });
-            }
+                },
+            ));
         }
-        if let Ok(wm) = world.ecs.get::<&WindMotorComp>(e) {
-            if wm.enabled && wm.strength.abs() > 1e-4 {
-                let model = world
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|g| g.0)
-                    .unwrap_or(Mat4::IDENTITY);
-                let pos = model.w_axis.truncate();
-                let wdir = model.transform_vector3(Vec3::from(wm.direction));
-                let dir = if wdir.length_squared() > 1e-4 {
-                    wdir.normalize()
-                } else {
-                    Vec3::Y
-                };
-                let kind = match wm.kind {
-                    WindMotorKind::Directional
-                    | WindMotorKind::ThermalUpdraft
-                    | WindMotorKind::SplineFlow
-                    | WindMotorKind::Wake => 0u32,
-                    WindMotorKind::Omni => 1u32,
-                    WindMotorKind::Vortex => 2u32,
-                };
-                forces.push(SceneVolumeForce {
+    }
+    for (_, (&id, &eff, &gt, wm)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &WindMotorComp)>()
+        .iter()
+    {
+        if eff.0 && wm.enabled && wm.strength.abs() > 1e-4 {
+            let model = gt.0;
+            let pos = model.w_axis.truncate();
+            let wdir = model.transform_vector3(Vec3::from(wm.direction));
+            let dir = if wdir.length_squared() > 1e-4 {
+                wdir.normalize()
+            } else {
+                Vec3::Y
+            };
+            let kind = match wm.kind {
+                WindMotorKind::Directional
+                | WindMotorKind::ThermalUpdraft
+                | WindMotorKind::SplineFlow
+                | WindMotorKind::Wake => 0u32,
+                WindMotorKind::Omni => 1u32,
+                WindMotorKind::Vortex => 2u32,
+            };
+            wind_forces.push((
+                id.0,
+                1,
+                SceneVolumeForce {
                     position: pos.to_array(),
                     radius: wm.shape.bounding_radius().max(0.5),
                     direction: dir.to_array(),
                     strength: wm.strength * 0.75,
                     kind,
-                });
-            }
+                },
+            ));
         }
     }
+    wind_forces.sort_unstable_by_key(|&(id, ord, _)| (id, ord));
+    forces.extend(wind_forces.into_iter().map(|(_, _, f)| f));
 
     SceneVolumeInput {
         volumes,

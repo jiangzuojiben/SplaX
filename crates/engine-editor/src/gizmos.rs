@@ -4,7 +4,7 @@ use engine_command::command::EngineCommand;
 use engine_core::camera::{OrbitCamera, ProjectionMode};
 use engine_ecs::components::{
     AreaLightShape, CameraComp, ClothPinMode, ClothSheetComp, DirectionalLightComp, EntityId,
-    ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Parent,
+    ForceFieldComp, ForceFieldKind, GlobalTransform, MpmBodyComp, MpmMaterialKind, Name, Parent,
     ParticleVolumeComp, RectLightComp, Transform,
 };
 use engine_ecs::world::{EntityPatch, GameWorld};
@@ -177,12 +177,7 @@ impl GizmoSystem {
         }
 
         let painter = ui.painter_at(viewport_rect);
-        let proj = Projector {
-            camera,
-            rect: viewport_rect,
-            virt_w: virt_size.0.max(1),
-            virt_h: virt_size.1.max(1),
-        };
+        let proj = Projector::new(camera, viewport_rect, virt_size.0.max(1), virt_size.1.max(1));
 
         // 1. Draw component visualizers for scene entities
         for &id in world.entity_ids() {
@@ -490,8 +485,18 @@ impl GizmoSystem {
             self.spline_drag = None;
         }
         if let Some(sel_id) = selected {
-            if let Some(bp) = world.export_blueprint(sel_id) {
-                if let Some(e) = world.hecs_entity(sel_id) {
+            if let Some(e) = world.hecs_entity(sel_id) {
+                let entity_name = world
+                    .ecs
+                    .get::<&Name>(e)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
+                let base_transform = world
+                    .ecs
+                    .get::<&Transform>(e)
+                    .map(|t| *t)
+                    .unwrap_or_default();
+                {
                     let global = world
                         .ecs
                         .get::<&GlobalTransform>(e)
@@ -523,7 +528,7 @@ impl GizmoSystem {
                         painter.text(
                             p2 + egui::vec2(0.0, -10.0),
                             egui::Align2::CENTER_BOTTOM,
-                            format!("#{} {}{}", sel_id.0, bp.name, status_tag),
+                            format!("#{} {}{}", sel_id.0, entity_name, status_tag),
                             egui::FontId::proportional(11.5),
                             egui::Color32::from_rgb(245, 248, 255),
                         );
@@ -669,7 +674,7 @@ impl GizmoSystem {
                                             start_angle: 0.0,
                                             current_delta_deg: 0.0,
                                             start_pointer: pp,
-                                            base_transform: bp.transform,
+                                            base_transform,
                                             parent_inv,
                                             parent_rot,
                                         });
@@ -692,7 +697,7 @@ impl GizmoSystem {
                                             start_angle: 0.0,
                                             current_delta_deg: 0.0,
                                             start_pointer: pp,
-                                            base_transform: bp.transform,
+                                            base_transform,
                                             parent_inv,
                                             parent_rot,
                                         });
@@ -721,7 +726,7 @@ impl GizmoSystem {
                                         start_angle,
                                         current_delta_deg: 0.0,
                                         start_pointer: pp,
-                                        base_transform: bp.transform,
+                                        base_transform,
                                         parent_inv,
                                         parent_rot,
                                     });
@@ -740,7 +745,7 @@ impl GizmoSystem {
                                         start_angle: 0.0,
                                         current_delta_deg: 0.0,
                                         start_pointer: pp,
-                                        base_transform: bp.transform,
+                                        base_transform,
                                         parent_inv,
                                         parent_rot,
                                     });
@@ -1034,12 +1039,7 @@ impl GizmoSystem {
             return;
         }
         let painter = ui.painter_at(viewport_rect);
-        let proj = Projector {
-            camera,
-            rect: viewport_rect,
-            virt_w: virt_size.0.max(1),
-            virt_h: virt_size.1.max(1),
-        };
+        let proj = Projector::new(camera, viewport_rect, virt_size.0.max(1), virt_size.1.max(1));
         for item in queue.visible_items() {
             let [r, g, b, a] = item.color;
             let col = egui::Color32::from_rgba_unmultiplied(r, g, b, a);
@@ -1158,26 +1158,52 @@ impl GizmoSystem {
 // ─────────────────────────── Projection & Component Drawers ───────────────────────────
 
 struct Projector<'a> {
-    camera: &'a OrbitCamera,
+    view: Mat4,
+    view_proj: Mat4,
+    near_half: f32,
+    far: f32,
     rect: egui::Rect,
-    virt_w: u32,
-    virt_h: u32,
+    _marker: std::marker::PhantomData<&'a OrbitCamera>,
 }
 
-impl Projector<'_> {
+impl<'a> Projector<'a> {
+    /// Precompute `view` and `view_proj` ONCE per frame instead of rebuilding camera uniforms
+    /// on every projected gizmo vertex!
+    fn new(camera: &'a OrbitCamera, rect: egui::Rect, virt_w: u32, virt_h: u32) -> Self {
+        let u = camera.build_uniform(virt_w.max(1), virt_h.max(1), 0.0);
+        Self {
+            view: Mat4::from_cols_array_2d(&u.view),
+            view_proj: Mat4::from_cols_array_2d(&u.view_proj),
+            near_half: camera.near * 0.5,
+            far: camera.far,
+            rect,
+            _marker: std::marker::PhantomData,
+        }
+    }
+
+    #[inline]
     fn project(&self, world_pos: Vec3) -> Option<egui::Pos2> {
         if !world_pos.is_finite() {
             return None;
         }
-        let (uv, _) = self
-            .camera
-            .world_to_screen_uv(world_pos, self.virt_w, self.virt_h)?;
-        if !uv.x.is_finite() || !uv.y.is_finite() {
+        let vpos = self.view * glam::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        let depth = -vpos.z;
+        if depth <= self.near_half || depth >= self.far {
             return None;
         }
+        let clip = self.view_proj * glam::Vec4::new(world_pos.x, world_pos.y, world_pos.z, 1.0);
+        if clip.w.abs() < 1e-5 {
+            return None;
+        }
+        let ndc = clip.truncate() / clip.w;
+        if !ndc.x.is_finite() || !ndc.y.is_finite() {
+            return None;
+        }
+        let uv_x = ndc.x * 0.5 + 0.5;
+        let uv_y = 0.5 - ndc.y * 0.5;
         Some(egui::pos2(
-            self.rect.min.x + uv.x * self.rect.width(),
-            self.rect.min.y + uv.y * self.rect.height(),
+            self.rect.min.x + uv_x * self.rect.width(),
+            self.rect.min.y + uv_y * self.rect.height(),
         ))
     }
 

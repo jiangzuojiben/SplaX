@@ -1,10 +1,23 @@
 use crate::host::EngineHost;
 use crate::mpm_builder::world_has_mpm;
+use engine_anim::{BoneSocketComp, SkeletonComp};
 use engine_audio::AudioBankComp;
 use engine_command::bus::RuntimeHook;
 use engine_command::command::SimControl;
 use engine_core::dirty::{DirtyFlags, DirtySet};
+use engine_destruct::DestructibleVoxelComp;
+use engine_ecs::components::{
+    ClothSheetComp, ColliderLayerComp, EntityId, ForceFieldComp, MpmBodyComp, SplatAssetRefComp,
+};
+use engine_ecs::world::GameWorld;
+use engine_splat::ProceduralSdfComp;
+use engine_splat::proc_generators::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
+};
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
+use engine_terrain::TerrainComp;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 
 /// The 8 explicit, strictly ordered stages of SplaX Engine's frame & sync pipeline:
 /// `Command -> ScriptAndGas -> Animation -> Hierarchy -> AssetSync -> InstanceSync -> Physics -> Render`.
@@ -361,24 +374,55 @@ impl EngineSchedule {
             || dirty.needs_instance_sync()
         {
             host.state.world.rebuild_children_and_transforms();
-            if !host.mode.is_playing() && host.sync_edit_mode_skeleton_attachments() {
-                self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
+            if !host.mode.is_playing() {
+                let driven = host.sync_edit_mode_skeleton_attachments_ids();
+                if !driven.is_empty() {
+                    for eid in driven {
+                        dirty.dirty_instances.insert(eid.0);
+                    }
+                    self.metrics.animation_runs = self.metrics.animation_runs.saturating_add(1);
+                }
             }
             self.metrics.hierarchy_runs = self.metrics.hierarchy_runs.saturating_add(1);
         }
 
-        // Stage 5: AssetSyncStage — runs ONLY on structural/geometry/asset changes (or MPM topology edits)
+        // Stage 5: AssetSyncStage — runs ONLY on structural/geometry/asset changes (or MPM-affecting edits)
         let has_mpm = world_has_mpm(&host.state.world);
+        let mpm_instance_needs_rebuild = has_mpm
+            && dirty.needs_instance_sync()
+            && (dirty.physics_dirty
+                || (dirty.dirty_instances.is_empty() && dirty.dirty_materials.is_empty())
+                || dirty_instances_affect_mpm(
+                    &host.state.world,
+                    &host.entity_to_instance,
+                    &dirty.dirty_instances,
+                ));
         let run_asset_sync = dirty.needs_asset_sync()
-            || (has_mpm && (dirty.physics_dirty || dirty.needs_instance_sync()))
+            || (has_mpm && dirty.physics_dirty)
+            || mpm_instance_needs_rebuild
             || (dirty.needs_instance_sync() && host.entity_to_instance.is_empty());
 
         if run_asset_sync {
             host.sync_world_to_gpu(device, queue);
             self.metrics.asset_sync_runs = self.metrics.asset_sync_runs.saturating_add(1);
         } else if dirty.needs_instance_sync() {
-            // Stage 6: InstanceSyncStage — O(dirty_entities) 96B GPU instance updates (ZERO CPU bakes!)
-            host.sync_instances_fast(device, queue);
+            // Stage 6: InstanceSyncStage — O(dirty_entities) 96B GPU instance / 64B material updates (ZERO CPU bakes!)
+            let has_unscoped_flag = (dirty.flags.contains(DirtyFlags::SYNC_INSTANCES)
+                && dirty.dirty_instances.is_empty()
+                && dirty.dirty_materials.is_empty())
+                || (dirty.flags.contains(DirtyFlags::MATERIALS) && dirty.dirty_materials.is_empty());
+            if !has_unscoped_flag
+                && (!dirty.dirty_instances.is_empty() || !dirty.dirty_materials.is_empty())
+            {
+                host.sync_instances_dirty(
+                    device,
+                    queue,
+                    &dirty.dirty_instances,
+                    &dirty.dirty_materials,
+                );
+            } else {
+                host.sync_instances_fast(device, queue);
+            }
             self.metrics.instance_sync_runs = self.metrics.instance_sync_runs.saturating_add(1);
         } else if dirty.flags.contains(DirtyFlags::TRANSFORMS) && host.mode.is_playing() {
             // Pure DirectionalLight / Camera edit while playing: sync ONLY light/camera entities
@@ -456,4 +500,59 @@ impl EngineSchedule {
         host.encode_render_stage(device, queue, encoder, output_view);
         self.metrics.render_runs = self.metrics.render_runs.saturating_add(1);
     }
+}
+
+/// Returns `true` if any entity in `dirty_instances` (or its descendant subtree) owns MPM/physics
+/// simulation or collider topology, or became newly active without an existing GPU instance slot.
+/// Pure material edits (`dirty_instances` empty) and non-MPM visual prop/light/camera edits return `false`.
+fn dirty_instances_affect_mpm(
+    world: &GameWorld,
+    entity_to_instance: &HashMap<EntityId, u32>,
+    dirty_instances: &HashSet<u64>,
+) -> bool {
+    if dirty_instances.is_empty() {
+        return false;
+    }
+    let mut stack: Vec<EntityId> = dirty_instances.iter().map(|&id| EntityId(id)).collect();
+    let mut visited: HashSet<EntityId> = HashSet::with_capacity(stack.len());
+    while let Some(eid) = stack.pop() {
+        if !visited.insert(eid) {
+            continue;
+        }
+        let Some(e) = world.hecs_entity(eid) else {
+            continue;
+        };
+        if world.ecs.get::<&MpmBodyComp>(e).is_ok()
+            || world.ecs.get::<&ClothSheetComp>(e).is_ok()
+            || world.ecs.get::<&ColliderLayerComp>(e).is_ok()
+            || world.ecs.get::<&ForceFieldComp>(e).is_ok()
+            || world.ecs.get::<&DestructibleVoxelComp>(e).is_ok()
+            || world.ecs.get::<&TerrainComp>(e).is_ok()
+        {
+            return true;
+        }
+        // Static non-animated ProceduralSdfComp entities act as MPM SDF colliders.
+        if world.ecs.get::<&ProceduralSdfComp>(e).is_ok()
+            && world.ecs.get::<&SkeletonComp>(e).is_err()
+            && world.ecs.get::<&BoneSocketComp>(e).is_err()
+        {
+            return true;
+        }
+        // Newly activated renderable entity that was previously omitted from the MPM pool.
+        if world.is_entity_effective_active(e) && !entity_to_instance.contains_key(&eid) {
+            let has_renderable = world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+                || world.ecs.get::<&SpriteExtrudeComp>(e).is_ok()
+                || world.ecs.get::<&VegetationComp>(e).is_ok()
+                || world.ecs.get::<&GeoFormComp>(e).is_ok()
+                || world.ecs.get::<&ArchBuildComp>(e).is_ok()
+                || world.ecs.get::<&CableAndClothComp>(e).is_ok();
+            if has_renderable {
+                return true;
+            }
+        }
+        for child in world.children_of(eid) {
+            stack.push(child);
+        }
+    }
+    false
 }

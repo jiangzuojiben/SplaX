@@ -2,8 +2,12 @@
 
 use egui::{Color32, Pos2, Rect, RichText, Sense, Stroke, Vec2};
 use engine_command::command::{CommandSource, EngineCommand};
-use engine_debug::{CVarValue, LogCategory, LogLevel, LogQuery, global_log_hub};
+use engine_debug::{
+    CVarValue, CollapsedLogRecord, LogCategory, LogLevel, LogQuery, global_log_hub,
+};
 use engine_runtime::host::EngineHost;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Debug)]
 pub struct DebugPanelUiState {
@@ -21,6 +25,12 @@ pub struct DebugPanelUiState {
     pub last_exec_ok: bool,
     pub cvar_filter: String,
     pub profiler_status: String,
+    /// Cached per-level log counts keyed by `(latest_seq, total_count)`.
+    cached_summary_key: (u64, u64),
+    cached_level_counts: [usize; 4],
+    /// Cached visible log records keyed by `(latest_seq, total_count, filter_hash)`.
+    cached_query_key: (u64, u64, u64),
+    cached_logs: Vec<CollapsedLogRecord>,
 }
 
 impl Default for DebugPanelUiState {
@@ -40,7 +50,26 @@ impl Default for DebugPanelUiState {
             last_exec_ok: true,
             cvar_filter: String::new(),
             profiler_status: String::new(),
+            cached_summary_key: (u64::MAX, u64::MAX),
+            cached_level_counts: [0; 4],
+            cached_query_key: (u64::MAX, u64::MAX, 0),
+            cached_logs: Vec::new(),
         }
+    }
+}
+
+impl DebugPanelUiState {
+    fn filter_hash(&self) -> u64 {
+        let mut h = DefaultHasher::new();
+        self.show_trace.hash(&mut h);
+        self.show_debug.hash(&mut h);
+        self.show_info.hash(&mut h);
+        self.show_warn.hash(&mut h);
+        self.show_error.hash(&mut h);
+        self.collapse_duplicates.hash(&mut h);
+        self.category_filter.map(|c| c.as_str()).hash(&mut h);
+        self.search_text.trim().hash(&mut h);
+        h.finish()
     }
 }
 
@@ -85,11 +114,18 @@ pub fn draw_enhanced_console_panel(
 
     // Row 2: Unified LogHub Level Toggles, Category Filter, Search, Collapse & Export
     let hub = global_log_hub();
-    let summary = hub.summary(None, None, 5);
-    let n_err = summary.counts_by_level.get("error").copied().unwrap_or(0);
-    let n_wrn = summary.counts_by_level.get("warn").copied().unwrap_or(0);
-    let n_inf = summary.counts_by_level.get("info").copied().unwrap_or(0);
-    let n_dbg = summary.counts_by_level.get("debug").copied().unwrap_or(0);
+    let sum_key = (hub.latest_seq(), hub.total_count());
+    if state.cached_summary_key != sum_key {
+        let summary = hub.summary(None, None, 5);
+        state.cached_level_counts = [
+            summary.counts_by_level.get("error").copied().unwrap_or(0),
+            summary.counts_by_level.get("warn").copied().unwrap_or(0),
+            summary.counts_by_level.get("info").copied().unwrap_or(0),
+            summary.counts_by_level.get("debug").copied().unwrap_or(0),
+        ];
+        state.cached_summary_key = sum_key;
+    }
+    let [n_err, n_wrn, n_inf, n_dbg] = state.cached_level_counts;
 
     ui.horizontal_wrapped(|ui| {
         ui.toggle_value(
@@ -157,15 +193,17 @@ pub fn draw_enhanced_console_panel(
 
     ui.separator();
 
-    // Scrollable Log / Command History Stream
+    // Scrollable Log / Command History Stream (cached query + virtualized `show_rows`)
     let avail_h = (ui.available_height() - 46.0).max(60.0);
-    egui::ScrollArea::vertical()
-        .id_salt("enhanced_console_scroll")
-        .max_height(avail_h)
-        .stick_to_bottom(true)
-        .show(ui, |ui| {
-            if state.show_command_history {
-                for entry in host.bus.recent_log() {
+    let row_h = ui.text_style_height(&egui::TextStyle::Body).max(18.0);
+    if state.show_command_history {
+        let recent = host.bus.recent_log();
+        egui::ScrollArea::vertical()
+            .id_salt("enhanced_console_scroll")
+            .max_height(avail_h)
+            .stick_to_bottom(true)
+            .show_rows(ui, row_h, recent.len(), |ui, row_range| {
+                for entry in &recent[row_range] {
                     let (tag, color) = match entry.source {
                         CommandSource::Ui => ("[User]", Color32::from_rgb(100, 210, 255)),
                         CommandSource::Rpc | CommandSource::Cli | CommandSource::Agent => {
@@ -179,32 +217,45 @@ pub fn draw_enhanced_console_panel(
                         ui.label(format!("#{} {}", entry.id, entry.label));
                     });
                 }
-            } else {
-                let q = LogQuery {
-                    categories: state.category_filter.into_iter().collect(),
-                    search: if state.search_text.trim().is_empty() {
-                        None
-                    } else {
-                        Some(state.search_text.clone())
-                    },
-                    collapse: state.collapse_duplicates,
-                    limit: 400,
-                    max_bytes: 512 * 1024,
-                    ..Default::default()
+            });
+    } else {
+        let q_key = (hub.latest_seq(), hub.total_count(), state.filter_hash());
+        if state.cached_query_key != q_key {
+            let q = LogQuery {
+                categories: state.category_filter.into_iter().collect(),
+                search: if state.search_text.trim().is_empty() {
+                    None
+                } else {
+                    Some(state.search_text.clone())
+                },
+                collapse: state.collapse_duplicates,
+                limit: 400,
+                max_bytes: 512 * 1024,
+                ..Default::default()
+            };
+            let res = hub.query(&q);
+            state.cached_logs.clear();
+            for item in res.records {
+                let visible = match item.record.level {
+                    LogLevel::Trace => state.show_trace,
+                    LogLevel::Debug => state.show_debug,
+                    LogLevel::Info => state.show_info,
+                    LogLevel::Warn => state.show_warn,
+                    LogLevel::Error => state.show_error,
                 };
-                let res = hub.query(&q);
-                for item in &res.records {
+                if visible {
+                    state.cached_logs.push(item);
+                }
+            }
+            state.cached_query_key = q_key;
+        }
+        egui::ScrollArea::vertical()
+            .id_salt("enhanced_console_scroll")
+            .max_height(avail_h)
+            .stick_to_bottom(true)
+            .show_rows(ui, row_h, state.cached_logs.len(), |ui, row_range| {
+                for item in &state.cached_logs[row_range] {
                     let r = &item.record;
-                    let visible = match r.level {
-                        LogLevel::Trace => state.show_trace,
-                        LogLevel::Debug => state.show_debug,
-                        LogLevel::Info => state.show_info,
-                        LogLevel::Warn => state.show_warn,
-                        LogLevel::Error => state.show_error,
-                    };
-                    if !visible {
-                        continue;
-                    }
                     let color = match r.level {
                         LogLevel::Trace => Color32::from_rgb(140, 145, 160),
                         LogLevel::Debug => Color32::from_rgb(130, 195, 255),
@@ -212,7 +263,7 @@ pub fn draw_enhanced_console_panel(
                         LogLevel::Warn => Color32::from_rgb(250, 200, 75),
                         LogLevel::Error => Color32::from_rgb(255, 95, 95),
                     };
-                    ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
                         ui.small(RichText::new(format!("#{}", r.seq)).weak().monospace());
                         ui.colored_label(color, format!("[{}]", r.level.short_tag()));
                         ui.label(
@@ -244,11 +295,12 @@ pub fn draw_enhanced_console_panel(
                                     .color(Color32::from_rgb(255, 220, 110)),
                             );
                         }
-                        ui.label(&r.message);
+                        ui.add(egui::Label::new(&r.message).truncate())
+                            .on_hover_text(&r.message);
                     });
                 }
-            }
-        });
+            });
+    }
 
     ui.separator();
     // Row 3: Interactive CVar & Debug Console Command Input
@@ -453,10 +505,12 @@ pub fn draw_profiler_debug_panel(
                         ui.end_row();
                     }
                 });
-            for (k, v) in updates {
-                let _ = host.debug_cvars.set(&k, v);
+            if !updates.is_empty() {
+                for (k, v) in updates {
+                    let _ = host.debug_cvars.set(&k, v);
+                }
+                host.sync_debug_cvars();
             }
-            host.sync_debug_cvars();
         });
     });
 }

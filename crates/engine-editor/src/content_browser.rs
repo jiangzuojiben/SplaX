@@ -21,6 +21,8 @@ use engine_script::RelatedAssetLink;
 use engine_vfs::Vfs;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, TryRecvError};
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum AssetKind {
@@ -381,6 +383,9 @@ pub struct ContentBrowserState {
     pub snapshot: ContentSnapshot,
     pub last_scan: Option<Instant>,
     pub dirty_rescan: bool,
+    /// Non-blocking background disk/VFS scan receiver so recursive directory walks
+    /// never stall the Studio UI main thread.
+    pending_scan_rx: Option<Receiver<ContentSnapshot>>,
 
     // Interactive modals & drag state
     pub create_prompt: Option<(NewAssetTemplate, String)>,
@@ -413,6 +418,7 @@ impl Default for ContentBrowserState {
             snapshot: ContentSnapshot::default(),
             last_scan: None,
             dirty_rescan: true,
+            pending_scan_rx: None,
             create_prompt: None,
             rename_prompt: None,
             delete_confirm: None,
@@ -439,6 +445,7 @@ impl ContentBrowserState {
     }
 
     pub fn ensure_fresh(&mut self, vfs: &dyn Vfs) {
+        self.poll_pending_scan();
         let need_scan = self.dirty_rescan
             || self
                 .last_scan
@@ -448,7 +455,66 @@ impl ContentBrowserState {
             self.snapshot = ContentSnapshot::scan(vfs);
             self.last_scan = Some(Instant::now());
             self.dirty_rescan = false;
+            self.pending_scan_rx = None;
         }
+    }
+
+    /// Poll a completed background scan (non-blocking). Returns `true` if a scan is still running.
+    fn poll_pending_scan(&mut self) -> bool {
+        if let Some(ref rx) = self.pending_scan_rx {
+            match rx.try_recv() {
+                Ok(snap) => {
+                    self.snapshot = snap;
+                    self.last_scan = Some(Instant::now());
+                    self.pending_scan_rx = None;
+                    return false;
+                }
+                Err(TryRecvError::Empty) => return true,
+                Err(TryRecvError::Disconnected) => {
+                    self.pending_scan_rx = None;
+                    return false;
+                }
+            }
+        }
+        false
+    }
+
+    /// Non-blocking refresh: spawns `ContentSnapshot::scan` on a background thread and receives
+    /// results via `mpsc::Receiver::try_recv()` so the Studio UI thread never stalls on disk I/O.
+    /// Returns `true` while a background scan is in flight.
+    pub fn ensure_fresh_async(&mut self, vfs: &Arc<dyn Vfs>) -> bool {
+        if self.poll_pending_scan() {
+            return true;
+        }
+        let need_scan = self.dirty_rescan
+            || self
+                .last_scan
+                .map(|t| t.elapsed() >= Duration::from_millis(1500))
+                .unwrap_or(true);
+        if !need_scan {
+            return false;
+        }
+        self.dirty_rescan = false;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let (tx, rx) = mpsc::channel();
+            let vfs_bg = Arc::clone(vfs);
+            if std::thread::Builder::new()
+                .name("splax-content-scan".to_string())
+                .spawn(move || {
+                    let snap = ContentSnapshot::scan(vfs_bg.as_ref());
+                    let _ = tx.send(snap);
+                })
+                .is_ok()
+            {
+                self.pending_scan_rx = Some(rx);
+                return true;
+            }
+        }
+        // Fallback (wasm32 or thread spawn failure)
+        self.snapshot = ContentSnapshot::scan(vfs.as_ref());
+        self.last_scan = Some(Instant::now());
+        false
     }
 }
 
@@ -478,7 +544,9 @@ pub fn draw_content_browser(
     in_drawer: bool,
 ) -> ContentBrowserActions {
     let mut actions = ContentBrowserActions::default();
-    state.ensure_fresh(host.project.vfs.as_ref());
+    if state.ensure_fresh_async(&host.project.vfs) {
+        ui.ctx().request_repaint_after(Duration::from_millis(60));
+    }
     let project_root = host.project.vfs.project_root().map(Path::to_path_buf);
     let writable = project_root.is_some();
 
@@ -745,11 +813,12 @@ pub fn draw_content_browser(
         if state.snapshot.folders.contains(sel) {
             return None;
         }
+        let pdir = parent_rel(sel);
         let sz = state
             .snapshot
-            .all_files()
-            .into_iter()
-            .find(|e| e.rel_path == *sel)
+            .files_by_dir
+            .get(&pdir)
+            .and_then(|list| list.iter().find(|e| e.rel_path == *sel))
             .map(|e| e.size_bytes)
             .unwrap_or(0);
         Some((sel.clone(), sz))

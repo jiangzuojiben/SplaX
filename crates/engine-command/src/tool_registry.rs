@@ -176,6 +176,95 @@ pub fn check_command_allowed_in_lighting_scope(
     }
 }
 
+/// Validate a `RenderSettingsPatch` against `CapabilityScope::GradingAuthor` department rules:
+/// only color management (`color`), post-process (`post`), and debug view/config (`debug_view`, `debug_config`)
+/// are permitted — sun, ambient, lighting, fog, volumetrics, and stylization geometry params are blocked.
+pub fn check_render_settings_patch_allowed_in_grading_scope(
+    patch: &RenderSettingsPatch,
+    path: &str,
+) -> Result<(), AgentDiagnostic> {
+    let mut forbidden: Vec<&'static str> = Vec::new();
+    if patch.style_preset.is_some() { forbidden.push("style_preset"); }
+    if patch.pipeline_mode.is_some() { forbidden.push("pipeline_mode"); }
+    if patch.pixel_scale.is_some() { forbidden.push("pixel_scale"); }
+    if patch.sort_mode.is_some() { forbidden.push("sort_mode"); }
+    if patch.normal_filter_mode.is_some() { forbidden.push("normal_filter_mode"); }
+    if patch.splat_scale.is_some() { forbidden.push("splat_scale"); }
+    if patch.footprint_override.is_some() { forbidden.push("footprint_override"); }
+    if patch.footprint_softness.is_some() { forbidden.push("footprint_softness"); }
+    if patch.bayer_alpha_dither.is_some() { forbidden.push("bayer_alpha_dither"); }
+    if patch.use_color_ramps.is_some() { forbidden.push("use_color_ramps"); }
+    if patch.dither_mode.is_some() { forbidden.push("dither_mode"); }
+    if patch.dither_strength.is_some() { forbidden.push("dither_strength"); }
+    if patch.outline_enabled.is_some() { forbidden.push("outline_enabled"); }
+    if patch.outline_depth_thresh.is_some() { forbidden.push("outline_depth_thresh"); }
+    if patch.outline_normal_thresh.is_some() { forbidden.push("outline_normal_thresh"); }
+    if patch.outline_color_srgb.is_some() { forbidden.push("outline_color_srgb"); }
+    if patch.edge_supersample.is_some() { forbidden.push("edge_supersample"); }
+    if patch.sun_azimuth_deg.is_some() { forbidden.push("sun_azimuth_deg"); }
+    if patch.sun_elevation_deg.is_some() { forbidden.push("sun_elevation_deg"); }
+    if patch.sun_color_srgb.is_some() { forbidden.push("sun_color_srgb"); }
+    if patch.sun_intensity.is_some() { forbidden.push("sun_intensity"); }
+    if patch.relight_strength.is_some() { forbidden.push("relight_strength"); }
+    if patch.ambient_strength.is_some() { forbidden.push("ambient_strength"); }
+    if patch.background_srgb.is_some() { forbidden.push("background_srgb"); }
+    if patch.animate.is_some() { forbidden.push("animate"); }
+    if patch.anim_speed.is_some() { forbidden.push("anim_speed"); }
+    if patch.lighting.is_some() { forbidden.push("lighting"); }
+    if patch.volume.is_some() { forbidden.push("volume"); }
+    if patch.volumetric_fog.is_some() { forbidden.push("volumetric_fog"); }
+    if patch.painterly.is_some() { forbidden.push("painterly"); }
+    if patch.glyph_ascii.is_some() { forbidden.push("glyph_ascii"); }
+    if patch.sh_max_degree.is_some() { forbidden.push("sh_max_degree"); }
+    if patch.sh_strength.is_some() { forbidden.push("sh_strength"); }
+
+    if forbidden.is_empty() {
+        Ok(())
+    } else {
+        Err(AgentDiagnostic::new(
+            "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+            path,
+            format!(
+                "Cannot modify non-grading RenderSettings field(s) [{}] under GradingAuthor scope.",
+                forbidden.join(", ")
+            ),
+            vec!["color".into(), "post".into(), "debug_view".into(), "debug_config".into()],
+            "Active CapabilityScope is GradingAuthor (geometry & 3D lights locked). Only `color` (ColorManagementSettings), `post` (PostProcessSettings), `debug_view`, `debug_config`, Camera, and Checkpoints may be modified.",
+        ))
+    }
+}
+
+/// Validate a single `EngineCommand` against `CapabilityScope::GradingAuthor` (DI Colorist) rules:
+/// locks BOTH modeled geometry AND all 3D light entities; permits ONLY `color`/`post`/`debug_view`/`debug_config`
+/// in `SetRenderSettings`, Camera navigation, and Checkpoint/Rollback/Undo/Redo.
+pub fn check_command_allowed_in_grading_scope(
+    cmd: &EngineCommand,
+    path: &str,
+) -> Result<(), AgentDiagnostic> {
+    match cmd {
+        EngineCommand::SetRenderSettings { patch } => {
+            check_render_settings_patch_allowed_in_grading_scope(patch, path)
+        }
+        EngineCommand::SetCamera { .. }
+        | EngineCommand::SetCameraPreset { .. }
+        | EngineCommand::FrameCamera
+        | EngineCommand::Checkpoint { .. }
+        | EngineCommand::Rollback { .. }
+        | EngineCommand::Undo { .. }
+        | EngineCommand::Redo { .. } => Ok(()),
+        _ => Err(AgentDiagnostic::new(
+            "GRADING_SCOPE_ONLY_COLOR_AND_POST",
+            path,
+            format!(
+                "Command {:?} is blocked under GradingAuthor scope (geometry AND 3D lights are strictly locked in DI grading).",
+                cmd.access_mode()
+            ),
+            Vec::new(),
+            "Active CapabilityScope is GradingAuthor (Color/Post Only). Use SetRenderSettings with only `color` / `post`, or switch to LightingAuthor/SceneAuthor if lights or geometry must change.",
+        )),
+    }
+}
+
 /// Session-level capability fence enforced inside `CommandBus` & `EngineHost::handle_rpc`
 /// (prevents local control-plane privilege escalation / CVE-2026-82533 class bypasses).
 #[derive(Copy, Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, JsonSchema)]
@@ -183,6 +272,9 @@ pub fn check_command_allowed_in_lighting_scope(
 pub enum CapabilityScope {
     /// Strictly read-only: blocks all scene/script/asset mutations (also serves as Studio Emergency Freeze).
     ReadOnly,
+    /// Film DI Color Grading Department fence: locks BOTH geometry AND 3D lights; permits ONLY
+    /// `ColorManagementSettings` (`color`), `PostProcessSettings` (`post`), Camera, and Checkpoints!
+    GradingAuthor,
     /// Film/Game Lighting Department fence: allows Lights, Lookdev calibration probes, RenderSettings
     /// (Exposure/Grading/Fog/GI/Bloom), Camera & Checkpoints while strictly protecting modeled geometry!
     LightingAuthor,
@@ -196,8 +288,9 @@ pub enum CapabilityScope {
 }
 
 impl CapabilityScope {
-    pub const ALL: [CapabilityScope; 5] = [
+    pub const ALL: [CapabilityScope; 6] = [
         Self::ReadOnly,
+        Self::GradingAuthor,
         Self::LightingAuthor,
         Self::SceneAuthor,
         Self::ScriptAuthor,
@@ -207,6 +300,7 @@ impl CapabilityScope {
     pub fn allows(self, mode: ToolAccessMode) -> bool {
         match self {
             Self::ReadOnly => matches!(mode, ToolAccessMode::Read),
+            Self::GradingAuthor => matches!(mode, ToolAccessMode::Read | ToolAccessMode::SceneWrite),
             Self::LightingAuthor => matches!(mode, ToolAccessMode::Read | ToolAccessMode::SceneWrite),
             Self::SceneAuthor => matches!(mode, ToolAccessMode::Read | ToolAccessMode::SceneWrite),
             Self::ScriptAuthor => matches!(
@@ -225,6 +319,7 @@ impl CapabilityScope {
     pub fn label(self) -> &'static str {
         match self {
             Self::ReadOnly => "ReadOnly (Freeze)",
+            Self::GradingAuthor => "GradingAuthor (Color/Post Only)",
             Self::LightingAuthor => "LightingAuthor (Geom Locked)",
             Self::SceneAuthor => "SceneAuthor",
             Self::ScriptAuthor => "ScriptAuthor (+PTC)",
@@ -235,6 +330,7 @@ impl CapabilityScope {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ReadOnly => "read_only",
+            Self::GradingAuthor => "grading_author",
             Self::LightingAuthor => "lighting_author",
             Self::SceneAuthor => "scene_author",
             Self::ScriptAuthor => "script_author",
@@ -245,6 +341,7 @@ impl CapabilityScope {
     pub fn parse_str(s: &str) -> Option<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "read_only" | "readonly" | "read" | "freeze" => Some(Self::ReadOnly),
+            "grading_author" | "grading" | "colorist" | "di" => Some(Self::GradingAuthor),
             "lighting_author" | "lighting" | "light" => Some(Self::LightingAuthor),
             "scene_author" | "scene" | "author" => Some(Self::SceneAuthor),
             "script_author" | "script" | "ptc" => Some(Self::ScriptAuthor),
@@ -875,6 +972,89 @@ impl ToolRegistry {
             minimal_example: json!({ "preset": "lighting", "out": "lighting_aov_sheet.png" }),
         });
 
+        // ── Film DI Color Grading & Video Scopes Tools (Phase 4) ──
+        reg.register(ToolDescriptor {
+            name: "splax_color_scopes".into(),
+            domain: "color_grading".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Render a 2x2 broadcast/DI Video Scopes PNG (Luma Waveform 0-100 IRE, RGB Parade, Vectorscope with Skin-Tone I-Line & Rec.709 targets, RGB+Luma Histogram) plus exact numeric telemetry.".into(),
+            rpc_method: Some("engine.color_scopes".into()),
+            cli_hint: Some("splax color scopes --out scopes.png".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["out"],
+                "properties": {
+                    "out": { "type": "string", "description": "Output PNG path for the 2x2 Video Scopes sheet." },
+                    "width": { "type": "integer", "default": 640 },
+                    "height": { "type": "integer", "default": 360 }
+                }
+            }),
+            minimal_example: json!({ "out": "color_scopes.png", "width": 640, "height": 360 }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_color_grading_audit".into(),
+            domain: "color_grading".into(),
+            access_mode: ToolAccessMode::Read,
+            summary: "Run style-agnostic DI Color Grading QC (NaN/Inf invariant, single-channel gamut clipping, dynamic-range collapse, RGB Parade shadow/mid/highlight balance, Vectorscope saturation, optional reference still drift).".into(),
+            rpc_method: Some("engine.color_grading_audit".into()),
+            cli_hint: Some("splax color audit [--ref-still ref.png]".into()),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "ref_still_path": { "type": "string", "description": "Optional reference movie still PNG for advisory 3-band drift telemetry." },
+                    "max_channel_clip_pct": { "type": "number", "default": 18.0 },
+                    "min_dynamic_range_span": { "type": "number", "default": 0.08 },
+                    "width": { "type": "integer", "default": 480 },
+                    "height": { "type": "integer", "default": 270 }
+                }
+            }),
+            minimal_example: json!({ "max_channel_clip_pct": 18.0 }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_color_lut".into(),
+            domain: "color_grading".into(),
+            access_mode: ToolAccessMode::SceneWrite,
+            summary: "Bidirectional Iridas/DaVinci .cube 3D LUT tool: import a .cube file directly into the GPU 32^3 combine_lut baker (0ms per-pixel cost), clear active LUT, export current grade as a 33^3 .cube LUT, or inspect .cube metadata.".into(),
+            rpc_method: Some("engine.color_lut".into()),
+            cli_hint: Some("splax color lut import|clear|export|inspect".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["import", "clear", "export", "inspect"] },
+                    "path": { "type": "string", "description": "Input/output .cube file path or res:// URI." },
+                    "intensity": { "type": "number", "default": 1.0 },
+                    "domain": { "type": "string", "enum": ["srgb_display", "linear_working"], "default": "srgb_display" },
+                    "title": { "type": "string" }
+                }
+            }),
+            minimal_example: json!({ "action": "export", "path": "show_grade_33.cube", "title": "ShowMasterGrade" }),
+        });
+
+        reg.register(ToolDescriptor {
+            name: "splax_color_look_preset".into(),
+            domain: "color_grading".into(),
+            access_mode: ToolAccessMode::SceneWrite,
+            summary: "Save, list, or apply portable Show Look grading presets (.splax/memory/color_looks/<id>.look.json) across shots without touching geometry or 3D lights.".into(),
+            rpc_method: Some("engine.color_look_preset".into()),
+            cli_hint: Some("splax color look save|apply|list".into()),
+            input_schema: json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["save", "apply", "list"] },
+                    "id": { "type": "string" },
+                    "name": { "type": "string" },
+                    "description": { "type": "string" },
+                    "include_optical_finishing": { "type": "boolean", "default": true },
+                    "tags": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+            minimal_example: json!({ "action": "save", "id": "act1_master_look", "name": "Act 1 Master Look" }),
+        });
+
         reg
     }
 
@@ -1139,7 +1319,9 @@ pub fn classify_rpc_access_mode(method: &str) -> ToolAccessMode {
         | "engine.harness_focus_entity"
         | "engine.harness_workflow"
         | "engine.render_debug_sheet"
-        | "engine.lighting_audit" => ToolAccessMode::Read,
+        | "engine.lighting_audit"
+        | "engine.color_scopes"
+        | "engine.color_grading_audit" => ToolAccessMode::Read,
 
         "engine.exec"
         | "engine.batch"
@@ -1178,7 +1360,9 @@ pub fn classify_rpc_access_mode(method: &str) -> ToolAccessMode {
         | "engine.ui_set_text"
         | "engine.prefab_instantiate"
         | "engine.lighting_lookdev_rig"
-        | "engine.lighting_rig_preset" => ToolAccessMode::SceneWrite,
+        | "engine.lighting_rig_preset"
+        | "engine.color_lut"
+        | "engine.color_look_preset" => ToolAccessMode::SceneWrite,
 
         "engine.ptc_run" | "engine.script_run" | "engine.script_reload" => {
             ToolAccessMode::ScriptExec
@@ -1266,8 +1450,50 @@ pub fn rpc_params_schema_for_method(method: &str) -> Value {
             "type": "object",
             "required": ["scope"],
             "properties": {
-                "scope": { "type": "string", "enum": ["read_only", "lighting_author", "scene_author", "script_author", "full_control"] },
+                "scope": { "type": "string", "enum": ["read_only", "grading_author", "lighting_author", "scene_author", "script_author", "full_control"] },
                 "reason": { "type": "string" }
+            }
+        }),
+        "engine.color_scopes" => json!({
+            "type": "object",
+            "required": ["out"],
+            "properties": {
+                "out": { "type": "string" },
+                "width": { "type": "integer", "default": 640 },
+                "height": { "type": "integer", "default": 360 }
+            }
+        }),
+        "engine.color_grading_audit" => json!({
+            "type": "object",
+            "properties": {
+                "ref_still_path": { "type": "string" },
+                "max_channel_clip_pct": { "type": "number", "default": 18.0 },
+                "min_dynamic_range_span": { "type": "number", "default": 0.08 },
+                "width": { "type": "integer", "default": 480 },
+                "height": { "type": "integer", "default": 270 }
+            }
+        }),
+        "engine.color_lut" => json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["import", "clear", "export", "inspect"] },
+                "path": { "type": "string" },
+                "intensity": { "type": "number", "default": 1.0 },
+                "domain": { "type": "string", "enum": ["srgb_display", "linear_working"], "default": "srgb_display" },
+                "title": { "type": "string" }
+            }
+        }),
+        "engine.color_look_preset" => json!({
+            "type": "object",
+            "required": ["action"],
+            "properties": {
+                "action": { "type": "string", "enum": ["save", "apply", "list"] },
+                "id": { "type": "string" },
+                "name": { "type": "string" },
+                "description": { "type": "string" },
+                "include_optical_finishing": { "type": "boolean", "default": true },
+                "tags": { "type": "array", "items": { "type": "string" } }
             }
         }),
         "engine.render_debug_sheet" => json!({
@@ -1322,7 +1548,7 @@ pub fn rpc_params_schema_for_method(method: &str) -> Value {
             "type": "object",
             "required": ["action"],
             "properties": {
-                "action": { "type": "string", "enum": ["list_templates", "status", "init", "add_requirement", "attach_artifact", "approve_node", "advance", "rework", "override", "move_card", "export_template"] },
+                "action": { "type": "string", "enum": ["list_templates", "status", "init", "add_requirement", "attach_artifact", "approve_node", "advance", "skip_optional", "rework", "override", "move_card", "add_tool_card", "remove_tool_card", "export_template", "lock_lighting_baseline", "init_grading_baseline"] },
                 "template": { "type": "string" },
                 "goal": { "type": "string" },
                 "run_id": { "type": "string" },
@@ -1417,7 +1643,83 @@ mod tests {
 
         let found = reg.search("ptc", None, 10);
         assert!(!found["tools"].as_array().unwrap().is_empty());
-        assert_eq!(reg.names().len(), 29, "expected 29 SSOT tools including 4 lighting tools");
+        assert_eq!(reg.names().len(), 33, "expected 33 SSOT tools including 4 color grading tools");
+    }
+
+    #[test]
+    fn grading_author_scope_locks_geometry_and_lights_and_only_permits_color_and_post() {
+        use crate::bus::{CommandBus, EngineState};
+        use crate::command::{CommandSource, EngineCommand, RenderSettingsPatch};
+        use engine_core::render_settings::{ColorManagementSettings, PostProcessSettings, TonemapperKind};
+        use engine_ecs::world::EntityBlueprint;
+        use std::collections::BTreeMap;
+
+        let mut state = EngineState::new_default();
+        let mut bus = CommandBus::default();
+        let grading_policy = ExecutionPolicy {
+            scope: CapabilityScope::GradingAuthor,
+            ..ExecutionPolicy::default()
+        };
+
+        // 1. Spawning a 3D light entity MUST be rejected under GradingAuthor!
+        let mut light_comps = BTreeMap::new();
+        light_comps.insert("point_light".to_string(), json!({ "intensity": 6.0, "radius": 8.0 }));
+        let err_light = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::SpawnEntity {
+                    blueprint: EntityBlueprint {
+                        name: "LGT_BlockedInDI".into(),
+                        components: light_comps,
+                        ..Default::default()
+                    },
+                },
+                None,
+                &grading_policy,
+            )
+            .expect_err("GradingAuthor must block spawning 3D lights");
+        assert!(err_light.contains("GRADING_SCOPE_ONLY_COLOR_AND_POST"));
+
+        // 2. Patching non-grading RenderSettings fields (e.g. sun_intensity) MUST be rejected!
+        let err_sun = bus
+            .execute_with_policy(
+                &mut state,
+                CommandSource::Agent,
+                EngineCommand::SetRenderSettings {
+                    patch: RenderSettingsPatch {
+                        sun_intensity: Some(12.0),
+                        ..RenderSettingsPatch::default()
+                    },
+                },
+                None,
+                &grading_policy,
+            )
+            .expect_err("GradingAuthor must block modifying sun_intensity");
+        assert!(err_sun.contains("GRADING_SCOPE_ONLY_COLOR_AND_POST"));
+        assert!(err_sun.contains("sun_intensity"));
+
+        // 3. Patching color + post MUST succeed!
+        let mut color = ColorManagementSettings::default();
+        color.tonemapper = TonemapperKind::AcesFilmic;
+        let mut post = PostProcessSettings::default();
+        post.vignette_intensity = 0.25;
+        bus.execute_with_policy(
+            &mut state,
+            CommandSource::Agent,
+            EngineCommand::SetRenderSettings {
+                patch: RenderSettingsPatch {
+                    color: Some(color),
+                    post: Some(post),
+                    ..RenderSettingsPatch::default()
+                },
+            },
+            None,
+            &grading_policy,
+        )
+        .expect("GradingAuthor must allow color + post patch");
+        assert_eq!(state.settings.color.tonemapper, TonemapperKind::AcesFilmic);
+        assert!((state.settings.post.vignette_intensity - 0.25).abs() < 1e-5);
     }
 
     #[test]

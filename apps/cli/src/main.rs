@@ -558,6 +558,11 @@ enum Commands {
         #[command(subcommand)]
         action: agent_cmds::LightingAction,
     },
+    /// Film DI Color Grading tools (4-Panel Video Scopes, Grading QC audit, .cube 3D LUT import/export, Show Look presets)
+    Color {
+        #[command(subcommand)]
+        action: agent_cmds::ColorAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -2956,6 +2961,7 @@ fn dispatch_live(cli: &Cli, rpc: &RpcClient) -> Result<serde_json::Value, CliErr
             agent_cmds::run_harness_open(action, cli.project.as_deref())
         }
         Commands::Lighting { action } => agent_cmds::run_lighting_live(&rpc, action),
+        Commands::Color { action } => agent_cmds::run_color_live(&rpc, action),
         Commands::Contact { action } => vfx_cmds::run_contact_live(&rpc, action),
         Commands::Cam { action } => cinematics_cmds::run_cam_live(&rpc, action),
         Commands::Seq { action } => cinematics_cmds::run_seq_live(&rpc, action),
@@ -4930,6 +4936,14 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
             agent_cmds::run_harness_open(action, cli.project.as_deref())
         }
         Commands::Lighting { action } => agent_cmds::run_lighting_offline(
+            action,
+            cli.scene.as_deref(),
+            cli.preset.as_deref(),
+            cli.project.as_deref(),
+            cli.in_place,
+            cli.out.as_deref(),
+        ),
+        Commands::Color { action } => agent_cmds::run_color_offline(
             action,
             cli.scene.as_deref(),
             cli.preset.as_deref(),

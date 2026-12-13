@@ -8,7 +8,9 @@ use engine_audio::AudioEngine;
 use engine_chemistry::EnvironmentFieldComp;
 use engine_curve::SplineComp;
 use engine_debug::DebugDrawQueue;
-use engine_ecs::components::{EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform};
+use engine_ecs::components::{
+    EffectiveActive, EntityId, ForceFieldComp, ForceFieldKind, GlobalTransform,
+};
 use engine_ecs::world::GameWorld;
 use engine_gameplay::CharacterControllerComp;
 use engine_gpu::wind_field::{
@@ -26,41 +28,39 @@ use engine_wind::{
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 
-/// Find the first active `WindFieldComp` in `world`.
+/// Find the first active `WindFieldComp` in `world` via sparse `hecs` archetype query.
 pub fn find_active_wind_field(world: &GameWorld) -> Option<(EntityId, WindFieldComp)> {
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(wf) = world.ecs.get::<&WindFieldComp>(e) {
-            if wf.enabled {
-                return Some((id, wf.sanitized()));
-            }
+    let mut best: Option<(EntityId, &WindFieldComp)> = None;
+    let mut q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &WindFieldComp)>();
+    for (_, (&id, &eff, wf)) in q.iter() {
+        if eff.0 && wf.enabled && best.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
+            best = Some((id, wf));
         }
     }
-    None
+    best.map(|(id, wf)| (id, wf.sanitized()))
 }
 
 /// Resolve the focus position for the floating God-of-War 3D wind volume:
 /// prefers the first active `CharacterControllerComp` entity, falling back to camera target / origin.
 pub fn resolve_wind_focus_pos(world: &GameWorld, camera_target: Vec3) -> Vec3 {
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    let mut best: Option<(u64, Vec3)> = None;
+    for (_, (&id, &eff, &gt, _)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &CharacterControllerComp)>()
+        .iter()
+    {
+        if !eff.0 {
             continue;
         }
-        if let Some(e) = world.hecs_entity(id) {
-            if world.ecs.get::<&CharacterControllerComp>(e).is_ok() {
-                if let Ok(gt) = world.ecs.get::<&GlobalTransform>(e) {
-                    let p = gt.0.w_axis.truncate();
-                    if p.is_finite() {
-                        return p;
-                    }
-                }
-            }
+        let p = gt.0.w_axis.truncate();
+        if p.is_finite() && best.map(|(bid, _)| id.0 < bid).unwrap_or(true) {
+            best = Some((id.0, p));
         }
+    }
+    if let Some((_, p)) = best {
+        return p;
     }
     if camera_target.is_finite() {
         camera_target
@@ -115,46 +115,50 @@ pub fn collect_wind_motors_and_obstacles(
     prev_positions: &mut HashMap<EntityId, Vec3>,
     dt: f32,
 ) -> (Vec<WindMotorInstance>, Vec<WindObstacleGpu>, usize) {
-    let mut motors = Vec::new();
-    let mut obstacles = Vec::new();
+    let mut keyed_motors: Vec<(u64, u8, WindMotorInstance)> = Vec::new();
+    let mut keyed_obstacles: Vec<(u64, WindObstacleGpu)> = Vec::new();
     let mut thermal_count = 0usize;
     let inv_dt = if dt > 1e-4 { 1.0 / dt } else { 0.0 };
 
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-        let pos = global.w_axis.truncate();
+    // 1. Explicit WindMotorComp (sparse hecs query)
+    {
+        let mut q = world.ecs.query::<(
+            &EntityId,
+            &EffectiveActive,
+            &GlobalTransform,
+            &WindMotorComp,
+            Option<&SplineComp>,
+        )>();
+        let mut entries: Vec<(EntityId, Mat4, &WindMotorComp, Option<&SplineComp>)> = q
+            .iter()
+            .filter_map(|(_, (&id, &eff, &gt, wm, sp))| {
+                (eff.0 && wm.enabled).then_some((id, gt.0, wm, sp))
+            })
+            .collect();
+        entries.sort_unstable_by_key(|(id, _, _, _)| id.0);
+        for (id, global, wm, sp_opt) in entries {
+            let pos = global.w_axis.truncate();
+            let prev_p = prev_positions.insert(id, pos).unwrap_or(pos);
+            let body_vel = if wm.auto_wake_from_motion || wm.kind == WindMotorKind::Wake {
+                ((pos - prev_p) * inv_dt).clamp(Vec3::splat(-30.0), Vec3::splat(30.0))
+            } else {
+                Vec3::ZERO
+            };
 
-        // 1. Explicit WindMotorComp
-        if let Ok(wm) = world.ecs.get::<&WindMotorComp>(e) {
-            if wm.enabled {
-                let prev_p = prev_positions.insert(id, pos).unwrap_or(pos);
-                let body_vel = if wm.auto_wake_from_motion || wm.kind == WindMotorKind::Wake {
-                    ((pos - prev_p) * inv_dt).clamp(Vec3::splat(-30.0), Vec3::splat(30.0))
-                } else {
-                    Vec3::ZERO
-                };
-
-                if wm.kind == WindMotorKind::SplineFlow {
-                    if let Ok(sp) = world.ecs.get::<&SplineComp>(e) {
-                        let lut = sp.lut_readonly();
-                        let segs = 6usize;
-                        let r = wm.shape.bounding_radius().clamp(0.5, 8.0);
-                        for k in 0..segs {
-                            let t = (k as f32 + 0.5) / segs as f32;
-                            let sample = lut.sample_normalized(t).transform_world(global);
-                            let wp = sample.pos_vec();
-                            let wt = sample.tangent_vec().normalize_or_zero();
-                            motors.push(WindMotorInstance {
+            if wm.kind == WindMotorKind::SplineFlow {
+                if let Some(sp) = sp_opt {
+                    let lut = sp.lut_readonly();
+                    let segs = 6usize;
+                    let r = wm.shape.bounding_radius().clamp(0.5, 8.0);
+                    for k in 0..segs {
+                        let t = (k as f32 + 0.5) / segs as f32;
+                        let sample = lut.sample_normalized(t).transform_world(global);
+                        let wp = sample.pos_vec();
+                        let wt = sample.tangent_vec().normalize_or_zero();
+                        keyed_motors.push((
+                            id.0,
+                            0,
+                            WindMotorInstance {
                                 kind: WindMotorKind::SplineFlow,
                                 shape: WindMotorShape::Sphere { radius: r },
                                 position: wp,
@@ -167,31 +171,41 @@ pub fn collect_wind_motors_and_obstacles(
                                 turbulence_inject: wm.turbulence_inject,
                                 pulse_freq: wm.pulse_freq,
                                 pulse_amp: wm.pulse_amp,
-                            });
-                        }
-                    } else {
-                        motors.push(WindMotorInstance::from_component(&wm, global, body_vel));
+                            },
+                        ));
                     }
                 } else {
-                    if wm.kind == WindMotorKind::ThermalUpdraft {
-                        thermal_count += 1;
-                    }
-                    motors.push(WindMotorInstance::from_component(&wm, global, body_vel));
+                    keyed_motors.push((id.0, 0, WindMotorInstance::from_component(wm, global, body_vel)));
                 }
+            } else {
+                if wm.kind == WindMotorKind::ThermalUpdraft {
+                    thermal_count += 1;
+                }
+                keyed_motors.push((id.0, 0, WindMotorInstance::from_component(wm, global, body_vel)));
             }
         }
+    }
 
-        // 2. Legacy ForceFieldComp backward-compatible bridge
-        if let Ok(ff) = world.ecs.get::<&ForceFieldComp>(e) {
-            if ff.enabled && ff.strength.abs() > 1e-4 && ff.kind != ForceFieldKind::GravityZone {
-                let kind = match ff.kind {
-                    ForceFieldKind::Wind => WindMotorKind::Directional,
-                    ForceFieldKind::Vortex => WindMotorKind::Vortex,
-                    ForceFieldKind::RadialExplosion => WindMotorKind::Omni,
-                    ForceFieldKind::GravityZone => WindMotorKind::Directional,
-                };
-                let d = Vec3::from(ff.direction).normalize_or_zero();
-                motors.push(WindMotorInstance {
+    // 2. Legacy ForceFieldComp backward-compatible bridge (sparse hecs query)
+    for (_, (&id, &eff, &gt, ff)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &ForceFieldComp)>()
+        .iter()
+    {
+        if eff.0 && ff.enabled && ff.strength.abs() > 1e-4 && ff.kind != ForceFieldKind::GravityZone
+        {
+            let pos = gt.0.w_axis.truncate();
+            let kind = match ff.kind {
+                ForceFieldKind::Wind => WindMotorKind::Directional,
+                ForceFieldKind::Vortex => WindMotorKind::Vortex,
+                ForceFieldKind::RadialExplosion => WindMotorKind::Omni,
+                ForceFieldKind::GravityZone => WindMotorKind::Directional,
+            };
+            let d = Vec3::from(ff.direction).normalize_or_zero();
+            keyed_motors.push((
+                id.0,
+                1,
+                WindMotorInstance {
                     kind,
                     shape: WindMotorShape::Sphere {
                         radius: ff.radius.max(0.5),
@@ -212,125 +226,176 @@ pub fn collect_wind_motors_and_obstacles(
                     turbulence_inject: 0.5,
                     pulse_freq: 0.0,
                     pulse_amp: 0.0,
-                });
-            }
+                },
+            ));
         }
+    }
 
-        // 3. Auto-wake from CharacterControllerComp even without explicit WindMotorComp
-        if world.ecs.get::<&WindMotorComp>(e).is_err()
-            && world.ecs.get::<&CharacterControllerComp>(e).is_ok()
-        {
+    // 3. Auto-wake from CharacterControllerComp without explicit WindMotorComp (sparse hecs query)
+    {
+        let mut wakes: Vec<(EntityId, Vec3)> = world
+            .ecs
+            .query::<(
+                &EntityId,
+                &EffectiveActive,
+                &GlobalTransform,
+                &CharacterControllerComp,
+                Option<&WindMotorComp>,
+            )>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, &gt, _, wm))| {
+                (eff.0 && wm.is_none()).then_some((id, gt.0.w_axis.truncate()))
+            })
+            .collect();
+        wakes.sort_unstable_by_key(|(id, _)| id.0);
+        for (id, pos) in wakes {
             let prev_p = prev_positions.insert(id, pos).unwrap_or(pos);
             let body_vel = ((pos - prev_p) * inv_dt).clamp(Vec3::splat(-25.0), Vec3::splat(25.0));
             if body_vel.length_squared() > 0.08 {
-                motors.push(WindMotorInstance {
-                    kind: WindMotorKind::Wake,
-                    shape: WindMotorShape::Capsule {
-                        radius: 1.35,
-                        half_height: 0.9,
+                keyed_motors.push((
+                    id.0,
+                    2,
+                    WindMotorInstance {
+                        kind: WindMotorKind::Wake,
+                        shape: WindMotorShape::Capsule {
+                            radius: 1.35,
+                            half_height: 0.9,
+                        },
+                        position: pos + Vec3::new(0.0, 0.85, 0.0),
+                        direction: Vec3::Y,
+                        body_velocity: body_vel,
+                        strength: 12.0,
+                        falloff_exp: 1.3,
+                        vortex_inward_pull: 0.0,
+                        vortex_updraft: 0.0,
+                        turbulence_inject: 1.1,
+                        pulse_freq: 0.0,
+                        pulse_amp: 0.0,
                     },
-                    position: pos + Vec3::new(0.0, 0.85, 0.0),
-                    direction: Vec3::Y,
-                    body_velocity: body_vel,
-                    strength: 12.0,
-                    falloff_exp: 1.3,
-                    vortex_inward_pull: 0.0,
-                    vortex_updraft: 0.0,
-                    turbulence_inject: 1.1,
-                    pulse_freq: 0.0,
-                    pulse_amp: 0.0,
-                });
+                ));
             }
         }
+    }
 
-        // 4. BotW-style Thermal Updrafts automatically spawned from hot fire clusters in EnvironmentFieldComp
-        if cfg.chemistry_coupling {
-            if let Ok(ef) = world.ecs.get::<&EnvironmentFieldComp>(e) {
-                if ef.enabled {
-                    if let Some(ref grid) = ef.runtime_grid {
-                        // Cluster hot burning cells into up to 6 strong updraft columns
-                        let gx = grid.grid_x();
-                        let gz = grid.grid_z();
-                        let stride = (gx.max(gz) / 8).max(1);
-                        let mut emitted = 0usize;
-                        let mut iz = 0;
-                        while iz < gz && emitted < 6 {
-                            let mut ix = 0;
-                            while ix < gx && emitted < 6 {
-                                if let Some(cell) = grid.cell_at(ix, iz) {
-                                    if cell.temperature > 240.0 {
-                                        let [wx, wz] = grid.cell_to_world(ix, iz);
-                                        let intensity =
-                                            ((cell.temperature - 200.0) / 450.0).clamp(0.2, 2.0);
-                                        motors.push(WindMotorInstance {
-                                            kind: WindMotorKind::ThermalUpdraft,
-                                            shape: WindMotorShape::Cylinder {
-                                                radius: (grid.cell_size() * 3.5).clamp(1.2, 3.8),
-                                                height: 7.5,
-                                            },
-                                            position: Vec3::new(wx, 2.2, wz),
-                                            direction: Vec3::Y,
-                                            body_velocity: Vec3::ZERO,
-                                            strength: 9.5 * intensity,
-                                            falloff_exp: 1.3,
-                                            vortex_inward_pull: 0.18,
-                                            vortex_updraft: 0.0,
-                                            turbulence_inject: 1.2 * intensity,
-                                            pulse_freq: 1.4,
-                                            pulse_amp: 0.18,
-                                        });
-                                        emitted += 1;
-                                        thermal_count += 1;
-                                    }
-                                }
-                                ix += stride;
+    // 4. BotW-style Thermal Updrafts automatically spawned from hot fire clusters in EnvironmentFieldComp
+    if cfg.chemistry_coupling {
+        let mut q = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &EnvironmentFieldComp)>();
+        let mut fields: Vec<(u64, &EnvironmentFieldComp)> = q
+            .iter()
+            .filter_map(|(_, (&id, &eff, ef))| (eff.0 && ef.enabled).then_some((id.0, ef)))
+            .collect();
+        fields.sort_unstable_by_key(|&(id, _)| id);
+        for (eid, ef) in fields {
+            if let Some(ref grid) = ef.runtime_grid {
+                // Cluster hot burning cells into up to 6 strong updraft columns
+                let gx = grid.grid_x();
+                let gz = grid.grid_z();
+                let stride = (gx.max(gz) / 8).max(1);
+                let mut emitted = 0usize;
+                let mut iz = 0;
+                while iz < gz && emitted < 6 {
+                    let mut ix = 0;
+                    while ix < gx && emitted < 6 {
+                        if let Some(cell) = grid.cell_at(ix, iz) {
+                            if cell.temperature > 240.0 {
+                                let [wx, wz] = grid.cell_to_world(ix, iz);
+                                let intensity =
+                                    ((cell.temperature - 200.0) / 450.0).clamp(0.2, 2.0);
+                                keyed_motors.push((
+                                    eid,
+                                    3,
+                                    WindMotorInstance {
+                                        kind: WindMotorKind::ThermalUpdraft,
+                                        shape: WindMotorShape::Cylinder {
+                                            radius: (grid.cell_size() * 3.5).clamp(1.2, 3.8),
+                                            height: 7.5,
+                                        },
+                                        position: Vec3::new(wx, 2.2, wz),
+                                        direction: Vec3::Y,
+                                        body_velocity: Vec3::ZERO,
+                                        strength: 9.5 * intensity,
+                                        falloff_exp: 1.3,
+                                        vortex_inward_pull: 0.18,
+                                        vortex_updraft: 0.0,
+                                        turbulence_inject: 1.2 * intensity,
+                                        pulse_freq: 1.4,
+                                        pulse_amp: 0.18,
+                                    },
+                                ));
+                                emitted += 1;
+                                thermal_count += 1;
                             }
-                            iz += stride;
                         }
+                        ix += stride;
                     }
-                }
-            }
-        }
-
-        // 5. Large static/kinematic SDF obstacles for GPU wind deflection (skip wind-bending foliage)
-        if obstacles.len() < MAX_GPU_WIND_OBSTACLES
-            && world.ecs.get::<&engine_wind::WindResponderComp>(e).is_err()
-        {
-            if let Ok(sdf) = world.ecs.get::<&ProceduralSdfComp>(e) {
-                let scale = Vec3::new(
-                    global.x_axis.truncate().length(),
-                    global.y_axis.truncate().length(),
-                    global.z_axis.truncate().length(),
-                );
-                match sdf.shape {
-                    SdfShape::Sphere { radius } => {
-                        let r = radius * scale.max_element();
-                        if r >= 0.45 && r <= 12.0 {
-                            obstacles.push(WindObstacleGpu {
-                                pos_shape: [pos.x, pos.y, pos.z, 1.0],
-                                extents_pad: [r, 0.0, 0.0, 0.0],
-                                vel_pad: [0.0; 4],
-                            });
-                        }
-                    }
-                    SdfShape::Box { half_extents }
-                    | SdfShape::RoundBox { half_extents, .. } => {
-                        let he = Vec3::from(half_extents) * scale;
-                        // Skip thin floors/planes so wind still blows smoothly over ground
-                        if he.y >= 0.4 && he.max_element() <= 14.0 {
-                            obstacles.push(WindObstacleGpu {
-                                pos_shape: [pos.x, pos.y, pos.z, 2.0],
-                                extents_pad: [he.x, he.y, he.z, 0.0],
-                                vel_pad: [0.0; 4],
-                            });
-                        }
-                    }
-                    _ => {}
+                    iz += stride;
                 }
             }
         }
     }
 
+    // 5. Large static/kinematic SDF obstacles for GPU wind deflection (skip wind-bending foliage)
+    for (_, (&id, &eff, &gt, sdf, wr)) in world
+        .ecs
+        .query::<(
+            &EntityId,
+            &EffectiveActive,
+            &GlobalTransform,
+            &ProceduralSdfComp,
+            Option<&engine_wind::WindResponderComp>,
+        )>()
+        .iter()
+    {
+        if !eff.0 || wr.is_some() {
+            continue;
+        }
+        let global = gt.0;
+        let pos = global.w_axis.truncate();
+        let scale = Vec3::new(
+            global.x_axis.truncate().length(),
+            global.y_axis.truncate().length(),
+            global.z_axis.truncate().length(),
+        );
+        match sdf.shape {
+            SdfShape::Sphere { radius } => {
+                let r = radius * scale.max_element();
+                if r >= 0.45 && r <= 12.0 {
+                    keyed_obstacles.push((
+                        id.0,
+                        WindObstacleGpu {
+                            pos_shape: [pos.x, pos.y, pos.z, 1.0],
+                            extents_pad: [r, 0.0, 0.0, 0.0],
+                            vel_pad: [0.0; 4],
+                        },
+                    ));
+                }
+            }
+            SdfShape::Box { half_extents } | SdfShape::RoundBox { half_extents, .. } => {
+                let he = Vec3::from(half_extents) * scale;
+                // Skip thin floors/planes so wind still blows smoothly over ground
+                if he.y >= 0.4 && he.max_element() <= 14.0 {
+                    keyed_obstacles.push((
+                        id.0,
+                        WindObstacleGpu {
+                            pos_shape: [pos.x, pos.y, pos.z, 2.0],
+                            extents_pad: [he.x, he.y, he.z, 0.0],
+                            vel_pad: [0.0; 4],
+                        },
+                    ));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    keyed_motors.sort_by_key(|&(id, ord, _)| (id, ord));
+    keyed_obstacles.sort_unstable_by_key(|&(id, _)| id);
+    keyed_obstacles.truncate(MAX_GPU_WIND_OBSTACLES);
+
+    let motors = keyed_motors.into_iter().map(|(_, _, m)| m).collect();
+    let obstacles = keyed_obstacles.into_iter().map(|(_, o)| o).collect();
     (motors, obstacles, thermal_count)
 }
 
@@ -340,30 +405,24 @@ pub fn couple_wind_into_chemistry(world: &mut GameWorld, wind: &WindFieldState) 
     if !wind.config.enabled || !wind.config.chemistry_coupling {
         return;
     }
-    let ids: Vec<EntityId> = world.entity_ids().to_vec();
-    for id in ids {
-        if !world.is_effective_active(id) {
+    for (_, (&eff, ef)) in world
+        .ecs
+        .query_mut::<(&EffectiveActive, &mut EnvironmentFieldComp)>()
+    {
+        if !eff.0 || !ef.enabled {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(mut ef) = world.ecs.get::<&mut EnvironmentFieldComp>(e) {
-            if !ef.enabled {
-                continue;
-            }
-            let grid = ef.ensure_grid();
-            let center = Vec3::new(
-                grid.origin_x() + 0.5 * grid.grid_x() as f32 * grid.cell_size(),
-                0.5,
-                grid.origin_z() + 0.5 * grid.grid_z() as f32 * grid.cell_size(),
-            );
-            let sample = wind.sample_world(center);
-            let wx = sample.velocity[0].clamp(-12.0, 12.0);
-            let wz = sample.velocity[2].clamp(-12.0, 12.0);
-            grid.config.base_wind_xz = [wx, wz];
-            ef.config.base_wind_xz = [wx, wz];
-        }
+        let grid = ef.ensure_grid();
+        let center = Vec3::new(
+            grid.origin_x() + 0.5 * grid.grid_x() as f32 * grid.cell_size(),
+            0.5,
+            grid.origin_z() + 0.5 * grid.grid_z() as f32 * grid.cell_size(),
+        );
+        let sample = wind.sample_world(center);
+        let wx = sample.velocity[0].clamp(-12.0, 12.0);
+        let wz = sample.velocity[2].clamp(-12.0, 12.0);
+        grid.config.base_wind_xz = [wx, wz];
+        ef.config.base_wind_xz = [wx, wz];
     }
 }
 
@@ -457,16 +516,8 @@ pub fn emit_wind_debug_vectors(
 }
 
 impl EngineHost {
-    pub fn upload_wind_foliage_bindings(
-        &mut self,
-        device: &wgpu::Device,
-        bindings: &[WindFoliageBinding],
-    ) {
-        if bindings.is_empty() {
-            self.gpu_wind_foliage.clear();
-            return;
-        }
-        let gpu_bindings: Vec<WindFoliageEntityBinding> = bindings
+    fn map_wind_foliage_bindings(bindings: &[WindFoliageBinding]) -> Vec<WindFoliageEntityBinding> {
+        bindings
             .iter()
             .map(|b| WindFoliageEntityBinding {
                 entity_id: b.entity_id.0,
@@ -482,8 +533,37 @@ impl EngineHost {
                 splat_start: b.splat_offset,
                 splat_count: b.splat_count,
             })
-            .collect();
+            .collect()
+    }
+
+    pub fn upload_wind_foliage_bindings(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[WindFoliageBinding],
+    ) {
+        if bindings.is_empty() {
+            self.gpu_wind_foliage.clear();
+            return;
+        }
+        let gpu_bindings = Self::map_wind_foliage_bindings(bindings);
         self.gpu_wind_foliage.upload_bindings(device, &gpu_bindings);
+    }
+
+    /// Optimized foliage binding upload that passes authoritative `rest_splats` to
+    /// `GpuWindFoliage::upload_bindings_filtered` so rigid trunk/base splats are skipped on GPU.
+    pub fn upload_wind_foliage_bindings_filtered(
+        &mut self,
+        device: &wgpu::Device,
+        bindings: &[WindFoliageBinding],
+        rest_splats: &[engine_splat::types::SplatGpu],
+    ) {
+        if bindings.is_empty() {
+            self.gpu_wind_foliage.clear();
+            return;
+        }
+        let gpu_bindings = Self::map_wind_foliage_bindings(bindings);
+        self.gpu_wind_foliage
+            .upload_bindings_filtered(device, &gpu_bindings, rest_splats);
     }
 
     /// Inject a transient decaying wind impulse into the unified 3D Wind Field (CLI / Luau / Explosions).

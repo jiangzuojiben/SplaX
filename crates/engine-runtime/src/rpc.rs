@@ -123,6 +123,10 @@ pub fn openrpc_document() -> serde_json::Value {
         ("engine.lighting_lookdev_rig", "Spawn, remove, or inspect the temporary 18% Matte Grey Ball + Mirror Chrome Ball Lookdev Calibration Rig", "object"),
         ("engine.lighting_audit", "Run style-agnostic Film+Game Lighting QC (NaN/budget, LightComplexity, 18% Grey Ball Key-to-Fill, Hero readability, Color Script drift advisory)", "object"),
         ("engine.lighting_rig_preset", "Save, apply, or list reusable Master Light Rig presets (.splax/memory/light_rigs/<id>.lightrig.json) without touching scene geometry", "object"),
+        ("engine.color_scopes", "Render a 2x2 broadcast/DI Video Scopes PNG (Luma Waveform, RGB Parade, Vectorscope + Skin I-Line + Rec.709 targets, Histogram) plus numeric telemetry", "object"),
+        ("engine.color_grading_audit", "Run style-agnostic DI Color Grading QC (NaN/Inf, single-channel gamut clipping, dynamic range, RGB Parade cast, Vectorscope saturation, optional reference still drift)", "object"),
+        ("engine.color_lut", "Import a .cube 3D LUT directly into GPU combine_lut.wgsl (0ms per-pixel cost), clear active LUT, export current grade as 33^3 .cube, or inspect .cube metadata", "object"),
+        ("engine.color_look_preset", "Save, apply, or list reusable Show Look grading presets (.splax/memory/color_looks/<id>.look.json) without touching geometry or 3D lights", "object"),
     ];
 
     let methods: Vec<serde_json::Value> = method_specs
@@ -233,6 +237,10 @@ pub const PHASE3_RPC_METHODS: &[&str] = &[
     "engine.lighting_lookdev_rig",
     "engine.lighting_audit",
     "engine.lighting_rig_preset",
+    "engine.color_scopes",
+    "engine.color_grading_audit",
+    "engine.color_lut",
+    "engine.color_look_preset",
 ];
 
 impl EngineHost {
@@ -2644,6 +2652,298 @@ impl EngineHost {
                 }
             })(),
 
+            "engine.color_scopes" => (|| {
+                let out_str = params
+                    .get("out")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| (-32602, "Missing required 'out' PNG path".to_string()))?;
+                let width = params.get("width").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
+                let height = params.get("height").and_then(|v| v.as_u64()).unwrap_or(360) as u32;
+                let out_path = PathBuf::from(out_str);
+                let (sw, sh, telemetry) = self
+                    .capture_color_scopes(device, queue, width, height, &out_path)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "path": out_path.display().to_string(),
+                    "width": sw,
+                    "height": sh,
+                    "telemetry": telemetry,
+                }))
+            })(),
+
+            "engine.color_grading_audit" => (|| {
+                let mut cfg: engine_render::observability::ColorGradingQcConfig = if params.is_object() {
+                    serde_json::from_value(params.clone()).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let width = params.get("width").and_then(|v| v.as_u64()).unwrap_or(480) as u32;
+                let height = params.get("height").and_then(|v| v.as_u64()).unwrap_or(270) as u32;
+                if cfg.ref_still_path.is_none() {
+                    let ws = self.harness_workspace_root();
+                    if let Ok(Some(sess)) = engine_pipeline::HarnessSession::load_active(&ws) {
+                        if let Some(ref wf) = sess.workflow {
+                            cfg.ref_still_path = wf
+                                .artifacts_of_kind(engine_pipeline::ArtifactKind::ReferenceImage)
+                                .into_iter()
+                                .chain(wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ColorScript))
+                                .find_map(|(_, a)| a.path.clone());
+                        }
+                    }
+                }
+                let report = self
+                    .run_color_grading_qc(device, queue, width, height, &cfg)
+                    .map_err(|e| (-32000, e))?;
+                serde_json::to_value(report).map_err(|e| (-32000, e.to_string()))
+            })(),
+
+            "engine.color_lut" => (|| {
+                let action = params
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("inspect");
+                let ws_root = self.project.vfs.project_root().map(std::path::Path::to_path_buf);
+                match action {
+                    "import" => {
+                        let path = params
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| (-32602, "Missing required 'path' to .cube file".to_string()))?;
+                        let lut = crate::grading_harness::load_cube_lut_from_uri(
+                            ws_root.as_deref(),
+                            Some(self.project.vfs.as_ref()),
+                            path,
+                        )
+                        .map_err(|e| (-32000, e))?;
+                        let intensity = params
+                            .get("intensity")
+                            .and_then(|v| v.as_f64())
+                            .map(|v| (v as f32).clamp(0.0, 1.0))
+                            .unwrap_or(1.0);
+                        let domain = params
+                            .get("domain")
+                            .and_then(|v| v.as_str())
+                            .and_then(engine_core::render_settings::CustomLutDomain::parse_str)
+                            .unwrap_or(self.state.settings.color.custom_lut_domain);
+
+                        let mut color = self.state.settings.color.clone();
+                        color.custom_lut_uri = path.to_string();
+                        color.custom_lut_intensity = intensity;
+                        color.custom_lut_domain = domain;
+                        let policy = self.active_execution_policy(false, false);
+                        let _ = self
+                            .execute_command_with_policy(
+                                device,
+                                queue,
+                                CommandSource::Agent,
+                                EngineCommand::SetRenderSettings {
+                                    patch: engine_command::command::RenderSettingsPatch {
+                                        color: Some(color),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                                &policy,
+                            )
+                            .map_err(|e| (-32000, e))?;
+                        self.renderer.set_external_cube_lut(queue, path, Some(&lut));
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "action": "import",
+                            "path": path,
+                            "title": lut.title,
+                            "size": lut.size,
+                            "intensity": intensity,
+                            "domain": domain,
+                        }))
+                    }
+                    "clear" => {
+                        let mut color = self.state.settings.color.clone();
+                        color.custom_lut_uri.clear();
+                        let policy = self.active_execution_policy(false, false);
+                        let _ = self
+                            .execute_command_with_policy(
+                                device,
+                                queue,
+                                CommandSource::Agent,
+                                EngineCommand::SetRenderSettings {
+                                    patch: engine_command::command::RenderSettingsPatch {
+                                        color: Some(color),
+                                        ..Default::default()
+                                    },
+                                },
+                                None,
+                                &policy,
+                            )
+                            .map_err(|e| (-32000, e))?;
+                        self.renderer.set_external_cube_lut(queue, "", None);
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "action": "clear",
+                        }))
+                    }
+                    "export" => {
+                        let out_str = params
+                            .get("path")
+                            .or_else(|| params.get("out"))
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .ok_or_else(|| (-32602, "Missing required 'path' for .cube export".to_string()))?;
+                        let title = params
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("SplaX_DI_Grade_33");
+                        let saved = self
+                            .export_current_grade_cube_lut(title, std::path::Path::new(out_str))
+                            .map_err(|e| (-32000, e))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "action": "export",
+                            "path": saved.display().to_string(),
+                            "title": title,
+                            "size": engine_render::cube_lut::EXPORT_CUBE_LUT_DIM,
+                        }))
+                    }
+                    "inspect" => {
+                        let path = params
+                            .get("path")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(&self.state.settings.color.custom_lut_uri);
+                        if path.is_empty() {
+                            return Ok(serde_json::json!({
+                                "ok": true,
+                                "active": false,
+                                "custom_lut_uri": "",
+                                "intensity": self.state.settings.color.custom_lut_intensity,
+                                "domain": self.state.settings.color.custom_lut_domain,
+                            }));
+                        }
+                        let lut = crate::grading_harness::load_cube_lut_from_uri(
+                            ws_root.as_deref(),
+                            Some(self.project.vfs.as_ref()),
+                            path,
+                        )
+                        .map_err(|e| (-32000, e))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "active": path == self.state.settings.color.custom_lut_uri,
+                            "path": path,
+                            "title": lut.title,
+                            "size": lut.size,
+                            "domain_min": lut.domain_min,
+                            "domain_max": lut.domain_max,
+                            "entries": lut.data.len(),
+                            "intensity": self.state.settings.color.custom_lut_intensity,
+                            "domain": self.state.settings.color.custom_lut_domain,
+                        }))
+                    }
+                    other => Err((
+                        -32602,
+                        format!("Invalid color_lut action '{other}'. Valid: import, clear, export, inspect"),
+                    )),
+                }
+            })(),
+
+            "engine.color_look_preset" => (|| {
+                let ws = self.harness_workspace_root();
+                let action = params
+                    .get("action")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("list");
+                match action {
+                    "list" => {
+                        let looks = engine_pipeline::list_color_looks(&ws);
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "dir": engine_pipeline::color_looks_dir(&ws).display().to_string(),
+                            "looks": looks,
+                        }))
+                    }
+                    "save" => {
+                        let id = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or("show_look");
+                        let name = params
+                            .get("name")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or(id);
+                        let desc = params
+                            .get("description")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("");
+                        let include_opt = params
+                            .get("include_optical_finishing")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(true);
+                        let cube_path = params
+                            .get("exported_cube_path")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let tags: Vec<String> = params
+                            .get("tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        let look = engine_pipeline::extract_color_look_from_settings(
+                            &self.state.settings,
+                            id,
+                            name,
+                            desc,
+                            include_opt,
+                            cube_path,
+                            tags,
+                        );
+                        let path = engine_pipeline::save_color_look(&ws, &look)
+                            .map_err(|e| (-32000, e))?;
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "path": path.display().to_string(),
+                            "look": look,
+                        }))
+                    }
+                    "apply" => {
+                        let id = params
+                            .get("id")
+                            .and_then(|v| v.as_str())
+                            .ok_or_else(|| (-32602, "Missing required 'id' field".to_string()))?;
+                        let look = engine_pipeline::load_color_look(&ws, id)
+                            .map_err(|e| (-32000, e))?;
+                        let cmd = engine_pipeline::build_apply_color_look_command(&look);
+                        let policy = self.active_execution_policy(false, false);
+                        let rec = self
+                            .execute_command_with_policy(
+                                device,
+                                queue,
+                                CommandSource::Agent,
+                                cmd,
+                                None,
+                                &policy,
+                            )
+                            .map_err(|e| (-32000, e))?;
+                        let eff = self.effective_render_settings();
+                        self.sync_external_cube_lut_from_settings(queue, &eff);
+                        Ok(serde_json::json!({
+                            "ok": true,
+                            "applied_id": look.id,
+                            "applied_name": look.name,
+                            "command_id": rec.command_id,
+                        }))
+                    }
+                    other => Err((
+                        -32602,
+                        format!("Invalid color_look_preset action '{other}'. Valid: save, apply, list"),
+                    )),
+                }
+            })(),
+
             _ => return None,
         };
         Some(res)
@@ -2883,6 +3183,11 @@ impl EngineHost {
                                 }),
                             )?;
                         }
+                        "scopes_sheet" | "scopes" | "video_scopes" => {
+                            let _ = self
+                                .capture_color_scopes(device, queue, 640, 360, &out_path)
+                                .map_err(|e| (-32000, e))?;
+                        }
                         _ => {
                             let _ = self.handle_rpc_inner(
                                 device,
@@ -2993,6 +3298,9 @@ impl EngineHost {
                 let mut lighting_qc_report = None;
                 let mut lighting_qc_passed = None;
                 let mut lighting_qc_issues: Vec<String> = Vec::new();
+                let mut grading_qc_report = None;
+                let mut grading_qc_passed = None;
+                let mut grading_qc_issues: Vec<String> = Vec::new();
                 let lookdev_probes_present =
                     Some(crate::lighting_harness::count_lookdev_probes(&self.state.world));
 
@@ -3066,6 +3374,66 @@ impl EngineHost {
                         lighting_qc_report = Some(lrep);
                     }
 
+                    if current_node.exit_gate.require_grading_qc {
+                        let ref_still_path = sess.workflow.as_ref().and_then(|wf| {
+                            wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ReferenceImage)
+                                .into_iter()
+                                .chain(wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ColorScript))
+                                .find_map(|(_, a)| a.path.clone())
+                        });
+                        let gcfg = engine_render::observability::ColorGradingQcConfig {
+                            ref_still_path,
+                            ..Default::default()
+                        };
+                        let grep = self
+                            .run_color_grading_qc(device, queue, 480, 270, &gcfg)
+                            .map_err(|e| (-32000, e))?;
+                        grading_qc_passed = Some(grep.passed);
+                        grading_qc_issues = grep.hard_errors.clone();
+
+                        // Auto-capture Client Screening Package (4-Panel Video Scopes + Before/After Diff)
+                        let before_path = sess.workflow.as_ref().and_then(|wf| {
+                            wf.artifacts_of_kind(engine_pipeline::ArtifactKind::ViewportCapture)
+                                .into_iter()
+                                .find_map(|(_, a)| a.path.as_deref().map(PathBuf::from))
+                        });
+                        let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
+                        let seq = sess
+                            .workflow
+                            .as_ref()
+                            .map(|w| w.next_artifact_seq)
+                            .unwrap_or(1);
+                        if let Ok(screen) = self.capture_grading_screening_package(
+                            device,
+                            queue,
+                            &art_dir,
+                            seq,
+                            before_path.as_deref(),
+                        ) {
+                            if let Some(ref mut wf) = sess.workflow {
+                                let _ = wf.attach_artifact(
+                                    Some(&current_node.id),
+                                    engine_pipeline::ArtifactKind::ScopesSheet,
+                                    "Screening 4-Panel Video Scopes",
+                                    Some(screen.scopes_sheet_path.display().to_string()),
+                                    None,
+                                    "grading_qc",
+                                );
+                                if let Some(diff_p) = screen.before_after_diff_path {
+                                    let _ = wf.attach_artifact(
+                                        Some(&current_node.id),
+                                        engine_pipeline::ArtifactKind::BeforeAfterDiff,
+                                        "Before (Ungraded) | After (Graded) | Diff",
+                                        Some(diff_p.display().to_string()),
+                                        None,
+                                        "grading_qc",
+                                    );
+                                }
+                            }
+                        }
+                        grading_qc_report = Some(grep);
+                    }
+
                     let needs_scene_verifier = !current_node.exit_gate.verify_checks.is_empty()
                         || current_node.exit_gate.min_verify_score.is_some()
                         || current_node.exit_gate.require_zero_errors;
@@ -3133,6 +3501,8 @@ impl EngineHost {
                         lighting_qc_passed,
                         lighting_qc_issues: &lighting_qc_issues,
                         lookdev_probes_present,
+                        grading_qc_passed,
+                        grading_qc_issues: &grading_qc_issues,
                         actor,
                         note,
                     })
@@ -3145,7 +3515,185 @@ impl EngineHost {
                     "transition": outcome,
                     "verification_report": verify_report,
                     "lighting_qc_report": lighting_qc_report,
+                    "grading_qc_report": grading_qc_report,
                     "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "skip_optional" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let actor = params
+                    .get("actor")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("colorist");
+                let note = params
+                    .get("note")
+                    .or_else(|| params.get("reason"))
+                    .and_then(|v| v.as_str());
+                let outcome = sess
+                    .workflow
+                    .as_mut()
+                    .ok_or_else(|| (-32000, "Active session has no WorkflowRun attached".to_string()))?
+                    .skip_optional_node(actor, note)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "transition": outcome,
+                    "effective_scope": sess.effective_scope(self.active_scope),
+                    "session": sess,
+                }))
+            }
+
+            "add_tool_card" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let tool_id = params
+                    .get("tool_id")
+                    .or_else(|| params.get("kind"))
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'tool_id'".to_string()))?;
+                let title = params
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(tool_id);
+                let subtitle = params
+                    .get("subtitle")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("Modular Canvas Tool Card");
+                let pos = params
+                    .get("pos")
+                    .and_then(|v| v.as_array())
+                    .filter(|a| a.len() >= 2)
+                    .map(|a| [
+                        a[0].as_f64().unwrap_or(420.0) as f32,
+                        a[1].as_f64().unwrap_or(440.0) as f32,
+                    ])
+                    .unwrap_or([420.0, 440.0]);
+                let node_id = sess
+                    .workflow
+                    .as_mut()
+                    .ok_or_else(|| (-32000, "Active session has no WorkflowRun attached".to_string()))?
+                    .add_tool_card(tool_id, title, subtitle, pos)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "node_id": node_id,
+                    "session": sess,
+                }))
+            }
+
+            "remove_tool_card" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let node_id = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| (-32602, "Missing required 'node' ID".to_string()))?;
+                sess.workflow
+                    .as_mut()
+                    .ok_or_else(|| (-32000, "Active session has no WorkflowRun attached".to_string()))?
+                    .remove_tool_card(node_id)
+                    .map_err(|e| (-32602, e))?;
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "removed_node": node_id,
+                    "session": sess,
+                }))
+            }
+
+            "init_grading_baseline" => {
+                let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                    .map_err(|e| (-32000, e))?
+                    .ok_or_else(|| (-32000, "No active Harness workflow session".to_string()))?;
+                let neutral_color = Self::neutral_di_baseline_color();
+                let mut post = self.state.settings.post.clone();
+                post.exposure_mode = engine_core::render_settings::ExposureMode::Manual;
+                let policy = self.active_execution_policy(false, false);
+                let _ = self
+                    .execute_command_with_policy(
+                        device,
+                        queue,
+                        CommandSource::Agent,
+                        EngineCommand::SetRenderSettings {
+                            patch: engine_command::command::RenderSettingsPatch {
+                                color: Some(neutral_color),
+                                post: Some(post),
+                                ..Default::default()
+                            },
+                        },
+                        None,
+                        &policy,
+                    )
+                    .map_err(|e| (-32000, e))?;
+                self.renderer.set_external_cube_lut(queue, "", None);
+
+                let art_dir = engine_pipeline::run_artifacts_dir(&ws, &sess.spec.run_id);
+                let _ = std::fs::create_dir_all(&art_dir);
+                let seq = sess
+                    .workflow
+                    .as_ref()
+                    .map(|w| w.next_artifact_seq)
+                    .unwrap_or(1);
+                let before_path = art_dir.join(format!("ungraded_before_{seq:04}.png"));
+                let _ = self.handle_rpc_inner(
+                    device,
+                    queue,
+                    "engine.render_shot",
+                    serde_json::json!({ "out": before_path.display().to_string(), "scale": 1 }),
+                )?;
+                let scopes_path = art_dir.join(format!("baseline_scopes_{seq:04}.png"));
+                let (_, _, telemetry) = self
+                    .capture_color_scopes(device, queue, 640, 360, &scopes_path)
+                    .map_err(|e| (-32000, e))?;
+
+                let target_node = params
+                    .get("node")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("color_pipeline_base");
+                if let Some(ref mut wf) = sess.workflow {
+                    let node_arg = if wf.template.node(target_node).is_some() {
+                        Some(target_node)
+                    } else {
+                        None
+                    };
+                    let _ = wf.attach_artifact(
+                        node_arg,
+                        engine_pipeline::ArtifactKind::ViewportCapture,
+                        "Before (Ungraded ACEScg Neutral)",
+                        Some(before_path.display().to_string()),
+                        None,
+                        "harness",
+                    );
+                    let _ = wf.attach_artifact(
+                        node_arg,
+                        engine_pipeline::ArtifactKind::ScopesSheet,
+                        "Baseline 4-Panel Video Scopes",
+                        Some(scopes_path.display().to_string()),
+                        None,
+                        "harness",
+                    );
+                }
+                sess.save_to_workspace(&ws, true)
+                    .map_err(|e| (-32000, e))?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "before_path": before_path.display().to_string(),
+                    "scopes_path": scopes_path.display().to_string(),
+                    "telemetry": telemetry,
+                    "working_space": "aces_cg",
+                    "tonemapper": "aces_filmic",
+                    "exposure_mode": "manual",
                     "session": sess,
                 }))
             }
@@ -3617,6 +4165,98 @@ return M"#,
             )
             .expect("remove lookdev rig");
         assert!(rig_rm["removed_count"].as_u64().unwrap() >= 2);
+
+        // 9. Film DI Color Grading RPCs: GradingAuthor blocks 3D lights + geometry, permits color/post,
+        //    renders 4-Panel Scopes, runs Grading Audit, and round-trips .cube export -> GPU import!
+        host.active_scope = engine_command::CapabilityScope::GradingAuthor;
+        let ptc_light_blocked = host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.ptc_run",
+            serde_json::json!({
+                "script": "return ptc.spawn({ name = 'LGT_BlockedInDI', components = { point_light = { intensity = 4.0, radius = 8.0 } } })"
+            }),
+        );
+        assert!(ptc_light_blocked.is_err());
+        assert!(
+            ptc_light_blocked
+                .unwrap_err()
+                .1
+                .contains("GRADING_SCOPE_ONLY_COLOR_AND_POST")
+        );
+
+        let ptc_grade_ok = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.ptc_run",
+                serde_json::json!({
+                    "script": "ptc.set_render_settings({ color = { working_space = 'aces_cg', tonemapper = 'aces_filmic', white_temp_k = 5800.0 } })\nreturn { ok = true }"
+                }),
+            )
+            .expect("PTC color patch allowed under GradingAuthor");
+        assert_eq!(ptc_grade_ok["return_value"]["ok"], true);
+        assert_eq!(
+            host.state.settings.color.working_space,
+            engine_core::render_settings::WorkingColorSpace::AcesCg
+        );
+
+        let tmp_di = std::env::temp_dir().join("splax_rpc_color_grading_test");
+        let _ = std::fs::create_dir_all(&tmp_di);
+        let scopes_png = tmp_di.join("rpc_scopes.png");
+        let scopes_res = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.color_scopes",
+                serde_json::json!({ "out": scopes_png.display().to_string(), "width": 240, "height": 135 }),
+            )
+            .expect("engine.color_scopes");
+        assert_eq!(scopes_res["ok"], true);
+        assert!(scopes_png.exists());
+
+        let lut_path = tmp_di.join("exported_33.cube");
+        let lut_exp = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.color_lut",
+                serde_json::json!({ "action": "export", "path": lut_path.display().to_string(), "title": "RpcTestGrade" }),
+            )
+            .expect("engine.color_lut export");
+        assert_eq!(lut_exp["size"], 33);
+        assert!(lut_path.exists());
+
+        let lut_imp = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.color_lut",
+                serde_json::json!({ "action": "import", "path": lut_path.display().to_string(), "intensity": 0.75, "domain": "srgb_display" }),
+            )
+            .expect("engine.color_lut import");
+        assert_eq!(lut_imp["size"], 33);
+        assert!(host.renderer.has_external_cube_lut());
+
+        let grade_audit = host
+            .handle_rpc(
+                &gpu.device,
+                &gpu.queue,
+                "engine.color_grading_audit",
+                serde_json::json!({ "width": 240, "height": 135 }),
+            )
+            .expect("engine.color_grading_audit");
+        assert!(grade_audit["scopes"]["dynamic_range_span"].is_number());
+
+        let _ = host.handle_rpc(
+            &gpu.device,
+            &gpu.queue,
+            "engine.color_lut",
+            serde_json::json!({ "action": "clear" }),
+        );
+        assert!(!host.renderer.has_external_cube_lut());
+        let _ = std::fs::remove_dir_all(&tmp_di);
+
         host.active_scope = engine_command::CapabilityScope::FullControl;
     }
 }

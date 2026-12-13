@@ -5,24 +5,35 @@
 use crate::host::EngineHost;
 use engine_anim::AnimPlayerComp;
 use engine_cinematics::{
-    CameraBodyMode, CameraBrainComp, CameraWorldInput, ResolvedCameraPose, SequenceAsset,
-    SequenceEvalOutput, SequenceImpulse, SequencerComp, TrackBinding, VirtualCameraComp,
-    VirtualCameraSnapshot, evaluate_sequence_scrub, step_sequencer,
+    CameraAimMode, CameraBodyMode, CameraBrainComp, CameraWorldInput, ResolvedCameraPose,
+    SequenceAsset, SequenceEvalOutput, SequenceImpulse, SequencerComp, TrackBinding,
+    VirtualCameraComp, VirtualCameraSnapshot, evaluate_sequence_scrub, step_sequencer,
 };
 use engine_curve::{ArcLengthLut, Easing, SplineComp};
 use engine_ecs::components::{
-    CameraComp, DirectionalLightComp, EntityId, GlobalTransform, Name, PointLightComp,
-    RectLightComp, SpotLightComp, Tags, Transform,
+    CameraComp, DirectionalLightComp, EffectiveActive, EntityId, GlobalTransform, Name,
+    PointLightComp, RectLightComp, SpotLightComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
 use engine_scene::spatial::WorldSpatialCache;
 use crate::script_shim::{ScriptCameraAction, ScriptSequenceAction};
 use engine_splat::PixelMaterialComp;
-use engine_terrain::TerrainComp;
 use glam::{Mat4, Vec3};
 use serde::{Deserialize, Serialize};
+use std::cell::OnceCell;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+struct CachedSequenceEntry {
+    mtime: Option<SystemTime>,
+    file_len: Option<u64>,
+    asset: Arc<SequenceAsset>,
+}
+
+static SEQUENCE_ASSET_CACHE: OnceLock<Mutex<HashMap<String, CachedSequenceEntry>>> =
+    OnceLock::new();
 
 /// Recorded impulse event emitted by a Level Sequencer (used for `sequence_manifest.json` & tests).
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -109,28 +120,24 @@ pub fn resolve_track_binding(
             world.hecs_entity(eid).map(|_| eid)
         }
         TrackBinding::EntityName(target_name) => {
-            for &id in world.entity_ids() {
-                if let Some(e) = world.hecs_entity(id) {
-                    if let Ok(nm) = world.ecs.get::<&Name>(e) {
-                        if nm.0.eq_ignore_ascii_case(target_name) {
-                            return Some(id);
-                        }
-                    }
+            let mut best: Option<EntityId> = None;
+            for (_, (&id, nm)) in world.ecs.query::<(&EntityId, &Name)>().iter() {
+                if nm.0.eq_ignore_ascii_case(target_name)
+                    && best.map(|b| id.0 < b.0).unwrap_or(true)
+                {
+                    best = Some(id);
                 }
             }
-            None
+            best
         }
         TrackBinding::Tag(tag) => {
-            for &id in world.entity_ids() {
-                if let Some(e) = world.hecs_entity(id) {
-                    if let Ok(tags) = world.ecs.get::<&Tags>(e) {
-                        if tags.has(tag) {
-                            return Some(id);
-                        }
-                    }
+            let mut best: Option<EntityId> = None;
+            for (_, (&id, tags)) in world.ecs.query::<(&EntityId, &Tags)>().iter() {
+                if tags.has(tag) && best.map(|b| id.0 < b.0).unwrap_or(true) {
+                    best = Some(id);
                 }
             }
-            None
+            best
         }
     }
 }
@@ -147,38 +154,104 @@ fn parse_easing_name(name: &str) -> Easing {
 }
 
 impl EngineHost {
-    /// Load a `.seq.ron` asset from the sandboxed project VFS (`res://...`) or filesystem path.
-    pub fn load_sequence_from_vfs(&self, uri: &str) -> Option<SequenceAsset> {
+    /// Load a `.seq.ron` asset from the sandboxed project VFS (`res://...`) or filesystem path,
+    /// returning a cached `Arc<SequenceAsset>` keyed by `(vfs_root, uri, mtime, file_len)` so
+    /// 60 Hz Sequencer ticks perform zero disk reads and zero RON parses!
+    pub fn load_sequence_arc_from_vfs(&self, uri: &str) -> Option<Arc<SequenceAsset>> {
         let trimmed = uri.trim();
         if trimmed.is_empty() || trimmed.starts_with("inline://") {
             return None;
         }
-        if let Ok(src) = self.project.vfs.read_res_string(trimmed) {
-            if let Ok(mut asset) = SequenceAsset::from_ron(&src) {
-                asset.sanitize();
-                return Some(asset);
-            }
-        }
-        let p = Path::new(trimmed);
-        if p.exists() {
-            if let Ok(src) = std::fs::read_to_string(p) {
-                if let Ok(mut asset) = SequenceAsset::from_ron(&src) {
-                    asset.sanitize();
-                    return Some(asset);
+        let vfs_key = self
+            .project
+            .vfs
+            .project_root()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| {
+                self.project
+                    .pak_path
+                    .as_ref()
+                    .map(|p| format!("pak:{}", p.display()))
+            })
+            .unwrap_or_else(|| format!("vfs:{:p}", Arc::as_ptr(&self.project.vfs) as *const ()));
+        let cache_key = format!("{vfs_key}|{trimmed}");
+
+        let meta_path = self
+            .project
+            .vfs
+            .resolve_native_path(trimmed)
+            .or_else(|| {
+                let p = Path::new(trimmed);
+                p.exists().then(|| p.to_path_buf())
+            });
+        let (cur_mtime, cur_len) = meta_path
+            .as_deref()
+            .and_then(|p| std::fs::metadata(p).ok())
+            .map(|m| (m.modified().ok(), Some(m.len())))
+            .unwrap_or((None, None));
+
+        let cache = SEQUENCE_ASSET_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(guard) = cache.lock() {
+            if let Some(entry) = guard.get(&cache_key) {
+                if entry.mtime == cur_mtime && entry.file_len == cur_len {
+                    return Some(Arc::clone(&entry.asset));
                 }
             }
         }
-        None
+
+        let mut loaded: Option<SequenceAsset> = None;
+        if let Ok(src) = self.project.vfs.read_res_string(trimmed) {
+            if let Ok(mut asset) = SequenceAsset::from_ron(&src) {
+                asset.sanitize();
+                loaded = Some(asset);
+            }
+        }
+        if loaded.is_none() {
+            let p = Path::new(trimmed);
+            if p.exists() {
+                if let Ok(src) = std::fs::read_to_string(p) {
+                    if let Ok(mut asset) = SequenceAsset::from_ron(&src) {
+                        asset.sanitize();
+                        loaded = Some(asset);
+                    }
+                }
+            }
+        }
+
+        let arc = Arc::new(loaded?);
+        if let Ok(mut guard) = cache.lock() {
+            if guard.len() >= 256 {
+                guard.clear();
+            }
+            guard.insert(
+                cache_key,
+                CachedSequenceEntry {
+                    mtime: cur_mtime,
+                    file_len: cur_len,
+                    asset: Arc::clone(&arc),
+                },
+            );
+        }
+        Some(arc)
+    }
+
+    /// Load a `.seq.ron` asset from the sandboxed project VFS (`res://...`) or filesystem path.
+    pub fn load_sequence_from_vfs(&self, uri: &str) -> Option<SequenceAsset> {
+        self.load_sequence_arc_from_vfs(uri).map(|a| (*a).clone())
+    }
+
+    fn resolve_sequencer_asset_arc(&self, comp: &SequencerComp) -> Option<Arc<SequenceAsset>> {
+        if !comp.sequence_uri.trim().is_empty() {
+            if let Some(a) = self.load_sequence_arc_from_vfs(&comp.sequence_uri) {
+                return Some(a);
+            }
+        }
+        comp.inline_asset.as_ref().map(|a| Arc::new(a.clone()))
     }
 
     /// Resolve a `SequencerComp`'s `SequenceAsset` (preferring VFS URI if present, else inline asset).
     pub fn resolve_sequencer_asset(&self, comp: &SequencerComp) -> Option<SequenceAsset> {
-        if !comp.sequence_uri.trim().is_empty() {
-            if let Some(a) = self.load_sequence_from_vfs(&comp.sequence_uri) {
-                return Some(a);
-            }
-        }
-        comp.inline_asset.clone()
+        self.resolve_sequencer_asset_arc(comp).map(|a| (*a).clone())
     }
 
     /// List all `VirtualCameraComp` entities (plus legacy `CameraComp` mapped as priority-0 fallback).
@@ -186,41 +259,54 @@ impl EngineHost {
         let world = self.active_world();
         let active_id = self.camera_brain.active_vcam;
         let mut out = Vec::new();
-        for &id in world.entity_ids() {
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            let name = world
-                .ecs
-                .get::<&Name>(e)
-                .ok()
+        for (_, (&id, &eff, nm, vc)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, Option<&Name>, &VirtualCameraComp)>()
+            .iter()
+        {
+            let name = nm
                 .map(|n| n.0.clone())
                 .unwrap_or_else(|| format!("Entity_{}", id.0));
-            if let Ok(vc) = world.ecs.get::<&VirtualCameraComp>(e) {
-                out.push(VirtualCameraSnapshot {
-                    entity_id: id.0,
-                    name,
-                    priority: vc.priority,
-                    enabled: vc.enabled && world.is_effective_active(id),
-                    is_active: active_id == Some(id.0),
-                    player_index: vc.player_index,
-                    projection: vc.lens.projection,
-                    fov_y_deg: vc.lens.fov_y_deg,
-                    roll_deg: vc.lens.roll_deg,
-                });
-            } else if let Ok(cc) = world.ecs.get::<&CameraComp>(e) {
-                out.push(VirtualCameraSnapshot {
-                    entity_id: id.0,
-                    name,
-                    priority: 0,
-                    enabled: world.is_effective_active(id),
-                    is_active: active_id == Some(id.0),
-                    player_index: 0,
-                    projection: cc.projection,
-                    fov_y_deg: cc.fov_y_deg,
-                    roll_deg: 0.0,
-                });
+            out.push(VirtualCameraSnapshot {
+                entity_id: id.0,
+                name,
+                priority: vc.priority,
+                enabled: vc.enabled && eff.0,
+                is_active: active_id == Some(id.0),
+                player_index: vc.player_index,
+                projection: vc.lens.projection,
+                fov_y_deg: vc.lens.fov_y_deg,
+                roll_deg: vc.lens.roll_deg,
+            });
+        }
+        for (_, (&id, &eff, nm, cc, vc_opt)) in world
+            .ecs
+            .query::<(
+                &EntityId,
+                &EffectiveActive,
+                Option<&Name>,
+                &CameraComp,
+                Option<&VirtualCameraComp>,
+            )>()
+            .iter()
+        {
+            if vc_opt.is_some() {
+                continue;
             }
+            let name = nm
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("Entity_{}", id.0));
+            out.push(VirtualCameraSnapshot {
+                entity_id: id.0,
+                name,
+                priority: 0,
+                enabled: eff.0,
+                is_active: active_id == Some(id.0),
+                player_index: 0,
+                projection: cc.projection,
+                fov_y_deg: cc.fov_y_deg,
+                roll_deg: 0.0,
+            });
         }
         out.sort_by(|a, b| b.priority.cmp(&a.priority).then_with(|| a.entity_id.cmp(&b.entity_id)));
         out
@@ -233,18 +319,17 @@ impl EngineHost {
         self.edit_seq_preview_camera = None;
         self.edit_seq_preview_settings = None;
         if let Some(ref mut pw) = self.play_world {
-            for &id in pw.entity_ids() {
-                if !pw.is_effective_active(id) {
+            for (_, (&eff, seq)) in pw
+                .ecs
+                .query_mut::<(&EffectiveActive, &mut SequencerComp)>()
+            {
+                if !eff.0 {
                     continue;
                 }
-                if let Some(e) = pw.hecs_entity(id) {
-                    if let Ok(mut seq) = pw.ecs.get::<&mut SequencerComp>(e) {
-                        seq.reset_runtime();
-                        if seq.auto_play {
-                            seq.runtime.playing = true;
-                            seq.runtime.direction = 1.0;
-                        }
-                    }
+                seq.reset_runtime();
+                if seq.auto_play {
+                    seq.runtime.playing = true;
+                    seq.runtime.direction = 1.0;
                 }
             }
         }
@@ -356,29 +441,24 @@ impl EngineHost {
         let mut any_transform_changed = false;
         let mut all_outputs: Vec<(EntityId, SequenceEvalOutput)> = Vec::new();
 
-        // 1. Step all active SequencerComp entities
-        let seq_ids: Vec<EntityId> = pw
-            .entity_ids()
+        // 1. Step all active SequencerComp entities via sparse hecs query (checking playing BEFORE loading .seq.ron!)
+        let mut seq_ids: Vec<(EntityId, engine_ecs::hecs::Entity)> = pw
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &SequencerComp)>()
             .iter()
-            .copied()
-            .filter(|&id| {
-                pw.is_effective_active(id)
-                    && pw
-                        .hecs_entity(id)
-                        .map(|e| pw.ecs.get::<&SequencerComp>(e).is_ok())
-                        .unwrap_or(false)
+            .filter_map(|(e, (&id, &eff, seq))| {
+                (eff.0 && (seq.runtime.playing || seq.runtime.time > 0.0 || seq.auto_play))
+                    .then_some((id, e))
             })
             .collect();
+        seq_ids.sort_unstable_by_key(|(id, _)| id.0);
 
-        for sid in seq_ids {
-            let Some(se) = pw.hecs_entity(sid) else {
-                continue;
-            };
+        for (sid, se) in seq_ids {
             let asset_opt = pw
                 .ecs
                 .get::<&SequencerComp>(se)
                 .ok()
-                .and_then(|s| self.resolve_sequencer_asset(&s));
+                .and_then(|s| self.resolve_sequencer_asset_arc(&s));
             let Some(asset) = asset_opt else {
                 continue;
             };
@@ -750,72 +830,68 @@ impl EngineHost {
         }
     }
 
-    /// Evaluate the Cinemachine `CameraBrainRuntime` against `world` (collecting transforms, splines,
-    /// `VirtualCameraComp`s, legacy priority-0 `CameraComp` fallback, and `WorldSpatialCache` SpringArm probe).
+    /// Evaluate the Cinemachine `CameraBrainRuntime` against `world` (collecting ONLY referenced
+    /// transforms & splines, active `VirtualCameraComp`s, legacy priority-0 `CameraComp` fallback,
+    /// and lazily-built `WorldSpatialCache` SpringArm probe).
     pub fn step_camera_brain_for_world(
         &mut self,
         world: &GameWorld,
         dt: f32,
     ) -> Option<ResolvedCameraPose> {
-        let mut entity_transforms: HashMap<u64, Mat4> = HashMap::new();
-        let mut splines: HashMap<u64, (Mat4, ArcLengthLut)> = HashMap::new();
-        let mut virtual_cameras: Vec<(u64, String, VirtualCameraComp)> = Vec::new();
-        let mut brain_cfg = CameraBrainComp::default();
-        let mut has_vcam = false;
-
-        for &id in world.entity_ids() {
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            let g = world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|gt| gt.0)
-                .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
-                .unwrap_or(Mat4::IDENTITY);
-            entity_transforms.insert(id.0, g);
-
-            if !world.is_effective_active(id) {
-                continue;
-            }
-            if let Ok(bc) = world.ecs.get::<&CameraBrainComp>(e) {
-                brain_cfg = (*bc).clone();
-            }
-            if let Ok(sp) = world.ecs.get::<&SplineComp>(e) {
-                splines.insert(id.0, (g, (*sp.lut_readonly()).clone()));
-            }
-            if let Ok(vc) = world.ecs.get::<&VirtualCameraComp>(e) {
-                has_vcam = true;
-                let nm = world
-                    .ecs
-                    .get::<&Name>(e)
-                    .ok()
-                    .map(|n| n.0.clone())
-                    .unwrap_or_else(|| format!("VCam_{}", id.0));
-                virtual_cameras.push((id.0, nm, (*vc).clone()));
-            }
-        }
-
-        if !has_vcam {
+        // O(1) immediate early-exit when no VirtualCameraComp exists in the scene!
+        if world.ecs.query::<&VirtualCameraComp>().iter().next().is_none() {
             return None;
         }
 
+        let mut virtual_cameras: Vec<(u64, String, VirtualCameraComp)> = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, Option<&Name>, &VirtualCameraComp)>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, nm, vc))| {
+                if !eff.0 {
+                    return None;
+                }
+                let name = nm
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|| format!("VCam_{}", id.0));
+                Some((id.0, name, vc.clone()))
+            })
+            .collect();
+        if virtual_cameras.is_empty() {
+            return None;
+        }
+        virtual_cameras.sort_unstable_by_key(|(id, _, _)| *id);
+
+        // Collect active CameraBrainComp (last by EntityId wins, matching entity_ids() order)
+        let mut brain_cfg = CameraBrainComp::default();
+        let mut best_brain_id: Option<u64> = None;
+        for (_, (&id, &eff, bc)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &CameraBrainComp)>()
+            .iter()
+        {
+            if eff.0 && best_brain_id.map(|b| id.0 >= b).unwrap_or(true) {
+                best_brain_id = Some(id.0);
+                brain_cfg = bc.clone();
+            }
+        }
+
         // Legacy `CameraComp` mapped as priority-0 fallback when VirtualCameras exist
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
-                continue;
-            }
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            if world.ecs.get::<&VirtualCameraComp>(e).is_ok() {
-                continue;
-            }
-            if let Ok(cc) = world.ecs.get::<&CameraComp>(e) {
-                let nm = world
-                    .ecs
-                    .get::<&Name>(e)
-                    .ok()
+        let mut legacy_cams: Vec<(u64, String, VirtualCameraComp)> = world
+            .ecs
+            .query::<(
+                &EntityId,
+                &EffectiveActive,
+                Option<&Name>,
+                &CameraComp,
+                Option<&VirtualCameraComp>,
+            )>()
+            .iter()
+            .filter_map(|(_, (&id, &eff, nm, cc, vc_opt))| {
+                if !eff.0 || vc_opt.is_some() {
+                    return None;
+                }
+                let name = nm
                     .map(|n| n.0.clone())
                     .unwrap_or_else(|| format!("LegacyCam_{}", id.0));
                 let mut vc = VirtualCameraComp::default();
@@ -826,33 +902,103 @@ impl EngineHost {
                 vc.lens.near = cc.near;
                 vc.lens.far = cc.far;
                 vc.lens.pixel_snap = false;
-                virtual_cameras.push((id.0, nm, vc));
+                Some((id.0, name, vc))
+            })
+            .collect();
+        legacy_cams.sort_unstable_by_key(|(id, _, _)| *id);
+        virtual_cameras.extend(legacy_cams);
+
+        // Populate ONLY transforms & splines actually referenced by active virtual cameras!
+        let mut entity_transforms: HashMap<u64, Mat4> =
+            HashMap::with_capacity(virtual_cameras.len() * 3);
+        let mut splines: HashMap<u64, (Mat4, ArcLengthLut)> = HashMap::new();
+
+        let lookup_transform = |eid: u64| -> Option<Mat4> {
+            let e = world.hecs_entity(EntityId(eid))?;
+            Some(
+                world
+                    .ecs
+                    .get::<&GlobalTransform>(e)
+                    .map(|gt| gt.0)
+                    .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
+                    .unwrap_or(Mat4::IDENTITY),
+            )
+        };
+
+        for (cid, _, vc) in &virtual_cameras {
+            if !entity_transforms.contains_key(cid) {
+                if let Some(m) = lookup_transform(*cid) {
+                    entity_transforms.insert(*cid, m);
+                }
+            }
+            match vc.body {
+                CameraBodyMode::Fixed => {}
+                CameraBodyMode::FollowTarget { target_entity, .. } => {
+                    if !entity_transforms.contains_key(&target_entity) {
+                        if let Some(m) = lookup_transform(target_entity) {
+                            entity_transforms.insert(target_entity, m);
+                        }
+                    }
+                }
+                CameraBodyMode::DollyOnSpline {
+                    spline_entity,
+                    auto_dolly_target,
+                    ..
+                } => {
+                    if !entity_transforms.contains_key(&spline_entity) {
+                        if let Some(m) = lookup_transform(spline_entity) {
+                            entity_transforms.insert(spline_entity, m);
+                        }
+                    }
+                    if !splines.contains_key(&spline_entity)
+                        && world.is_effective_active(EntityId(spline_entity))
+                    {
+                        if let Some(se) = world.hecs_entity(EntityId(spline_entity)) {
+                            if let Ok(sp) = world.ecs.get::<&SplineComp>(se) {
+                                let sg = entity_transforms
+                                    .get(&spline_entity)
+                                    .copied()
+                                    .unwrap_or(Mat4::IDENTITY);
+                                splines.insert(spline_entity, (sg, (*sp.lut_readonly()).clone()));
+                            }
+                        }
+                    }
+                    if let Some(tid) = auto_dolly_target {
+                        if !entity_transforms.contains_key(&tid) {
+                            if let Some(m) = lookup_transform(tid) {
+                                entity_transforms.insert(tid, m);
+                            }
+                        }
+                    }
+                }
+            }
+            if let CameraAimMode::LookAtTarget { target_entity, .. } = vc.aim {
+                if !entity_transforms.contains_key(&target_entity) {
+                    if let Some(m) = lookup_transform(target_entity) {
+                        entity_transforms.insert(target_entity, m);
+                    }
+                }
             }
         }
 
-        let spatial_cache = WorldSpatialCache::build(world);
-        let spring_arm_probe = |origin: Vec3, dir: Vec3, max_dist: f32, probe_radius: f32, ignore_ent: Option<u64>| -> Option<f32> {
-            let mut best = spatial_cache.raycast_solids_with_radius(
+        // Build WorldSpatialCache lazily ONLY if a camera actually invokes the spring arm probe!
+        let spatial_cache: OnceCell<WorldSpatialCache> = OnceCell::new();
+        let spring_arm_probe = |origin: Vec3,
+                                dir: Vec3,
+                                max_dist: f32,
+                                probe_radius: f32,
+                                ignore_ent: Option<u64>|
+         -> Option<f32> {
+            let cache = spatial_cache.get_or_init(|| WorldSpatialCache::build(world));
+            let mut best = cache.raycast_solids_with_radius(
                 origin,
                 dir,
                 max_dist,
                 probe_radius,
                 ignore_ent.map(EntityId),
             );
-            for &id in world.entity_ids() {
-                if !world.is_effective_active(id) {
-                    continue;
-                }
-                let Some(e) = world.hecs_entity(id) else {
-                    continue;
-                };
-                if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
-                    let tg = entity_transforms.get(&id.0).copied().unwrap_or(Mat4::IDENTITY);
-                    let grid = tc.grid_cow();
-                    if let Some(hit) = TerrainComp::raycast_with_grid(&grid, tg, origin, dir, max_dist) {
-                        best = Some(best.map(|b| b.min(hit.distance)).unwrap_or(hit.distance));
-                    }
-                }
+            if let Some(thit) = cache.raycast_terrains(origin, dir, max_dist) {
+                best = Some(best.map(|b| b.min(thit)).unwrap_or(thit));
             }
             best
         };
@@ -969,14 +1115,14 @@ impl EngineHost {
         // Locate target sequencer entity (or inject temporary one if an external SequenceAsset was supplied)
         let mut seq_entity = opts.sequencer_entity;
         if seq_entity.is_none() {
-            for &id in self.state.world.entity_ids() {
-                if let Some(e) = self.state.world.hecs_entity(id) {
-                    if self.state.world.ecs.get::<&SequencerComp>(e).is_ok() {
-                        seq_entity = Some(id);
-                        break;
-                    }
+            let mut best: Option<EntityId> = None;
+            for (_, (&id, _)) in self.state.world.ecs.query::<(&EntityId, &SequencerComp)>().iter()
+            {
+                if best.map(|b| id.0 < b.0).unwrap_or(true) {
+                    best = Some(id);
                 }
             }
+            seq_entity = best;
         }
 
         let asset = if let Some(ref explicit) = opts.sequence_asset {

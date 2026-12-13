@@ -3,6 +3,7 @@
 //!
 //! Pure Rust & WASM-compatible (`no wgpu`, `no winit`, `no egui`).
 
+pub mod color_look;
 pub mod light_rig;
 pub mod memory;
 pub mod monitor;
@@ -11,6 +12,10 @@ pub mod spec;
 pub mod trajectory;
 pub mod workflow;
 
+pub use color_look::{
+    ShowLookPreset, build_apply_color_look_command, color_looks_dir,
+    extract_color_look_from_settings, list_color_looks, load_color_look, save_color_look,
+};
 pub use light_rig::{
     MasterLightRigPreset, build_apply_light_rig_commands, extract_light_rig_from_world,
     light_rigs_dir, list_light_rigs, load_light_rig, save_light_rig,
@@ -40,9 +45,9 @@ pub use workflow::{
     ImageGenProviderKind, NodeGateRule, NodeStatus, ReworkTicket, ReworkTrigger,
     WorkflowArtifact, WorkflowAuditEntry, WorkflowAuditKind, WorkflowDefinition, WorkflowEdgeDef,
     WorkflowEdgeKind, WorkflowNodeDef, WorkflowNodeKind, WorkflowNodeState, WorkflowRun,
-    WorkflowTransitionOutcome, builtin_gameplay_feature_template,
-    builtin_lighting_cinematic_template, builtin_modeling_strict_template,
-    builtin_workflow_templates, discover_workflow_templates, find_workflow_template,
+    WorkflowTransitionOutcome, builtin_color_grading_di_template,
+    builtin_gameplay_feature_template, builtin_lighting_cinematic_template,
+    builtin_modeling_strict_template, builtin_workflow_templates, discover_workflow_templates, find_workflow_template,
     load_providers_config, providers_config_path, run_artifacts_dir, save_providers_config,
     save_workflow_template, workflows_dir,
 };
@@ -653,6 +658,158 @@ mod tests {
         assert_eq!(list_light_rigs(&tmp).len(), 1);
         let cmds = build_apply_light_rig_commands(&world, &loaded);
         assert!(cmds.len() >= 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn color_grading_di_workflow_optional_skip_tool_cards_rework_and_show_look_roundtrip() {
+        let tmp = std::env::temp_dir().join("splax_color_grading_di_wf_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let tpl = builtin_color_grading_di_template();
+        assert!(tpl.validate().is_ok());
+        assert_eq!(tpl.id, "color_grading_di");
+
+        let mut sess = HarnessSession::new_with_workflow(
+            "di_grade_01",
+            "Warm desert film print grade for courtyard hero shot",
+            tpl,
+        );
+        sess.add_requirement("req_skin", "Preserve natural midtone skin separation", vec![]);
+
+        // Stage 1: Look Brief is ReadOnly + requires Ref Still + human approval
+        assert_eq!(
+            sess.effective_scope(engine_command::CapabilityScope::FullControl),
+            engine_command::CapabilityScope::ReadOnly
+        );
+        let wf = sess.workflow.as_mut().unwrap();
+        wf.attach_artifact(
+            Some("look_brief"),
+            ArtifactKind::ReferenceImage,
+            "Film Reference Still",
+            Some("ref_still.png".into()),
+            None,
+            "colorist",
+        )
+        .unwrap();
+        wf.approve_node(Some("look_brief"), true, "director", None).unwrap();
+        let out1 = wf.evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "director",
+            ..Default::default()
+        });
+        assert!(matches!(out1, WorkflowTransitionOutcome::Advanced { .. }));
+        assert_eq!(
+            sess.effective_scope(engine_command::CapabilityScope::FullControl),
+            engine_command::CapabilityScope::GradingAuthor
+        );
+
+        // Stage 2: Pipeline Base -> attach Before capture -> Stage 3 Primary Balance
+        let wf = sess.workflow.as_mut().unwrap();
+        wf.attach_artifact(
+            Some("color_pipeline_base"),
+            ArtifactKind::ViewportCapture,
+            "Before (Ungraded)",
+            Some("before.png".into()),
+            None,
+            "harness",
+        )
+        .unwrap();
+        wf.evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "colorist",
+            ..Default::default()
+        });
+        assert_eq!(wf.current_node_id, "primary_balance");
+
+        // Mandatory node MUST refuse skip_optional_node!
+        assert!(wf.skip_optional_node("colorist", None).is_err());
+
+        // Stage 3: Primary Balance requires ScopesSheet -> Stage 4 Creative Look -> Stage 5 Optical Finishing (Optional!)
+        wf.attach_artifact(
+            Some("primary_balance"),
+            ArtifactKind::ScopesSheet,
+            "Primary 4-Panel Scopes",
+            Some("scopes_primary.png".into()),
+            None,
+            "colorist",
+        )
+        .unwrap();
+        wf.evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "colorist",
+            ..Default::default()
+        });
+        assert_eq!(wf.current_node_id, "creative_look");
+
+        wf.evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            actor: "colorist",
+            ..Default::default()
+        });
+        assert_eq!(wf.current_node_id, "optical_finishing");
+
+        // Stage 5: Optical Finishing is optional -> skip_optional_node MUST mark Skipped & jump straight to scopes_qc_screening!
+        let skipped = wf
+            .skip_optional_node("colorist", Some("Clean digital delivery, no halation/grain needed"))
+            .expect("optional optical_finishing must be skippable");
+        assert!(matches!(skipped, WorkflowTransitionOutcome::Advanced { .. }));
+        assert_eq!(wf.node_states["optical_finishing"].status, NodeStatus::Skipped);
+        assert_eq!(wf.current_node_id, "scopes_qc_screening");
+
+        // Stage 6: Hard Grading QC failure MUST auto-rework back to primary_balance (without locking ToolCards!)
+        let fail_issues = vec!["Single-channel red clipping 24.5% > 18.0%".to_string()];
+        let out_fail = wf.evaluate_and_advance(&GateEvalContext {
+            goal: &sess.spec.goal,
+            requirement_count: sess.spec.requirements.len(),
+            grading_qc_passed: Some(false),
+            grading_qc_issues: &fail_issues,
+            actor: "sensor",
+            ..Default::default()
+        });
+        assert!(matches!(
+            out_fail,
+            WorkflowTransitionOutcome::ReworkTriggered { ref to_node, .. } if to_node == "primary_balance"
+        ));
+        assert_eq!(wf.node_states["tool_scopes_deck"].status, NodeStatus::Active);
+
+        // Add & remove dynamic Canvas ToolCard
+        let added_id = wf
+            .add_tool_card("lookdev_balls", "Lookdev Rig", "Temporary probe control", [1500.0, 445.0])
+            .expect("add tool card");
+        assert!(wf.template.node(&added_id).is_some());
+        wf.remove_tool_card(&added_id).expect("remove tool card");
+        assert!(wf.remove_tool_card("primary_balance").is_err());
+
+        // ShowLookPreset save/load/list + GradingAuthor command validation
+        let mut settings = engine_core::render_settings::RenderSettings::default();
+        settings.color.tonemapper = engine_core::render_settings::TonemapperKind::AcesFilmic;
+        settings.color.custom_lut_uri = "res://assets/luts/film2383.cube".into();
+        let look = extract_color_look_from_settings(
+            &settings,
+            "desert_print_01",
+            "Desert Print 01",
+            "ACEScg warm look",
+            false,
+            Some("desert_print_01.cube".into()),
+            vec!["warm".into()],
+        );
+        save_color_look(&tmp, &look).expect("save look");
+        let loaded = load_color_look(&tmp, "desert_print_01").expect("load look");
+        assert_eq!(loaded.color.custom_lut_uri, "res://assets/luts/film2383.cube");
+        assert_eq!(list_color_looks(&tmp).len(), 1);
+
+        let apply_cmd = build_apply_color_look_command(&loaded);
+        assert!(
+            engine_command::check_command_allowed_in_grading_scope(&apply_cmd, "look.apply").is_ok(),
+            "ShowLookPreset apply command MUST be legal under GradingAuthor!"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

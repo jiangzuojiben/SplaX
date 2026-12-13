@@ -8,8 +8,8 @@
 use engine_command::command::{EngineCommand, RenderSettingsPatch};
 use engine_core::render_settings::{
     BUILTIN_BLOOM_KERNELS, BloomFftSize, BloomSpace, ChromaticAberrationMode, ColorGradingBand,
-    DEFAULT_BLOOM_KERNEL_ASSET, DofMode, DofStage, ExposureMode, StylizationPipelineMode,
-    TonemapperKind, UpscalerMode, WorkingColorSpace,
+    CustomLutDomain, DEFAULT_BLOOM_KERNEL_ASSET, DofMode, DofStage, ExposureMode,
+    StylizationPipelineMode, TonemapperKind, UpscalerMode, WorkingColorSpace,
 };
 use engine_runtime::host::EngineHost;
 use std::path::Path;
@@ -327,6 +327,59 @@ pub fn draw_post_process_panel(
                                     if c.highlights_max < c.highlights_min + 0.05 {
                                         c.highlights_max = c.highlights_min + 0.05;
                                     }
+                                }
+                            });
+
+                        egui::CollapsingHeader::new("External .cube 3D LUT")
+                            .default_open(!c.custom_lut_uri.is_empty())
+                            .show(ui, |ui| {
+                                ui.horizontal(|ui| {
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut c.custom_lut_uri)
+                                            .hint_text("res://... or path/to/grade.cube")
+                                            .desired_width((ui.available_width() - 95.0).max(90.0)),
+                                    );
+                                    if resp.lost_focus() {
+                                        changed = true;
+                                    }
+                                    if ui.small_button("Browse...").clicked() {
+                                        if let Some(p) = rfd::FileDialog::new()
+                                            .set_title("Load Iridas / DaVinci .cube 3D LUT")
+                                            .add_filter("3D LUT (.cube)", &["cube"])
+                                            .pick_file()
+                                        {
+                                            c.custom_lut_uri = p.display().to_string();
+                                            changed = true;
+                                        }
+                                    }
+                                    if !c.custom_lut_uri.is_empty() && ui.small_button("×").clicked() {
+                                        c.custom_lut_uri.clear();
+                                        changed = true;
+                                    }
+                                });
+                                if !c.custom_lut_uri.is_empty() {
+                                    changed |= ui
+                                        .add(
+                                            egui::Slider::new(&mut c.custom_lut_intensity, 0.0..=1.0)
+                                                .text("LUT Intensity"),
+                                        )
+                                        .changed();
+                                    egui::ComboBox::from_label("LUT Domain")
+                                        .selected_text(c.custom_lut_domain.label())
+                                        .show_ui(ui, |ui| {
+                                            for &dom in &CustomLutDomain::ALL {
+                                                if ui
+                                                    .selectable_value(
+                                                        &mut c.custom_lut_domain,
+                                                        dom,
+                                                        dom.label(),
+                                                    )
+                                                    .changed()
+                                                {
+                                                    changed = true;
+                                                }
+                                            }
+                                        });
                                 }
                             });
 

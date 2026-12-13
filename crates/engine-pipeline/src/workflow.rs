@@ -46,6 +46,9 @@ pub enum WorkflowNodeKind {
     VerificationGate,
     /// Utility Card: Finalize, Best-of-K branch selection, Recipe/Lesson memory curation & export.
     FinalizeCurate,
+    /// Floating Canvas Tool Card (Unreal Canvas style): non-blocking draggable modular tool widget
+    /// (e.g. Video Scopes, .cube 3D LUT deck, Lookdev Rig, Show Looks) persisted on the 2D Canvas.
+    ToolCard,
 }
 
 impl WorkflowNodeKind {
@@ -56,6 +59,7 @@ impl WorkflowNodeKind {
             Self::ExecutionStage => "Action Card · Execute",
             Self::VerificationGate => "Gate Card · Verify",
             Self::FinalizeCurate => "Utility · Finalize",
+            Self::ToolCard => "Canvas Tool · Modular",
         }
     }
 }
@@ -90,6 +94,9 @@ pub enum ArtifactKind {
     VerificationReport,
     Checkpoint,
     LightRigPreset,
+    ScopesSheet,
+    CubeLut,
+    ColorLookPreset,
     ScriptFile,
     Note,
 }
@@ -111,6 +118,11 @@ impl ArtifactKind {
             "verify" | "verification_report" | "report" => Some(Self::VerificationReport),
             "checkpoint" | "ckpt" => Some(Self::Checkpoint),
             "light_rig" | "light_rig_preset" | "rig" => Some(Self::LightRigPreset),
+            "scopes" | "scopes_sheet" | "video_scopes" | "waveform" => Some(Self::ScopesSheet),
+            "cube" | "cube_lut" | "lut" => Some(Self::CubeLut),
+            "color_look" | "color_look_preset" | "show_look" | "look" => {
+                Some(Self::ColorLookPreset)
+            }
             "script" | "script_file" | "luau" => Some(Self::ScriptFile),
             "note" | "comment" => Some(Self::Note),
             _ => None,
@@ -131,6 +143,9 @@ impl ArtifactKind {
             Self::VerificationReport => "Verify Report",
             Self::Checkpoint => "Checkpoint",
             Self::LightRigPreset => "Master Light Rig",
+            Self::ScopesSheet => "4-Panel Video Scopes",
+            Self::CubeLut => ".cube 3D LUT",
+            Self::ColorLookPreset => "Show Look Preset",
             Self::ScriptFile => "Luau Script",
             Self::Note => "Note",
         }
@@ -147,6 +162,7 @@ impl ArtifactKind {
                 | Self::ClayPass
                 | Self::FalseColorPass
                 | Self::BeforeAfterDiff
+                | Self::ScopesSheet
         )
     }
 }
@@ -197,6 +213,9 @@ pub struct NodeGateRule {
     /// Require all temporary Lookdev calibration spheres (`splax_lookdev_probe`) to be removed before leaving.
     #[serde(default)]
     pub require_lookdev_removed: bool,
+    /// Require style-agnostic DI Color Grading QC sensor pass (NaN, gamut clipping, dynamic range).
+    #[serde(default)]
+    pub require_grading_qc: bool,
 }
 
 /// Declarative node definition inside a `WorkflowDefinition`.
@@ -219,6 +238,15 @@ pub struct WorkflowNodeDef {
     /// Suggested MCP/CLI tool names surfaced on the card & in workflow status prompts.
     #[serde(default)]
     pub suggested_tools: Vec<String>,
+    /// Declarative Harness Canvas tool IDs rendered directly on this card & inspector
+    /// (e.g. `"color_scopes"`, `"cube_lut_io"`, `"grading_baseline"`, `"grading_qc"`,
+    /// `"show_look_preset"`, `"lighting_baseline"`, `"lookdev_balls"`, `"clay_pass"`,
+    /// `"lighting_aov"`, `"lighting_qc"`, `"light_rig_preset"`).
+    #[serde(default)]
+    pub canvas_tools: Vec<String>,
+    /// When true, this stage is optional and can be legally skipped via `skip_optional_node`.
+    #[serde(default)]
+    pub optional: bool,
     /// Exit gate requirements evaluated before leaving this node.
     #[serde(default)]
     pub exit_gate: NodeGateRule,
@@ -340,6 +368,7 @@ pub enum NodeStatus {
     Active,
     AwaitingApproval,
     Passed,
+    Skipped,
     Failed,
     Reworking,
     EscalatedToHuman,
@@ -352,6 +381,7 @@ impl NodeStatus {
             Self::Active => "ACTIVE",
             Self::AwaitingApproval => "NEEDS APPROVAL",
             Self::Passed => "PASSED",
+            Self::Skipped => "SKIPPED",
             Self::Failed => "FAILED",
             Self::Reworking => "REWORKING",
             Self::EscalatedToHuman => "ESCALATED",
@@ -442,6 +472,7 @@ pub enum WorkflowAuditKind {
     ArtifactAttached,
     HumanApproved,
     StageAdvanced,
+    OptionalNodeSkipped,
     AutoReworkTriggered,
     ManualReworkTriggered,
     AdminOverride,
@@ -472,6 +503,8 @@ pub struct GateEvalContext<'a> {
     pub lighting_qc_passed: Option<bool>,
     pub lighting_qc_issues: &'a [String],
     pub lookdev_probes_present: Option<usize>,
+    pub grading_qc_passed: Option<bool>,
+    pub grading_qc_issues: &'a [String],
     pub actor: &'a str,
     pub note: Option<&'a str>,
 }
@@ -543,7 +576,7 @@ impl WorkflowRun {
         let entry = template.entry_node.clone();
         let mut node_states = BTreeMap::new();
         for node in &template.nodes {
-            let status = if node.id == entry {
+            let status = if node.id == entry || node.kind == WorkflowNodeKind::ToolCard {
                 NodeStatus::Active
             } else {
                 NodeStatus::Locked
@@ -747,6 +780,130 @@ impl WorkflowRun {
         false
     }
 
+    /// Spawn a draggable, non-blocking modular `ToolCard` onto this workflow's 2D Canvas.
+    pub fn add_tool_card(
+        &mut self,
+        tool_id: &str,
+        title: impl Into<String>,
+        subtitle: impl Into<String>,
+        canvas_pos: [f32; 2],
+    ) -> Result<String, String> {
+        let tid = tool_id.trim();
+        if tid.is_empty() {
+            return Err("ToolCard requires a non-empty tool_id".into());
+        }
+        let mut seq = 1u32;
+        let node_id = loop {
+            let cand = format!("tool_{tid}_{seq}");
+            if self.template.node(&cand).is_none() {
+                break cand;
+            }
+            seq += 1;
+        };
+        let now = unix_now_secs();
+        self.template.nodes.push(WorkflowNodeDef {
+            id: node_id.clone(),
+            title: title.into(),
+            subtitle: subtitle.into(),
+            kind: WorkflowNodeKind::ToolCard,
+            canvas_pos,
+            card_size: [270.0, 195.0],
+            allowed_scope: CapabilityScope::ReadOnly,
+            suggested_tools: Vec::new(),
+            canvas_tools: vec![tid.to_string()],
+            optional: false,
+            exit_gate: NodeGateRule::default(),
+            max_rework_cycles: 0,
+        });
+        self.node_states.insert(
+            node_id.clone(),
+            WorkflowNodeState {
+                status: NodeStatus::Active,
+                updated_at_secs: now,
+                ..Default::default()
+            },
+        );
+        Ok(node_id)
+    }
+
+    /// Remove a standalone `ToolCard` from the 2D Canvas (refuses to delete pipeline stage nodes).
+    pub fn remove_tool_card(&mut self, node_id: &str) -> Result<(), String> {
+        let Some(node) = self.template.node(node_id) else {
+            return Err(format!("Unknown workflow node '{node_id}'"));
+        };
+        if node.kind != WorkflowNodeKind::ToolCard {
+            return Err(format!(
+                "Node '{node_id}' is a pipeline stage ({:?}), not a removable ToolCard",
+                node.kind
+            ));
+        }
+        self.template.nodes.retain(|n| n.id != node_id);
+        self.template
+            .edges
+            .retain(|e| e.from != node_id && e.to != node_id);
+        self.node_states.remove(node_id);
+        Ok(())
+    }
+
+    /// Legally skip the current stage when `node.optional == true` (marks `NodeStatus::Skipped`,
+    /// writes an immutable audit entry, and advances along the next `Sequence` / `OnPass` edge).
+    pub fn skip_optional_node(
+        &mut self,
+        actor: &str,
+        note: Option<&str>,
+    ) -> Result<WorkflowTransitionOutcome, String> {
+        let now = unix_now_secs();
+        let node_id = self.current_node_id.clone();
+        let Some(node) = self.template.node(&node_id).cloned() else {
+            return Err(format!("Current workflow node '{node_id}' missing from template"));
+        };
+        if !node.optional {
+            return Err(format!(
+                "Stage '{}' is mandatory (optional=false) and cannot be skipped. Use Admin Override if a force jump is required.",
+                node.id
+            ));
+        }
+        let reason = note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("Skipped optional stage '{}'", node.title));
+
+        if let Some(st) = self.node_states.get_mut(&node_id) {
+            st.status = NodeStatus::Skipped;
+            st.last_gate_message = Some(reason.clone());
+            st.updated_at_secs = now;
+        }
+        let next_node = self.template.next_on_pass(&node_id).map(str::to_string);
+        if let Some(ref next_id) = next_node {
+            self.current_node_id = next_id.clone();
+            if let Some(nst) = self.node_states.get_mut(next_id) {
+                nst.status = NodeStatus::Active;
+                nst.updated_at_secs = now;
+            }
+            self.completed = false;
+        } else {
+            self.completed = true;
+        }
+        let msg = match &next_node {
+            Some(nxt) => format!("Optional stage '{}' skipped -> advanced to '{}'", node_id, nxt),
+            None => format!("Optional final stage '{}' skipped -> workflow completed!", node_id),
+        };
+        self.push_audit(
+            WorkflowAuditKind::OptionalNodeSkipped,
+            actor,
+            &node_id,
+            next_node.as_deref(),
+            reason,
+        );
+        Ok(WorkflowTransitionOutcome::Advanced {
+            from_node: node_id,
+            to_node: next_node,
+            completed: self.completed,
+            message: msg,
+        })
+    }
+
     /// Evaluate the current node's exit gate deterministically and execute the legal state transition.
     pub fn evaluate_and_advance(&mut self, ctx: &GateEvalContext<'_>) -> WorkflowTransitionOutcome {
         let now = unix_now_secs();
@@ -903,6 +1060,23 @@ impl WorkflowRun {
                 None => {
                     sensor_failed = true;
                     sensor_issues.push("Lighting QC audit has not been executed yet".into());
+                }
+            }
+        }
+        if gate.require_grading_qc {
+            match ctx.grading_qc_passed {
+                Some(true) => {}
+                Some(false) => {
+                    sensor_failed = true;
+                    if ctx.grading_qc_issues.is_empty() {
+                        sensor_issues.push("DI Color Grading QC gate failed".into());
+                    } else {
+                        sensor_issues.extend(ctx.grading_qc_issues.iter().cloned());
+                    }
+                }
+                None => {
+                    sensor_failed = true;
+                    sensor_issues.push("DI Color Grading QC audit has not been executed yet".into());
                 }
             }
         }
@@ -1124,6 +1298,9 @@ impl WorkflowRun {
             .position(|n| n.id == target_node_id)
             .unwrap_or(0);
         for (idx, n) in self.template.nodes.iter().enumerate() {
+            if n.kind == WorkflowNodeKind::ToolCard {
+                continue;
+            }
             if idx == target_idx {
                 if let Some(st) = self.node_states.get_mut(&n.id) {
                     st.status = NodeStatus::Reworking;
@@ -1238,6 +1415,8 @@ pub fn builtin_modeling_strict_template() -> WorkflowDefinition {
                     "splax_workflow_attach_artifact".into(),
                     "splax_memory_search".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     require_goal: true,
                     min_requirements: 1,
@@ -1258,6 +1437,8 @@ pub fn builtin_modeling_strict_template() -> WorkflowDefinition {
                     "splax_render".into(),
                     "splax_workflow_advance".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     required_artifacts: vec![ArtifactRequirement {
                         kind: ArtifactKind::ReferenceImage,
@@ -1282,6 +1463,8 @@ pub fn builtin_modeling_strict_template() -> WorkflowDefinition {
                     "splax_layout_solve".into(),
                     "splax_describe".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule::default(),
                 max_rework_cycles: 5,
             },
@@ -1299,6 +1482,8 @@ pub fn builtin_modeling_strict_template() -> WorkflowDefinition {
                     "splax_inspect".into(),
                     "splax_workflow_advance".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     verify_checks: vec![
                         VerifyCheckKind::SceneIntegrity,
@@ -1328,6 +1513,8 @@ pub fn builtin_modeling_strict_template() -> WorkflowDefinition {
                     "splax_render".into(),
                     "splax_memory_search".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule::default(),
                 max_rework_cycles: 1,
             },
@@ -1393,6 +1580,8 @@ pub fn builtin_gameplay_feature_template() -> WorkflowDefinition {
                 card_size: [280.0, 220.0],
                 allowed_scope: CapabilityScope::ReadOnly,
                 suggested_tools: vec!["splax_tool_search".into(), "splax_describe".into()],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     require_goal: true,
                     min_requirements: 1,
@@ -1413,6 +1602,8 @@ pub fn builtin_gameplay_feature_template() -> WorkflowDefinition {
                     "splax_script_check".into(),
                     "splax_exec".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule::default(),
                 max_rework_cycles: 5,
             },
@@ -1429,6 +1620,8 @@ pub fn builtin_gameplay_feature_template() -> WorkflowDefinition {
                     "splax_scene_validate".into(),
                     "splax_workflow_advance".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     verify_checks: vec![VerifyCheckKind::SceneIntegrity],
                     require_zero_errors: true,
@@ -1447,6 +1640,8 @@ pub fn builtin_gameplay_feature_template() -> WorkflowDefinition {
                 card_size: [275.0, 210.0],
                 allowed_scope: CapabilityScope::FullControl,
                 suggested_tools: vec!["splax_save_scene".into()],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule::default(),
                 max_rework_cycles: 1,
             },
@@ -1505,6 +1700,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_workflow_status".into(),
                     "splax_lighting_rig_preset".into(),
                 ],
+                canvas_tools: Vec::new(),
+                optional: false,
                 exit_gate: NodeGateRule {
                     require_goal: true,
                     min_requirements: 1,
@@ -1530,6 +1727,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_render".into(),
                     "splax_exec".into(),
                 ],
+                canvas_tools: vec!["lighting_baseline".into(), "lookdev_balls".into()],
+                optional: false,
                 exit_gate: NodeGateRule {
                     required_artifacts: vec![ArtifactRequirement {
                         kind: ArtifactKind::ViewportCapture,
@@ -1553,6 +1752,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_render".into(),
                     "splax_workflow_attach_artifact".into(),
                 ],
+                canvas_tools: vec!["clay_pass".into(), "lighting_qc".into()],
+                optional: false,
                 exit_gate: NodeGateRule {
                     required_artifacts: vec![ArtifactRequirement {
                         kind: ArtifactKind::ClayPass,
@@ -1575,6 +1776,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_lighting_lookdev_rig".into(),
                     "splax_render_debug_sheet".into(),
                 ],
+                canvas_tools: vec!["lookdev_balls".into(), "lighting_aov".into()],
+                optional: false,
                 exit_gate: NodeGateRule::default(),
                 max_rework_cycles: 6,
             },
@@ -1591,6 +1794,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_render_debug_sheet".into(),
                     "splax_workflow_advance".into(),
                 ],
+                canvas_tools: vec!["lighting_qc".into(), "lighting_aov".into()],
+                optional: false,
                 exit_gate: NodeGateRule {
                     require_lighting_qc: true,
                     require_human_approval: true,
@@ -1611,6 +1816,8 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
                     "splax_lighting_lookdev_rig".into(),
                     "splax_save_scene".into(),
                 ],
+                canvas_tools: vec!["lookdev_balls".into(), "light_rig_preset".into()],
+                optional: false,
                 exit_gate: NodeGateRule {
                     require_lookdev_removed: true,
                     ..Default::default()
@@ -1665,10 +1872,272 @@ pub fn builtin_lighting_cinematic_template() -> WorkflowDefinition {
     }
 }
 
+/// Built-in Template #4: Film DI Color Grading Workflow (`color_grading_di`)
+/// `1. 风格企划与参考静帧` -> `2. 色彩管线定标与中性基线 (GradingAuthor 几何+灯光双锁)`
+/// -> `3. 一级校色与曝光平衡 (示波器门禁)` -> `4. 分区风格定调 & .cube LUT`
+/// -> `5. 光学收尾 [可选: optional=true]` -> `6. 示波器质检 & 客户审片` (⟲ fail -> `3. 一级校色`)
+/// -> `7. 交付与母版 Look / 33³ .cube 沉淀`
+/// + 2 pre-placed draggable Canvas `ToolCard`s (`Scopes Monitor` & `.cube LUT Deck`).
+pub fn builtin_color_grading_di_template() -> WorkflowDefinition {
+    WorkflowDefinition {
+        id: "color_grading_di".to_string(),
+        name: "影视 DI 调色工作流 (Ref → Pipeline → Primary → Look/.cube → [Opt] → Scopes QC)".to_string(),
+        version: 1,
+        description: "Film DI (DaVinci Resolve / ACES) color grading workflow with GradingAuthor fence (locks BOTH geometry & 3D lights), 4-Panel Broadcast Video Scopes, bidirectional .cube 3D LUT GPU compositing/export, optional skippable Optical Finishing, and portable Show Look presets.".to_string(),
+        strict_mode: true,
+        entry_node: "look_brief".to_string(),
+        nodes: vec![
+            WorkflowNodeDef {
+                id: "look_brief".to_string(),
+                title: "1. 风格企划与参考静帧 (Look Brief)".to_string(),
+                subtitle: "参考电影静帧、色彩目标与人工确认 (锁写)".to_string(),
+                kind: WorkflowNodeKind::ReferenceBoard,
+                canvas_pos: [40.0, 120.0],
+                card_size: [295.0, 260.0],
+                allowed_scope: CapabilityScope::ReadOnly,
+                suggested_tools: vec![
+                    "splax_workflow_attach_artifact".into(),
+                    "splax_color_look_preset".into(),
+                    "splax_workflow_status".into(),
+                ],
+                canvas_tools: vec!["show_look_preset".into()],
+                optional: false,
+                exit_gate: NodeGateRule {
+                    require_goal: true,
+                    min_requirements: 1,
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ReferenceImage,
+                        min_count: 1,
+                    }],
+                    require_human_approval: true,
+                    ..Default::default()
+                },
+                max_rework_cycles: 5,
+            },
+            WorkflowNodeDef {
+                id: "color_pipeline_base".to_string(),
+                title: "2. 色彩管线定标 (Pipeline Base)".to_string(),
+                subtitle: "锁几何+灯光 · 切ACEScg/Tonemap · 归零色轮 · 拍Ungraded Before".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [395.0, 120.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec![
+                    "splax_color_scopes".into(),
+                    "splax_exec".into(),
+                    "splax_render".into(),
+                ],
+                canvas_tools: vec!["grading_baseline".into(), "color_scopes".into()],
+                optional: false,
+                exit_gate: NodeGateRule {
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ViewportCapture,
+                        min_count: 1,
+                    }],
+                    ..Default::default()
+                },
+                max_rework_cycles: 3,
+            },
+            WorkflowNodeDef {
+                id: "primary_balance".to_string(),
+                title: "3. 一级校色平衡 (Primary)".to_string(),
+                subtitle: "EV100 / 白平衡 K+Tint / Global 对比度-饱和度-黑位 / 四联示波器校验".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [760.0, 120.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec![
+                    "splax_color_scopes".into(),
+                    "splax_color_grading_audit".into(),
+                    "splax_exec".into(),
+                ],
+                canvas_tools: vec!["color_scopes".into(), "grading_qc".into()],
+                optional: false,
+                exit_gate: NodeGateRule {
+                    required_artifacts: vec![ArtifactRequirement {
+                        kind: ArtifactKind::ScopesSheet,
+                        min_count: 1,
+                    }],
+                    ..Default::default()
+                },
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "creative_look".to_string(),
+                title: "4. 分区风格定调 (Creative Look)".to_string(),
+                subtitle: "Shadows / Midtones / Highlights 3段色轮 · 导入或微调 .cube 3D LUT".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [1125.0, 120.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec![
+                    "splax_color_lut".into(),
+                    "splax_color_scopes".into(),
+                    "splax_exec".into(),
+                ],
+                canvas_tools: vec!["cube_lut_io".into(), "color_scopes".into()],
+                optional: false,
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "optical_finishing".to_string(),
+                title: "5. 光学收尾 [可选] (Optical)".to_string(),
+                subtitle: "可选：35mm Halation/Bloom · 暗角 · 色散 · 颗粒 · 8-bit抖动 · DoF（可一键跳过）".to_string(),
+                kind: WorkflowNodeKind::ExecutionStage,
+                canvas_pos: [1490.0, 120.0],
+                card_size: [305.0, 260.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec![
+                    "splax_exec".into(),
+                    "splax_color_scopes".into(),
+                    "splax_workflow_advance".into(),
+                ],
+                canvas_tools: vec!["color_scopes".into()],
+                optional: true,
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 4,
+            },
+            WorkflowNodeDef {
+                id: "scopes_qc_screening".to_string(),
+                title: "6. 示波器质检 & 客户审片".to_string(),
+                subtitle: "硬QC(零NaN/单通道色域裁剪/动态范围) + 四联示波器 + Before/After审片".to_string(),
+                kind: WorkflowNodeKind::VerificationGate,
+                canvas_pos: [1855.0, 120.0],
+                card_size: [325.0, 285.0],
+                allowed_scope: CapabilityScope::ReadOnly,
+                suggested_tools: vec![
+                    "splax_color_grading_audit".into(),
+                    "splax_color_scopes".into(),
+                    "splax_workflow_advance".into(),
+                ],
+                canvas_tools: vec!["grading_qc".into(), "color_scopes".into()],
+                optional: false,
+                exit_gate: NodeGateRule {
+                    require_grading_qc: true,
+                    require_human_approval: true,
+                    ..Default::default()
+                },
+                max_rework_cycles: 6,
+            },
+            WorkflowNodeDef {
+                id: "finalize_look".to_string(),
+                title: "7. 交付与母版 Look/.cube".to_string(),
+                subtitle: "保存场景 · 沉淀可跨镜头 Show Look 预设 · 导出标准 33³ .cube 3D LUT".to_string(),
+                kind: WorkflowNodeKind::FinalizeCurate,
+                canvas_pos: [2240.0, 120.0],
+                card_size: [295.0, 240.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec![
+                    "splax_color_look_preset".into(),
+                    "splax_color_lut".into(),
+                    "splax_save_scene".into(),
+                ],
+                canvas_tools: vec!["show_look_preset".into(), "cube_lut_io".into()],
+                optional: false,
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 2,
+            },
+            // ── Pre-placed Draggable Modular Canvas ToolCards (Unreal Canvas Style) ──
+            WorkflowNodeDef {
+                id: "tool_scopes_deck".to_string(),
+                title: "Tool · 4-Panel Video Scopes".to_string(),
+                subtitle: "Luma Waveform / RGB Parade / Vectorscope + Skin I-Line / Histogram".to_string(),
+                kind: WorkflowNodeKind::ToolCard,
+                canvas_pos: [760.0, 445.0],
+                card_size: [305.0, 210.0],
+                allowed_scope: CapabilityScope::ReadOnly,
+                suggested_tools: vec!["splax_color_scopes".into()],
+                canvas_tools: vec!["color_scopes".into(), "grading_qc".into()],
+                optional: false,
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 0,
+            },
+            WorkflowNodeDef {
+                id: "tool_cube_lut_deck".to_string(),
+                title: "Tool · .cube 3D LUT Deck".to_string(),
+                subtitle: "导入 .cube 直合 GPU 32³ LUT / 导出标准 33³ .cube / Show Look 库".to_string(),
+                kind: WorkflowNodeKind::ToolCard,
+                canvas_pos: [1125.0, 445.0],
+                card_size: [305.0, 210.0],
+                allowed_scope: CapabilityScope::GradingAuthor,
+                suggested_tools: vec!["splax_color_lut".into(), "splax_color_look_preset".into()],
+                canvas_tools: vec!["cube_lut_io".into(), "show_look_preset".into()],
+                optional: false,
+                exit_gate: NodeGateRule::default(),
+                max_rework_cycles: 0,
+            },
+        ],
+        edges: vec![
+            WorkflowEdgeDef {
+                from: "look_brief".into(),
+                to: "color_pipeline_base".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "参考静帧批准 · 双锁几何与灯光".into(),
+            },
+            WorkflowEdgeDef {
+                from: "color_pipeline_base".into(),
+                to: "primary_balance".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "ACEScg & Before 基线就绪".into(),
+            },
+            WorkflowEdgeDef {
+                from: "primary_balance".into(),
+                to: "creative_look".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "一级示波器平衡通过".into(),
+            },
+            WorkflowEdgeDef {
+                from: "creative_look".into(),
+                to: "optical_finishing".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "进入可选光学收尾".into(),
+            },
+            WorkflowEdgeDef {
+                from: "optical_finishing".into(),
+                to: "scopes_qc_screening".into(),
+                kind: WorkflowEdgeKind::Sequence,
+                label: "提交审片 (或 Skip 跳过)".into(),
+            },
+            WorkflowEdgeDef {
+                from: "scopes_qc_screening".into(),
+                to: "finalize_look".into(),
+                kind: WorkflowEdgeKind::OnPass,
+                label: "QC + 导演签发 (Pass)".into(),
+            },
+            WorkflowEdgeDef {
+                from: "scopes_qc_screening".into(),
+                to: "primary_balance".into(),
+                kind: WorkflowEdgeKind::OnFailRework,
+                label: "硬 QC 不通过 → 自动返工一级校色".into(),
+            },
+            WorkflowEdgeDef {
+                from: "look_brief".into(),
+                to: "scopes_qc_screening".into(),
+                kind: WorkflowEdgeKind::ArtifactFlow,
+                label: "参考静帧色彩指纹".into(),
+            },
+            WorkflowEdgeDef {
+                from: "tool_scopes_deck".into(),
+                to: "primary_balance".into(),
+                kind: WorkflowEdgeKind::ArtifactFlow,
+                label: "实时示波器监控".into(),
+            },
+            WorkflowEdgeDef {
+                from: "tool_cube_lut_deck".into(),
+                to: "creative_look".into(),
+                kind: WorkflowEdgeKind::ArtifactFlow,
+                label: ".cube LUT 注入".into(),
+            },
+        ],
+    }
+}
+
 pub fn builtin_workflow_templates() -> Vec<WorkflowDefinition> {
     vec![
         builtin_modeling_strict_template(),
         builtin_lighting_cinematic_template(),
+        builtin_color_grading_di_template(),
         builtin_gameplay_feature_template(),
     ]
 }

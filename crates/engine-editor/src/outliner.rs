@@ -8,13 +8,37 @@ use crate::actor_catalog::{ActorCategory, actor_catalog};
 use crate::icons::{IconKind, draw_inline_icon, paint_icon, small_icon_button};
 use crate::theme;
 use egui::{Color32, CornerRadius, Sense, Stroke, Ui, Vec2, pos2, vec2};
+use engine_audio::{AudioBankComp, AudioListenerComp, AudioRoomComp, AudioSourceComp};
+use engine_chemistry::EnvironmentFieldComp;
+use engine_cinematics::{CameraBrainComp, SequencerComp, VirtualCameraComp};
 use engine_command::command::EngineCommand;
-use engine_ecs::components::{EntityId, ScriptComp};
-use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary};
+use engine_core::time::Instant;
+use engine_curve::{SplineComp, SplineSweepComp};
+use engine_destruct::DestructibleVoxelComp;
+use engine_ecs::components::{
+    Active, CameraComp, ClothSheetComp, DirectionalLightComp, EntityId, ForceFieldComp,
+    MpmBodyComp, Name, Parent, PointLightComp, RectLightComp, ScriptComp, SkyLightComp,
+    SplatAssetRefComp, SpotLightComp, Tags,
+};
+use engine_ecs::world::{EntityBlueprint, EntityPatch, EntitySummary, GameWorld};
+use engine_gameplay::{CharacterControllerComp, NavAgentComp, NavGridComp};
+use engine_gas::AbilitySystemComp;
+use engine_input::PlayerInputComp;
+use engine_pcg::PcgWorldComp;
 use engine_runtime::host::EngineHost;
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
+use engine_splat::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, ProceduralSdfComp, VegetationComp,
+};
+use engine_terrain::TerrainComp;
+use engine_ui::UiCanvasComp;
+use engine_vfx::{RibbonTrailComp, VfxEmitterComp};
+use engine_volume::VolumeComp;
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 
-#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum OutlinerTypeFilter {
     #[default]
     All,
@@ -53,6 +77,32 @@ impl OutlinerTypeFilter {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OutlinerCacheKey {
+    is_playing: bool,
+    metadata_version: u64,
+    entity_count: usize,
+    first_id: u64,
+    last_id: u64,
+    last_cmd_id: u64,
+    cmd_log_len: usize,
+    can_undo: bool,
+    can_redo: bool,
+    filter: OutlinerTypeFilter,
+    search_hash: u64,
+    collapsed_hash: u64,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct OutlinerRow {
+    id: EntityId,
+    depth: u16,
+    has_children: bool,
+    icon: IconKind,
+    accent: Color32,
+    badge: &'static str,
+}
+
 pub struct OutlinerUiState {
     pub search: String,
     pub filter: OutlinerTypeFilter,
@@ -64,6 +114,11 @@ pub struct OutlinerUiState {
     pub multi_selected: Vec<EntityId>,
     /// Entity currently being dragged in the Outliner for drag-reparenting.
     pub dragged_entity: Option<EntityId>,
+    /// Cached visible flattened tree rows for O(visible) virtualized rendering via `show_rows`.
+    cached_key: Option<OutlinerCacheKey>,
+    cached_rows: Vec<OutlinerRow>,
+    last_play_rebuild: Option<Instant>,
+    force_rebuild: bool,
 }
 
 impl Default for OutlinerUiState {
@@ -77,6 +132,10 @@ impl Default for OutlinerUiState {
             quick_add_search: String::new(),
             multi_selected: Vec::new(),
             dragged_entity: None,
+            cached_key: None,
+            cached_rows: Vec::new(),
+            last_play_rebuild: None,
+            force_rebuild: true,
         }
     }
 }
@@ -137,35 +196,353 @@ pub fn entity_visual_badge(ent: &EntitySummary) -> (IconKind, Color32, &'static 
     }
 }
 
-fn matches_type_filter(ent: &EntitySummary, filter: OutlinerTypeFilter) -> bool {
-    let has = |k: &str| ent.components.iter().any(|c| c == k);
+const FLAG_LIGHT: u32 = 1 << 0;
+const FLAG_CAMERA: u32 = 1 << 1;
+const FLAG_SEQ: u32 = 1 << 2;
+const FLAG_VFX: u32 = 1 << 3;
+const FLAG_SPLINE: u32 = 1 << 4;
+const FLAG_TERRAIN: u32 = 1 << 5;
+const FLAG_PCG: u32 = 1 << 6;
+const FLAG_VOLUME: u32 = 1 << 7;
+const FLAG_CHEM: u32 = 1 << 8;
+const FLAG_DESTRUCT: u32 = 1 << 9;
+const FLAG_AUDIO: u32 = 1 << 10;
+const FLAG_CHAR: u32 = 1 << 11;
+const FLAG_MPM: u32 = 1 << 12;
+const FLAG_UI: u32 = 1 << 13;
+const FLAG_SCRIPT: u32 = 1 << 14;
+const FLAG_VEG: u32 = 1 << 15;
+const FLAG_GEO: u32 = 1 << 16;
+const FLAG_ARCH: u32 = 1 << 17;
+const FLAG_CABLE: u32 = 1 << 18;
+const FLAG_MESH: u32 = 1 << 19;
+
+#[inline]
+fn badge_from_flags(flags: u32) -> (IconKind, Color32, &'static str) {
+    if (flags & FLAG_LIGHT) != 0 {
+        (IconKind::Light, theme::CAT_LIGHT, "LIGHT")
+    } else if (flags & FLAG_CAMERA) != 0 {
+        (IconKind::Camera, theme::CAT_SCENE, "CAM")
+    } else if (flags & FLAG_SEQ) != 0 {
+        (IconKind::Sequence, theme::CAT_SEQUENCE, "SEQ")
+    } else if (flags & FLAG_VFX) != 0 {
+        (IconKind::Vfx, theme::CAT_VFX, "VFX")
+    } else if (flags & FLAG_SPLINE) != 0 {
+        (IconKind::Spline, theme::CAT_VFX, "SPL")
+    } else if (flags & (FLAG_TERRAIN | FLAG_PCG)) != 0 {
+        (IconKind::Terrain, theme::CAT_TERRAIN, "TERR")
+    } else if (flags & FLAG_VOLUME) != 0 {
+        (IconKind::Volume, theme::CAT_TERRAIN, "VOL")
+    } else if (flags & FLAG_CHEM) != 0 {
+        (IconKind::Chem, theme::CAT_TERRAIN, "CHEM")
+    } else if (flags & FLAG_DESTRUCT) != 0 {
+        (IconKind::Destruct, theme::CAT_PHYSICS, "VOX")
+    } else if (flags & FLAG_AUDIO) != 0 {
+        (IconKind::Audio, theme::CAT_AUDIO, "AUD")
+    } else if (flags & FLAG_CHAR) != 0 {
+        (IconKind::Character, theme::CAT_GAMEPLAY, "CHAR")
+    } else if (flags & FLAG_MPM) != 0 {
+        (IconKind::Physics, theme::CAT_PHYSICS, "MPM")
+    } else if (flags & FLAG_UI) != 0 {
+        (IconKind::Input, theme::CAT_INPUT, "UI")
+    } else if (flags & FLAG_SCRIPT) != 0 {
+        (IconKind::Script, theme::CAT_SCRIPT, "LUAU")
+    } else if (flags & FLAG_VEG) != 0 {
+        (IconKind::Terrain, theme::CAT_TERRAIN, "VEG")
+    } else if (flags & FLAG_GEO) != 0 {
+        (IconKind::Cube, theme::CAT_TERRAIN, "GEO")
+    } else if (flags & FLAG_ARCH) != 0 {
+        (IconKind::Cube, theme::CAT_MESH, "ARCH")
+    } else if (flags & FLAG_CABLE) != 0 {
+        (IconKind::Spline, theme::CAT_VFX, "CABLE")
+    } else if (flags & FLAG_MESH) != 0 {
+        (IconKind::Cube, theme::CAT_MESH, "MESH")
+    } else {
+        (IconKind::Select, theme::TEXT_MUTED, "")
+    }
+}
+
+#[inline]
+fn matches_filter_flags(flags: u32, filter: OutlinerTypeFilter) -> bool {
     match filter {
         OutlinerTypeFilter::All => true,
-        OutlinerTypeFilter::Lights => {
-            has("directional_light") || has("point_light") || has("spot_light") || has("rect_light") || has("sky_light")
-        }
-        OutlinerTypeFilter::Cameras => has("camera") || has("virtual_camera") || has("camera_brain"),
+        OutlinerTypeFilter::Lights => (flags & FLAG_LIGHT) != 0,
+        OutlinerTypeFilter::Cameras => (flags & FLAG_CAMERA) != 0,
         OutlinerTypeFilter::Geometry => {
-            has("sdf")
-                || has("splat_asset")
-                || has("sprite_extrude")
-                || has("terrain")
-                || has("volume")
-                || has("vegetation")
-                || has("geo_form")
-                || has("arch_build")
-                || has("cable_cloth")
+            (flags
+                & (FLAG_MESH
+                    | FLAG_TERRAIN
+                    | FLAG_VOLUME
+                    | FLAG_VEG
+                    | FLAG_GEO
+                    | FLAG_ARCH
+                    | FLAG_CABLE))
+                != 0
         }
-        OutlinerTypeFilter::Physics => {
-            has("mpm_body") || has("cloth") || has("destructible_voxel") || has("force_field") || has("environment_field")
+        OutlinerTypeFilter::Physics => (flags & (FLAG_MPM | FLAG_DESTRUCT | FLAG_CHEM)) != 0,
+        OutlinerTypeFilter::VfxAndSplines => (flags & (FLAG_VFX | FLAG_SPLINE | FLAG_SEQ)) != 0,
+        OutlinerTypeFilter::Audio => (flags & FLAG_AUDIO) != 0,
+        OutlinerTypeFilter::Scripts => (flags & FLAG_SCRIPT) != 0,
+    }
+}
+
+/// Populate per-entity Outliner visual/filter bitmasks using sparse `hecs` archetype queries
+/// (ZERO reflection calls, ZERO JSON serialization!).
+fn collect_entity_component_flags(world: &GameWorld) -> HashMap<EntityId, u32> {
+    let mut flags: HashMap<EntityId, u32> = HashMap::with_capacity(world.entity_count());
+    macro_rules! mark {
+        ($T:ty, $bit:expr) => {
+            for (_, (&id, _)) in world.ecs.query::<(&EntityId, &$T)>().iter() {
+                *flags.entry(id).or_insert(0) |= $bit;
+            }
+        };
+    }
+    mark!(DirectionalLightComp, FLAG_LIGHT);
+    mark!(PointLightComp, FLAG_LIGHT);
+    mark!(SpotLightComp, FLAG_LIGHT);
+    mark!(RectLightComp, FLAG_LIGHT);
+    mark!(SkyLightComp, FLAG_LIGHT);
+    mark!(CameraComp, FLAG_CAMERA);
+    mark!(VirtualCameraComp, FLAG_CAMERA);
+    mark!(CameraBrainComp, FLAG_CAMERA);
+    mark!(SequencerComp, FLAG_SEQ);
+    mark!(VfxEmitterComp, FLAG_VFX);
+    mark!(RibbonTrailComp, FLAG_VFX);
+    mark!(SplineComp, FLAG_SPLINE);
+    mark!(SplineSweepComp, FLAG_SPLINE);
+    mark!(TerrainComp, FLAG_TERRAIN);
+    mark!(PcgWorldComp, FLAG_PCG);
+    mark!(VolumeComp, FLAG_VOLUME);
+    mark!(EnvironmentFieldComp, FLAG_CHEM);
+    mark!(DestructibleVoxelComp, FLAG_DESTRUCT);
+    mark!(AudioSourceComp, FLAG_AUDIO);
+    mark!(AudioListenerComp, FLAG_AUDIO);
+    mark!(AudioRoomComp, FLAG_AUDIO);
+    mark!(AudioBankComp, FLAG_AUDIO);
+    mark!(CharacterControllerComp, FLAG_CHAR);
+    mark!(NavAgentComp, FLAG_CHAR);
+    mark!(NavGridComp, FLAG_CHAR);
+    mark!(MpmBodyComp, FLAG_MPM);
+    mark!(ClothSheetComp, FLAG_MPM);
+    mark!(ForceFieldComp, FLAG_MPM);
+    mark!(UiCanvasComp, FLAG_UI);
+    mark!(PlayerInputComp, FLAG_UI);
+    mark!(ScriptComp, FLAG_SCRIPT);
+    mark!(AbilitySystemComp, FLAG_SCRIPT);
+    mark!(VegetationComp, FLAG_VEG);
+    mark!(GeoFormComp, FLAG_GEO);
+    mark!(ArchBuildComp, FLAG_ARCH);
+    mark!(CableAndClothComp, FLAG_CABLE);
+    mark!(ProceduralSdfComp, FLAG_MESH);
+    mark!(SplatAssetRefComp, FLAG_MESH);
+    mark!(SpriteExtrudeComp, FLAG_MESH);
+    flags
+}
+
+fn hash_str(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    s.hash(&mut h);
+    h.finish()
+}
+
+fn hash_entity_set(set: &HashSet<EntityId>) -> u64 {
+    let mut xor_acc = set.len() as u64;
+    let mut sum_acc = 0u64;
+    for &id in set {
+        let m = id.0.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        xor_acc ^= m;
+        sum_acc = sum_acc.wrapping_add(m.rotate_left(17));
+    }
+    xor_acc ^ sum_acc.rotate_left(31)
+}
+
+fn entity_matches_self(
+    world: &GameWorld,
+    id: EntityId,
+    flags: u32,
+    needle: &str,
+    filter: OutlinerTypeFilter,
+) -> bool {
+    if !matches_filter_flags(flags, filter) {
+        return false;
+    }
+    if needle.is_empty() {
+        return true;
+    }
+    if id.0.to_string().contains(needle) {
+        return true;
+    }
+    let Some(e) = world.hecs_entity(id) else {
+        return false;
+    };
+    if let Ok(n) = world.ecs.get::<&Name>(e) {
+        if n.0.to_ascii_lowercase().contains(needle) {
+            return true;
         }
-        OutlinerTypeFilter::VfxAndSplines => {
-            has("vfx_emitter") || has("ribbon_trail") || has("spline") || has("spline_sweep") || has("sequencer")
+    }
+    if let Ok(tags) = world.ecs.get::<&Tags>(e) {
+        if tags.0.iter().any(|t| t.to_ascii_lowercase().contains(needle)) {
+            return true;
         }
-        OutlinerTypeFilter::Audio => {
-            has("audio_source") || has("audio_listener") || has("audio_room") || has("audio_bank")
+    }
+    false
+}
+
+fn compute_subtree_matches_memo(
+    world: &GameWorld,
+    id: EntityId,
+    flags_by_id: &HashMap<EntityId, u32>,
+    children_map: &HashMap<EntityId, Vec<EntityId>>,
+    needle: &str,
+    filter: OutlinerTypeFilter,
+    depth: usize,
+    memo: &mut HashMap<EntityId, bool>,
+) -> bool {
+    if depth > 32 {
+        return false;
+    }
+    if let Some(&cached) = memo.get(&id) {
+        return cached;
+    }
+    let flags = flags_by_id.get(&id).copied().unwrap_or(0);
+    let mut matched = entity_matches_self(world, id, flags, needle, filter);
+    if !matched {
+        if let Some(kids) = children_map.get(&id) {
+            for &k in kids {
+                if compute_subtree_matches_memo(
+                    world,
+                    k,
+                    flags_by_id,
+                    children_map,
+                    needle,
+                    filter,
+                    depth + 1,
+                    memo,
+                ) {
+                    matched = true;
+                    break;
+                }
+            }
         }
-        OutlinerTypeFilter::Scripts => has("script") || has("ability_system"),
+    }
+    memo.insert(id, matched);
+    matched
+}
+
+#[allow(clippy::too_many_arguments)]
+fn flatten_outliner_rows(
+    world: &GameWorld,
+    id: EntityId,
+    depth: u16,
+    flags_by_id: &HashMap<EntityId, u32>,
+    children_map: &HashMap<EntityId, Vec<EntityId>>,
+    collapsed_nodes: &HashSet<EntityId>,
+    filtering: bool,
+    needle: &str,
+    filter: OutlinerTypeFilter,
+    memo: &mut HashMap<EntityId, bool>,
+    visited: &mut HashSet<EntityId>,
+    out_rows: &mut Vec<OutlinerRow>,
+) {
+    if depth > 32 || !visited.insert(id) {
+        return;
+    }
+    if filtering
+        && !compute_subtree_matches_memo(
+            world,
+            id,
+            flags_by_id,
+            children_map,
+            needle,
+            filter,
+            0,
+            memo,
+        )
+    {
+        return;
+    }
+    let has_children = children_map.get(&id).map(|v| !v.is_empty()).unwrap_or(false);
+    let flags = flags_by_id.get(&id).copied().unwrap_or(0);
+    let (icon, accent, badge) = badge_from_flags(flags);
+    out_rows.push(OutlinerRow {
+        id,
+        depth,
+        has_children,
+        icon,
+        accent,
+        badge,
+    });
+    let is_collapsed = !filtering && collapsed_nodes.contains(&id);
+    if has_children && !is_collapsed {
+        if let Some(kids) = children_map.get(&id) {
+            for &kid in kids {
+                flatten_outliner_rows(
+                    world,
+                    kid,
+                    depth + 1,
+                    flags_by_id,
+                    children_map,
+                    collapsed_nodes,
+                    filtering,
+                    needle,
+                    filter,
+                    memo,
+                    visited,
+                    out_rows,
+                );
+            }
+        }
+    }
+}
+
+fn rebuild_outliner_rows(
+    world: &GameWorld,
+    collapsed_nodes: &HashSet<EntityId>,
+    needle: &str,
+    filter: OutlinerTypeFilter,
+    out_rows: &mut Vec<OutlinerRow>,
+) {
+    out_rows.clear();
+    let entity_ids = world.entity_ids();
+    let flags_by_id = collect_entity_component_flags(world);
+    let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
+    let mut roots: Vec<EntityId> = Vec::new();
+    for &id in entity_ids {
+        let parent = world
+            .hecs_entity(id)
+            .and_then(|e| world.ecs.get::<&Parent>(e).ok().map(|p| p.0));
+        if let Some(pid) = parent {
+            if world.hecs_entity(pid).is_some() {
+                children_map.entry(pid).or_default().push(id);
+            } else {
+                roots.push(id);
+            }
+        } else {
+            roots.push(id);
+        }
+    }
+    let filtering = !needle.is_empty() || filter != OutlinerTypeFilter::All;
+    let mut memo: HashMap<EntityId, bool> = if filtering {
+        HashMap::with_capacity(entity_ids.len())
+    } else {
+        HashMap::new()
+    };
+    let mut visited: HashSet<EntityId> = HashSet::with_capacity(entity_ids.len());
+    for root_id in roots {
+        flatten_outliner_rows(
+            world,
+            root_id,
+            0,
+            &flags_by_id,
+            &children_map,
+            collapsed_nodes,
+            filtering,
+            needle,
+            filter,
+            &mut memo,
+            &mut visited,
+            out_rows,
+        );
     }
 }
 
@@ -182,7 +559,8 @@ pub fn draw_world_outliner(
 ) -> OutlinerActions {
     let mut actions = OutlinerActions::default();
     let is_playing = host.mode.is_playing();
-    let entity_count = host.active_world().entity_count();
+    let world = host.active_world();
+    let entity_count = world.entity_count();
 
     // ── Header Bar: Search + Filter + Quick Add ──
     ui.horizontal(|ui| {
@@ -219,11 +597,10 @@ pub fn draw_world_outliner(
         });
     });
 
-    // Keep multi_selected pruned to live entities and synced with primary selected_entity
-    let live_ids: HashSet<EntityId> = host.active_world().entity_ids().iter().copied().collect();
-    state.multi_selected.retain(|id| live_ids.contains(id));
+    // Keep multi_selected pruned to live entities in O(|multi_selected|) with ZERO HashSet allocation!
+    state.multi_selected.retain(|&id| world.hecs_entity(id).is_some());
     if let Some(sel) = *selected_entity {
-        if state.multi_selected.is_empty() && live_ids.contains(&sel) {
+        if state.multi_selected.is_empty() && world.hecs_entity(sel).is_some() {
             state.multi_selected.push(sel);
         }
     } else {
@@ -295,107 +672,90 @@ pub fn draw_world_outliner(
         theme::TEXT_MUTED,
     );
 
-    let entities = host.active_world().list_entities(None);
-    let mut by_id: HashMap<EntityId, EntitySummary> = HashMap::with_capacity(entities.len());
-    let mut children_map: HashMap<EntityId, Vec<EntityId>> = HashMap::new();
-    let mut roots: Vec<EntityId> = Vec::new();
-    for ent in entities {
-        let id = ent.id;
-        let parent = ent.parent;
-        by_id.insert(id, ent);
-        if let Some(pid) = parent {
-            children_map.entry(pid).or_default().push(id);
-        } else {
-            roots.push(id);
-        }
-    }
-    for (&id, ent) in &by_id {
-        if let Some(pid) = ent.parent {
-            if !by_id.contains_key(&pid) {
-                roots.push(id);
-            }
+    // Rebuild cached flattened rows ONLY when scene structure (`metadata_version`), search/filter,
+    // or collapse state changes. Zero `list_entities(None)` JSON and zero Play-mode periodic churn!
+    let entity_ids = world.entity_ids();
+    let recent_log = host.bus.recent_log();
+    let cache_key = OutlinerCacheKey {
+        is_playing,
+        metadata_version: world.metadata_version(),
+        entity_count,
+        first_id: entity_ids.first().map(|id| id.0).unwrap_or(0),
+        last_id: entity_ids.last().map(|id| id.0).unwrap_or(0),
+        last_cmd_id: recent_log.last().map(|e| e.id).unwrap_or(0),
+        cmd_log_len: recent_log.len(),
+        can_undo: host.bus.can_undo(),
+        can_redo: host.bus.can_redo(),
+        filter: state.filter,
+        search_hash: hash_str(state.search.trim()),
+        collapsed_hash: hash_entity_set(collapsed_nodes),
+    };
+    if state.force_rebuild || state.cached_key.as_ref() != Some(&cache_key)
+    {
+        let needle = state.search.trim().to_ascii_lowercase();
+        rebuild_outliner_rows(
+            world,
+            collapsed_nodes,
+            &needle,
+            state.filter,
+            &mut state.cached_rows,
+        );
+        state.cached_key = Some(cache_key);
+        state.force_rebuild = false;
+        if is_playing {
+            state.last_play_rebuild = Some(Instant::now());
         }
     }
 
-    let needle = state.search.trim().to_ascii_lowercase();
-    let filtering = !needle.is_empty() || state.filter != OutlinerTypeFilter::All;
+    let filtering = !state.search.trim().is_empty() || state.filter != OutlinerTypeFilter::All;
+    let dragging_script = dragged_asset_uri
+        .map(|u| u.to_ascii_lowercase().ends_with(".luau") || u.to_ascii_lowercase().ends_with(".lua"))
+        .unwrap_or(false);
+    let row_h = 22.0;
+    let total_rows = state.cached_rows.len();
 
-    let mut visited = HashSet::new();
-    let mut row_idx = 0usize;
-    egui::ScrollArea::vertical()
-        .id_salt("ue5_outliner_scroll")
-        .auto_shrink([false, false])
-        .show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            for root_id in roots {
-                draw_outliner_node(
-                    ui,
-                    host,
-                    root_id,
-                    0,
-                    &by_id,
-                    &children_map,
-                    &mut visited,
-                    &mut row_idx,
-                    filtering,
-                    &needle,
-                    state,
-                    selected_entity,
-                    collapsed_nodes,
-                    dragged_asset_uri,
-                    is_playing,
-                    commands_out,
-                    &mut actions,
-                );
-            }
-        });
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        egui::ScrollArea::vertical()
+            .id_salt("ue5_outliner_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, row_h, total_rows, |ui, row_range| {
+                for row_idx in row_range {
+                    let row = state.cached_rows[row_idx];
+                    draw_outliner_row(
+                        ui,
+                        host,
+                        world,
+                        row,
+                        row_idx,
+                        row_h,
+                        filtering,
+                        dragging_script,
+                        state,
+                        selected_entity,
+                        collapsed_nodes,
+                        dragged_asset_uri,
+                        is_playing,
+                        commands_out,
+                        &mut actions,
+                    );
+                }
+            });
+    });
 
     actions
 }
 
-fn subtree_matches(
-    id: EntityId,
-    by_id: &HashMap<EntityId, EntitySummary>,
-    children_map: &HashMap<EntityId, Vec<EntityId>>,
-    needle: &str,
-    filter: OutlinerTypeFilter,
-    depth: usize,
-) -> bool {
-    if depth > 32 {
-        return false;
-    }
-    let Some(ent) = by_id.get(&id) else {
-        return false;
-    };
-    let name_ok = needle.is_empty()
-        || ent.name.to_ascii_lowercase().contains(needle)
-        || ent.id.0.to_string().contains(needle)
-        || ent.tags.iter().any(|t| t.to_ascii_lowercase().contains(needle));
-    if name_ok && matches_type_filter(ent, filter) {
-        return true;
-    }
-    if let Some(kids) = children_map.get(&id) {
-        for &k in kids {
-            if subtree_matches(k, by_id, children_map, needle, filter, depth + 1) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
 #[allow(clippy::too_many_arguments)]
-fn draw_outliner_node(
+fn draw_outliner_row(
     ui: &mut Ui,
     host: &EngineHost,
-    id: EntityId,
-    depth: usize,
-    by_id: &HashMap<EntityId, EntitySummary>,
-    children_map: &HashMap<EntityId, Vec<EntityId>>,
-    visited: &mut HashSet<EntityId>,
-    row_idx: &mut usize,
+    world: &GameWorld,
+    row: OutlinerRow,
+    row_idx: usize,
+    row_h: f32,
     filtering: bool,
-    needle: &str,
+    dragging_script: bool,
     state: &mut OutlinerUiState,
     selected_entity: &mut Option<EntityId>,
     collapsed_nodes: &mut HashSet<EntityId>,
@@ -404,23 +764,25 @@ fn draw_outliner_node(
     commands_out: &mut Vec<(EngineCommand, Option<String>)>,
     actions: &mut OutlinerActions,
 ) {
-    if depth > 32 || !visited.insert(id) {
-        return;
-    }
-    if filtering && !subtree_matches(id, by_id, children_map, needle, state.filter, 0) {
-        return;
-    }
-    let Some(ent) = by_id.get(&id) else {
+    let id = row.id;
+    let Some(e) = world.hecs_entity(id) else {
         return;
     };
-    let has_children = children_map.get(&id).map(|v| !v.is_empty()).unwrap_or(false);
+    let ent_name = world
+        .ecs
+        .get::<&Name>(e)
+        .map(|n| n.0.clone())
+        .unwrap_or_else(|_| format!("Entity_{}", id.0));
+    let ent_active = world.ecs.get::<&Active>(e).map(|a| a.0).unwrap_or(true);
+    let ent_active_in_hierarchy = world.is_entity_effective_active(e);
+    let ent_parent = world.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+
     let is_collapsed = !filtering && collapsed_nodes.contains(&id);
     let is_primary_selected = *selected_entity == Some(id);
     let is_multi_selected = state.multi_selected.contains(&id);
     let is_selected = is_primary_selected || is_multi_selected;
-    let (icon, accent, badge) = entity_visual_badge(ent);
+    let (icon, accent, badge) = (row.icon, row.accent, row.badge);
 
-    let row_h = 22.0;
     let avail_w = ui.available_width();
     let (row_rect, row_resp) = ui.allocate_exact_size(vec2(avail_w, row_h), Sense::click_and_drag());
 
@@ -431,14 +793,10 @@ fn draw_outliner_node(
     let entity_drop_hover = !is_playing
         && state
             .dragged_entity
-            .map(|src| src != id && !host.active_world().is_same_or_descendant(id, src))
+            .map(|src| src != id && !world.is_same_or_descendant(id, src))
             .unwrap_or(false)
         && row_resp.hovered();
 
-    // Check if user is hovering a dragged `.luau` script over this entity
-    let dragging_script = dragged_asset_uri
-        .map(|u| u.to_ascii_lowercase().ends_with(".luau") || u.to_ascii_lowercase().ends_with(".lua"))
-        .unwrap_or(false);
     let script_drop_hover = dragging_script && row_resp.hovered() && !is_playing;
 
     let bg = if script_drop_hover || entity_drop_hover {
@@ -447,7 +805,7 @@ fn draw_outliner_node(
         theme::ACCENT_BLUE_DIM
     } else if row_resp.hovered() {
         theme::BG_HOVER
-    } else if *row_idx % 2 == 1 {
+    } else if row_idx % 2 == 1 {
         Color32::from_rgb(27, 30, 37)
     } else {
         Color32::TRANSPARENT
@@ -481,6 +839,7 @@ fn draw_outliner_node(
                     },
                     None,
                 ));
+                state.force_rebuild = true;
             }
         }
     }
@@ -498,8 +857,6 @@ fn draw_outliner_node(
         }
     }
 
-    *row_idx += 1;
-
     // Interactive child widgets overlaid inside row_rect
     let mut child_ui = ui.new_child(
         egui::UiBuilder::new()
@@ -507,10 +864,10 @@ fn draw_outliner_node(
             .layout(egui::Layout::left_to_right(egui::Align::Center)),
     );
     child_ui.spacing_mut().item_spacing.x = 4.0;
-    child_ui.add_space(6.0 + (depth as f32) * 14.0);
+    child_ui.add_space(6.0 + (row.depth as f32) * 14.0);
 
     // Expand/collapse chevron
-    if has_children {
+    if row.has_children {
         let ch = if is_collapsed { "▸" } else { "▾" };
         if child_ui
             .add(
@@ -525,13 +882,14 @@ fn draw_outliner_node(
             } else {
                 collapsed_nodes.insert(id);
             }
+            state.force_rebuild = true;
         }
     } else {
         child_ui.add_space(14.0);
     }
 
     // Type vector icon
-    let icon_color = if ent.active_in_hierarchy {
+    let icon_color = if ent_active_in_hierarchy {
         accent
     } else {
         theme::TEXT_MUTED
@@ -553,7 +911,7 @@ fn draw_outliner_node(
                 state.renaming = None;
             } else if enter || te.lost_focus() {
                 let new_name = draft.trim().to_string();
-                if !new_name.is_empty() && new_name != ent.name {
+                if !new_name.is_empty() && new_name != ent_name {
                     commands_out.push((
                         EngineCommand::PatchEntity {
                             id,
@@ -564,6 +922,7 @@ fn draw_outliner_node(
                         },
                         None,
                     ));
+                    state.force_rebuild = true;
                 }
                 state.renaming = None;
             }
@@ -571,13 +930,13 @@ fn draw_outliner_node(
     } else {
         let name_col = if is_selected {
             Color32::WHITE
-        } else if ent.active_in_hierarchy {
+        } else if ent_active_in_hierarchy {
             theme::TEXT_PRIMARY
         } else {
             theme::TEXT_MUTED
         };
         let label_resp = child_ui.add(
-            egui::Label::new(egui::RichText::new(&ent.name).color(name_col).size(12.5))
+            egui::Label::new(egui::RichText::new(&ent_name).color(name_col).size(12.5))
                 .truncate()
                 .sense(Sense::click()),
         );
@@ -599,19 +958,19 @@ fn draw_outliner_node(
             }
         }
         if label_resp.double_clicked() && !is_playing {
-            state.renaming = Some((id, ent.name.clone()));
+            state.renaming = Some((id, ent_name.clone()));
         }
     }
 
     // Right side: compact Type badge + Eye visibility toggle
     child_ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
         ui.add_space(4.0);
-        let eye_kind = if ent.active {
+        let eye_kind = if ent_active {
             IconKind::Eye
         } else {
             IconKind::EyeOff
         };
-        let eye_col = if !ent.active {
+        let eye_col = if !ent_active {
             theme::ERROR_RED
         } else if row_resp.hovered() || is_selected {
             theme::TEXT_SECONDARY
@@ -620,14 +979,14 @@ fn draw_outliner_node(
         };
         if !is_playing
             && small_icon_button(ui, eye_kind, eye_col, 18.0)
-                .on_hover_text(if ent.active { "Hide Entity" } else { "Show Entity" })
+                .on_hover_text(if ent_active { "Hide Entity" } else { "Show Entity" })
                 .clicked()
         {
             commands_out.push((
                 EngineCommand::PatchEntity {
                     id,
                     patch: EntityPatch {
-                        active: Some(!ent.active),
+                        active: Some(!ent_active),
                         ..Default::default()
                     },
                 },
@@ -638,7 +997,7 @@ fn draw_outliner_node(
             ui.label(
                 egui::RichText::new(badge)
                     .size(9.5)
-                    .color(if ent.active_in_hierarchy {
+                    .color(if ent_active_in_hierarchy {
                         accent.gamma_multiply(0.85)
                     } else {
                         theme::TEXT_MUTED
@@ -649,7 +1008,7 @@ fn draw_outliner_node(
 
     // Right-click UE5 Outliner Context Menu
     row_resp.context_menu(|ui| {
-        ui.label(egui::RichText::new(format!("#{} {}", id.0, ent.name)).strong());
+        ui.label(egui::RichText::new(format!("#{} {}", id.0, ent_name)).strong());
         ui.separator();
         if ui.button("Focus in Viewport (F)").clicked() {
             *selected_entity = Some(id);
@@ -658,7 +1017,7 @@ fn draw_outliner_node(
         }
         ui.add_enabled_ui(!is_playing, |ui| {
             if ui.button("Rename (F2)").clicked() {
-                state.renaming = Some((id, ent.name.clone()));
+                state.renaming = Some((id, ent_name.clone()));
                 ui.close_menu();
             }
             if ui.button("Duplicate (Ctrl+D)").clicked() {
@@ -674,7 +1033,7 @@ fn draw_outliner_node(
                 commands_out.push((
                     EngineCommand::SpawnEntity {
                         blueprint: EntityBlueprint {
-                            name: format!("{}_Child", ent.name),
+                            name: format!("{}_Child", ent_name),
                             parent: Some(id),
                             ..Default::default()
                         },
@@ -683,7 +1042,7 @@ fn draw_outliner_node(
                 ));
                 ui.close_menu();
             }
-            if ent.parent.is_some() && ui.button("Unparent to Root").clicked() {
+            if ent_parent.is_some() && ui.button("Unparent to Root").clicked() {
                 commands_out.push((
                     EngineCommand::PatchEntity {
                         id,
@@ -694,6 +1053,7 @@ fn draw_outliner_node(
                     },
                     None,
                 ));
+                state.force_rebuild = true;
                 ui.close_menu();
             }
             if ui
@@ -721,32 +1081,6 @@ fn draw_outliner_node(
             }
         });
     });
-
-    if has_children && !is_collapsed {
-        if let Some(kids) = children_map.get(&id) {
-            for &kid in kids {
-                draw_outliner_node(
-                    ui,
-                    host,
-                    kid,
-                    depth + 1,
-                    by_id,
-                    children_map,
-                    visited,
-                    row_idx,
-                    filtering,
-                    needle,
-                    state,
-                    selected_entity,
-                    collapsed_nodes,
-                    dragged_asset_uri,
-                    is_playing,
-                    commands_out,
-                    actions,
-                );
-            }
-        }
-    }
 }
 
 /// Draw the searchable categorized `+ Add Actor` popup menu (shared by Toolbar `+ Add` and Outliner `+`).

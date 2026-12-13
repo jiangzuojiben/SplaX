@@ -2,10 +2,12 @@
 //! Handles deterministic image sequences, animated PNG/WebP frames, real-time streaming `ffmpeg`
 //! raw RGBA pipe decoding, and offscreen RTT `UiCanvasComp` batch syncing.
 
-use crate::ui_bridge::build_world_ui_rtt_batches;
+use crate::ui_bridge::build_dirty_world_ui_rtt_batches;
 use engine_assets::asset_server::AssetServer;
 use engine_core::render_ext::VideoSourceKind;
-use engine_ecs::components::{RectLightComp, SpotLightComp, VideoSourceComp};
+use engine_ecs::components::{
+    EffectiveActive, EntityId, RectLightComp, SpotLightComp, VideoSourceComp,
+};
 use engine_ecs::world::GameWorld;
 use engine_render::dynamic_textures::normalize_slot_name;
 use engine_render::pipeline::SplatRenderer;
@@ -157,11 +159,15 @@ pub struct VideoPlaybackCache {
     static_light_image_slots: HashMap<String, String>,
     /// Elapsed playback time for direct light video URIs (not backed by a `VideoSourceComp`).
     direct_video_time: f32,
+    /// Per-slot RTT UI state cache (`slot_key -> (canvas_hash, pre_render_gen, pre_render_content_ver)`)
+    /// so unchanged RTT UI canvases skip re-rendering and avoid 60 Hz 10-level GPU mipmap regens.
+    last_ui_rtt_state: HashMap<String, (u64, u64, u64)>,
 }
 
 impl VideoPlaybackCache {
     pub fn clear_transient(&mut self) {
         self.last_uploaded_frame.clear();
+        self.last_ui_rtt_state.clear();
     }
 
     pub fn clear_for_scene(&mut self) {
@@ -172,6 +178,7 @@ impl VideoPlaybackCache {
         self.ffmpeg_unavailable_logged.clear();
         self.static_light_image_slots.clear();
         self.direct_video_time = 0.0;
+        self.last_ui_rtt_state.clear();
     }
 }
 
@@ -307,15 +314,15 @@ pub fn sync_dynamic_textures_and_videos(
         cache.direct_video_time = (cache.direct_video_time + dt).max(0.0);
     }
 
-    // 1. Advance and pump VideoSourceComp slots into DynamicTexturePool.
-    let ids = world.entity_ids().to_vec();
-    for &id in &ids {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
+    // 1. Advance and pump VideoSourceComp slots into DynamicTexturePool via sparse hecs query.
+    let mut video_entities: Vec<(EntityId, engine_ecs::hecs::Entity)> = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &VideoSourceComp)>()
+        .iter()
+        .filter_map(|(e, (&id, &eff, _))| eff.0.then_some((id, e)))
+        .collect();
+    video_entities.sort_unstable_by_key(|(id, _)| id.0);
+    for (id, e) in video_entities {
         let Ok(mut vs) = world.ecs.get::<&mut VideoSourceComp>(e) else {
             continue;
         };
@@ -432,39 +439,47 @@ pub fn sync_dynamic_textures_and_videos(
     }
 
     // 2. Resolve direct `RectLightComp.texture_uri` & `SpotLightComp.cookie_uri` assets (static images,
-    //    animated GIF/WebP/APNG, streaming MP4/WebM, or `dyn://` slots) into `DynamicTexturePool`!
+    //    animated GIF/WebP/APNG, streaming MP4/WebM, or `dyn://` slots) via sparse hecs queries!
     let mut light_uri_to_slot: HashMap<String, String> = HashMap::new();
-    let mut pending_uris: Vec<String> = Vec::new();
-    for &id in &ids {
-        if !world.is_effective_active(id) {
+    let mut keyed_uris: Vec<(u64, u8, String)> = Vec::new();
+    for (_, (&id, &eff, rl, vs_opt)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &RectLightComp, Option<&VideoSourceComp>)>()
+        .iter()
+    {
+        if !eff.0 {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(rl) = world.ecs.get::<&RectLightComp>(e) {
-            let u = rl.texture_uri.trim();
-            if !u.is_empty() {
-                pending_uris.push(u.to_string());
-            } else if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
-                let s = vs.target_slot.trim();
-                if !s.is_empty() {
-                    pending_uris.push(format!("dyn://{s}"));
-                }
-            }
-        }
-        if let Ok(sl) = world.ecs.get::<&SpotLightComp>(e) {
-            let u = sl.cookie_uri.trim();
-            if !u.is_empty() {
-                pending_uris.push(u.to_string());
-            } else if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
-                let s = vs.target_slot.trim();
-                if !s.is_empty() {
-                    pending_uris.push(format!("dyn://{s}"));
-                }
+        let u = rl.texture_uri.trim();
+        if !u.is_empty() {
+            keyed_uris.push((id.0, 0, u.to_string()));
+        } else if let Some(vs) = vs_opt {
+            let s = vs.target_slot.trim();
+            if !s.is_empty() {
+                keyed_uris.push((id.0, 0, format!("dyn://{s}")));
             }
         }
     }
+    for (_, (&id, &eff, sl, vs_opt)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &SpotLightComp, Option<&VideoSourceComp>)>()
+        .iter()
+    {
+        if !eff.0 {
+            continue;
+        }
+        let u = sl.cookie_uri.trim();
+        if !u.is_empty() {
+            keyed_uris.push((id.0, 1, u.to_string()));
+        } else if let Some(vs) = vs_opt {
+            let s = vs.target_slot.trim();
+            if !s.is_empty() {
+                keyed_uris.push((id.0, 1, format!("dyn://{s}")));
+            }
+        }
+    }
+    keyed_uris.sort_unstable_by_key(|&(id, ord, _)| (id, ord));
+    let pending_uris: Vec<String> = keyed_uris.into_iter().map(|(_, _, u)| u).collect();
 
     for raw_uri in pending_uris {
         if light_uri_to_slot.contains_key(&raw_uri) {
@@ -557,7 +572,11 @@ pub fn sync_dynamic_textures_and_videos(
     }
     renderer.set_light_texture_uri_map(light_uri_to_slot);
 
-    // 3. Collect offscreen-RTT UiCanvasComp batches.
-    let rtt_batches = build_world_ui_rtt_batches(world);
+    // 3. Collect dirty offscreen-RTT UiCanvasComp batches (skipping unchanged slots to avoid 60 Hz mipmap regens).
+    let rtt_batches = build_dirty_world_ui_rtt_batches(
+        world,
+        &mut cache.last_ui_rtt_state,
+        renderer.dynamic_textures(),
+    );
     renderer.set_ui_rtt_batches(rtt_batches);
 }

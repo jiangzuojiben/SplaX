@@ -18,14 +18,15 @@ mod canvas_view;
 mod ipc_bridge;
 mod monitor_view;
 mod templates_view;
+mod tools;
 
-use canvas_view::{CanvasViewState, draw_canvas_view};
+use canvas_view::{CanvasViewState, draw_canvas_view, draw_lightbox_modal};
 use engine_command::CapabilityScope;
 use engine_pipeline::{
     AgentCallEvent, ArtifactKind, GateEvalContext, HarnessMonitorStats, HarnessProvidersFile,
-    HarnessSession, MasterLightRigPreset, WorkflowDefinition, discover_workflow_templates,
-    list_light_rigs, load_providers_config, load_trajectory_events, run_artifacts_dir,
-    save_providers_config, save_workflow_template,
+    HarnessSession, MasterLightRigPreset, ShowLookPreset, WorkflowDefinition,
+    discover_workflow_templates, list_color_looks, list_light_rigs, load_providers_config,
+    load_trajectory_events, run_artifacts_dir, save_providers_config, save_workflow_template,
 };
 use ipc_bridge::{AsyncIpcBridge, BridgeReply, ConnectionTarget, InstanceDescriptor, discover_instances};
 use monitor_view::{MonitorViewState, draw_monitor_view};
@@ -34,6 +35,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use templates_view::{TemplatesViewState, draw_templates_view};
+use tools::{HarnessToolAction, HarnessToolsState, draw_tools_workspace};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::WindowEvent;
@@ -43,6 +45,7 @@ use winit::window::{Window, WindowId};
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 enum TopTab {
     CanvasWorkflow,
+    HarnessTools,
     LiveMonitor,
     TemplatesAndMemory,
 }
@@ -114,11 +117,12 @@ struct HarnessAppState {
     session: Option<HarnessSession>,
     templates: Vec<WorkflowDefinition>,
     providers: HarnessProvidersFile,
+    color_looks: Vec<ShowLookPreset>,
     light_rigs: Vec<MasterLightRigPreset>,
-    last_lighting_qc: Option<serde_json::Value>,
 
     active_tab: TopTab,
     canvas_ui: CanvasViewState,
+    tools_ui: HarnessToolsState,
     monitor_ui: MonitorViewState,
     templates_ui: TemplatesViewState,
 
@@ -200,6 +204,7 @@ impl HarnessAppState {
 
         let templates = discover_workflow_templates(&workspace_root);
         let providers = load_providers_config(&workspace_root);
+        let color_looks = list_color_looks(&workspace_root);
         let light_rigs = list_light_rigs(&workspace_root);
         let session = HarnessSession::load_active(&workspace_root).ok().flatten();
         let mut monitor_events = Vec::new();
@@ -234,10 +239,11 @@ impl HarnessAppState {
             session,
             templates,
             providers,
+            color_looks,
             light_rigs,
-            last_lighting_qc: None,
             active_tab: TopTab::CanvasWorkflow,
             canvas_ui: CanvasViewState::default(),
+            tools_ui: HarnessToolsState::default(),
             monitor_ui: MonitorViewState::default(),
             templates_ui: TemplatesViewState::default(),
             show_new_workflow_modal: cli.initial_workflow.is_some(),
@@ -462,7 +468,20 @@ impl HarnessAppState {
             "workflow_mut" => {
                 if let Some(lqc) = val.get("lighting_qc_report") {
                     if !lqc.is_null() {
-                        self.last_lighting_qc = Some(lqc.clone());
+                        self.tools_ui.last_lighting_qc = Some(lqc.clone());
+                    }
+                }
+                if let Some(gqc) = val.get("grading_qc_report") {
+                    if !gqc.is_null() {
+                        self.tools_ui.last_grading_qc = Some(gqc.clone());
+                    }
+                }
+                if let Some(sp) = val.get("scopes_path").and_then(|v| v.as_str()) {
+                    self.tools_ui.last_scopes_png = Some(PathBuf::from(sp));
+                }
+                if let Some(tel) = val.get("telemetry") {
+                    if !tel.is_null() {
+                        self.tools_ui.last_scopes_telemetry = Some(tel.clone());
                     }
                 }
                 if let Some(sess_v) = val.get("session") {
@@ -504,7 +523,7 @@ impl HarnessAppState {
                     .and_then(|v| v.as_str())
                     .unwrap_or("Lighting QC completed")
                     .to_string();
-                self.last_lighting_qc = Some(val);
+                self.tools_ui.last_lighting_qc = Some(val);
                 self.status_banner = sum;
             }
             "lookdev_rig" => {
@@ -517,6 +536,55 @@ impl HarnessAppState {
                     self.status_banner = format!("Saved Master Light Rig -> {p}");
                 } else if let Some(n) = val.get("applied_name").and_then(|v| v.as_str()) {
                     self.status_banner = format!("Applied Master Light Rig '{n}' to Studio");
+                }
+            }
+            "color_scopes" => {
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.tools_ui.last_scopes_png = Some(PathBuf::from(p));
+                    self.status_banner = format!("Captured 4-Panel Video Scopes -> {p}");
+                }
+                if let Some(tel) = val.get("telemetry") {
+                    if !tel.is_null() {
+                        self.tools_ui.last_scopes_telemetry = Some(tel.clone());
+                    }
+                }
+            }
+            "color_grading_audit" => {
+                let sum = val
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("DI Color Grading QC completed")
+                    .to_string();
+                if let Some(sc) = val.get("scopes") {
+                    if !sc.is_null() {
+                        self.tools_ui.last_scopes_telemetry = Some(sc.clone());
+                    }
+                }
+                self.tools_ui.last_grading_qc = Some(val);
+                self.status_banner = sum;
+            }
+            "color_lut" => {
+                let act = val.get("action").and_then(|v| v.as_str()).unwrap_or("ok");
+                let path = val.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                self.status_banner = match act {
+                    "import" => format!("Loaded .cube 3D LUT into GPU 32³ baker -> {path}"),
+                    "clear" => "Cleared external .cube 3D LUT (restored identity)".to_string(),
+                    "export" => format!("Exported 33³ .cube 3D LUT -> {path}"),
+                    _ => format!("Color LUT ({act}) completed"),
+                };
+            }
+            "color_look_preset" => {
+                self.color_looks = list_color_looks(&self.workspace_root);
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.status_banner = format!("Saved Show Look preset -> {p}");
+                } else if let Some(n) = val.get("applied_name").and_then(|v| v.as_str()) {
+                    self.status_banner = format!("Applied Show Look '{n}' to Studio");
+                }
+            }
+            "debug_sheet" => {
+                if let Some(p) = val.get("path").and_then(|v| v.as_str()) {
+                    self.tools_ui.last_aov_png = Some(PathBuf::from(p));
+                    self.status_banner = format!("Captured 3x3 AOV sheet -> {p}");
                 }
             }
             _ => {}
@@ -673,7 +741,252 @@ impl HarnessAppState {
                     }
                 }
             }
+            "skip_optional" => {
+                if let Some(ref mut sess) = self.session {
+                    let note = action_payload.get("note").and_then(|v| v.as_str());
+                    if let Some(ref mut wf) = sess.workflow {
+                        match wf.skip_optional_node("director", note) {
+                            Ok(out) => {
+                                self.canvas_ui.selected_node_id = Some(wf.current_node_id.clone());
+                                let _ = sess.save_to_workspace(&self.workspace_root, true);
+                                self.status_banner = format!("{out:?}");
+                            }
+                            Err(e) => self.status_banner = e,
+                        }
+                    }
+                }
+            }
+            "add_tool_card" => {
+                if let Some(ref mut sess) = self.session {
+                    let tool_id = action_payload.get("tool_id").and_then(|v| v.as_str()).unwrap_or("");
+                    let title = action_payload.get("title").and_then(|v| v.as_str()).unwrap_or(tool_id);
+                    let subtitle = action_payload.get("subtitle").and_then(|v| v.as_str()).unwrap_or("");
+                    let pos = action_payload
+                        .get("pos")
+                        .and_then(|v| v.as_array())
+                        .filter(|a| a.len() >= 2)
+                        .map(|a| [a[0].as_f64().unwrap_or(400.0) as f32, a[1].as_f64().unwrap_or(445.0) as f32])
+                        .unwrap_or([400.0, 445.0]);
+                    if let Some(ref mut wf) = sess.workflow {
+                        match wf.add_tool_card(tool_id, title, subtitle, pos) {
+                            Ok(nid) => {
+                                self.canvas_ui.selected_node_id = Some(nid.clone());
+                                let _ = sess.save_to_workspace(&self.workspace_root, true);
+                                self.status_banner = format!("Added Canvas ToolCard '{nid}'");
+                            }
+                            Err(e) => self.status_banner = e,
+                        }
+                    }
+                }
+            }
+            "remove_tool_card" => {
+                if let Some(ref mut sess) = self.session {
+                    let node = action_payload.get("node").and_then(|v| v.as_str()).unwrap_or("");
+                    if let Some(ref mut wf) = sess.workflow {
+                        match wf.remove_tool_card(node) {
+                            Ok(()) => {
+                                let _ = sess.save_to_workspace(&self.workspace_root, true);
+                                self.status_banner = format!("Removed ToolCard '{node}'");
+                            }
+                            Err(e) => self.status_banner = e,
+                        }
+                    }
+                }
+            }
             _ => {}
+        }
+    }
+
+    fn dispatch_tool_actions(&mut self, actions: Vec<HarnessToolAction>) {
+        for act in actions {
+            match act {
+                HarnessToolAction::InitGradingBaseline { node_id } => {
+                    self.dispatch_workflow_action(json!({
+                        "action": "init_grading_baseline",
+                        "node": node_id,
+                    }));
+                }
+                HarnessToolAction::CaptureColorScopes { attach_to_node } => {
+                    if let Some(nid) = attach_to_node {
+                        self.dispatch_workflow_action(json!({
+                            "action": "attach_artifact",
+                            "node": nid,
+                            "kind": "scopes_sheet",
+                            "title": "4-Panel Video Scopes",
+                            "capture_pass": "scopes_sheet",
+                            "actor": "harness",
+                        }));
+                    }
+                    if let Some(target) = self.connected_target.clone() {
+                        let out_dir = self.workspace_root.join(".splax").join("tools_cache");
+                        let _ = std::fs::create_dir_all(&out_dir);
+                        let out_png = out_dir.join("latest_video_scopes.png");
+                        self.bridge.call_rpc(
+                            "color_scopes",
+                            target,
+                            "engine.color_scopes",
+                            json!({
+                                "out": out_png.display().to_string(),
+                                "width": 640,
+                                "height": 360,
+                            }),
+                        );
+                    }
+                }
+                HarnessToolAction::RunGradingAudit => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_grading_audit",
+                            target,
+                            "engine.color_grading_audit",
+                            json!({}),
+                        );
+                    }
+                }
+                HarnessToolAction::ImportCubeLut { path, intensity, domain } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_lut",
+                            target,
+                            "engine.color_lut",
+                            json!({
+                                "action": "import",
+                                "path": path,
+                                "intensity": intensity,
+                                "domain": domain,
+                            }),
+                        );
+                    }
+                }
+                HarnessToolAction::ClearCubeLut => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_lut",
+                            target,
+                            "engine.color_lut",
+                            json!({ "action": "clear" }),
+                        );
+                    }
+                }
+                HarnessToolAction::ExportCubeLut { path, title } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_lut",
+                            target,
+                            "engine.color_lut",
+                            json!({ "action": "export", "path": path, "title": title }),
+                        );
+                    }
+                }
+                HarnessToolAction::SaveColorLook { id, name, include_optical } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_look_preset",
+                            target,
+                            "engine.color_look_preset",
+                            json!({
+                                "action": "save",
+                                "id": id,
+                                "name": name,
+                                "include_optical_finishing": include_optical,
+                            }),
+                        );
+                    }
+                }
+                HarnessToolAction::ApplyColorLook { id } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "color_look_preset",
+                            target,
+                            "engine.color_look_preset",
+                            json!({ "action": "apply", "id": id }),
+                        );
+                    }
+                }
+                HarnessToolAction::LockLightingBaseline { node_id } => {
+                    self.dispatch_workflow_action(json!({
+                        "action": "lock_baseline",
+                        "node": node_id,
+                    }));
+                }
+                HarnessToolAction::LookdevRig { action } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "lookdev_rig",
+                            target,
+                            "engine.lighting_lookdev_rig",
+                            json!({ "action": action, "radius": 0.32 }),
+                        );
+                    }
+                }
+                HarnessToolAction::CapturePassArtifact { node_id, kind, title, pass } => {
+                    if let Some(nid) = node_id {
+                        self.dispatch_workflow_action(json!({
+                            "action": "attach_artifact",
+                            "node": nid,
+                            "kind": kind,
+                            "title": title,
+                            "capture_pass": pass,
+                            "actor": "harness",
+                        }));
+                    } else if let Some(target) = self.connected_target.clone() {
+                        let out_dir = self.workspace_root.join(".splax").join("tools_cache");
+                        let _ = std::fs::create_dir_all(&out_dir);
+                        let out_png = out_dir.join("latest_aov_sheet.png");
+                        self.bridge.call_rpc(
+                            "debug_sheet",
+                            target,
+                            "engine.render_debug_sheet",
+                            json!({
+                                "preset": self.tools_ui.aov_preset,
+                                "out": out_png.display().to_string(),
+                            }),
+                        );
+                    }
+                }
+                HarnessToolAction::RunLightingAudit => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "lighting_audit",
+                            target,
+                            "engine.lighting_audit",
+                            json!({}),
+                        );
+                    }
+                }
+                HarnessToolAction::SaveLightRig { id, name } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "light_rig_preset",
+                            target,
+                            "engine.lighting_rig_preset",
+                            json!({ "action": "save", "id": id, "name": name }),
+                        );
+                    }
+                }
+                HarnessToolAction::ApplyLightRig { id } => {
+                    if let Some(target) = self.connected_target.clone() {
+                        self.bridge.call_rpc(
+                            "light_rig_preset",
+                            target,
+                            "engine.lighting_rig_preset",
+                            json!({ "action": "apply", "id": id }),
+                        );
+                    }
+                }
+                HarnessToolAction::OpenLightbox { title, path } => {
+                    self.canvas_ui.lightbox_image = Some((title, path));
+                }
+                HarnessToolAction::RefreshPresets => {
+                    self.color_looks = list_color_looks(&self.workspace_root);
+                    self.light_rigs = list_light_rigs(&self.workspace_root);
+                    self.status_banner = format!(
+                        "Refreshed {} Show Look(s) & {} Master Light Rig(s)",
+                        self.color_looks.len(),
+                        self.light_rigs.len()
+                    );
+                }
+            }
         }
     }
 
@@ -775,9 +1088,19 @@ impl HarnessAppState {
                         .unwrap_or("Dropped Reference")
                         .to_string();
                     self.attach_local_image_to_node(&target_node, &title, path, "human_drop");
+                } else if ext == "cube" {
+                    let lut_str = path.display().to_string();
+                    self.tools_ui.lut_path_input = lut_str.clone();
+                    let intensity = self.tools_ui.lut_intensity;
+                    let domain = self.tools_ui.lut_domain.clone();
+                    self.dispatch_tool_actions(vec![HarnessToolAction::ImportCubeLut {
+                        path: lut_str,
+                        intensity,
+                        domain,
+                    }]);
                 } else {
                     self.status_banner = format!(
-                        "Dropped '{}': drop PNG/JPG/WebP/BMP images to attach to Reference Board",
+                        "Dropped '{}': drop PNG/JPG/WebP/BMP images or .cube 3D LUT files",
                         path.display()
                     );
                 }
@@ -877,6 +1200,11 @@ impl HarnessAppState {
                         &mut self.active_tab,
                         TopTab::CanvasWorkflow,
                         "Canvas Workflow",
+                    );
+                    ui.selectable_value(
+                        &mut self.active_tab,
+                        TopTab::HarnessTools,
+                        "Harness Tools",
                     );
                     ui.selectable_value(&mut self.active_tab, TopTab::LiveMonitor, "Live Monitor");
                     ui.selectable_value(
@@ -1015,9 +1343,11 @@ impl HarnessAppState {
                     &self.workspace_root,
                     self.session.as_mut(),
                     &self.providers,
-                    self.last_lighting_qc.as_ref(),
+                    &self.color_looks,
+                    &self.light_rigs,
                     connected,
                     &mut self.canvas_ui,
+                    &mut self.tools_ui,
                 );
                 if actions.open_new_workflow_modal {
                     self.show_new_workflow_modal = true;
@@ -1095,6 +1425,27 @@ impl HarnessAppState {
                         "actor": "director",
                     }));
                 }
+                if actions.skip_optional_current_node {
+                    self.dispatch_workflow_action(json!({
+                        "action": "skip_optional",
+                        "actor": "director",
+                    }));
+                }
+                if let Some((tid, title, sub, pos)) = actions.add_tool_card {
+                    self.dispatch_workflow_action(json!({
+                        "action": "add_tool_card",
+                        "tool_id": tid,
+                        "title": title,
+                        "subtitle": sub,
+                        "pos": [pos[0], pos[1]],
+                    }));
+                }
+                if let Some(rm_id) = actions.remove_tool_card {
+                    self.dispatch_workflow_action(json!({
+                        "action": "remove_tool_card",
+                        "node": rm_id,
+                    }));
+                }
                 if let Some(ckpt_name) = actions.save_checkpoint {
                     if let Some(target) = self.connected_target.clone() {
                         self.bridge.call_rpc(
@@ -1141,51 +1492,23 @@ impl HarnessAppState {
                 if let Some(msg) = actions.copy_prompt_feedback {
                     self.status_banner = msg;
                 }
-                if let Some(node_id) = actions.lock_lighting_baseline {
-                    self.dispatch_workflow_action(json!({
-                        "action": "lock_baseline",
-                        "node": node_id,
-                    }));
+                if !actions.tool_actions.is_empty() {
+                    self.dispatch_tool_actions(actions.tool_actions);
                 }
-                if let Some(act) = actions.lookdev_rig_action {
-                    if let Some(target) = self.connected_target.clone() {
-                        self.bridge.call_rpc(
-                            "lookdev_rig",
-                            target,
-                            "engine.lighting_lookdev_rig",
-                            json!({ "action": act, "radius": 0.32 }),
-                        );
-                    }
-                }
-                if let Some((node_id, kind, title, pass)) = actions.capture_pass_artifact {
-                    self.dispatch_workflow_action(json!({
-                        "action": "attach_artifact",
-                        "node": node_id,
-                        "kind": kind,
-                        "title": title,
-                        "capture_pass": pass,
-                        "actor": "harness",
-                    }));
-                }
-                if actions.run_lighting_audit {
-                    if let Some(target) = self.connected_target.clone() {
-                        self.bridge.call_rpc(
-                            "lighting_audit",
-                            target,
-                            "engine.lighting_audit",
-                            json!({}),
-                        );
-                    }
-                }
-                if let Some((rig_id, rig_name)) = actions.save_light_rig_preset {
-                    if let Some(target) = self.connected_target.clone() {
-                        self.bridge.call_rpc(
-                            "light_rig_preset",
-                            target,
-                            "engine.lighting_rig_preset",
-                            json!({ "action": "save", "id": rig_id, "name": rig_name }),
-                        );
-                    }
+            }
+            TopTab::HarnessTools => {
+                let tool_actions = draw_tools_workspace(
+                    ctx,
+                    ui,
+                    &self.workspace_root,
+                    connected,
+                    &self.color_looks,
+                    &self.light_rigs,
+                    &mut self.canvas_ui.textures,
+                    &mut self.tools_ui,
+                );
+                if !tool_actions.is_empty() {
+                    self.dispatch_tool_actions(tool_actions);
                 }
             }
             TopTab::LiveMonitor => {
@@ -1334,6 +1657,7 @@ impl HarnessAppState {
                 self.show_new_workflow_modal = false;
             }
         }
+        draw_lightbox_modal(ctx, &mut self.canvas_ui);
     }
 }
 

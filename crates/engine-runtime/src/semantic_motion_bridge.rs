@@ -3,54 +3,65 @@
 //! with zero-copy `Edit <-> Play <-> Stop` rollback via `GpuSplatPool::rest_splats_buf`.
 
 use crate::host::EngineHost;
-use engine_ecs::components::{GlobalTransform, Transform};
+use engine_ecs::components::{EffectiveActive, EntityId, GlobalTransform};
 use engine_gpu::semantic_motion::{SemanticMotionEntityBinding, SemanticMotionFrameParams};
 use engine_splat::SemanticMotionComp;
-use glam::Mat4;
+use engine_splat::types::SplatGpu;
 
 impl EngineHost {
-    /// Scan the active world for entities carrying `SemanticMotionComp` and upload GPU bindings.
+    /// Scan the active world for entities carrying `SemanticMotionComp` via sparse `hecs` query
+    /// and upload GPU bindings, pre-resolving direct `rule_idx` and filtering static splats
+    /// whenever authoritative `rest_splats` are resident in `self.pool_splats_cpu`.
     pub fn sync_semantic_motion_bindings(&mut self, device: &wgpu::Device) {
-        let is_playing = self.mode.is_playing();
-        let world = self.active_world();
-        let mut bindings: Vec<SemanticMotionEntityBinding> = Vec::new();
+        let use_cpu_rest = self.mpm.particle_count() == 0
+            && self.pool.base_splat_count > 0
+            && self.pool_splats_cpu.len() >= self.pool.base_splat_count as usize;
+        self.sync_semantic_motion_bindings_inner(device, use_cpu_rest, None);
+    }
 
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
-                continue;
-            }
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            let Ok(sm) = world.ecs.get::<&SemanticMotionComp>(e) else {
-                continue;
-            };
-            if !sm.enabled || sm.rules.is_empty() {
-                continue;
-            }
-            if !is_playing && !sm.preview_in_edit {
-                continue;
-            }
-            let Some(&inst_idx) = self.entity_to_instance.get(&id) else {
-                continue;
-            };
-            let Some((splat_start, splat_count)) = self.pool.base_instance_range(inst_idx) else {
-                continue;
-            };
-            let model = world
+    /// Explicit-splat variant for callers (including MPM assembly) that already hold the fresh
+    /// `rest_splats` slice before assigning `self.pool_splats_cpu`.
+    pub fn sync_semantic_motion_bindings_with_splats(
+        &mut self,
+        device: &wgpu::Device,
+        rest_splats: &[SplatGpu],
+    ) {
+        self.sync_semantic_motion_bindings_inner(device, false, Some(rest_splats));
+    }
+
+    fn sync_semantic_motion_bindings_inner(
+        &mut self,
+        device: &wgpu::Device,
+        use_pool_splats_cpu: bool,
+        explicit_rest_splats: Option<&[SplatGpu]>,
+    ) {
+        let is_playing = self.mode.is_playing();
+        let mut bindings: Vec<SemanticMotionEntityBinding> = {
+            let world = self.active_world();
+            world
                 .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .or_else(|_| world.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
-                .unwrap_or(Mat4::IDENTITY);
-            bindings.push(SemanticMotionEntityBinding {
-                entity_id: id.0,
-                model,
-                splat_start,
-                splat_count,
-                rules: sm.rules.clone(),
-            });
-        }
+                .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &SemanticMotionComp)>()
+                .iter()
+                .filter_map(|(_, (&id, &eff, &gt, sm))| {
+                    if !eff.0 || !sm.enabled || sm.rules.is_empty() {
+                        return None;
+                    }
+                    if !is_playing && !sm.preview_in_edit {
+                        return None;
+                    }
+                    let &inst_idx = self.entity_to_instance.get(&id)?;
+                    let (splat_start, splat_count) = self.pool.base_instance_range(inst_idx)?;
+                    Some(SemanticMotionEntityBinding {
+                        entity_id: id.0,
+                        model: gt.0,
+                        splat_start,
+                        splat_count,
+                        rules: sm.rules.clone(),
+                    })
+                })
+                .collect()
+        };
+        bindings.sort_unstable_by_key(|b| b.entity_id);
 
         if bindings.is_empty() {
             if self.gpu_semantic_motion.is_active() {
@@ -58,6 +69,15 @@ impl EngineHost {
             } else {
                 self.gpu_semantic_motion.clear();
             }
+        } else if let Some(rest) = explicit_rest_splats {
+            self.gpu_semantic_motion
+                .set_bindings_with_splats(device, &bindings, rest);
+        } else if use_pool_splats_cpu {
+            self.gpu_semantic_motion.set_bindings_with_splats(
+                device,
+                &bindings,
+                &self.pool_splats_cpu,
+            );
         } else {
             self.gpu_semantic_motion.set_bindings(device, &bindings);
         }

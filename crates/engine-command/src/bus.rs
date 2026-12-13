@@ -713,6 +713,14 @@ impl CommandBus {
                 );
                 return Err(diag.to_tagged_string());
             }
+            if policy.scope == crate::tool_registry::CapabilityScope::GradingAuthor {
+                if let Err(diag) = crate::tool_registry::check_command_allowed_in_grading_scope(
+                    cmd,
+                    &format!("commands[{idx}]"),
+                ) {
+                    return Err(diag.to_tagged_string());
+                }
+            }
             if policy.scope == crate::tool_registry::CapabilityScope::LightingAuthor {
                 if let Err(diag) = crate::tool_registry::check_command_allowed_in_lighting_scope(
                     &state.world,
@@ -801,7 +809,23 @@ impl CommandBus {
             }
         }
 
-        let before = state.capture_undo_snapshot();
+        // Skip redundant `before` SceneDoc snapshot when coalescing into the top undo record
+        // (the coalesced record retains its original pre-drag `before` snapshot; rollback on a
+        // rare single-command error restores `top.after`).
+        let can_coalesce_with_top = !policy.dry_run
+            && cmds.len() == 1
+            && coalesce_key.is_some_and(|ck| {
+                self.redo_stack.is_empty()
+                    && self
+                        .undo_stack
+                        .last()
+                        .is_some_and(|top| top.coalesce_key.as_deref() == Some(ck) && top.source == source)
+            });
+        let before = if can_coalesce_with_top {
+            None
+        } else {
+            Some(state.capture_undo_snapshot())
+        };
         let hooks_len = state.pending_runtime_hooks.len();
         let dirty_before = state.dirty.clone();
         let stale_before = state.baked_world_stale;
@@ -837,7 +861,11 @@ impl CommandBus {
                 Err(err) => {
                     // Atomic rollback on batch failure (preserving exact GPU bounds, stale bit, hooks & dirty set)
                     state.pending_runtime_hooks.truncate(hooks_len);
-                    let _ = state.restore_undo_snapshot(&before);
+                    if let Some(ref snap) = before {
+                        let _ = state.restore_undo_snapshot(snap);
+                    } else if let Some(top) = self.undo_stack.last() {
+                        let _ = state.restore_undo_snapshot(&top.after);
+                    }
                     state.dirty = dirty_before;
                     state.baked_world_stale = stale_before;
                     state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
@@ -849,7 +877,9 @@ impl CommandBus {
         if policy.dry_run {
             let preview_dirty = batch_dirty.flags;
             state.pending_runtime_hooks.truncate(hooks_len);
-            let _ = state.restore_undo_snapshot(&before);
+            if let Some(ref snap) = before {
+                let _ = state.restore_undo_snapshot(snap);
+            }
             state.dirty = dirty_before;
             state.baked_world_stale = stale_before;
             state.set_scene_metrics(bmin_before, bmax_before, splat_hint_before);
@@ -917,6 +947,12 @@ impl CommandBus {
                     }
                 }
             }
+            let before = before.unwrap_or_else(|| {
+                self.undo_stack
+                    .last()
+                    .map(|top| top.after.clone())
+                    .unwrap_or_else(|| after.clone())
+            });
             self.push_undo(UndoRecord {
                 id,
                 source,

@@ -28,8 +28,8 @@ use engine_audio::{
     measure_energy, render_waveform_spectrum_rgba8, write_wav_file,
 };
 use engine_chemistry::{
-    ChemistryEventKind, ElementKind, EnvironmentFieldComp, pack_chemistry_rgba32f,
-    render_heatmap_rgba8, step_environment_field,
+    ChemistryEventKind, ElementKind, EnvironmentFieldComp, render_heatmap_rgba8,
+    step_environment_field, texture::pack_chemistry_rgba32f_into,
 };
 use engine_command::bus::{CommandBus, EngineState, PresetLoaderFn};
 use engine_command::command::{CommandReceipt, CommandSource, EngineCommand, EngineQuery};
@@ -40,8 +40,8 @@ use engine_core::input::InputState;
 use engine_core::render_settings::RenderSettings;
 use engine_destruct::{BlastResult, DestructibleVoxelComp};
 use engine_ecs::components::{
-    CsgGroupComp, DirectionalLightComp, EntityId, GlobalTransform, MpmBodyComp, MpmMaterialKind,
-    Name, Parent, SplatAssetRefComp, Transform,
+    CsgGroupComp, DirectionalLightComp, EffectiveActive, EntityId, GlobalTransform, MpmBodyComp,
+    MpmMaterialKind, Name, Parent, SplatAssetRefComp, Transform,
 };
 use engine_ecs::plugin::{EngineHookRegistry, PluginRegistry, Resources};
 use engine_ecs::world::{EntityBlueprint, GameWorld};
@@ -324,6 +324,21 @@ pub struct EngineHost {
     spxg_stream_stats: SpxgStreamRuntimeStats,
     spxg_stream_started_at: Option<engine_core::time::Instant>,
     spxg_last_gi_milestone_pct: u32,
+    /// Deferred SPXG v2 milestone/completion static shadow + GI burst executed on the following tick
+    /// with a reduced page budget so PCIe streaming and static shadow rebuild never collide.
+    pending_spxg_milestone_refresh: bool,
+    pending_spxg_gi_burst: u32,
+    /// 10 Hz accumulator for continuous wildfire/melt voxel carving (reset to `0.10` on Play/Stop/Fire-inject
+    /// so tick 0 always runs immediately for deterministic unit tests).
+    wildfire_accum_dt: f32,
+    /// Reusable `Rgba32Float` chemistry texture staging buffer (zero per-tick heap allocations).
+    chem_rgba_scratch: Vec<[f32; 4]>,
+    /// Cached CVar string snapshot for `push_script_runtime_snapshot`, rebuilt only when CVars mutate.
+    cached_cvar_snapshot: HashMap<String, String>,
+    cvar_snapshot_dirty: bool,
+    /// Cached scene world bounds `(pool_generation, base_instance_write_count, bmin, bmax)` avoiding
+    /// 16,000+ Mat4 corner transforms per frame on large ECS scenes.
+    cached_world_bounds: Option<(u64, u64, Vec3, Vec3)>,
 }
 
 fn load_project_input_engine(project: &ProjectContext) -> engine_input::EnhancedInputEngine {
@@ -764,6 +779,13 @@ impl EngineHost {
             spxg_stream_stats: SpxgStreamRuntimeStats::default(),
             spxg_stream_started_at: None,
             spxg_last_gi_milestone_pct: 0,
+            pending_spxg_milestone_refresh: false,
+            pending_spxg_gi_burst: 0,
+            wildfire_accum_dt: 0.10,
+            chem_rgba_scratch: Vec::new(),
+            cached_cvar_snapshot: HashMap::new(),
+            cvar_snapshot_dirty: true,
+            cached_world_bounds: None,
         };
         host.load_project_vfx_assets();
         // Execute initial sync stages ONCE — zero double-baking!
@@ -887,6 +909,7 @@ impl EngineHost {
         }
         self.enhanced_input = load_project_input_engine(&project);
         self.debug_cvars = load_project_debug_cvars(&project);
+        self.cvar_snapshot_dirty = true;
         self.project = project;
     }
 
@@ -1400,6 +1423,10 @@ impl EngineHost {
         self.spxg_stream_stats = SpxgStreamRuntimeStats::default();
         self.spxg_stream_started_at = None;
         self.spxg_last_gi_milestone_pct = 0;
+        self.pending_spxg_milestone_refresh = false;
+        self.pending_spxg_gi_burst = 0;
+        self.cached_world_bounds = None;
+        self.chem_rgba_scratch.clear();
         // Warm TerrainComp & DestructibleVoxelComp caches once per scene/edit rebuild so Studio
         // brush raycasts, Inspector stats, and GPU baking hit zero-copy `*_cow()` at 60 FPS.
         for (_, tc) in self
@@ -1432,6 +1459,19 @@ impl EngineHost {
                 &mut self.pool,
             );
             self.entity_to_instance = meta.entity_to_instance.clone();
+            self.entity_to_material.clear();
+            for (&eid, &inst_idx) in &self.entity_to_instance {
+                if let Some(inst) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    let mat_slot = inst.material_id();
+                    let is_per_splat = (inst.entity_id_flags[2]
+                        & engine_gpu::splat_pool::INSTANCE_FLAG_PER_SPLAT_MAT)
+                        != 0;
+                    if mat_slot > 0 && !is_per_splat {
+                        self.entity_to_material.insert(eid, mat_slot);
+                    }
+                }
+            }
+            self.cached_world_bounds = None;
             if self.mpm.particle_count() > 0 {
                 // Mark MPM-owned world-live instances as dynamic shadow casters so static
                 // architecture shadows remain cached while MPM particles cast live overlay shadows.
@@ -1459,8 +1499,8 @@ impl EngineHost {
             let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
             let wind_bindings = meta.wind_foliage_bindings.clone();
-            self.upload_wind_foliage_bindings(device, &wind_bindings);
-            self.sync_semantic_motion_bindings(device);
+            self.upload_wind_foliage_bindings_filtered(device, &wind_bindings, &wb.splats);
+            self.sync_semantic_motion_bindings_with_splats(device, &wb.splats);
             self.mpm_meta = Some(meta);
             self.state
                 .set_scene_metrics(wb.bounds_min, wb.bounds_max, wb.splats.len());
@@ -1493,7 +1533,11 @@ impl EngineHost {
                 self.upload_skin_bindings(device, queue, &assembled.skinned_bindings);
                 self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
                 self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
-                self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
+                self.upload_wind_foliage_bindings_filtered(
+                    device,
+                    &assembled.wind_foliage_bindings,
+                    &assembled.local_splats,
+                );
                 self.state.set_scene_metrics(
                     assembled.bounds_min,
                     assembled.bounds_max,
@@ -1526,6 +1570,8 @@ impl EngineHost {
             self.pending_rest_to_live_copy = true;
             self.pending_mpm_reset = true;
             self.pending_anim_init_pose = true;
+            self.wildfire_accum_dt = 0.10;
+            self.chem_rgba_scratch.clear();
         } else {
             self.pool.set_use_live(false);
         }
@@ -1756,9 +1802,12 @@ impl EngineHost {
         // Zero CPU splat duplication on large streamed SPXG v2 scenes (saves ~271-356 MB RAM!).
         self.pool_splats_cpu.clear();
         self.instance_local_bounds = instance_local_bounds;
+        self.cached_world_bounds = None;
         self.entity_to_instance = entity_to_instance;
         self.sync_semantic_motion_bindings(device);
         self.entity_to_material = entity_to_material;
+        self.pending_spxg_milestone_refresh = false;
+        self.pending_spxg_gi_burst = 0;
 
         let ttff_ms = t_start.elapsed().as_secs_f32() * 1000.0;
         let all_complete = active_streams.iter().all(|s| s.completed);
@@ -1796,8 +1845,8 @@ impl EngineHost {
     }
 
     /// Incrementally pump up to `max_pages` decoded `SPXG v2` fine-LOD pages into `GpuSplatPool`
-    /// without stalling the frame loop (`<= 4 MiB/frame`), atomically setting `CLUSTER_FLAG_SUBDIVIDED`
-    /// on completed parent chunks. Returns number of pages uploaded this call.
+    /// under a strict 2.5 ms wall-clock frame budget using O(chunks) precomputed AABBs, atomically
+    /// setting `CLUSTER_FLAG_SUBDIVIDED` on completed parent chunks. Returns number of pages uploaded.
     pub fn pump_spxg_v2_streams(
         &mut self,
         device: &wgpu::Device,
@@ -1807,77 +1856,108 @@ impl EngineHost {
         if !self.spxg_stream_stats.active || self.spxg_stream_stats.complete || max_pages == 0 {
             return 0;
         }
+        const PUMP_TIME_BUDGET_SEC: f32 = 0.0025;
+        let pump_start = engine_core::time::Instant::now();
         let cam_world = self.state.camera.eye_position();
         let mut uploaded_pages = 0usize;
         let mut remaining_budget = max_pages;
-        let active_incomplete = self
-            .active_spxg_streams
-            .iter()
-            .filter(|s| !s.completed)
-            .count();
-        if active_incomplete == 0 {
+        let mut any_incomplete = false;
+        for stream in &mut self.active_spxg_streams {
+            if !stream.completed {
+                any_incomplete = true;
+                let local_cam = stream.inv_model.transform_point3(cam_world);
+                stream.streamer.update_camera_focus(local_cam);
+            }
+        }
+        if !any_incomplete {
             self.spxg_stream_stats.complete = true;
             return 0;
         }
-        let per_stream_slice = remaining_budget.div_ceil(active_incomplete).max(1);
 
-        for stream in &mut self.active_spxg_streams {
-            if stream.completed || remaining_budget == 0 {
-                continue;
+        // Round-robin 1 page at a time across active streams so decoded pages are never dropped
+        // if the 2.5 ms wall-clock budget expires mid-pump.
+        let mut chunk_sizes: Vec<u16> = Vec::with_capacity(64);
+        let mut chunk_bounds: Vec<([f32; 3], [f32; 3])> = Vec::with_capacity(64);
+        let mut sub_gpu_cids: Vec<u32> = Vec::with_capacity(64);
+        while remaining_budget > 0 {
+            if uploaded_pages > 0 && pump_start.elapsed().as_secs_f32() >= PUMP_TIME_BUDGET_SEC {
+                break;
             }
-            let local_cam = stream.inv_model.transform_point3(cam_world);
-            stream.streamer.update_camera_focus(local_cam);
-            let take = per_stream_slice.min(remaining_budget);
-            let batches = stream.streamer.poll_ready_pages(take);
-            for batch in batches {
-                let first_c = batch.first_chunk as usize;
-                let c_count = batch.chunk_count as usize;
-                let mut chunk_sizes = Vec::with_capacity(c_count);
-                for ci in first_c..(first_c + c_count) {
-                    chunk_sizes.push(stream.streamer.meta.chunks[ci].splat_count());
+            let mut made_progress = false;
+            for stream in &mut self.active_spxg_streams {
+                if stream.completed || remaining_budget == 0 {
+                    continue;
                 }
-                let mut sub_gpu_cids = Vec::with_capacity(batch.newly_subdivided_parents.len());
-                for &parent_local in &batch.newly_subdivided_parents {
-                    if let Some(&gpu_cid) = stream.chunk_to_gpu_cluster.get(parent_local as usize) {
-                        if gpu_cid != u32::MAX {
-                            sub_gpu_cids.push(gpu_cid);
+                if uploaded_pages > 0
+                    && pump_start.elapsed().as_secs_f32() >= PUMP_TIME_BUDGET_SEC
+                {
+                    break;
+                }
+                let batches = stream.streamer.poll_ready_pages(1);
+                for batch in batches {
+                    let first_c = batch.first_chunk as usize;
+                    let c_count = batch.chunk_count as usize;
+                    chunk_sizes.clear();
+                    chunk_bounds.clear();
+                    chunk_sizes.reserve(c_count);
+                    chunk_bounds.reserve(c_count);
+                    for ci in first_c..(first_c + c_count) {
+                        let ce = &stream.streamer.meta.chunks[ci];
+                        chunk_sizes.push(ce.splat_count());
+                        chunk_bounds.push((ce.aabb_min, ce.aabb_max));
+                    }
+                    sub_gpu_cids.clear();
+                    sub_gpu_cids.reserve(batch.newly_subdivided_parents.len());
+                    for &parent_local in &batch.newly_subdivided_parents {
+                        if let Some(&gpu_cid) =
+                            stream.chunk_to_gpu_cluster.get(parent_local as usize)
+                        {
+                            if gpu_cid != u32::MAX {
+                                sub_gpu_cids.push(gpu_cid);
+                            }
                         }
                     }
-                }
-                let (added_splats, first_new_gpu_cid) = self.pool.append_streamed_chunks_indexed(
-                    device,
-                    queue,
-                    &batch.splats,
-                    &chunk_sizes,
-                    stream.instance_idx,
-                    &sub_gpu_cids,
-                    stream.boundary_ordered,
-                );
-                if added_splats > 0 {
-                    for k in 0..c_count {
-                        let local_c = first_c + k;
-                        if local_c < stream.chunk_to_gpu_cluster.len() {
-                            stream.chunk_to_gpu_cluster[local_c] = first_new_gpu_cid + k as u32;
+                    let (added_splats, first_new_gpu_cid) =
+                        self.pool.append_streamed_chunks_with_bounds(
+                            device,
+                            queue,
+                            &batch.splats,
+                            &chunk_sizes,
+                            &chunk_bounds,
+                            stream.instance_idx,
+                            &sub_gpu_cids,
+                            stream.boundary_ordered,
+                        );
+                    if added_splats > 0 {
+                        for k in 0..c_count {
+                            let local_c = first_c + k;
+                            if local_c < stream.chunk_to_gpu_cluster.len() {
+                                stream.chunk_to_gpu_cluster[local_c] = first_new_gpu_cid + k as u32;
+                            }
                         }
+                        self.spxg_stream_stats.resident_splats = self
+                            .spxg_stream_stats
+                            .resident_splats
+                            .saturating_add(added_splats as u32);
+                        self.spxg_stream_stats.resident_chunks = self
+                            .spxg_stream_stats
+                            .resident_chunks
+                            .saturating_add(c_count as u32);
+                        self.spxg_stream_stats.subdivided_parents = self
+                            .spxg_stream_stats
+                            .subdivided_parents
+                            .saturating_add(sub_gpu_cids.len() as u32);
+                        uploaded_pages += 1;
+                        remaining_budget = remaining_budget.saturating_sub(1);
+                        made_progress = true;
                     }
-                    self.spxg_stream_stats.resident_splats = self
-                        .spxg_stream_stats
-                        .resident_splats
-                        .saturating_add(added_splats as u32);
-                    self.spxg_stream_stats.resident_chunks = self
-                        .spxg_stream_stats
-                        .resident_chunks
-                        .saturating_add(c_count as u32);
-                    self.spxg_stream_stats.subdivided_parents = self
-                        .spxg_stream_stats
-                        .subdivided_parents
-                        .saturating_add(sub_gpu_cids.len() as u32);
-                    uploaded_pages += 1;
-                    remaining_budget = remaining_budget.saturating_sub(1);
+                }
+                if stream.streamer.is_complete() {
+                    stream.completed = true;
                 }
             }
-            if stream.streamer.is_complete() {
-                stream.completed = true;
+            if !made_progress {
+                break;
             }
         }
 
@@ -1885,7 +1965,10 @@ impl EngineHost {
             let all_done = self.active_spxg_streams.iter().all(|s| s.completed);
             let pct = ((self.spxg_stream_stats.resident_chunks as u64 * 100)
                 / self.spxg_stream_stats.total_chunks.max(1) as u64) as u32;
-            let (bmin, bmax) = (self.state.baked_world.bounds_min, self.state.baked_world.bounds_max);
+            let (bmin, bmax) = (
+                self.state.baked_world.bounds_min,
+                self.state.baked_world.bounds_max,
+            );
             self.state
                 .set_scene_metrics(bmin, bmax, self.spxg_stream_stats.resident_splats as usize);
             if all_done {
@@ -1893,8 +1976,10 @@ impl EngineHost {
                 if let Some(t0) = self.spxg_stream_started_at {
                     self.spxg_stream_stats.total_stream_ms = t0.elapsed().as_secs_f32() * 1000.0;
                 }
-                self.pool.mark_static_shadow_dirty();
-                self.renderer.trigger_gi_burst(2);
+                // Defer static shadow + GI burst to the next tick so heavy PCIe uploads and
+                // static shadow map rebuilds never collide on the same frame.
+                self.pending_spxg_milestone_refresh = true;
+                self.pending_spxg_gi_burst = self.pending_spxg_gi_burst.max(2);
                 log::info!(
                     "SPXG v2 streaming complete: {} leaf splats ({} total, {} parents subdivided) in {:.1} ms (TTFF {:.2} ms)",
                     self.spxg_stream_stats.leaf_splats,
@@ -1905,8 +1990,8 @@ impl EngineHost {
                 );
             } else if pct >= self.spxg_last_gi_milestone_pct + 25 {
                 self.spxg_last_gi_milestone_pct = pct;
-                self.pool.mark_static_shadow_dirty();
-                self.renderer.trigger_gi_burst(1);
+                self.pending_spxg_milestone_refresh = true;
+                self.pending_spxg_gi_burst = self.pending_spxg_gi_burst.max(1);
             }
         }
         uploaded_pages
@@ -2071,26 +2156,48 @@ impl EngineHost {
             self.chemistry_surface.deactivate_and_restore();
             return false;
         }
+        let was_active = self.chemistry_surface.is_active();
         let grid = ef.ensure_grid();
-        let rgba = pack_chemistry_rgba32f(grid);
+        let tex_changed = pack_chemistry_rgba32f_into(grid, &mut self.chem_rgba_scratch);
         let gx = grid.config.grid_x;
         let gz = grid.config.grid_z;
         let ox = grid.origin_x();
         let oz = grid.origin_z();
         let sx = grid.world_size_x();
         let sz = grid.world_size_z();
+        let has_vis = grid.has_active_visual_channels();
         ef.dirty_texture = false;
-        self.chemistry_surface.upload_field_texture(
-            device, queue, gx, gz, ox, oz, sx, sz, &rgba, sim_time,
-        );
+        if !was_active || tex_changed {
+            self.chemistry_surface.upload_field_texture(
+                device,
+                queue,
+                gx,
+                gz,
+                ox,
+                oz,
+                sx,
+                sz,
+                &self.chem_rgba_scratch,
+                sim_time,
+            );
+        } else if has_vis {
+            self.chemistry_surface.set_sim_time(sim_time);
+        }
         true
+    }
+
+    /// Reconcile Edit-mode Skeleton bind-pose / BoneSocket attachments onto child transforms,
+    /// returning every updated entity ID so `EngineSchedule` can propagate them into `dirty_instances`.
+    /// Always evaluates from bind/rest pose so moving a Skeleton root never uses stale world_bones.
+    pub(crate) fn sync_edit_mode_skeleton_attachments_ids(&mut self) -> Vec<EntityId> {
+        apply_skeleton_attachments(&mut self.state.world, true)
     }
 
     /// Reconcile Edit-mode Skeleton bind-pose / BoneSocket attachments onto child transforms.
     /// Always evaluates from bind/rest pose so moving a Skeleton root never uses stale world_bones.
+    #[allow(dead_code)]
     pub(crate) fn sync_edit_mode_skeleton_attachments(&mut self) -> bool {
-        let updated = apply_skeleton_attachments(&mut self.state.world, true);
-        !updated.is_empty()
+        !self.sync_edit_mode_skeleton_attachments_ids().is_empty()
     }
 
     /// O(1) zero-rebake Stop rollback for MPM scenes when Play only mutated GPU instances
@@ -2125,6 +2232,302 @@ impl EngineHost {
             self.restore_mpm_rest_instances_o1(device, queue);
         } else {
             self.sync_instances_fast(device, queue);
+        }
+    }
+
+    /// Cached world-space scene bounds keyed by `(pool.generation, pool.base_instance_write_count())`,
+    /// avoiding 8-corner × 2,000-instance = 16,000 Mat4 transforms every frame!
+    fn cached_scene_world_bounds(&mut self) -> (Vec3, Vec3) {
+        if self.instance_local_bounds.is_empty() {
+            return (
+                self.state.baked_world.bounds_min,
+                self.state.baked_world.bounds_max,
+            );
+        }
+        let key_gen = self.pool.generation;
+        let key_wr = self.pool.base_instance_write_count();
+        if let Some((g, w, bmin, bmax)) = self.cached_world_bounds {
+            if g == key_gen && w == key_wr {
+                return (bmin, bmax);
+            }
+        }
+        let (bmin, bmax) =
+            compute_instances_world_bounds(&self.pool.instances_cpu, &self.instance_local_bounds);
+        self.cached_world_bounds = Some((key_gen, key_wr, bmin, bmax));
+        (bmin, bmax)
+    }
+
+    /// Encode `pool.copy_rest_to_live(encoder)` and immediately invalidate downstream MPM splat-sync
+    /// & GPU semantic-motion previous-live caches so live overwrites never leave stale state!
+    #[inline]
+    fn encode_rest_to_live_copy(&mut self, encoder: &mut wgpu::CommandEncoder) {
+        self.pool.copy_rest_to_live(encoder);
+        self.mpm.invalidate_splat_sync();
+        self.gpu_semantic_motion.invalidate_prev_live();
+    }
+
+    /// Fine-grained `DirtySet` GPU instance & material fast path: expands ONLY `dirty_instances` +
+    /// descendants and updates ONLY those 96B `GpuInstance` slots and `dirty_materials` 64B `MaterialGpu`
+    /// slots instead of scanning all 2,000+ entries! Works for both non-MPM scenes AND non-MPM visual/
+    /// material edits inside MPM worlds (with ZERO MPM rebuild!).
+    pub(crate) fn sync_instances_dirty(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dirty_instances: &HashSet<u64>,
+        dirty_materials: &HashSet<u64>,
+    ) {
+        if !self.mode.is_playing() && self.edit_anim_preview_active {
+            self.edit_anim_preview_active = false;
+            self.edit_anim_preview_bones.clear();
+            self.skinner.reset_bones_to_identity();
+            self.pool.set_use_live(false);
+        }
+        if self.entity_to_instance.is_empty() {
+            self.sync_world_to_gpu(device, queue);
+            return;
+        }
+        if dirty_instances.is_empty() && dirty_materials.is_empty() {
+            self.sync_instances_fast(device, queue);
+            return;
+        }
+
+        let is_mpm = world_has_mpm(&self.state.world);
+
+        // 1. O(dirty_materials) 64B MaterialGpu updates
+        for &raw_id in dirty_materials {
+            let eid = EntityId(raw_id);
+            let mat_slot = self.entity_to_material.get(&eid).copied().or_else(|| {
+                let &inst_idx = self.entity_to_instance.get(&eid)?;
+                let inst = self.pool.instances_cpu.get(inst_idx as usize)?;
+                let is_per_splat = (inst.entity_id_flags[2]
+                    & engine_gpu::splat_pool::INSTANCE_FLAG_PER_SPLAT_MAT)
+                    != 0;
+                let slot = inst.material_id();
+                (slot > 0 && !is_per_splat).then_some(slot)
+            });
+            let Some(mat_slot) = mat_slot else {
+                continue;
+            };
+            if let Some(mut new_mat) = build_entity_material_gpu(&self.state.world, eid) {
+                if is_mpm
+                    && self.state.world.hecs_entity(eid).is_some_and(|e| {
+                        self.state.world.ecs.get::<&SplatAssetRefComp>(e).is_ok()
+                            || self.state.world.ecs.get::<&TerrainComp>(e).is_ok()
+                            || self
+                                .state
+                                .world
+                                .ecs
+                                .get::<&DestructibleVoxelComp>(e)
+                                .is_ok()
+                            || self
+                                .state
+                                .world
+                                .ecs
+                                .get::<&engine_splat::sprite_extrude::SpriteExtrudeComp>(e)
+                                .is_ok()
+                    })
+                {
+                    new_mat.packed_ext[2] &= 0xFFFF;
+                }
+                let changed = self
+                    .pool
+                    .materials_cpu
+                    .get(mat_slot as usize)
+                    .map(|cur| *cur != new_mat)
+                    .unwrap_or(true);
+                if changed {
+                    self.pool.update_material_slot(queue, mat_slot, new_mat);
+                }
+            }
+        }
+
+        // 2. O(dirty_subtree) 96B GpuInstance updates (expanding dirty_instances + descendants,
+        //    plus dirty_materials because PixelMaterialComp can toggle volumetric_media / tint_override!)
+        if !dirty_instances.is_empty() || !dirty_materials.is_empty() {
+            let mut expanded = expand_dirty_with_descendants(
+                &self.state.world,
+                dirty_instances.iter().map(|&id| EntityId(id)),
+            );
+            if !dirty_materials.is_empty() {
+                let mut seen_exp: HashSet<EntityId> = expanded.iter().copied().collect();
+                for &raw_id in dirty_materials {
+                    let eid = EntityId(raw_id);
+                    if seen_exp.insert(eid) {
+                        expanded.push(eid);
+                    }
+                }
+            }
+            for eid in expanded {
+                let Some(&inst_idx) = self.entity_to_instance.get(&eid) else {
+                    continue;
+                };
+                if is_mpm {
+                    let active = self.state.world.is_effective_active(eid);
+                    let is_mpm_ent = self
+                        .mpm_meta
+                        .as_ref()
+                        .map(|m| m.is_mpm_entity(eid))
+                        .unwrap_or(false);
+                    let mut new_inst = if !is_mpm_ent {
+                        let cur_model = self
+                            .state
+                            .world
+                            .hecs_entity(eid)
+                            .and_then(|e| {
+                                self.state
+                                    .world
+                                    .ecs
+                                    .get::<&GlobalTransform>(e)
+                                    .ok()
+                                    .map(|g| g.0)
+                            })
+                            .unwrap_or(Mat4::IDENTITY);
+                        let is_skinned = self
+                            .mpm_meta
+                            .as_ref()
+                            .map(|m| m.is_skinned_entity(eid))
+                            .unwrap_or(false);
+                        if is_skinned {
+                            GpuInstance::from_transform(eid.0, cur_model, active)
+                        } else {
+                            let rest_model = self
+                                .mpm_meta
+                                .as_ref()
+                                .and_then(|m| m.static_rest_model(eid))
+                                .unwrap_or(cur_model);
+                            if !cur_model.abs_diff_eq(rest_model, 1e-4)
+                                && rest_model.determinant().abs() > 1e-8
+                            {
+                                let delta = cur_model * rest_model.inverse();
+                                GpuInstance::from_transform(eid.0, delta, active)
+                            } else {
+                                let mut inst = GpuInstance::identity_live(eid.0);
+                                if !active {
+                                    inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                                }
+                                inst
+                            }
+                        }
+                    } else {
+                        let mut inst = GpuInstance::identity_live(eid.0);
+                        if !active {
+                            inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
+                        }
+                        inst
+                    };
+                    if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
+                        new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
+                        new_inst.entity_id_flags[2] |= cur.entity_id_flags[2]
+                            & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                    }
+                    let is_vol = self
+                        .state
+                        .world
+                        .hecs_entity(eid)
+                        .and_then(|e| {
+                            self.state
+                                .world
+                                .ecs
+                                .get::<&PixelMaterialComp>(e)
+                                .ok()
+                                .map(|m| m.shading_model == engine_splat::ShadingModel::VolumetricMedia)
+                        })
+                        .unwrap_or(false);
+                    new_inst = new_inst.with_volumetric_media(is_vol);
+                    let changed = self
+                        .pool
+                        .instances_cpu
+                        .get(inst_idx as usize)
+                        .map(|cur| *cur != new_inst)
+                        .unwrap_or(true);
+                    if changed {
+                        self.pool.update_single_instance(queue, inst_idx, new_inst);
+                        if let Some(ref mut meta) = self.mpm_meta {
+                            if let Some(slot) = meta.instances.get_mut(inst_idx as usize) {
+                                *slot = new_inst;
+                            }
+                        }
+                    }
+                } else {
+                    let (mat_id, per_splat_mat) = self
+                        .pool
+                        .instances_cpu
+                        .get(inst_idx as usize)
+                        .map(|cur| {
+                            (
+                                cur.material_id(),
+                                (cur.entity_id_flags[2]
+                                    & engine_gpu::splat_pool::INSTANCE_FLAG_PER_SPLAT_MAT)
+                                    != 0,
+                            )
+                        })
+                        .unwrap_or((0, false));
+                    if let Some(new_inst) = build_entity_gpu_instance_with_mat(
+                        &self.state.world,
+                        eid,
+                        mat_id,
+                        per_splat_mat,
+                    ) {
+                        let changed = self
+                            .pool
+                            .instances_cpu
+                            .get(inst_idx as usize)
+                            .map(|cur| *cur != new_inst)
+                            .unwrap_or(true);
+                        if changed {
+                            self.pool.update_single_instance(queue, inst_idx, new_inst);
+                            if self
+                                .state
+                                .world
+                                .hecs_entity(eid)
+                                .map(|e| {
+                                    self.state.world.ecs.get::<&TerrainComp>(e).is_ok()
+                                        || self
+                                            .state
+                                            .world
+                                            .ecs
+                                            .get::<&DestructibleVoxelComp>(e)
+                                            .is_ok()
+                                })
+                                .unwrap_or(false)
+                            {
+                                let model = self
+                                    .state
+                                    .world
+                                    .hecs_entity(eid)
+                                    .and_then(|e| {
+                                        self.state
+                                            .world
+                                            .ecs
+                                            .get::<&GlobalTransform>(e)
+                                            .ok()
+                                            .map(|g| g.0)
+                                    })
+                                    .unwrap_or(Mat4::IDENTITY);
+                                self.terrain_trails.update_terrain_transform(eid.0, model);
+                                self.chemistry_surface.update_entity_model(eid.0, model);
+                                self.gpu_wind_foliage.update_entity_model(eid.0, model);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if !is_mpm && !self.instance_local_bounds.is_empty() {
+            let (bmin, bmax) = self.cached_scene_world_bounds();
+            self.state
+                .set_scene_metrics(bmin, bmax, self.pool.splat_count as usize);
+        }
+        if self.mode.is_playing() {
+            let mut pw = clone_play_world_initialized(&self.state.world);
+            self.audio.reset_play_session();
+            sync_audio_bank_for_play(&mut pw, &mut self.audio);
+            self.play_world = Some(pw);
+            self.scripts.reset_for_play();
+            self.env_status_tags.clear();
+            self.char_move_holds.clear();
         }
     }
 
@@ -2215,8 +2618,7 @@ impl EngineHost {
                 }
             }
         }
-        let (bmin, bmax) =
-            compute_instances_world_bounds(&self.pool.instances_cpu, &self.instance_local_bounds);
+        let (bmin, bmax) = self.cached_scene_world_bounds();
         self.state
             .set_scene_metrics(bmin, bmax, self.pool.splat_count as usize);
         if self.mode.is_playing() {
@@ -2439,15 +2841,18 @@ impl EngineHost {
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.vfx.reset_runtime();
-        for &id in &self.state.world.entity_ids().to_vec() {
-            if let Some(e) = self.state.world.hecs_entity(id) {
-                if let Ok(mut em) = self.state.world.ecs.get::<&mut engine_vfx::VfxEmitterComp>(e) {
-                    em.reset_runtime();
-                }
-            }
+        for (_, em) in self
+            .state
+            .world
+            .ecs
+            .query_mut::<&mut engine_vfx::VfxEmitterComp>()
+        {
+            em.reset_runtime();
         }
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.mark_dirty();
+        self.chem_rgba_scratch.clear();
+        self.wildfire_accum_dt = 0.10;
         self.wind_state.reset();
         self.wind_streaks.reset();
         self.gpu_wind.reset();
@@ -2545,15 +2950,18 @@ impl EngineHost {
         self.skinner.reset_bones_to_identity();
         self.terrain_trails.clear_contacts();
         self.vfx.reset_runtime();
-        for &id in &self.state.world.entity_ids().to_vec() {
-            if let Some(e) = self.state.world.hecs_entity(id) {
-                if let Ok(mut em) = self.state.world.ecs.get::<&mut engine_vfx::VfxEmitterComp>(e) {
-                    em.reset_runtime();
-                }
-            }
+        for (_, em) in self
+            .state
+            .world
+            .ecs
+            .query_mut::<&mut engine_vfx::VfxEmitterComp>()
+        {
+            em.reset_runtime();
         }
         self.vfx_stats = crate::vfx_bridge::VfxDispatchStats::default();
         self.chemistry_surface.deactivate_and_restore();
+        self.chem_rgba_scratch.clear();
+        self.wildfire_accum_dt = 0.10;
         self.wind_state.reset();
         self.wind_streaks.reset();
         self.gpu_wind.reset();
@@ -3333,8 +3741,21 @@ impl EngineHost {
             vh,
             self.state.settings.effective_pixel_scale(),
         );
-        // Pump M5 SPXG v2 fine-LOD pages incrementally (<= 32 pages = <= 8 MiB/frame -> <1s total, zero shadow hitch!).
-        self.pump_spxg_v2_streams(device, queue, 32);
+        // Execute any deferred SPXG v2 milestone/completion static shadow + GI burst on a low-upload tick
+        // so PCIe page uploads and static shadow rebuilds never collide on the same frame!
+        let spxg_page_budget = if self.pending_spxg_milestone_refresh {
+            self.pending_spxg_milestone_refresh = false;
+            self.pool.mark_static_shadow_dirty();
+            let burst = std::mem::take(&mut self.pending_spxg_gi_burst);
+            if burst > 0 {
+                self.renderer.trigger_gi_burst(burst);
+            }
+            2
+        } else {
+            8
+        };
+        // Pump M5 SPXG v2 fine-LOD pages under a strict 2.5 ms wall-clock budget.
+        self.pump_spxg_v2_streams(device, queue, spxg_page_budget);
 
         let (fixed_ticks, tick_dt) = match self.mode {
             EngineMode::Edit => {
@@ -3374,18 +3795,28 @@ impl EngineHost {
                 self.run_sync_stages_from_flush(device, queue);
             }
             self.flush_pending_rest_to_live_copy(device, queue);
-            let eff_cam = self.effective_camera();
-            if let Some(mut pw) = self.play_world.take() {
-                self.push_script_runtime_snapshot(&eff_cam);
-                let frame_out = self.scripts.step_frame(
-                    &mut pw,
-                    dt,
-                    self.clock.sim_time,
-                    &self.input.pressed,
-                    &self.input.just_pressed,
-                );
-                self.play_world = Some(pw);
-                self.apply_play_world_script_output(device, queue, &frame_out);
+            let has_frame_scripts = self.play_world.as_ref().is_some_and(|pw| {
+                pw.ecs
+                    .query::<&engine_ecs::components::ScriptComp>()
+                    .iter()
+                    .next()
+                    .is_some()
+            }) || !self.project.manifest.scripts.autoloads.is_empty()
+                || self.scripts.running_task_count() > 0;
+            if has_frame_scripts {
+                let eff_cam = self.effective_camera();
+                if let Some(mut pw) = self.play_world.take() {
+                    self.push_script_runtime_snapshot(&eff_cam);
+                    let frame_out = self.scripts.step_frame(
+                        &mut pw,
+                        dt,
+                        self.clock.sim_time,
+                        &self.input.pressed,
+                        &self.input.just_pressed,
+                    );
+                    self.play_world = Some(pw);
+                    self.apply_play_world_script_output(device, queue, &frame_out);
+                }
             }
         }
         fixed_ticks
@@ -3457,9 +3888,6 @@ impl EngineHost {
                         None
                     };
                 }
-                if has_script_or_gas {
-                    sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
-                }
                 if has_ui_canvas {
                     self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut merged_out);
                 }
@@ -3467,7 +3895,9 @@ impl EngineHost {
                 self.advance_enhanced_input_tick(tick_dt);
                 self.profiler
                     .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
-                if has_script_or_gas {
+                let run_scripts = has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
+                if run_scripts {
+                    sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
                     self.push_script_runtime_snapshot(&eff_cam);
                     let t_sc = engine_core::time::Instant::now();
                     let out = self.scripts.step_tick(
@@ -4018,12 +4448,13 @@ impl EngineHost {
     fn push_script_runtime_snapshot(&mut self, eff_cam: &OrbitCamera) {
         let clicked = std::mem::take(&mut self.pending_clicked_ui_nodes);
         let (vw, vh) = self.last_viewport_size;
-        let cvar_snapshot: HashMap<String, String> = self
-            .debug_cvars
-            .list(None)
-            .into_iter()
-            .map(|e| (e.name, e.value.as_string()))
-            .collect();
+        if self.cvar_snapshot_dirty || !self.debug_cvars.dirty_cvars.is_empty() {
+            self.cached_cvar_snapshot.clear();
+            for e in self.debug_cvars.list(None) {
+                self.cached_cvar_snapshot.insert(e.name, e.value.as_string());
+            }
+            self.cvar_snapshot_dirty = false;
+        }
         self.scripts
             .set_runtime_snapshot(crate::script_shim::ScriptRuntimeSnapshot {
                 keys_just_released: self.input.just_released.clone(),
@@ -4036,7 +4467,7 @@ impl EngineHost {
                 enhanced_input: crate::script_shim::EnhancedInputSnapshot::from_engine(
                     &self.enhanced_input,
                 ),
-                cvar_snapshot,
+                cvar_snapshot: self.cached_cvar_snapshot.clone(),
                 profiler_stats: self.profiler.stats(),
                 camera_eye: eff_cam.eye_position().to_array(),
                 camera_target: eff_cam.target.to_array(),
@@ -4048,17 +4479,12 @@ impl EngineHost {
     }
 
     fn sync_player_input_components_for_play(&mut self, pw: &GameWorld) {
-        for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) {
-                continue;
-            }
-            let Some(e) = pw.hecs_entity(id) else {
-                continue;
-            };
-            let Ok(pi) = pw.ecs.get::<&engine_input::PlayerInputComp>(e) else {
-                continue;
-            };
-            if !pi.auto_possess {
+        for (_, (ea, pi)) in pw
+            .ecs
+            .query::<(&EffectiveActive, &engine_input::PlayerInputComp)>()
+            .iter()
+        {
+            if !ea.0 || !pi.auto_possess {
                 continue;
             }
             let p = self.enhanced_input.player_mut(pi.player_index);
@@ -4237,6 +4663,9 @@ impl EngineHost {
     /// Synchronize dirty CVar changes (`log.*`, `r.*`, `debug.*`, `prof.*`, `sim.pause`) into live subsystems.
     pub fn sync_debug_cvars(&mut self) {
         let dirty = self.debug_cvars.drain_dirty();
+        if !dirty.is_empty() {
+            self.cvar_snapshot_dirty = true;
+        }
         for name in dirty {
             match name.as_str() {
                 "log.level" => {
@@ -4772,10 +5201,22 @@ impl EngineHost {
         self.play_world_structure_dirty |= out.structure_changed;
 
         if self.mpm.particle_count() > 0 {
-            // 1. O(1) GPU instance updates for ALL base entities (static, skinned & MPM):
+            // 1. O(dirty_subtree) GPU instance updates for base entities (static, skinned & MPM):
             //    supports hit-flash / shield tint overrides, Active visibility toggles,
             //    and delta-transform / local-space moves on static & animated entities with ZERO MPM reset!
-            for (&eid, &inst_idx) in &self.entity_to_instance {
+            let dirty_targets: Vec<(EntityId, u32)> =
+                if !out.structure_changed && !out.dirty_instances.is_empty() {
+                    expand_dirty_with_descendants(pw, out.dirty_instances.iter().copied())
+                        .into_iter()
+                        .filter_map(|eid| self.entity_to_instance.get(&eid).map(|&idx| (eid, idx)))
+                        .collect()
+                } else {
+                    self.entity_to_instance
+                        .iter()
+                        .map(|(&eid, &idx)| (eid, idx))
+                        .collect()
+                };
+            for (eid, inst_idx) in dirty_targets {
                 let active = pw.is_effective_active(eid);
                 let is_mpm_ent = self
                     .mpm_meta
@@ -4876,16 +5317,12 @@ impl EngineHost {
                 Some(self.state.bake_resolution),
             );
             let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
-                .entity_ids()
+                .ecs
+                .query::<(&EntityId, &SkeletonComp)>()
                 .iter()
-                .filter_map(|&eid| {
-                    let e = pw.hecs_entity(eid)?;
-                    let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
-                    if sk.skinned && !sk.skin_matrices.is_empty() {
-                        Some((eid, sk.skin_matrices.clone()))
-                    } else {
-                        None
-                    }
+                .filter_map(|(_, (eid, sk))| {
+                    (sk.skinned && !sk.skin_matrices.is_empty())
+                        .then(|| (*eid, sk.skin_matrices.clone()))
                 })
                 .collect();
             self.pool.upload_rest_instanced(
@@ -4910,9 +5347,14 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
-            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
+            self.upload_wind_foliage_bindings_filtered(
+                device,
+                &assembled.wind_foliage_bindings,
+                &assembled.local_splats,
+            );
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
+            self.cached_world_bounds = None;
             self.entity_to_instance = assembled.entity_to_instance;
             self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
@@ -4927,9 +5369,20 @@ impl EngineHost {
             self.terrain_trails.mark_dirty();
             self.chemistry_surface.mark_dirty();
         } else {
-            // Mirror `sync_instances_fast`: diff ALL instanced entities so parent->child
-            // transforms, active cascades, and live tint/flash overrides propagate in O(1)!
-            for (&eid, &inst_idx) in &self.entity_to_instance {
+            // O(dirty_subtree) GPU instance & material hot-sync (expands dirty entities + descendants
+            // instead of scanning all 2,000+ entries in `entity_to_instance`!).
+            let dirty_targets: Vec<(EntityId, u32)> = if !out.dirty_instances.is_empty() {
+                expand_dirty_with_descendants(pw, out.dirty_instances.iter().copied())
+                    .into_iter()
+                    .filter_map(|eid| self.entity_to_instance.get(&eid).map(|&idx| (eid, idx)))
+                    .collect()
+            } else {
+                self.entity_to_instance
+                    .iter()
+                    .map(|(&eid, &idx)| (eid, idx))
+                    .collect()
+            };
+            for (eid, inst_idx) in dirty_targets {
                 let (mat_id, per_splat_mat) = self
                     .pool
                     .instances_cpu
@@ -5407,7 +5860,7 @@ impl EngineHost {
             if self.edit_anim_preview_active && self.skinner.has_skinned_splats() {
                 self.pool.ensure_live_allocated(device, queue);
                 if self.pending_rest_to_live_copy {
-                    self.pool.copy_rest_to_live(encoder);
+                    self.encode_rest_to_live_copy(encoder);
                     self.pending_rest_to_live_copy = false;
                     self.skinner.mark_dirty();
                 }
@@ -5418,7 +5871,7 @@ impl EngineHost {
             if self.gpu_semantic_motion.needs_dispatch() {
                 self.pool.ensure_live_allocated(device, queue);
                 if self.pending_rest_to_live_copy {
-                    self.pool.copy_rest_to_live(encoder);
+                    self.encode_rest_to_live_copy(encoder);
                     self.pending_rest_to_live_copy = false;
                 }
                 let t = self.elapsed_anim;
@@ -5442,23 +5895,16 @@ impl EngineHost {
         if need_live_pass {
             self.pool.ensure_live_allocated(device, queue);
             if self.pending_rest_to_live_copy {
-                // If PhysicsStage is about to submit multi-tick sub-encoders before `encoder`,
-                // submit `copy_rest_to_live` immediately so MPM never reads uncopied live splats!
-                if self.mpm.particle_count() > 0 && self.pending_sim_ticks > 1 {
-                    let mut copy_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("anim_rest_to_live_pre_mpm"),
-                    });
-                    self.pool.copy_rest_to_live(&mut copy_enc);
-                    queue.submit(Some(copy_enc.finish()));
-                } else {
-                    self.pool.copy_rest_to_live(encoder);
-                }
+                // PhysicsStage now encodes all substeps into the shared frame `encoder`,
+                // so rest->live copy always records directly into `encoder` with zero extra submits!
+                self.encode_rest_to_live_copy(encoder);
                 self.pending_rest_to_live_copy = false;
                 self.skinner.mark_dirty();
                 self.terrain_trails.mark_dirty();
                 self.chemistry_surface.mark_dirty();
             }
             let wind_ran = self.encode_wind_gpu_step(device, queue, encoder, tick_dt);
+            let skin_dirty = self.skinner.is_dirty();
             let skinned = if self.skinner.has_skinned_splats() {
                 self.skinner
                     .encode_skin_pass(device, queue, encoder, &self.pool)
@@ -5486,7 +5932,7 @@ impl EngineHost {
                 tick_dt,
                 sim_time as f32,
             );
-            if skinned || foliage_ran || sem_ran {
+            if (skinned && skin_dirty) || foliage_ran || sem_ran {
                 self.pool.mark_dynamic_shadow_dirty();
             }
             return ran_cpu || wind_ran || skinned || trails_ran || chem_ran || foliage_ran || sem_ran;
@@ -5498,36 +5944,28 @@ impl EngineHost {
     /// contacts to `GpuTerrainTrails`.
     fn step_play_terrain_trails_cpu(&mut self, pw: &mut GameWorld, dt: f32) -> bool {
         let mut gpu_contacts: Vec<TrailContactGpu> = Vec::new();
-        let ids: Vec<EntityId> = pw.entity_ids().to_vec();
-        for id in ids {
-            if !pw.is_effective_active(id) {
+        for (_, (ea, global, tc)) in pw
+            .ecs
+            .query_mut::<(&EffectiveActive, &GlobalTransform, &mut TerrainComp)>()
+        {
+            if !ea.0 {
                 continue;
             }
-            let Some(e) = pw.hecs_entity(id) else {
-                continue;
-            };
-            let global = pw
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
-            if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(e) {
-                if dt > 0.0 {
-                    tc.step_trails(dt);
-                }
-                let default_dur = tc.trails_config.decay_seconds.max(0.1);
-                for c in &tc.active_trails {
-                    let wp = global.transform_point3(Vec3::new(c.pos_xz[0], 0.0, c.pos_xz[1]));
-                    let dur = if c.duration > 0.0 {
-                        c.duration
-                    } else {
-                        default_dur
-                    };
-                    gpu_contacts.push(TrailContactGpu {
-                        pos_rad_str: [wp.x, wp.z, c.radius, c.strength],
-                        age_dur_chan: [c.age, dur, c.channel.as_u32() as f32, 0.0],
-                    });
-                }
+            if dt > 0.0 {
+                tc.step_trails(dt);
+            }
+            let default_dur = tc.trails_config.decay_seconds.max(0.1);
+            for c in &tc.active_trails {
+                let wp = global.0.transform_point3(Vec3::new(c.pos_xz[0], 0.0, c.pos_xz[1]));
+                let dur = if c.duration > 0.0 {
+                    c.duration
+                } else {
+                    default_dur
+                };
+                gpu_contacts.push(TrailContactGpu {
+                    pos_rad_str: [wp.x, wp.z, c.radius, c.strength],
+                    age_dur_chan: [c.age, dur, c.channel.as_u32() as f32, 0.0],
+                });
             }
         }
         self.terrain_trails.set_contacts(&gpu_contacts);
@@ -5748,16 +6186,12 @@ impl EngineHost {
             }
         } else {
             let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
-                .entity_ids()
+                .ecs
+                .query::<(&EntityId, &SkeletonComp)>()
                 .iter()
-                .filter_map(|&eid| {
-                    let e = pw.hecs_entity(eid)?;
-                    let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
-                    if sk.skinned && !sk.skin_matrices.is_empty() {
-                        Some((eid, sk.skin_matrices.clone()))
-                    } else {
-                        None
-                    }
+                .filter_map(|(_, (eid, sk))| {
+                    (sk.skinned && !sk.skin_matrices.is_empty())
+                        .then(|| (*eid, sk.skin_matrices.clone()))
                 })
                 .collect();
             let assembled = assemble_scene_instances(
@@ -5787,9 +6221,14 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
-            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
+            self.upload_wind_foliage_bindings_filtered(
+                device,
+                &assembled.wind_foliage_bindings,
+                &assembled.local_splats,
+            );
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
+            self.cached_world_bounds = None;
             self.entity_to_instance = assembled.entity_to_instance;
             self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
@@ -5879,6 +6318,9 @@ impl EngineHost {
             0
         };
         let sim_time = self.clock.sim_time;
+        if matches!(element, ElementKind::Fire | ElementKind::Oil) {
+            self.wildfire_accum_dt = 0.10;
+        }
         refresh_play_nav_chemistry_costs(&mut pw);
         self.upload_world_chemistry_texture(device, queue, &mut pw, sim_time);
         self.play_world = Some(pw);
@@ -6682,11 +7124,10 @@ impl EngineHost {
         hydrate_world_destructibles(pw, &mut self.state.assets, false);
         pw.rebuild_children_and_transforms();
         let live_skin_palettes: Vec<(EntityId, Vec<Mat4>)> = pw
-            .entity_ids()
+            .ecs
+            .query::<(&EntityId, &SkeletonComp)>()
             .iter()
-            .filter_map(|&eid| {
-                let e = pw.hecs_entity(eid)?;
-                let sk = pw.ecs.get::<&SkeletonComp>(e).ok()?;
+            .filter_map(|(_, (&eid, sk))| {
                 if sk.skinned && !sk.skin_matrices.is_empty() {
                     Some((eid, sk.skin_matrices.clone()))
                 } else {
@@ -6708,6 +7149,19 @@ impl EngineHost {
                 &mut self.pool,
             );
             self.entity_to_instance = meta.entity_to_instance.clone();
+            self.entity_to_material.clear();
+            for (&eid, &inst_idx) in &self.entity_to_instance {
+                if let Some(inst) = self.pool.instances_cpu.get(inst_idx as usize) {
+                    let mat_slot = inst.material_id();
+                    let is_per_splat = (inst.entity_id_flags[2]
+                        & engine_gpu::splat_pool::INSTANCE_FLAG_PER_SPLAT_MAT)
+                        != 0;
+                    if mat_slot > 0 && !is_per_splat {
+                        self.entity_to_material.insert(eid, mat_slot);
+                    }
+                }
+            }
+            self.cached_world_bounds = None;
             if self.mpm.particle_count() > 0 {
                 // Mark MPM-owned world-live instances as dynamic shadow casters so static
                 // architecture shadows remain cached while MPM particles cast live overlay shadows.
@@ -6738,8 +7192,8 @@ impl EngineHost {
             let chem_bindings = meta.chemistry_surface_bindings.clone();
             self.upload_chemistry_surface_bindings(device, &chem_bindings);
             let wind_bindings = meta.wind_foliage_bindings.clone();
-            self.upload_wind_foliage_bindings(device, &wind_bindings);
-            self.sync_semantic_motion_bindings(device);
+            self.upload_wind_foliage_bindings_filtered(device, &wind_bindings, &wb.splats);
+            self.sync_semantic_motion_bindings_with_splats(device, &wb.splats);
             self.mpm_meta = Some(meta);
             self.pool_splats_cpu = wb.splats;
             self.sync_play_mpm_live_overlay(device, queue, pw);
@@ -6773,9 +7227,14 @@ impl EngineHost {
             }
             self.upload_terrain_trail_bindings(device, &assembled.terrain_trail_bindings);
             self.upload_chemistry_surface_bindings(device, &assembled.chemistry_surface_bindings);
-            self.upload_wind_foliage_bindings(device, &assembled.wind_foliage_bindings);
+            self.upload_wind_foliage_bindings_filtered(
+                device,
+                &assembled.wind_foliage_bindings,
+                &assembled.local_splats,
+            );
             self.pool_splats_cpu = assembled.local_splats;
             self.instance_local_bounds = assembled.instance_local_bounds;
+            self.cached_world_bounds = None;
             self.entity_to_instance = assembled.entity_to_instance;
             self.sync_semantic_motion_bindings(device);
             self.entity_to_material = assembled.entity_to_material;
@@ -6794,6 +7253,85 @@ impl EngineHost {
         self.chemistry_surface.mark_dirty();
         self.play_world_structure_dirty = true;
         self.play_world_visuals_dirty = true;
+    }
+
+    /// Surgical in-place GPU splat patch for wildfire-carved `DestructibleVoxelComp` entities
+    /// when no detached rigid islands were spawned and no MPM voxel bodies were mutated.
+    /// Re-bakes ONLY dirty 8x8x8 bricks via `AssetServer`, pads removed tail slots with zeroed
+    /// splats, and updates both `rest_splats_buf` & `live_splats_buf` in O(entity_splats) with
+    /// ZERO `rebuild_play_gpu_world` and ZERO MPM reset! Returns `false` to fall back cleanly
+    /// if any mutated entity grew beyond its existing slot count or lacks a contiguous slot range.
+    fn try_patch_destructibles_in_place(
+        &mut self,
+        queue: &wgpu::Queue,
+        pw: &GameWorld,
+        mutated_vids: &[EntityId],
+    ) -> bool {
+        if mutated_vids.is_empty() {
+            return true;
+        }
+        let mut patches: Vec<(u32, u32, Vec<SplatGpu>)> = Vec::with_capacity(mutated_vids.len());
+        for &vid in mutated_vids {
+            let Some(&inst_idx) = self.entity_to_instance.get(&vid) else {
+                return false;
+            };
+            let Some((base_offset, existing_slot_count)) = self.pool.instance_splat_range(inst_idx)
+            else {
+                return false;
+            };
+            if existing_slot_count == 0 {
+                return false;
+            }
+            let Some(is_world_live) = self
+                .pool
+                .instances_cpu
+                .get(inst_idx as usize)
+                .map(|ins| ins.is_world_space_live())
+            else {
+                return false;
+            };
+            let Some(resolved) =
+                resolve_entity_destruct_bricks(pw, vid, &mut self.state.assets, false)
+            else {
+                return false;
+            };
+            let mut new_splats: Vec<SplatGpu> = Vec::with_capacity(existing_slot_count as usize);
+            for &aid in &resolved.brick_asset_ids {
+                if let Some(asset) = self.state.assets.get(aid) {
+                    new_splats.extend_from_slice(&asset.splats);
+                }
+            }
+            if new_splats.len() > existing_slot_count as usize {
+                return false;
+            }
+            apply_entity_paint_layer_in_place(pw, vid, &mut new_splats, 0);
+            if is_world_live && !resolved.model.abs_diff_eq(Mat4::IDENTITY, 1e-5) {
+                for s in &mut new_splats {
+                    *s = s.transformed(resolved.model);
+                }
+            }
+            new_splats.resize(existing_slot_count as usize, bytemuck::Zeroable::zeroed());
+            patches.push((inst_idx, base_offset, new_splats));
+        }
+
+        for (inst_idx, base_offset, patched) in patches {
+            if self
+                .pool
+                .patch_instance_splats_in_place(queue, inst_idx, base_offset, &patched)
+                .is_err()
+            {
+                return false;
+            }
+            let start = base_offset as usize;
+            let end = start + patched.len();
+            if end <= self.pool_splats_cpu.len() {
+                self.pool_splats_cpu[start..end].copy_from_slice(&patched);
+            }
+        }
+        self.chemistry_surface.mark_dirty();
+        self.play_world_structure_dirty = true;
+        self.play_world_visuals_dirty = true;
+        true
     }
 
     /// Step Play mode's persistent 2.5D chemistry field, upload `Rgba32Float` GPU texture,
@@ -6822,7 +7360,16 @@ impl EngineHost {
             return false;
         };
 
-        let (events, enabled, cell_size, origin_xz, grid_dims) = {
+        let (
+            events,
+            chem_changed,
+            has_visual_channels,
+            dirty_tex_flag,
+            enabled,
+            cell_size,
+            origin_xz,
+            grid_dims,
+        ) = {
             let Ok(mut ef) = pw.ecs.get::<&mut EnvironmentFieldComp>(ce) else {
                 return false;
             };
@@ -6830,31 +7377,48 @@ impl EngineHost {
                 self.chemistry_surface.deactivate_and_restore();
                 return false;
             }
-            let (evs, cell_size, origin_xz, grid_dims) = {
+            let (evs, changed, has_vis, cell_size, origin_xz, grid_dims) = {
                 let grid = ef.ensure_grid();
-                let evs = if dt > 0.0 {
-                    step_environment_field(grid, dt).events
+                let (evs, changed) = if dt > 0.0 {
+                    let step_out = step_environment_field(grid, dt);
+                    (step_out.events, step_out.changed)
                 } else {
-                    Vec::new()
+                    (Vec::new(), true)
                 };
                 (
                     evs,
+                    changed,
+                    grid.has_active_visual_channels(),
                     grid.cell_size(),
                     [grid.origin_x(), grid.origin_z()],
                     [grid.grid_x(), grid.grid_z()],
                 )
             };
-            if dt > 0.0 {
+            if dt > 0.0 && changed {
                 ef.dirty_texture = true;
             }
-            (evs, true, cell_size, origin_xz, grid_dims)
+            (
+                evs,
+                changed,
+                has_vis,
+                ef.dirty_texture,
+                true,
+                cell_size,
+                origin_xz,
+                grid_dims,
+            )
         };
         if !enabled {
             return false;
         }
 
-        // 1. Upload Rgba32Float chemistry texture for `chemistry_surface.wgsl`
-        self.upload_world_chemistry_texture(device, queue, pw, sim_time);
+        // 1. Upload Rgba32Float chemistry texture ONLY when first activating or field state changed;
+        //    when unchanged with active fire/charge shimmer, only advance `sim_time`!
+        if !self.chemistry_surface.is_active() || chem_changed || dirty_tex_flag {
+            self.upload_world_chemistry_texture(device, queue, pw, sim_time);
+        } else if has_visual_channels {
+            self.chemistry_surface.set_sim_time(sim_time);
+        }
 
         if dt <= 0.0 {
             return true;
@@ -6886,110 +7450,104 @@ impl EngineHost {
         }
 
         // 2b. Drive 3D elemental VFX, jagged lightning bolts, steam clouds, flickering firelights & Smolder smoke plumes!
-        let grid_snapshot = pw
-            .ecs
-            .get::<&EnvironmentFieldComp>(ce)
-            .ok()
-            .and_then(|ef| ef.runtime_grid.clone());
-        if let Some(ref grid_snap) = grid_snapshot {
-            self.emit_chemistry_visual_fx(pw, grid_snap, &events, dt);
+        // Borrow `&EnvironmentFieldGrid` directly without cloning `ef.runtime_grid`!
+        if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
+            if let Some(ref grid_ref) = ef.runtime_grid {
+                self.emit_chemistry_visual_fx(pw, grid_ref, &events, dt);
+            }
         }
 
-        // 3. Synchronize elemental exposure GAS status tags on active AbilitySystemComp entities
-        let asc_positions: Vec<(EntityId, [f32; 2])> = pw
-            .entity_ids()
-            .iter()
-            .filter_map(|&id| {
-                if !pw.is_effective_active(id) {
-                    return None;
-                }
-                let e = pw.hecs_entity(id)?;
-                if pw.ecs.get::<&AbilitySystemComp>(e).is_err() {
-                    return None;
-                }
-                let pos = pw
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|g| g.0.w_axis.truncate())
-                    .unwrap_or(Vec3::ZERO);
-                Some((id, [pos.x, pos.z]))
-            })
-            .collect();
-
-        if self.project.manifest.conventions.chemistry_auto_gas_tags && !asc_positions.is_empty() {
-            let hints: Vec<(EntityId, engine_chemistry::ChemStatusHint)> = {
-                if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
-                    if let Some(ref grid) = ef.runtime_grid {
-                        asc_positions
-                            .iter()
-                            .map(|&(id, xz)| (id, grid.status_hint_at(xz[0], xz[1])))
-                            .collect()
+        // 3. Synchronize elemental exposure GAS status tags on active AbilitySystemComp entities (direct hecs query!)
+        if self.project.manifest.conventions.chemistry_auto_gas_tags {
+            let asc_positions: Vec<(EntityId, [f32; 2])> = pw
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &AbilitySystemComp, &GlobalTransform)>()
+                .iter()
+                .filter_map(|(_, (id, ea, _, g))| {
+                    if !ea.0 {
+                        return None;
+                    }
+                    let pos = g.0.w_axis.truncate();
+                    Some((*id, [pos.x, pos.z]))
+                })
+                .collect();
+            if !asc_positions.is_empty() {
+                let hints: Vec<(EntityId, engine_chemistry::ChemStatusHint)> = {
+                    if let Ok(ef) = pw.ecs.get::<&EnvironmentFieldComp>(ce) {
+                        if let Some(ref grid) = ef.runtime_grid {
+                            asc_positions
+                                .iter()
+                                .map(|&(id, xz)| (id, grid.status_hint_at(xz[0], xz[1])))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        }
                     } else {
                         Vec::new()
                     }
-                } else {
-                    Vec::new()
-                }
-            };
-            const TAG_SPECS: [(u8, &str); 4] = [
-                (1 << 0, engine_chemistry::TAG_STATE_BURNING),
-                (1 << 1, engine_chemistry::TAG_STATE_WET),
-                (1 << 2, engine_chemistry::TAG_STATE_FROZEN),
-                (1 << 3, engine_chemistry::TAG_STATE_ELECTRIFIED),
-            ];
-            for (id, hint) in hints {
-                let mut want_mask = 0u8;
-                if hint.burning >= 0.15 {
-                    want_mask |= 1 << 0;
-                }
-                if hint.wet >= 0.35 && hint.frozen < 0.35 {
-                    want_mask |= 1 << 1;
-                }
-                if hint.frozen >= 0.35 {
-                    want_mask |= 1 << 2;
-                }
-                if hint.electrified >= 0.15 {
-                    want_mask |= 1 << 3;
-                }
-                let prev_mask = self.env_status_tags.get(&id).copied().unwrap_or(0);
-                if want_mask == prev_mask {
-                    continue;
-                }
-                if let Some(e) = pw.hecs_entity(id) {
-                    if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
-                        for &(bit, tag_str) in &TAG_SPECS {
-                            let had = (prev_mask & bit) != 0;
-                            let want = (want_mask & bit) != 0;
-                            if want && !had {
-                                asc.add_loose_tag(&GameplayTag::new(tag_str));
-                            } else if !want && had {
-                                asc.remove_loose_tag(&GameplayTag::new(tag_str));
+                };
+                const TAG_SPECS: [(u8, &str); 4] = [
+                    (1 << 0, engine_chemistry::TAG_STATE_BURNING),
+                    (1 << 1, engine_chemistry::TAG_STATE_WET),
+                    (1 << 2, engine_chemistry::TAG_STATE_FROZEN),
+                    (1 << 3, engine_chemistry::TAG_STATE_ELECTRIFIED),
+                ];
+                for (id, hint) in hints {
+                    let mut want_mask = 0u8;
+                    if hint.burning >= 0.15 {
+                        want_mask |= 1 << 0;
+                    }
+                    if hint.wet >= 0.35 && hint.frozen < 0.35 {
+                        want_mask |= 1 << 1;
+                    }
+                    if hint.frozen >= 0.35 {
+                        want_mask |= 1 << 2;
+                    }
+                    if hint.electrified >= 0.15 {
+                        want_mask |= 1 << 3;
+                    }
+                    let prev_mask = self.env_status_tags.get(&id).copied().unwrap_or(0);
+                    if want_mask == prev_mask {
+                        continue;
+                    }
+                    if let Some(e) = pw.hecs_entity(id) {
+                        if let Ok(mut asc) = pw.ecs.get::<&mut AbilitySystemComp>(e) {
+                            for &(bit, tag_str) in &TAG_SPECS {
+                                let had = (prev_mask & bit) != 0;
+                                let want = (want_mask & bit) != 0;
+                                if want && !had {
+                                    asc.add_loose_tag(&GameplayTag::new(tag_str));
+                                } else if !want && had {
+                                    asc.remove_loose_tag(&GameplayTag::new(tag_str));
+                                }
                             }
                         }
                     }
-                }
-                if want_mask == 0 {
-                    self.env_status_tags.remove(&id);
-                } else {
-                    self.env_status_tags.insert(id, want_mask);
+                    if want_mask == 0 {
+                        self.env_status_tags.remove(&id);
+                    } else {
+                        self.env_status_tags.insert(id, want_mask);
+                    }
                 }
             }
         }
 
         // 4. Wildfire / heat <-> flammable & ice `DestructibleVoxelComp` cross-system coupling!
-        let voxel_ids: Vec<EntityId> = pw
-            .entity_ids()
+        // Throttled to ~10 Hz (while initialized to 0.10 so tick 0 & fire injection always run immediately).
+        self.wildfire_accum_dt += dt;
+        if self.wildfire_accum_dt < 0.10 {
+            return true;
+        }
+        let eff_dt = self.wildfire_accum_dt;
+        self.wildfire_accum_dt = 0.0;
+
+        let mut voxel_ids: Vec<EntityId> = pw
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &DestructibleVoxelComp)>()
             .iter()
-            .copied()
-            .filter(|&id| {
-                pw.is_effective_active(id)
-                    && pw
-                        .hecs_entity(id)
-                        .and_then(|e| pw.ecs.get::<&DestructibleVoxelComp>(e).ok())
-                        .map(|dv| dv.generation < 2)
-                        .unwrap_or(false)
-            })
+            .filter_map(|(_, (id, ea, dv))| (ea.0 && dv.generation < 2).then_some(*id))
             .collect();
+        voxel_ids.sort_unstable_by_key(|id| id.0);
 
         if !voxel_ids.is_empty() && grid_dims[0] >= 2 && grid_dims[1] >= 2 && cell_size > 1e-4 {
             // Collect hot burning cells overlapping each voxel structure's world XZ footprint
@@ -7069,6 +7627,7 @@ impl EngineHost {
 
             let mut any_voxel_changed = false;
             let mut any_mpm_voxel_modified = false;
+            let mut mutated_vids: Vec<EntityId> = Vec::new();
             let mut spawned_islands: Vec<(
                 String,
                 Mat4,
@@ -7127,55 +7686,44 @@ impl EngineHost {
                 let outline_group = dv.outline_group_id;
                 let generation = dv.generation;
 
+                // Batch ALL overlapping burn/melt spheres into ONE `burn_and_melt_batch` call
+                // (runs connected-component flood-fill & fingerprint ONCE instead of up to 36x!).
+                let mut spheres: Vec<(Vec3, f32, f32, bool)> =
+                    Vec::with_capacity(hot_spots.len() * 3);
                 for (pos_xz, burn, temp) in hot_spots {
                     let intensity = (burn.max((temp - 150.0) / 300.0).clamp(0.0, 1.0))
-                        * (dt * 12.0).clamp(0.35, 1.5);
+                        * (eff_dt * 12.0).clamp(0.35, 1.5);
+                    let allow_melt = temp >= 45.0;
                     for sample_y in [world_high_y, world_mid_y, world_low_y] {
                         let lp = inv.transform_point3(Vec3::new(pos_xz[0], sample_y, pos_xz[1]));
-                        let res = dv.burn_flammable_sphere(lp, local_rad, intensity);
-                        if res.removed_count > 0 || !res.detached_islands.is_empty() {
-                            any_voxel_changed = true;
-                            if is_mpm_ent {
-                                any_mpm_voxel_modified = true;
-                            }
-                            for sec in res.secondary_explosions {
-                                secondary_blasts.push(global.transform_point3(Vec3::from(sec)));
-                            }
-                            for island in res.detached_islands {
-                                spawned_islands.push((
-                                    parent_name.clone(),
-                                    global,
-                                    splat_scale,
-                                    outline_group,
-                                    generation,
-                                    island,
-                                ));
-                            }
-                        }
-                        if temp >= 45.0 {
-                            let melt_res = dv.melt_ice_sphere(lp, local_rad);
-                            if melt_res.removed_count > 0 || !melt_res.detached_islands.is_empty() {
-                                any_voxel_changed = true;
-                                if is_mpm_ent {
-                                    any_mpm_voxel_modified = true;
-                                }
-                                for island in melt_res.detached_islands {
-                                    spawned_islands.push((
-                                        parent_name.clone(),
-                                        global,
-                                        splat_scale,
-                                        outline_group,
-                                        generation,
-                                        island,
-                                    ));
-                                }
-                            }
-                        }
+                        spheres.push((lp, local_rad, intensity, allow_melt));
+                    }
+                }
+                let res = dv.burn_and_melt_batch(&spheres);
+                if res.removed_count > 0 || !res.detached_islands.is_empty() {
+                    any_voxel_changed = true;
+                    mutated_vids.push(vid);
+                    if is_mpm_ent {
+                        any_mpm_voxel_modified = true;
+                    }
+                    for sec in res.secondary_explosions {
+                        secondary_blasts.push(global.transform_point3(Vec3::from(sec)));
+                    }
+                    for island in res.detached_islands {
+                        spawned_islands.push((
+                            parent_name.clone(),
+                            global,
+                            splat_scale,
+                            outline_group,
+                            generation,
+                            island,
+                        ));
                     }
                 }
             }
 
             let mut spawned_n = Self::spawn_detached_islands_in_play_world(pw, spawned_islands);
+            let mut had_secondary_blast = false;
             if !secondary_blasts.is_empty() {
                 let seeds: Vec<(Vec3, f32, f32, Option<EntityId>)> = secondary_blasts
                     .into_iter()
@@ -7187,6 +7735,7 @@ impl EngineHost {
                 self.emit_destruct_fx_batch(pw, &sec_fx_batch);
                 if sec_rem > 0 {
                     any_voxel_changed = true;
+                    had_secondary_blast = true;
                 }
                 spawned_n += sec_isl;
                 any_mpm_voxel_modified |= sec_mpm_mod;
@@ -7203,25 +7752,30 @@ impl EngineHost {
                 }
             }
             if any_voxel_changed || spawned_n > 0 {
-                if self.mpm.particle_count() > 0 && spawned_n == 0 && !any_mpm_voxel_modified {
-                    if !self.rebuild_mpm_static_tail_gpu(device, queue, pw) {
+                // Fast path: surgical in-place GPU patch of ONLY mutated destructibles (0 MPM reset, 0 full rebuild!).
+                let patched_in_place = spawned_n == 0
+                    && !any_mpm_voxel_modified
+                    && !had_secondary_blast
+                    && !mutated_vids.is_empty()
+                    && self.try_patch_destructibles_in_place(queue, pw, &mutated_vids);
+                if !patched_in_place {
+                    if self.mpm.particle_count() > 0 && spawned_n == 0 && !any_mpm_voxel_modified {
+                        if !self.rebuild_mpm_static_tail_gpu(device, queue, pw) {
+                            self.rebuild_play_gpu_world(device, queue, pw);
+                        }
+                    } else {
                         self.rebuild_play_gpu_world(device, queue, pw);
                     }
-                } else {
-                    self.rebuild_play_gpu_world(device, queue, pw);
                 }
-                // Incrementally rebuild NavGrid spans covering destructible voxel structures
+                // Incrementally rebuild NavGrid spans covering mutated (or all active) destructible voxel structures
                 // so wildfire collapse / ice-melt gaps immediately reroute AI NavAgents!
                 let mut min_x = f32::INFINITY;
                 let mut min_z = f32::INFINITY;
                 let mut max_x = f32::NEG_INFINITY;
                 let mut max_z = f32::NEG_INFINITY;
-                for &vid in pw.entity_ids() {
-                    if !pw.is_effective_active(vid) {
-                        continue;
-                    }
-                    if let Some(ve) = pw.hecs_entity(vid) {
-                        if pw.ecs.get::<&DestructibleVoxelComp>(ve).is_ok() {
+                if patched_in_place {
+                    for &vid in &mutated_vids {
+                        if let Some(ve) = pw.hecs_entity(vid) {
                             if let Ok(g) = pw.ecs.get::<&GlobalTransform>(ve) {
                                 let p = g.0.transform_point3(Vec3::ZERO);
                                 if p.is_finite() {
@@ -7231,6 +7785,23 @@ impl EngineHost {
                                     max_z = max_z.max(p.z + 4.0);
                                 }
                             }
+                        }
+                    }
+                } else {
+                    for (_, (ea, _, g)) in pw
+                        .ecs
+                        .query::<(&EffectiveActive, &DestructibleVoxelComp, &GlobalTransform)>()
+                        .iter()
+                    {
+                        if !ea.0 {
+                            continue;
+                        }
+                        let p = g.0.transform_point3(Vec3::ZERO);
+                        if p.is_finite() {
+                            min_x = min_x.min(p.x - 4.0);
+                            min_z = min_z.min(p.z - 4.0);
+                            max_x = max_x.max(p.x + 4.0);
+                            max_z = max_z.max(p.z + 4.0);
                         }
                     }
                 }
@@ -7260,20 +7831,16 @@ impl EngineHost {
             return false;
         };
 
-        let mut has_any_rig_or_socket = false;
-        for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) {
-                continue;
-            }
-            if let Some(e) = pw.hecs_entity(id) {
-                if pw.ecs.get::<&SkeletonComp>(e).is_ok()
-                    || pw.ecs.get::<&BoneSocketComp>(e).is_ok()
-                {
-                    has_any_rig_or_socket = true;
-                    break;
-                }
-            }
-        }
+        let has_any_rig_or_socket = pw
+            .ecs
+            .query::<(&EffectiveActive, &SkeletonComp)>()
+            .iter()
+            .any(|(_, (ea, _))| ea.0)
+            || pw
+                .ecs
+                .query::<(&EffectiveActive, &BoneSocketComp)>()
+                .iter()
+                .any(|(_, (ea, _))| ea.0);
         if !has_any_rig_or_socket {
             let step_total_dt = (ticks as f32) * tick_dt;
             let trails_active = if ticks > 0 || init_pose {
@@ -7305,43 +7872,37 @@ impl EngineHost {
 
         let step_dt = if ticks > 0 { tick_dt } else { 0.0 };
         let mut collected_notifies: Vec<(EntityId, engine_anim::AnimNotifyEvent)> = Vec::new();
-        let entity_ids: Vec<EntityId> = pw.entity_ids().to_vec();
 
+        // Evaluate all active SkeletonComp + optional AnimPlayerComp strictly IN-PLACE via `query_mut`
+        // (ZERO cloning of SkeletonComp / AnimPlayerComp and ZERO `ecs.insert_one` churn!).
         for _ in 0..eval_steps {
-            for &id in &entity_ids {
-                if !pw.is_effective_active(id) {
+            let step_notify_start = collected_notifies.len();
+            for (_, (eid, ea, global_tr, sk, ap_opt)) in pw.ecs.query_mut::<(
+                &EntityId,
+                &EffectiveActive,
+                &GlobalTransform,
+                &mut SkeletonComp,
+                Option<&mut AnimPlayerComp>,
+            )>() {
+                if !ea.0 {
                     continue;
                 }
-                let Some(e) = pw.hecs_entity(id) else {
-                    continue;
-                };
-                if pw.ecs.get::<&SkeletonComp>(e).is_err() {
-                    continue;
-                }
-                let root_world = pw
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|g| g.0)
-                    .unwrap_or(Mat4::IDENTITY);
-                let mut sk = match pw.ecs.get::<&SkeletonComp>(e) {
-                    Ok(s) => (*s).clone(),
-                    Err(_) => continue,
-                };
-                let mut ap_opt = pw.ecs.get::<&AnimPlayerComp>(e).ok().map(|p| (*p).clone());
-                if let Some(ref mut ap) = ap_opt {
-                    let out = ap.evaluate_tick(&mut sk, root_world, step_dt);
+                let root_world = global_tr.0;
+                if let Some(ap) = ap_opt {
+                    let out = ap.evaluate_tick(sk, root_world, step_dt);
                     for n in out.fired_notifies {
-                        collected_notifies.push((id, n));
+                        collected_notifies.push((*eid, n));
                     }
-                    let _ = pw.ecs.insert_one(e, ap.clone());
                 } else {
                     // Refresh world_bones even when root moved without AnimPlayerComp!
                     sk.refresh_world_bones(root_world);
                 }
                 if sk.skinned && !sk.skin_matrices.is_empty() {
-                    self.skinner.update_entity_bones(id.0, &sk.skin_matrices);
+                    self.skinner.update_entity_bones(eid.0, &sk.skin_matrices);
                 }
-                let _ = pw.ecs.insert_one(e, sk);
+            }
+            if collected_notifies.len() > step_notify_start + 1 {
+                collected_notifies[step_notify_start..].sort_by_key(|(eid, _)| eid.0);
             }
         }
 
@@ -7349,7 +7910,7 @@ impl EngineHost {
         let driven_ids = apply_skeleton_attachments(&mut pw, false);
         if !driven_ids.is_empty() {
             self.play_world_visuals_dirty = true;
-            self.sync_play_world_instances_o1(queue, &pw);
+            self.sync_play_world_instances_dirty(queue, &pw, &driven_ids);
         }
 
         // Synchronize moving kinematic SDF colliders into GPU MPM solver (with real linear velocity!)
@@ -7482,121 +8043,158 @@ impl EngineHost {
     pub(crate) fn sync_play_world_instances_o1(&mut self, queue: &wgpu::Queue, pw: &GameWorld) {
         let is_mpm = self.mpm.particle_count() > 0;
         for (&eid, &inst_idx) in &self.entity_to_instance {
-            if is_mpm {
-                if self
-                    .mpm_meta
-                    .as_ref()
-                    .map(|m| m.is_mpm_entity(eid))
-                    .unwrap_or(false)
+            Self::sync_single_play_world_instance_fields(
+                queue,
+                &self.state.world,
+                pw,
+                self.mpm_meta.as_ref(),
+                &self.entity_to_material,
+                &mut self.pool,
+                eid,
+                inst_idx,
+                is_mpm,
+            );
+        }
+    }
+
+    /// Fine-grained dirty-subtree Play-mode GPU instance sync: expands `dirty_ids` + descendants
+    /// and updates ONLY those instance/material slots instead of scanning all 2,000+ entries!
+    pub(crate) fn sync_play_world_instances_dirty(
+        &mut self,
+        queue: &wgpu::Queue,
+        pw: &GameWorld,
+        dirty_ids: &[EntityId],
+    ) {
+        if dirty_ids.is_empty() {
+            return;
+        }
+        let is_mpm = self.mpm.particle_count() > 0;
+        let expanded = expand_dirty_with_descendants(pw, dirty_ids.iter().copied());
+        for eid in expanded {
+            let Some(&inst_idx) = self.entity_to_instance.get(&eid) else {
+                continue;
+            };
+            Self::sync_single_play_world_instance_fields(
+                queue,
+                &self.state.world,
+                pw,
+                self.mpm_meta.as_ref(),
+                &self.entity_to_material,
+                &mut self.pool,
+                eid,
+                inst_idx,
+                is_mpm,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_single_play_world_instance_fields(
+        queue: &wgpu::Queue,
+        edit_world: &GameWorld,
+        pw: &GameWorld,
+        mpm_meta: Option<&MpmSceneMeta>,
+        entity_to_material: &HashMap<EntityId, u32>,
+        pool: &mut GpuSplatPool,
+        eid: EntityId,
+        inst_idx: u32,
+        is_mpm: bool,
+    ) {
+        if is_mpm {
+            if mpm_meta.map(|m| m.is_mpm_entity(eid)).unwrap_or(false) {
+                return;
+            }
+            let active = pw.is_effective_active(eid);
+            let cur_model = pw
+                .hecs_entity(eid)
+                .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
+                .unwrap_or(Mat4::IDENTITY);
+            let mut new_inst = if mpm_meta.map(|m| m.is_skinned_entity(eid)).unwrap_or(false) {
+                GpuInstance::from_transform(eid.0, cur_model, active)
+            } else {
+                let rest_model = mpm_meta
+                    .and_then(|m| m.static_rest_model(eid))
+                    .unwrap_or(cur_model);
+                if !cur_model.abs_diff_eq(rest_model, 1e-4)
+                    && rest_model.determinant().abs() > 1e-8
                 {
-                    continue;
-                }
-                let active = pw.is_effective_active(eid);
-                let cur_model = pw
-                    .hecs_entity(eid)
-                    .and_then(|e| pw.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0))
-                    .unwrap_or(Mat4::IDENTITY);
-                let mut new_inst = if self
-                    .mpm_meta
-                    .as_ref()
-                    .map(|m| m.is_skinned_entity(eid))
-                    .unwrap_or(false)
-                {
-                    GpuInstance::from_transform(eid.0, cur_model, active)
+                    let delta = cur_model * rest_model.inverse();
+                    GpuInstance::from_transform(eid.0, delta, active)
                 } else {
-                    let rest_model = self
-                        .mpm_meta
-                        .as_ref()
-                        .and_then(|m| m.static_rest_model(eid))
-                        .unwrap_or(cur_model);
-                    if !cur_model.abs_diff_eq(rest_model, 1e-4)
-                        && rest_model.determinant().abs() > 1e-8
-                    {
-                        let delta = cur_model * rest_model.inverse();
-                        GpuInstance::from_transform(eid.0, delta, active)
-                    } else {
-                        let mut inst = GpuInstance::identity_live(eid.0);
-                        if !active {
-                            inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
-                        }
-                        inst
+                    let mut inst = GpuInstance::identity_live(eid.0);
+                    if !active {
+                        inst.entity_id_flags[2] &= !INSTANCE_FLAG_ACTIVE;
                     }
-                };
-                if let Some(cur) = self.pool.instances_cpu.get(inst_idx as usize) {
-                    new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
-                    new_inst.entity_id_flags[2] |=
-                        cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+                    inst
                 }
-                if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                    new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+            };
+            if let Some(cur) = pool.instances_cpu.get(inst_idx as usize) {
+                new_inst.entity_id_flags[3] = cur.entity_id_flags[3];
+                new_inst.entity_id_flags[2] |=
+                    cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT;
+            }
+            if let Some(m) = play_material_override(edit_world, pw, eid) {
+                new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+            }
+            let changed = pool
+                .instances_cpu
+                .get(inst_idx as usize)
+                .map(|cur| *cur != new_inst)
+                .unwrap_or(true);
+            if changed {
+                pool.update_single_instance(queue, inst_idx, new_inst);
+            }
+        } else {
+            let (mat_id, per_splat_mat) = pool
+                .instances_cpu
+                .get(inst_idx as usize)
+                .map(|cur| {
+                    (
+                        cur.entity_id_flags[3],
+                        (cur.entity_id_flags[2]
+                            & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                            != 0,
+                    )
+                })
+                .unwrap_or((entity_to_material.get(&eid).copied().unwrap_or(0), false));
+            if let Some(mut new_inst) =
+                build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
+            {
+                let is_external = pw
+                    .hecs_entity(eid)
+                    .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
+                    .unwrap_or(false);
+                if !is_external {
+                    if let Some(m) = play_material_override(edit_world, pw, eid) {
+                        new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
+                    }
                 }
-                let changed = self
-                    .pool
+                let changed = pool
                     .instances_cpu
                     .get(inst_idx as usize)
                     .map(|cur| *cur != new_inst)
                     .unwrap_or(true);
                 if changed {
-                    self.pool.update_single_instance(queue, inst_idx, new_inst);
-                }
-            } else {
-                let (mat_id, per_splat_mat) = self
-                    .pool
-                    .instances_cpu
-                    .get(inst_idx as usize)
-                    .map(|cur| {
-                        (
-                            cur.entity_id_flags[3],
-                            (cur.entity_id_flags[2]
-                                & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
-                                != 0,
-                        )
-                    })
-                    .unwrap_or((
-                        self.entity_to_material.get(&eid).copied().unwrap_or(0),
-                        false,
-                    ));
-                if let Some(mut new_inst) =
-                    build_entity_gpu_instance_with_mat(pw, eid, mat_id, per_splat_mat)
-                {
-                    let is_external = pw
-                        .hecs_entity(eid)
-                        .map(|e| pw.ecs.get::<&SplatAssetRefComp>(e).is_ok())
-                        .unwrap_or(false);
-                    if !is_external {
-                        if let Some(m) = play_material_override(&self.state.world, pw, eid) {
-                            new_inst = new_inst.with_tint_override(m.color, m.opacity_mult, true);
-                        }
-                    }
-                    let changed = self
-                        .pool
-                        .instances_cpu
-                        .get(inst_idx as usize)
-                        .map(|cur| *cur != new_inst)
-                        .unwrap_or(true);
-                    if changed {
-                        self.pool.update_single_instance(queue, inst_idx, new_inst);
-                    }
+                    pool.update_single_instance(queue, inst_idx, new_inst);
                 }
             }
+        }
 
-            // O(1) GPU material table hot-sync (e.g. Sequencer / Luau live emissive pulses)
-            if let Some(inst_cur) = self.pool.instances_cpu.get(inst_idx as usize) {
-                let mat_slot = inst_cur.material_id();
-                let is_per_splat =
-                    (inst_cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
-                        != 0;
-                if mat_slot > 0 && !is_per_splat {
-                    if let Some(new_mat) = build_entity_material_gpu(pw, eid) {
-                        if self
-                            .pool
-                            .materials_cpu
-                            .get(mat_slot as usize)
-                            .map(|cur| *cur != new_mat)
-                            .unwrap_or(false)
-                        {
-                            self.pool.update_material_slot(queue, mat_slot, new_mat);
-                        }
+        // O(1) GPU material table hot-sync (e.g. Sequencer / Luau live emissive pulses)
+        if let Some(inst_cur) = pool.instances_cpu.get(inst_idx as usize) {
+            let mat_slot = inst_cur.material_id();
+            let is_per_splat =
+                (inst_cur.entity_id_flags[2] & engine_splat::types::INSTANCE_FLAG_PER_SPLAT_MAT)
+                    != 0;
+            if mat_slot > 0 && !is_per_splat {
+                if let Some(new_mat) = build_entity_material_gpu(pw, eid) {
+                    if pool
+                        .materials_cpu
+                        .get(mat_slot as usize)
+                        .map(|cur| *cur != new_mat)
+                        .unwrap_or(false)
+                    {
+                        pool.update_material_slot(queue, mat_slot, new_mat);
                     }
                 }
             }
@@ -7730,7 +8328,7 @@ impl EngineHost {
                     }
                     if !driven.is_empty() {
                         self.play_world_visuals_dirty = true;
-                        self.sync_play_world_instances_o1(queue, &pw);
+                        self.sync_play_world_instances_dirty(queue, &pw, &driven);
                     }
                     self.play_world = Some(pw);
                     if is_skinned {
@@ -7740,7 +8338,7 @@ impl EngineHost {
                                 label: Some("play_scrub_skin_pass"),
                             });
                         if self.pending_rest_to_live_copy {
-                            self.pool.copy_rest_to_live(&mut enc);
+                            self.encode_rest_to_live_copy(&mut enc);
                             self.pending_rest_to_live_copy = false;
                             self.skinner.mark_dirty();
                         }
@@ -7806,7 +8404,7 @@ impl EngineHost {
                 let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                     label: Some("edit_scrub_skin_pass"),
                 });
-                self.pool.copy_rest_to_live(&mut enc);
+                self.encode_rest_to_live_copy(&mut enc);
                 self.pending_rest_to_live_copy = false;
                 self.skinner.mark_dirty();
                 self.skinner
@@ -7823,7 +8421,7 @@ impl EngineHost {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("flush_rest_to_live_copy"),
             });
-            self.pool.copy_rest_to_live(&mut enc);
+            self.encode_rest_to_live_copy(&mut enc);
             queue.submit(Some(enc.finish()));
             self.pending_rest_to_live_copy = false;
             self.skinner.mark_dirty();
@@ -7838,6 +8436,7 @@ impl EngineHost {
     pub fn flush_pending_gpu_state(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         let eff_settings = self.effective_render_settings();
         self.sync_dir_cookie_texture(device, queue, &eff_settings);
+        self.sync_external_cube_lut_from_settings(queue, &eff_settings);
         if !self.state.dirty.is_empty()
             || !self.state.pending_runtime_hooks.is_empty()
             || self.pending_mpm_rest_instance_restore
@@ -7885,25 +8484,47 @@ impl EngineHost {
                     rem_script -= 1;
                     let eff_cam = self.effective_camera();
                     if let Some(mut pw) = self.play_world.take() {
-                        sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
+                        let has_script_or_gas = pw
+                            .ecs
+                            .query::<&engine_ecs::components::ScriptComp>()
+                            .iter()
+                            .next()
+                            .is_some()
+                            || pw.ecs.query::<&AbilitySystemComp>().iter().next().is_some()
+                            || !self.project.manifest.scripts.autoloads.is_empty()
+                            || self.scripts.running_task_count() > 0
+                            || !self.pending_clicked_ui_nodes.is_empty();
+                        let has_ui_canvas = pw
+                            .ecs
+                            .query::<&engine_ui::UiCanvasComp>()
+                            .iter()
+                            .next()
+                            .is_some();
                         let mut out = ScriptStepOutput::default();
-                        self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut out);
+                        if has_ui_canvas {
+                            self.poll_ui_mouse_clicks_in_world(&mut pw, &eff_cam, step_time, &mut out);
+                        }
                         let t_in = engine_core::time::Instant::now();
                         self.advance_enhanced_input_tick(tick_dt);
                         self.profiler
                             .record_scope_us("Input", "input", t_in.elapsed().as_micros() as u64);
-                        self.push_script_runtime_snapshot(&eff_cam);
-                        let t_sc = engine_core::time::Instant::now();
-                        let tick_out = self.scripts.step_tick(
-                            &mut pw,
-                            tick_dt,
-                            step_time,
-                            &self.input.pressed,
-                            &self.input.just_pressed,
-                        );
-                        self.profiler
-                            .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
-                        out.extend_from(tick_out);
+                        let run_scripts =
+                            has_script_or_gas || !self.pending_clicked_ui_nodes.is_empty();
+                        if run_scripts {
+                            sync_luau_audio_telemetry(&self.audio, &mut self.scripts);
+                            self.push_script_runtime_snapshot(&eff_cam);
+                            let t_sc = engine_core::time::Instant::now();
+                            let tick_out = self.scripts.step_tick(
+                                &mut pw,
+                                tick_dt,
+                                step_time,
+                                &self.input.pressed,
+                                &self.input.just_pressed,
+                            );
+                            self.profiler
+                                .record_scope_us("ScriptAndGas", "script", t_sc.elapsed().as_micros() as u64);
+                            out.extend_from(tick_out);
+                        }
                         if !out.input_actions.is_empty() {
                             let iacts = std::mem::take(&mut out.input_actions);
                             self.apply_script_input_actions(&iacts);
@@ -8008,7 +8629,7 @@ impl EngineHost {
                             label: Some("mpm_lockstep_tick"),
                         });
                         if self.pending_rest_to_live_copy {
-                            self.pool.copy_rest_to_live(&mut enc);
+                            self.encode_rest_to_live_copy(&mut enc);
                             self.pending_rest_to_live_copy = false;
                             self.skinner.mark_dirty();
                             self.terrain_trails.mark_dirty();
@@ -8053,7 +8674,7 @@ impl EngineHost {
                     label: Some("skin_trails_lockstep_final"),
                 });
                 if self.pending_rest_to_live_copy {
-                    self.pool.copy_rest_to_live(&mut enc);
+                    self.encode_rest_to_live_copy(&mut enc);
                     self.pending_rest_to_live_copy = false;
                     self.skinner.mark_dirty();
                     self.terrain_trails.mark_dirty();
@@ -8156,7 +8777,7 @@ impl EngineHost {
             let mut enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("flush_rest_to_live_tail"),
             });
-            self.pool.copy_rest_to_live(&mut enc);
+            self.encode_rest_to_live_copy(&mut enc);
             self.pending_rest_to_live_copy = false;
             self.skinner.mark_dirty();
             self.terrain_trails.mark_dirty();
@@ -8235,45 +8856,22 @@ impl EngineHost {
             let tick_dt = self.pending_sim_dt;
             let debug_mode = self.state.settings.debug_view as u32;
 
-            if ticks > 1 {
-                let start_t = (self.clock.sim_time - (ticks as f32) * tick_dt).max(0.0);
-                for t in 0..ticks {
-                    let mut sub_enc = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                        label: Some("mpm_step_tick"),
-                    });
-                    if t == 0 && self.pending_rest_to_live_copy {
-                        self.pool.copy_rest_to_live(&mut sub_enc);
-                        self.pending_rest_to_live_copy = false;
-                    }
-                    self.encode_wind_gpu_step(device, queue, &mut sub_enc, tick_dt);
-                    self.mpm.encode_step(
-                        device,
-                        queue,
-                        &mut sub_enc,
-                        &self.pool,
-                        1,
-                        tick_dt,
-                        start_t + (t as f32) * tick_dt,
-                        debug_mode,
-                    );
-                    queue.submit(Some(sub_enc.finish()));
-                }
-            } else {
-                if self.pending_rest_to_live_copy {
-                    self.pool.copy_rest_to_live(encoder);
-                    self.pending_rest_to_live_copy = false;
-                }
-                self.mpm.encode_step(
-                    device,
-                    queue,
-                    encoder,
-                    &self.pool,
-                    ticks,
-                    tick_dt,
-                    self.clock.sim_time,
-                    debug_mode,
-                );
+            // Single-encoder multi-tick MPM: encode all `ticks` substeps directly into the shared
+            // frame `encoder` (ZERO mid-frame `CommandEncoder` creation or extra `queue.submit()`!).
+            if self.pending_rest_to_live_copy {
+                self.encode_rest_to_live_copy(encoder);
+                self.pending_rest_to_live_copy = false;
             }
+            self.mpm.encode_step(
+                device,
+                queue,
+                encoder,
+                &self.pool,
+                ticks,
+                tick_dt,
+                self.clock.sim_time,
+                debug_mode,
+            );
             if ticks > 0 {
                 self.pool.mark_dynamic_shadow_dirty();
             }
@@ -8283,7 +8881,7 @@ impl EngineHost {
         self.pending_sim_ticks = 0;
         if self.pending_rest_to_live_copy {
             self.pool.ensure_live_allocated(device, queue);
-            self.pool.copy_rest_to_live(encoder);
+            self.encode_rest_to_live_copy(encoder);
             self.pending_rest_to_live_copy = false;
         }
         false
@@ -8291,12 +8889,15 @@ impl EngineHost {
 
     /// Collect live Point/Spot/Rect/Sky/Directional lighting + scene AABB and upload into `SplatRenderer`.
     pub(crate) fn sync_scene_lighting(&mut self, eff_settings: &RenderSettings) {
-        let (bmin, bmax) = if !self.instance_local_bounds.is_empty() {
-            compute_instances_world_bounds(&self.pool.instances_cpu, &self.instance_local_bounds)
-        } else {
-            (self.state.baked_world.bounds_min, self.state.baked_world.bounds_max)
-        };
+        let _ = self.sync_scene_lighting_inner(eff_settings);
+    }
+
+    /// Shared scene lighting/volume sync returning the resolved directional light cookie URI so
+    /// `encode_render_stage` avoids a redundant second `DirectionalLightComp` scan!
+    fn sync_scene_lighting_inner(&mut self, eff_settings: &RenderSettings) -> String {
+        let (bmin, bmax) = self.cached_scene_world_bounds();
         let mut input = collect_scene_lighting_input(self.active_world(), bmin, bmax, eff_settings);
+        let dir_cookie_uri = input.dir_cookie_uri.clone();
         let elapsed = if self.mode.is_playing() {
             self.clock.sim_time as f32
         } else {
@@ -8326,6 +8927,7 @@ impl EngineHost {
             self.living_fx.append_volumes(&mut vol_input);
         }
         self.renderer.set_scene_volumes(vol_input);
+        dir_cookie_uri
     }
 
     /// Synchronize the configured Fab/UE5 `.exr`/`.hdr`/`.png` FFT Convolution Bloom kernel asset
@@ -8405,6 +9007,16 @@ impl EngineHost {
         .filter(|s| !s.is_empty());
         let raw_uri = override_uri
             .unwrap_or_else(|| settings.lighting.dir_cookie_uri.trim().to_string());
+        self.sync_dir_cookie_uri(device, queue, &raw_uri);
+    }
+
+    fn sync_dir_cookie_uri(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        raw_uri: &str,
+    ) {
+        let raw_uri = raw_uri.trim();
         if raw_uri == self.loaded_dir_cookie_uri {
             return;
         }
@@ -8414,29 +9026,31 @@ impl EngineHost {
             return;
         }
         if let Some(dyn_slot) = raw_uri.strip_prefix("dyn://") {
-            self.renderer.set_dir_cookie_slot(Some(dyn_slot.trim().to_string()));
-            self.loaded_dir_cookie_uri = raw_uri;
+            self.renderer
+                .set_dir_cookie_slot(Some(dyn_slot.trim().to_string()));
+            self.loaded_dir_cookie_uri = raw_uri.to_string();
             return;
         }
         if !raw_uri.contains('/') && !raw_uri.contains('\\') && !raw_uri.contains('.') {
-            self.renderer.set_dir_cookie_slot(Some(raw_uri.clone()));
-            self.loaded_dir_cookie_uri = raw_uri;
+            self.renderer.set_dir_cookie_slot(Some(raw_uri.to_string()));
+            self.loaded_dir_cookie_uri = raw_uri.to_string();
             return;
         }
         let slot_name = "__dir_cookie";
-        match self.state.assets.read_raw_uri_bytes(&raw_uri).and_then(|bytes| {
+        match self.state.assets.read_raw_uri_bytes(raw_uri).and_then(|bytes| {
             self.renderer
                 .dynamic_textures_mut()
                 .load_image_bytes(device, queue, slot_name, &bytes, false)
         }) {
             Ok(_) => {
-                self.renderer.set_dir_cookie_slot(Some(slot_name.to_string()));
-                self.loaded_dir_cookie_uri = raw_uri;
+                self.renderer
+                    .set_dir_cookie_slot(Some(slot_name.to_string()));
+                self.loaded_dir_cookie_uri = raw_uri.to_string();
             }
             Err(err) => {
                 log::warn!("Failed to load directional light cookie '{raw_uri}': {err}");
                 self.renderer.set_dir_cookie_slot(None);
-                self.loaded_dir_cookie_uri = raw_uri;
+                self.loaded_dir_cookie_uri = raw_uri.to_string();
             }
         }
     }
@@ -8488,19 +9102,18 @@ impl EngineHost {
         use engine_ecs::components::VideoSourceComp;
         let world = self.active_world();
         let mut out = Vec::new();
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
+        for (_, (ea, vs)) in world
+            .ecs
+            .query::<(&EffectiveActive, &VideoSourceComp)>()
+            .iter()
+        {
+            if !ea.0 {
                 continue;
             }
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            if let Ok(vs) = world.ecs.get::<&VideoSourceComp>(e) {
-                if let VideoSourceKind::WebVideoElement { ref element_id } = vs.source {
-                    let slot = vs.target_slot.trim();
-                    if !slot.is_empty() && !element_id.trim().is_empty() {
-                        out.push((slot.to_string(), element_id.trim().to_string()));
-                    }
+            if let VideoSourceKind::WebVideoElement { ref element_id } = vs.source {
+                let slot = vs.target_slot.trim();
+                if !slot.is_empty() && !element_id.trim().is_empty() {
+                    out.push((slot.to_string(), element_id.trim().to_string()));
                 }
             }
         }
@@ -8559,23 +9172,22 @@ impl EngineHost {
 
         let mut comps: Vec<(String, bool, Vec<(String, Vec<f32>)>)> = Vec::new();
         let world = self.active_world();
-        for &id in world.entity_ids() {
-            if !world.is_effective_active(id) {
+        for (_, (ea, cr)) in world
+            .ecs
+            .query::<(&EffectiveActive, &CustomRenderPassComp)>()
+            .iter()
+        {
+            if !ea.0 {
                 continue;
             }
-            let Some(e) = world.hecs_entity(id) else {
-                continue;
-            };
-            if let Ok(cr) = world.ecs.get::<&CustomRenderPassComp>(e) {
-                let uri = cr.graph_uri.trim();
-                if !uri.is_empty() {
-                    let params = cr
-                        .params
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect();
-                    comps.push((uri.to_string(), cr.enabled, params));
-                }
+            let uri = cr.graph_uri.trim();
+            if !uri.is_empty() {
+                let params = cr
+                    .params
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                comps.push((uri.to_string(), cr.enabled, params));
             }
         }
 
@@ -8687,9 +9299,10 @@ impl EngineHost {
     ) {
         let eff_cam = self.effective_camera();
         let eff_settings = self.effective_render_settings();
-        self.sync_scene_lighting(&eff_settings);
-        self.sync_dir_cookie_texture(device, queue, &eff_settings);
+        let dir_cookie_uri = self.sync_scene_lighting_inner(&eff_settings);
+        self.sync_dir_cookie_uri(device, queue, &dir_cookie_uri);
         self.sync_bloom_kernel(device, queue, &eff_settings);
+        self.sync_external_cube_lut_from_settings(queue, &eff_settings);
         self.flush_dynamic_surfaces_and_videos(device, queue);
         self.sync_custom_render_passes(device, queue);
         let rtt_cams =
@@ -8804,12 +9417,15 @@ impl EngineHost {
         );
 
         // CapabilityScope + strict Workflow stage fence BEFORE execution.
-        // Note: `engine.ptc_run` is permitted under `LightingAuthor` so Lighting Agents can run
-        // batched Luau light-rig scripts; `EngineStatePtcHost` enforces strict per-entity geometry
-        // protection inside the sandboxed transaction!
+        // Note: `engine.ptc_run` is permitted under `LightingAuthor` and `GradingAuthor` so Agents
+        // can run batched Luau scripts; `EngineStatePtcHost` enforces strict per-department protection
+        // inside the sandboxed transaction!
         let allowed_by_scope = req_scope.allows(access_mode)
-            || (req_scope == engine_command::CapabilityScope::LightingAuthor
-                && method == "engine.ptc_run");
+            || (matches!(
+                req_scope,
+                engine_command::CapabilityScope::LightingAuthor
+                    | engine_command::CapabilityScope::GradingAuthor
+            ) && method == "engine.ptc_run");
         let res = if !is_harness_control_plane && !allowed_by_scope {
             let is_wf_blocked = self.active_scope.allows(access_mode) && wf_gate_hint.is_some();
             let diag = if is_wf_blocked {
@@ -10470,43 +11086,61 @@ fn decompose_local_mat4_safe(m: Mat4) -> Transform {
     }
 }
 
+/// Expand a seed set of dirty `EntityId`s to include all of their descendant subtrees
+/// (via `children_of` DFS) so parent transforms / visibility cascades propagate in O(dirty_subtree).
+fn expand_dirty_with_descendants(
+    world: &GameWorld,
+    seeds: impl IntoIterator<Item = EntityId>,
+) -> Vec<EntityId> {
+    let mut stack: Vec<EntityId> = seeds.into_iter().collect();
+    let mut seen: HashSet<EntityId> = HashSet::with_capacity(stack.len());
+    let mut out: Vec<EntityId> = Vec::with_capacity(stack.len());
+    while let Some(eid) = stack.pop() {
+        if !seen.insert(eid) {
+            continue;
+        }
+        out.push(eid);
+        for child in world.children_of(eid) {
+            stack.push(child);
+        }
+    }
+    out
+}
+
 /// Synchronize all articulated puppet limbs (`BoneDef.bound_entity_name`) and `BoneSocketComp`
 /// attachments in `world` to match their skeleton's evaluated `world_bones`, then rebuild `GlobalTransform`.
 /// - Scopes `bound_entity_name` resolution to each skeleton's descendant subtree first (multi-puppet safe!).
 /// - Walks arbitrary ancestor `Parent` chains when `BoneSocketComp.skeleton_entity` is `None`.
 /// - Recursively memoizes effective parent world transforms so non-driven intermediate holders never lag.
 fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec<EntityId> {
-    let mut name_to_ids: HashMap<String, Vec<EntityId>> = HashMap::new();
     let mut skel_world_bones: HashMap<EntityId, (engine_anim::SkeletonRig, Vec<Mat4>)> =
         HashMap::new();
+    let mut any_bound_entity_name = false;
 
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
+    for (_, (id, ea, global, sk)) in world
+        .ecs
+        .query_mut::<(&EntityId, &EffectiveActive, &GlobalTransform, &mut SkeletonComp)>()
+    {
+        if !ea.0 {
             continue;
         }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(n) = world.ecs.get::<&Name>(e) {
-            name_to_ids
-                .entry(n.0.to_ascii_lowercase())
-                .or_default()
-                .push(id);
+        let root_world = global.0;
+        if use_rest_pose {
+            sk.refresh_rest_world_bones(root_world);
+        } else {
+            sk.refresh_world_bones(root_world);
         }
-        if let Ok(mut sk) = world.ecs.get::<&mut SkeletonComp>(e) {
-            let root_world = world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
-            if use_rest_pose {
-                sk.refresh_rest_world_bones(root_world);
-            } else {
-                sk.refresh_world_bones(root_world);
+        if !sk.world_bones.is_empty() {
+            if !any_bound_entity_name
+                && sk
+                    .rig
+                    .bones
+                    .iter()
+                    .any(|b| b.bound_entity_name.as_deref().is_some_and(|s| !s.is_empty()))
+            {
+                any_bound_entity_name = true;
             }
-            if !sk.world_bones.is_empty() {
-                skel_world_bones.insert(id, (sk.rig.clone(), sk.world_bones.clone()));
-            }
+            skel_world_bones.insert(*id, (sk.rig.clone(), sk.world_bones.clone()));
         }
     }
 
@@ -10516,49 +11150,65 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
 
     let mut desired_world: HashMap<EntityId, Mat4> = HashMap::new();
 
-    // 1. Bound child entities (`BoneDef.bound_entity_name`): prefer descendant of `rig_id` first!
-    for (&rig_id, (rig, world_bones)) in &skel_world_bones {
-        for (idx, bone) in rig.bones.iter().enumerate() {
-            let Some(ref target_name) = bone.bound_entity_name else {
+    // 1. Bound child entities (`BoneDef.bound_entity_name`): ONLY build the lowercased `name_to_ids`
+    //    table when at least one active SkeletonComp actually binds a bone to an entity name!
+    if any_bound_entity_name {
+        let mut name_to_ids: HashMap<String, Vec<EntityId>> = HashMap::new();
+        for &id in world.entity_ids() {
+            if !world.is_effective_active(id) {
+                continue;
+            }
+            let Some(e) = world.hecs_entity(id) else {
                 continue;
             };
-            let Some(candidates) = name_to_ids.get(&target_name.to_ascii_lowercase()) else {
-                continue;
-            };
-            let target_id = candidates
-                .iter()
-                .copied()
-                .find(|&cid| cid != rig_id && world.is_same_or_descendant(cid, rig_id))
-                .or_else(|| candidates.iter().copied().find(|&cid| cid != rig_id));
-            let Some(target_id) = target_id else {
-                continue;
-            };
-            if let Some(&bm) = world_bones.get(idx) {
-                if bm.is_finite() {
-                    desired_world.insert(target_id, bm);
+            if let Ok(n) = world.ecs.get::<&Name>(e) {
+                name_to_ids
+                    .entry(n.0.to_ascii_lowercase())
+                    .or_default()
+                    .push(id);
+            }
+        }
+        for (&rig_id, (rig, world_bones)) in &skel_world_bones {
+            for (idx, bone) in rig.bones.iter().enumerate() {
+                let Some(ref target_name) = bone.bound_entity_name else {
+                    continue;
+                };
+                if target_name.is_empty() {
+                    continue;
+                }
+                let Some(candidates) = name_to_ids.get(&target_name.to_ascii_lowercase()) else {
+                    continue;
+                };
+                let target_id = candidates
+                    .iter()
+                    .copied()
+                    .find(|&cid| cid != rig_id && world.is_same_or_descendant(cid, rig_id))
+                    .or_else(|| candidates.iter().copied().find(|&cid| cid != rig_id));
+                let Some(target_id) = target_id else {
+                    continue;
+                };
+                if let Some(&bm) = world_bones.get(idx) {
+                    if bm.is_finite() {
+                        desired_world.insert(target_id, bm);
+                    }
                 }
             }
         }
     }
 
-    // 2. Explicit `BoneSocketComp` attachments (walks ancestor Parent chain when `skeleton_entity` is None!)
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        let Ok(bs) = world.ecs.get::<&BoneSocketComp>(e) else {
-            continue;
-        };
-        if bs.socket_name.is_empty() {
+    // 2. Explicit `BoneSocketComp` attachments (sparse hecs query; walks ancestor Parent chain when `skeleton_entity` is None!)
+    for (_, (id, ea, bs, parent_opt)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &BoneSocketComp, Option<&Parent>)>()
+        .iter()
+    {
+        if !ea.0 || bs.socket_name.is_empty() {
             continue;
         }
         let rig_id = if let Some(explicit) = bs.skeleton_entity {
             Some(EntityId(explicit))
         } else {
-            let mut cur = world.ecs.get::<&Parent>(e).ok().map(|p| p.0);
+            let mut cur = parent_opt.map(|p| p.0);
             let mut found = None;
             let mut hops = 0usize;
             while let Some(pid) = cur {
@@ -10585,7 +11235,7 @@ fn apply_skeleton_attachments(world: &mut GameWorld, use_rest_pose: bool) -> Vec
         if let Some(socket_world) = rig.resolve_bone_or_socket_world(&bs.socket_name, world_bones) {
             let target_w = socket_world * bs.local_offset_mat4();
             if target_w.is_finite() {
-                desired_world.insert(id, target_w);
+                desired_world.insert(*id, target_w);
             }
         }
     }
@@ -17403,13 +18053,12 @@ fn play_material_override(
 }
 
 fn find_active_chemistry_entity(world: &GameWorld) -> Option<EntityId> {
-    world.entity_ids().iter().copied().find(|&id| {
-        world.is_effective_active(id)
-            && world
-                .hecs_entity(id)
-                .map(|e| world.ecs.get::<&EnvironmentFieldComp>(e).is_ok())
-                .unwrap_or(false)
-    })
+    world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &EnvironmentFieldComp)>()
+        .iter()
+        .filter_map(|(_, (id, ea, _))| ea.0.then_some(*id))
+        .min_by_key(|id| id.0)
 }
 
 fn seed_env_field_from_flammable_voxels(world: &GameWorld, ef: &mut EnvironmentFieldComp) {

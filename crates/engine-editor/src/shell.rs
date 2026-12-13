@@ -513,8 +513,15 @@ impl EditorShell {
             }
             if key_f2 {
                 if let Some(sel_id) = self.selected_entity {
-                    if let Some(bp) = host.state.world.export_blueprint(sel_id) {
-                        self.outliner_ui.renaming = Some((sel_id, bp.name));
+                    if let Some(e) = host.state.world.hecs_entity(sel_id) {
+                        let name = host
+                            .state
+                            .world
+                            .ecs
+                            .get::<&engine_ecs::components::Name>(e)
+                            .map(|n| n.0.clone())
+                            .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
+                        self.outliner_ui.renaming = Some((sel_id, name));
                         out.focus_tab = Some(EditorTab::Hierarchy);
                     }
                 }
@@ -639,11 +646,7 @@ impl EditorShell {
             });
 
         // ── 3. UE5 Bottom Status Bar (Content Drawer + Output Log triggers) ──
-        let log_error_count = engine_debug::global_log_hub()
-            .snapshot_all()
-            .into_iter()
-            .filter(|e| matches!(e.level, engine_debug::LogLevel::Error))
-            .count();
+        let log_error_count = engine_debug::global_log_hub().error_count() as usize;
 
         let status_bar_resp = egui::TopBottomPanel::bottom("ue5_status_bar")
             .frame(
@@ -1030,8 +1033,15 @@ impl EditorShell {
         }
         if menu_actions.rename_selected {
             if let Some(sel_id) = self.selected_entity {
-                if let Some(bp) = host.state.world.export_blueprint(sel_id) {
-                    self.outliner_ui.renaming = Some((sel_id, bp.name));
+                if let Some(e) = host.state.world.hecs_entity(sel_id) {
+                    let name = host
+                        .state
+                        .world
+                        .ecs
+                        .get::<&engine_ecs::components::Name>(e)
+                        .map(|n| n.0.clone())
+                        .unwrap_or_else(|_| format!("Entity_{}", sel_id.0));
+                    self.outliner_ui.renaming = Some((sel_id, name));
                     focus_or_open_tab(&mut self.dock_state, EditorTab::Hierarchy);
                 }
             }
@@ -1191,7 +1201,7 @@ impl EditorShell {
                         }
                     }
                     if let Some(ent) = receipt.affected_entity {
-                        if host.state.world.export_blueprint(ent).is_none() {
+                        if host.state.world.hecs_entity(ent).is_none() {
                             if self.selected_entity == Some(ent) {
                                 self.selected_entity = None;
                             }
@@ -1481,9 +1491,11 @@ impl EditorShell {
                 let mut sum = glam::Vec3::ZERO;
                 let mut cnt = 0.0f32;
                 for &cid in &ids {
-                    if let Some(bp) = host.state.world.export_blueprint(cid) {
-                        sum += glam::Vec3::from(bp.transform.pos);
-                        cnt += 1.0;
+                    if let Some(e) = host.state.world.hecs_entity(cid) {
+                        if let Ok(tr) = host.state.world.ecs.get::<&Transform>(e) {
+                            sum += glam::Vec3::from(tr.pos);
+                            cnt += 1.0;
+                        }
                     }
                 }
                 let center = if cnt > 0.0 { sum / cnt } else { glam::Vec3::ZERO };
@@ -2915,8 +2927,16 @@ transform: Transform {
             self.out.freeze_to_spxg2 = Some(eid);
         }
         if let Some(eid) = actions.save_prefab_entity {
-            if let Some(bp) = self.host.state.world.export_blueprint(eid) {
-                let default_name = format!("{}.prefab.ron", bp.name.to_ascii_lowercase().replace(' ', "_"));
+            if let Some(e) = self.host.state.world.hecs_entity(eid) {
+                let ent_name = self
+                    .host
+                    .state
+                    .world
+                    .ecs
+                    .get::<&engine_ecs::components::Name>(e)
+                    .map(|n| n.0.clone())
+                    .unwrap_or_else(|_| format!("Entity_{}", eid.0));
+                let default_name = format!("{}.prefab.ron", ent_name.to_ascii_lowercase().replace(' ', "_"));
                 if let Some(root) = self.host.project.vfs.project_root() {
                     let out_dir = root.join(&self.host.project.manifest.paths.prefabs);
                     self.out.save_prefab = Some((eid, out_dir.join(default_name)));

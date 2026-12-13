@@ -3,13 +3,14 @@ use engine_core::camera::OrbitCamera;
 use engine_core::input::InputState;
 use engine_destruct::DestructibleVoxelComp;
 use engine_ecs::components::{
-    CsgGroupComp, EntityId, GlobalTransform, MpmBodyComp, Tags, Transform,
+    CsgGroupComp, EffectiveActive, EntityId, GlobalTransform, MpmBodyComp, Tags, Transform,
 };
 use engine_ecs::world::GameWorld;
+use engine_gameplay::nav::{NavPeerSpatialGrid, step_nav_agent_with_peer_grid};
 use engine_gameplay::{
     CharacterControlMode, CharacterControllerComp, CharacterStepInput, NavAgentComp, NavGoal,
     NavGridComp, NavPeer, TriggerCandidate, TriggerVolumeComp, step_character_controller,
-    step_nav_agent, step_trigger_volume,
+    step_trigger_volume,
 };
 use engine_gas::{AbilitySystemComp, GameplayTag};
 use engine_scene::collision::build_gameplay_collision_world;
@@ -29,30 +30,35 @@ pub(crate) struct CharMoveHold {
     pub remaining: f32,
 }
 
+#[inline]
+fn contains_ascii_ignore_case(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() || h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len())
+        .any(|w| w.iter().zip(n.iter()).all(|(&a, &b)| a.to_ascii_lowercase() == b))
+}
+
 /// Auto-bake all active `NavGridComp`s with `auto_bake_on_play == true` when entering Play mode.
 pub(crate) fn bake_auto_nav_grids(pw: &mut GameWorld) {
-    let nav_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut nav_entities: Vec<(u64, engine_ecs::hecs::Entity)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &NavGridComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
-                    .map(|ng| ng.enabled && ng.auto_bake_on_play)
-                    .unwrap_or(false)
+        .filter_map(|(e, (&id, &eff, ng))| {
+            (eff.0 && ng.enabled && ng.auto_bake_on_play).then_some((id.0, e))
         })
         .collect();
-    if nav_ids.is_empty() {
+    if nav_entities.is_empty() {
         return;
     }
+    nav_entities.sort_unstable_by_key(|&(id, _)| id);
     let cw = build_gameplay_collision_world(pw);
-    for nid in nav_ids {
-        if let Some(e) = pw.hecs_entity(nid) {
-            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
-                ng.bake_full(&cw);
-            }
+    for (_, e) in nav_entities {
+        if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+            ng.bake_full(&cw);
         }
     }
 }
@@ -60,56 +66,46 @@ pub(crate) fn bake_auto_nav_grids(pw: &mut GameWorld) {
 /// Incrementally rebuild affected cells on all active `NavGridComp`s in `pw` after a terrain crater
 /// or destructible voxel blast (sub-millisecond local rebuild; bumps `generation` so active agents repath!).
 pub(crate) fn rebuild_play_nav_region(pw: &mut GameWorld, min_xz: [f32; 2], max_xz: [f32; 2]) {
-    let nav_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut nav_entities: Vec<(u64, engine_ecs::hecs::Entity)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &NavGridComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
-                    .map(|ng| ng.enabled)
-                    .unwrap_or(false)
-        })
+        .filter_map(|(e, (&id, &eff, ng))| (eff.0 && ng.enabled).then_some((id.0, e)))
         .collect();
-    if nav_ids.is_empty() {
+    if nav_entities.is_empty() {
         return;
     }
+    nav_entities.sort_unstable_by_key(|&(id, _)| id);
     let cw = build_gameplay_collision_world(pw);
-    for nid in nav_ids {
-        if let Some(e) = pw.hecs_entity(nid) {
-            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
-                ng.rebuild_region(&cw, min_xz, max_xz);
-            }
+    for (_, e) in nav_entities {
+        if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+            ng.rebuild_region(&cw, min_xz, max_xz);
         }
     }
 }
 
 /// Refresh chemistry hazard weights across all active baked `NavGridComp`s in `pw` (`< 0.1 ms`).
 pub(crate) fn refresh_play_nav_chemistry_costs(pw: &mut GameWorld) {
-    let nav_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut nav_entities: Vec<(u64, engine_ecs::hecs::Entity)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &NavGridComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
-                    .map(|ng| ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0)
-                    .unwrap_or(false)
+        .filter_map(|(e, (&id, &eff, ng))| {
+            (eff.0 && ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0)
+                .then_some((id.0, e))
         })
         .collect();
-    if nav_ids.is_empty() {
+    if nav_entities.is_empty() {
         return;
     }
     let cw = build_gameplay_collision_world(pw);
-    for nid in nav_ids {
-        if let Some(e) = pw.hecs_entity(nid) {
-            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
-                ng.refresh_chemistry_costs(&cw);
-            }
+    if cw.chem_grids.is_empty() {
+        return;
+    }
+    nav_entities.sort_unstable_by_key(|&(id, _)| id);
+    for (_, e) in nav_entities {
+        if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+            ng.refresh_chemistry_costs(&cw);
         }
     }
 }
@@ -123,14 +119,11 @@ pub(crate) fn rebuild_play_nav_for_dirty_static_entities(
     if dirty_ids.is_empty() {
         return;
     }
-    let has_baked_nav = pw.entity_ids().iter().any(|&id| {
-        pw.is_effective_active(id)
-            && pw
-                .hecs_entity(id)
-                .and_then(|e| pw.ecs.get::<&NavGridComp>(e).ok())
-                .map(|ng| ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0)
-                .unwrap_or(false)
-    });
+    let has_baked_nav = pw
+        .ecs
+        .query::<(&EffectiveActive, &NavGridComp)>()
+        .iter()
+        .any(|(_, (&eff, ng))| eff.0 && ng.enabled && ng.runtime.width > 0 && ng.runtime.depth > 0);
     if !has_baked_nav {
         return;
     }
@@ -196,19 +189,22 @@ pub(crate) fn rebuild_play_nav_for_dirty_static_entities(
     }
 }
 
-/// Returns true if `pw` contains any Gameplay component that should participate in Play stepping.
+/// Returns true if `pw` contains any Gameplay component that should participate in Play stepping (O(1) archetype check).
 pub(crate) fn world_has_gameplay_components(pw: &GameWorld) -> bool {
-    pw.entity_ids().iter().any(|&id| {
-        pw.hecs_entity(id)
-            .map(|e| {
-                pw.ecs.get::<&CharacterControllerComp>(e).is_ok()
-                    || pw.ecs.get::<&NavAgentComp>(e).is_ok()
-                    || pw.ecs.get::<&TriggerVolumeComp>(e).is_ok()
-                    || pw.ecs.get::<&NavGridComp>(e).is_ok()
-                    || pw.ecs.get::<&engine_curve::SplineFollowerComp>(e).is_ok()
-            })
-            .unwrap_or(false)
-    })
+    pw.ecs
+        .query::<&CharacterControllerComp>()
+        .iter()
+        .next()
+        .is_some()
+        || pw.ecs.query::<&NavAgentComp>().iter().next().is_some()
+        || pw.ecs.query::<&TriggerVolumeComp>().iter().next().is_some()
+        || pw.ecs.query::<&NavGridComp>().iter().next().is_some()
+        || pw
+            .ecs
+            .query::<&engine_curve::SplineFollowerComp>()
+            .iter()
+            .next()
+            .is_some()
 }
 
 fn mark_entity_and_descendants_dirty(
@@ -261,223 +257,245 @@ pub(crate) fn step_play_gameplay_tick(
     // 1. Build unified 3-source collision world (Terrain + Static SDF/CSG + Destructible Voxels + Chemistry)
     let cw = build_gameplay_collision_world(pw);
 
-    // 2. Ensure auto-bake NavGrids are baked and chemistry hazard costs are up to date
-    let mut first_baked_nav: Option<NavGridComp> = None;
-    let nav_ids: Vec<EntityId> = pw
-        .entity_ids()
+    // 2. Ensure auto-bake NavGrids are baked and chemistry hazard costs are up to date (sparse hecs query)
+    let mut first_baked_nav_entity: Option<engine_ecs::hecs::Entity> = None;
+    let mut nav_entities: Vec<(u64, engine_ecs::hecs::Entity)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &NavGridComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .map(|e| pw.ecs.get::<&NavGridComp>(e).is_ok())
-                    .unwrap_or(false)
-        })
+        .filter_map(|(e, (&id, &eff, _))| eff.0.then_some((id.0, e)))
         .collect();
-    for nid in nav_ids {
-        if let Some(e) = pw.hecs_entity(nid) {
-            if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
-                if !ng.enabled {
-                    continue;
-                }
-                if (ng.runtime.width == 0 || ng.runtime.depth == 0) && ng.auto_bake_on_play {
-                    ng.bake_full(&cw);
-                } else if ng.runtime.width > 0 && ng.runtime.depth > 0 {
-                    ng.refresh_chemistry_costs(&cw);
-                }
-                if first_baked_nav.is_none() && ng.runtime.width > 0 && ng.runtime.depth > 0 {
-                    first_baked_nav = Some((*ng).clone());
-                }
+    nav_entities.sort_unstable_by_key(|&(id, _)| id);
+    let has_chem_grids = !cw.chem_grids.is_empty();
+    for (_, e) in nav_entities {
+        if let Ok(mut ng) = pw.ecs.get::<&mut NavGridComp>(e) {
+            if !ng.enabled {
+                continue;
+            }
+            if (ng.runtime.width == 0 || ng.runtime.depth == 0) && ng.auto_bake_on_play {
+                ng.bake_full(&cw);
+            } else if has_chem_grids && ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                ng.refresh_chemistry_costs(&cw);
+            }
+            if first_baked_nav_entity.is_none() && ng.runtime.width > 0 && ng.runtime.depth > 0 {
+                first_baked_nav_entity = Some(e);
             }
         }
     }
 
-    // 3. Collect RVO peers (all active KCCs & NavAgents) + current positions
-    let mut entity_positions: HashMap<EntityId, [f32; 3]> = HashMap::new();
-    let mut peers: Vec<NavPeer> = Vec::new();
-    for &id in pw.entity_ids() {
-        if !pw.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = pw.hecs_entity(id) else {
-            continue;
-        };
-        let pos = pw
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
-            .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| t.pos))
-            .unwrap_or([0.0; 3]);
-        entity_positions.insert(id, pos);
-
-        let kcc_info = pw
-            .ecs
-            .get::<&CharacterControllerComp>(e)
-            .ok()
-            .filter(|c| c.enabled)
-            .map(|c| ([c.runtime.velocity[0], c.runtime.velocity[2]], c.radius));
-        let nav_info = pw
-            .ecs
-            .get::<&NavAgentComp>(e)
-            .ok()
-            .filter(|a| a.enabled)
-            .map(|a| (a.runtime.desired_velocity_xz, a.avoidance_radius));
-        if let Some((vel_xz, radius)) = kcc_info.or(nav_info) {
-            peers.push(NavPeer {
-                entity_id: id.0,
-                pos,
-                vel_xz,
-                radius,
-            });
-        }
-    }
-
-    // 4. Step all active NavAgentComps against the first baked NavGrid
+    // 3 & 4. Step all active NavAgentComps against the first baked NavGrid (ZERO NavGridComp clone!)
     let mut nav_wish_xz: HashMap<EntityId, [f32; 2]> = HashMap::new();
     let mut any_transform_changed = false;
-    if let Some(ref nav_grid) = first_baked_nav {
-        let agent_ids: Vec<EntityId> = pw
-            .entity_ids()
+    if let Some(nav_e) = first_baked_nav_entity {
+        let mut agent_entries: Vec<(EntityId, engine_ecs::hecs::Entity)> = pw
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &NavAgentComp)>()
             .iter()
-            .copied()
-            .filter(|&id| {
-                pw.is_effective_active(id)
-                    && pw
-                        .hecs_entity(id)
-                        .map(|e| pw.ecs.get::<&NavAgentComp>(e).is_ok())
-                        .unwrap_or(false)
-            })
+            .filter_map(|(e, (&id, &eff, na))| (eff.0 && na.enabled).then_some((id, e)))
             .collect();
+        if !agent_entries.is_empty() {
+            agent_entries.sort_unstable_by_key(|(id, _)| id.0);
 
-        for aid in agent_ids {
-            let Some(e) = pw.hecs_entity(aid) else {
-                continue;
-            };
-            let agent_pos = entity_positions.get(&aid).copied().unwrap_or([0.0; 3]);
-            let follow_target_pos = pw
+            // Collect RVO peers ONLY via sparse queries for KCC + NavAgent (ZERO 2,000-entity scan!)
+            let mut peers: Vec<NavPeer> = Vec::new();
+            for (_, (&id, &eff, &gt, cc)) in pw
                 .ecs
-                .get::<&NavAgentComp>(e)
-                .ok()
-                .and_then(|na| match na.goal {
-                    NavGoal::FollowEntity { target_entity, .. } => {
-                        entity_positions.get(&EntityId(target_entity)).copied()
-                    }
-                    NavGoal::FollowSpline {
-                        spline_entity,
-                        loop_spline,
-                        lookahead_dist,
-                    } => pw.hecs_entity(EntityId(spline_entity)).and_then(|se| {
-                        let global = pw
-                            .ecs
-                            .get::<&GlobalTransform>(se)
-                            .map(|g| g.0)
-                            .unwrap_or(Mat4::IDENTITY);
-                        let sp = pw.ecs.get::<&engine_curve::SplineComp>(se).ok()?;
-                        let lut = sp.lut_readonly();
-                        if lut.total_length <= 1e-4 {
-                            return None;
-                        }
-                        let local_q = global.inverse().transform_point3(Vec3::from(agent_pos));
-                        let cp = lut.closest_point(local_q);
-                        let next_d = if loop_spline || lut.closed {
-                            (cp.distance + lookahead_dist).rem_euclid(lut.total_length)
-                        } else {
-                            (cp.distance + lookahead_dist).min(lut.total_length)
-                        };
-                        let ws = lut.sample_by_distance(next_d).transform_world(global);
-                        Some(ws.pos)
-                    }),
-                    _ => None,
-                });
-            let has_kcc = pw
-                .ecs
-                .get::<&CharacterControllerComp>(e)
-                .ok()
-                .map(|c| c.enabled)
-                .unwrap_or(false);
-
-            let step_out = {
-                let Ok(mut na) = pw.ecs.get::<&mut NavAgentComp>(e) else {
-                    continue;
-                };
-                if !na.enabled {
-                    continue;
+                .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &CharacterControllerComp)>()
+                .iter()
+            {
+                if eff.0 && cc.enabled {
+                    peers.push(NavPeer {
+                        entity_id: id.0,
+                        pos: gt.0.transform_point3(Vec3::ZERO).to_array(),
+                        vel_xz: [cc.runtime.velocity[0], cc.runtime.velocity[2]],
+                        radius: cc.radius,
+                    });
                 }
-                step_nav_agent(
-                    aid.0,
-                    &mut na,
-                    agent_pos,
-                    nav_grid,
-                    &cw,
-                    follow_target_pos,
-                    &peers,
-                    dt,
-                )
-            };
+            }
+            for (_, (&id, &eff, &gt, na, cc_opt)) in pw
+                .ecs
+                .query::<(
+                    &EntityId,
+                    &EffectiveActive,
+                    &GlobalTransform,
+                    &NavAgentComp,
+                    Option<&CharacterControllerComp>,
+                )>()
+                .iter()
+            {
+                let has_enabled_kcc = cc_opt.is_some_and(|c| c.enabled);
+                if eff.0 && na.enabled && !has_enabled_kcc {
+                    peers.push(NavPeer {
+                        entity_id: id.0,
+                        pos: gt.0.transform_point3(Vec3::ZERO).to_array(),
+                        vel_xz: na.runtime.desired_velocity_xz,
+                        radius: na.avoidance_radius,
+                    });
+                }
+            }
+            peers.sort_unstable_by_key(|p| p.entity_id);
 
-            nav_wish_xz.insert(aid, step_out.wish_move_xz);
+            // Borrow `&NavGridComp` directly from hecs while mutating disjoint `NavAgentComp`/`Transform`!
+            if let Ok(nav_grid) = pw.ecs.get::<&NavGridComp>(nav_e) {
+                let peer_grid = if peers.len() > NavPeerSpatialGrid::BROADPHASE_THRESHOLD {
+                    Some(NavPeerSpatialGrid::build(
+                        &peers,
+                        (nav_grid.agent_radius * 4.0).clamp(1.5, 6.0),
+                    ))
+                } else {
+                    None
+                };
 
-            // Standalone NavAgent (no KCC): advance Transform with slope & wall penetration guards
-            if !has_kcc {
-                let vx = step_out.desired_velocity_xz[0];
-                let vz = step_out.desired_velocity_xz[1];
-                if vx.hypot(vz) > 1e-4 {
-                    let slope_cos = nav_grid.max_slope_deg.to_radians().cos();
-                    let agent_r = nav_grid.agent_radius.clamp(0.12, 1.5);
-                    let agent_h = nav_grid.agent_height.clamp(0.5, 4.0);
-                    let mut moved_standalone = false;
-                    if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
-                        let next_x = tr.pos[0] + vx * dt;
-                        let next_z = tr.pos[2] + vz * dt;
-                        let probe = cw
-                            .ground_probe(
-                                Vec3::new(next_x, tr.pos[1] + nav_grid.max_step_height, next_z),
-                                agent_r,
-                                nav_grid.max_step_height + nav_grid.max_drop_height,
-                                Some(aid.0),
-                            )
-                            .filter(|gh| gh.normal.y >= slope_cos);
-                        if let Some(gh) = probe {
-                            let cand = Vec3::new(next_x, gh.y, next_z);
-                            if cw
-                                .capsule_penetration(cand + Vec3::Y * 0.04, agent_r * 0.9, agent_h, Some(aid.0))
-                                .is_none()
-                            {
-                                tr.pos = cand.to_array();
-                                tr.rot_deg[1] = vx.atan2(vz).to_degrees();
-                                any_transform_changed = true;
-                                moved_standalone = true;
+                for (aid, e) in agent_entries {
+                    let agent_pos = pw
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+                        .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| t.pos))
+                        .unwrap_or([0.0; 3]);
+                    let follow_target_pos = pw
+                        .ecs
+                        .get::<&NavAgentComp>(e)
+                        .ok()
+                        .and_then(|na| match na.goal {
+                            NavGoal::FollowEntity { target_entity, .. } => {
+                                let teid = EntityId(target_entity);
+                                if !pw.is_effective_active(teid) {
+                                    return None;
+                                }
+                                let te = pw.hecs_entity(teid)?;
+                                Some(
+                                    pw.ecs
+                                        .get::<&GlobalTransform>(te)
+                                        .map(|g| g.0.transform_point3(Vec3::ZERO).to_array())
+                                        .or_else(|_| pw.ecs.get::<&Transform>(te).map(|t| t.pos))
+                                        .unwrap_or([0.0; 3]),
+                                )
+                            }
+                            NavGoal::FollowSpline {
+                                spline_entity,
+                                loop_spline,
+                                lookahead_dist,
+                            } => pw.hecs_entity(EntityId(spline_entity)).and_then(|se| {
+                                let global = pw
+                                    .ecs
+                                    .get::<&GlobalTransform>(se)
+                                    .map(|g| g.0)
+                                    .unwrap_or(Mat4::IDENTITY);
+                                let sp = pw.ecs.get::<&engine_curve::SplineComp>(se).ok()?;
+                                let lut = sp.lut_readonly();
+                                if lut.total_length <= 1e-4 {
+                                    return None;
+                                }
+                                let local_q =
+                                    global.inverse().transform_point3(Vec3::from(agent_pos));
+                                let cp = lut.closest_point(local_q);
+                                let next_d = if loop_spline || lut.closed {
+                                    (cp.distance + lookahead_dist).rem_euclid(lut.total_length)
+                                } else {
+                                    (cp.distance + lookahead_dist).min(lut.total_length)
+                                };
+                                let ws = lut.sample_by_distance(next_d).transform_world(global);
+                                Some(ws.pos)
+                            }),
+                            _ => None,
+                        });
+                    let has_kcc = pw
+                        .ecs
+                        .get::<&CharacterControllerComp>(e)
+                        .ok()
+                        .map(|c| c.enabled)
+                        .unwrap_or(false);
+
+                    let step_out = {
+                        let Ok(mut na) = pw.ecs.get::<&mut NavAgentComp>(e) else {
+                            continue;
+                        };
+                        if !na.enabled {
+                            continue;
+                        }
+                        step_nav_agent_with_peer_grid(
+                            aid.0,
+                            &mut na,
+                            agent_pos,
+                            &nav_grid,
+                            &cw,
+                            follow_target_pos,
+                            &peers,
+                            peer_grid.as_ref(),
+                            dt,
+                        )
+                    };
+
+                    nav_wish_xz.insert(aid, step_out.wish_move_xz);
+
+                    // Standalone NavAgent (no KCC): advance Transform with slope & wall penetration guards
+                    if !has_kcc {
+                        let vx = step_out.desired_velocity_xz[0];
+                        let vz = step_out.desired_velocity_xz[1];
+                        if vx.hypot(vz) > 1e-4 {
+                            let slope_cos = nav_grid.max_slope_deg.to_radians().cos();
+                            let agent_r = nav_grid.agent_radius.clamp(0.12, 1.5);
+                            let agent_h = nav_grid.agent_height.clamp(0.5, 4.0);
+                            let mut moved_standalone = false;
+                            if let Ok(mut tr) = pw.ecs.get::<&mut Transform>(e) {
+                                let next_x = tr.pos[0] + vx * dt;
+                                let next_z = tr.pos[2] + vz * dt;
+                                let probe = cw
+                                    .ground_probe(
+                                        Vec3::new(
+                                            next_x,
+                                            tr.pos[1] + nav_grid.max_step_height,
+                                            next_z,
+                                        ),
+                                        agent_r,
+                                        nav_grid.max_step_height + nav_grid.max_drop_height,
+                                        Some(aid.0),
+                                    )
+                                    .filter(|gh| gh.normal.y >= slope_cos);
+                                if let Some(gh) = probe {
+                                    let cand = Vec3::new(next_x, gh.y, next_z);
+                                    if cw
+                                        .capsule_penetration(
+                                            cand + Vec3::Y * 0.04,
+                                            agent_r * 0.9,
+                                            agent_h,
+                                            Some(aid.0),
+                                        )
+                                        .is_none()
+                                    {
+                                        tr.pos = cand.to_array();
+                                        tr.rot_deg[1] = vx.atan2(vz).to_degrees();
+                                        any_transform_changed = true;
+                                        moved_standalone = true;
+                                    }
+                                }
+                            }
+                            if moved_standalone {
+                                mark_entity_and_descendants_dirty(
+                                    pw,
+                                    aid,
+                                    &mut out.dirty_instances,
+                                );
                             }
                         }
                     }
-                    if moved_standalone {
-                        mark_entity_and_descendants_dirty(pw, aid, &mut out.dirty_instances);
-                    }
                 }
             }
         }
     }
 
-    // 5. Step all active CharacterControllerComps (PlayerInput / NavAgent / ScriptOnly)
+    // 5. Step all active CharacterControllerComps (PlayerInput / NavAgent / ScriptOnly) via sparse hecs query
     let (cam_fwd, cam_right) = camera_horizontal_basis(effective_cam);
-    let kcc_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut kcc_entries: Vec<(EntityId, engine_ecs::hecs::Entity)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &CharacterControllerComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .map(|e| pw.ecs.get::<&CharacterControllerComp>(e).is_ok())
-                    .unwrap_or(false)
-        })
+        .filter_map(|(e, (&id, &eff, _))| eff.0.then_some((id, e)))
         .collect();
+    kcc_entries.sort_unstable_by_key(|(id, _)| id.0);
 
-    for cid in kcc_ids {
-        let Some(e) = pw.hecs_entity(cid) else {
-            continue;
-        };
+    for (cid, e) in kcc_entries {
         let (cur_pos, cur_yaw) = pw
             .ecs
             .get::<&Transform>(e)
@@ -510,12 +528,12 @@ pub(crate) fn step_play_gameplay_tick(
                 let blocked = conventions
                     .kcc_immobile_tags
                     .iter()
-                    .filter(|t| !t.to_ascii_lowercase().contains("frozen"))
+                    .filter(|t| !contains_ascii_ignore_case(t, "frozen"))
                     .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
                 let frozen = conventions
                     .kcc_immobile_tags
                     .iter()
-                    .filter(|t| t.to_ascii_lowercase().contains("frozen"))
+                    .filter(|t| contains_ascii_ignore_case(t, "frozen"))
                     .any(|t| asc.has_tag(&GameplayTag::new(t.as_str())));
                 (speed, blocked, frozen)
             })
@@ -765,26 +783,16 @@ pub(crate) fn step_play_gameplay_tick(
     }
 
     // 5b. Step all active `SplineFollowerComp` entities along their referenced `SplineComp` arc-length LUT
-    let follower_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut follower_entries: Vec<(EntityId, engine_ecs::hecs::Entity, EntityId)> = pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &engine_curve::SplineFollowerComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.is_effective_active(id)
-                && pw
-                    .hecs_entity(id)
-                    .map(|e| pw.ecs.get::<&engine_curve::SplineFollowerComp>(e).is_ok())
-                    .unwrap_or(false)
+        .filter_map(|(fe, (&fid, &eff, fol))| {
+            (eff.0 && fol.enabled).then_some((fid, fe, EntityId(fol.spline_entity_id)))
         })
         .collect();
-    for fid in follower_ids {
-        let Some(fe) = pw.hecs_entity(fid) else {
-            continue;
-        };
-        let spline_eid = match pw.ecs.get::<&engine_curve::SplineFollowerComp>(fe) {
-            Ok(f) if f.enabled => EntityId(f.spline_entity_id),
-            _ => continue,
-        };
+    follower_entries.sort_unstable_by_key(|(fid, _, _)| fid.0);
+    for (fid, fe, spline_eid) in follower_entries {
         let Some(se) = pw.hecs_entity(spline_eid) else {
             continue;
         };
@@ -839,78 +847,156 @@ pub(crate) fn step_play_gameplay_tick(
     }
 
     // 7. Evaluate TriggerVolumeComps -> emit deterministic Enter / Stay / Exit events -> Luau callbacks!
-    let trigger_ids: Vec<EntityId> = pw
-        .entity_ids()
+    let mut trigger_entries: Vec<(EntityId, engine_ecs::hecs::Entity, bool, Mat4)> = Vec::new();
+    let mut union_min = Vec3::splat(f32::INFINITY);
+    let mut union_max = Vec3::splat(f32::NEG_INFINITY);
+    let mut any_needs_all_or_tagged = false;
+    for (e, (&id, &eff, &gt, tv)) in pw
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TriggerVolumeComp)>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            pw.hecs_entity(id)
-                .and_then(|e| pw.ecs.get::<&TriggerVolumeComp>(e).ok())
-                .map(|tv| {
-                    (pw.is_effective_active(id) && tv.enabled)
-                        || !tv.runtime.overlapping.is_empty()
-                })
-                .unwrap_or(false)
-        })
-        .collect();
-
-    if !trigger_ids.is_empty() {
-        let mut candidates: Vec<TriggerCandidate> = Vec::new();
-        for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) {
-                continue;
-            }
-            let Some(e) = pw.hecs_entity(id) else {
-                continue;
-            };
-            let pos = pw
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0.transform_point3(Vec3::ZERO))
-                .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| Vec3::from(t.pos)))
-                .unwrap_or(Vec3::ZERO);
-            let (radius, height, has_kcc) = pw
-                .ecs
-                .get::<&CharacterControllerComp>(e)
-                .ok()
-                .map(|c| (c.radius, c.height, true))
-                .unwrap_or((0.30, 1.20, false));
-            let is_dynamic_actor = has_kcc
-                || pw.ecs.get::<&NavAgentComp>(e).is_ok()
-                || pw.ecs.get::<&MpmBodyComp>(e).is_ok()
-                || pw.ecs.get::<&AbilitySystemComp>(e).is_ok();
-            let mut tags: Vec<String> = pw
-                .ecs
-                .get::<&Tags>(e)
-                .ok()
-                .map(|t| t.0.clone())
-                .unwrap_or_default();
-            if let Ok(asc) = pw.ecs.get::<&AbilitySystemComp>(e) {
-                for (gt, _) in asc.inspect_snapshot().active_tags {
-                    tags.push(gt);
+    {
+        if (eff.0 && tv.enabled) || !tv.runtime.overlapping.is_empty() {
+            if eff.0 && tv.enabled {
+                if let Some((tmin, tmax)) = tv.world_aabb(gt.0) {
+                    union_min = union_min.min(tmin);
+                    union_max = union_max.max(tmax);
+                }
+                if !tv.filter_tags.is_empty() || tv.detect_all_entities {
+                    any_needs_all_or_tagged = true;
                 }
             }
-            candidates.push(TriggerCandidate {
-                entity_id: id.0,
-                pos,
-                radius,
-                height,
-                tags,
-                is_dynamic_actor,
-            });
+            trigger_entries.push((id, e, eff.0, gt.0));
+        }
+    }
+
+    if !trigger_entries.is_empty() {
+        trigger_entries.sort_unstable_by_key(|(id, _, _, _)| id.0);
+
+        let mut candidates: Vec<TriggerCandidate> = Vec::new();
+        if union_min.is_finite() && union_max.is_finite() {
+            let push_if_in_union = |id: EntityId,
+                                    e: engine_ecs::hecs::Entity,
+                                    pos: Vec3,
+                                    radius: f32,
+                                    height: f32,
+                                    known_dynamic_actor: bool,
+                                    out_cands: &mut Vec<TriggerCandidate>| {
+                let r = if radius.is_finite() {
+                    radius.clamp(0.0, 4.0)
+                } else {
+                    0.25
+                };
+                let h = if height.is_finite() {
+                    height.clamp(0.0, 12.0)
+                } else {
+                    0.0
+                };
+                let pad = r + 1e-3;
+                if !pos.is_finite()
+                    || pos.x + pad < union_min.x
+                    || pos.x - pad > union_max.x
+                    || pos.z + pad < union_min.z
+                    || pos.z - pad > union_max.z
+                    || pos.y + h + pad < union_min.y
+                    || pos.y - pad > union_max.y
+                {
+                    return;
+                }
+                let asc_opt = pw.ecs.get::<&AbilitySystemComp>(e).ok();
+                let is_dynamic_actor = known_dynamic_actor
+                    || asc_opt.is_some()
+                    || pw.ecs.get::<&NavAgentComp>(e).is_ok()
+                    || pw.ecs.get::<&MpmBodyComp>(e).is_ok();
+                let mut tags: Vec<String> = if any_needs_all_or_tagged {
+                    pw.ecs
+                        .get::<&Tags>(e)
+                        .ok()
+                        .map(|t| t.0.clone())
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if any_needs_all_or_tagged {
+                    if let Some(asc) = asc_opt {
+                        asc.for_each_active_tag(|gt_name| {
+                            tags.push(gt_name.to_owned());
+                        });
+                    }
+                }
+                out_cands.push(TriggerCandidate {
+                    entity_id: id.0,
+                    pos,
+                    radius,
+                    height,
+                    tags,
+                    is_dynamic_actor,
+                });
+            };
+
+            if !any_needs_all_or_tagged {
+                // Fast sparse path: only dynamic actor archetypes can match when no trigger uses filter_tags/detect_all_entities!
+                let mut actor_ids: Vec<(EntityId, engine_ecs::hecs::Entity)> = Vec::new();
+                macro_rules! collect_actor_arch {
+                    ($comp:ty) => {
+                        for (e, (&id, &eff, _)) in
+                            pw.ecs.query::<(&EntityId, &EffectiveActive, &$comp)>().iter()
+                        {
+                            if eff.0 {
+                                actor_ids.push((id, e));
+                            }
+                        }
+                    };
+                }
+                collect_actor_arch!(CharacterControllerComp);
+                collect_actor_arch!(NavAgentComp);
+                collect_actor_arch!(MpmBodyComp);
+                collect_actor_arch!(AbilitySystemComp);
+                actor_ids.sort_unstable_by_key(|(id, _)| id.0);
+                actor_ids.dedup_by_key(|(id, _)| id.0);
+
+                for (id, e) in actor_ids {
+                    let pos = pw
+                        .ecs
+                        .get::<&GlobalTransform>(e)
+                        .map(|g| g.0.transform_point3(Vec3::ZERO))
+                        .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| Vec3::from(t.pos)))
+                        .unwrap_or(Vec3::ZERO);
+                    let (radius, height) = pw
+                        .ecs
+                        .get::<&CharacterControllerComp>(e)
+                        .ok()
+                        .map(|c| (c.radius, c.height))
+                        .unwrap_or((0.30, 1.20));
+                    push_if_in_union(id, e, pos, radius, height, true, &mut candidates);
+                }
+            } else {
+                // Union-AABB broadphase rejects out-of-range entities BEFORE cloning Tags or inspecting GAS!
+                for (e, (&id, &eff, &gt, cc_opt)) in pw
+                    .ecs
+                    .query::<(
+                        &EntityId,
+                        &EffectiveActive,
+                        &GlobalTransform,
+                        Option<&CharacterControllerComp>,
+                    )>()
+                    .iter()
+                {
+                    if !eff.0 {
+                        continue;
+                    }
+                    let pos = gt.0.transform_point3(Vec3::ZERO);
+                    let (radius, height, has_kcc) = cc_opt
+                        .map(|c| (c.radius, c.height, true))
+                        .unwrap_or((0.30, 1.20, false));
+                    push_if_in_union(id, e, pos, radius, height, has_kcc, &mut candidates);
+                }
+                candidates.sort_unstable_by_key(|c| c.entity_id);
+            }
         }
 
         let mut all_events = Vec::new();
-        for tid in trigger_ids {
-            let Some(e) = pw.hecs_entity(tid) else {
-                continue;
-            };
-            let active = pw.is_effective_active(tid);
-            let global = pw
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
+        for (tid, e, active, global) in trigger_entries {
             if let Ok(mut tv) = pw.ecs.get::<&mut TriggerVolumeComp>(e) {
                 if !active {
                     // Entity deactivated: temporarily treat as disabled to emit clean Exit events

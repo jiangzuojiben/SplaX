@@ -4,13 +4,22 @@
 
 use crate::host::EngineHost;
 use engine_chemistry::EnvironmentFieldComp;
+use engine_core::render_settings::SortMode;
+use engine_curve::SplineSweepComp;
 use engine_destruct::DestructibleVoxelComp;
-use engine_ecs::components::{EntityId, GlobalTransform, Transform};
+use engine_ecs::components::{
+    ClothSheetComp, CsgGroupComp, EffectiveActive, EntityId, GlobalTransform, ParticleVolumeComp,
+    SplatAssetRefComp,
+};
 use engine_ecs::world::GameWorld;
 use engine_gpu::vfx_gpu::{GpuVfxEmitterBinding, GpuVfxFrameParams};
-use engine_scene::spatial::eval_world_sdf;
-use engine_splat::PixelMaterialComp;
+use engine_scene::spatial::WorldSpatialCache;
+use engine_splat::proc_generators::{
+    ArchBuildComp, CableAndClothComp, GeoFormComp, VegetationComp,
+};
+use engine_splat::sprite_extrude::SpriteExtrudeComp;
 use engine_splat::types::{GpuInstance, MaterialGpu};
+use engine_splat::{PixelMaterialComp, ProceduralSdfComp};
 use engine_terrain::{TerrainComp, TrailChannel};
 use engine_vfx::{
     ContactEvent, ContactMarkTier, ContactMatrixAsset, ContactResponsePlan, EmitterShape,
@@ -42,15 +51,17 @@ pub fn resolve_world_surface_material(
     entity_opt: Option<EntityId>,
     world_pos: Vec3,
 ) -> String {
-    // 1. Dynamic Chemistry surface coating override (ice/water/oil)
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(ef) = world.ecs.get::<&EnvironmentFieldComp>(e) {
+    // 1. Dynamic Chemistry surface coating override (ice/water/oil) via sparse hecs query
+    {
+        let mut chem_q = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &EnvironmentFieldComp)>();
+        let mut chems: Vec<(u64, &EnvironmentFieldComp)> = chem_q
+            .iter()
+            .filter_map(|(_, (&id, &eff, ef))| eff.0.then_some((id.0, ef)))
+            .collect();
+        chems.sort_unstable_by_key(|&(id, _)| id);
+        for (_, ef) in chems {
             if let Some(ref grid) = ef.runtime_grid {
                 let sample = grid.sample_world(world_pos.x, world_pos.z);
                 if sample.cell.frost > 0.35 {
@@ -103,25 +114,22 @@ pub fn resolve_world_surface_material(
         }
     }
 
-    // 3. Terrain water / biome surface fallback
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        let Some(e) = world.hecs_entity(id) else {
-            continue;
-        };
-        if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
-            let global = world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
+    // 3. Terrain water / biome surface fallback via sparse hecs query
+    {
+        let mut terrain_q = world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>();
+        let mut terrains: Vec<(u64, Mat4, &TerrainComp)> = terrain_q
+            .iter()
+            .filter_map(|(_, (&id, &eff, &gt, tc))| eff.0.then_some((id.0, gt.0, tc)))
+            .collect();
+        terrains.sort_unstable_by_key(|&(id, _, _)| id);
+        for (_, global, tc) in terrains {
             let sample = tc.sample_world(global, world_pos.x, world_pos.z);
             if sample.is_underwater {
                 return "water".into();
             }
-            if let Some(layer) = tc.biomes.get(sample.biome_id as usize) {
+            if let Some(layer) = tc.effective_biomes_slice().get(sample.biome_id as usize) {
                 return layer.effective_surface_material().into();
             }
         }
@@ -393,19 +401,15 @@ impl EngineHost {
                         TrailChannel::Print
                     };
                     if let Some(ref mut pw) = self.play_world {
-                        for &tid in pw.entity_ids() {
-                            if let Some(te) = pw.hecs_entity(tid) {
-                                if let Ok(mut tc) = pw.ecs.get::<&mut TerrainComp>(te) {
-                                    tc.add_trail_contact(engine_terrain::TerrainTrailContact {
-                                        pos_xz: [pos.x, pos.z],
-                                        radius: mark.radius,
-                                        strength: plan.intensity.clamp(0.25, 1.5),
-                                        channel: ch,
-                                        age: 0.0,
-                                        duration: mark.ttl_sec.clamp(0.5, 15.0),
-                                    });
-                                }
-                            }
+                        for (_, tc) in pw.ecs.query_mut::<&mut TerrainComp>() {
+                            tc.add_trail_contact(engine_terrain::TerrainTrailContact {
+                                pos_xz: [pos.x, pos.z],
+                                radius: mark.radius,
+                                strength: plan.intensity.clamp(0.25, 1.5),
+                                channel: ch,
+                                age: 0.0,
+                                duration: mark.ttl_sec.clamp(0.5, 15.0),
+                            });
                         }
                     }
                     self.vfx_stats.marks_placed = self.vfx_stats.marks_placed.saturating_add(1);
@@ -520,8 +524,10 @@ impl EngineHost {
         if ticks > 0 {
             for _ in 0..ticks {
                 self.step_sequencers_and_camera_brain(device, queue, dt);
-                self.step_vfx_and_upload_overlay(device, queue, dt);
+                self.step_vfx_cpu_only(dt);
             }
+            // Upload unified live overlay ONCE per frame after advancing all fixed ticks
+            self.upload_unified_play_overlay(device, queue);
         } else if !self.vfx.instances.is_empty()
             || !self.vfx.system_instances.is_empty()
             || self.vfx.particle_count() > 0
@@ -606,74 +612,71 @@ impl EngineHost {
         let mut any_cpu_preview = false;
         let mut gpu_preview_requests: Vec<(u32, VfxSystemAsset, Option<SimTarget>, Vec3, f32)> =
             Vec::new();
-        let ids = self.state.world.entity_ids().to_vec();
-        for id in ids {
-            if !self.state.world.is_effective_active(id) {
+        let mut preview_emitters: Vec<(
+            EntityId,
+            engine_ecs::hecs::Entity,
+            Mat4,
+            Option<u64>,
+            String,
+            Option<VfxRecipeAsset>,
+            Option<VfxSystemAsset>,
+            Option<SimTarget>,
+            f32,
+            [f32; 3],
+        )> = self
+            .state
+            .world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &VfxEmitterComp)>()
+            .iter()
+            .filter_map(|(e, (&id, &eff, &gt, em))| {
+                (eff.0 && em.enabled && em.preview_in_edit).then(|| {
+                    (
+                        id,
+                        e,
+                        gt.0,
+                        em.runtime_handle,
+                        em.recipe_uri.clone(),
+                        em.inline_recipe.clone(),
+                        em.inline_system.clone(),
+                        em.sim_target_override,
+                        em.scale,
+                        em.local_offset,
+                    )
+                })
+            })
+            .collect();
+        preview_emitters.sort_unstable_by_key(|item| item.0.0);
+
+        for (id, e, global, handle_opt, uri, inline_rec, inline_sys, sim_ov, scale, off) in
+            preview_emitters
+        {
+            let wpos = global.transform_point3(Vec3::from(off));
+            let wnrm = global.y_axis.truncate().normalize_or_zero();
+            let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
+            if let Some(gpu_sys) = self.resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov) {
+                gpu_preview_requests.push((id.0 as u32, gpu_sys, sim_ov, wpos, scale));
                 continue;
             }
-            let Some(e) = self.state.world.hecs_entity(id) else {
-                continue;
-            };
-            let global = self
-                .state
-                .world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .or_else(|_| {
-                    self.state
-                        .world
-                        .ecs
-                        .get::<&Transform>(e)
-                        .map(|t| t.to_mat4())
-                })
-                .unwrap_or(Mat4::IDENTITY);
-            let em_info = self.state.world.ecs.get::<&VfxEmitterComp>(e).ok().map(|em| {
-                (
-                    em.enabled && em.preview_in_edit,
-                    em.runtime_handle,
-                    em.recipe_uri.clone(),
-                    em.inline_recipe.clone(),
-                    em.inline_system.clone(),
-                    em.sim_target_override,
-                    em.scale,
-                    em.local_offset,
-                )
-            });
-            if let Some((active, handle_opt, uri, inline_rec, inline_sys, sim_ov, scale, off)) =
-                em_info
-            {
-                if !active {
-                    continue;
+            any_cpu_preview = true;
+            if let Some(h) = handle_opt {
+                self.vfx.update_instance_pose(h, wpos, wnrm);
+            } else {
+                if inline_sys.is_none()
+                    && inline_rec.is_none()
+                    && self.vfx.resolve_system(&uri).is_none()
+                    && self.vfx.resolve_recipe(&uri).is_none()
+                {
+                    self.load_vfx_recipe_from_vfs(&uri);
                 }
-                let wpos = global.transform_point3(Vec3::from(off));
-                let wnrm = global.y_axis.truncate().normalize_or_zero();
-                let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
-                if let Some(gpu_sys) = self.resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov) {
-                    gpu_preview_requests.push((id.0 as u32, gpu_sys, sim_ov, wpos, scale));
-                    continue;
-                }
-                any_cpu_preview = true;
-                if let Some(h) = handle_opt {
-                    self.vfx.update_instance_pose(h, wpos, wnrm);
+                let spawned = if inline_sys.is_some() || self.vfx.resolve_system(&uri).is_some() {
+                    self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
                 } else {
-                    if inline_sys.is_none()
-                        && inline_rec.is_none()
-                        && self.vfx.resolve_system(&uri).is_none()
-                        && self.vfx.resolve_recipe(&uri).is_none()
-                    {
-                        self.load_vfx_recipe_from_vfs(&uri);
-                    }
-                    let spawned = if inline_sys.is_some() || self.vfx.resolve_system(&uri).is_some()
-                    {
-                        self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
-                    } else {
-                        self.vfx.spawn_recipe(&uri, inline_rec, wpos, wnrm, scale)
-                    };
-                    if let Some(h) = spawned {
-                        if let Ok(mut em) = self.state.world.ecs.get::<&mut VfxEmitterComp>(e) {
-                            em.runtime_handle = Some(h);
-                        }
+                    self.vfx.spawn_recipe(&uri, inline_rec, wpos, wnrm, scale)
+                };
+                if let Some(h) = spawned {
+                    if let Ok(mut em) = self.state.world.ecs.get::<&mut VfxEmitterComp>(e) {
+                        em.runtime_handle = Some(h);
                     }
                 }
             }
@@ -700,11 +703,11 @@ impl EngineHost {
             );
         }
 
-        let active_pal = self.state.palettes.get(self.state.selected_palette).cloned();
+        let active_pal = self.state.palettes.get(self.state.selected_palette);
         let base_i = self.pool.base_instance_count;
         let base_m = self.pool.base_material_count.max(1) as u16;
         let mut vfx_out = self.vfx.build_overlay_splats_with_wind(
-            active_pal.as_ref(),
+            active_pal,
             base_m,
             base_i,
             &[],
@@ -772,46 +775,35 @@ impl EngineHost {
         self.dispatch_gpu_vfx_now(device, queue, &gpu_bindings, dt, self.elapsed_anim);
     }
 
-    /// Step all `VfxEmitterComp`s, `RibbonTrailComp`s (using post-animation `GlobalTransform`),
-    /// and `VfxSimulator`, then upload the combined overlay into `GpuSplatPool`.
-    pub fn step_vfx_and_upload_overlay(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        dt: f32,
-    ) {
+    /// Step CPU-side VFX emitters, ribbon trail sample recording, and `VfxSimulator` without uploading GPU overlay.
+    fn step_vfx_cpu_only(&mut self, dt: f32) {
         let sim_time = self.clock.sim_time as f32;
         self.step_living_fx_runtime(dt);
 
-        // 1. Sync entity-attached VfxEmitterComp & record RibbonTrailComp world samples
-        if let Some(pw) = self.play_world.take() {
-            let ids = pw.entity_ids().to_vec();
-            for id in ids {
-                if !pw.is_effective_active(id) {
-                    continue;
-                }
-                let Some(e) = pw.hecs_entity(id) else {
-                    continue;
-                };
-                let global = pw
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|g| g.0)
-                    .or_else(|_| {
-                        pw.ecs
-                            .get::<&Transform>(e)
-                            .map(|t| t.to_mat4())
-                    })
-                    .unwrap_or(Mat4::IDENTITY);
-
-                // VfxEmitterComp auto-play & pose tracking (supports Niagara VfxSystemAsset + legacy VfxRecipeAsset)
-                let emitter_sync = pw
-                    .ecs
-                    .get::<&VfxEmitterComp>(e)
-                    .ok()
-                    .map(|em| {
+        // 1. Sync entity-attached VfxEmitterComp & record RibbonTrailComp world samples via sparse hecs queries
+        if let Some(mut pw) = self.play_world.take() {
+            let mut active_emitters: Vec<(
+                EntityId,
+                engine_ecs::hecs::Entity,
+                Mat4,
+                bool,
+                Option<u64>,
+                String,
+                Option<VfxRecipeAsset>,
+                Option<VfxSystemAsset>,
+                Option<SimTarget>,
+                f32,
+                [f32; 3],
+            )> = pw
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &VfxEmitterComp)>()
+                .iter()
+                .filter_map(|(e, (&id, &eff, &gt, em))| {
+                    (eff.0 && em.enabled).then(|| {
                         (
-                            em.enabled,
+                            id,
+                            e,
+                            gt.0,
                             em.auto_play,
                             em.runtime_handle,
                             em.recipe_uri.clone(),
@@ -821,71 +813,77 @@ impl EngineHost {
                             em.scale,
                             em.local_offset,
                         )
-                    });
-                if let Some((
-                    enabled,
-                    auto_play,
-                    handle_opt,
-                    uri,
-                    inline,
-                    inline_sys,
-                    sim_ov,
-                    scale,
-                    off,
-                )) = emitter_sync
-                {
-                    if enabled {
-                        if self
-                            .resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov)
-                            .is_some()
-                        {
-                            // Handled by zero-copy GpuVfxSim in `upload_unified_play_overlay`.
-                            continue;
-                        }
-                        let wpos = global.transform_point3(Vec3::from(off));
-                        let wnrm = global.y_axis.truncate().normalize_or_zero();
-                        let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
-                        if let Some(h) = handle_opt {
-                            self.vfx.update_instance_pose(h, wpos, wnrm);
-                        } else if auto_play {
-                            if inline_sys.is_none()
-                                && inline.is_none()
-                                && self.vfx.resolve_system(&uri).is_none()
-                                && self.vfx.resolve_recipe(&uri).is_none()
-                            {
-                                self.load_vfx_recipe_from_vfs(&uri);
-                            }
-                            let spawned = if inline_sys.is_some()
-                                || self.vfx.resolve_system(&uri).is_some()
-                            {
-                                self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
-                            } else {
-                                self.vfx.spawn_recipe(&uri, inline, wpos, wnrm, scale)
-                            };
-                            if let Some(h) = spawned {
-                                if let Ok(mut em) = pw.ecs.get::<&mut VfxEmitterComp>(e) {
-                                    em.runtime_handle = Some(h);
-                                }
-                                self.vfx_stats.recipes_spawned =
-                                    self.vfx_stats.recipes_spawned.saturating_add(1);
-                                self.vfx_stats.last_vfx_recipe = Some(uri);
-                            }
-                        }
-                    }
-                }
+                    })
+                })
+                .collect();
+            active_emitters.sort_unstable_by_key(|item| item.0.0);
 
-                // RibbonTrailComp world-space sample recording
-                if let Ok(mut rib) = pw.ecs.get::<&mut RibbonTrailComp>(e) {
-                    if rib.enabled {
-                        let base_w = global.transform_point3(Vec3::from(rib.base_offset_local));
-                        let tip_w = global.transform_point3(Vec3::from(rib.tip_offset_local));
-                        rib.record_world_sample(base_w, tip_w, sim_time);
+            for (
+                _id,
+                e,
+                global,
+                auto_play,
+                handle_opt,
+                uri,
+                inline,
+                inline_sys,
+                sim_ov,
+                scale,
+                off,
+            ) in active_emitters
+            {
+                if self
+                    .resolve_gpu_vfx_system(&uri, &inline_sys, sim_ov)
+                    .is_some()
+                {
+                    // Handled by zero-copy GpuVfxSim in `upload_unified_play_overlay`.
+                    continue;
+                }
+                let wpos = global.transform_point3(Vec3::from(off));
+                let wnrm = global.y_axis.truncate().normalize_or_zero();
+                let wnrm = if wnrm.length_squared() > 1e-5 { wnrm } else { Vec3::Y };
+                if let Some(h) = handle_opt {
+                    self.vfx.update_instance_pose(h, wpos, wnrm);
+                } else if auto_play {
+                    if inline_sys.is_none()
+                        && inline.is_none()
+                        && self.vfx.resolve_system(&uri).is_none()
+                        && self.vfx.resolve_recipe(&uri).is_none()
+                    {
+                        self.load_vfx_recipe_from_vfs(&uri);
+                    }
+                    let spawned =
+                        if inline_sys.is_some() || self.vfx.resolve_system(&uri).is_some() {
+                            self.vfx.spawn_system(&uri, inline_sys, wpos, wnrm, scale)
+                        } else {
+                            self.vfx.spawn_recipe(&uri, inline, wpos, wnrm, scale)
+                        };
+                    if let Some(h) = spawned {
+                        if let Ok(mut em) = pw.ecs.get::<&mut VfxEmitterComp>(e) {
+                            em.runtime_handle = Some(h);
+                        }
+                        self.vfx_stats.recipes_spawned =
+                            self.vfx_stats.recipes_spawned.saturating_add(1);
+                        self.vfx_stats.last_vfx_recipe = Some(uri);
                     }
                 }
             }
 
-            // 2. Step VfxSimulator with deterministic world SDF collision probe + Unified 3D Wind Field!
+            // RibbonTrailComp world-space sample recording (sparse archetype query)
+            for (_, (&eff, &gt, rib)) in pw
+                .ecs
+                .query_mut::<(&EffectiveActive, &GlobalTransform, &mut RibbonTrailComp)>()
+            {
+                if eff.0 && rib.enabled {
+                    let base_w = gt.0.transform_point3(Vec3::from(rib.base_offset_local));
+                    let tip_w = gt.0.transform_point3(Vec3::from(rib.tip_offset_local));
+                    rib.record_world_sample(base_w, tip_w, sim_time);
+                }
+            }
+
+            // 2. Step VfxSimulator with lazily built WorldSpatialCache (AABB-culled, zero per-particle heap alloc!)
             let world_ref = &pw;
+            let mut spatial_cache: Option<WorldSpatialCache> = None;
             let wind_drag = if self.wind_state.config.enabled {
                 self.wind_state.config.vfx_drag_strength
             } else {
@@ -895,14 +893,9 @@ impl EngineHost {
             self.vfx.step_with_wind(
                 dt,
                 |p| {
-                    let res = eval_world_sdf(world_ref, p);
-                    if res.distance < 0.25 {
-                        let n = Vec3::from(res.normal).normalize_or_zero();
-                        let n = if n.length_squared() > 1e-5 { n } else { Vec3::Y };
-                        Some((res.distance, n))
-                    } else {
-                        None
-                    }
+                    let cache =
+                        spatial_cache.get_or_insert_with(|| WorldSpatialCache::build(world_ref));
+                    cache.probe_sdf_and_normal(p, 0.25)
                 },
                 |p| {
                     let s = wind_ref.sample_world(p);
@@ -913,75 +906,35 @@ impl EngineHost {
 
             self.play_world = Some(pw);
         }
+    }
 
+    /// Step all `VfxEmitterComp`s, `RibbonTrailComp`s (using post-animation `GlobalTransform`),
+    /// and `VfxSimulator`, then upload the combined overlay into `GpuSplatPool`.
+    pub fn step_vfx_and_upload_overlay(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        dt: f32,
+    ) {
+        self.step_vfx_cpu_only(dt);
         // 3. Upload unified live overlay (dynamic ECS entities + VFX particles + Ribbons + Contact Marks)
         self.upload_unified_play_overlay(device, queue);
     }
 
     pub fn upload_unified_play_overlay(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        let Some(ref pw) = self.play_world else {
+        if self.play_world.is_none() {
             return;
-        };
-        let active_pal = self.state.palettes.get(self.state.selected_palette).cloned();
-        let sim_time = self.clock.sim_time as f32;
-
-        // Collect all active RibbonTrailComps
-        let mut ribbons_owned: Vec<RibbonTrailComp> = Vec::new();
-        for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) {
-                continue;
-            }
-            if let Some(e) = pw.hecs_entity(id) {
-                if let Ok(rib) = pw.ecs.get::<&RibbonTrailComp>(e) {
-                    if rib.enabled && rib.runtime.samples.len() >= 2 {
-                        ribbons_owned.push((*rib).clone());
-                    }
-                }
-            }
         }
-        let ribbon_refs: Vec<&RibbonTrailComp> = ribbons_owned.iter().collect();
-
-        // First collect dynamic ECS overlay entities (same logic as sync_play_mpm_live_overlay_fields)
+        let sim_time = self.clock.sim_time as f32;
         let res = self.state.bake_resolution.clamp(0.05, 0.35);
         let base_i = self.pool.base_instance_count;
         let base_m = self.pool.base_material_count.max(1) as u16;
+        let need_cpu_splats = self.state.settings.sort_mode == SortMode::CpuCounting;
+
         let mut overlay_splats: Vec<engine_splat::types::SplatGpu> = Vec::new();
         let mut overlay_inst_ids: Vec<u32> = Vec::new();
         let mut overlay_instances: Vec<engine_splat::types::GpuInstance> = Vec::new();
         let mut overlay_world_cpu: Vec<engine_splat::types::SplatGpu> = Vec::new();
-
-        for &id in pw.entity_ids() {
-            if self.entity_to_instance.contains_key(&id) || !pw.is_effective_active(id) {
-                continue;
-            }
-            let Some((aid, model, ext_mat, is_external)) =
-                engine_scene::scene_doc::resolve_entity_local_asset(pw, id, &mut self.state.assets, res)
-            else {
-                continue;
-            };
-            let Some(asset) = self.state.assets.get(aid) else {
-                continue;
-            };
-            if asset.splats.is_empty() {
-                continue;
-            }
-            let inst_slot = base_i + overlay_instances.len() as u32;
-            let mut inst = engine_splat::types::GpuInstance::from_transform(id.0, model, true);
-            if is_external {
-                if let Some(ref m) = ext_mat {
-                    inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
-                }
-            }
-            overlay_instances.push(inst);
-            let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
-            for &ls in &asset.splats {
-                overlay_splats.push(ls);
-                overlay_inst_ids.push(inst_slot);
-                overlay_world_cpu.push(if is_identity { ls } else { ls.transformed(model) });
-            }
-        }
-
-        // Collect GPU-compute VFX emitter descriptors from play_world
         let mut gpu_raw_emitters: Vec<(
             u32,
             String,
@@ -990,46 +943,144 @@ impl EngineHost {
             Vec3,
             f32,
         )> = Vec::new();
-        for &id in pw.entity_ids() {
-            if !pw.is_effective_active(id) {
-                continue;
+
+        let mut vfx_out = {
+            let Some(ref pw) = self.play_world else {
+                return;
+            };
+
+            // 1. Collect dynamic ECS overlay entities ONLY from archetypes carrying a renderable
+            //    geometry component handled by `resolve_entity_local_asset` (skips empty transforms!).
+            let mut dyn_overlay_ids: Vec<EntityId> = Vec::new();
+            macro_rules! collect_dyn_geom {
+                ($comp:ty) => {
+                    for (_, (&id, &eff, _)) in
+                        pw.ecs.query::<(&EntityId, &EffectiveActive, &$comp)>().iter()
+                    {
+                        if eff.0 && !self.entity_to_instance.contains_key(&id) {
+                            dyn_overlay_ids.push(id);
+                        }
+                    }
+                };
             }
-            if let Some(e) = pw.hecs_entity(id) {
-                if let Ok(em) = pw.ecs.get::<&VfxEmitterComp>(e) {
-                    if em.enabled && em.auto_play {
-                        let global = pw
-                            .ecs
-                            .get::<&GlobalTransform>(e)
-                            .map(|g| g.0)
-                            .or_else(|_| pw.ecs.get::<&Transform>(e).map(|t| t.to_mat4()))
-                            .unwrap_or(Mat4::IDENTITY);
-                        let wpos = global.transform_point3(Vec3::from(em.local_offset));
-                        gpu_raw_emitters.push((
+            collect_dyn_geom!(SplatAssetRefComp);
+            collect_dyn_geom!(CsgGroupComp);
+            collect_dyn_geom!(ProceduralSdfComp);
+            collect_dyn_geom!(SpriteExtrudeComp);
+            collect_dyn_geom!(SplineSweepComp);
+            collect_dyn_geom!(VegetationComp);
+            collect_dyn_geom!(GeoFormComp);
+            collect_dyn_geom!(ArchBuildComp);
+            collect_dyn_geom!(CableAndClothComp);
+            collect_dyn_geom!(ParticleVolumeComp);
+            collect_dyn_geom!(ClothSheetComp);
+
+            if !dyn_overlay_ids.is_empty() {
+                dyn_overlay_ids.sort_unstable_by_key(|id| id.0);
+                dyn_overlay_ids.dedup();
+                for id in dyn_overlay_ids {
+                    let Some((aid, model, ext_mat, is_external)) =
+                        engine_scene::scene_doc::resolve_entity_local_asset(
+                            pw,
+                            id,
+                            &mut self.state.assets,
+                            res,
+                        )
+                    else {
+                        continue;
+                    };
+                    let Some(asset) = self.state.assets.get(aid) else {
+                        continue;
+                    };
+                    if asset.splats.is_empty() {
+                        continue;
+                    }
+                    let inst_slot = base_i + overlay_instances.len() as u32;
+                    let mut inst =
+                        engine_splat::types::GpuInstance::from_transform(id.0, model, true);
+                    if is_external {
+                        if let Some(ref m) = ext_mat {
+                            inst = inst.with_tint_override(m.color, m.opacity, m.tint_override);
+                        }
+                    }
+                    overlay_instances.push(inst);
+                    let is_identity = model.abs_diff_eq(Mat4::IDENTITY, 1e-5);
+                    for &ls in &asset.splats {
+                        overlay_splats.push(ls);
+                        overlay_inst_ids.push(inst_slot);
+                        if need_cpu_splats {
+                            overlay_world_cpu.push(if is_identity {
+                                ls
+                            } else {
+                                ls.transformed(model)
+                            });
+                        }
+                    }
+                }
+            }
+
+            // 2. Collect GPU-compute VFX emitter descriptors from play_world via sparse hecs query
+            let mut raw_em_pairs: Vec<(
+                u64,
+                (u32, String, Option<VfxSystemAsset>, Option<SimTarget>, Vec3, f32),
+            )> = pw
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &VfxEmitterComp)>()
+                .iter()
+                .filter_map(|(_, (&id, &eff, &gt, em))| {
+                    if !eff.0 || !em.enabled || !em.auto_play {
+                        return None;
+                    }
+                    let wpos = gt.0.transform_point3(Vec3::from(em.local_offset));
+                    Some((
+                        id.0,
+                        (
                             id.0 as u32,
                             em.recipe_uri.clone(),
                             em.inline_system.clone(),
                             em.sim_target_override,
                             wpos,
                             em.scale,
-                        ));
-                    }
-                }
-            }
-        }
+                        ),
+                    ))
+                })
+                .collect();
+            raw_em_pairs.sort_unstable_by_key(|(id, _)| *id);
+            gpu_raw_emitters.extend(raw_em_pairs.into_iter().map(|(_, item)| item));
 
-        // Append VFX particles, Ribbon Trails, Tier-2 Transient Contact Marks & Stylized Wind Streaks
-        let vfx_inst_base = base_i + overlay_instances.len() as u32;
-        let mut vfx_out = self.vfx.build_overlay_splats_with_wind(
-            active_pal.as_ref(),
-            base_m,
-            vfx_inst_base,
-            &ribbon_refs,
-            &self.wind_streaks.lines,
-            self.wind_state.config.streak_color,
-            sim_time,
-        );
+            // 3. Borrow active RibbonTrailComps directly via sparse hecs query (zero clones!)
+            let mut ribbon_q = pw
+                .ecs
+                .query::<(&EntityId, &EffectiveActive, &RibbonTrailComp)>();
+            let mut ribbon_pairs: Vec<(u64, &RibbonTrailComp)> = ribbon_q
+                .iter()
+                .filter_map(|(_, (&id, &eff, rib))| {
+                    (eff.0 && rib.enabled && rib.runtime.samples.len() >= 2)
+                        .then_some((id.0, rib))
+                })
+                .collect();
+            ribbon_pairs.sort_unstable_by_key(|&(id, _)| id);
+            let ribbon_refs: Vec<&RibbonTrailComp> =
+                ribbon_pairs.into_iter().map(|(_, r)| r).collect();
+
+            // 4. Append VFX particles, Ribbon Trails, Tier-2 Transient Contact Marks & Stylized Wind Streaks
+            let active_pal = self.state.palettes.get(self.state.selected_palette);
+            let vfx_inst_base = base_i + overlay_instances.len() as u32;
+            self.vfx.build_overlay_splats_with_wind(
+                active_pal,
+                base_m,
+                vfx_inst_base,
+                &ribbon_refs,
+                &self.wind_streaks.lines,
+                self.wind_state.config.streak_color,
+                sim_time,
+            )
+        };
+
         let dyn_ecs_splat_count = overlay_splats.len();
-        overlay_world_cpu.extend_from_slice(&vfx_out.splats);
+        if need_cpu_splats {
+            overlay_world_cpu.extend_from_slice(&vfx_out.splats);
+        }
         overlay_splats.extend(vfx_out.splats);
         overlay_inst_ids.extend(vfx_out.inst_ids);
         overlay_instances.extend(vfx_out.instances);
@@ -1066,8 +1117,10 @@ impl EngineHost {
                     let n = b.particle_count as usize;
                     splat_cursor = splat_cursor.saturating_add(b.particle_count);
                     overlay_splats.resize(overlay_splats.len() + n, bytemuck::Zeroable::zeroed());
-                    overlay_world_cpu
-                        .resize(overlay_world_cpu.len() + n, bytemuck::Zeroable::zeroed());
+                    if need_cpu_splats {
+                        overlay_world_cpu
+                            .resize(overlay_world_cpu.len() + n, bytemuck::Zeroable::zeroed());
+                    }
                     overlay_inst_ids.resize(overlay_inst_ids.len() + n, gpu_inst_slot);
                     full_deltas.resize(full_deltas.len() + n, [0.0; 4]);
                 }
@@ -1090,9 +1143,14 @@ impl EngineHost {
         if !full_deltas.is_empty() {
             self.pool.write_overlay_motion_deltas(queue, &full_deltas);
         }
-        self.pool_splats_cpu
-            .truncate(self.pool.base_splat_count as usize);
-        self.pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
+        if need_cpu_splats {
+            self.pool_splats_cpu
+                .truncate(self.pool.base_splat_count as usize);
+            self.pool_splats_cpu.extend_from_slice(&overlay_world_cpu);
+        } else if self.pool_splats_cpu.len() > self.pool.base_splat_count as usize {
+            self.pool_splats_cpu
+                .truncate(self.pool.base_splat_count as usize);
+        }
         let dt = self.pending_sim_dt.clamp(1.0 / 240.0, 0.05);
         self.dispatch_gpu_vfx_now(device, queue, &gpu_bindings, dt, sim_time);
     }

@@ -10,7 +10,7 @@ use engine_chemistry::{ChemistryInspectSnapshot, EnvironmentFieldComp};
 use engine_command::command::EngineCommand;
 use engine_core::camera::OrbitCamera;
 use engine_destruct::{DestructInspectSnapshot, DestructibleVoxelComp};
-use engine_ecs::components::{ClothSheetComp, EntityId, GlobalTransform, ParticleVolumeComp};
+use engine_ecs::components::{ClothSheetComp, EntityId, GlobalTransform, Name, ParticleVolumeComp};
 use engine_ecs::world::{EntityBlueprint, EntityPatch, GameWorld};
 use engine_gameplay::{
     CharacterControllerComp, CharacterInspectSnapshot, NavAgentComp, NavAgentInspectSnapshot,
@@ -164,7 +164,7 @@ impl InspectorUiState {
 /// Pluggable Component Inspector Card contract.
 /// Adding a new ECS component to the Inspector only requires implementing this trait
 /// and adding it to `registered_component_inspectors()`.
-pub trait ComponentInspector {
+pub trait ComponentInspector: Send + Sync {
     fn type_id(&self) -> &'static str;
     fn title(&self) -> &'static str;
     fn icon(&self) -> &'static str;
@@ -345,22 +345,27 @@ pub fn draw_entity_inspector(
     ui_state.sync_for_entity(sel_id, &bp);
 
     let active_in_hierarchy = world.is_effective_active(sel_id);
-    let world_pos = world
-        .hecs_entity(sel_id)
-        .and_then(|e| world.ecs.get::<&GlobalTransform>(e).ok().map(|g| g.0.transform_point3(Vec3::ZERO)));
+    let sel_e = world.hecs_entity(sel_id);
+    let world_pos = sel_e.and_then(|e| {
+        world
+            .ecs
+            .get::<&GlobalTransform>(e)
+            .ok()
+            .map(|g| g.0.transform_point3(Vec3::ZERO))
+    });
     let parent_global = bp.parent.and_then(|pid| {
         world
             .hecs_entity(pid)
             .and_then(|pe| world.ecs.get::<&GlobalTransform>(pe).ok().map(|g| g.0))
     });
-    let gas_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let gas_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&AbilitySystemComp>(e)
             .ok()
             .map(|asc| asc.inspect_snapshot())
     });
-    let anim_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let anim_snapshot = sel_e.and_then(|e| {
         let sk_ref = world.ecs.get::<&SkeletonComp>(e).ok();
         world
             .ecs
@@ -368,15 +373,14 @@ pub fn draw_entity_inspector(
             .ok()
             .map(|ap| ap.inspect_snapshot(sk_ref.as_deref()))
     });
-    let chem_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let chem_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&EnvironmentFieldComp>(e)
             .ok()
             .map(|ef| ef.inspect_snapshot())
     });
-    let (destruct_snapshot, destruct_effective_palette) = world
-        .hecs_entity(sel_id)
+    let (destruct_snapshot, destruct_effective_palette) = sel_e
         .and_then(|e| {
             world
                 .ecs
@@ -385,100 +389,103 @@ pub fn draw_entity_inspector(
                 .map(|dv| (Some(dv.inspect_snapshot()), Some(dv.effective_palette())))
         })
         .unwrap_or((None, None));
-    let char_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let char_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&CharacterControllerComp>(e)
             .ok()
             .map(|cc| cc.inspect_snapshot())
     });
-    let trigger_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let trigger_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&TriggerVolumeComp>(e)
             .ok()
             .map(|tv| tv.inspect_snapshot())
     });
-    let nav_grid_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let nav_grid_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&NavGridComp>(e)
             .ok()
             .map(|ng| ng.inspect_snapshot())
     });
-    let nav_agent_snapshot = world.hecs_entity(sel_id).and_then(|e| {
+    let nav_agent_snapshot = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&NavAgentComp>(e)
             .ok()
             .map(|na| na.inspect_snapshot())
     });
-    let audio_listener_rt = world.hecs_entity(sel_id).and_then(|e| {
+    let audio_listener_rt = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&AudioListenerComp>(e)
             .ok()
             .map(|al| al.runtime.clone())
     });
-    let audio_source_rt = world.hecs_entity(sel_id).and_then(|e| {
+    let audio_source_rt = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&AudioSourceComp>(e)
             .ok()
             .map(|asrc| asrc.runtime.clone())
     });
-    let audio_room_rt = world.hecs_entity(sel_id).and_then(|e| {
+    let audio_room_rt = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&AudioRoomComp>(e)
             .ok()
             .map(|ar| ar.runtime.clone())
     });
-    let audio_bank_rt = world.hecs_entity(sel_id).and_then(|e| {
+    let audio_bank_rt = sel_e.and_then(|e| {
         world
             .ecs
             .get::<&AudioBankComp>(e)
             .ok()
             .map(|ab| ab.runtime.clone())
     });
-    let mut audio_known_events: Vec<String> = engine_audio::default_gameplay_event_map()
-        .into_iter()
-        .map(|m| m.event_name)
-        .collect();
-    for &eid in world.entity_ids() {
-        if let Some(e) = world.hecs_entity(eid) {
-            if let Ok(ab) = world.ecs.get::<&AudioBankComp>(e) {
-                for rule in &ab.event_map {
-                    if !audio_known_events
-                        .iter()
-                        .any(|x| x.eq_ignore_ascii_case(&rule.event_name))
-                    {
-                        audio_known_events.push(rule.event_name.clone());
-                    }
+    let audio_known_events: Vec<String> = if audio_source_rt.is_some() {
+        let mut evs: Vec<String> = engine_audio::default_gameplay_event_map()
+            .into_iter()
+            .map(|m| m.event_name)
+            .collect();
+        for (_, ab) in world.ecs.query::<&AudioBankComp>().iter() {
+            for rule in &ab.event_map {
+                if !evs.iter().any(|x| x.eq_ignore_ascii_case(&rule.event_name)) {
+                    evs.push(rule.event_name.clone());
                 }
             }
         }
-    }
-    audio_known_events.sort();
-    let mut skeleton_entities = Vec::new();
-    for &eid in world.entity_ids() {
-        if let Some(e) = world.hecs_entity(eid) {
-            if let Ok(sk) = world.ecs.get::<&SkeletonComp>(e) {
-                let name = world
-                    .entity_summary(eid)
-                    .map(|s| s.name)
-                    .unwrap_or_else(|| format!("Skeleton_{}", eid.0));
-                let mut targets: Vec<String> =
-                    sk.rig.sockets.iter().map(|s| s.name.clone()).collect();
-                for b in &sk.rig.bones {
-                    if !targets.iter().any(|t| t == &b.name) {
-                        targets.push(b.name.clone());
-                    }
+        evs.sort();
+        evs
+    } else {
+        Vec::new()
+    };
+    let skeleton_entities = if bp.has_comp("bone_socket") {
+        let mut list = Vec::new();
+        for (_, (&eid, name_opt, sk)) in world
+            .ecs
+            .query::<(&EntityId, Option<&Name>, &SkeletonComp)>()
+            .iter()
+        {
+            let name = name_opt
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("Skeleton_{}", eid.0));
+            let mut targets: Vec<String> =
+                sk.rig.sockets.iter().map(|s| s.name.clone()).collect();
+            for b in &sk.rig.bones {
+                if !targets.iter().any(|t| t == &b.name) {
+                    targets.push(b.name.clone());
                 }
-                skeleton_entities.push((eid, name, targets));
             }
+            list.push((eid, name, targets));
         }
-    }
+        list.sort_unstable_by_key(|(eid, _, _)| eid.0);
+        list
+    } else {
+        Vec::new()
+    };
     let mut ancestor_skeleton_id = None;
     let mut cursor = bp.parent;
     for _ in 0..64 {
@@ -696,8 +703,14 @@ pub fn draw_entity_inspector(
                             );
                             let parent_label = match bp.parent {
                                 Some(pid) => world
-                                    .export_blueprint(pid)
-                                    .map(|p| format!("#{} {}", pid.0, p.name))
+                                    .hecs_entity(pid)
+                                    .and_then(|pe| {
+                                        world
+                                            .ecs
+                                            .get::<&Name>(pe)
+                                            .ok()
+                                            .map(|n| format!("#{} {}", pid.0, n.0))
+                                    })
                                     .unwrap_or_else(|| format!("#{}", pid.0)),
                                 None => "(Root)".to_string(),
                             };
@@ -717,14 +730,15 @@ pub fn draw_entity_inspector(
                                         if world.is_same_or_descendant(cand, sel_id) {
                                             continue;
                                         }
-                                        if let Some(cbp) = world.export_blueprint(cand) {
+                                        if let Some(ce) = world.hecs_entity(cand) {
+                                            let cname = world
+                                                .ecs
+                                                .get::<&Name>(ce)
+                                                .ok()
+                                                .map(|n| format!("#{} {}", cand.0, n.0))
+                                                .unwrap_or_else(|| format!("#{}", cand.0));
                                             let selected = bp.parent == Some(cand);
-                                            if ui
-                                                .selectable_label(
-                                                    selected,
-                                                    format!("#{} {}", cand.0, cbp.name),
-                                                )
-                                                .clicked()
+                                            if ui.selectable_label(selected, cname).clicked()
                                                 && !selected
                                             {
                                                 next_parent = Some(Some(cand));
@@ -819,7 +833,7 @@ pub fn draw_entity_inspector(
             // ── 1.5 UE5 Details Search & [+ Add Component] Action Row ──
             let inspectors = components_ui::registered_component_inspectors();
             let mut missing_components: Vec<&Box<dyn ComponentInspector>> = Vec::new();
-            for insp in &inspectors {
+            for insp in inspectors {
                 if !insp.is_present(&bp) {
                     missing_components.push(insp);
                 }
@@ -876,7 +890,7 @@ pub fn draw_entity_inspector(
             let filter_q = ui_state.component_search.trim().to_ascii_lowercase();
             let mut shown_cards = 0usize;
 
-            for insp in &inspectors {
+            for insp in inspectors {
                 if !insp.is_present(&bp) {
                     continue;
                 }
@@ -1159,7 +1173,7 @@ mod tests {
         let list = components_ui::registered_component_inspectors();
         assert_eq!(list.len(), 63);
         let mut counts: HashMap<ComponentCategory, usize> = HashMap::new();
-        for insp in &list {
+        for insp in list {
             let cat = component_category(insp.type_id());
             *counts.entry(cat).or_insert(0) += 1;
         }

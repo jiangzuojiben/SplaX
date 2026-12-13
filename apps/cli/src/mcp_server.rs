@@ -294,6 +294,11 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
                     "mimeType": "text/markdown"
                 },
                 {
+                    "uri": "splax://skill/color-grading",
+                    "name": "SplaX Film DI Color Grading, .cube LUT & Video Scopes SOP",
+                    "mimeType": "text/markdown"
+                },
+                {
                     "uri": "splax://session/active",
                     "name": "Active Unified Harness Session & FeatureContracts",
                     "mimeType": "application/json"
@@ -363,6 +368,21 @@ pub fn handle_mcp_request(ctx: &mut McpServerContext, req: &Value) -> Option<Val
                     )
                     .unwrap_or_else(|_| {
                         "# SplaX Cinematic Lighting Skill\nFollow lighting_cinematic: Color Script -> Lookdev Baseline & 18% Grey/Chrome Balls -> Master Key/Fill/Rim (LightingOnly Clay) -> Practicals/Fog/Grading -> Lighting QC & Dailies -> Master Light Rig."
+                            .into()
+                    });
+                    Ok(json!({
+                        "contents": [{ "uri": uri, "mimeType": "text/markdown", "text": text }]
+                    }))
+                }
+                "splax://skill/color-grading" => {
+                    let text = std::fs::read_to_string(
+                        ws.join(".splax")
+                            .join("skills")
+                            .join("splax-color-grading")
+                            .join("SKILL.md"),
+                    )
+                    .unwrap_or_else(|_| {
+                        "# SplaX Film DI Color Grading Skill\nFollow color_grading_di under GradingAuthor (geometry & 3D lights locked): Ref Still -> ACEScg Pipeline Base -> Primary Balance (4-Panel Scopes) -> Creative Look & .cube LUT -> Optional Optical Finishing (skippable) -> Scopes QC & Screening -> Show Look & 33^3 .cube Export."
                             .into()
                     });
                     Ok(json!({
@@ -1418,6 +1438,252 @@ fn dispatch_mcp_tool(ctx: &mut McpServerContext, name: &str, args: &Value) -> Re
                 Ok(json!({ "ok": true, "preset": preset_name, "output": out_path.display().to_string(), "width": sw, "height": sh, "tiles": tiles }))
             }
         }
+        "splax_color_scopes" => {
+            let out_str = args
+                .get("out")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| CliErr::validation("Missing required 'out' PNG path"))?;
+            let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(640) as u32;
+            let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(360) as u32;
+            if let Some(ref rpc) = live {
+                rpc.call(
+                    "engine.color_scopes",
+                    json!({ "out": out_str, "width": width, "height": height, "_source": "mcp" }),
+                )
+                .map_err(CliErr::from_rpc)
+            } else {
+                let st = ctx.ensure_offline_state()?;
+                let (gpu, mut renderer, pool, splats, mut eff_settings) =
+                    crate::agent_cmds::build_offline_gpu_bundle(st, width, height)?;
+                if !eff_settings.color.custom_lut_uri.trim().is_empty() {
+                    if let Ok(lut) = engine_runtime::grading_harness::load_cube_lut_from_uri(
+                        Some(&ws),
+                        None,
+                        &eff_settings.color.custom_lut_uri,
+                    ) {
+                        renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
+                    }
+                }
+                eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &pool,
+                    &splats,
+                    &st.camera,
+                    &eff_settings,
+                    0.0,
+                    1,
+                );
+                let out_path = PathBuf::from(out_str);
+                let (sw, sh, telemetry) =
+                    engine_render::observability::render_color_scopes_sheet(fw, fh, &rgba, &out_path)
+                        .map_err(CliErr::internal)?;
+                Ok(json!({ "ok": true, "path": out_path.display().to_string(), "width": sw, "height": sh, "telemetry": telemetry }))
+            }
+        }
+        "splax_color_grading_audit" => {
+            if let Some(ref rpc) = live {
+                let mut payload = if args.is_object() { args.clone() } else { json!({}) };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_source".into(), json!("mcp"));
+                }
+                rpc.call("engine.color_grading_audit", payload).map_err(CliErr::from_rpc)
+            } else {
+                let width = args.get("width").and_then(|v| v.as_u64()).unwrap_or(480) as u32;
+                let height = args.get("height").and_then(|v| v.as_u64()).unwrap_or(270) as u32;
+                let cfg: engine_render::observability::ColorGradingQcConfig = if args.is_object() {
+                    serde_json::from_value(args.clone()).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let st = ctx.ensure_offline_state()?;
+                let (gpu, mut renderer, pool, splats, mut eff_settings) =
+                    crate::agent_cmds::build_offline_gpu_bundle(st, width, height)?;
+                if !eff_settings.color.custom_lut_uri.trim().is_empty() {
+                    if let Ok(lut) = engine_runtime::grading_harness::load_cube_lut_from_uri(
+                        Some(&ws),
+                        None,
+                        &eff_settings.color.custom_lut_uri,
+                    ) {
+                        renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
+                    }
+                }
+                eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+                let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &pool,
+                    &splats,
+                    &st.camera,
+                    &eff_settings,
+                    0.0,
+                    1,
+                );
+                let (_, _, nan_rgba) = renderer.render_retained_debug_rgba8(
+                    &gpu.device,
+                    &gpu.queue,
+                    &eff_settings,
+                    engine_core::render_settings::DebugView::NanInfDetector,
+                    1,
+                );
+                let rep = engine_render::observability::evaluate_color_grading_qc(
+                    fw,
+                    fh,
+                    &rgba,
+                    Some(&nan_rgba),
+                    &eff_settings,
+                    &cfg,
+                );
+                serde_json::to_value(rep).map_err(|e| CliErr::internal(e.to_string()))
+            }
+        }
+        "splax_color_lut" => {
+            if let Some(ref rpc) = live {
+                let mut payload = if args.is_object() { args.clone() } else { json!({}) };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_source".into(), json!("mcp"));
+                }
+                rpc.call("engine.color_lut", payload).map_err(CliErr::from_rpc)
+            } else {
+                let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("inspect");
+                let path_opt = args.get("path").and_then(|v| v.as_str());
+                match action {
+                    "inspect" => {
+                        let p = path_opt.ok_or_else(|| CliErr::validation("Missing 'path'"))?;
+                        let lut = engine_runtime::grading_harness::load_cube_lut_from_uri(Some(&ws), None, p)
+                            .map_err(CliErr::validation)?;
+                        Ok(json!({ "ok": true, "path": p, "title": lut.title, "size": lut.size, "entries": lut.data.len() }))
+                    }
+                    "export" => {
+                        let p = path_opt.ok_or_else(|| CliErr::validation("Missing 'path'"))?;
+                        let title = args.get("title").and_then(|v| v.as_str()).unwrap_or("SplaX_DI_Grade_33");
+                        let st = ctx.ensure_offline_state()?;
+                        let text = engine_render::cube_lut::export_cube_lut_33(title, &st.settings.color, None);
+                        std::fs::write(p, text).map_err(|e| CliErr::internal(e.to_string()))?;
+                        Ok(json!({ "ok": true, "action": "export", "path": p, "size": 33, "title": title }))
+                    }
+                    "import" => {
+                        let p = path_opt.ok_or_else(|| CliErr::validation("Missing 'path'"))?;
+                        let lut = engine_runtime::grading_harness::load_cube_lut_from_uri(Some(&ws), None, p)
+                            .map_err(CliErr::validation)?;
+                        let intensity = args.get("intensity").and_then(|v| v.as_f64()).unwrap_or(1.0) as f32;
+                        let domain = args
+                            .get("domain")
+                            .and_then(|v| v.as_str())
+                            .and_then(engine_core::render_settings::CustomLutDomain::parse_str)
+                            .unwrap_or(engine_core::render_settings::CustomLutDomain::SrgbDisplay);
+                        let policy = ctx.offline_policy(false, false);
+                        let mut bus = std::mem::take(&mut ctx.offline_bus);
+                        let res = (|| {
+                            let st = ctx.ensure_offline_state()?;
+                            let mut color = st.settings.color.clone();
+                            color.custom_lut_uri = p.to_string();
+                            color.custom_lut_intensity = intensity.clamp(0.0, 1.0);
+                            color.custom_lut_domain = domain;
+                            let _ = bus
+                                .execute_with_policy(
+                                    st,
+                                    CommandSource::Agent,
+                                    EngineCommand::SetRenderSettings {
+                                        patch: engine_command::command::RenderSettingsPatch {
+                                            color: Some(color),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                    &policy,
+                                )
+                                .map_err(CliErr::validation)?;
+                            Ok(json!({ "ok": true, "action": "import", "path": p, "title": lut.title, "size": lut.size }))
+                        })();
+                        ctx.offline_bus = bus;
+                        res
+                    }
+                    "clear" => {
+                        let policy = ctx.offline_policy(false, false);
+                        let mut bus = std::mem::take(&mut ctx.offline_bus);
+                        let res = (|| {
+                            let st = ctx.ensure_offline_state()?;
+                            let mut color = st.settings.color.clone();
+                            color.custom_lut_uri.clear();
+                            let _ = bus
+                                .execute_with_policy(
+                                    st,
+                                    CommandSource::Agent,
+                                    EngineCommand::SetRenderSettings {
+                                        patch: engine_command::command::RenderSettingsPatch {
+                                            color: Some(color),
+                                            ..Default::default()
+                                        },
+                                    },
+                                    None,
+                                    &policy,
+                                )
+                                .map_err(CliErr::validation)?;
+                            Ok(json!({ "ok": true, "action": "clear" }))
+                        })();
+                        ctx.offline_bus = bus;
+                        res
+                    }
+                    other => Err(CliErr::validation(format!("Invalid color_lut action '{other}'"))),
+                }
+            }
+        }
+        "splax_color_look_preset" => {
+            let action = args.get("action").and_then(|v| v.as_str()).unwrap_or("list");
+            if let Some(ref rpc) = live {
+                let mut payload = if args.is_object() { args.clone() } else { json!({}) };
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("_source".into(), json!("mcp"));
+                }
+                rpc.call("engine.color_look_preset", payload).map_err(CliErr::from_rpc)
+            } else {
+                match action {
+                    "list" => Ok(json!({ "ok": true, "looks": engine_pipeline::list_color_looks(&ws) })),
+                    "save" => {
+                        let st = ctx.ensure_offline_state()?;
+                        let id = args.get("id").and_then(|v| v.as_str()).unwrap_or("show_look");
+                        let name = args.get("name").and_then(|v| v.as_str()).unwrap_or(id);
+                        let desc = args.get("description").and_then(|v| v.as_str()).unwrap_or("");
+                        let inc_opt = args.get("include_optical_finishing").and_then(|v| v.as_bool()).unwrap_or(true);
+                        let tags: Vec<String> = args
+                            .get("tags")
+                            .and_then(|v| v.as_array())
+                            .map(|a| a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect())
+                            .unwrap_or_default();
+                        let look = engine_pipeline::extract_color_look_from_settings(
+                            &st.settings,
+                            id,
+                            name,
+                            desc,
+                            inc_opt,
+                            None,
+                            tags,
+                        );
+                        let path = engine_pipeline::save_color_look(&ws, &look).map_err(CliErr::internal)?;
+                        Ok(json!({ "ok": true, "path": path.display().to_string(), "look": look }))
+                    }
+                    "apply" => {
+                        let id = args.get("id").and_then(|v| v.as_str()).ok_or_else(|| CliErr::validation("Missing 'id'"))?;
+                        let look = engine_pipeline::load_color_look(&ws, id).map_err(CliErr::not_found)?;
+                        let policy = ctx.offline_policy(false, false);
+                        let mut bus = std::mem::take(&mut ctx.offline_bus);
+                        let res = (|| {
+                            let st = ctx.ensure_offline_state()?;
+                            let cmd = engine_pipeline::build_apply_color_look_command(&look);
+                            let (rec, _) = bus
+                                .execute_with_policy(st, CommandSource::Agent, cmd, None, &policy)
+                                .map_err(CliErr::validation)?;
+                            Ok(json!({ "ok": true, "applied_id": look.id, "applied_name": look.name, "receipt": rec }))
+                        })();
+                        ctx.offline_bus = bus;
+                        res
+                    }
+                    other => Err(CliErr::validation(format!("Invalid color_look_preset action '{other}'"))),
+                }
+            }
+        }
 
         // ── Durable Checkpoints & Rollback ────────────────────────────────
         "splax_checkpoint" => {
@@ -1614,7 +1880,7 @@ mod tests {
         )
         .expect("tools/list reply");
         let list = tools["result"]["tools"].as_array().expect("tools array");
-        assert_eq!(list.len(), 29, "expected 29 SSOT SplaX Harness MCP tools");
+        assert_eq!(list.len(), 33, "expected 33 SSOT SplaX Harness MCP tools");
 
         // Call splax_state_graph against modeling_showcase preset
         let sg = handle_mcp_request(

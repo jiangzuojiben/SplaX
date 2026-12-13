@@ -12,7 +12,7 @@ use crate::host::EngineHost;
 use engine_chemistry::{ChemistryEvent, ChemistryEventKind, EnvironmentFieldGrid};
 use engine_core::lighting::{LocalLightKind, SceneLightingInput, SceneLocalLight};
 use engine_destruct::{MicroDebrisSpec, VoxelMaterialKind};
-use engine_ecs::components::GlobalTransform;
+use engine_ecs::components::{EffectiveActive, EntityId, GlobalTransform};
 use engine_ecs::world::GameWorld;
 use engine_gas::AbilitySystemComp;
 use engine_render::volume::{SceneVolumeInput, SceneVolumeItem, VOL_SOURCE_PROCEDURAL};
@@ -334,23 +334,39 @@ impl LivingFxRuntime {
     }
 }
 
-pub fn sample_terrain_y(world: &GameWorld, x: f32, z: f32) -> f32 {
-    for &id in world.entity_ids() {
-        if !world.is_effective_active(id) {
-            continue;
-        }
-        if let Some(e) = world.hecs_entity(id) {
-            if let Ok(tc) = world.ecs.get::<&TerrainComp>(e) {
-                let g = world
-                    .ecs
-                    .get::<&GlobalTransform>(e)
-                    .map(|gt| gt.0)
-                    .unwrap_or(Mat4::IDENTITY);
-                return tc.sample_world(g, x, z).pos[1];
-            }
+fn find_primary_active_terrain(world: &GameWorld) -> Option<(engine_ecs::hecs::Entity, Mat4)> {
+    let mut best: Option<(u64, engine_ecs::hecs::Entity, Mat4)> = None;
+    for (e, (&id, &eff, &gt, _)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>()
+        .iter()
+    {
+        if eff.0 && best.map(|(bid, _, _)| id.0 < bid).unwrap_or(true) {
+            best = Some((id.0, e, gt.0));
         }
     }
-    0.0
+    best.map(|(_, e, g)| (e, g))
+}
+
+#[inline]
+fn safe_mat_and_inv(g: Mat4) -> (Mat4, Mat4) {
+    if g.is_finite() && g.determinant().abs() > 1e-8 {
+        (g, g.inverse())
+    } else {
+        (Mat4::IDENTITY, Mat4::IDENTITY)
+    }
+}
+
+pub fn sample_terrain_y(world: &GameWorld, x: f32, z: f32) -> f32 {
+    let Some((e, g)) = find_primary_active_terrain(world) else {
+        return 0.0;
+    };
+    let Ok(tc) = world.ecs.get::<&TerrainComp>(e) else {
+        return 0.0;
+    };
+    let grid = tc.grid_cow();
+    let (m, inv) = safe_mat_and_inv(g);
+    TerrainComp::sample_world_surface_with_grid(&grid, m, inv, x, z).0
 }
 
 pub fn push_local_debris_to_batch(
@@ -454,21 +470,36 @@ impl EngineHost {
         }
 
         // 4. Schedule ground-impact dust + secondary rubble splash for heavy falling Voronoi islands
-        for &(start_pos, vel, vox_count, color) in &batch.falling_islands {
-            if vox_count < 18 {
-                continue;
+        if !batch.falling_islands.is_empty() {
+            let primary_terrain = find_primary_active_terrain(pw);
+            let tc_guard = primary_terrain
+                .and_then(|(e, _)| pw.ecs.get::<&TerrainComp>(e).ok());
+            let cached_grid = tc_guard.as_ref().map(|tc| tc.grid_cow());
+            let (tm, tinv) = primary_terrain
+                .map(|(_, g)| safe_mat_and_inv(g))
+                .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
+            let sample_y = |wx: f32, wz: f32| -> f32 {
+                cached_grid
+                    .as_deref()
+                    .map(|g| TerrainComp::sample_world_surface_with_grid(g, tm, tinv, wx, wz).0)
+                    .unwrap_or(0.0)
+            };
+            for &(start_pos, vel, vox_count, color) in &batch.falling_islands {
+                if vox_count < 18 {
+                    continue;
+                }
+                let ground_y = sample_y(start_pos.x, start_pos.z);
+                let h = (start_pos.y - ground_y).max(0.25);
+                // Solve y(t) = h + vy*t - 0.5*g*t^2 = 0 with g = 9.81
+                let vy = vel.y.max(0.0);
+                let t_land = ((vy + (vy * vy + 2.0 * 9.81 * h).sqrt()) / 9.81).clamp(0.28, 1.6);
+                let land_x = start_pos.x + vel.x * t_land * 0.75;
+                let land_z = start_pos.z + vel.z * t_land * 0.75;
+                let land_y = sample_y(land_x, land_z) + 0.15;
+                let scale = (1.0 + (vox_count as f32 / 140.0)).clamp(1.1, 2.4);
+                self.living_fx
+                    .schedule_impact(Vec3::new(land_x, land_y, land_z), t_land, color, scale);
             }
-            let ground_y = sample_terrain_y(pw, start_pos.x, start_pos.z);
-            let h = (start_pos.y - ground_y).max(0.25);
-            // Solve y(t) = h + vy*t - 0.5*g*t^2 = 0 with g = 9.81
-            let vy = vel.y.max(0.0);
-            let t_land = ((vy + (vy * vy + 2.0 * 9.81 * h).sqrt()) / 9.81).clamp(0.28, 1.6);
-            let land_x = start_pos.x + vel.x * t_land * 0.75;
-            let land_z = start_pos.z + vel.z * t_land * 0.75;
-            let land_y = sample_terrain_y(pw, land_x, land_z) + 0.15;
-            let scale = (1.0 + (vox_count as f32 / 140.0)).clamp(1.1, 2.4);
-            self.living_fx
-                .schedule_impact(Vec3::new(land_x, land_y, land_z), t_land, color, scale);
         }
     }
 
@@ -487,26 +518,34 @@ impl EngineHost {
         let mut frost_bursts = 0usize;
         let mut electric_arcs = 0usize;
 
-        // Collect GAS target positions for dramatic lightning bolt chaining (e.g. RiverTargetSlime)
-        let gas_targets: Vec<Vec3> = pw
-            .entity_ids()
+        // Collect GAS target positions via sparse hecs query for dramatic lightning bolt chaining (e.g. RiverTargetSlime)
+        let mut gas_pairs: Vec<(u64, Vec3)> = pw
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &AbilitySystemComp)>()
             .iter()
-            .filter_map(|&id| {
-                if !pw.is_effective_active(id) {
-                    return None;
-                }
-                let e = pw.hecs_entity(id)?;
-                if pw.ecs.get::<&AbilitySystemComp>(e).is_err() {
-                    return None;
-                }
-                let p = pw.ecs.get::<&GlobalTransform>(e).ok()?.0.w_axis.truncate();
-                Some(p)
-            })
+            .filter_map(|(_, (&id, &eff, &gt, _))| eff.0.then_some((id.0, gt.0.w_axis.truncate())))
             .collect();
+        gas_pairs.sort_unstable_by_key(|&(id, _)| id);
+        let gas_targets: Vec<Vec3> = gas_pairs.into_iter().map(|(_, p)| p).collect();
+
+        // Cache primary active terrain ONCE for all reaction/plume/arc ground-height samples this tick
+        let primary_terrain = find_primary_active_terrain(pw);
+        let tc_guard = primary_terrain
+            .and_then(|(e, _)| pw.ecs.get::<&TerrainComp>(e).ok());
+        let cached_grid = tc_guard.as_ref().map(|tc| tc.grid_cow());
+        let (tm, tinv) = primary_terrain
+            .map(|(_, g)| safe_mat_and_inv(g))
+            .unwrap_or((Mat4::IDENTITY, Mat4::IDENTITY));
+        let sample_y = |wx: f32, wz: f32| -> f32 {
+            cached_grid
+                .as_deref()
+                .map(|g| TerrainComp::sample_world_surface_with_grid(g, tm, tinv, wx, wz).0)
+                .unwrap_or(0.0)
+        };
 
         // 1. Discrete reaction events (all phase transitions!)
         for ev in events {
-            let gy = sample_terrain_y(pw, ev.pos_xz[0], ev.pos_xz[1]);
+            let gy = sample_y(ev.pos_xz[0], ev.pos_xz[1]);
             let wpos = Vec3::new(ev.pos_xz[0], gy + 0.18, ev.pos_xz[1]);
             let sc = (0.85 + ev.intensity * 0.75).clamp(0.8, 1.8);
 
@@ -614,10 +653,10 @@ impl EngineHost {
                     let wx = ox + (ix as f32) * cs;
                     let wz = oz + (iz as f32) * cs;
                     if c.burn > 0.28 {
-                        let gy = sample_terrain_y(pw, wx, wz);
+                        let gy = sample_y(wx, wz);
                         burn_anchors.push((Vec3::new(wx, gy + 0.14, wz), c.burn));
                     } else if c.temperature > 95.0 && (c.moisture > 0.30 || c.frost > 0.15) {
-                        let gy = sample_terrain_y(pw, wx, wz);
+                        let gy = sample_y(wx, wz);
                         steam_anchors.push(Vec3::new(wx, gy + 0.18, wz));
                     }
                 }
@@ -675,7 +714,7 @@ impl EngineHost {
                     if c.charge > 0.22 {
                         let wx = ox + (ix as f32) * cs;
                         let wz = oz + (iz as f32) * cs;
-                        let gy = sample_terrain_y(pw, wx, wz);
+                        let gy = sample_y(wx, wz);
                         charged_pts.push(Vec3::new(wx, gy + 0.30, wz));
                     }
                 }

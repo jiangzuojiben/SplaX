@@ -1,10 +1,12 @@
 use engine_audio::{
-    AudioBankComp, AudioEngine, AudioListenerComp, AudioRoomComp, AudioSourceComp,
-    AudioTransform3D, PlayVoiceRequest, RtpcBindingRule, RtpcTargetKind, VoiceSpatialParams,
-    WwiseManifest,
+    AudioBankComp, AudioDriverMode, AudioEngine, AudioListenerComp, AudioRoomComp,
+    AudioSourceComp, AudioTransform3D, PlayVoiceRequest, RtpcBindingRule, RtpcTargetKind,
+    VoiceSpatialParams, WwiseManifest,
 };
 use engine_core::camera::OrbitCamera;
-use engine_ecs::components::{CameraComp, EntityId, GlobalTransform, Name, Transform};
+use engine_ecs::components::{
+    CameraComp, EffectiveActive, EntityId, GlobalTransform, Name, Transform,
+};
 use engine_ecs::world::GameWorld;
 use engine_gameplay::GameplayCollisionWorld;
 use engine_gas::GameplayCueEvent;
@@ -15,6 +17,22 @@ use engine_vfs::{AudioCueRoute, ProjectAudioConfig};
 use glam::{Mat4, Vec3};
 use std::collections::HashMap;
 use std::path::Path;
+use std::sync::{Arc, Mutex, OnceLock};
+
+#[derive(Copy, Clone, Debug)]
+struct CachedObstructionEntry {
+    listener_pos: Vec3,
+    src_pos: Vec3,
+    obstruction: f32,
+}
+
+#[derive(Default)]
+struct EngineObstructionCache {
+    tick: u64,
+    entries: HashMap<u64, CachedObstructionEntry>,
+}
+
+static OBSTRUCTION_CACHE: OnceLock<Mutex<HashMap<usize, EngineObstructionCache>>> = OnceLock::new();
 
 /// Apply data-driven `ProjectAudioConfig` RTPC bindings to `AudioEngine` (zero hardcoded RTPC names).
 pub fn apply_manifest_audio_config(audio: &mut AudioEngine, cfg: &ProjectAudioConfig) {
@@ -87,17 +105,17 @@ pub(crate) fn mat4_to_audio_transform(m: Mat4, velocity: [f32; 3]) -> AudioTrans
 
 /// Sync the scene's primary `AudioBankComp` (bus layout, Wwise backend preference, event map, banks, manifest).
 pub fn sync_audio_bank_for_play(world: &mut GameWorld, audio: &mut AudioEngine) {
-    let bank_id = world.entity_ids().iter().copied().find(|&id| {
-        world.is_effective_active(id)
-            && world
-                .hecs_entity(id)
-                .map(|e| world.ecs.get::<&AudioBankComp>(e).is_ok())
-                .unwrap_or(false)
-    });
-    let Some(bid) = bank_id else {
-        return;
-    };
-    let Some(e) = world.hecs_entity(bid) else {
+    let mut best_bank: Option<(u64, engine_ecs::hecs::Entity)> = None;
+    for (e, (&id, &eff, _)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &AudioBankComp)>()
+        .iter()
+    {
+        if eff.0 && best_bank.map(|(bid, _)| id.0 < bid).unwrap_or(true) {
+            best_bank = Some((id.0, e));
+        }
+    }
+    let Some((_, e)) = best_bank else {
         return;
     };
     let bank = match world.ecs.get::<&AudioBankComp>(e) {
@@ -142,8 +160,36 @@ pub fn sync_audio_bank_for_play(world: &mut GameWorld, audio: &mut AudioEngine) 
     }
 }
 
+#[inline]
+fn segment_intersects_aabb(a: Vec3, delta: Vec3, bmin: Vec3, bmax: Vec3) -> bool {
+    let mut tmin = 0.0f32;
+    let mut tmax = 1.0f32;
+    for axis in 0..3 {
+        let d = delta[axis];
+        if d.abs() < 1e-8 {
+            if a[axis] < bmin[axis] || a[axis] > bmax[axis] {
+                return false;
+            }
+        } else {
+            let inv_d = 1.0 / d;
+            let mut t1 = (bmin[axis] - a[axis]) * inv_d;
+            let mut t2 = (bmax[axis] - a[axis]) * inv_d;
+            if t1 > t2 {
+                std::mem::swap(&mut t1, &mut t2);
+            }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax {
+                return false;
+            }
+        }
+    }
+    true
+}
+
 /// Compute 3-Source acoustic obstruction `[0.0, 1.0]` along the line segment `emitter -> listener`
 /// against `GameplayCollisionWorld` (Terrain + SDF/CSG + DestructibleVoxel, excluding emitter/listener).
+/// Uses ray-AABB slab broadphase pre-filtering and early saturation exit (`blocked >= 4` -> `0.96`).
 pub(crate) fn compute_3source_obstruction(
     cw: &GameplayCollisionWorld,
     emitter_pos: Vec3,
@@ -163,10 +209,53 @@ pub(crate) fn compute_3source_obstruction(
         return 0.0;
     }
 
-    let steps = ((dist / 0.22).ceil() as usize).clamp(4, 96);
-    let mut blocked_samples = 0usize;
-    let mut total_interior = 0usize;
     let probe_r = 0.14_f32;
+    let r_vec = Vec3::splat(probe_r);
+
+    // Ray-AABB slab broadphase pre-filter so non-intersecting colliders are never tested inside the sample loop
+    let mut cand_sdfs: Vec<usize> = Vec::new();
+    for (idx, grp) in cw.sdf_groups.iter().enumerate() {
+        if grp.root_entity_id == exclude_emitter || grp.root_entity_id == exclude_listener {
+            continue;
+        }
+        if segment_intersects_aabb(a, delta, grp.world_aabb_min - r_vec, grp.world_aabb_max + r_vec)
+        {
+            cand_sdfs.push(idx);
+        }
+    }
+
+    let mut cand_voxels: Vec<usize> = Vec::new();
+    for (idx, vox) in cw.voxels.iter().enumerate() {
+        if vox.entity_id == exclude_emitter || vox.entity_id == exclude_listener {
+            continue;
+        }
+        if segment_intersects_aabb(a, delta, vox.world_aabb_min - r_vec, vox.world_aabb_max + r_vec)
+        {
+            cand_voxels.push(idx);
+        }
+    }
+
+    let seg_min = a.min(b);
+    let seg_max = a.max(b);
+    let mut cand_terrains: Vec<usize> = Vec::new();
+    for (idx, tcol) in cw.terrains.iter().enumerate() {
+        if seg_max.x >= tcol.world_aabb_min.x - 0.05
+            && seg_min.x <= tcol.world_aabb_max.x + 0.05
+            && seg_max.z >= tcol.world_aabb_min.z - 0.05
+            && seg_min.z <= tcol.world_aabb_max.z + 0.05
+            && seg_min.y < tcol.world_aabb_max.y - 0.15
+        {
+            cand_terrains.push(idx);
+        }
+    }
+
+    if cand_sdfs.is_empty() && cand_voxels.is_empty() && cand_terrains.is_empty() {
+        return 0.0;
+    }
+
+    let steps = ((dist / 0.22).ceil() as usize).clamp(4, 96);
+    let total_interior = steps.saturating_sub(1);
+    let mut blocked_samples = 0usize;
 
     let aabb_contains_sphere = |bmin: Vec3, bmax: Vec3, p: Vec3, r: f32| -> bool {
         p.x >= bmin.x - r
@@ -180,14 +269,11 @@ pub(crate) fn compute_3source_obstruction(
     for i in 1..steps {
         let t = i as f32 / steps as f32;
         let p = a + delta * t;
-        total_interior += 1;
 
         let mut hit = false;
         // 1. Static SDF / CSG solids (walls, gates, pillars)
-        for grp in &cw.sdf_groups {
-            if grp.root_entity_id == exclude_emitter || grp.root_entity_id == exclude_listener {
-                continue;
-            }
+        for &idx in &cand_sdfs {
+            let grp = &cw.sdf_groups[idx];
             if !aabb_contains_sphere(grp.world_aabb_min, grp.world_aabb_max, p, probe_r) {
                 continue;
             }
@@ -198,10 +284,8 @@ pub(crate) fn compute_3source_obstruction(
         }
         // 2. Destructible Voxel walls (BrickSoundWall, WoodenBridge, etc.)
         if !hit {
-            for vox in &cw.voxels {
-                if vox.entity_id == exclude_emitter || vox.entity_id == exclude_listener {
-                    continue;
-                }
+            for &idx in &cand_voxels {
+                let vox = &cw.voxels[idx];
                 if !aabb_contains_sphere(vox.world_aabb_min, vox.world_aabb_max, p, probe_r) {
                     continue;
                 }
@@ -241,7 +325,8 @@ pub(crate) fn compute_3source_obstruction(
         }
         // 3. Terrain hillcrests blocking line-of-sight
         if !hit {
-            for tcol in &cw.terrains {
+            for &idx in &cand_terrains {
+                let tcol = &cw.terrains[idx];
                 if let Some((ty, _)) = tcol.sample_height_normal(p.x, p.z, 0.05) {
                     if p.y < ty - 0.15 {
                         hit = true;
@@ -253,6 +338,9 @@ pub(crate) fn compute_3source_obstruction(
 
         if hit {
             blocked_samples += 1;
+            if blocked_samples >= 4 {
+                return 0.96;
+            }
         }
     }
 
@@ -309,17 +397,30 @@ fn find_containing_room(rooms: &[RoomSnapshot], world_pos: Vec3) -> Option<usize
 }
 
 /// Mirror read-only audio backend & bus VU telemetry into `LuauRuntime` before executing Luau scripts.
+/// Uses lightweight atomic bus peak reads (`bus_peaks_lowercase`) instead of full `inspect_snapshot()`.
 pub(crate) fn sync_luau_audio_telemetry(audio: &AudioEngine, scripts: &mut LuauRuntime) {
-    let snap = audio.inspect_snapshot();
-    let mut peaks = HashMap::with_capacity(snap.buses.len());
-    for b in &snap.buses {
-        peaks.insert(b.name.to_ascii_lowercase(), b.peak_db_l.max(b.peak_db_r));
-    }
-    scripts.set_audio_telemetry(snap.active_backend.label(), peaks);
+    let peaks = audio
+        .core
+        .lock()
+        .map(|g| g.bus_peaks_lowercase())
+        .unwrap_or_default();
+    scripts.set_audio_telemetry(audio.active_backend.label(), peaks);
+}
+
+struct SourceRuntimeWriteback {
+    entity: engine_ecs::hecs::Entity,
+    src_pos: [f32; 3],
+    vel: [f32; 3],
+    ray_obs: f32,
+    cross_room_occ: f32,
+    room_entity: Option<u64>,
+    started_now: bool,
+    new_playing_id: Option<engine_audio::PlayingId>,
 }
 
 /// Advance Play-mode Audio System: Listener sync, AudioRoom/Portal sync, 3-source Obstruction raycasts,
-/// `AudioSourceComp` auto-start/spatial updates, and `AudioEngine::tick_frame(dt)`.
+/// `AudioSourceComp` auto-start/spatial updates (batched into ONE `core.sync_tick_batch` lock), and
+/// `AudioEngine::tick_frame(dt)`.
 pub fn step_play_audio_tick(
     world: &mut GameWorld,
     audio: &mut AudioEngine,
@@ -332,14 +433,12 @@ pub fn step_play_audio_tick(
         1.0 / 60.0
     };
 
-    // 0. Ensure AudioBankComp synced at Play entry
-    let needs_bank_sync = world.entity_ids().iter().any(|&id| {
-        world.is_effective_active(id)
-            && world
-                .hecs_entity(id)
-                .and_then(|e| world.ecs.get::<&AudioBankComp>(e).ok().map(|b| b.enabled && !b.runtime.synced_on_play))
-                .unwrap_or(false)
-    });
+    // 0. Ensure AudioBankComp synced at Play entry (sparse hecs query)
+    let needs_bank_sync = world
+        .ecs
+        .query::<(&EffectiveActive, &AudioBankComp)>()
+        .iter()
+        .any(|(_, (&eff, b))| eff.0 && b.enabled && !b.runtime.synced_on_play);
     if needs_bank_sync {
         sync_audio_bank_for_play(world, audio);
     }
@@ -362,126 +461,133 @@ pub fn step_play_audio_tick(
         .sanitized()
     };
 
-    let explicit_listener = world
-        .entity_ids()
+    let mut primary_listener: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    let mut fallback_listener: Option<(EntityId, engine_ecs::hecs::Entity)> = None;
+    for (e, (&id, &eff, l)) in world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &AudioListenerComp)>()
         .iter()
-        .copied()
-        .find(|&id| {
-            world.is_effective_active(id)
-                && world
-                    .hecs_entity(id)
-                    .and_then(|e| {
-                        world
-                            .ecs
-                            .get::<&AudioListenerComp>(e)
-                            .ok()
-                            .map(|l| l.enabled && l.is_primary)
-                    })
-                    .unwrap_or(false)
-        })
-        .or_else(|| {
-            world.entity_ids().iter().copied().find(|&id| {
-                world.is_effective_active(id)
-                    && world
-                        .hecs_entity(id)
-                        .and_then(|e| {
-                            world
-                                .ecs
-                                .get::<&AudioListenerComp>(e)
-                                .ok()
-                                .map(|l| l.enabled)
-                        })
-                        .unwrap_or(false)
-            })
-        });
-
-    if let Some(lid) = explicit_listener {
-        listener_id = lid.0;
-        if let Some(e) = world.hecs_entity(lid) {
-            let global = world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
-            let cur_pos = global.w_axis.truncate();
-            let mut vel = [0.0; 3];
-            if let Ok(mut lcomp) = world.ecs.get::<&mut AudioListenerComp>(e) {
-                if lcomp.doppler_tracking {
-                    vel = safe_doppler_velocity(lcomp.runtime.last_world_pos, cur_pos, dt);
-                }
-                lcomp.runtime.last_world_pos = Some(cur_pos.to_array());
-                lcomp.runtime.velocity = vel;
-                lcomp.runtime.registered_in_wwise = true;
-            }
-            listener_tr = mat4_to_audio_transform(global, vel);
-        }
-    } else if let Some(cam_id) = world.entity_ids().iter().copied().find(|&id| {
-        world.is_effective_active(id)
-            && world
-                .hecs_entity(id)
-                .and_then(|e| world.ecs.get::<&CameraComp>(e).ok().map(|c| c.is_primary))
-                .unwrap_or(false)
-    }) {
-        listener_id = cam_id.0;
-        if let Some(e) = world.hecs_entity(cam_id) {
-            let global = world
-                .ecs
-                .get::<&GlobalTransform>(e)
-                .map(|g| g.0)
-                .unwrap_or(Mat4::IDENTITY);
-            listener_tr = mat4_to_audio_transform(global, [0.0; 3]);
-        }
-    }
-    audio.set_listener(listener_id, listener_tr);
-    let listener_pos = Vec3::from(listener_tr.pos);
-
-    // 2. Collect entity active-by-name table for dynamic Portal door linking (e.g. CrystalGate!)
-    let mut active_by_name: HashMap<String, bool> = HashMap::new();
-    for &id in world.entity_ids() {
-        if let Some(e) = world.hecs_entity(id) {
-            if let Ok(n) = world.ecs.get::<&Name>(e) {
-                active_by_name.insert(n.0.to_ascii_lowercase(), world.is_effective_active(id));
-            }
-        }
-    }
-
-    // 3. Collect & sync AudioRoomComp (Reverb zones + Spatial Portals)
-    let mut rooms: Vec<RoomSnapshot> = Vec::new();
-    let room_ids: Vec<EntityId> = world
-        .entity_ids()
-        .iter()
-        .copied()
-        .filter(|&id| {
-            world.is_effective_active(id)
-                && world
-                    .hecs_entity(id)
-                    .map(|e| world.ecs.get::<&AudioRoomComp>(e).is_ok())
-                    .unwrap_or(false)
-        })
-        .collect();
-
-    for rid in room_ids {
-        let Some(e) = world.hecs_entity(rid) else {
+    {
+        if !eff.0 || !l.enabled {
             continue;
-        };
+        }
+        if l.is_primary {
+            if primary_listener.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
+                primary_listener = Some((id, e));
+            }
+        } else if fallback_listener.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
+            fallback_listener = Some((id, e));
+        }
+    }
+    let explicit_listener = primary_listener.or(fallback_listener);
+
+    if let Some((lid, e)) = explicit_listener {
+        listener_id = lid.0;
         let global = world
             .ecs
             .get::<&GlobalTransform>(e)
             .map(|g| g.0)
             .unwrap_or(Mat4::IDENTITY);
+        let cur_pos = global.w_axis.truncate();
+        let mut vel = [0.0; 3];
+        if let Ok(mut lcomp) = world.ecs.get::<&mut AudioListenerComp>(e) {
+            if lcomp.doppler_tracking {
+                vel = safe_doppler_velocity(lcomp.runtime.last_world_pos, cur_pos, dt);
+            }
+            lcomp.runtime.last_world_pos = Some(cur_pos.to_array());
+            lcomp.runtime.velocity = vel;
+            lcomp.runtime.registered_in_wwise = true;
+        }
+        listener_tr = mat4_to_audio_transform(global, vel);
+    } else {
+        let mut primary_cam: Option<(EntityId, Mat4)> = None;
+        for (_, (&id, &eff, &gt, cc)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &CameraComp)>()
+            .iter()
+        {
+            if eff.0 && cc.is_primary && primary_cam.map(|(bid, _)| id.0 < bid.0).unwrap_or(true) {
+                primary_cam = Some((id, gt.0));
+            }
+        }
+        if let Some((cam_id, global)) = primary_cam {
+            listener_id = cam_id.0;
+            listener_tr = mat4_to_audio_transform(global, [0.0; 3]);
+        }
+    }
+
+    // Update listener ID & Wwise listener pose now; native `core.listener` updates in the single batched lock below!
+    audio.primary_listener_id = listener_id;
+    let clean_listener_tr = listener_tr.sanitized();
+    if let Some(w) = audio.wwise.as_mut() {
+        if audio.registered_objects.insert(listener_id) {
+            let _ = w.register_game_obj(listener_id, "PrimaryListener");
+        }
+        let _ = w.set_default_listeners(&[listener_id]);
+        w.set_position(listener_id, clean_listener_tr);
+    } else {
+        audio.registered_objects.insert(listener_id);
+    }
+    let listener_pos = Vec3::from(clean_listener_tr.pos);
+
+    // 2 & 3. Collect & sync AudioRoomComp (Reverb zones + Spatial Portals) via sparse hecs query.
+    // ONLY scan Name entities when an active room actually specifies `portal_linked_door_name`!
+    let mut raw_rooms: Vec<(EntityId, engine_ecs::hecs::Entity, Mat4, AudioRoomComp)> = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &AudioRoomComp)>()
+        .iter()
+        .filter_map(|(e, (&id, &eff, &gt, r))| {
+            (eff.0 && r.enabled).then(|| {
+                let mut cloned = r.clone();
+                cloned.sanitize();
+                (id, e, gt.0, cloned)
+            })
+        })
+        .collect();
+    raw_rooms.sort_unstable_by_key(|(id, _, _, _)| id.0);
+
+    let mut needed_doors: Vec<(String, Option<(u64, bool)>)> = Vec::new();
+    for (_, _, _, rcomp) in &raw_rooms {
+        if rcomp.portal_enabled {
+            if let Some(door_name) = rcomp
+                .portal_linked_door_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if !needed_doors
+                    .iter()
+                    .any(|(d, _)| d.eq_ignore_ascii_case(door_name))
+                {
+                    needed_doors.push((door_name.to_string(), None));
+                }
+            }
+        }
+    }
+    if !needed_doors.is_empty() {
+        for (_, (&id, &eff, nm)) in world
+            .ecs
+            .query::<(&EntityId, &EffectiveActive, &Name)>()
+            .iter()
+        {
+            for (door_name, state) in &mut needed_doors {
+                if nm.0.eq_ignore_ascii_case(door_name)
+                    && state.map(|(prev_id, _)| id.0 >= prev_id).unwrap_or(true)
+                {
+                    *state = Some((id.0, eff.0));
+                }
+            }
+        }
+    }
+
+    let mut rooms: Vec<RoomSnapshot> = Vec::with_capacity(raw_rooms.len());
+    let mut room_entities: Vec<engine_ecs::hecs::Entity> = Vec::with_capacity(raw_rooms.len());
+    for (rid, re, global, rcomp) in raw_rooms {
         let inv_global = if global.determinant().abs() > 1e-6 {
             global.inverse()
         } else {
             Mat4::IDENTITY
         };
-        let mut rcomp = match world.ecs.get::<&AudioRoomComp>(e) {
-            Ok(r) => (*r).clone(),
-            Err(_) => continue,
-        };
-        if !rcomp.enabled {
-            continue;
-        }
-        rcomp.sanitize();
 
         let effective_portal_opening = if rcomp.portal_enabled {
             if let Some(door_name) = rcomp
@@ -490,9 +596,10 @@ pub fn step_play_audio_tick(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
             {
-                let door_closed = active_by_name
-                    .get(&door_name.to_ascii_lowercase())
-                    .copied()
+                let door_closed = needed_doors
+                    .iter()
+                    .find(|(d, _)| d.eq_ignore_ascii_case(door_name))
+                    .and_then(|(_, st)| st.map(|(_, active)| active))
                     .unwrap_or(false);
                 if door_closed { 0.0 } else { 1.0 }
             } else {
@@ -534,87 +641,82 @@ pub fn step_play_audio_tick(
             effective_portal_opening,
             comp: rcomp,
         });
+        room_entities.push(re);
     }
 
     let listener_room_idx = find_containing_room(&rooms, listener_pos);
-    if let Some(lri) = listener_room_idx {
-        audio.set_room_reverb_params(rooms[lri].room_size, rooms[lri].damping);
+    let room_reverb = if let Some(lri) = listener_room_idx {
         audio.set_game_obj_in_room(listener_id, rooms[lri].id.0);
+        Some((rooms[lri].room_size, rooms[lri].damping))
     } else {
         if !rooms.is_empty() {
             audio.set_game_obj_in_room(listener_id, 0);
         }
-        if let Some(first_room) = rooms.first() {
-            audio.set_room_reverb_params(first_room.room_size, first_room.damping);
-        }
-    }
-    if let Some(lid) = explicit_listener {
-        if let Some(e) = world.hecs_entity(lid) {
-            if let Ok(mut lc) = world.ecs.get::<&mut AudioListenerComp>(e) {
-                lc.runtime.active_room_entity = listener_room_idx.map(|i| rooms[i].id.0);
-            }
+        rooms.first().map(|r| (r.room_size, r.damping))
+    };
+    if let Some((_, le)) = explicit_listener {
+        if let Ok(mut lc) = world.ecs.get::<&mut AudioListenerComp>(le) {
+            lc.runtime.active_room_entity = listener_room_idx.map(|i| rooms[i].id.0);
         }
     }
 
-    // 4. Build 3-Source Collision World ONCE if any active 3D AudioSourceComp enables obstruction
-    let source_ids: Vec<EntityId> = world
-        .entity_ids()
+    // 4. Collect all AudioSourceComp entities (including inactive ones so deactivated voices stop cleanly)
+    let mut source_entries: Vec<(
+        EntityId,
+        engine_ecs::hecs::Entity,
+        bool,
+        String,
+        Mat4,
+        AudioSourceComp,
+    )> = world
+        .ecs
+        .query::<(
+            &EntityId,
+            &EffectiveActive,
+            Option<&Name>,
+            &GlobalTransform,
+            &AudioSourceComp,
+        )>()
         .iter()
-        .copied()
-        .filter(|&id| {
-            world
-                .hecs_entity(id)
-                .map(|e| world.ecs.get::<&AudioSourceComp>(e).is_ok())
-                .unwrap_or(false)
+        .map(|(e, (&id, &eff, nm, &gt, s))| {
+            let name = nm
+                .map(|n| n.0.clone())
+                .unwrap_or_else(|| format!("AudioSource#{}", id.0));
+            (id, e, eff.0, name, gt.0, s.clone())
         })
         .collect();
-
-    let needs_collision_world = source_ids.iter().any(|&sid| {
-        world.is_effective_active(sid)
-            && world
-                .hecs_entity(sid)
-                .and_then(|e| {
-                    world
-                        .ecs
-                        .get::<&AudioSourceComp>(e)
-                        .ok()
-                        .map(|s| s.enabled && s.is_3d && s.enable_obstruction)
-                })
-                .unwrap_or(false)
-    });
-    let cw_opt = needs_collision_world.then(|| build_gameplay_collision_world(world));
+    source_entries.sort_unstable_by_key(|(id, _, _, _, _, _)| id.0);
 
     let mut room_occupants = vec![0usize; rooms.len()];
     if let Some(lri) = listener_room_idx {
         room_occupants[lri] += 1;
     }
 
-    // 5. Sync every AudioSourceComp (auto-start, 3D pose, velocity, obstruction, room reverb send)
-    for sid in source_ids {
-        let Some(e) = world.hecs_entity(sid) else {
-            continue;
-        };
-        let active = world.is_effective_active(sid);
-        let name = world
-            .ecs
-            .get::<&Name>(e)
-            .map(|n| n.0.clone())
-            .unwrap_or_else(|_| format!("AudioSource#{}", sid.0));
-        let global = world
-            .ecs
-            .get::<&GlobalTransform>(e)
-            .map(|g| g.0)
-            .unwrap_or(Mat4::IDENTITY);
-        let src_pos = global.w_axis.truncate();
+    // Lazily build 3-Source Collision World ONLY if at least one source needs an obstruction recompute this tick!
+    let is_capture_offline =
+        audio.driver_mode == AudioDriverMode::CaptureOffline || audio.is_offline_capturing();
+    let engine_cache_key = Arc::as_ptr(&audio.core) as usize;
+    let mut stagger_tick = 0u64;
+    if !is_capture_offline && !source_entries.is_empty() {
+        let cache = OBSTRUCTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            let entry = guard.entry(engine_cache_key).or_default();
+            entry.tick = entry.tick.wrapping_add(1);
+            stagger_tick = entry.tick;
+        }
+    }
+    let mut cw_opt: Option<GameplayCollisionWorld> = None;
 
-        let (mut src, was_started, prev_pos) = match world.ecs.get::<&AudioSourceComp>(e) {
-            Ok(s) => (
-                (*s).clone(),
-                s.runtime.started_on_play,
-                s.runtime.last_world_pos,
-            ),
-            Err(_) => continue,
-        };
+    let mut batch_updates: Vec<(u64, AudioTransform3D, f32, f32, f32)> =
+        Vec::with_capacity(source_entries.len());
+    let mut writebacks: Vec<SourceRuntimeWriteback> = Vec::with_capacity(source_entries.len());
+    let mut cached_obs_updates: Vec<(u64, CachedObstructionEntry)> = Vec::new();
+
+    // 5. Sync every AudioSourceComp (auto-start, 3D pose, velocity, obstruction, room reverb send)
+    for (sid, e, active, name, global, mut src) in source_entries {
+        let src_pos = global.w_axis.truncate();
+        let was_started = src.runtime.started_on_play;
+        let prev_pos = src.runtime.last_world_pos;
         src.sanitize();
 
         if !active || !src.enabled {
@@ -663,14 +765,46 @@ pub fn step_play_audio_tick(
             }
         }
 
-        // Compute combined 3-source raycast obstruction + cross-room closed-portal occlusion
+        // Compute combined 3-source raycast obstruction + cross-room closed-portal occlusion.
+        // CaptureOffline always computes 100% exact every tick; interactive modes cache & stagger
+        // (recomputing immediately if listener/source moved > 0.15m or every 4th frame by sid.0 % 4).
         let dist_to_listener = src_pos.distance(listener_pos);
         let ray_obs = if src.is_3d && src.enable_obstruction && dist_to_listener <= src.max_distance
         {
-            cw_opt
-                .as_ref()
-                .map(|cw| compute_3source_obstruction(cw, src_pos, listener_pos, sid.0, listener_id))
-                .unwrap_or(0.0)
+            if is_capture_offline {
+                let cw = cw_opt.get_or_insert_with(|| build_gameplay_collision_world(world));
+                compute_3source_obstruction(cw, src_pos, listener_pos, sid.0, listener_id)
+            } else {
+                let cached = OBSTRUCTION_CACHE
+                    .get()
+                    .and_then(|m| m.lock().ok())
+                    .and_then(|g| g.get(&engine_cache_key).and_then(|ec| ec.entries.get(&sid.0).copied()));
+                let needs_recompute = !was_started
+                    || (stagger_tick.wrapping_add(sid.0) & 3) == 0
+                    || match cached {
+                        None => true,
+                        Some(c) => {
+                            listener_pos.distance_squared(c.listener_pos) > 0.15 * 0.15
+                                || src_pos.distance_squared(c.src_pos) > 0.15 * 0.15
+                        }
+                    };
+                if needs_recompute {
+                    let cw = cw_opt.get_or_insert_with(|| build_gameplay_collision_world(world));
+                    let obs =
+                        compute_3source_obstruction(cw, src_pos, listener_pos, sid.0, listener_id);
+                    cached_obs_updates.push((
+                        sid.0,
+                        CachedObstructionEntry {
+                            listener_pos,
+                            src_pos,
+                            obstruction: obs,
+                        },
+                    ));
+                    obs
+                } else {
+                    cached.map(|c| c.obstruction).unwrap_or(0.0)
+                }
+            }
         } else {
             0.0
         };
@@ -766,35 +900,73 @@ pub fn step_play_audio_tick(
             started_now = true;
         }
 
-        audio.update_entity_spatial(sid.0, src_tr, ray_obs, cross_room_occ, reverb_wet);
-        let live_playing = audio
-            .core
-            .lock()
-            .map(|g| g.has_active_voice_for_entity(sid.0))
-            .unwrap_or(false)
-            || (audio.wwise.is_some() && new_playing_id.is_some());
+        if let Some(w) = audio.wwise.as_mut() {
+            let clean_src_tr = src_tr.sanitized();
+            w.set_position(sid.0, clean_src_tr);
+            w.set_obstruction_occlusion(sid.0, audio.primary_listener_id, ray_obs, cross_room_occ);
+        }
 
-        if let Ok(mut sm) = world.ecs.get::<&mut AudioSourceComp>(e) {
-            sm.runtime.last_world_pos = Some(src_pos.to_array());
-            sm.runtime.velocity = vel;
-            sm.runtime.current_obstruction = ray_obs;
-            sm.runtime.current_occlusion = cross_room_occ;
-            sm.runtime.current_room_entity = src_room_idx.map(|i| rooms[i].id.0);
-            sm.runtime.started_on_play = started_now;
-            sm.runtime.playing_id = new_playing_id;
+        batch_updates.push((sid.0, src_tr, ray_obs, cross_room_occ, reverb_wet));
+        writebacks.push(SourceRuntimeWriteback {
+            entity: e,
+            src_pos: src_pos.to_array(),
+            vel,
+            ray_obs,
+            cross_room_occ,
+            room_entity: src_room_idx.map(|i| rooms[i].id.0),
+            started_now,
+            new_playing_id,
+        });
+    }
+
+    if !cached_obs_updates.is_empty() {
+        let cache = OBSTRUCTION_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+        if let Ok(mut guard) = cache.lock() {
+            let entry = guard.entry(engine_cache_key).or_default();
+            if entry.entries.len() > 1024 {
+                entry.entries.clear();
+            }
+            for (sid_u64, obs_entry) in cached_obs_updates {
+                entry.entries.insert(sid_u64, obs_entry);
+            }
+        }
+    }
+
+    // Single batched lock for listener, room reverb params, all 3D source transforms, and active-voice checks!
+    let mut active_flags = Vec::with_capacity(batch_updates.len());
+    if let Ok(mut guard) = audio.core.lock() {
+        guard.sync_tick_batch(
+            clean_listener_tr,
+            room_reverb,
+            &batch_updates,
+            &mut active_flags,
+            None,
+        );
+    }
+
+    let has_wwise = audio.wwise.is_some();
+    for (idx, wb) in writebacks.into_iter().enumerate() {
+        let live_playing = active_flags.get(idx).copied().unwrap_or(false)
+            || (has_wwise && wb.new_playing_id.is_some());
+        if let Ok(mut sm) = world.ecs.get::<&mut AudioSourceComp>(wb.entity) {
+            sm.runtime.last_world_pos = Some(wb.src_pos);
+            sm.runtime.velocity = wb.vel;
+            sm.runtime.current_obstruction = wb.ray_obs;
+            sm.runtime.current_occlusion = wb.cross_room_occ;
+            sm.runtime.current_room_entity = wb.room_entity;
+            sm.runtime.started_on_play = wb.started_now;
+            sm.runtime.playing_id = wb.new_playing_id;
             sm.runtime.is_playing = live_playing;
             sm.runtime.registered_in_wwise = true;
         }
     }
 
     // Write back live Room runtime stats for Studio Inspector & Gizmos
-    for (idx, r) in rooms.iter().enumerate() {
-        if let Some(e) = world.hecs_entity(r.id) {
-            if let Ok(mut rm) = world.ecs.get::<&mut AudioRoomComp>(e) {
-                rm.runtime.occupant_count = room_occupants[idx];
-                rm.runtime.effective_portal_opening = r.effective_portal_opening;
-                rm.runtime.synced_to_wwise = true;
-            }
+    for (idx, (r, re)) in rooms.iter().zip(room_entities.into_iter()).enumerate() {
+        if let Ok(mut rm) = world.ecs.get::<&mut AudioRoomComp>(re) {
+            rm.runtime.occupant_count = room_occupants[idx];
+            rm.runtime.effective_portal_opening = r.effective_portal_opening;
+            rm.runtime.synced_to_wwise = true;
         }
     }
 
@@ -1070,21 +1242,17 @@ fn probe_world_surface_material(world: &GameWorld, pos: Option<[f32; 3]>) -> &'s
             }
         }
     }
-    for &tid in world.entity_ids() {
-        if !world.is_effective_active(tid) {
-            continue;
-        }
-        if let Some(te) = world.hecs_entity(tid) {
-            if let Ok(tc) = world.ecs.get::<&TerrainComp>(te) {
-                let g = world
-                    .ecs
-                    .get::<&GlobalTransform>(te)
-                    .map(|gt| gt.0)
-                    .unwrap_or(Mat4::IDENTITY);
-                if tc.sample_world(g, p[0], p[2]).is_underwater {
-                    return "Water";
-                }
-            }
+    let mut terrain_q = world
+        .ecs
+        .query::<(&EntityId, &EffectiveActive, &GlobalTransform, &TerrainComp)>();
+    let mut terrains: Vec<(u64, Mat4, &TerrainComp)> = terrain_q
+        .iter()
+        .filter_map(|(_, (&id, &eff, &gt, tc))| eff.0.then_some((id.0, gt.0, tc)))
+        .collect();
+    terrains.sort_unstable_by_key(|&(id, _, _)| id);
+    for (_, g, tc) in terrains {
+        if tc.sample_world(g, p[0], p[2]).is_underwater {
+            return "Water";
         }
     }
     "Stone"

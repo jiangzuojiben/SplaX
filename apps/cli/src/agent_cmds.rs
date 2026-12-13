@@ -304,6 +304,11 @@ pub enum WorkflowAction {
         #[arg(long)]
         reason: String,
     },
+    /// Legally skip the current stage if it is marked `optional: true` (e.g. `optical_finishing` in `color_grading_di`)
+    Skip {
+        #[arg(long)]
+        note: Option<String>,
+    },
     /// Export an existing template to `.splax/workflows/<new_id>.workflow.json` for customization
     ExportTemplate {
         #[arg(long, default_value = "modeling_strict")]
@@ -360,6 +365,60 @@ pub enum LightingAction {
         name: Option<String>,
         #[arg(long, default_value = "")]
         description: String,
+        #[arg(long, default_value = "")]
+        tags: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum ColorAction {
+    /// Render 2x2 broadcast/DI Video Scopes PNG (Luma Waveform, RGB Parade, Vectorscope + Skin I-Line, Histogram)
+    Scopes {
+        #[arg(long)]
+        out: PathBuf,
+        #[arg(long, default_value_t = 640)]
+        width: u32,
+        #[arg(long, default_value_t = 360)]
+        height: u32,
+    },
+    /// Run style-agnostic DI Color Grading QC (NaN/Inf, single-channel clipping, dynamic range, Ref Still drift)
+    Audit {
+        #[arg(long)]
+        ref_still: Option<PathBuf>,
+        #[arg(long, default_value_t = 18.0)]
+        max_channel_clip_pct: f32,
+        #[arg(long, default_value_t = 0.08)]
+        min_dynamic_range_span: f32,
+        #[arg(long, default_value_t = 480)]
+        width: u32,
+        #[arg(long, default_value_t = 270)]
+        height: u32,
+    },
+    /// Bidirectional Iridas/DaVinci .cube 3D LUT tool (`import` | `clear` | `export` | `inspect`)
+    Lut {
+        /// `import` | `clear` | `export` | `inspect`
+        action: String,
+        #[arg(long)]
+        path: Option<String>,
+        #[arg(long, default_value_t = 1.0)]
+        intensity: f32,
+        #[arg(long, default_value = "srgb_display")]
+        domain: String,
+        #[arg(long, default_value = "SplaX_DI_Grade_33")]
+        title: String,
+    },
+    /// Save, apply, or list reusable Show Look presets (`.splax/memory/color_looks/<id>.look.json`)
+    Look {
+        /// `save` | `apply` | `list`
+        action: String,
+        #[arg(long)]
+        id: Option<String>,
+        #[arg(long)]
+        name: Option<String>,
+        #[arg(long, default_value = "")]
+        description: String,
+        #[arg(long, default_value_t = true)]
+        include_optical: bool,
         #[arg(long, default_value = "")]
         tags: String,
     },
@@ -1324,6 +1383,12 @@ pub fn run_workflow_live(rpc: &RpcClient, action: &WorkflowAction) -> Result<Val
             "actor": "admin",
             "_source": "cli",
         }),
+        WorkflowAction::Skip { note } => json!({
+            "action": "skip_optional",
+            "note": note,
+            "actor": "cli",
+            "_source": "cli",
+        }),
         WorkflowAction::ExportTemplate { from, new_id, name } => json!({
             "action": "export_template",
             "template": from,
@@ -1532,6 +1597,19 @@ pub fn run_workflow_offline(
                 .map_err(CliErr::validation)?;
             sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
             Ok(json!({ "ok": true, "audit": audit, "session": sess }))
+        }
+        WorkflowAction::Skip { note } => {
+            let mut sess = engine_pipeline::HarnessSession::load_active(&ws)
+                .map_err(CliErr::internal)?
+                .ok_or_else(|| CliErr::not_found("No active Harness workflow session"))?;
+            let outcome = sess
+                .workflow
+                .as_mut()
+                .ok_or_else(|| CliErr::not_found("Active session has no WorkflowRun"))?
+                .skip_optional_node("cli", note.as_deref())
+                .map_err(CliErr::validation)?;
+            sess.save_to_workspace(&ws, true).map_err(CliErr::internal)?;
+            Ok(json!({ "ok": true, "transition": outcome, "session": sess }))
         }
         WorkflowAction::ExportTemplate { from, new_id, name } => {
             let mut tpl = engine_pipeline::find_workflow_template(&ws, from)
@@ -1768,6 +1846,320 @@ pub fn run_lighting_offline(
             }
             other => Err(CliErr::validation(format!(
                 "Invalid lighting rig action '{other}'. Valid: save, apply, list"
+            ))),
+        },
+    }
+}
+
+pub fn run_color_live(rpc: &RpcClient, action: &ColorAction) -> Result<Value, CliErr> {
+    match action {
+        ColorAction::Scopes { out, width, height } => rpc
+            .call(
+                "engine.color_scopes",
+                json!({
+                    "out": out.display().to_string(),
+                    "width": width,
+                    "height": height,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        ColorAction::Audit {
+            ref_still,
+            max_channel_clip_pct,
+            min_dynamic_range_span,
+            width,
+            height,
+        } => rpc
+            .call(
+                "engine.color_grading_audit",
+                json!({
+                    "ref_still_path": ref_still.as_ref().map(|p| p.display().to_string()),
+                    "max_channel_clip_pct": max_channel_clip_pct,
+                    "min_dynamic_range_span": min_dynamic_range_span,
+                    "width": width,
+                    "height": height,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        ColorAction::Lut {
+            action,
+            path,
+            intensity,
+            domain,
+            title,
+        } => rpc
+            .call(
+                "engine.color_lut",
+                json!({
+                    "action": action,
+                    "path": path,
+                    "intensity": intensity,
+                    "domain": domain,
+                    "title": title,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc),
+        ColorAction::Look {
+            action,
+            id,
+            name,
+            description,
+            include_optical,
+            tags,
+        } => {
+            let tag_list: Vec<String> = tags
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
+            rpc.call(
+                "engine.color_look_preset",
+                json!({
+                    "action": action,
+                    "id": id,
+                    "name": name,
+                    "description": description,
+                    "include_optical_finishing": include_optical,
+                    "tags": tag_list,
+                    "_source": "cli",
+                }),
+            )
+            .map_err(CliErr::from_rpc)
+        }
+    }
+}
+
+pub fn run_color_offline(
+    action: &ColorAction,
+    scene: Option<&Path>,
+    preset: Option<&str>,
+    project: Option<&Path>,
+    in_place: bool,
+    out_scene: Option<&Path>,
+) -> Result<Value, CliErr> {
+    let ws = workspace_root(project);
+    match action {
+        ColorAction::Scopes { out, width, height } => {
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
+            let (gpu, mut renderer, pool, splats, mut eff_settings) =
+                build_offline_gpu_bundle(&mut state, *width, *height)?;
+            if !eff_settings.color.custom_lut_uri.trim().is_empty() {
+                if let Ok(lut) = engine_runtime::grading_harness::load_cube_lut_from_uri(
+                    Some(&ws),
+                    None,
+                    &eff_settings.color.custom_lut_uri,
+                ) {
+                    renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
+                }
+            }
+            eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+            let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &state.camera,
+                &eff_settings,
+                0.0,
+                1,
+            );
+            let (sw, sh, telemetry) =
+                engine_render::observability::render_color_scopes_sheet(fw, fh, &rgba, out)
+                    .map_err(CliErr::internal)?;
+            Ok(json!({
+                "ok": true,
+                "path": out.display().to_string(),
+                "width": sw,
+                "height": sh,
+                "telemetry": telemetry,
+            }))
+        }
+        ColorAction::Audit {
+            ref_still,
+            max_channel_clip_pct,
+            min_dynamic_range_span,
+            width,
+            height,
+        } => {
+            let mut state = load_offline_state_with_project(project, scene, preset)?;
+            let (gpu, mut renderer, pool, splats, mut eff_settings) =
+                build_offline_gpu_bundle(&mut state, *width, *height)?;
+            if !eff_settings.color.custom_lut_uri.trim().is_empty() {
+                if let Ok(lut) = engine_runtime::grading_harness::load_cube_lut_from_uri(
+                    Some(&ws),
+                    None,
+                    &eff_settings.color.custom_lut_uri,
+                ) {
+                    renderer.set_external_cube_lut(&gpu.queue, &eff_settings.color.custom_lut_uri, Some(&lut));
+                }
+            }
+            eff_settings.debug_view = engine_core::render_settings::DebugView::Final;
+            let (fw, fh, rgba) = renderer.render_frame_to_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &pool,
+                &splats,
+                &state.camera,
+                &eff_settings,
+                0.0,
+                1,
+            );
+            let (_, _, nan_rgba) = renderer.render_retained_debug_rgba8(
+                &gpu.device,
+                &gpu.queue,
+                &eff_settings,
+                engine_core::render_settings::DebugView::NanInfDetector,
+                1,
+            );
+            let cfg = engine_render::observability::ColorGradingQcConfig {
+                max_channel_clip_pct: *max_channel_clip_pct,
+                min_dynamic_range_span: *min_dynamic_range_span,
+                ref_still_path: ref_still.as_ref().map(|p| p.display().to_string()),
+                ..Default::default()
+            };
+            let rep = engine_render::observability::evaluate_color_grading_qc(
+                fw,
+                fh,
+                &rgba,
+                Some(&nan_rgba),
+                &eff_settings,
+                &cfg,
+            );
+            serde_json::to_value(rep).map_err(|e| CliErr::internal(e.to_string()))
+        }
+        ColorAction::Lut {
+            action,
+            path,
+            intensity,
+            domain,
+            title,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "inspect" => {
+                let p = path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CliErr::validation("Missing --path <file.cube>"))?;
+                let lut = engine_runtime::grading_harness::load_cube_lut_from_uri(Some(&ws), None, p)
+                    .map_err(CliErr::validation)?;
+                Ok(json!({
+                    "ok": true,
+                    "path": p,
+                    "title": lut.title,
+                    "size": lut.size,
+                    "domain_min": lut.domain_min,
+                    "domain_max": lut.domain_max,
+                    "entries": lut.data.len(),
+                }))
+            }
+            "export" => {
+                let p = path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CliErr::validation("Missing --path <out.cube>"))?;
+                let state = load_offline_state_with_project(project, scene, preset)?;
+                let ext = if !state.settings.color.custom_lut_uri.trim().is_empty() {
+                    engine_runtime::grading_harness::load_cube_lut_from_uri(
+                        Some(&ws),
+                        None,
+                        &state.settings.color.custom_lut_uri,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                let text = engine_render::cube_lut::export_cube_lut_33(
+                    title,
+                    &state.settings.color,
+                    ext.as_ref(),
+                );
+                let out_p = PathBuf::from(p);
+                if let Some(parent) = out_p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                }
+                std::fs::write(&out_p, text).map_err(|e| CliErr::internal(e.to_string()))?;
+                Ok(json!({ "ok": true, "action": "export", "path": out_p.display().to_string(), "size": 33, "title": title }))
+            }
+            "import" => {
+                let p = path
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .ok_or_else(|| CliErr::validation("Missing --path <file.cube>"))?;
+                let lut = engine_runtime::grading_harness::load_cube_lut_from_uri(Some(&ws), None, p)
+                    .map_err(CliErr::validation)?;
+                let mut state = load_offline_state_with_project(project, scene, preset)?;
+                state.settings.color.custom_lut_uri = p.to_string();
+                state.settings.color.custom_lut_intensity = intensity.clamp(0.0, 1.0);
+                if let Some(d) = engine_core::render_settings::CustomLutDomain::parse_str(domain) {
+                    state.settings.color.custom_lut_domain = d;
+                }
+                let saved = save_offline_if_needed(&state, scene, in_place, out_scene)?;
+                Ok(json!({ "ok": true, "action": "import", "path": p, "title": lut.title, "size": lut.size, "saved_to": saved }))
+            }
+            "clear" => {
+                let mut state = load_offline_state_with_project(project, scene, preset)?;
+                state.settings.color.custom_lut_uri.clear();
+                let saved = save_offline_if_needed(&state, scene, in_place, out_scene)?;
+                Ok(json!({ "ok": true, "action": "clear", "saved_to": saved }))
+            }
+            other => Err(CliErr::validation(format!(
+                "Invalid color lut action '{other}'. Valid: import, clear, export, inspect"
+            ))),
+        },
+        ColorAction::Look {
+            action,
+            id,
+            name,
+            description,
+            include_optical,
+            tags,
+        } => match action.trim().to_ascii_lowercase().as_str() {
+            "list" => Ok(json!({
+                "ok": true,
+                "dir": engine_pipeline::color_looks_dir(&ws).display().to_string(),
+                "looks": engine_pipeline::list_color_looks(&ws),
+            })),
+            "save" => {
+                let state = load_offline_state_with_project(project, scene, preset)?;
+                let lid = id.as_deref().unwrap_or("show_look");
+                let lname = name.as_deref().unwrap_or(lid);
+                let tag_list: Vec<String> = tags
+                    .split(',')
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let look = engine_pipeline::extract_color_look_from_settings(
+                    &state.settings,
+                    lid,
+                    lname,
+                    description,
+                    *include_optical,
+                    None,
+                    tag_list,
+                );
+                let path = engine_pipeline::save_color_look(&ws, &look).map_err(CliErr::internal)?;
+                Ok(json!({ "ok": true, "path": path.display().to_string(), "look": look }))
+            }
+            "apply" => {
+                let lid = id
+                    .as_deref()
+                    .ok_or_else(|| CliErr::validation("Missing --id <look_id>"))?;
+                let look = engine_pipeline::load_color_look(&ws, lid).map_err(CliErr::not_found)?;
+                let mut state = load_offline_state_with_project(project, scene, preset)?;
+                let mut bus = CommandBus::default();
+                let cmd = engine_pipeline::build_apply_color_look_command(&look);
+                let _ = bus
+                    .execute(&mut state, CommandSource::Cli, cmd, None)
+                    .map_err(CliErr::internal)?;
+                let saved = save_offline_if_needed(&state, scene, in_place, out_scene)?;
+                Ok(json!({ "ok": true, "applied_id": look.id, "applied_name": look.name, "saved_to": saved }))
+            }
+            other => Err(CliErr::validation(format!(
+                "Invalid color look action '{other}'. Valid: save, apply, list"
             ))),
         },
     }
