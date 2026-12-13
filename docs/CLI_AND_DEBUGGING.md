@@ -32,11 +32,15 @@ splax asset convert dirty_mesh.glb --out clean.spxg2 --fix-winding --recompute-n
 splax asset depth-to-splat --rgb photo.png --depth depth.png --normal-map normals.png --semantic-mask mask.png --out diorama.spz
 splax --scene my_scene.ron --in-place asset import castle.vox --as-destructible --link-vox
 
+# Offline Deterministic Clip + Synchronized 48 kHz WAV Capture (v0.6.4)
+splax --scene my_scene.ron render record clip --play --fps 24 --frames 72 --audio-wav clip.wav --out clip.mp4
+
 # Live Attach Commands (Studio / Player)
 splax --json --attach auto render stats
 splax --json --attach auto debug cvar set r.debug_view indirect_lighting
 splax --json --attach auto log summary --top-k 10
 splax --json --attach auto render record start --out clip.gif --fps 20 --max-duration 3.0
+splax --json --attach auto render record clip --play --fps 24 --frames 72 --audio-wav clip.wav --out clip.mp4
 ```
 
 ---
