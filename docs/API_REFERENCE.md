@@ -29,10 +29,10 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 | **Luau 脚本 SDK** | 游戏逻辑、UI、粒子/着色控制、编辑器扩展 | 沙箱 Luau VM (`ctx.*` / 32 个命名空间) | [`scripts/types/splax.d.luau`](../scripts/types/splax.d.luau) |
 | **声明式 RenderGraph & 渲染配置** | 后处理、风格化扩展、物理光照与 GI 调优 | `.rgraph.ron` / `RenderSettings` / WGSL | [`crates/engine-core/src/render_settings.rs`](../crates/engine-core/src/render_settings.rs) · [`render_ext.rs`](../crates/engine-core/src/render_ext.rs) |
 | **ECS 场景 Schema v1** | 场景编辑、Prefab 复用、离线烘焙 | `.ron` / `.json` (`SceneDoc`, `PrefabBundle`, 62 组件) | [`crates/engine-ecs/src/registry.rs`](../crates/engine-ecs/src/registry.rs) · [`engine-scene/src/plugins.rs`](../crates/engine-scene/src/plugins.rs) |
-| **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、独立 Harness、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token (101 方法) | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
+| **JSON-RPC 2.0 / OpenRPC 1.3.2** | 编辑器外挂、独立 Harness、Coding Agent | `http://127.0.0.1:<port>/rpc` + Bearer Token (105 方法) | [`crates/engine-runtime/src/rpc.rs`](../crates/engine-runtime/src/rpc.rs) |
 | **命令与查询总线** | Studio UI、CLI、PTC、Replay 共享语义层 | `EngineCommand` / `EngineQuery` / `ToolRegistry` (Serde JSON) | [`crates/engine-command/src/command.rs`](../crates/engine-command/src/command.rs) · [`tool_registry.rs`](../crates/engine-command/src/tool_registry.rs) |
-| **双模 CLI & 构建编排** | CI/CD、离线资产烘焙、发布打包 | `splax` (55 个子命令) + `cargo xtask` (4 个子命令) | [`apps/cli/src/main.rs`](../apps/cli/src/main.rs) · [`agent_cmds.rs`](../apps/cli/src/agent_cmds.rs) |
-| **Stdio MCP、Luau PTC & 独立 Agent Harness** | 外部 LLM/VLM Agent、Unreal-Canvas 2D 工作流与人机协同 | `splax mcp serve` (25 工具 + 5 资源) · `splax-harness` · `.splax/runs/` & `.splax/workflows/` | [`apps/cli/src/mcp_server.rs`](../apps/cli/src/mcp_server.rs) · [`apps/harness/`](../apps/harness/src/main.rs) · [`crates/engine-pipeline/`](../crates/engine-pipeline/src/lib.rs) |
+| **双模 CLI & 构建编排** | CI/CD、离线资产烘焙、发布打包 | `splax` (56 个子命令) + `cargo xtask` (4 个子命令) | [`apps/cli/src/main.rs`](../apps/cli/src/main.rs) · [`agent_cmds.rs`](../apps/cli/src/agent_cmds.rs) |
+| **Stdio MCP、Luau PTC & 独立 Agent Harness** | 外部 LLM/VLM Agent、Unreal-Canvas 2D 工作流与人机协同 | `splax mcp serve` (29 工具 + 6 资源) · `splax-harness` · `.splax/runs/`、`.splax/workflows/` & `.splax/memory/light_rigs/` | [`apps/cli/src/mcp_server.rs`](../apps/cli/src/mcp_server.rs) · [`apps/harness/`](../apps/harness/src/main.rs) · [`crates/engine-pipeline/`](../crates/engine-pipeline/src/lib.rs) |
 | **原生 C-ABI 扩展** | 第三方中间件（Wwise、Netcode、SDK 扩展） | C99 头文件 + 动态库 (`.dll`/`.so`/`.dylib`) | [`native/plugin_capi/splax_plugin_capi.h`](../native/plugin_capi/splax_plugin_capi.h) |
 
 > [!NOTE]
@@ -42,12 +42,13 @@ SplaX Engine 是一个围绕 **3D Gaussian Splatting (3DGS)**、**World-Space 3D
 > - **多材质、程序化建模与流式容器**：新增 `MaterialPaletteComp`（单实体最高 2048 槽 PBR 材质）、4 个程序化建模组件（`VegetationComp` / `GeoFormComp` / `ArchBuildComp` / `CableAndClothComp`）；升级 `MAX_IMPORT_SPLATS = 10_000_000`、**SPXG v1 / v2**（分层粗到细流式块）容器、DDS 纹理烘焙及 `engine.render_stats` GPU 硬件时间戳剖析。
 > - **v0.6.1 增量更新**：新增 `StylizationPipelineMode::None` 原始 HDR PBR 直通与双轨抗锯齿/双边光照升采样、Studio 风格/环境/后处理/世界设置面板重组与视口 `Cam` 菜单、3DGS 法线朝向与脏网格修复及离线 VFS 诊断、**Painterly 3.0**（`Oil`/`Impasto`/`Watercolor` 媒介、ETF 结构张量滤波与 3 层 3D 锚定笔触播种）以及 **Destructible Voxels 2.0**（255 槽 `VoxelPalette`、SPXV LZ4 稀疏砖块压缩、外部 `.vox` `AssetRef` 热重载与 `ctx.destruct.probe_material_info()`）。
 > - **v0.6.2 增量更新**：
->   - **统一 Agent-Native Harness、L2.5 沙箱 Luau PTC 与独立 `splax-harness` 桌面端**：SSOT `ToolRegistry`（25 个 MCP 工具 + 5 个 MCP 资源）、`ValidationMode::Strict` + `AgentDiagnostic`（`did_you_mean` / `minimal_example`）、RFC-7396 原子 `merge_components` 补丁、L2.5 沙箱 Luau Authoring PTC（`splax ptc run` / `engine.ptc_run` / `splax_ptc_luau`）、可扩展 2D 画布工作流引擎（`splax workflow` / `engine.harness_workflow` / `splax_workflow_*`）与与 Studio 解耦的独立 **`splax-harness`** 桌面端（Unreal-Canvas 风格 2D 节点画布 + Live Monitor + 紧急 `ReadOnly` 冻结 + `#EntityId` 深链聚焦）。
+>   - **统一 Agent-Native Harness、L2.5 沙箱 Luau PTC 与独立 `splax-harness` 桌面端**：SSOT `ToolRegistry`（v0.6.2 初版引入，v0.6.3 扩至 29 个 MCP 工具 + 6 个 MCP 资源）、`ValidationMode::Strict` + `AgentDiagnostic`（`did_you_mean` / `minimal_example`）、RFC-7396 原子 `merge_components` 补丁、L2.5 沙箱 Luau Authoring PTC（`splax ptc run` / `engine.ptc_run` / `splax_ptc_luau`）、可扩展 2D 画布工作流引擎（`splax workflow` / `engine.harness_workflow` / `splax_workflow_*`）与与 Studio 解耦的独立 **`splax-harness`** 桌面端（Unreal-Canvas 风格 2D 节点画布 + Live Monitor + 紧急 `ReadOnly` 冻结 + `#EntityId` 深链聚焦）。
 >   - **Niagara 风格模块化 VFX 2.0 与零拷贝 GPU Compute VFX**：新增 `VfxSystemAsset`（`System → Emitter[] → Spawn/Init/Update/Renderer`）、双轨 `SimTarget::{Cpu, GpuCompute}`（`GpuVfxSim` 4/8 Storage Buffers 零拷贝直写 `live_splats_buf` 与 `motion_delta_buf`）、`prewarm_time`、`BoxWrapVolume` 无缝循环、每粒子 3D 拖尾（`ParticleTrailRenderer`）及 `VfxEmitterComp` 的 `preview_in_edit` / `user_params` / `sim_target_override`。
 >   - **GPU 语义多模微动、逐对象自定义法线贴图与纯 Splat 管线净化**：新增 `SemanticMotionComp`（16 槽 / 7 种物理微动原语 `GpuSemanticMotion`，写入精确 `gbuf_velocity` 运动矢量并保持 `SplatGpu` 严格 64 字节）、`CustomNormalMapComp`（`ObjectSpace`/`TangentSpace` + `PlanarCamera`/`BoxPlanar`/`Triplanar` 投影、`depth-to-splat --normal-map --semantic-mask`）、`diorama_micro_motion_lab` 实验室场景，并移除旧版三角面 `TexturedSurfaceComp` 以贯彻纯粹 3DGS 管线。
 > - **v0.6.3 增量更新**：
 >   - **Punctual Light 全链路性能优化 & 生产级 LTC 面光源**：`MAX_LOCAL_LIGHTS` 扩至 `1024`、`MAX_AREA_LIGHTS = 128`、`MAX_LOCAL_SHADOW_SLOTS = 96`；解耦 CSM 与动态 `BuddyShadowAtlas`（512/256/128 分级滞回缓存 + 点光视锥单面剔除 + 局部透视 Shadow Cluster LOD）；`16×9×24` 两级共享内存 Tile Froxel 剔除与逐像素 `SurfaceViewCache` 提升；完整支持 `Rect`（含 Barn Doors）/ `Disk` / `Tube` 解析 LTC 与 Atlas PCSS + Surfel Voxel Cone 双轨软阴影。
 >   - **演播厅级光照升级（纹理/视频面光源、可见发光体与 Spot Gobo）**：新增 `512×512×16` 线性空间 10 级 GPU Mipmap `LightTextureArray`、`RectLightComp` 扩展 `texture_uri` / `texture_uv_scale` / `visible_to_camera` / `camera_visibility_scale` / `softbox_vignette`（支持同实体 `VideoSourceComp` 自动联动、流式 `ffmpeg` 管道、UI RTT、虚拟相机与 Web `<video>` 实时更新）、`area_light_vis_pass` 直接可见发光面渲染、`SpotLightComp` 新增 `cookie_uri` / `cookie_rotation_deg`（表面与体积雾同步投射）及非方形面光阴影视锥宽高比自适应，并集成 Film+Game 电影级布光工作流与 Lookdev QC 门禁。
+>   - **Film + Game 电影级分层打光工作流、`LightingAuthor` 几何防线与 Lookdev QC**：新增 `CapabilityScope::LightingAuthor`（在 `CommandBus` 与 `EngineStatePtcHost` 沙箱 Luau PTC 中双重保护几何体，仅放行 5 类光源、`splax_lookdev_probe` 标定球、`RenderSettings`、`Camera` 与检查点）；`ToolRegistry` 扩至 **29 个 MCP 工具 + 6 个 MCP 资源**（新增 `splax_lighting_audit`、`splax_lighting_lookdev_rig`、`splax_lighting_rig_preset`、`splax_render_debug_sheet` 与 `splax://skill/lighting`），OpenRPC 扩至 **105** 个方法，CLI 扩至 **56** 个子命令（`splax lighting lookdev-rig|audit|rig`）；内置 6 阶段 `lighting_cinematic` 工作流、风格无关 `LightingQcReport`（`evaluate_lighting_qc`）及跨镜头复用的 `MasterLightRigPreset`（`.splax/memory/light_rigs/<id>.lightrig.json`）。
 > - **v0.6.4 补丁更新**：
 >   - **确定性离线音频录制（`--audio-wav`）修复**：`AudioDriver` 新增 `pause()`（`CpalAudioDriver` 原子静音门控 + `mixer.lock()` 同步屏障）与 `AudioEngine::begin_offline_capture()` / `end_offline_capture()` 作用域管理，在 `record_clip_deterministic`（`engine.render_record_clip`）与 `render_sequence_offline`（`splax seq render`）期间暂停实时声卡回调并禁止非硬件驱动在 `tick_frame` 中重复步进，彻底消除 `--attach auto` 下的 ~2.35× 音频加速、非硬件模式 2.0× 双重混音及 24 Hz 帧边界断层，同时采用累计采样点计数消除非整数帧率/采样率漂移。
 >   - **无头 CLI 录屏与调试图集路由修复**：修复 `apps/cli` 离线路由守卫导致的 `splax render record clip --scene ...` 与 `splax render debug-sheet` panic；新增 `EngineHost::new_with_project_and_audio_mode`，无头 CLI 录制与序列渲染默认使用确定性 `48,000 Hz` `AudioDriverMode::Null` 驱动并自动解析场景所属工程上下文。
@@ -496,14 +497,21 @@ export type WindSample = {
   - `FootprintShape` (8 种)：`SoftGaussian` (0), `HardDisc` (1), `Square` (2), `Diamond` (3), `Chip` (4), `Cross` (5), `Star` (6), `Wedge` (7)
   - `DitherMode` (6 种)：`none` (0), `bayer4x4` (1), `bayer8x8` (2), `checker` (3), `diagonal` (4), `blue_noise` (5)
   - `NormalFilterMode` (2 种, v0.5.0 新增)：`screen_bilateral` *(默认：O(W×H) 5×5 屏幕空间联合双边法线滤波，感知同实例/深度/折痕)* | `object_ewa` *(旧版 O(N) 对象空间 EWA 累加)*
-  - `VideoSourceKind` (4 种)：`image_sequence`, `animated_image` (GIF/APNG), `ffmpeg_file`, `web_video_element`
+  - `VideoSourceKind` (4 种)：`image_sequence`, `animated_image` (GIF/APNG), `ffmpeg_file` *(v0.6.3 升级为流式原始 RGBA 管道解码，`STREAM_VIDEO_DIM = 512`)*, `web_video_element` *(v0.6.3 同步触发 `mark_content_dirty` 实时刷新 `DynamicTexturePool` 与 `LightTextureArray`)*
+  - `AreaLightShape` (3 种, v0.6.3 新增)：`rect` (`0`, 默认), `disk` (`1`), `tube` (`2`)
+  - `AreaLightShadowMode` (4 种, v0.6.3 新增)：`auto` (`0`, 默认), `atlas_pcss` (`1`), `voxel_cone` (`2`), `none` (`3`)
   - `NormalMapSpace` (2 种, v0.6.2 新增)：`object_space` | `tangent_space`；`NormalMapProjection` (3 种)：`planar_camera` | `box_planar` | `triplanar`
   - `SemanticMotionKind` (8 种, v0.6.2 新增)：`static` (0), `curl_canopy` (1), `gust_wave` (2), `pendulum` (3), `radial_breath` (4), `hover_bob` (5), `axis_rotate` (6), `cloth_flutter` (7)（编码至 `SplatGpu` `anim_mode` 字节 `64..=79`，保持 64B 严格布局）
   - `LightingAtmospherePreset` (`.light.ron`/`.json`)：涵盖 `sun_azimuth_deg`, `sun_elevation_deg`, `sun_color_srgb`, `sun_intensity` *(v0.5.0 新增)*, `relight_strength`, `ambient_strength`, `background_srgb`, `pipeline_mode`, `lighting`, `color`, `post`, `volumetric_fog`, `glyph_ascii`
   - `DebugView`：**42 个调试视图**，覆盖 Final / RawSplats / Direct (Diffuse/Specular/ShadowCascades/LightComplexity) / Indirect (SkyIbl/SurfelVct/**`WorldRc = 42`** [替代旧版 `Ssgi`，兼容 RON/CLI 别名 `world_rc`/`world_3d_rc`/`wrc`/`rc`/`ssrc`/`ssgi`]/Ssr/Ao/BentNormals) / Lookdev (Clay/LightingOnly/DetailLighting) / GBuffer (BaseColor/Roughness/Metallic/MaterialAo/Emissive/ShadingModel/PbrValidator) / PostFX & Safety (PreTonemapHdr/Bloom/FalseColorExposure/NanInfDetector) 及 Volume/MPM 视图。
   - `RenderShowFlags`：实时开关位掩码，v0.5.0 以 `world_rc` (`BIT_WORLD_RC = 1 << 10`，兼容别名 `ssrc`) 替代旧版 `ssgi`（bit `1 << 4` 保留）。
 
-### 3.6 物理光照、World-Space 3D RC 全局光照与体积设置 *(v0.4.0–v0.5.0 升级)*
+### 3.6 物理光照、World-Space 3D RC 全局光照与体积设置 *(v0.4.0–v0.6.3 升级)*
+
+- **聚类局部光与解析 LTC 面光源管线** *(v0.6.3 升级)*：
+  - 容量上限：`MAX_LOCAL_LIGHTS = 1024`、`MAX_AREA_LIGHTS = 128`、`MAX_LOCAL_SHADOW_TILES = 16`、`MAX_LOCAL_SHADOW_SLOTS = 96`。
+  - **解耦阴影与自适应图集**：分离方向光 CSM 与局部 `2048×2048` 动态 `BuddyShadowAtlas`（`512/256/128` 分辨率滞回缓存、点光 6 面视锥剔除、局部透视亚纹素 `shadow_cluster_cull.wgsl` LOD）。
+  - **16×9×24 共享内存双端 Froxel 聚类**：单 Froxel 最高 `64` 盏光源（点/聚光与 LTC 面光双向打包），配合 `SurfaceViewCache` 逐像素视角不变项提升与早期 `NoL` 背面剔除；内置 `64×64×2 Rgba16Float` GGX LTC LUT、`512×512×16` 10 级 GPU Mipmap `LightTextureArray`（服务纹理/流式视频 LTC 面光源与 Spot Gobo 投影）以及 `area_light_vis_pass` 直接可见发光体（严格控制在 WebGPU 默认 `7/8` Storage Buffers 与 `13/16` Sampled Textures 内）。
 
 - **`GiTier` (3 档)**：
   - `sky_sh_only` (`0`)：仅 Sky SH + IBL 环境光
@@ -566,8 +574,8 @@ export type WindSample = {
 | `force_field` | `ForceFieldComp` | Physics | 物理力场发射/吸引/涡流 |
 | `directional_light` | `DirectionalLightComp` | Lighting | 方向光、CSM 级联阴影、PCSS (`pcss_light_size`) 与 Cookie 投射 (`cookie_uri`/`cookie_scale`/`cookie_scroll`/`cookie_rotation_deg`/`cookie_strength`) *(v0.4.0–v0.5.0 移除旧版 `contact_shadow_length`)* |
 | `point_light` | `PointLightComp` | Lighting | 点光源 |
-| `spot_light` | `SpotLightComp` | Lighting | 聚光灯 |
-| `rect_light` | `RectLightComp` | Lighting | 矩形面光源 |
+| `spot_light` | `SpotLightComp` | Lighting | 聚光灯；*(v0.6.3 升级)* 新增 `cookie_uri`（`dyn://<slot>` 或 VFS 图像/视频）与 `cookie_rotation_deg` Gobo 投影（同时调制表面 PBR 与 Froxel 体积雾） |
+| `rect_light` | `RectLightComp` | Lighting | *(v0.6.3 升级为通用解析 LTC 面光源)* 支持 `shape` (`rect` [含 `barn_door_angle_deg`/`barn_door_length` 遮光叶] \| `disk` \| `tube` [`tube_radius`])、`two_sided`、`shadow_mode` (`auto` \| `atlas_pcss` \| `voxel_cone` \| `none`，宽幅面光阴影视锥宽高比自适应)、`voxel_shadow_strength`、`texture_uri` / `texture_uv_scale`（同实体挂载 `VideoSourceComp` 时自动绑定 `dyn://{target_slot}`，或直接引用图像/`.mp4` 经 `LightTextureArray` 预滤波采样）、`visible_to_camera` / `camera_visibility_scale`（`area_light_vis_pass` 直接可见发光面）与 `softbox_vignette` |
 | `sky_light` | `SkyLightComp` | Lighting | 天空光与 IBL 环境照明 |
 | `camera` | `CameraComp` | Camera | 场景相机组件 |
 | `script` | `ScriptComp` | Scripting | 挂载 `.luau` 行为脚本与自定义 `params` |
@@ -636,7 +644,7 @@ export type WindSample = {
 - **实例发现**：运行中的 Studio / Player 会在本机实例目录写入 `instance-<pid>-<port>.json`（`InstanceDescriptor`，包含 `pid`, `app_kind`, `workspace`, `project_root`, `scene`, `endpoint`, `token`, `protocol_version: 1`），可通过 `splax instances list` 或 `--attach auto` 自动连接。
 - **标准请求体**：`{"jsonrpc": "2.0", "id": 1, "method": "engine.query", "params": {...}}`。
 
-### 5.2 全量 101 个 OpenRPC 方法目录
+### 5.2 全量 105 个 OpenRPC 方法目录
 
 按子系统分组（来自 `openrpc_document()`，OpenRPC 版本 `1.3.2`，`info.version` 对应 `0.6.4`）：
 
@@ -644,8 +652,8 @@ export type WindSample = {
 | --- | --- |
 | **自省发现 (2)** | `rpc.discover` · `rpc.openrpc` |
 | **核心命令与查询 (3)** | `engine.exec` · `engine.batch` · `engine.query` |
-| **渲染、录屏与统计 (8)** | `engine.render_shot` · `engine.render_turn` · `engine.render_passes` · `engine.render_record_start` · `engine.render_record_stop` · `engine.render_record_status` · `engine.render_record_clip` · `engine.render_stats` *(v0.5.0 新增 `gpu_timestamps_enabled`、`gpu_total_ms`、`gpu_pass_timings: [{ name, gpu_ms }]`)* |
-| **Agent Harness、Luau PTC、工作流与只读检视 (14)** | `engine.state_graph` · `engine.verify_scene` · `engine.layout_solve` · `engine.inspect_entity_sheet` · `engine.inspect_id_map` · `engine.inspect_health` · *(v0.6.2 新增)* `engine.ptc_run` · `engine.tool_search` · `engine.tool_describe` · `engine.scene_validate` · `engine.harness_monitor` · `engine.harness_set_scope` · `engine.harness_focus_entity` · `engine.harness_workflow` |
+| **渲染、录屏与统计 (9)** | `engine.render_shot` · `engine.render_turn` · `engine.render_passes` · `engine.render_record_start` · `engine.render_record_stop` · `engine.render_record_status` · `engine.render_record_clip` · `engine.render_stats` *(v0.5.0 新增 `gpu_timestamps_enabled`、`gpu_total_ms`、`gpu_pass_timings: [{ name, gpu_ms }]`)* · *(v0.6.3 新增)* `engine.render_debug_sheet` |
+| **Agent Harness、Luau PTC、工作流、电影级布光与只读检视 (17)** | `engine.state_graph` · `engine.verify_scene` · `engine.layout_solve` · `engine.inspect_entity_sheet` · `engine.inspect_id_map` · `engine.inspect_health` · *(v0.6.2 新增)* `engine.ptc_run` · `engine.tool_search` · `engine.tool_describe` · `engine.scene_validate` · `engine.harness_monitor` · `engine.harness_set_scope` · `engine.harness_focus_entity` · `engine.harness_workflow` *(v0.6.3 新增 `lock_baseline`/`capture_pass`)* · *(v0.6.3 新增)* `engine.lighting_lookdev_rig` · `engine.lighting_audit` · `engine.lighting_rig_preset` |
 | **物理、地形与化学 (3)** | `engine.physics_stats` · `engine.terrain_export_heightmap` · `engine.chem_export_heatmap` |
 | **资产、涂装与精灵 (6)** | `engine.asset_export` · `engine.asset_import` · `engine.paint_stroke` · `engine.paint_decal` · `engine.paint_clear` · `engine.sprite_extrude` |
 | **导航、角色与触发器 (6)** | `engine.nav_bake` · `engine.nav_find_path` · `engine.nav_set_goal` · `engine.char_move` · `engine.char_state` · `engine.trigger_inspect` |
@@ -671,6 +679,7 @@ export type WindSample = {
 - `CommandSource`：`ui` | `cli` | `rpc` | `replay`
 - `CameraPreset`：`isometric` | `perspective` | `front` | `top` | `side`
 - `SimControl`：`edit` | `play` | `pause` | `stop`
+- `CapabilityScope`：`read_only` | `lighting_author` *(v0.6.3 新增：锁定场景几何体，仅允许 5 类光源、`splax_lookdev_probe` 标定球、`RenderSettings`、`Camera`、检查点与几何受保护的 `engine.ptc_run`)* | `scene_author` | `script_author` | `full_control`
 - `CameraPatch`：10 个可选字段（`target`, `yaw`, `pitch`, `distance`, `fov_y_deg`, `ortho_half_height`, `projection`, `pixel_snap`, `auto_turntable`, `turntable_speed`）
 - `RenderSettingsPatch`：支持 `style_preset`（`"pixel"`, `"oil"`, `"impasto"`, `"watercolor"`）及 `RenderSettings` 全部一级字段与子结构增量补丁（含 `sun_intensity`、`sh_max_degree`、`sh_strength`、`lighting`、`color`、`post` [含 `upscaler_mode`/`dof`]、`volumetric_fog` [含 `start_distance`/`start_fade_distance`]、`painterly`、`glyph_ascii` 与 `debug_config`）
 - `CommandReceipt`：`{ command_id, source, label, dirty_bits, affected_entity, message }`
@@ -721,13 +730,13 @@ export type WindSample = {
   ```
 - **退出码**：`0` (`OK`) · `1` (`INTERNAL`) · `2` (`VALIDATION`) · `3` (`NOT_FOUND`) · `5` (`ASSERTION_FAILED`)
 
-### 7.2 55 个顶层 `splax` 子命令
+### 7.2 56 个顶层 `splax` 子命令
 
-| 分组 | 顶层子命令 | 关键子操作 / v0.5.0–v0.6.2 亮点 |
+| 分组 | 顶层子命令 | 关键子操作 / v0.5.0–v0.6.3 亮点 |
 | --- | --- | --- |
 | **项目、诊断与打包** | `init`, `doctor`, `pack`, `build`, `serve`, `templates`, `run`, `studio`, `save` | `doctor --strict` 将 Splat-First 告警（`>4KB` ParamBuf、0 几何绑定 Pass、`>500` 未烘焙 SDF）升格为失败；`build --target <windows/linux/macos/web/android/ios> --embed-pak`；离线 CLI/MCP 支持向上自动发现项目根目录并绑定项目 VFS（`res://` 解析与缺失资产去重诊断） |
 | **场景、Prefab 与资产** | `scene`, `prefab`, `asset`, `sdf`, `volume`, `paint`, `sprite` | `scene validate`（`SceneIntegrity` + `ResourceBudget`）；`scene bake-splats` 离线批量烘焙 SDF/CSG 至 `.spz`/`.splat`/`.ply`；`asset convert` 支持脏网格修复（`--fix-winding` / `--recompute-normals` / `--ignore-normal-map`）；*(v0.6.2)* `asset depth-to-splat` 新增 `--normal-map` / `--normal-space` / `--normal-flip-y` / `--semantic-mask`；`asset import --as-destructible --link-vox`；`asset bake-script` |
-| **Agent Harness、工作流、PTC 与 MCP** | `layout`, `verify`, `inspect`, `pipeline`, `ptc`, `workflow`, `harness`, `mcp` | *(v0.6.2)* `ptc run`（L2.5 沙箱 Luau Authoring PTC 原子事务 + `--dry-run`）；`workflow list\|init\|status\|attach\|approve\|advance\|rework\|override\|export-template`（严格 2D 画布工作流门禁与自动返工循环）；`harness open`（启动独立 `splax-harness` 桌面窗口）；`layout solve`；`verify --checks fast\|all`；`inspect state-graph\|entity-sheet\|id-map\|compare\|health`；`pipeline ...`；`mcp serve`（25 个 SSOT 工具 + 5 个资源） |
+| **Agent Harness、工作流、PTC、布光与 MCP** | `layout`, `verify`, `inspect`, `pipeline`, `ptc`, `workflow`, `harness`, `lighting`, `mcp` | *(v0.6.2)* `ptc run`（L2.5 沙箱 Luau Authoring PTC 原子事务 + `--dry-run`）；`workflow list\|init\|status\|attach\|approve\|advance\|rework\|override\|export-template`（严格 2D 画布工作流门禁与自动返工循环）；`harness open`（启动独立 `splax-harness` 桌面窗口）；*(v0.6.3)* `lighting lookdev-rig (spawn\|remove\|status) / audit / rig (save\|apply\|list)`；`layout solve`；`verify --checks fast\|all`；`inspect state-graph\|entity-sheet\|id-map\|compare\|health`；`pipeline ...`；`mcp serve`（29 个 SSOT 工具 + 6 个资源） |
 | **渲染、相机与风格** | `render`, `camera`, `style`, `cam`, `seq` | 截图/转盘 (`render`)、42 调试视图（`--pass world-rc`，兼容别名 `ssrc`/`ssgi`；离线渲染在开启 Surfel/World RC GI 时自动执行预热帧收敛）、虚拟相机融合 (`cam`)、嵌套定序器 (`seq`) |
 | **脚本与实时连接** | `script`, `rpc`, `instances`, `history`, `schema`, `runtime`, `query` | `script check`（语法 + `splax.d.luau` SSOT SDK 符号校验与 `did_you_mean`） / `script test --frames <N>`（多帧无头 60Hz 试玩门禁） / `script types` / `script run` / `script reload`；`rpc discover` 输出 OpenRPC 1.3.2 |
 | **物理、环境与世界** | `physics`, `terrain`, `pcg`, `chem`, `wind`, `destruct`, `spline` | MLS-MPM (`physics`)、2.5D 地形 (`terrain`)、PCG (`pcg`)、化学场 (`chem`)、3D 风场 (`wind`)、体素破坏 (`destruct`)、样条 (`spline`) |
@@ -796,7 +805,7 @@ export type WindSample = {
 - **双模运行**：
   - 实时联动 Studio：`splax --attach auto mcp serve`
   - 离线无头模式：`splax --scene <path.ron> mcp serve` 或 `splax --preset <name> mcp serve`
-- **暴露的 25 个 SSOT `ToolRegistry` MCP 工具 (`mcp_tools_manifest()`)**：
+- **暴露的 29 个 SSOT `ToolRegistry` MCP 工具 (`mcp_tools_manifest()`)**：
 
 | 分类 | 工具名 (`name`) | 关键参数与职责 |
 | --- | --- | --- |
@@ -818,18 +827,23 @@ export type WindSample = {
 | | `splax_save_scene` | `{ out? }` — 持久化当前场景至磁盘 |
 | | `splax_checkpoint` | `{ name }` — 创建持久化命名检查点（`.splax/runs/<id>/checkpoints/`） |
 | | `splax_rollback` | `{ name }` — 一键回滚至指定检查点 |
-| **可扩展 2D 画布工作流 (5)** | `splax_workflow_list` | 列出内置（`modeling_strict`, `gameplay_feature`）与 `.splax/workflows/*.workflow.json` 自定义模板及当前运行摘要 |
+| **可扩展 2D 画布工作流 (5)** | `splax_workflow_list` | 列出内置（`modeling_strict`, `gameplay_feature`, `lighting_cinematic`）与 `.splax/workflows/*.workflow.json` 自定义模板及当前运行摘要 |
 | | `splax_workflow_init` | `{ template="modeling_strict", goal, requirements?, style? }` — 初始化严格门禁工作流运行 |
 | | `splax_workflow_status` | 查看当前节点、有效 `CapabilityScope`、已挂载参考图/产物、出口门禁与未解决 `ReworkTicket` |
 | | `splax_workflow_attach_artifact` | `{ node?, kind, title, path?, text? }` — 为工作流画布卡片挂载 `design_doc`/`reference_image`/`viewport_capture` 等产物 |
 | | `splax_workflow_advance` | `{ approve?, override_reason? }` — 评估出口门禁并推进至下一节点（失败自动触发 `OnFailRework` 返工） |
+| **电影级布光、Lookdev 校准与 AOV 检视 (4)** | `splax_lighting_audit` | `{ hero_entities?, color_script_path?, max_enabled_lights=32, max_shadow_casters=6, require_lookdev_removed=false }` — 执行风格无关 Film+Game Lighting QC（NaN/死帧安全、光源/阴影/Froxel 复杂度预算、18% 灰球光比校准、主体对比度分离与色稿统计漂移提示） |
+| | `splax_lighting_lookdev_rig` | `{ action: "spawn"\|"remove"\|"status", target_entity?, radius=0.32 }` — 在主体附近生成、移除或检查临时 Lookdev 校准标定球（18% 漫反射灰球 + 镜面铬球，标记 `splax_lookdev_probe`） |
+| | `splax_lighting_rig_preset` | `{ action: "save"\|"apply"\|"list", id?, name?, description?, tags? }` — 保存、应用或列出 `.splax/memory/light_rigs/<id>.lightrig.json` Master Light Rig 预设（仅含灯光与渲染/调色设置，不触碰场景几何体） |
+| | `splax_render_debug_sheet` | `{ preset="lighting"\|"gi"\|"material", out, tile_w=320, tile_h=180 }` — 渲染 3×3 AOV 诊断拼图 PNG（`lighting` 含 `FalseColorExposure` 与 `LightComplexity`） |
 | **管线会话与长期记忆 (2)** | `splax_pipeline_status` | 读取当前 `.splax/runs/active.json` 统一 `HarnessSession` 状态与 `FeatureContract` |
 | | `splax_memory_search` | `{ query, limit=5 }` — 检索 `.splax/memory/` 已验证建模配方与历史排错经验 |
 
-- **暴露的 5 个 MCP 资源 (`resources/read`)**：
+- **暴露的 6 个 MCP 资源 (`resources/read`)**：
   - `splax://skill/core` (`text/markdown`)：SplaX Agent-Native 核心协议、渐进发现与 Luau PTC 指南
   - `splax://skill/modeling` (`text/markdown`)：SplaX 6 阶段建模 SOP 与组件决策树
   - `splax://skill/gameplay` (`text/markdown`)：SplaX Luau 玩法编写与多帧无头试玩 SOP
+  - `splax://skill/lighting` (`text/markdown`)：SplaX Film + Game 电影级分层打光 SOP、`LightingAuthor` 规范与 Lookdev QC 指南
   - `splax://session/active` (`application/json`)：当前活跃 `HarnessSession` 与 `FeatureContract` 快照
   - `splax://monitor/recent` (`application/json`)：实时 Agent 调用监控遥测与 KPI 指标
 
@@ -858,12 +872,15 @@ export type WindSample = {
   5. `scale_proportion`：场景及实体尺度异常与总 splat 预算告警
   6. `physics_stability`：可选/终审阶段物理稳定性探针
 - **`RenderHealthReport`**（`engine-render::observability::analyze_rgba_render_health`）：输出 `mean_luma`、`overexposed_pct`、`underexposed_pct`、`nan_alert_pixels`、`healthy` 与 `diagnosis`。
+- **`LightingQcReport`**（`engine-render::observability::evaluate_lighting_qc`）：面向 Film + Game 布光工作流的风格无关灯光质检报告，联合评估 `render_health`、`light_complexity_hotspot_pct`（Froxel 热点密度）、`rig_audit`（启用光源数、阴影投射数、Lookdev 探针残留与退化/重叠光源）、`grey_ball`（18% 灰球 Key-to-Fill 光比与高光裁剪）、`subject_separations`（前景主体与背景亮度分离度）及 `color_script_drift`（色稿参考分布漂移建议）。
 
 ### 9.4 有状态管线与三层记忆 (`crates/engine-pipeline/`)
 
-- **6 阶段状态机 (`PipelineStage`)**：`intake` → `blockout` → `geometry_assembly` → `lookdev_surface` → `verify_polish` → `finalize_curate`。
+- **6 阶段建模状态机 (`PipelineStage`)**：`intake` → `blockout` → `geometry_assembly` → `lookdev_surface` → `verify_polish` → `finalize_curate`。
+- **6 阶段电影级布光工作流 (`lighting_cinematic`)**：`color_script` → `baseline_lookdev` → `master_key` → `atmosphere_grading` → `verify_dailies` → `finalize_rig`（结合 `CapabilityScope::LightingAuthor` 锁定几何体、`OnFailRework` 自动返工循环、3×3 AOV Dailies 验收与 Lookdev 校准球清理门禁）。
 - **持久化文件契约（与独立桌面端 `splax-harness` 实时/离线同步）**：
   - `.splax/runs/<run_id>/session.json` & `.splax/runs/active.json`：存储 `HarnessSession`、`WorkflowRun`、`FeatureContract`、阶段快照历史、`locked_entities`（MUSE 防退化人工实体锁）、`human_pins`（人类空间批注 `SpatialPinNote`）、Best-of-K 候选分支 `branches` 与最佳验证检查点；同目录下追加写入 `trajectory.jsonl` 事件流与持久化 `checkpoints/*.ron`。
-  - `.splax/workflows/*.workflow.json`：用户自定义可扩展 2D 画布工作流模板（与内置 `modeling_strict` / `gameplay_feature` 一同被 `splax-harness` 和 `splax workflow list` 发现）。
+  - `.splax/workflows/*.workflow.json`：用户自定义可扩展 2D 画布工作流模板（与内置 `modeling_strict` / `gameplay_feature` / `lighting_cinematic` 一同被 `splax-harness` 和 `splax workflow list` 发现）。
   - `.splax/memory/recipes/<id>.recipe.json`：已验证可复用的实体蓝图与约束配方（`ModelingRecipe`）。
+  - `.splax/memory/light_rigs/<id>.lightrig.json`：*(v0.6.3 新增)* 可跨镜头复用的 `MasterLightRigPreset`（捕获非 Lookdev 光源实体与完整曝光/调色/雾效/GI `RenderSettings`，在单个可撤销事务中安全应用而不改动几何体）。
   - `.splax/memory/lessons.jsonl`：结构化排错经验库（`DiagnosticLesson`，首次访问自动初始化 6 条 SplaX 内置高频经验）。

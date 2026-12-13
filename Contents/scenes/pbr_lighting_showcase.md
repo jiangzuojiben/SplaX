@@ -9,7 +9,7 @@
 - **默认参数**：调色板 `Endesga-32`
 - **测试目标**：
   - 全面验证 PBR 材质着色模型（拉丝金属、双层清漆 `ClearCoat`、玉石次表面散射 `Subsurface`、植被透光 `Foliage`、自发光 `Unlit/Emissive`、丝绒布料 `Cloth`）。
-  - 验证全部 **5 种光源组件** 的同场多光源照明、软阴影、GTAO/体素 AO、SSGI/VCT/SSR 全局光照与色调映射（Tonemapper / Bloom）。
+  - 验证全部 **5 种光源组件** 的同场多光源照明、软阴影、确定性 Voxel Cone AO (VCAO)、4 级 Surfel VCT + World-Space 3D RC + Hi-Z SSR 全局光照，以及解析 LTC 面光源（`Rect`/`Disk`/`Tube`、纹理/视频与可见发光体）、Spot Gobo 投影与色调映射（Tonemapper / Bloom）。
   - 验证渲染管线模式切换（`StylizedHdrToPixel` vs `PainterlyImpasto`）与 `GpuRadix` / `CpuCounting` 排序一致性。
 
 ## 2. 核心实体与组件清单

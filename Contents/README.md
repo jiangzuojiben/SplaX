@@ -22,7 +22,7 @@
 | 场景名称 | 场景文件 | 说明文档 | 核心验证模块 |
 |---|---|---|---|
 | Painterly Impasto Showcase | [painterly_impasto_showcase.ron](res://scenes/painterly_impasto_showcase.ron) | [painterly_impasto_showcase.md](res://Contents/scenes/painterly_impasto_showcase.md) | Painterly 3.0 媒介分化（Oil / Impasto / Watercolor）、可分离 ETF 张量滤波、3 层 3D 锚定可见表面笔触播种、轮廓外溢保护、浮雕光照与手绘墨线/画框 |
-| PBR & Multi-Light Showcase | [pbr_lighting_showcase.ron](res://scenes/pbr_lighting_showcase.ron) | [pbr_lighting_showcase.md](res://Contents/scenes/pbr_lighting_showcase.md) | PBR 多着色模型（金属/清漆/次表面/植被/自发光/丝绒）与 5 类光源 |
+| PBR & Multi-Light Showcase | [pbr_lighting_showcase.ron](res://scenes/pbr_lighting_showcase.ron) | [pbr_lighting_showcase.md](res://Contents/scenes/pbr_lighting_showcase.md) | PBR 多着色模型（金属/清漆/次表面/植被/自发光/丝绒）与 5 类光源（含解析 LTC 面光源 `Rect`/`Disk`/`Tube`、纹理/视频与可见发光体，以及聚光 Gobo 投影） |
 | Smolder Volumetric Showcase | [smolder_volumetric_showcase.ron](res://scenes/smolder_volumetric_showcase.ron) | [smolder_volumetric_showcase.md](res://Contents/scenes/smolder_volumetric_showcase.md) | Smolder 6 阶段实时体积光/雾、流体火盆烟雾、潜行 LOS 遮挡 |
 | Dual-Track Volumetric Showcase | [dual_track_volumetric_showcase.ron](res://scenes/dual_track_volumetric_showcase.ron) | [dual_track_volumetric_showcase.md](res://Contents/scenes/dual_track_volumetric_showcase.md) | 双轨体积对比：Track A Froxel 体积网格 vs Track B 原生体积高斯 |
 | Intel New Sponza Pixel Showcase | [sponza_showcase.ron](res://scenes/sponza_showcase.ron) | [sponza_showcase.md](res://Contents/scenes/sponza_showcase.md) | Intel 5 包 glTF→3DGS SPXG 3.92M 点像素风格化展示、昼夜预设、PCSS、VolFog `start_distance` |

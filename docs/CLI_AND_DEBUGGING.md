@@ -24,6 +24,12 @@ splax --preset floating_island render debug-sheet --sheet-preset lighting --out 
 splax --preset floating_island render debug-sheet --sheet-preset material --out sheet_material.png
 splax --preset floating_island render debug-sheet --sheet-preset gi --out sheet_gi.png
 
+# Film + Game Cinematic Lighting Tools (v0.6.3)
+splax --attach auto lighting lookdev-rig spawn
+splax --attach auto lighting audit --hero HeroStoneArch
+splax --attach auto lighting rig save --id courtyard_dusk --name "Courtyard Dusk Master"
+splax --attach auto lighting rig list
+
 # Quantitative PNG Regression Diff (RMSE, PSNR, changed pixel %, bounding box)
 splax --json render diff baseline.png candidate.png --out-diff diff.png --max-rmse 0.01
 
@@ -108,15 +114,19 @@ splax pipeline lock-entity 2
 splax pipeline pin-add --entity 2 --note "Check keystone bevel alignment"
 splax pipeline memory-search --query "floating support"
 
-# 5. Extensible 2D Canvas Workflows, Sandboxed Luau PTC & Standalone Harness (v0.6.2)
+# 5. Extensible 2D Canvas Workflows, Sandboxed Luau PTC, Cinematic Lighting & Standalone Harness (v0.6.2–v0.6.3)
 splax workflow init --template modeling_strict --goal "Hero stone arch" --req "Grounded cleanly"
+splax workflow init --template lighting_cinematic --goal "Warm dusk courtyard lighting" --req "Zero clipping on 18% Grey Ball"
 splax workflow status
 splax --scene my_scene.ron ptc run --code "return ptc.verify('integrity')" --dry-run
+splax --attach auto lighting lookdev-rig spawn
+splax --attach auto lighting audit
+splax --attach auto lighting rig apply --id courtyard_dusk
 splax harness open --attach auto
 
-# 6. Model-agnostic Stdio MCP Server (25 SSOT tools + 5 resources; live Studio or offline headless with auto project-root VFS discovery)
+# 6. Model-agnostic Stdio MCP Server (29 SSOT tools + 6 resources incl. splax://skill/lighting; live Studio or offline headless with auto project-root VFS discovery)
 splax --attach auto mcp serve
 splax --scene my_scene.ron mcp serve
 ```
 
-Launch the decoupled standalone **`splax-harness`** desktop window from SplaX Studio's top bar (**`Tools → Launch Agent Harness`**) or via `splax harness open --attach auto` for Unreal-Canvas 2D Node Workflows (Design → Reference → Modeling → Verify/Rework with thumbnails & strict Gates), real-time Live Monitor KPIs, Emergency `ReadOnly` Freeze toggle, clickable `#EntityId` Studio deep-linking, 🔒 Human Entity Locks, and 3-tier memory search.
+Launch the decoupled standalone **`splax-harness`** desktop window from SplaX Studio's top bar (**`Tools → Launch Agent Harness`**) or via `splax harness open --attach auto` for Unreal-Canvas 2D Node Workflows (Design → Reference → Modeling → Verify/Rework and 6-stage `lighting_cinematic` with `CapabilityScope::LightingAuthor` geometry lock, Dailies Lighting QC thumbnails & Master Light Rigs), real-time Live Monitor KPIs, Emergency `ReadOnly` Freeze toggle, Studio `LightingAuthor` scope badge sync, clickable `#EntityId` Studio deep-linking, 🔒 Human Entity Locks, and 3-tier memory search.
