@@ -227,24 +227,23 @@ fn sample_volume_at_world(vol: VolumeInstanceGpu, world_pos: vec3<f32>, time: f3
     return vec3<f32>(max(dt.r, 0.0), max(dt.g, 0.0), gi_occ);
 }
 
-// Evaluate Sky L2 SH isotropic ambient for volumetrics (DC band + enclosed 6-face clipmap occlusion)
-fn eval_sky_ambient_vol(world_pos: vec3<f32>) -> vec3<f32> {
-    if ((light_u.debug_flags.x & 4u) == 0u || light_u.sky_zenith.w <= 1e-4) {
+// Unified Sky L2 SH + Surfel L1 GI evaluation: single `sample_surfel_l1_fog` at mip 1.5 (6 fetches vs 18!)
+fn eval_vol_indirect_gi(world_pos: vec3<f32>) -> vec3<f32> {
+    let want_sky = (light_u.debug_flags.x & 4u) != 0u && light_u.sky_zenith.w > 1e-4;
+    let want_gi = light_u.gi_flags.y != 0u && (light_u.debug_flags.x & 8u) != 0u;
+    if (!want_sky && !want_gi) {
         return vec3<f32>(0.0);
     }
-    let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.5, light_u.surfel_cascades);
-    return sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
-}
-
-// Sample 3-Cascade 6-Face Anisotropic Surfel Radiance Volume for multi-bounce color bleeding into smoke/clouds!
-fn eval_surfel_gi_vol(world_pos: vec3<f32>) -> vec3<f32> {
-    if (light_u.gi_flags.y == 0u || (light_u.debug_flags.x & 8u) == 0u) {
-        return vec3<f32>(0.0);
+    var total = vec3<f32>(0.0);
+    if (want_sky) {
+        let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
+        total = total + sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
     }
-    let l1_a = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.0, light_u.surfel_cascades);
-    let l1_b = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 2.0, light_u.surfel_cascades);
-    return (l1_a.irrad_dc * 0.6 + l1_b.irrad_dc * 0.4) * light_u.gi_weights.x;
+    if (want_gi) {
+        total = total + l1_gi.irrad_dc * light_u.gi_weights.x;
+    }
+    return total;
 }
 
 // Compute 16x9x16 Clustered Froxel index matching `cluster_froxel.wgsl`
@@ -268,56 +267,68 @@ fn cluster_index_for_world(uv: vec2<f32>, world_pos: vec3<f32>) -> u32 {
     return (cz * ny + cy) * nx + cx;
 }
 
-// Phase 3 4-Moment MBOIT Volumetric Shadow Lookup (Two-Step Early-Out + Omni Octahedral)
-fn sample_vol_shadow_for_light(light_idx: u32, world_pos: vec3<f32>) -> f32 {
-    if ((vol_u.counts.z & 4u) == 0u) {
+// O(1) direct Phase 3 4-Moment MBOIT Volumetric Shadow Lookup by packed `vol_slot` (0..13)
+fn sample_vol_shadow_slot_direct(vol_slot: u32, world_pos: vec3<f32>) -> f32 {
+    if (vol_slot >= 15u || (vol_u.counts.z & 4u) == 0u) {
         return 1.0;
     }
     let slot_count = arrayLength(&vol_shadow_slots);
-    for (var i = 0u; i < min(slot_count, 14u); i = i + 1u) {
-        let sl = vol_shadow_slots[i];
-        if (sl.slot_meta.z == 0u || sl.slot_meta.x != light_idx) {
-            continue;
-        }
-        var uv = vec2<f32>(0.0);
-        var depth01 = 0.0;
-        if (sl.slot_meta.y == 2u) {
-            // Omni Octahedral projection (Smolder Slide 45)
-            let dvec = world_pos - sl.light_pos_range.xyz;
-            let dist = length(dvec);
-            let range = max(sl.light_pos_range.w, 0.1);
-            if (dist >= range || dist < 1e-4) {
-                return 1.0;
-            }
-            uv = vol_oct_encode(dvec / dist);
-            depth01 = clamp(dist / range, 0.0, 1.0);
-        } else {
-            let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
-            if (abs(clip.w) < 1e-5) {
-                return 1.0;
-            }
-            let ndc = clip.xyz / clip.w;
-            uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-                continue;
-            }
-            depth01 = clamp(ndc.z, 0.0, 1.0);
-        }
-        let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
-        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
-        // Step 1: Two-step Early-Out on 0th moment + exact min_z/max_z bounds (Smolder Slide 43)
-        let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
-        if (m0.r < 1e-4 || depth01 <= m0.g) {
+    if (vol_slot >= slot_count) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[vol_slot];
+    if (sl.slot_meta.z == 0u) {
+        return 1.0;
+    }
+    var uv = vec2<f32>(0.0);
+    var depth01 = 0.0;
+    if (sl.slot_meta.y == 2u) {
+        // Omni Octahedral projection (Smolder Slide 45)
+        let dvec = world_pos - sl.light_pos_range.xyz;
+        let dist = length(dvec);
+        let range = max(sl.light_pos_range.w, 0.1);
+        if (dist >= range || dist < 1e-4) {
             return 1.0;
         }
-        if (depth01 >= m0.b) {
-            return exp(-m0.r);
+        uv = vol_oct_encode(dvec / dist);
+        depth01 = clamp(dist / range, 0.0, 1.0);
+    } else {
+        let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
+        if (abs(clip.w) < 1e-5) {
+            return 1.0;
         }
-        // Step 2: Hardware bilinear sample of 4 normalized power moments (zero PCF!)
-        let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
-        return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+        let ndc = clip.xyz / clip.w;
+        uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            return 1.0;
+        }
+        depth01 = clamp(ndc.z, 0.0, 1.0);
     }
-    return 1.0;
+    let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+    let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+    // Step 1: Two-step Early-Out on 0th moment + exact min_z/max_z bounds (Smolder Slide 43)
+    let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+    if (m0.r < 1e-4 || depth01 <= m0.g) {
+        return 1.0;
+    }
+    if (depth01 >= m0.b) {
+        return exp(-m0.r);
+    }
+    // Step 2: Hardware bilinear sample of 4 normalized power moments (zero PCF!)
+    let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+    return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+}
+
+// O(1) fast-path Sun Volumetric Shadow lookup (Sun Ortho slot is always at slot 0 with meta.x == 0xFFFFu)
+fn sample_sun_vol_shadow(world_pos: vec3<f32>) -> f32 {
+    if ((vol_u.counts.z & 4u) == 0u || arrayLength(&vol_shadow_slots) == 0u) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[0u];
+    if (sl.slot_meta.z == 0u || sl.slot_meta.x != 0xFFFFu) {
+        return 1.0;
+    }
+    return sample_vol_shadow_slot_direct(0u, world_pos);
 }
 
 // Quick 2-tap analytical self-shadow fallback when Phase 3 shadow maps are disabled
@@ -358,7 +369,7 @@ fn eval_volume_lighting(
             let p2 = mix(p1, 1.0 / (4.0 * VOL_PI), 0.65); // normalized multi-scattering octave
             var vis = sun_self_vis;
             if (receive_shadows) {
-                vis = vis * sample_vol_shadow_for_light(0xFFFFu, world_pos);
+                vis = vis * sample_sun_vol_shadow(world_pos);
             }
             let sun_rad = sun_l.color_intensity.rgb;
             let energy = vis * p1 + pow(vis, 0.35) * p2 * (ms * 0.65);
@@ -409,7 +420,7 @@ fn eval_volume_lighting(
             var l_vis = 1.0;
             let vol_slot = (packed_bits >> 12u) & 0xFu;
             if (receive_shadows && vol_slot < 15u) {
-                l_vis = sample_vol_shadow_for_light(li, world_pos);
+                l_vis = sample_vol_shadow_slot_direct(vol_slot, world_pos);
             }
             let cos_t = dot(rd, l_dir);
             let p_l = mix(vol_eval_dual_lobe_phase(cos_t, phase), 1.0 / (4.0 * VOL_PI), ms * 0.45);
@@ -450,10 +461,8 @@ fn eval_volume_lighting(
         }
     }
 
-    // 3. Multi-Tier Indirect GI: 32^3 Surfel Radiance Volume + Sky L2 SH modulated by GI Occlusion Grid!
-    let sky_gi = eval_sky_ambient_vol(world_pos);
-    let surfel_gi = eval_surfel_gi_vol(world_pos);
-    let gi_total = (sky_gi + surfel_gi) * gi_occ * vol_u.params_b.x;
+    // 3. Unified Multi-Tier Indirect GI: single 6-face L1 Surfel fetch + Sky L2 SH modulated by GI Occlusion Grid!
+    let gi_total = eval_vol_indirect_gi(world_pos) * gi_occ * vol_u.params_b.x;
     in_scatter = in_scatter + gi_total;
 
     return in_scatter;
@@ -470,6 +479,46 @@ fn cs_volume_raymarch(
     let in_bounds = px.x < vdims.x && px.y < vdims.y;
     let clamped_px = min(px, vdims - vec2<u32>(1u));
     let ipx = vec2<i32>(clamped_px);
+    let fog_enabled = (vol_u.counts.z & 16u) != 0u;
+    let debug_view = vol_u.counts.w;
+
+    // Uniform fog-only fast path: zero Smolder volumes active -> skip tile_segments, LDS, barriers & raymarch!
+    if (vol_u.counts.x == 0u && debug_view != 12u) {
+        if (in_bounds) {
+            let scene_in = textureLoad(scene_hdr_in, ipx, 0);
+            var fog_scatter = vec3<f32>(0.0);
+            var fog_trans = 1.0;
+            if (fog_enabled) {
+                let raw_depth = textureLoad(gbuf_depth, ipx, 0).r;
+                let uv = (vec2<f32>(clamped_px) + vec2<f32>(0.5)) / vec2<f32>(vdims);
+                let far_plane = max(cam.params.z, 120.0);
+                let pix_lin_depth = select(raw_depth, far_plane, raw_depth <= 1e-4 || raw_depth >= 9999.0);
+                let near_p = max(cam.params.y, 0.05);
+                let eff_near = max(near_p, vol_u.start_params.x);
+                if (pix_lin_depth > eff_near) {
+                    let fog_max_d = max(vol_u.params_b.y, eff_near + 0.5);
+                    var slice_w: f32;
+                    if (cam.params.x > 0.5) {
+                        slice_w = clamp((pix_lin_depth - eff_near) / max(fog_max_d - eff_near, 0.5), 0.0, 1.0);
+                    } else {
+                        slice_w = clamp(log(max(pix_lin_depth, eff_near) / eff_near) / log(fog_max_d / eff_near), 0.0, 1.0);
+                    }
+                    let fog_sample = textureSampleLevel(volfog_integrated_3d, linear_sampler, vec3<f32>(uv, slice_w), 0.0);
+                    fog_scatter = fog_sample.rgb;
+                    fog_trans = clamp(fog_sample.a, 0.0, 1.0);
+                }
+            }
+            let bg_with_fog = scene_in.rgb * fog_trans + fog_scatter;
+            textureStore(out_scene_hdr, ipx, vec4<f32>(bg_with_fog, scene_in.a));
+            var dbg = vec3<f32>(0.0);
+            if (debug_view == 14u) {
+                let op = 1.0 - fog_trans;
+                dbg = vec3<f32>(op, op * 0.85, op * 0.65);
+            }
+            textureStore(out_vol_debug, ipx, vec4<f32>(dbg, 1.0));
+        }
+        return;
+    }
 
     let tiles_x = vol_u.dims.z;
     let tile_idx = wid.y * tiles_x + wid.x;
@@ -492,8 +541,6 @@ fn cs_volume_raymarch(
     let pix_max_t = linear_depth_to_ray_t(uv, pix_lin_depth);
 
     let seg_count = (tile.seg_masks >> 28u) & 0xFu;
-    let fog_enabled = (vol_u.counts.z & 16u) != 0u;
-    let debug_view = vol_u.counts.w;
 
     // Fast exit if tile has no overlapping volumes AND global fog is off (except VolumeShadows debug view!)
     if (seg_count == 0u && !fog_enabled && debug_view != 12u) {
@@ -798,7 +845,7 @@ fn cs_volume_raymarch(
             // VolumeShadows visualization (4-Moment MBOIT volumetric shadow transmittance on opaque scene + volume density tint)
             if (raw_depth > 1e-4 && raw_depth < 900.0) {
                 let surf_pos = ro + rd * pix_max_t;
-                let vs = sample_vol_shadow_for_light(0xFFFFu, surf_pos);
+                let vs = sample_sun_vol_shadow(surf_pos);
                 let base_shadow = mix(vec3<f32>(0.12, 0.16, 0.42), vec3<f32>(0.96, 0.96, 0.94), vs);
                 dbg = base_shadow * total_trans + vec3<f32>(0.95, 0.65, 0.25) * (1.0 - total_trans) * 0.45;
             } else {

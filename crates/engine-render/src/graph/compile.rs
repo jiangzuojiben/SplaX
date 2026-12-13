@@ -2,7 +2,7 @@ use crate::graph::builder::{BufferNode, RenderGraphBuilder, TextureNode};
 use crate::graph::handle::{RgAccess, RgPassFlags};
 use crate::graph::pool::LifetimeInterval;
 use std::cmp::Reverse;
-use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
+use std::collections::{BinaryHeap, VecDeque};
 
 /// Compiled metadata for one virtual texture after dead-pass culling and topological sorting.
 #[derive(Clone, Debug)]
@@ -44,12 +44,6 @@ pub struct CompiledGraph {
     pub stats: GraphStats,
 }
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
-enum ResKey {
-    Tex(u32),
-    Buf(u32),
-}
-
 fn merge_access(a: RgAccess, b: RgAccess) -> RgAccess {
     if a == b {
         a
@@ -82,19 +76,22 @@ pub(crate) fn compile_graph(builder: &RenderGraphBuilder<'_>) -> CompiledGraph {
         .collect();
 
     // 1. Infer RAW / WAW / WAR dependency edges + explicit pass dependencies
+    //    Uses flat resource-indexed tables + reusable scratch vectors (zero HashMap/HashSet churn!).
     let mut succs: Vec<Vec<usize>> = vec![Vec::new(); num_passes];
     let mut preds: Vec<Vec<usize>> = vec![Vec::new(); num_passes];
-    let mut edge_set: HashSet<(usize, usize)> = HashSet::new();
+    // Since every inferred/explicit edge added during pass `p_idx` targets `to = p_idx`,
+    // stamping `edge_seen_at_pass[from] = p_idx` deduplicates `(from, p_idx)` in O(1) with zero hashing.
+    let mut edge_seen_at_pass: Vec<usize> = vec![usize::MAX; num_passes];
 
-    let mut add_edge = |from: usize, to: usize| {
-        if from != to && from < num_passes && to < num_passes && edge_set.insert((from, to)) {
-            succs[from].push(to);
-            preds[to].push(from);
-        }
-    };
+    let mut tex_last_writer: Vec<Option<usize>> = vec![None; num_tex];
+    let mut buf_last_writer: Vec<Option<usize>> = vec![None; num_buf];
+    let mut tex_readers: Vec<Vec<usize>> = vec![Vec::new(); num_tex];
+    let mut buf_readers: Vec<Vec<usize>> = vec![Vec::new(); num_buf];
 
-    let mut last_writer: HashMap<ResKey, usize> = HashMap::new();
-    let mut readers_since_write: HashMap<ResKey, Vec<usize>> = HashMap::new();
+    let mut tex_access_scratch: Vec<Option<RgAccess>> = vec![None; num_tex];
+    let mut buf_access_scratch: Vec<Option<RgAccess>> = vec![None; num_buf];
+    let mut touched_tex: Vec<usize> = Vec::with_capacity(16);
+    let mut touched_buf: Vec<usize> = Vec::with_capacity(16);
 
     // Also track which passes are cull roots
     let mut is_cull_root = vec![false; num_passes];
@@ -105,72 +102,118 @@ pub(crate) fn compile_graph(builder: &RenderGraphBuilder<'_>) -> CompiledGraph {
         }
 
         // Deduplicate & merge accesses to the same resource within one pass
-        let mut combined: HashMap<ResKey, RgAccess> = HashMap::new();
+        touched_tex.clear();
         for a in &pass.tex_accesses {
-            let k = ResKey::Tex(a.id.0);
-            let acc = a.usage.access();
-            combined
-                .entry(k)
-                .and_modify(|cur| *cur = merge_access(*cur, acc))
-                .or_insert(acc);
+            let i = a.id.0 as usize;
+            if i < num_tex {
+                let acc = a.usage.access();
+                match tex_access_scratch[i] {
+                    Some(cur) => tex_access_scratch[i] = Some(merge_access(cur, acc)),
+                    None => {
+                        tex_access_scratch[i] = Some(acc);
+                        touched_tex.push(i);
+                    }
+                }
+            }
         }
+        touched_buf.clear();
         for a in &pass.buf_accesses {
-            let k = ResKey::Buf(a.id.0);
-            let acc = a.usage.access();
-            combined
-                .entry(k)
-                .and_modify(|cur| *cur = merge_access(*cur, acc))
-                .or_insert(acc);
+            let i = a.id.0 as usize;
+            if i < num_buf {
+                let acc = a.usage.access();
+                match buf_access_scratch[i] {
+                    Some(cur) => buf_access_scratch[i] = Some(merge_access(cur, acc)),
+                    None => {
+                        buf_access_scratch[i] = Some(acc);
+                        touched_buf.push(i);
+                    }
+                }
+            }
         }
 
-        // Sort keys for 100% deterministic edge construction
-        let mut sorted_keys: Vec<(ResKey, RgAccess)> = combined.into_iter().collect();
-        sorted_keys.sort_by_key(|(k, _)| match *k {
-            ResKey::Tex(i) => (0u8, i),
-            ResKey::Buf(i) => (1u8, i),
-        });
+        // Sort touched indices (Tex ascending, then Buf ascending) for bit-identical edge construction
+        touched_tex.sort_unstable();
+        touched_buf.sort_unstable();
 
-        for (k, acc) in sorted_keys {
-            if acc.is_write() {
-                match k {
-                    ResKey::Tex(ti) => {
-                        let i = ti as usize;
-                        if i < num_tex && (tex_imported[i] || extracted_tex[i]) {
-                            is_cull_root[p_idx] = true;
-                        }
-                    }
-                    ResKey::Buf(bi) => {
-                        let i = bi as usize;
-                        if i < num_buf && buf_imported[i] {
-                            is_cull_root[p_idx] = true;
-                        }
-                    }
-                }
+        for &i in &touched_tex {
+            let acc = tex_access_scratch[i].take().unwrap();
+            if acc.is_write() && (tex_imported[i] || extracted_tex[i]) {
+                is_cull_root[p_idx] = true;
             }
-
             if acc.is_read() {
-                if let Some(&w) = last_writer.get(&k) {
-                    add_edge(w, p_idx); // RAW
+                if let Some(w) = tex_last_writer[i] {
+                    if w != p_idx && w < num_passes && edge_seen_at_pass[w] != p_idx {
+                        edge_seen_at_pass[w] = p_idx;
+                        succs[w].push(p_idx);
+                        preds[p_idx].push(w);
+                    }
                 }
             }
             if acc.is_write() {
-                if let Some(&w) = last_writer.get(&k) {
-                    add_edge(w, p_idx); // WAW
-                }
-                if let Some(readers) = readers_since_write.get(&k) {
-                    for &r in readers {
-                        add_edge(r, p_idx); // WAR
+                if let Some(w) = tex_last_writer[i] {
+                    if w != p_idx && w < num_passes && edge_seen_at_pass[w] != p_idx {
+                        edge_seen_at_pass[w] = p_idx;
+                        succs[w].push(p_idx);
+                        preds[p_idx].push(w);
                     }
                 }
-                last_writer.insert(k, p_idx);
-                readers_since_write.remove(&k);
+                for &r in &tex_readers[i] {
+                    if r != p_idx && r < num_passes && edge_seen_at_pass[r] != p_idx {
+                        edge_seen_at_pass[r] = p_idx;
+                        succs[r].push(p_idx);
+                        preds[p_idx].push(r);
+                    }
+                }
+                tex_last_writer[i] = Some(p_idx);
+                tex_readers[i].clear();
             } else {
-                readers_since_write.entry(k).or_default().push(p_idx);
+                tex_readers[i].push(p_idx);
+            }
+        }
+
+        for &i in &touched_buf {
+            let acc = buf_access_scratch[i].take().unwrap();
+            if acc.is_write() && buf_imported[i] {
+                is_cull_root[p_idx] = true;
+            }
+            if acc.is_read() {
+                if let Some(w) = buf_last_writer[i] {
+                    if w != p_idx && w < num_passes && edge_seen_at_pass[w] != p_idx {
+                        edge_seen_at_pass[w] = p_idx;
+                        succs[w].push(p_idx);
+                        preds[p_idx].push(w);
+                    }
+                }
+            }
+            if acc.is_write() {
+                if let Some(w) = buf_last_writer[i] {
+                    if w != p_idx && w < num_passes && edge_seen_at_pass[w] != p_idx {
+                        edge_seen_at_pass[w] = p_idx;
+                        succs[w].push(p_idx);
+                        preds[p_idx].push(w);
+                    }
+                }
+                for &r in &buf_readers[i] {
+                    if r != p_idx && r < num_passes && edge_seen_at_pass[r] != p_idx {
+                        edge_seen_at_pass[r] = p_idx;
+                        succs[r].push(p_idx);
+                        preds[p_idx].push(r);
+                    }
+                }
+                buf_last_writer[i] = Some(p_idx);
+                buf_readers[i].clear();
+            } else {
+                buf_readers[i].push(p_idx);
             }
         }
 
         for &dep in &pass.explicit_deps {
-            add_edge(dep.0 as usize, p_idx);
+            let from = dep.0 as usize;
+            if from != p_idx && from < num_passes && edge_seen_at_pass[from] != p_idx {
+                edge_seen_at_pass[from] = p_idx;
+                succs[from].push(p_idx);
+                preds[p_idx].push(from);
+            }
         }
     }
 

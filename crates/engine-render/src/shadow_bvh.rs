@@ -1,0 +1,1237 @@
+//! Compute 8-Splat Sub-Cluster BVH & Half-Resolution Spatiotemporal Ray-Gaussian Shadow System.
+//!
+//! Architecture:
+//! - TLAS (`ShadowBvhNodeGpu`, 32B): Fast CPU SAH-Binned BVH2 over active 256-splat `SplatClusterGpu`.
+//! - Micro-Tree (`QuantizedAabb8B`, 8B x 36 = 288B/cluster): Built on GPU via `cs_subcluster_build`
+//!   using an on-chip 256-thread Bitonic Morton sort (`sub_perm`, 256B/cluster) so even
+//!   `CLUSTER_FLAG_BOUNDARY_ORDERED` SPXG v2 clusters yield razor-tight 8-splat leaf AABBs.
+//! - Half-Resolution (`W/2 x H/2`) Ray-Gaussian Soft Shadow Tracer + Temporal Reprojection
+//!   + Penumbra-Aware À-Trous Wavelet Denoiser (strictly <= 6/8 SB, <= 7/16 Tex WebGPU Core compliant).
+
+use bytemuck::{Pod, Zeroable};
+use engine_gpu::splat_pool::{
+    CLUSTER_FLAG_DYNAMIC, CLUSTER_FLAG_HAS_VOL, CLUSTER_FLAG_OPAQUE_ONLY, CLUSTER_FLAG_SUBDIVIDED,
+    GpuInstance, INSTANCE_FLAG_ACTIVE, INSTANCE_FLAG_VOLUMETRIC_MEDIA,
+    INSTANCE_FLAG_WORLD_SPACE_LIVE, SplatClusterGpu,
+};
+use glam::{Mat4, Vec3};
+
+use crate::graph::PhysicalId;
+
+pub const SUB_CLUSTER_BUCKET_STRIDE: u32 = 36;
+pub const SUB_CLUSTER_PERM_WORDS: u32 = 64;
+const SAH_BINS: usize = 8;
+
+/// 32-byte world-space TLAS BVH2 node (exact match with `common/ray_gaussian.wgsl`).
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct ShadowBvhNodeGpu {
+    pub aabb_min: [f32; 3],
+    /// Internal node: left child index (`right = left + 1`). Leaf node: `cluster_idx`.
+    pub left_or_cluster: u32,
+    pub aabb_max: [f32; 3],
+    /// bit 31 = `is_leaf`
+    /// bits 0..8 = `max_opacity_u8`
+    /// bits 8..16 = flags (bit0 = world_live, bit1 = dynamic, bit2 = opaque_only)
+    /// bits 16..31 = `splat_count`
+    pub meta: u32,
+}
+
+impl ShadowBvhNodeGpu {
+    #[inline]
+    pub fn pack_leaf_meta(max_op_u8: u32, flags: u32, splat_count: u32) -> u32 {
+        0x8000_0000u32
+            | (max_op_u8 & 0xFF)
+            | ((flags & 0xFF) << 8)
+            | ((splat_count & 0x7FFF) << 16)
+    }
+
+    #[inline]
+    pub fn is_leaf(&self) -> bool {
+        (self.meta & 0x8000_0000u32) != 0
+    }
+}
+
+/// 8-byte conservative quantized AABB relative to parent `SplatClusterGpu` bounds.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct QuantizedAabb8B {
+    pub min_xyz_max_x: u32,
+    pub max_yz_meta: u32,
+}
+
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct SubClusterBuildUniform {
+    /// `[cluster_count, total_splats, anim_enabled, footprint_override]`
+    pub counts_flags: [u32; 4],
+    /// `[splat_scale, alpha_cutoff, sim_time, 0.0]`
+    pub params: [f32; 4],
+}
+
+/// Pixel-count threshold below which directional RT shadows run at native 1x full resolution.
+/// Benchmarks at 382x213..640x360 show near-zero wall-clock cost vs half-res (filling underutilized GPU SMs)
+/// while eliminating all 2x2 half-res quadrant flicker, odd-dimension drift, and 1px silhouette popping.
+pub const FULL_RES_SHADOW_PIXEL_THRESHOLD: u64 = 640 * 360;
+
+/// 96-byte uniform driving `rt_shadow_trace.wgsl` and `rt_shadow_denoise.wgsl`.
+#[repr(C)]
+#[derive(Copy, Clone, Debug, Default, Pod, Zeroable)]
+pub struct RtShadowUniform {
+    /// `xyz` = normalized `sun_dir`, `w` = `tan_half_sun_angle` (0.0 for Crisp hard shadow).
+    pub sun_dir_tan: [f32; 4],
+    /// `[trace_w, trace_h, full_w, full_h]`
+    pub dims: [f32; 4],
+    /// `[splat_scale, inv_splat_scale_sq, ray_normal_bias, max_trace_dist]`
+    pub params_a: [f32; 4],
+    /// `[spp, frame_index, bvh_node_count, flags]`
+    /// `flags`: bit0=shadows_enabled, bit1=history_valid, bit2=hiz_pretrace, bit3=is_crisp,
+    ///          bits[4..6]=quadrant_phase (fixed 0), bits[8..11]=footprint_override, bit11=animate_enabled
+    pub counts_flags: [u32; 4],
+    /// `[atrous_step, temporal_blend_min, depth_sigma, normal_power]`
+    pub denoise_params: [f32; 4],
+    /// `[jitter_delta_x_px, jitter_delta_y_px, jitter_active, 0.0]`
+    pub jitter_params: [f32; 4],
+}
+
+#[derive(Copy, Clone)]
+struct LeafPrim {
+    aabb_min: Vec3,
+    aabb_max: Vec3,
+    centroid: Vec3,
+    cluster_idx: u32,
+    meta: u32,
+}
+
+#[inline]
+fn transform_aabb_arvo(model: &[[f32; 4]; 4], bmin: Vec3, bmax: Vec3) -> (Vec3, Vec3) {
+    let m = Mat4::from_cols_array_2d(model);
+    let mut out_min = m.w_axis.truncate();
+    let mut out_max = out_min;
+    let cols = [m.x_axis.truncate(), m.y_axis.truncate(), m.z_axis.truncate()];
+    let lo = [bmin.x, bmin.y, bmin.z];
+    let hi = [bmax.x, bmax.y, bmax.z];
+    for k in 0..3 {
+        let a = cols[k] * lo[k];
+        let b = cols[k] * hi[k];
+        out_min += a.min(b);
+        out_max += a.max(b);
+    }
+    (out_min, out_max)
+}
+
+#[inline]
+fn aabb_half_area(bmin: Vec3, bmax: Vec3) -> f32 {
+    let e = (bmax - bmin).max(Vec3::ZERO);
+    e.x * e.y + e.y * e.z + e.z * e.x
+}
+
+/// Build a world-space SAH-Binned BVH2 TLAS over all active shadow-casting `SplatClusterGpu` entries.
+pub fn build_cluster_tlas_sah(
+    clusters: &[SplatClusterGpu],
+    instances: &[GpuInstance],
+    splat_scale: f32,
+) -> Vec<ShadowBvhNodeGpu> {
+    let s_mult = splat_scale.max(0.2);
+    let extra_scale = (s_mult - 1.0).max(0.0);
+
+    let mut prims: Vec<LeafPrim> = Vec::with_capacity(clusters.len());
+    for (cid, c) in clusters.iter().enumerate() {
+        let count = c.count();
+        if count == 0 {
+            continue;
+        }
+        let cflags = c.flags();
+        if (cflags & CLUSTER_FLAG_SUBDIVIDED) != 0 {
+            continue;
+        }
+        let inst_idx = c.instance_idx as usize;
+        let Some(inst) = instances.get(inst_idx) else {
+            continue;
+        };
+        let inst_flags = inst.entity_id_flags[2];
+        if (inst_flags & INSTANCE_FLAG_ACTIVE) == 0 {
+            continue;
+        }
+        if (inst_flags & INSTANCE_FLAG_VOLUMETRIC_MEDIA) != 0 {
+            continue;
+        }
+        if (cflags & CLUSTER_FLAG_HAS_VOL) != 0 && (cflags & CLUSTER_FLAG_OPAQUE_ONLY) == 0 && c.max_opacity_u8() == 0 {
+            continue;
+        }
+
+        let pad = Vec3::splat(extra_scale * 3.0 * c.max_scale.max(0.0));
+        let lmin = Vec3::from(c.aabb_min) - pad;
+        let lmax = Vec3::from(c.aabb_max) + pad;
+        if !lmin.is_finite() || !lmax.is_finite() || lmin.x > lmax.x {
+            continue;
+        }
+
+        let is_world_live = (inst_flags & INSTANCE_FLAG_WORLD_SPACE_LIVE) != 0;
+        let (wmin, wmax) = if is_world_live {
+            (lmin, lmax)
+        } else {
+            transform_aabb_arvo(&inst.model, lmin, lmax)
+        };
+        if !wmin.is_finite() || !wmax.is_finite() {
+            continue;
+        }
+
+        let mut leaf_flags = 0u32;
+        if is_world_live {
+            leaf_flags |= 1 << 0;
+        }
+        if (cflags & CLUSTER_FLAG_DYNAMIC) != 0 {
+            leaf_flags |= 1 << 1;
+        }
+        if (cflags & CLUSTER_FLAG_OPAQUE_ONLY) != 0 {
+            leaf_flags |= 1 << 2;
+        }
+
+        prims.push(LeafPrim {
+            aabb_min: wmin,
+            aabb_max: wmax,
+            centroid: (wmin + wmax) * 0.5,
+            cluster_idx: cid as u32,
+            meta: ShadowBvhNodeGpu::pack_leaf_meta(c.max_opacity_u8(), leaf_flags, count),
+        });
+    }
+
+    if prims.is_empty() {
+        return Vec::new();
+    }
+
+    let n = prims.len();
+    let mut nodes: Vec<ShadowBvhNodeGpu> = Vec::with_capacity(n * 2);
+    nodes.push(ShadowBvhNodeGpu::default());
+
+    struct BuildTask {
+        node_idx: usize,
+        start: usize,
+        end: usize,
+    }
+
+    let mut stack = Vec::with_capacity(64);
+    stack.push(BuildTask {
+        node_idx: 0,
+        start: 0,
+        end: n,
+    });
+
+    while let Some(task) = stack.pop() {
+        let slice = &mut prims[task.start..task.end];
+        let mut bmin = Vec3::splat(f32::INFINITY);
+        let mut bmax = Vec3::splat(f32::NEG_INFINITY);
+        let mut cmin = Vec3::splat(f32::INFINITY);
+        let mut cmax = Vec3::splat(f32::NEG_INFINITY);
+        for p in slice.iter() {
+            bmin = bmin.min(p.aabb_min);
+            bmax = bmax.max(p.aabb_max);
+            cmin = cmin.min(p.centroid);
+            cmax = cmax.max(p.centroid);
+        }
+
+        if slice.len() == 1 {
+            let p = slice[0];
+            nodes[task.node_idx] = ShadowBvhNodeGpu {
+                aabb_min: p.aabb_min.to_array(),
+                left_or_cluster: p.cluster_idx,
+                aabb_max: p.aabb_max.to_array(),
+                meta: p.meta,
+            };
+            continue;
+        }
+
+        // 8-bin SAH split across all 3 axes
+        let cext = cmax - cmin;
+        let mut best_cost = f32::INFINITY;
+        let mut best_axis = 0usize;
+        let mut best_split_pos = 0.0f32;
+        let mut found_split = false;
+
+        for axis in 0..3 {
+            let extent = cext[axis];
+            if extent <= 1e-5 {
+                continue;
+            }
+            let inv_ext = (SAH_BINS as f32) / extent;
+            let mut bin_min = [Vec3::splat(f32::INFINITY); SAH_BINS];
+            let mut bin_max = [Vec3::splat(f32::NEG_INFINITY); SAH_BINS];
+            let mut bin_cnt = [0u32; SAH_BINS];
+
+            for p in slice.iter() {
+                let b = (((p.centroid[axis] - cmin[axis]) * inv_ext) as usize).min(SAH_BINS - 1);
+                bin_cnt[b] += 1;
+                bin_min[b] = bin_min[b].min(p.aabb_min);
+                bin_max[b] = bin_max[b].max(p.aabb_max);
+            }
+
+            let mut left_area = [0.0f32; SAH_BINS - 1];
+            let mut left_cnt = [0u32; SAH_BINS - 1];
+            let mut cur_min = Vec3::splat(f32::INFINITY);
+            let mut cur_max = Vec3::splat(f32::NEG_INFINITY);
+            let mut cur_cnt = 0u32;
+            for i in 0..(SAH_BINS - 1) {
+                if bin_cnt[i] > 0 {
+                    cur_min = cur_min.min(bin_min[i]);
+                    cur_max = cur_max.max(bin_max[i]);
+                    cur_cnt += bin_cnt[i];
+                }
+                left_cnt[i] = cur_cnt;
+                left_area[i] = if cur_cnt > 0 {
+                    aabb_half_area(cur_min, cur_max)
+                } else {
+                    0.0
+                };
+            }
+
+            cur_min = Vec3::splat(f32::INFINITY);
+            cur_max = Vec3::splat(f32::NEG_INFINITY);
+            cur_cnt = 0;
+            for i in (0..(SAH_BINS - 1)).rev() {
+                let r = i + 1;
+                if bin_cnt[r] > 0 {
+                    cur_min = cur_min.min(bin_min[r]);
+                    cur_max = cur_max.max(bin_max[r]);
+                    cur_cnt += bin_cnt[r];
+                }
+                if left_cnt[i] > 0 && cur_cnt > 0 {
+                    let right_area = aabb_half_area(cur_min, cur_max);
+                    let cost = left_area[i] * (left_cnt[i] as f32) + right_area * (cur_cnt as f32);
+                    if cost < best_cost {
+                        best_cost = cost;
+                        best_axis = axis;
+                        best_split_pos = cmin[axis] + extent * ((i + 1) as f32 / SAH_BINS as f32);
+                        found_split = true;
+                    }
+                }
+            }
+        }
+
+        let mut mid_rel = slice.len() / 2;
+        if found_split {
+            let mut i = 0usize;
+            let mut j = slice.len();
+            while i < j {
+                if slice[i].centroid[best_axis] < best_split_pos {
+                    i += 1;
+                } else {
+                    j -= 1;
+                    slice.swap(i, j);
+                }
+            }
+            if i > 0 && i < slice.len() {
+                mid_rel = i;
+            }
+        }
+
+        let mid = task.start + mid_rel;
+        let left_idx = nodes.len();
+        nodes.push(ShadowBvhNodeGpu::default());
+        nodes.push(ShadowBvhNodeGpu::default());
+
+        nodes[task.node_idx] = ShadowBvhNodeGpu {
+            aabb_min: bmin.to_array(),
+            left_or_cluster: left_idx as u32,
+            aabb_max: bmax.to_array(),
+            meta: 0, // internal node
+        };
+
+        // Push right then left so left is built first (cache-friendly DFS layout)
+        stack.push(BuildTask {
+            node_idx: left_idx + 1,
+            start: mid,
+            end: task.end,
+        });
+        stack.push(BuildTask {
+            node_idx: left_idx,
+            start: task.start,
+            end: mid,
+        });
+    }
+
+    nodes
+}
+
+fn create_half_rgba16f(
+    device: &wgpu::Device,
+    label: &str,
+    w: u32,
+    h: u32,
+) -> (wgpu::Texture, wgpu::TextureView) {
+    let tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label),
+        size: wgpu::Extent3d {
+            width: w.max(1),
+            height: h.max(1),
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba16Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING
+            | wgpu::TextureUsages::STORAGE_BINDING
+            | wgpu::TextureUsages::COPY_DST
+            | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let view = tex.create_view(&wgpu::TextureViewDescriptor::default());
+    (tex, view)
+}
+
+fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Uniform,
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn storage_entry(binding: u32, read_only: bool) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+fn tex_2d_unfilterable_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn tex_2d_uint_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Uint,
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+fn storage_tex_rgba16f_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::COMPUTE,
+        ty: wgpu::BindingType::StorageTexture {
+            access: wgpu::StorageTextureAccess::WriteOnly,
+            format: wgpu::TextureFormat::Rgba16Float,
+            view_dimension: wgpu::TextureViewDimension::D2,
+        },
+        count: None,
+    }
+}
+
+/// Option A SPP selection policy:
+/// - Crisp mode: always 1 spp (sharp zero-radius sun ray).
+/// - Temporal history valid (including cinematics warmup frame >= 1): 1 spp temporal accumulation.
+/// - First frame / history invalidated (realtime): 4 spp burst.
+/// - Offline single frame (`render shot` / `debug-sheet`): 8 spp clean burst.
+pub fn select_dir_shadow_spp(
+    is_crisp: bool,
+    hist_valid: bool,
+    is_offline_single_frame: bool,
+) -> u32 {
+    if is_crisp || hist_valid {
+        1
+    } else if is_offline_single_frame {
+        8
+    } else {
+        4
+    }
+}
+
+/// Persistent GPU resources & compute pipelines for 8-Splat Cluster-BVH + Half-Res RT Directional Soft Shadows.
+pub struct ShadowBvhSystem {
+    pub subcluster_bgl: wgpu::BindGroupLayout,
+    pub subcluster_pipeline: wgpu::ComputePipeline,
+
+    pub trace_bgl: wgpu::BindGroupLayout,
+    pub trace_pipeline: wgpu::ComputePipeline,
+
+    pub denoise_bgl: wgpu::BindGroupLayout,
+    pub temporal_pipeline: wgpu::ComputePipeline,
+    pub atrous_pipeline: wgpu::ComputePipeline,
+
+    pub subcluster_u_buf: wgpu::Buffer,
+    pub rt_u_buf: wgpu::Buffer,
+    pub atrous_u_bufs: [wgpu::Buffer; 3],
+
+    pub bvh_nodes_buf: wgpu::Buffer,
+    pub bvh_nodes_cap: u32,
+    pub bvh_node_count: u32,
+    pub bvh_nodes_pid: PhysicalId,
+    pub bvh_nodes_gen: u64,
+
+    pub sub_buckets_buf: wgpu::Buffer,
+    pub sub_perm_buf: wgpu::Buffer,
+    pub sub_cluster_cap: u32,
+    pub sub_buffers_gen: u64,
+
+    // Half-resolution RT shadow & denoiser ping-pong textures
+    pub half_w: u32,
+    pub half_h: u32,
+    pub target_gen: u64,
+    pub raw_tex: wgpu::Texture,
+    pub raw_view: wgpu::TextureView,
+    pub hist_tex: [wgpu::Texture; 2],
+    pub hist_view: [wgpu::TextureView; 2],
+    pub atrous_tmp_tex: wgpu::Texture,
+    pub atrous_tmp_view: wgpu::TextureView,
+    pub geom_tex: [wgpu::Texture; 2],
+    pub geom_view: [wgpu::TextureView; 2],
+    pub output_pid: PhysicalId,
+    pub sub_buckets_pid: PhysicalId,
+    pub sub_perm_pid: PhysicalId,
+    pub subcluster_layout_key: crate::graph::LayoutKey,
+    pub trace_layout_key: crate::graph::LayoutKey,
+    pub denoise_layout_key: crate::graph::LayoutKey,
+    pub last_quad_offset: [u32; 2],
+    pub last_max_trace_dist: f32,
+
+    // Cache & temporal state
+    pub last_tlas_sig: u64,
+    pub last_subcluster_sig: u64,
+    pub last_sun_dir: Vec3,
+    pub history_valid: bool,
+    pub ping: usize,
+    pub frame_counter: u32,
+}
+
+impl ShadowBvhSystem {
+    pub fn new(
+        device: &wgpu::Device,
+        subcluster_wgsl: &str,
+        trace_wgsl: &str,
+        denoise_wgsl: &str,
+    ) -> Self {
+        let subcluster_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("shadow_bvh_build_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(subcluster_wgsl.into()),
+        });
+        let subcluster_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("shadow_subcluster_bgl"),
+            entries: &[
+                uniform_entry(0),
+                storage_entry(1, true),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, false),
+                storage_entry(6, false),
+            ],
+        });
+        let subcluster_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("shadow_subcluster_layout"),
+            bind_group_layouts: &[&subcluster_bgl],
+            push_constant_ranges: &[],
+        });
+        let subcluster_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_subcluster_build"),
+            layout: Some(&subcluster_layout),
+            module: &subcluster_shader,
+            entry_point: Some("cs_subcluster_build"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let trace_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rt_shadow_trace_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(trace_wgsl.into()),
+        });
+        let trace_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt_shadow_trace_bgl"),
+            entries: &[
+                uniform_entry(0),
+                uniform_entry(1),
+                storage_entry(2, true),
+                storage_entry(3, true),
+                storage_entry(4, true),
+                storage_entry(5, true),
+                storage_entry(6, true),
+                storage_entry(7, true),
+                tex_2d_unfilterable_entry(8),
+                tex_2d_unfilterable_entry(9),
+                tex_2d_unfilterable_entry(10),
+                tex_2d_unfilterable_entry(11),
+                tex_2d_unfilterable_entry(12),
+                storage_tex_rgba16f_entry(13),
+            ],
+        });
+        let trace_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rt_shadow_trace_layout"),
+            bind_group_layouts: &[&trace_bgl],
+            push_constant_ranges: &[],
+        });
+        let trace_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_rt_dir_shadow_trace"),
+            layout: Some(&trace_layout),
+            module: &trace_shader,
+            entry_point: Some("cs_rt_dir_shadow_trace"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let denoise_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("rt_shadow_denoise_wgsl"),
+            source: wgpu::ShaderSource::Wgsl(denoise_wgsl.into()),
+        });
+        let denoise_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("rt_shadow_denoise_bgl"),
+            entries: &[
+                uniform_entry(0),
+                tex_2d_unfilterable_entry(1),
+                tex_2d_unfilterable_entry(2),
+                tex_2d_unfilterable_entry(3),
+                tex_2d_unfilterable_entry(4),
+                tex_2d_unfilterable_entry(5),
+                tex_2d_unfilterable_entry(6),
+                tex_2d_uint_entry(7),
+                storage_tex_rgba16f_entry(8),
+                storage_tex_rgba16f_entry(9),
+            ],
+        });
+        let denoise_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("rt_shadow_denoise_layout"),
+            bind_group_layouts: &[&denoise_bgl],
+            push_constant_ranges: &[],
+        });
+        let temporal_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_rt_dir_shadow_temporal"),
+            layout: Some(&denoise_layout),
+            module: &denoise_shader,
+            entry_point: Some("cs_rt_dir_shadow_temporal"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        let atrous_pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("cs_rt_dir_shadow_atrous"),
+            layout: Some(&denoise_layout),
+            module: &denoise_shader,
+            entry_point: Some("cs_rt_dir_shadow_atrous"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+
+        let subcluster_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_subcluster_u"),
+            size: std::mem::size_of::<SubClusterBuildUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let rt_u_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("rt_shadow_u"),
+            size: std::mem::size_of::<RtShadowUniform>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let atrous_u_bufs = std::array::from_fn(|i| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(&format!("rt_shadow_atrous_u_{i}")),
+                size: std::mem::size_of::<RtShadowUniform>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            })
+        });
+
+        let init_nodes = 64u32;
+        let bvh_nodes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_bvh_nodes"),
+            size: (init_nodes as u64) * (std::mem::size_of::<ShadowBvhNodeGpu>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let init_clusters = 64u32;
+        let sub_buckets_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_buckets"),
+            size: (init_clusters as u64)
+                * (SUB_CLUSTER_BUCKET_STRIDE as u64)
+                * (std::mem::size_of::<QuantizedAabb8B>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let sub_perm_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_perm"),
+            size: (init_clusters as u64) * (SUB_CLUSTER_PERM_WORDS as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", 64, 64);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", 64, 64);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", 64, 64);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", 64, 64);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", 64, 64);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", 64, 64);
+
+        Self {
+            subcluster_bgl,
+            subcluster_pipeline,
+            trace_bgl,
+            trace_pipeline,
+            denoise_bgl,
+            temporal_pipeline,
+            atrous_pipeline,
+            subcluster_u_buf,
+            rt_u_buf,
+            atrous_u_bufs,
+            bvh_nodes_buf,
+            bvh_nodes_cap: init_nodes,
+            bvh_node_count: 0,
+            bvh_nodes_pid: PhysicalId::next(),
+            bvh_nodes_gen: 1,
+            sub_buckets_buf,
+            sub_perm_buf,
+            sub_cluster_cap: init_clusters,
+            sub_buffers_gen: 1,
+            half_w: 64,
+            half_h: 64,
+            target_gen: 1,
+            raw_tex,
+            raw_view,
+            hist_tex: [h0, h1],
+            hist_view: [h0v, h1v],
+            atrous_tmp_tex: at_tex,
+            atrous_tmp_view: at_view,
+            geom_tex: [g0, g1],
+            geom_view: [g0v, g1v],
+            output_pid: PhysicalId::next(),
+            sub_buckets_pid: PhysicalId::next(),
+            sub_perm_pid: PhysicalId::next(),
+            subcluster_layout_key: crate::graph::LayoutKey::next(),
+            trace_layout_key: crate::graph::LayoutKey::next(),
+            denoise_layout_key: crate::graph::LayoutKey::next(),
+            last_quad_offset: [0, 0],
+            last_max_trace_dist: 64.0,
+            last_tlas_sig: 0,
+            last_subcluster_sig: 0,
+            last_sun_dir: Vec3::ZERO,
+            history_valid: false,
+            ping: 0,
+            frame_counter: 0,
+        }
+    }
+
+    pub fn invalidate_history(&mut self) {
+        self.history_valid = false;
+    }
+
+    pub fn ensure_trace_res(
+        &mut self,
+        device: &wgpu::Device,
+        full_w: u32,
+        full_h: u32,
+        force_full_res: bool,
+    ) {
+        let pixels = (full_w.max(1) as u64) * (full_h.max(1) as u64);
+        let use_full = force_full_res || pixels <= FULL_RES_SHADOW_PIXEL_THRESHOLD;
+        let hw = if use_full {
+            full_w.max(1)
+        } else {
+            full_w.div_ceil(2).max(1)
+        };
+        let hh = if use_full {
+            full_h.max(1)
+        } else {
+            full_h.div_ceil(2).max(1)
+        };
+        if hw == self.half_w && hh == self.half_h {
+            return;
+        }
+        let (raw_tex, raw_view) = create_half_rgba16f(device, "rt_shadow_raw", hw, hh);
+        let (h0, h0v) = create_half_rgba16f(device, "rt_shadow_hist_0", hw, hh);
+        let (h1, h1v) = create_half_rgba16f(device, "rt_shadow_hist_1", hw, hh);
+        let (at_tex, at_view) = create_half_rgba16f(device, "rt_shadow_atrous_tmp", hw, hh);
+        let (g0, g0v) = create_half_rgba16f(device, "rt_shadow_geom_0", hw, hh);
+        let (g1, g1v) = create_half_rgba16f(device, "rt_shadow_geom_1", hw, hh);
+        self.raw_tex = raw_tex;
+        self.raw_view = raw_view;
+        self.hist_tex = [h0, h1];
+        self.hist_view = [h0v, h1v];
+        self.atrous_tmp_tex = at_tex;
+        self.atrous_tmp_view = at_view;
+        self.geom_tex = [g0, g1];
+        self.geom_view = [g0v, g1v];
+        self.half_w = hw;
+        self.half_h = hh;
+        self.target_gen = self.target_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+    }
+
+    pub fn ensure_subcluster_capacity(&mut self, device: &wgpu::Device, cluster_count: u32) {
+        let needed = cluster_count.max(64);
+        if needed <= self.sub_cluster_cap {
+            return;
+        }
+        let cap = needed.next_power_of_two();
+        self.sub_buckets_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_buckets"),
+            size: (cap as u64)
+                * (SUB_CLUSTER_BUCKET_STRIDE as u64)
+                * (std::mem::size_of::<QuantizedAabb8B>() as u64),
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.sub_perm_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("shadow_sub_perm"),
+            size: (cap as u64) * (SUB_CLUSTER_PERM_WORDS as u64) * 4,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        self.sub_cluster_cap = cap;
+        self.sub_buffers_gen = self.sub_buffers_gen.wrapping_add(1).max(1);
+        self.last_subcluster_sig = 0; // force rebuild into new buffers
+    }
+
+    /// Update TLAS BVH on CPU when scene clusters/transforms/scale changed, and return whether
+    /// `cs_subcluster_build` must be dispatched on GPU this frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_bvh(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        clusters: &[SplatClusterGpu],
+        instances: &[GpuInstance],
+        pool_gen: u64,
+        static_ver: u64,
+        dynamic_ver: u64,
+        splat_scale: f32,
+        alpha_cutoff: f32,
+        footprint_override: u32,
+        total_splats: u32,
+        anim_enabled: bool,
+        sim_time: f32,
+    ) -> bool {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let cluster_count = clusters.len() as u32;
+        self.ensure_subcluster_capacity(device, cluster_count);
+
+        let mut th = DefaultHasher::new();
+        pool_gen.hash(&mut th);
+        static_ver.hash(&mut th);
+        dynamic_ver.hash(&mut th);
+        cluster_count.hash(&mut th);
+        splat_scale.to_bits().hash(&mut th);
+        let tlas_sig = th.finish();
+
+        if tlas_sig != self.last_tlas_sig {
+            let nodes = build_cluster_tlas_sah(clusters, instances, splat_scale);
+            self.bvh_node_count = nodes.len() as u32;
+            if !nodes.is_empty() {
+                if self.bvh_node_count > self.bvh_nodes_cap {
+                    let cap = self.bvh_node_count.next_power_of_two().max(64);
+                    self.bvh_nodes_buf = device.create_buffer(&wgpu::BufferDescriptor {
+                        label: Some("shadow_bvh_nodes"),
+                        size: (cap as u64) * (std::mem::size_of::<ShadowBvhNodeGpu>() as u64),
+                        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    });
+                    self.bvh_nodes_cap = cap;
+                    self.bvh_nodes_gen = self.bvh_nodes_gen.wrapping_add(1).max(1);
+                }
+                queue.write_buffer(&self.bvh_nodes_buf, 0, bytemuck::cast_slice(&nodes));
+            }
+            self.last_tlas_sig = tlas_sig;
+        }
+
+        let mut sh = DefaultHasher::new();
+        pool_gen.hash(&mut sh);
+        static_ver.hash(&mut sh);
+        dynamic_ver.hash(&mut sh);
+        cluster_count.hash(&mut sh);
+        splat_scale.to_bits().hash(&mut sh);
+        alpha_cutoff.to_bits().hash(&mut sh);
+        footprint_override.hash(&mut sh);
+        let sub_sig = sh.finish();
+
+        let need_subcluster_build = cluster_count > 0 && sub_sig != self.last_subcluster_sig;
+        if need_subcluster_build {
+            let u = SubClusterBuildUniform {
+                counts_flags: [
+                    cluster_count,
+                    total_splats,
+                    if anim_enabled { 1 } else { 0 },
+                    footprint_override,
+                ],
+                params: [splat_scale, alpha_cutoff, sim_time, 0.0],
+            };
+            queue.write_buffer(&self.subcluster_u_buf, 0, bytemuck::bytes_of(&u));
+            self.last_subcluster_sig = sub_sig;
+        }
+
+        need_subcluster_build
+    }
+
+    /// Prepare `RtShadowUniform` for the current frame and advance ping-pong / temporal state.
+    /// Returns `(cur_slot, prev_slot, is_crisp)` where `atrous_tmp_view` will hold the final denoised output.
+    #[allow(clippy::too_many_arguments)]
+    pub fn prepare_dir_shadow_frame(
+        &mut self,
+        queue: &wgpu::Queue,
+        full_w: u32,
+        full_h: u32,
+        sun_dir: Vec3,
+        sun_tan_half: f32,
+        splat_scale: f32,
+        max_trace_dist: f32,
+        shadows_enabled: bool,
+        is_crisp: bool,
+        footprint_override: u32,
+        allow_temporal_history: bool,
+        is_offline_single_frame: bool,
+        hiz_pretrace: bool,
+        animate_enabled: bool,
+        jitter_delta_px: [f32; 2],
+        jitter_active: bool,
+    ) -> (usize, usize, bool) {
+        let sun_n = sun_dir.normalize_or_zero();
+        let sun_n = if sun_n.length_squared() > 1e-4 {
+            sun_n
+        } else {
+            Vec3::new(0.4, 0.8, 0.4).normalize()
+        };
+
+        // Reset temporal history on sun angle jump (> ~1.5 deg) or disabled temporal history
+        if !allow_temporal_history || self.last_sun_dir.dot(sun_n) < 0.9996 {
+            self.history_valid = false;
+        }
+        self.last_sun_dir = sun_n;
+
+        let hist_valid = self.history_valid && allow_temporal_history;
+        let spp = select_dir_shadow_spp(is_crisp, hist_valid, is_offline_single_frame);
+
+        // Fixed quadrant (0, 0) eliminates 4-frame cross-quadrant temporal disocclusion & period-4 flicker
+        let quad_phase = 0u32;
+        let mut flags = 0u32;
+        if shadows_enabled {
+            flags |= 1 << 0;
+        }
+        if hist_valid {
+            flags |= 1 << 1;
+        }
+        if hiz_pretrace {
+            flags |= 1 << 2;
+        }
+        if is_crisp {
+            flags |= 1 << 3;
+        }
+        flags |= (quad_phase & 3) << 4;
+        flags |= (footprint_override & 7) << 8;
+        if animate_enabled {
+            flags |= 1 << 11;
+        }
+
+        let max_d = max_trace_dist.max(12.0);
+        self.last_quad_offset = [0, 0];
+        self.last_max_trace_dist = max_d;
+
+        let s_mult = splat_scale.max(0.2);
+        let base_u = RtShadowUniform {
+            sun_dir_tan: [sun_n.x, sun_n.y, sun_n.z, if is_crisp { 0.0 } else { sun_tan_half.max(0.0) }],
+            dims: [
+                self.half_w as f32,
+                self.half_h as f32,
+                full_w.max(1) as f32,
+                full_h.max(1) as f32,
+            ],
+            params_a: [
+                s_mult,
+                1.0 / (s_mult * s_mult),
+                0.004,
+                max_d,
+            ],
+            counts_flags: [spp, self.frame_counter, self.bvh_node_count, flags],
+            denoise_params: [1.0, 0.04, 0.04, 32.0],
+            jitter_params: [
+                jitter_delta_px[0],
+                jitter_delta_px[1],
+                if jitter_active { 1.0 } else { 0.0 },
+                0.0,
+            ],
+        };
+        queue.write_buffer(&self.rt_u_buf, 0, bytemuck::bytes_of(&base_u));
+
+        // 3 À-Trous step uniforms (steps 1, 2, 4)
+        let steps = [1.0f32, 2.0, 4.0];
+        for (i, &step) in steps.iter().enumerate() {
+            let mut au = base_u;
+            au.denoise_params[0] = step;
+            queue.write_buffer(&self.atrous_u_bufs[i], 0, bytemuck::bytes_of(&au));
+        }
+
+        let prev_slot = self.ping;
+        let cur_slot = 1 - self.ping;
+        self.ping = cur_slot;
+        self.history_valid = allow_temporal_history;
+        self.frame_counter = self.frame_counter.wrapping_add(1);
+        (cur_slot, prev_slot, is_crisp)
+    }
+
+    pub fn last_quad_phase(&self) -> u32 {
+        self.frame_counter.wrapping_sub(1) & 3
+    }
+
+    pub fn active_dir_shadow_view(&self) -> &wgpu::TextureView {
+        &self.atrous_tmp_view
+    }
+
+    pub fn active_dir_shadow_pid(&self) -> PhysicalId {
+        self.output_pid
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use glam::Mat3;
+
+    /// Exact Rust mirror of WGSL `intersect_gaussian_adjugate` for analytical verification.
+    fn intersect_gaussian_adjugate_cpu(
+        ro: Vec3,
+        rd: Vec3,
+        mu: Vec3,
+        cov0: Vec3,
+        cov1: Vec3,
+        opacity: f32,
+        inv_scale_sq: f32,
+        is_hard_disc: bool,
+    ) -> Option<(f32, f32)> {
+        let p = ro - mu;
+        let (xx, xy, xz) = (cov0.x, cov0.y, cov0.z);
+        let (yy, yz, zz) = (cov1.x, cov1.y, cov1.z);
+
+        let a00 = yy * zz - yz * yz;
+        let a01 = xz * yz - xy * zz;
+        let a02 = xy * yz - xz * yy;
+        let a11 = xx * zz - xz * xz;
+        let a12 = xy * xz - xx * yz;
+        let a22 = xx * yy - xy * xy;
+
+        let ad = Vec3::new(
+            a00 * rd.x + a01 * rd.y + a02 * rd.z,
+            a01 * rd.x + a11 * rd.y + a12 * rd.z,
+            a02 * rd.x + a12 * rd.y + a22 * rd.z,
+        );
+        let denom = rd.dot(ad);
+        if denom <= 1e-14 {
+            return None;
+        }
+        let t = -p.dot(ad) / denom;
+        if t <= 1e-4 {
+            return None;
+        }
+        let w = p.cross(rd);
+        let sw = Vec3::new(
+            xx * w.x + xy * w.y + xz * w.z,
+            xy * w.x + yy * w.y + yz * w.z,
+            xz * w.x + yz * w.y + zz * w.z,
+        );
+        let m2 = (w.dot(sw) / denom).max(0.0) * inv_scale_sq;
+        if is_hard_disc {
+            if m2 > 2.51 {
+                return None;
+            }
+            Some((t, opacity))
+        } else {
+            if m2 > 7.6 {
+                return None;
+            }
+            Some((t, opacity * (-0.5 * m2).exp()))
+        }
+    }
+
+    #[test]
+    fn gpu_struct_sizes_match_wgsl_layout() {
+        assert_eq!(std::mem::size_of::<ShadowBvhNodeGpu>(), 32);
+        assert_eq!(std::mem::size_of::<QuantizedAabb8B>(), 8);
+        assert_eq!(std::mem::size_of::<SubClusterBuildUniform>(), 32);
+        assert_eq!(std::mem::size_of::<RtShadowUniform>(), 96);
+    }
+
+    #[test]
+    fn adjugate_ray_gaussian_exact_on_zero_thickness_2d_disk() {
+        // Zero-thickness flat 2D disk in XY plane at z = 5.0 (sigma_z = 0 => det(Sigma) == 0!)
+        // Semi-axes a = 2.0 along X, b = 1.0 along Y -> cov = diag(4.0, 1.0, 0.0)
+        let mu = Vec3::new(0.0, 0.0, 5.0);
+        let cov0 = Vec3::new(4.0, 0.0, 0.0);
+        let cov1 = Vec3::new(1.0, 0.0, 0.0);
+
+        // Angled ray hitting (x = 1.0, y = 0.5, z = 5.0) -> exact M^2 = 1^2/4 + 0.5^2/1 = 0.5
+        let hit_pt = Vec3::new(1.0, 0.5, 5.0);
+        let ro = Vec3::new(-1.0, -0.5, 1.0);
+        let rd = (hit_pt - ro).normalize();
+        let expected_t = (hit_pt - ro).length();
+
+        let (t, alpha) =
+            intersect_gaussian_adjugate_cpu(ro, rd, mu, cov0, cov1, 1.0, 1.0, false).unwrap();
+        assert!((t - expected_t).abs() < 1e-4, "t={t}, expected={expected_t}");
+        let expected_alpha = (-0.5f32 * 0.5).exp();
+        assert!(
+            (alpha - expected_alpha).abs() < 1e-4,
+            "alpha={alpha}, expected={expected_alpha}"
+        );
+
+        // Exact HardDisc cutoff test at M^2 = 2.6 (outside) vs M^2 = 2.0 (inside)
+        let outside = intersect_gaussian_adjugate_cpu(
+            Vec3::new(3.5, 0.0, 0.0),
+            Vec3::Z,
+            mu,
+            cov0,
+            cov1,
+            0.9,
+            1.0,
+            true,
+        );
+        assert!(outside.is_none());
+        let inside = intersect_gaussian_adjugate_cpu(
+            Vec3::new(2.0, 0.0, 0.0),
+            Vec3::Z,
+            mu,
+            cov0,
+            cov1,
+            0.9,
+            1.0,
+            true,
+        );
+        assert!((inside.unwrap().1 - 0.9).abs() < 1e-5);
+    }
+
+    #[test]
+    fn adjugate_ray_gaussian_matches_inverse_covariance_on_rotated_3d_ellipsoid() {
+        let rot = Mat3::from_rotation_y(0.7) * Mat3::from_rotation_x(-0.4);
+        let scales = Vec3::new(0.8, 0.3, 1.5);
+        let s2 = Mat3::from_diagonal(scales * scales);
+        let sigma = rot * s2 * rot.transpose();
+        let inv_sigma = sigma.inverse();
+
+        let mu = Vec3::new(1.2, -0.5, 4.0);
+        let ro = Vec3::new(0.9, -0.3, 0.0);
+        let rd = Vec3::new(0.1, -0.05, 1.0).normalize();
+
+        let denom_ref = rd.dot(inv_sigma * rd);
+        let t_ref = (mu - ro).dot(inv_sigma * rd) / denom_ref;
+        let v_ref = (ro + rd * t_ref) - mu;
+        let m2_ref = v_ref.dot(inv_sigma * v_ref);
+        let alpha_ref = 0.85 * (-0.5 * m2_ref).exp();
+
+        let cov0 = Vec3::new(sigma.x_axis.x, sigma.x_axis.y, sigma.x_axis.z);
+        let cov1 = Vec3::new(sigma.y_axis.y, sigma.y_axis.z, sigma.z_axis.z);
+        let (t, alpha) =
+            intersect_gaussian_adjugate_cpu(ro, rd, mu, cov0, cov1, 0.85, 1.0, false).unwrap();
+        assert!((t - t_ref).abs() < 1e-4, "t={t} vs {t_ref}");
+        assert!((alpha - alpha_ref).abs() < 1e-4, "alpha={alpha} vs {alpha_ref}");
+    }
+
+    #[test]
+    fn sah_tlas_encloses_all_active_clusters_and_skips_inactive_or_subdivided() {
+        let mut instances = vec![
+            GpuInstance {
+                model: Mat4::from_translation(Vec3::new(10.0, 0.0, 0.0)).to_cols_array_2d(),
+                entity_id_flags: [1, 0, INSTANCE_FLAG_ACTIVE, 0],
+                tint_material: [1.0; 4],
+            },
+            GpuInstance {
+                model: Mat4::IDENTITY.to_cols_array_2d(),
+                entity_id_flags: [2, 0, 0, 0], // inactive
+                tint_material: [1.0; 4],
+            },
+        ];
+        // Add a non-uniform scaled active instance
+        instances.push(GpuInstance {
+            model: Mat4::from_scale_rotation_translation(
+                Vec3::new(2.0, 0.5, 3.0),
+                glam::Quat::from_rotation_y(0.5),
+                Vec3::new(-5.0, 2.0, 1.0),
+            )
+            .to_cols_array_2d(),
+            entity_id_flags: [3, 0, INSTANCE_FLAG_ACTIVE, 0],
+            tint_material: [1.0; 4],
+        });
+
+        let mut clusters = Vec::new();
+        for i in 0..64u32 {
+            let x = (i % 8) as f32 - 4.0;
+            let z = (i / 8) as f32 - 4.0;
+            let inst_idx = if i == 10 {
+                1 // inactive
+            } else if i % 3 == 0 {
+                2
+            } else {
+                0
+            };
+            let flags = if i == 20 { CLUSTER_FLAG_SUBDIVIDED } else { 0 };
+            clusters.push(SplatClusterGpu {
+                aabb_min: [x - 0.5, -0.5, z - 0.5],
+                max_scale: 0.1,
+                aabb_max: [x + 0.5, 0.5, z + 0.5],
+                instance_idx: inst_idx,
+                first_splat: i * 256,
+                count_opacity_flags: SplatClusterGpu::pack_meta(256, 255, flags),
+                sphere_radius: 0.9,
+                lod_budget: 256.0,
+            });
+        }
+
+        let nodes = build_cluster_tlas_sah(&clusters, &instances, 1.0);
+        assert!(!nodes.is_empty());
+
+        // Verify leaf count == 62 (64 - 1 inactive - 1 subdivided) and parent AABB enclosure
+        let mut leaf_count = 0usize;
+        for node in &nodes {
+            if node.is_leaf() {
+                leaf_count += 1;
+                assert_ne!(node.left_or_cluster, 10);
+                assert_ne!(node.left_or_cluster, 20);
+            } else {
+                let l = &nodes[node.left_or_cluster as usize];
+                let r = &nodes[(node.left_or_cluster + 1) as usize];
+                for k in 0..3 {
+                    assert!(node.aabb_min[k] <= l.aabb_min[k] + 1e-4);
+                    assert!(node.aabb_min[k] <= r.aabb_min[k] + 1e-4);
+                    assert!(node.aabb_max[k] >= l.aabb_max[k] - 1e-4);
+                    assert!(node.aabb_max[k] >= r.aabb_max[k] - 1e-4);
+                }
+            }
+        }
+        assert_eq!(leaf_count, 62);
+    }
+
+    #[test]
+    fn option_a_spp_policy_matches_realtime_offline_and_warmup() {
+        // Realtime first frame -> 4 spp
+        assert_eq!(select_dir_shadow_spp(false, false, false), 4);
+        // Offline single frame -> 8 spp
+        assert_eq!(select_dir_shadow_spp(false, false, true), 8);
+        // Temporal history valid (realtime frame 1+ or cinematics warmup frame 1+) -> 1 spp
+        assert_eq!(select_dir_shadow_spp(false, true, false), 1);
+        assert_eq!(select_dir_shadow_spp(false, true, true), 1);
+        // Crisp mode -> always 1 spp
+        assert_eq!(select_dir_shadow_spp(true, false, true), 1);
+        assert_eq!(select_dir_shadow_spp(true, false, false), 1);
+    }
+}

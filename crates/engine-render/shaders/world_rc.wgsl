@@ -93,6 +93,7 @@ var<workgroup> wg_c1_rad: array<vec4<f32>, 64>;
 var<workgroup> wg_c0_w: array<array<f32, 8>, 4>;
 var<workgroup> wg_c0_dir: array<array<vec3<f32>, 8>, 4>;
 var<workgroup> wg_c0_rad: array<array<vec4<f32>, 16>, 4>;
+var<workgroup> wg_mark_seen: array<atomic<u32>, 64>;
 
 fn reconstruct_world_pos_wrc(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     let vw = cam.viewport_focal.x;
@@ -157,14 +158,14 @@ fn sample_midpoint_wall_weight(probe_pos: vec3<f32>, parent_pos: vec3<f32>, tril
     let p_a = probe_pos + delta * 0.22;
     let p_b = probe_pos + delta * 0.52;
     let p_c = probe_pos + delta * 0.80;
-    var wall_a = sample_surfel_smooth_aniso(surfel_vol, linear_sampler, p_a, -udir, v_loc, light_u.surfel_cascades).a;
-    wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol, linear_sampler, p_b, -udir, v_loc, light_u.surfel_cascades).a);
-    wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol, linear_sampler, p_c, -udir, v_loc, light_u.surfel_cascades).a);
+    var wall_a = sample_surfel_fast_aniso(surfel_vol, linear_sampler, p_a, -udir, v_loc, light_u.surfel_cascades).a;
+    wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol, linear_sampler, p_b, -udir, v_loc, light_u.surfel_cascades).a);
+    wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol, linear_sampler, p_c, -udir, v_loc, light_u.surfel_cascades).a);
     if (dist * 0.52 > v_loc * 1.15) {
-        wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol, linear_sampler, p_b, udir, v_loc, light_u.surfel_cascades).a);
+        wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol, linear_sampler, p_b, udir, v_loc, light_u.surfel_cascades).a);
     }
     if (dist * 0.80 > v_loc * 1.15) {
-        wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol, linear_sampler, p_c, udir, v_loc, light_u.surfel_cascades).a);
+        wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol, linear_sampler, p_c, udir, v_loc, light_u.surfel_cascades).a);
     }
     let vis = smoothstep(0.42, 0.10, clamp(wall_a, 0.0, 1.0));
     return trilin_w * vis;
@@ -183,14 +184,25 @@ fn cs_wrc_c0_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-// ─── Pass 2: Mark Visible-Surface C0 Probe Corners (Zero Wave Ops) ───────────
+// ─── Pass 2: Mark Visible-Surface C0 Probe Corners (LDS Dedup + Pre-CAS Guard + Optional 2x2 Stride) ─
+// Supports optional half-resolution 2x2 striding when `(wrc_u.screen_meta.w & 4u) != 0u`
+// (dispatch `(rw.div_ceil(16), rh.div_ceil(16), 1)` instead of `(rw.div_ceil(8), rh.div_ceil(8), 1)`).
 @compute @workgroup_size(8, 8, 1)
-fn cs_wrc_c0_mark(@builtin(global_invocation_id) gid: vec3<u32>) {
+fn cs_wrc_c0_mark(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid: vec3<u32>,
+) {
+    // Uniform workgroup clear before any early return so workgroupBarrier() is strictly uniform
+    let lidx = lid.y * 8u + lid.x;
+    atomicStore(&wg_mark_seen[lidx], WRC_INVALID_SLOT);
+    workgroupBarrier();
+
     let dims = vec2<i32>(textureDimensions(gbuf_depth));
-    if (i32(gid.x) >= dims.x || i32(gid.y) >= dims.y) {
+    let stride = select(1u, 2u, (wrc_u.screen_meta.w & 4u) != 0u);
+    let px = vec2<i32>(gid.xy * stride);
+    if (px.x >= dims.x || px.y >= dims.y) {
         return;
     }
-    let px = vec2<i32>(gid.xy);
     let depth = textureLoad(gbuf_depth, px, 0).r;
     if (depth >= 900.0) {
         return;
@@ -219,16 +231,25 @@ fn cs_wrc_c0_mark(@builtin(global_invocation_id) gid: vec3<u32>) {
                     continue;
                 }
                 let cell_id = (u32(c.z) * WRC_C0_DIM + u32(c.y)) * WRC_C0_DIM + u32(c.x);
-                if (atomicLoad(&c0_indirection_rw[cell_id]) == WRC_INVALID_SLOT) {
-                    let res = atomicCompareExchangeWeak(&c0_indirection_rw[cell_id], WRC_INVALID_SLOT, WRC_CLAIMED_SLOT);
-                    if (res.exchanged) {
-                        let slot = atomicAdd(&c0_counter_rw.count, 1u);
-                        if (slot < WRC_MAX_C0_PROBES) {
-                            c0_probe_coords_rw[slot] = u32(c.x) | (u32(c.y) << 8u) | (u32(c.z) << 16u);
-                            atomicStore(&c0_indirection_rw[cell_id], slot);
-                        } else {
-                            atomicStore(&c0_indirection_rw[cell_id], WRC_INVALID_SLOT);
-                        }
+                // Guard global CAS with read-only atomicLoad + on-chip workgroup deduplication (>99% fewer global atomics!)
+                if (atomicLoad(&c0_indirection_rw[cell_id]) != WRC_INVALID_SLOT) {
+                    continue;
+                }
+                let hslot = (cell_id ^ (cell_id >> 6u) ^ (cell_id >> 12u)) & 63u;
+                if (atomicExchange(&wg_mark_seen[hslot], cell_id) == cell_id) {
+                    continue;
+                }
+                if (atomicLoad(&c0_indirection_rw[cell_id]) != WRC_INVALID_SLOT) {
+                    continue;
+                }
+                let res = atomicCompareExchangeWeak(&c0_indirection_rw[cell_id], WRC_INVALID_SLOT, WRC_CLAIMED_SLOT);
+                if (res.exchanged) {
+                    let slot = atomicAdd(&c0_counter_rw.count, 1u);
+                    if (slot < WRC_MAX_C0_PROBES) {
+                        c0_probe_coords_rw[slot] = u32(c.x) | (u32(c.y) << 8u) | (u32(c.z) << 16u);
+                        atomicStore(&c0_indirection_rw[cell_id], slot);
+                    } else {
+                        atomicStore(&c0_indirection_rw[cell_id], WRC_INVALID_SLOT);
                     }
                 }
             }

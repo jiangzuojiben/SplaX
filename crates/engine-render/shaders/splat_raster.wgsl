@@ -90,6 +90,9 @@ struct FsOut {
     @location(6) gbuf_velocity: vec2<f32>,
 };
 
+const PROJ_FLAG_HAS_SPLAT_ANIM: u32 = 1u << 22u;
+const PROJ_FLAG_WORLD_LIVE: u32 = 1u << 23u;
+
 const QUAD_CORNERS = array<vec2<f32>, 6>(
     vec2<f32>(-1.0, -1.0),
     vec2<f32>( 1.0, -1.0),
@@ -166,30 +169,44 @@ fn build_splat_vs_out(vid: u32, iid: u32, use_hw_z: bool) -> VsOut {
 
     var world_delta = vec3<f32>(0.0, 0.0, 0.0);
     if (temporal.flags.x != 0u) {
-        let splat_len = arrayLength(&raw_splats);
+        let has_anim = (p.entity_meta.w & PROJ_FLAG_HAS_SPLAT_ANIM) != 0u;
+        let is_world_live = (p.entity_meta.w & PROJ_FLAG_WORLD_LIVE) != 0u;
+        let motion_len = arrayLength(&splat_motion_delta);
+        let has_motion_buf = motion_len > 1u;
+
         let inst_len = min(arrayLength(&instances), arrayLength(&prev_instances));
         let inst_raw = p.entity_meta.x & 0x3FFFFFFFu;
         let inst_idx = select(0u, inst_raw - 1u, inst_raw > 0u);
-        if (splat_idx < splat_len && inst_idx < inst_len) {
-            let s_raw = raw_splats[splat_idx];
-            let inst_cur = instances[inst_idx];
-            let inst_prev = prev_instances[inst_idx];
-            let is_world_live = (inst_cur.entity_id_flags.z & 2u) != 0u;
-            var cur_wp = s_raw.pos_density.xyz;
-            var prev_wp = cur_wp;
+        if (inst_idx < inst_len) {
+            var inst_moved = false;
+            var inst_cur: GpuInstance;
+            var inst_prev: GpuInstance;
             if (!is_world_live) {
-                cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
-                prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
+                inst_cur = instances[inst_idx];
+                inst_prev = prev_instances[inst_idx];
+                inst_moved = any(inst_cur.model[0] != inst_prev.model[0])
+                    || any(inst_cur.model[1] != inst_prev.model[1])
+                    || any(inst_cur.model[2] != inst_prev.model[2])
+                    || any(inst_cur.model[3] != inst_prev.model[3]);
             }
-            if ((style.counts_debug.w & 1u) != 0u) {
-                let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
-                if (anim_mode != 0u && anim_mode < 64u) {
+            // Fast-path static splats: skip 64B `raw_splats[splat_idx]` DRAM load & 2x mat4
+            // transforms whenever the owning instance is static and per-splat animation is inactive.
+            if ((inst_moved || has_anim) && splat_idx < arrayLength(&raw_splats)) {
+                let s_raw = raw_splats[splat_idx];
+                var cur_wp = s_raw.pos_density.xyz;
+                var prev_wp = cur_wp;
+                if (!is_world_live) {
+                    cur_wp = (inst_cur.model * vec4<f32>(cur_wp, 1.0)).xyz;
+                    prev_wp = (inst_prev.model * vec4<f32>(prev_wp, 1.0)).xyz;
+                }
+                if (has_anim) {
+                    let anim_mode = (bitcast<u32>(s_raw.anim_extra.w) >> 24u) & 0xFFu;
                     cur_wp = evaluate_splat_animation(cur_wp, s_raw.anim_extra, anim_mode, cam.eye_time.w);
                     prev_wp = evaluate_splat_animation(prev_wp, s_raw.anim_extra, anim_mode, bitcast<f32>(temporal.flags.w));
                 }
+                world_delta = prev_wp - cur_wp;
             }
-            world_delta = prev_wp - cur_wp;
-            if (splat_idx < arrayLength(&splat_motion_delta)) {
+            if (has_motion_buf && splat_idx < motion_len) {
                 world_delta = world_delta + splat_motion_delta[splat_idx].xyz;
             }
         }
@@ -320,12 +337,18 @@ fn fs_main(in: VsOut) -> FsOut {
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
             discard;
         }
-        let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
-        let col = f32(footprint_id);
-        let row = f32(seed & 3u);
-        let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
-        let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
-        let sdf_d = (enc_d - 0.5) * 2.0;
+        var sdf_d: f32;
+        if (footprint_id == 1u) {
+            // Analytical HardDisc fast-path (exact match to `footprint_atlas.rs`: `length(p) - 0.88`)
+            sdf_d = length(u_local) - 0.88;
+        } else {
+            let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
+            let col = f32(footprint_id);
+            let row = f32(seed & 3u);
+            let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
+            let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
+            sdf_d = (enc_d - 0.5) * 2.0;
+        }
 
         let softness = max(style.splat_params.z, 0.01);
         let fw = fwidth(sdf_d);

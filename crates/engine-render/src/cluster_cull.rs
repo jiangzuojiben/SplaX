@@ -1,9 +1,8 @@
 use bytemuck::{Pod, Zeroable};
 use engine_gpu::splat_pool::{CLUSTER_SIZE, SplatClusterGpu};
+use std::sync::Mutex;
 
 const MAX_HIZ_MIPS: usize = 12;
-const MAX_SHADOW_CULL_SLOTS: usize = 98;
-const SHADOW_CULL_STRIDE: u64 = 256;
 
 #[repr(C)]
 #[derive(Copy, Clone, Debug, Pod, Zeroable)]
@@ -22,15 +21,6 @@ pub struct ClusterCullUniform {
     /// `[hiz_w, hiz_h, max_mip, _pad]`
     pub hiz_dims: [u32; 4],
     /// `[splat_scale_mult, subpixel_px_thresh, lod_density_mult, hiz_bias]`
-    pub params: [f32; 4],
-}
-
-#[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
-pub struct ShadowCullUniform {
-    /// `[cluster_count, num_wgs, mode (0=all, 1=static_only, 2=dynamic_only), lod_enabled]`
-    pub counts_mode: [u32; 4],
-    /// `[ortho_texel_world_size, min_texel_ratio, persp_inv_focal, 0.0]`
     pub params: [f32; 4],
 }
 
@@ -93,6 +83,8 @@ pub struct OcclusionHiZ {
     mip_uniform_bufs: Vec<wgpu::Buffer>,
     mip_down_bgs: Vec<wgpu::BindGroup>,
     from_depth_uniform_buf: wgpu::Buffer,
+    from_depth_bg_cache: Mutex<Option<((u64, u64), u64, wgpu::BindGroup)>>,
+    from_depth_view_cache: Mutex<Option<(wgpu::TextureView, u64, wgpu::BindGroup)>>,
 
     pub width: u32,
     pub height: u32,
@@ -227,6 +219,8 @@ impl OcclusionHiZ {
             mip_uniform_bufs,
             mip_down_bgs,
             from_depth_uniform_buf,
+            from_depth_bg_cache: Mutex::new(None),
+            from_depth_view_cache: Mutex::new(None),
             width,
             height,
             mip_count,
@@ -257,6 +251,12 @@ impl OcclusionHiZ {
             self.height = height;
             self.mip_count = mip_count;
             self.generation = self.generation.wrapping_add(1).max(1);
+            if let Ok(mut g) = self.from_depth_bg_cache.lock() {
+                *g = None;
+            }
+            if let Ok(mut g) = self.from_depth_view_cache.lock() {
+                *g = None;
+            }
             self.src_w = 0; // force uniform rewrite
         }
 
@@ -294,15 +294,12 @@ impl OcclusionHiZ {
         self.mip_count.saturating_sub(1)
     }
 
-    /// Encode conservative Mip 0 build from `splat_hw_depth` + full Mip chain downsample.
-    pub fn encode_build(
+    fn create_from_depth_bg(
         &self,
         device: &wgpu::Device,
-        encoder: &mut wgpu::CommandEncoder,
         depth_view: &wgpu::TextureView,
-        profiler: Option<&crate::gpu_profiler::GpuTimestampProfiler>,
-    ) {
-        let from_depth_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+    ) -> wgpu::BindGroup {
+        device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("occlusion_hiz_from_depth_bg"),
             layout: &self.from_depth_bgl,
             entries: &[
@@ -319,14 +316,21 @@ impl OcclusionHiZ {
                     resource: wgpu::BindingResource::TextureView(&self.mip_views[0]),
                 },
             ],
-        });
+        })
+    }
 
+    fn encode_build_with_bg(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        from_depth_bg: &wgpu::BindGroup,
+        profiler: Option<&crate::gpu_profiler::GpuTimestampProfiler>,
+    ) {
         let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
             label: Some("occlusion_hiz_build_pass"),
             timestamp_writes: profiler.and_then(|p| p.compute_writes("occlusion_hiz_build")),
         });
         cpass.set_pipeline(&self.from_depth_pipeline);
-        cpass.set_bind_group(0, &from_depth_bg, &[]);
+        cpass.set_bind_group(0, from_depth_bg, &[]);
         cpass.dispatch_workgroups(self.width.div_ceil(8), self.height.div_ceil(8), 1);
 
         cpass.set_pipeline(&self.mip_pipeline);
@@ -337,6 +341,53 @@ impl OcclusionHiZ {
             cpass.set_bind_group(0, bg, &[]);
             cpass.dispatch_workgroups(dw.div_ceil(8), dh.div_ceil(8), 1);
         }
+    }
+
+    /// Encode conservative Mip 0 build from `splat_hw_depth` + full Mip chain downsample.
+    /// Caches `from_depth_bg` by `(depth_view, self.generation)` for zero per-frame BindGroup creation.
+    pub fn encode_build(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_view: &wgpu::TextureView,
+        profiler: Option<&crate::gpu_profiler::GpuTimestampProfiler>,
+    ) {
+        let mut guard = self.from_depth_view_cache.lock().unwrap();
+        let hit = matches!(
+            guard.as_ref(),
+            Some((cached_view, cached_gen, _))
+                if cached_view == depth_view && *cached_gen == self.generation
+        );
+        if !hit {
+            let bg = self.create_from_depth_bg(device, depth_view);
+            *guard = Some((depth_view.clone(), self.generation, bg));
+        }
+        let (_, _, from_depth_bg) = guard.as_ref().unwrap();
+        self.encode_build_with_bg(encoder, from_depth_bg, profiler);
+    }
+
+    /// Encode conservative Mip 0 build + Mip chain using an explicit `(depth_pid, depth_gen)` cache key
+    /// for zero per-frame `create_bind_group` and zero `TextureView` retention across resizes.
+    pub fn encode_build_cached(
+        &self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        depth_view: &wgpu::TextureView,
+        depth_key: (u64, u64),
+        profiler: Option<&crate::gpu_profiler::GpuTimestampProfiler>,
+    ) {
+        let mut guard = self.from_depth_bg_cache.lock().unwrap();
+        let hit = matches!(
+            guard.as_ref(),
+            Some((cached_key, cached_gen, _))
+                if *cached_key == depth_key && *cached_gen == self.generation
+        );
+        if !hit {
+            let bg = self.create_from_depth_bg(device, depth_view);
+            *guard = Some((depth_key, self.generation, bg));
+        }
+        let (_, _, from_depth_bg) = guard.as_ref().unwrap();
+        self.encode_build_with_bg(encoder, from_depth_bg, profiler);
     }
 }
 
@@ -583,6 +634,36 @@ impl GpuClusterCuller {
         self.static_frames = 0;
     }
 
+    /// True once camera + base instances have converged for >= 2 static frames with valid Hi-Z history,
+    /// meaning Phase 2 disocclusion will yield 0 new clusters and Phase 2 / Hi-Z rebuild can be skipped.
+    #[inline]
+    pub fn is_static_converged(&self) -> bool {
+        self.static_frames >= 2 && self.history_valid
+    }
+
+    /// Pre-allocate cluster culler GPU buffers to `min_clusters` so SPXG v2 streaming avoids mid-stream reallocations.
+    pub fn ensure_capacity(&mut self, device: &wgpu::Device, min_clusters: u32) -> bool {
+        let count = min_clusters.max(1);
+        if count <= self.capacity_clusters {
+            return false;
+        }
+        let new_cap = count.next_power_of_two().max(64);
+        let (vis_a, vis_b, eval_b, wg_b, vis_c) = allocate_cluster_cull_buffers(device, new_cap);
+        self.vis_bitset_a = vis_a;
+        self.vis_bitset_b = vis_b;
+        self.cluster_eval_buf = eval_b;
+        self.wg_counts_buf = wg_b;
+        self.vis_clusters_buf = vis_c;
+        self.capacity_clusters = new_cap;
+        self.vis_clusters_gen = self.vis_clusters_gen.wrapping_add(1).max(1);
+        self.history_valid = false;
+        self.static_frames = 0;
+        self.bg_p1_ping = [None, None];
+        self.bg_p2_ping = [None, None];
+        self.bound_pool_gen = 0;
+        true
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn prepare(
         &mut self,
@@ -693,7 +774,7 @@ impl GpuClusterCuller {
         let freeze_vis = if self.static_frames >= 2 { 4u32 } else { 0u32 };
 
         let hiz_dims = [hiz.width, hiz.height, hiz.max_mip(), 0];
-        let params = [splat_scale_mult.max(0.1), 0.08, 1.35, 1.5e-3];
+        let params = [splat_scale_mult.max(0.1), 0.18, 0.85, 1.5e-3];
 
         let cfg_p1 = ClusterCullUniform {
             counts_flags: [cluster_count, num_wgs, 0, force_all_p1 | lod_bit | freeze_vis],
@@ -818,251 +899,6 @@ fn allocate_cluster_cull_buffers(
         mapped_at_creation: false,
     });
     (vis_a, vis_b, eval_b, wg_b, vis_c)
-}
-
-/// Phase 4A: GPU-Driven CSM & Local Shadow Cluster Culler (with Texel-Locked Shadow LOD).
-pub struct GpuShadowClusterCuller {
-    bgl: wgpu::BindGroupLayout,
-    eval_pipeline: wgpu::ComputePipeline,
-    spine_pipeline: wgpu::ComputePipeline,
-    scatter_pipeline: wgpu::ComputePipeline,
-
-    cfg_buf: wgpu::Buffer,
-    eval_flags_buf: wgpu::Buffer,
-    wg_counts_buf: wgpu::Buffer,
-    vis_clusters_buf: wgpu::Buffer,
-    draw_indirect_buf: wgpu::Buffer,
-
-    bg: Option<wgpu::BindGroup>,
-    capacity_clusters: u32,
-    bound_pool_gen: u64,
-    pub vis_clusters_gen: u64,
-}
-
-impl GpuShadowClusterCuller {
-    pub fn new(device: &wgpu::Device) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("shadow_cluster_cull_wgsl"),
-            source: wgpu::ShaderSource::Wgsl(
-                include_str!("../shaders/shadow_cluster_cull.wgsl").into(),
-            ),
-        });
-        let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("shadow_cluster_cull_bgl"),
-            entries: &[
-                uniform_entry(0, true), // spu (256B dynamic offset)
-                uniform_entry(1, true), // cfg (256B dynamic offset)
-                storage_entry(2, true),
-                storage_entry(3, true),
-                storage_entry(4, false),
-                storage_entry(5, false),
-                storage_entry(6, false),
-                storage_entry(7, false),
-            ],
-        });
-        let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("shadow_cluster_cull_layout"),
-            bind_group_layouts: &[&bgl],
-            push_constant_ranges: &[],
-        });
-
-        let make_pipe = |entry: &str| {
-            device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
-                label: Some(entry),
-                layout: Some(&layout),
-                module: &shader,
-                entry_point: Some(entry),
-                compilation_options: Default::default(),
-                cache: None,
-            })
-        };
-
-        let eval_pipeline = make_pipe("cs_shadow_cull_eval");
-        let spine_pipeline = make_pipe("cs_shadow_scan_spine");
-        let scatter_pipeline = make_pipe("cs_shadow_scatter");
-
-        let cfg_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow_cull_cfg_ring"),
-            size: (MAX_SHADOW_CULL_SLOTS as u64) * SHADOW_CULL_STRIDE,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let draw_indirect_buf = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("shadow_cull_draw_indirect"),
-            size: 16,
-            usage: wgpu::BufferUsages::STORAGE
-                | wgpu::BufferUsages::INDIRECT
-                | wgpu::BufferUsages::COPY_DST
-                | wgpu::BufferUsages::COPY_SRC,
-            mapped_at_creation: false,
-        });
-
-        let initial_cap = 64u32;
-        let (eval_b, wg_b, vis_c) = allocate_shadow_cull_buffers(device, initial_cap);
-
-        Self {
-            bgl,
-            eval_pipeline,
-            spine_pipeline,
-            scatter_pipeline,
-            cfg_buf,
-            eval_flags_buf: eval_b,
-            wg_counts_buf: wg_b,
-            vis_clusters_buf: vis_c,
-            draw_indirect_buf,
-            bg: None,
-            capacity_clusters: initial_cap,
-            bound_pool_gen: 0,
-            vis_clusters_gen: 1,
-        }
-    }
-
-    pub fn vis_clusters_buf(&self) -> &wgpu::Buffer {
-        &self.vis_clusters_buf
-    }
-
-    pub fn draw_indirect_buf(&self) -> &wgpu::Buffer {
-        &self.draw_indirect_buf
-    }
-
-    pub fn prepare(
-        &mut self,
-        device: &wgpu::Device,
-        shadow_pass_buf: &wgpu::Buffer,
-        clusters_buf: &wgpu::Buffer,
-        instances_buf: &wgpu::Buffer,
-        pool_gen: u64,
-        cluster_count: u32,
-    ) {
-        let count = cluster_count.max(1);
-        let mut realloc = false;
-        if count > self.capacity_clusters {
-            let new_cap = count.next_power_of_two().max(64);
-            let (eval_b, wg_b, vis_c) = allocate_shadow_cull_buffers(device, new_cap);
-            self.eval_flags_buf = eval_b;
-            self.wg_counts_buf = wg_b;
-            self.vis_clusters_buf = vis_c;
-            self.capacity_clusters = new_cap;
-            self.vis_clusters_gen = self.vis_clusters_gen.wrapping_add(1).max(1);
-            realloc = true;
-        }
-        if realloc || pool_gen != self.bound_pool_gen || self.bg.is_none() {
-            self.bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("shadow_cluster_cull_bg"),
-                layout: &self.bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: shadow_pass_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(
-                                std::mem::size_of::<crate::lighting::ShadowPassUniform>() as u64,
-                            ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                            buffer: &self.cfg_buf,
-                            offset: 0,
-                            size: std::num::NonZeroU64::new(
-                                std::mem::size_of::<ShadowCullUniform>() as u64,
-                            ),
-                        }),
-                    },
-                    wgpu::BindGroupEntry { binding: 2, resource: clusters_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: instances_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: self.eval_flags_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 5, resource: self.wg_counts_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 6, resource: self.vis_clusters_buf.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 7, resource: self.draw_indirect_buf.as_entire_binding() },
-                ],
-            }));
-            self.bound_pool_gen = pool_gen;
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn write_job_config(
-        &self,
-        queue: &wgpu::Queue,
-        job_slot: usize,
-        cluster_count: u32,
-        mode: u32,
-        texel_world_size: f32,
-        persp_inv_focal: f32,
-        lod_enabled: bool,
-    ) {
-        if job_slot >= MAX_SHADOW_CULL_SLOTS {
-            return;
-        }
-        let num_wgs = cluster_count.div_ceil(CLUSTER_SIZE).max(1);
-        let u = ShadowCullUniform {
-            counts_mode: [cluster_count, num_wgs, mode, if lod_enabled { 1 } else { 0 }],
-            params: [texel_world_size.max(0.0), 0.35, persp_inv_focal.max(0.0), 0.0],
-        };
-        queue.write_buffer(
-            &self.cfg_buf,
-            (job_slot as u64) * SHADOW_CULL_STRIDE,
-            bytemuck::bytes_of(&u),
-        );
-    }
-
-    pub fn encode_cull_job(
-        &self,
-        encoder: &mut wgpu::CommandEncoder,
-        job_slot: usize,
-        cluster_count: u32,
-    ) {
-        let Some(ref bg) = self.bg else {
-            return;
-        };
-        if job_slot >= MAX_SHADOW_CULL_SLOTS || cluster_count == 0 {
-            return;
-        }
-        let dyn_off = (job_slot as u32) * (SHADOW_CULL_STRIDE as u32);
-        let num_wgs = cluster_count.div_ceil(CLUSTER_SIZE).max(1);
-        let mut cpass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
-            label: Some("shadow_cluster_cull_pass"),
-            timestamp_writes: None,
-        });
-        cpass.set_bind_group(0, bg, &[dyn_off, dyn_off]);
-        cpass.set_pipeline(&self.eval_pipeline);
-        cpass.dispatch_workgroups(num_wgs, 1, 1);
-
-        cpass.set_pipeline(&self.spine_pipeline);
-        cpass.dispatch_workgroups(1, 1, 1);
-
-        cpass.set_pipeline(&self.scatter_pipeline);
-        cpass.dispatch_workgroups(num_wgs, 1, 1);
-    }
-}
-
-fn allocate_shadow_cull_buffers(
-    device: &wgpu::Device,
-    cap_clusters: u32,
-) -> (wgpu::Buffer, wgpu::Buffer, wgpu::Buffer) {
-    let cap = cap_clusters.max(64) as u64;
-    let eval_b = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("shadow_cull_eval_flags"),
-        size: cap * 4,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-    let wg_b = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("shadow_cull_wg_counts"),
-        size: cap.div_ceil(256).max(1) * 4,
-        usage: wgpu::BufferUsages::STORAGE,
-        mapped_at_creation: false,
-    });
-    let vis_c = device.create_buffer(&wgpu::BufferDescriptor {
-        label: Some("shadow_cull_vis_clusters"),
-        size: cap * std::mem::size_of::<SplatClusterGpu>() as u64,
-        usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-        mapped_at_creation: false,
-    });
-    (eval_b, wg_b, vis_c)
 }
 
 fn uniform_entry(binding: u32, has_dynamic_offset: bool) -> wgpu::BindGroupLayoutEntry {

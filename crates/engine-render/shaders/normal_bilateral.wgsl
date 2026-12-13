@@ -20,17 +20,27 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
     return out;
 }
 
+// Exact compile-time 1D Gaussian spatial weights for sigma = 1.35 px: exp(-0.5 * d^2 / 1.8225).
+// Separable product w_spatial(dx, dy) = w(|dx|) * w(|dy|) replaces 24 runtime exp() calls/pixel!
+const GAUSS_W1: f32 = 0.7600672;
+const GAUSS_W2: f32 = 0.33373978;
+
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
     let dims = vec2<i32>(textureDimensions(gbuf_depth, 0));
     let px = clamp(vec2<i32>(floor(in.pos.xy)), vec2<i32>(0), dims - vec2<i32>(1));
 
     let raw_oct = textureLoad(gbuf_raw_normal, px, 0).xy;
-    let raw_d = textureLoad(gbuf_depth, px, 0).r;
     let inst_p = textureLoad(gbuf_instance, px, 0).r;
 
-    // Sky, empty background, or crisp custom-normal splat instance (bit 30 / 31 set) -> exact passthrough.
-    if (raw_d >= 900.0 || inst_p == 0u || (inst_p & 0xC0000000u) != 0u) {
+    // Empty background or crisp custom-normal splat instance (bit 30 / 31 set) -> exact passthrough
+    // before reading depth or entering the 5x5 neighborhood loop.
+    if (inst_p == 0u || (inst_p & 0xC0000000u) != 0u) {
+        return raw_oct;
+    }
+
+    let raw_d = textureLoad(gbuf_depth, px, 0).r;
+    if (raw_d >= 900.0) {
         return raw_oct;
     }
 
@@ -44,7 +54,8 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
         if (qy < 0 || qy >= dims.y) {
             continue;
         }
-        let dy2 = f32(dy * dy);
+        let ady = abs(dy);
+        let wy = select(select(1.0, GAUSS_W1, ady == 1), GAUSS_W2, ady == 2);
         for (var dx: i32 = -2; dx <= 2; dx = dx + 1) {
             if (dx == 0 && dy == 0) {
                 continue;
@@ -74,8 +85,9 @@ fn fs_main(in: VsOut) -> @location(0) vec2<f32> {
                 continue;
             }
 
-            let r2 = f32(dx * dx) + dy2;
-            let w_spatial = exp(-0.5 * r2 / 1.8225); // sigma = 1.35 px
+            let adx = abs(dx);
+            let wx = select(select(1.0, GAUSS_W1, adx == 1), GAUSS_W2, adx == 2);
+            let w_spatial = wx * wy;
             let w_depth = exp(-dz * dz);
             let w = w_spatial * w_depth * w_norm;
             acc_n = acc_n + n_q * w;

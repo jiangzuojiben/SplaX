@@ -1781,3 +1781,737 @@ mod lighting_qc_tests {
         assert!(!rep_delivery.passed, "Must block delivery while Lookdev probes remain");
     }
 }
+
+// ============================================================================
+// Phase 4: Broadcast/DI 2x2 Video Scopes & Style-Agnostic Color Grading QC
+// ============================================================================
+
+/// Objective numerical telemetry extracted alongside the 2x2 DI Video Scopes sheet.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, JsonSchema)]
+pub struct ColorScopesTelemetry {
+    pub mean_luma: f32,
+    pub luma_p02: f32,
+    pub luma_p50: f32,
+    pub luma_p98: f32,
+    pub dynamic_range_span: f32,
+    pub rgb_shadow_balance: [f32; 3],
+    pub rgb_midtone_balance: [f32; 3],
+    pub rgb_highlight_balance: [f32; 3],
+    pub shadow_cast_delta: f32,
+    pub midtone_cast_delta: f32,
+    pub highlight_cast_delta: f32,
+    pub red_clip_pct: f32,
+    pub green_clip_pct: f32,
+    pub blue_clip_pct: f32,
+    pub max_channel_clip_pct: f32,
+    pub crushed_black_pct: f32,
+    pub mean_chroma: f32,
+    pub high_sat_pct: f32,
+}
+
+/// Configuration for deterministic style-agnostic DI Color Grading QC (zero Mood Presets).
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+#[serde(default)]
+pub struct ColorGradingQcConfig {
+    /// Maximum allowed single-channel RGB clipping percentage (`>= 254/255`) before hard fail (default `18.0%`).
+    pub max_channel_clip_pct: f32,
+    /// Minimum required luminance dynamic range span (`p98 - p02`) before flagging collapsed/dead frame (default `0.08`).
+    pub min_dynamic_range_span: f32,
+    /// Advisory warning threshold for Vectorscope pixels exceeding 75% Rec.709 chroma radius (default `12.0%`).
+    pub warn_high_sat_pct: f32,
+    /// Optional reference movie still PNG path for non-blocking 3-band color/contrast drift telemetry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_still_path: Option<String>,
+}
+
+impl Default for ColorGradingQcConfig {
+    fn default() -> Self {
+        Self {
+            max_channel_clip_pct: 18.0,
+            min_dynamic_range_span: 0.08,
+            warn_high_sat_pct: 12.0,
+            ref_still_path: None,
+        }
+    }
+}
+
+/// Unified DI Color Grading QC Report.
+#[derive(Clone, Debug, Serialize, Deserialize, JsonSchema)]
+pub struct ColorGradingQcReport {
+    pub passed: bool,
+    pub score: f32,
+    pub hard_errors: Vec<String>,
+    pub warnings: Vec<String>,
+    pub advisories: Vec<String>,
+    pub render_health: RenderHealthReport,
+    pub scopes: ColorScopesTelemetry,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ref_still_drift: Option<ColorScriptDriftReport>,
+    pub summary: String,
+}
+
+/// Compute broadcast/DI Video Scopes telemetry from an sRGB RGBA8 frame.
+pub fn compute_color_scopes_telemetry(width: u32, height: u32, rgba: &[u8]) -> ColorScopesTelemetry {
+    let pixel_count = ((width as usize) * (height as usize)).min(rgba.len() / 4);
+    if pixel_count == 0 {
+        return ColorScopesTelemetry::default();
+    }
+    let mut lumas = Vec::with_capacity(pixel_count);
+    let mut luma_sum = 0.0f64;
+    let mut sh_rgb = [0.0f64; 3];
+    let mut sh_n = 0u64;
+    let mut mid_rgb = [0.0f64; 3];
+    let mut mid_n = 0u64;
+    let mut hi_rgb = [0.0f64; 3];
+    let mut hi_n = 0u64;
+    let mut r_clip = 0u64;
+    let mut g_clip = 0u64;
+    let mut b_clip = 0u64;
+    let mut crushed = 0u64;
+    let mut chroma_sum = 0.0f64;
+    let mut high_sat = 0u64;
+
+    for px in rgba.chunks_exact(4).take(pixel_count) {
+        let r = px[0] as f32 / 255.0;
+        let g = px[1] as f32 / 255.0;
+        let b = px[2] as f32 / 255.0;
+        let y = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+        lumas.push(y);
+        luma_sum += y as f64;
+
+        if y < 0.25 {
+            sh_rgb[0] += r as f64;
+            sh_rgb[1] += g as f64;
+            sh_rgb[2] += b as f64;
+            sh_n += 1;
+        } else if y <= 0.75 {
+            mid_rgb[0] += r as f64;
+            mid_rgb[1] += g as f64;
+            mid_rgb[2] += b as f64;
+            mid_n += 1;
+        } else {
+            hi_rgb[0] += r as f64;
+            hi_rgb[1] += g as f64;
+            hi_rgb[2] += b as f64;
+            hi_n += 1;
+        }
+
+        if px[0] >= 254 { r_clip += 1; }
+        if px[1] >= 254 { g_clip += 1; }
+        if px[2] >= 254 { b_clip += 1; }
+        if px[0] <= 2 && px[1] <= 2 && px[2] <= 2 {
+            crushed += 1;
+        }
+
+        // Rec.709 Cb/Cr chroma coordinates in [-0.5, 0.5]
+        let cb = -0.1146 * r - 0.3854 * g + 0.5 * b;
+        let cr = 0.5 * r - 0.4542 * g - 0.0458 * b;
+        let chroma = (cb * cb + cr * cr).sqrt();
+        chroma_sum += chroma as f64;
+        // 75% Rec.709 saturation circle ≈ 0.385 radius in Cb/Cr
+        if chroma > 0.385 {
+            high_sat += 1;
+        }
+    }
+
+    lumas.sort_by(|a, b| a.total_cmp(b));
+    let n = lumas.len();
+    let p02 = lumas[(n * 2 / 100).min(n - 1)];
+    let p50 = lumas[(n * 50 / 100).min(n - 1)];
+    let p98 = lumas[(n * 98 / 100).min(n - 1)];
+
+    let avg3 = |acc: [f64; 3], cnt: u64| -> [f32; 3] {
+        if cnt == 0 {
+            [0.0, 0.0, 0.0]
+        } else {
+            let d = cnt as f64;
+            [(acc[0] / d) as f32, (acc[1] / d) as f32, (acc[2] / d) as f32]
+        }
+    };
+    let cast_delta = |rgb: [f32; 3]| -> f32 {
+        let hi = rgb[0].max(rgb[1]).max(rgb[2]);
+        let lo = rgb[0].min(rgb[1]).min(rgb[2]);
+        hi - lo
+    };
+
+    let rgb_shadow_balance = avg3(sh_rgb, sh_n);
+    let rgb_midtone_balance = avg3(mid_rgb, mid_n);
+    let rgb_highlight_balance = avg3(hi_rgb, hi_n);
+
+    let inv_n = 100.0 / (pixel_count as f64);
+    let red_clip_pct = (r_clip as f64 * inv_n) as f32;
+    let green_clip_pct = (g_clip as f64 * inv_n) as f32;
+    let blue_clip_pct = (b_clip as f64 * inv_n) as f32;
+
+    ColorScopesTelemetry {
+        mean_luma: (luma_sum / pixel_count as f64) as f32,
+        luma_p02: p02,
+        luma_p50: p50,
+        luma_p98: p98,
+        dynamic_range_span: (p98 - p02).max(0.0),
+        rgb_shadow_balance,
+        rgb_midtone_balance,
+        rgb_highlight_balance,
+        shadow_cast_delta: cast_delta(rgb_shadow_balance),
+        midtone_cast_delta: cast_delta(rgb_midtone_balance),
+        highlight_cast_delta: cast_delta(rgb_highlight_balance),
+        red_clip_pct,
+        green_clip_pct,
+        blue_clip_pct,
+        max_channel_clip_pct: red_clip_pct.max(green_clip_pct).max(blue_clip_pct),
+        crushed_black_pct: (crushed as f64 * inv_n) as f32,
+        mean_chroma: (chroma_sum / pixel_count as f64) as f32,
+        high_sat_pct: (high_sat as f64 * inv_n) as f32,
+    }
+}
+
+fn scope_blend_px(buf: &mut [u8], w: u32, h: u32, x: i32, y: i32, rgb: [u8; 3], alpha: f32) {
+    if x < 0 || y < 0 || x >= w as i32 || y >= h as i32 {
+        return;
+    }
+    let idx = ((y as u32 * w + x as u32) * 4) as usize;
+    let a = alpha.clamp(0.0, 1.0);
+    for c in 0..3 {
+        let dst = buf[idx + c] as f32;
+        let out = (dst * (1.0 - a) + rgb[c] as f32 * a).clamp(0.0, 255.0);
+        buf[idx + c] = out as u8;
+    }
+    buf[idx + 3] = 255;
+}
+
+fn scope_add_px(buf: &mut [u8], w: u32, h: u32, x: u32, y: u32, add_r: u32, add_g: u32, add_b: u32) {
+    if x >= w || y >= h {
+        return;
+    }
+    let idx = ((y * w + x) * 4) as usize;
+    buf[idx] = (buf[idx] as u32 + add_r).min(255) as u8;
+    buf[idx + 1] = (buf[idx + 1] as u32 + add_g).min(255) as u8;
+    buf[idx + 2] = (buf[idx + 2] as u32 + add_b).min(255) as u8;
+    buf[idx + 3] = 255;
+}
+
+fn scope_draw_line(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    x0: i32,
+    y0: i32,
+    x1: i32,
+    y1: i32,
+    rgb: [u8; 3],
+    alpha: f32,
+) {
+    let dx = (x1 - x0).abs();
+    let dy = (y1 - y0).abs();
+    let steps = dx.max(dy).max(1);
+    for i in 0..=steps {
+        let t = i as f32 / steps as f32;
+        let x = (x0 as f32 + (x1 - x0) as f32 * t).round() as i32;
+        let y = (y0 as f32 + (y1 - y0) as f32 * t).round() as i32;
+        scope_blend_px(buf, w, h, x, y, rgb, alpha);
+    }
+}
+
+fn scope_draw_rect_outline(
+    buf: &mut [u8],
+    w: u32,
+    h: u32,
+    cx: i32,
+    cy: i32,
+    half: i32,
+    rgb: [u8; 3],
+) {
+    for d in -half..=half {
+        scope_blend_px(buf, w, h, cx + d, cy - half, rgb, 0.9);
+        scope_blend_px(buf, w, h, cx + d, cy + half, rgb, 0.9);
+        scope_blend_px(buf, w, h, cx - half, cy + d, rgb, 0.9);
+        scope_blend_px(buf, w, h, cx + half, cy + d, rgb, 0.9);
+    }
+}
+
+/// Deterministically render a 2x2 broadcast/DI Video Scopes PNG (960x544):
+/// - Top-Left: Luma Waveform (0-100 IRE)
+/// - Top-Right: RGB Parade (R | G | B)
+/// - Bottom-Left: Vectorscope (Rec.709 75% targets + Skin-Tone I-Line)
+/// - Bottom-Right: RGB + Luma Histogram
+pub fn render_color_scopes_sheet(
+    src_w: u32,
+    src_h: u32,
+    final_rgba: &[u8],
+    out_path: &Path,
+) -> Result<(u32, u32, ColorScopesTelemetry), String> {
+    let telemetry = compute_color_scopes_telemetry(src_w, src_h, final_rgba);
+
+    let cell_w = 478u32;
+    let cell_h = 270u32;
+    let gap = 4u32;
+    let sheet_w = cell_w * 2 + gap;
+    let sheet_h = cell_h * 2 + gap;
+    let mut sheet = vec![0u8; (sheet_w * sheet_h * 4) as usize];
+
+    // Fill broadcast dark background (#0D1016)
+    for px in sheet.chunks_exact_mut(4) {
+        px[0] = 13;
+        px[1] = 16;
+        px[2] = 22;
+        px[3] = 255;
+    }
+
+    // Panel divider bars
+    for y in 0..sheet_h {
+        for x in cell_w..cell_w + gap {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, x as i32, y as i32, [42, 48, 62], 1.0);
+        }
+    }
+    for y in cell_h..cell_h + gap {
+        for x in 0..sheet_w {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, x as i32, y as i32, [42, 48, 62], 1.0);
+        }
+    }
+
+    let pad_top = 24u32;
+    let pad_bot = 10u32;
+    let pad_lr = 10u32;
+    let plot_w = cell_w - pad_lr * 2;
+    let plot_h = cell_h - pad_top - pad_bot;
+
+    let draw_ire_graticules = |buf: &mut [u8], ox: u32, oy: u32| {
+        for &(ire, col, dashed) in &[
+            (0.0f32, [65, 72, 90], false),
+            (0.18f32, [75, 95, 115], true),
+            (0.50f32, [65, 76, 95], false),
+            (0.70f32, [70, 82, 100], true),
+            (1.00f32, [95, 85, 85], false),
+        ] {
+            let gy = oy + pad_top + ((1.0 - ire) * (plot_h - 1) as f32).round() as u32;
+            for x in ox + pad_lr..ox + pad_lr + plot_w {
+                if !dashed || (x / 4) % 2 == 0 {
+                    scope_blend_px(buf, sheet_w, sheet_h, x as i32, gy as i32, col, 0.75);
+                }
+            }
+        }
+    };
+
+    // ── 1. Top-Left: Luma Waveform (0-100 IRE) ──
+    draw_ire_graticules(&mut sheet, 0, 0);
+    let sw = src_w.max(1);
+    let sh = src_h.max(1);
+    let wf_gain = (280.0 / (sh as f32).max(32.0)).clamp(1.0, 12.0);
+    let step_x = (sw / plot_w).max(1);
+    let step_y = (sh / 240).max(1);
+
+    let mut luma_acc = vec![0u32; (plot_w * plot_h) as usize];
+    let parade_col_w = (plot_w - 8) / 3;
+    let mut parade_r = vec![0u32; (parade_col_w * plot_h) as usize];
+    let mut parade_g = vec![0u32; (parade_col_w * plot_h) as usize];
+    let mut parade_b = vec![0u32; (parade_col_w * plot_h) as usize];
+    let mut hist_r = [0u32; 256];
+    let mut hist_g = [0u32; 256];
+    let mut hist_b = [0u32; 256];
+    let mut hist_y = [0u32; 256];
+
+    // Vectorscope plot region (Bottom-Left)
+    let vs_ox = 0u32;
+    let vs_oy = cell_h + gap;
+    let vs_cx = (vs_ox + cell_w / 2) as i32;
+    let vs_cy = (vs_oy + pad_top + plot_h / 2) as i32;
+    let vs_radius = ((plot_h.min(plot_w) as f32) * 0.45).max(40.0);
+
+    for y in (0..sh).step_by(step_y as usize) {
+        for x in (0..sw).step_by(step_x as usize) {
+            let idx = ((y * sw + x) * 4) as usize;
+            if idx + 3 >= final_rgba.len() {
+                continue;
+            }
+            let r8 = final_rgba[idx];
+            let g8 = final_rgba[idx + 1];
+            let b8 = final_rgba[idx + 2];
+            let r = r8 as f32 / 255.0;
+            let g = g8 as f32 / 255.0;
+            let b = b8 as f32 / 255.0;
+            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 1.0);
+
+            // Accumulate Luma Waveform
+            let wx = ((x as f32 / sw as f32) * (plot_w - 1) as f32) as u32;
+            let wy = ((1.0 - luma) * (plot_h - 1) as f32).round() as u32;
+            luma_acc[(wy * plot_w + wx) as usize] += 1;
+
+            // Accumulate RGB Parade
+            let px_c = ((x as f32 / sw as f32) * (parade_col_w - 1) as f32) as u32;
+            let ry = ((1.0 - r) * (plot_h - 1) as f32).round() as u32;
+            let gy = ((1.0 - g) * (plot_h - 1) as f32).round() as u32;
+            let by = ((1.0 - b) * (plot_h - 1) as f32).round() as u32;
+            parade_r[(ry * parade_col_w + px_c) as usize] += 1;
+            parade_g[(gy * parade_col_w + px_c) as usize] += 1;
+            parade_b[(by * parade_col_w + px_c) as usize] += 1;
+
+            // Accumulate Histogram
+            hist_r[r8 as usize] += 1;
+            hist_g[g8 as usize] += 1;
+            hist_b[b8 as usize] += 1;
+            hist_y[(luma * 255.0).round() as usize] += 1;
+
+            // Plot Vectorscope dot (Rec.709 Cb -> +X, Cr -> -Y)
+            let cb = -0.1146 * r - 0.3854 * g + 0.5 * b;
+            let cr = 0.5 * r - 0.4542 * g - 0.0458 * b;
+            let vx = vs_cx + (cb * 2.0 * vs_radius).round() as i32;
+            let vy = vs_cy - (cr * 2.0 * vs_radius).round() as i32;
+            if vx >= (vs_ox + 4) as i32
+                && vx < (vs_ox + cell_w - 4) as i32
+                && vy >= (vs_oy + pad_top) as i32
+                && vy < (vs_oy + cell_h - 4) as i32
+            {
+                let add_r = (r8 as u32 / 8).max(4);
+                let add_g = (g8 as u32 / 8).max(4);
+                let add_b = (b8 as u32 / 8).max(4);
+                scope_add_px(&mut sheet, sheet_w, sheet_h, vx as u32, vy as u32, add_r, add_g, add_b);
+            }
+        }
+    }
+
+    // Paint Luma Waveform phosphor buffer
+    for py in 0..plot_h {
+        for px in 0..plot_w {
+            let cnt = luma_acc[(py * plot_w + px) as usize];
+            if cnt > 0 {
+                let v = ((cnt as f32 * wf_gain * 18.0).min(255.0)) as u32;
+                scope_add_px(
+                    &mut sheet,
+                    sheet_w,
+                    sheet_h,
+                    pad_lr + px,
+                    pad_top + py,
+                    v / 3,
+                    v,
+                    (v * 2) / 3,
+                );
+            }
+        }
+    }
+
+    // ── 2. Top-Right: RGB Parade ──
+    let p_ox = cell_w + gap;
+    draw_ire_graticules(&mut sheet, p_ox, 0);
+    let col_offsets = [
+        p_ox + pad_lr,
+        p_ox + pad_lr + parade_col_w + 4,
+        p_ox + pad_lr + (parade_col_w + 4) * 2,
+    ];
+    for &sep_x in &[col_offsets[1] - 2, col_offsets[2] - 2] {
+        for y in pad_top..pad_top + plot_h {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, sep_x as i32, y as i32, [45, 52, 68], 0.8);
+        }
+    }
+    for py in 0..plot_h {
+        for px in 0..parade_col_w {
+            let idx = (py * parade_col_w + px) as usize;
+            let vr = ((parade_r[idx] as f32 * wf_gain * 24.0).min(255.0)) as u32;
+            let vg = ((parade_g[idx] as f32 * wf_gain * 24.0).min(255.0)) as u32;
+            let vb = ((parade_b[idx] as f32 * wf_gain * 24.0).min(255.0)) as u32;
+            if vr > 0 {
+                scope_add_px(&mut sheet, sheet_w, sheet_h, col_offsets[0] + px, pad_top + py, vr, vr / 6, vr / 6);
+            }
+            if vg > 0 {
+                scope_add_px(&mut sheet, sheet_w, sheet_h, col_offsets[1] + px, pad_top + py, vg / 6, vg, vg / 6);
+            }
+            if vb > 0 {
+                scope_add_px(&mut sheet, sheet_w, sheet_h, col_offsets[2] + px, pad_top + py, vb / 5, vb / 3, vb);
+            }
+        }
+    }
+
+    // ── 3. Bottom-Left: Vectorscope Graticule, Skin-Tone I-Line & Rec.709 75% Targets ──
+    for deg in 0..360 {
+        let rad = (deg as f32).to_radians();
+        for &(scale, col) in &[(0.50f32, [48, 56, 72]), (0.75f32, [75, 86, 108]), (1.0f32, [58, 66, 84])] {
+            let x = vs_cx + (rad.cos() * vs_radius * scale).round() as i32;
+            let y = vs_cy + (rad.sin() * vs_radius * scale).round() as i32;
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, x, y, col, 0.7);
+        }
+    }
+    // Crosshair
+    scope_draw_line(&mut sheet, sheet_w, sheet_h, vs_cx - vs_radius as i32, vs_cy, vs_cx + vs_radius as i32, vs_cy, [55, 62, 78], 0.65);
+    scope_draw_line(&mut sheet, sheet_w, sheet_h, vs_cx, vs_cy - vs_radius as i32, vs_cx, vs_cy + vs_radius as i32, [55, 62, 78], 0.65);
+    // Skin-Tone I-Line (~123° in Cb/Cr space: Cb = -0.545, Cr = +0.838)
+    let skin_x = vs_cx + (-0.545 * vs_radius).round() as i32;
+    let skin_y = vs_cy - (0.838 * vs_radius).round() as i32;
+    scope_draw_line(&mut sheet, sheet_w, sheet_h, vs_cx, vs_cy, skin_x, skin_y, [240, 175, 95], 0.85);
+    // 6 Rec.709 75% color target boxes (R, Yl, G, Cy, B, Mg)
+    let targets_75: [([f32; 3], [u8; 3]); 6] = [
+        ([0.75, 0.0, 0.0], [240, 75, 75]),
+        ([0.75, 0.75, 0.0], [235, 220, 70]),
+        ([0.0, 0.75, 0.0], [75, 230, 95]),
+        ([0.0, 0.75, 0.75], [70, 225, 235]),
+        ([0.0, 0.0, 0.75], [85, 130, 245]),
+        ([0.75, 0.0, 0.75], [235, 85, 230]),
+    ];
+    for ([tr, tg, tb], box_col) in targets_75 {
+        let cb = -0.1146 * tr - 0.3854 * tg + 0.5 * tb;
+        let cr = 0.5 * tr - 0.4542 * tg - 0.0458 * tb;
+        let tx = vs_cx + (cb * 2.0 * vs_radius).round() as i32;
+        let ty = vs_cy - (cr * 2.0 * vs_radius).round() as i32;
+        scope_draw_rect_outline(&mut sheet, sheet_w, sheet_h, tx, ty, 5, box_col);
+    }
+
+    // ── 4. Bottom-Right: RGB + Luma Histogram ──
+    let h_ox = cell_w + gap;
+    let h_oy = cell_h + gap;
+    draw_ire_graticules(&mut sheet, h_ox, h_oy);
+    let max_bin = hist_r
+        .iter()
+        .chain(hist_g.iter())
+        .chain(hist_b.iter())
+        .chain(hist_y.iter())
+        .skip(2)
+        .take(252)
+        .copied()
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    for px in 0..plot_w {
+        let bin = ((px as f32 / (plot_w - 1).max(1) as f32) * 255.0).round() as usize;
+        let hr = ((hist_r[bin] as f32 / max_bin).sqrt().min(1.0) * (plot_h - 2) as f32) as u32;
+        let hg = ((hist_g[bin] as f32 / max_bin).sqrt().min(1.0) * (plot_h - 2) as f32) as u32;
+        let hb = ((hist_b[bin] as f32 / max_bin).sqrt().min(1.0) * (plot_h - 2) as f32) as u32;
+        let hy = ((hist_y[bin] as f32 / max_bin).sqrt().min(1.0) * (plot_h - 2) as f32) as u32;
+        let sx = h_ox + pad_lr + px;
+        let base_y = h_oy + pad_top + plot_h - 1;
+        for d in 0..hr {
+            scope_add_px(&mut sheet, sheet_w, sheet_h, sx, base_y - d, 130, 20, 20);
+        }
+        for d in 0..hg {
+            scope_add_px(&mut sheet, sheet_w, sheet_h, sx, base_y - d, 20, 130, 20);
+        }
+        for d in 0..hb {
+            scope_add_px(&mut sheet, sheet_w, sheet_h, sx, base_y - d, 25, 55, 150);
+        }
+        if hy > 0 {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, sx as i32, (base_y - hy) as i32, [235, 240, 250], 0.9);
+        }
+    }
+    // Highlight clipping warning bars on bins 0 & 255
+    if telemetry.crushed_black_pct > 2.0 {
+        for y in h_oy + pad_top..h_oy + pad_top + 14 {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, (h_ox + pad_lr) as i32, y as i32, [250, 90, 90], 0.95);
+        }
+    }
+    if telemetry.max_channel_clip_pct > 2.0 {
+        for y in h_oy + pad_top..h_oy + pad_top + 14 {
+            scope_blend_px(&mut sheet, sheet_w, sheet_h, (h_ox + pad_lr + plot_w - 1) as i32, y as i32, [250, 90, 90], 0.95);
+        }
+    }
+
+    // Stamp crisp uppercase panel headers
+    let wf_lbl = format!(
+        "LUMA WAVEFORM  P02:{:.0} P50:{:.0} P98:{:.0} IRE",
+        telemetry.luma_p02 * 100.0,
+        telemetry.luma_p50 * 100.0,
+        telemetry.luma_p98 * 100.0
+    );
+    let pr_lbl = format!(
+        "RGB PARADE  CLIP R:{:.1}% G:{:.1}% B:{:.1}%",
+        telemetry.red_clip_pct, telemetry.green_clip_pct, telemetry.blue_clip_pct
+    );
+    let vs_lbl = format!(
+        "VECTORSCOPE + SKIN I-LINE  HISAT:{:.1}%",
+        telemetry.high_sat_pct
+    );
+    let hi_lbl = format!(
+        "RGB HISTOGRAM  SPAN:{:.2} CRUSH:{:.1}%",
+        telemetry.dynamic_range_span, telemetry.crushed_black_pct
+    );
+    stamp_tile_label(&mut sheet, sheet_w, sheet_h, 0, 0, cell_w, &wf_lbl);
+    stamp_tile_label(&mut sheet, sheet_w, sheet_h, p_ox, 0, cell_w, &pr_lbl);
+    stamp_tile_label(&mut sheet, sheet_w, sheet_h, vs_ox, vs_oy, cell_w, &vs_lbl);
+    stamp_tile_label(&mut sheet, sheet_w, sheet_h, h_ox, h_oy, cell_w, &hi_lbl);
+
+    save_rgba8_png(out_path, sheet_w, sheet_h, &sheet)?;
+    Ok((sheet_w, sheet_h, telemetry))
+}
+
+/// Evaluate style-agnostic Film DI Color Grading QC (zero hardcoded Mood Presets).
+pub fn evaluate_color_grading_qc(
+    width: u32,
+    height: u32,
+    final_rgba: &[u8],
+    nan_rgba: Option<&[u8]>,
+    settings: &RenderSettings,
+    cfg: &ColorGradingQcConfig,
+) -> ColorGradingQcReport {
+    let render_health = analyze_rgba_render_health(width, height, final_rgba, nan_rgba);
+    let scopes = compute_color_scopes_telemetry(width, height, final_rgba);
+    let ref_still_drift = cfg
+        .ref_still_path
+        .as_deref()
+        .map(Path::new)
+        .filter(|p| p.exists())
+        .and_then(|p| analyze_color_script_drift(p, final_rgba).ok());
+
+    let mut hard_errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut advisories = Vec::new();
+
+    // ── Tier 1: Hard Style-Agnostic Technical Invariants ──
+    if render_health.nan_alert_pixels > 0 {
+        hard_errors.push(format!(
+            "NaN/Inf corruption: {} invalid pixel(s) detected — inspect grading contrast/gamma/bloom parameters",
+            render_health.nan_alert_pixels
+        ));
+    }
+    let c = &settings.color;
+    if !c.white_temp_k.is_finite() || !(1000.0..=15000.0).contains(&c.white_temp_k) {
+        hard_errors.push(format!(
+            "Invalid color.white_temp_k ({}) — must be finite within 1000..=15000 K",
+            c.white_temp_k
+        ));
+    }
+    if !c.custom_lut_intensity.is_finite() || !(0.0..=1.0).contains(&c.custom_lut_intensity) {
+        hard_errors.push(format!(
+            "Invalid color.custom_lut_intensity ({}) — must be finite within 0.0..=1.0",
+            c.custom_lut_intensity
+        ));
+    }
+    for (band_name, band) in [
+        ("global", &c.global),
+        ("shadows", &c.shadows),
+        ("midtones", &c.midtones),
+        ("highlights", &c.highlights),
+    ] {
+        let bad = band
+            .saturation
+            .iter()
+            .chain(band.contrast.iter())
+            .chain(band.gamma.iter())
+            .chain(band.gain.iter())
+            .chain(band.offset.iter())
+            .any(|v| !v.is_finite());
+        if bad {
+            hard_errors.push(format!("Non-finite color wheel value in color.{band_name}"));
+        }
+    }
+    if scopes.max_channel_clip_pct > cfg.max_channel_clip_pct {
+        hard_errors.push(format!(
+            "Single-channel gamut clipping explosion: max channel clipped {:.1}% > {:.1}% (R={:.1}%, G={:.1}%, B={:.1}%) — pull back gain/saturation or highlights",
+            scopes.max_channel_clip_pct,
+            cfg.max_channel_clip_pct,
+            scopes.red_clip_pct,
+            scopes.green_clip_pct,
+            scopes.blue_clip_pct
+        ));
+    }
+    if scopes.dynamic_range_span < cfg.min_dynamic_range_span {
+        hard_errors.push(format!(
+            "Dynamic range collapsed (p98 - p02 = {:.3} < {:.3}, mean_luma={:.3}) — check EV100, contrast, or black/white clip",
+            scopes.dynamic_range_span, cfg.min_dynamic_range_span, scopes.mean_luma
+        ));
+    }
+
+    // ── Tier 2: Objective Non-Blocking Broadcast/DI Warnings & Advisories ──
+    if scopes.high_sat_pct > cfg.warn_high_sat_pct {
+        warnings.push(format!(
+            "Vectorscope high-saturation warning: {:.1}% of pixels exceed 75% Rec.709 chroma (>{:.1}%)",
+            scopes.high_sat_pct, cfg.warn_high_sat_pct
+        ));
+    }
+    if scopes.crushed_black_pct > 25.0 {
+        warnings.push(format!(
+            "Heavy shadow crush: {:.1}% pixels at pure black (<=2/255) — verify shadow lift / black_clip intentionally matches look",
+            scopes.crushed_black_pct
+        ));
+    }
+    advisories.push(format!(
+        "RGB Parade band cast deltas: shadows={:.3}, midtones={:.3}, highlights={:.3}",
+        scopes.shadow_cast_delta, scopes.midtone_cast_delta, scopes.highlight_cast_delta
+    ));
+    if !c.custom_lut_uri.trim().is_empty() {
+        advisories.push(format!(
+            "Active .cube LUT: '{}' (domain={:?}, intensity={:.2})",
+            c.custom_lut_uri, c.custom_lut_domain, c.custom_lut_intensity
+        ));
+    }
+    if let Some(ref drift) = ref_still_drift {
+        for note in &drift.advisory_notes {
+            advisories.push(format!("[Ref Still] {note}"));
+        }
+    }
+
+    let mut score = 100.0f32;
+    score -= (hard_errors.len() as f32) * 32.0;
+    score -= (warnings.len() as f32) * 8.0;
+    score = score.clamp(0.0, 100.0);
+    let passed = hard_errors.is_empty();
+    let summary = if passed {
+        format!(
+            "PASS ({score:.0}/100): span={:.2}, max_clip={:.1}%, hi_sat={:.1}%, {} warning(s)",
+            scopes.dynamic_range_span,
+            scopes.max_channel_clip_pct,
+            scopes.high_sat_pct,
+            warnings.len()
+        )
+    } else {
+        format!(
+            "FAIL ({score:.0}/100): {} hard error(s) — {}",
+            hard_errors.len(),
+            hard_errors[0]
+        )
+    };
+
+    ColorGradingQcReport {
+        passed,
+        score,
+        hard_errors,
+        warnings,
+        advisories,
+        render_health,
+        scopes,
+        ref_still_drift,
+        summary,
+    }
+}
+
+#[cfg(test)]
+mod color_grading_qc_tests {
+    use super::*;
+
+    #[test]
+    fn renders_2x2_video_scopes_and_detects_channel_clipping_and_collapsed_range() {
+        let (w, h) = (64u32, 64u32);
+        // 1. Balanced gradient image -> passes QC & renders valid 960x544 PNG
+        let mut good = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let idx = ((y * w + x) * 4) as usize;
+                good[idx] = ((x * 220 / w) + 20) as u8;
+                good[idx + 1] = ((y * 200 / h) + 25) as u8;
+                good[idx + 2] = (((x + y) * 180 / (w + h)) + 30) as u8;
+                good[idx + 3] = 255;
+            }
+        }
+        let tmp_dir = std::env::temp_dir().join("splax_scopes_unit_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let out_png = tmp_dir.join("scopes_2x2.png");
+        let (sw, sh, tel) = render_color_scopes_sheet(w, h, &good, &out_png).expect("render scopes");
+        assert_eq!((sw, sh), (960, 544));
+        assert!(out_png.exists());
+        assert!(tel.dynamic_range_span > 0.35);
+
+        let settings = RenderSettings::default();
+        let rep_ok = evaluate_color_grading_qc(w, h, &good, None, &settings, &ColorGradingQcConfig::default());
+        assert!(rep_ok.passed, "Balanced gradient must pass DI QC: {}", rep_ok.summary);
+
+        // 2. Red-channel gamut clipping explosion -> MUST fail hard error!
+        let mut clipped = vec![0u8; (w * h * 4) as usize];
+        for px in clipped.chunks_exact_mut(4) {
+            px[0] = 255;
+            px[1] = 80;
+            px[2] = 40;
+            px[3] = 255;
+        }
+        let rep_clip = evaluate_color_grading_qc(w, h, &clipped, None, &settings, &ColorGradingQcConfig::default());
+        assert!(!rep_clip.passed, "Clipped single-channel + flat range must fail hard QC");
+        assert!(rep_clip.hard_errors.iter().any(|e| e.contains("clipping")));
+        assert!(rep_clip.hard_errors.iter().any(|e| e.contains("Dynamic range collapsed")));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+}

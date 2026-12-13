@@ -1992,6 +1992,40 @@ impl Default for ColorGradingBand {
     }
 }
 
+/// Domain in which an external `.cube` 3D LUT is composited inside the GPU 32^3 LUT baker.
+#[repr(u32)]
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum CustomLutDomain {
+    /// Post-tonemap display-referred Rec.709 sRGB `.cube` (DaVinci Resolve / Photoshop / UE5 standard).
+    #[default]
+    SrgbDisplay = 0,
+    /// Pre-tonemap working-space linear `.cube` (applied before filmic tone mapping).
+    LinearWorking = 1,
+}
+
+impl CustomLutDomain {
+    pub const ALL: [CustomLutDomain; 2] = [
+        CustomLutDomain::SrgbDisplay,
+        CustomLutDomain::LinearWorking,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::SrgbDisplay => "Display sRGB (Post-Tonemap)",
+            Self::LinearWorking => "Linear Working (Pre-Tonemap)",
+        }
+    }
+
+    pub fn parse_str(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "srgb" | "srgb_display" | "display" | "rec709" | "post" => Some(Self::SrgbDisplay),
+            "linear" | "linear_working" | "working" | "pre" | "acescg" => Some(Self::LinearWorking),
+            _ => None,
+        }
+    }
+}
+
 /// UE 5.9 Color Management & 32^3 3D LUT Grading settings (`#[serde(default)]` backwards compatible).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(default)]
@@ -2010,6 +2044,12 @@ pub struct ColorManagementSettings {
     pub shadows_max: f32,
     pub highlights_min: f32,
     pub highlights_max: f32,
+    /// Optional external `.cube` 3D LUT path (`res://...` or local file path; empty = disabled).
+    pub custom_lut_uri: String,
+    /// Blend intensity for the external `.cube` 3D LUT (`0.0..=1.0`, default `1.0`).
+    pub custom_lut_intensity: f32,
+    /// Application domain for the external `.cube` 3D LUT (`SrgbDisplay` post-tonemap or `LinearWorking` pre-tonemap).
+    pub custom_lut_domain: CustomLutDomain,
 }
 
 impl Default for ColorManagementSettings {
@@ -2027,6 +2067,9 @@ impl Default for ColorManagementSettings {
             shadows_max: 0.09,
             highlights_min: 0.50,
             highlights_max: 1.00,
+            custom_lut_uri: String::new(),
+            custom_lut_intensity: 1.0,
+            custom_lut_domain: CustomLutDomain::SrgbDisplay,
         }
     }
 }

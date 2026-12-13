@@ -59,6 +59,8 @@ struct ProjectedSplat {
 @group(0) @binding(10) var edge_vote_color_out: texture_storage_2d<rgba16float, write>;
 
 var<workgroup> wg_tile_max_d: atomic<u32>;
+var<workgroup> wg_edge_px_cnt: atomic<u32>;
+var<workgroup> wg_edge_px_base: u32;
 
 const EDGE_OFFSETS_8 = array<vec2<i32>, 8>(
     vec2<i32>( 1,  0), vec2<i32>(-1,  0),
@@ -75,6 +77,7 @@ fn cs_edge_mask_detect(
 ) {
     if (lidx == 0u) {
         atomicStore(&wg_tile_max_d, 0u);
+        atomicStore(&wg_edge_px_cnt, 0u);
     }
     workgroupBarrier();
 
@@ -83,6 +86,7 @@ fn cs_edge_mask_detect(
     let ev_mode = edge_u.params.x;
     var is_edge = false;
     var edge_max_d = 0.0;
+    var local_edge_slot = 0u;
 
     if (gid.x < vw && gid.y < vh) {
         let px = vec2<i32>(i32(gid.x), i32(gid.y));
@@ -153,10 +157,7 @@ fn cs_edge_mask_detect(
             // Positive IEEE-754 floats preserve order under u32 atomicMax!
             let d_bits = bitcast<u32>(max(edge_max_d, 1e-3));
             atomicMax(&wg_tile_max_d, d_bits);
-            let slot = atomicAdd(&edge_indirect[11], 1u);
-            if (slot < edge_u.params.z) {
-                edge_pixels[slot] = (gid.x & 0xFFFFu) | ((gid.y & 0xFFFFu) << 16u);
-            }
+            local_edge_slot = atomicAdd(&wg_edge_px_cnt, 1u);
         }
     }
 
@@ -164,6 +165,20 @@ fn cs_edge_mask_detect(
     if (lidx == 0u) {
         let tile_idx = wg_id.y * edge_u.dims.z + wg_id.x;
         atomicStore(&edge_tile_mask[tile_idx], atomicLoad(&wg_tile_max_d));
+        let n_edges = atomicLoad(&wg_edge_px_cnt);
+        if (n_edges > 0u) {
+            wg_edge_px_base = atomicAdd(&edge_indirect[11], n_edges);
+        } else {
+            wg_edge_px_base = 0u;
+        }
+    }
+    workgroupBarrier();
+
+    if (is_edge) {
+        let slot = wg_edge_px_base + local_edge_slot;
+        if (slot < edge_u.params.z) {
+            edge_pixels[slot] = (gid.x & 0xFFFFu) | ((gid.y & 0xFFFFu) << 16u);
+        }
     }
 }
 
@@ -209,13 +224,13 @@ fn cs_edge_prep_indirect() {
 @group(0) @binding(16) var<storage, read> flt_tile_mask: array<u32>;
 @group(0) @binding(17) var<storage, read_write> flt_edge_splats: array<u32>;
 
-@compute @workgroup_size(64, 1, 1)
-fn cs_edge_splat_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let earlyz_n = atomicLoad(&edge_indirect[12]);
-    let total_vis = atomicLoad(&edge_indirect[7]);
-    let idx = gid.x;
+var<workgroup> wg_flt_cnt: atomic<u32>;
+var<workgroup> wg_flt_base: u32;
+
+// Returns `splat_idx + 1u` when the splat touches an active edge tile, or `0u` when culled.
+fn test_splat_touches_edge(idx: u32, earlyz_n: u32, total_vis: u32) -> u32 {
     if (idx >= total_vis) {
-        return;
+        return 0u;
     }
 
     var splat_idx = 0u;
@@ -225,26 +240,26 @@ fn cs_edge_splat_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
         splat_idx = flt_sort_vals[idx - earlyz_n];
     }
     if (splat_idx >= arrayLength(&flt_projected)) {
-        return;
+        return 0u;
     }
 
     let p = flt_projected[splat_idx];
     let rad = p.center_depth_radius.w;
     if (rad <= 0.0) {
-        return;
+        return 0u;
     }
 
     let c = p.center_depth_radius.xy;
     let splat_d = p.center_depth_radius.z;
     let vw = f32(edge_u.dims.x);
     let vh = f32(edge_u.dims.y);
+    if (c.x + rad < 0.0 || c.x - rad > vw || c.y + rad < 0.0 || c.y - rad > vh) {
+        return 0u;
+    }
     let min_x = clamp(i32(floor((c.x - rad) / 4.0)), 0, i32(edge_u.dims.z) - 1);
     let max_x = clamp(i32(floor((c.x + rad) / 4.0)), 0, i32(edge_u.dims.z) - 1);
     let min_y = clamp(i32(floor((c.y - rad) / 4.0)), 0, i32(edge_u.dims.w) - 1);
     let max_y = clamp(i32(floor((c.y + rad) / 4.0)), 0, i32(edge_u.dims.w) - 1);
-    if (c.x + rad < 0.0 || c.x - rad > vw || c.y + rad < 0.0 || c.y - rad > vh) {
-        return;
-    }
 
     // 4x4 tile edge + max-depth occlusion culling (skips >95% interior & behind-wall splats!)
     var touches_edge = false;
@@ -275,10 +290,42 @@ fn cs_edge_splat_filter(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    if (touches_edge) {
-        let out_slot = atomicAdd(&edge_indirect[1], 1u);
+    return select(0u, splat_idx + 1u, touches_edge);
+}
+
+@compute @workgroup_size(64, 1, 1)
+fn cs_edge_splat_filter(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    if (lidx == 0u) {
+        atomicStore(&wg_flt_cnt, 0u);
+    }
+    workgroupBarrier();
+
+    let earlyz_n = atomicLoad(&edge_indirect[12]);
+    let total_vis = atomicLoad(&edge_indirect[7]);
+    let hit = test_splat_touches_edge(gid.x, earlyz_n, total_vis);
+    var local_slot = 0u;
+    if (hit != 0u) {
+        local_slot = atomicAdd(&wg_flt_cnt, 1u);
+    }
+
+    workgroupBarrier();
+    if (lidx == 0u) {
+        let n_hits = atomicLoad(&wg_flt_cnt);
+        if (n_hits > 0u) {
+            wg_flt_base = atomicAdd(&edge_indirect[1], n_hits);
+        } else {
+            wg_flt_base = 0u;
+        }
+    }
+    workgroupBarrier();
+
+    if (hit != 0u) {
+        let out_slot = wg_flt_base + local_slot;
         if (out_slot < edge_u.params.y) {
-            flt_edge_splats[out_slot] = splat_idx;
+            flt_edge_splats[out_slot] = hit - 1u;
         }
     }
 }
@@ -431,12 +478,17 @@ fn fs_edge_ssaa(in: SsVsOut) -> SsFsOut {
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
             discard;
         }
-        let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
-        let col = f32(footprint_id);
-        let row = f32(seed & 3u);
-        let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
-        let enc_d = textureSampleLevel(ss_footprint_atlas, ss_atlas_sampler, atlas_uv, 0.0).r;
-        let sdf_d = (enc_d - 0.5) * 2.0;
+        var sdf_d: f32;
+        if (footprint_id == 1u) {
+            sdf_d = length(u_local) - 0.88;
+        } else {
+            let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
+            let col = f32(footprint_id);
+            let row = f32(seed & 3u);
+            let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
+            let enc_d = textureSampleLevel(ss_footprint_atlas, ss_atlas_sampler, atlas_uv, 0.0).r;
+            sdf_d = (enc_d - 0.5) * 2.0;
+        }
         let softness = max(ss_style.splat_params.z, 0.01);
         let aa_w = max(softness, fwidth(sdf_d) * 0.75);
         alpha = opacity * (1.0 - smoothstep(-aa_w, aa_w, sdf_d));

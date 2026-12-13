@@ -272,7 +272,7 @@ fn cs_cluster_cull_eval(
                             let sw = max((pb.ndc_max.x - pb.ndc_min.x) * 0.5 * vw, 1.0);
                             let sh = max((pb.ndc_max.y - pb.ndc_min.y) * 0.5 * vh, 1.0);
                             let area_px = sw * sh;
-                            lod_k = clamp(area_px * cfg.params.z, 24.0, f32(count));
+                            lod_k = clamp(area_px * cfg.params.z, 8.0, f32(count));
                         }
                     }
                 }

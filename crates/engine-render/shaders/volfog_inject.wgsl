@@ -58,7 +58,7 @@ struct VolFogUniform {
     start_params: vec4<f32>,    // x = start_distance, y = start_fade_distance, zw = 0
 };
 
-// Group 0: Uniforms + 4/8 Storage Buffers
+// Group 0: Uniforms + 6/8 Storage Buffers
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> fog_u: VolFogUniform;
 @group(0) @binding(2) var<uniform> light_u: LightingUniform;
@@ -69,10 +69,9 @@ struct VolFogUniform {
 @group(0) @binding(7) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 @group(0) @binding(8) var<uniform> wrc_u: WorldRcUniform;
 @group(0) @binding(9) var<storage, read> area_lights: array<GpuAreaLight>;
+@group(0) @binding(10) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
 
-// Group 1: 8/16 Sampled Textures + 2 Samplers + 1/4 Storage Texture
-@group(1) @binding(0) var dir_shadow_map: texture_depth_2d;
-@group(1) @binding(1) var shadow_cmp_sampler: sampler_comparison;
+// Group 1: 7/16 Sampled Textures + 1 Sampler + 1/4 Storage Texture
 @group(1) @binding(2) var surfel_vol: texture_3d<f32>;
 @group(1) @binding(3) var vol_shadow_m0_atlas: texture_2d<f32>;
 @group(1) @binding(4) var vol_shadow_m14_atlas: texture_2d<f32>;
@@ -125,22 +124,75 @@ fn fog_reconstruct_world(uv: vec2<f32>, linear_depth: f32) -> vec3<f32> {
     return transpose(r) * (view_p - t);
 }
 
-fn fog_sample_dir_csm_shadow(world_pos: vec3<f32>, linear_depth: f32) -> f32 {
-    if ((fog_u.dims_flags.w & 8u) == 0u || light_u.shadow_flags.x == 0u) {
+fn fog_sample_dir_bvh_shadow(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if ((fog_u.dims_flags.w & 8u) == 0u || (light_u.shadow_flags.x & 2u) == 0u) {
         return 1.0;
     }
-    let cascade_count = light_u.shadow_flags.z;
-    let c_idx = select(0u, 1u, linear_depth > light_u.dir_shadow_splits.x && cascade_count > 1u);
-    let clip = light_u.dir_shadow_vp[c_idx] * vec4<f32>(world_pos, 1.0);
-    let ndc = clip.xyz / max(abs(clip.w), 1e-5);
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+    let node_count = u32(max(light_u.dir_shadow_splits.x, 0.0));
+    if (node_count == 0u) {
         return 1.0;
     }
-    let x_base = select(0.0, 0.5, c_idx > 0u);
-    let atlas_uv = vec2<f32>(x_base + uv.x * 0.5, uv.y);
-    let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.5, 0.0, 1.0);
-    return textureSampleCompareLevel(dir_shadow_map, shadow_cmp_sampler, atlas_uv, cmp_z);
+    let inv_rd = safe_inv_dir(sun_dir);
+    let t_max = 128.0;
+
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    let root = bvh_nodes[0u];
+    let root_hit = ray_aabb_slab(world_pos, inv_rd, root.aabb_min, root.aabb_max, 0.02, t_max);
+    if (root_hit.x <= root_hit.y) {
+        stack[0u] = 0u;
+        sp = 1u;
+    }
+
+    var trans = 1.0;
+    while (sp > 0u) {
+        sp = sp - 1u;
+        let idx = stack[sp];
+        if (idx >= node_count) {
+            continue;
+        }
+        let node = bvh_nodes[idx];
+        let is_leaf = (node.node_meta & 0x80000000u) != 0u;
+        if (is_leaf) {
+            let hit = ray_aabb_slab(world_pos, inv_rd, node.aabb_min, node.aabb_max, 0.02, t_max);
+            if (hit.x <= hit.y) {
+                let max_op = f32(node.node_meta & 0xFFu) / 255.0;
+                trans = trans * (1.0 - clamp(max_op * 1.05, 0.0, 1.0));
+                if (trans < 0.03) {
+                    return 0.0;
+                }
+            }
+        } else {
+            let left_idx = node.left_or_cluster;
+            let right_idx = left_idx + 1u;
+            var hit_l = vec2<f32>(1.0, 0.0);
+            var hit_r = vec2<f32>(1.0, 0.0);
+            if (left_idx < node_count) {
+                let nl = bvh_nodes[left_idx];
+                hit_l = ray_aabb_slab(world_pos, inv_rd, nl.aabb_min, nl.aabb_max, 0.02, t_max);
+            }
+            if (right_idx < node_count) {
+                let nr = bvh_nodes[right_idx];
+                hit_r = ray_aabb_slab(world_pos, inv_rd, nr.aabb_min, nr.aabb_max, 0.02, t_max);
+            }
+            let ok_l = hit_l.x <= hit_l.y;
+            let ok_r = hit_r.x <= hit_r.y;
+            if (ok_l && ok_r) {
+                if (hit_l.x < hit_r.x) {
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                } else {
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                }
+            } else if (ok_l && sp + 1u < 32u) {
+                stack[sp] = left_idx; sp = sp + 1u;
+            } else if (ok_r && sp + 1u < 32u) {
+                stack[sp] = right_idx; sp = sp + 1u;
+            }
+        }
+    }
+    return clamp(trans, 0.0, 1.0);
 }
 
 fn fog_sample_vol_shadow_slot_direct(vol_slot: u32, world_pos: vec3<f32>) -> f32 {
@@ -189,6 +241,18 @@ fn fog_sample_vol_shadow_slot_direct(vol_slot: u32, world_pos: vec3<f32>) -> f32
     }
     let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
     return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+}
+
+// O(1) fast-path Sun Volumetric Shadow lookup (Sun Ortho slot is always at slot 0 with meta.x == 0xFFFFu)
+fn fog_sample_sun_vol_shadow(world_pos: vec3<f32>) -> f32 {
+    if ((fog_u.dims_flags.w & 4u) == 0u || (vol_u.counts.z & 4u) == 0u || arrayLength(&vol_shadow_slots) == 0u) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[0u];
+    if (sl.slot_meta.z == 0u || sl.slot_meta.x != 0xFFFFu) {
+        return 1.0;
+    }
+    return fog_sample_vol_shadow_slot_direct(0u, world_pos);
 }
 
 fn fog_sample_vol_shadow(light_idx: u32, world_pos: vec3<f32>) -> f32 {
@@ -316,8 +380,8 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
             let sun_dir = normalize(sun_l.dir_type_flags.xyz);
             let cos_t = dot(rd, sun_dir);
             let phase = vol_eval_hg(cos_t, aniso);
-            let csm_vis = fog_sample_dir_csm_shadow(wpos, lin_z);
-            let vol_vis = fog_sample_vol_shadow(0xFFFFu, wpos);
+            let csm_vis = fog_sample_dir_bvh_shadow(wpos, sun_dir);
+            let vol_vis = fog_sample_sun_vol_shadow(wpos);
             let cookie_tint = eval_dir_cookie_fog(wpos);
             in_light = in_light + sun_l.color_intensity.rgb * cookie_tint * (csm_vis * vol_vis * phase);
         }
@@ -409,24 +473,34 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Ambient Sky L2 SH (DC) + Directional L1 Surfel GI (blended smoothly with World RC C1 SH when active)
+    // 3. Ambient Sky L2 SH (DC) + Directional L1 Surfel GI (skip 6-fetch `sample_surfel_l1_fog` when RC coverage >= 0.99!)
     let show_sky = (light_u.debug_flags.x & 4u) != 0u;
     let show_vct = (light_u.debug_flags.x & 8u) != 0u;
     var sky_amb = vec3<f32>(0.0);
     if (show_sky && light_u.sky_zenith.w > 1e-4) {
         sky_amb = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     }
-    let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, wpos, 1.5, light_u.surfel_cascades);
-    var eff_sky_occ = clamp(l1_gi.sky_occ, 0.0, 1.0);
-    var eff_irrad_dc = l1_gi.irrad_dc * light_u.gi_weights.x;
-    var eff_dom_dir = l1_gi.dom_dir;
 
     let wrc_active = (wrc_u.screen_meta.w & 1u) != 0u;
     let far_valid = (wrc_u.screen_meta.w & 2u) != 0u && wrc_u.far_bounds.w > 1e-4;
     let near_cov = select(0.0, wrc_bounds_coverage(wpos, wrc_u.bounds), wrc_active);
     let far_cov = select(0.0, wrc_bounds_coverage_margin(wpos, wrc_u.far_bounds, 0.04), wrc_active && far_valid);
     let total_rc_cov = max(near_cov, far_cov);
-    if (total_rc_cov > 0.05 && light_u.gi_flags.y >= 2u) {
+    let use_rc = total_rc_cov > 0.05 && light_u.gi_flags.y >= 2u;
+
+    var eff_sky_occ = 0.0;
+    var eff_irrad_dc = vec3<f32>(0.0);
+    var eff_dom_dir = vec3<f32>(0.0, 1.0, 0.0);
+
+    // Skip expensive 6-face 3D surfel fetch whenever World RC completely covers this froxel (`total_rc_cov >= 0.99`)
+    if (!(use_rc && total_rc_cov >= 0.99) && (show_sky || (show_vct && light_u.gi_flags.y >= 1u))) {
+        let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, wpos, 1.5, light_u.surfel_cascades);
+        eff_sky_occ = clamp(l1_gi.sky_occ, 0.0, 1.0);
+        eff_irrad_dc = l1_gi.irrad_dc * light_u.gi_weights.x;
+        eff_dom_dir = l1_gi.dom_dir;
+    }
+
+    if (use_rc) {
         var rc_sh = GeomericsL1(vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0), vec4<f32>(0.0));
         if (near_cov >= 0.99) {
             rc_sh = sample_wrc_c1_sh(wrc_c1_sh, linear_sampler, wpos, wrc_u.bounds);
@@ -442,9 +516,15 @@ fn cs_volfog_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
         let rc_dom = rc_sh.sh1.xyz * 0.2126 + rc_sh.sh2.xyz * 0.7152 + rc_sh.sh3.xyz * 0.0722;
         let rc_dir = select(eff_dom_dir, normalize(rc_dom), dot(rc_dom, rc_dom) > 1e-6);
         let rc_occ = clamp(1.0 - rc_sh.sh0.w, 0.0, 1.0);
-        eff_sky_occ = mix(eff_sky_occ, rc_occ, total_rc_cov);
-        eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, total_rc_cov);
-        eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, total_rc_cov));
+        if (total_rc_cov >= 0.99) {
+            eff_sky_occ = rc_occ;
+            eff_irrad_dc = rc_sh.sh0.rgb;
+            eff_dom_dir = rc_dir;
+        } else {
+            eff_sky_occ = mix(eff_sky_occ, rc_occ, total_rc_cov);
+            eff_irrad_dc = mix(eff_irrad_dc, rc_sh.sh0.rgb, total_rc_cov);
+            eff_dom_dir = normalize(mix(eff_dom_dir, rc_dir, total_rc_cov));
+        }
     }
 
     sky_amb = sky_amb * (1.0 - eff_sky_occ);

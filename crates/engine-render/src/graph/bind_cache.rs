@@ -46,10 +46,64 @@ impl PhysicalBindingKey {
     }
 }
 
+const INLINE_BINDING_CAP: usize = 24;
+
+const ZERO_BINDING_KEY: PhysicalBindingKey = PhysicalBindingKey::Sampler { id: PhysicalId(0) };
+
+/// Zero-heap inline binding key list for WebGPU bind groups (falls back to heap only when > 24 slots).
+#[derive(Clone, Debug)]
+enum InlineBindingKeys {
+    Inline {
+        len: u8,
+        items: [PhysicalBindingKey; INLINE_BINDING_CAP],
+    },
+    Heap(Box<[PhysicalBindingKey]>),
+}
+
+impl InlineBindingKeys {
+    #[inline]
+    fn from_slice(bindings: &[PhysicalBindingKey]) -> Self {
+        if bindings.len() <= INLINE_BINDING_CAP {
+            let mut items = [ZERO_BINDING_KEY; INLINE_BINDING_CAP];
+            items[..bindings.len()].copy_from_slice(bindings);
+            Self::Inline {
+                len: bindings.len() as u8,
+                items,
+            }
+        } else {
+            Self::Heap(bindings.into())
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[PhysicalBindingKey] {
+        match self {
+            Self::Inline { len, items } => &items[..(*len as usize)],
+            Self::Heap(b) => b.as_ref(),
+        }
+    }
+}
+
+impl PartialEq for InlineBindingKeys {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for InlineBindingKeys {}
+
+impl std::hash::Hash for InlineBindingKeys {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct CacheKey {
     layout: LayoutKey,
-    bindings: Vec<PhysicalBindingKey>,
+    bindings: InlineBindingKeys,
 }
 
 struct CachedEntry {
@@ -103,7 +157,7 @@ impl BindGroupCache {
     {
         let key = CacheKey {
             layout,
-            bindings: bindings.to_vec(),
+            bindings: InlineBindingKeys::from_slice(bindings),
         };
         if let Some(entry) = self.entries.get_mut(&key) {
             entry.last_used_frame = self.frame_index;

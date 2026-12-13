@@ -54,23 +54,25 @@ fn cs_mpm_vol_splat(@builtin(global_invocation_id) gid: vec3<u32>) {
             continue;
         }
         let uvw = clamp(lp + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(0.999));
-        let gc = vec3<i32>(floor(uvw * 32.0));
-        let weight_fixed = u32(clamp(sl.params_b.w * sp.pos_opacity.w * 256.0, 4.0, 2048.0));
+        // 2x2x2 trilinear splat kernel (8 atomics/splat vs 27 = 3.4x less global atomic contention!)
+        let fcoord = clamp(uvw * 32.0 - vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(30.999));
+        let base = vec3<u32>(floor(fcoord));
+        let frac = clamp(fcoord - vec3<f32>(base), vec3<f32>(0.0), vec3<f32>(1.0));
+        let weight_total = clamp(sl.params_b.w * sp.pos_opacity.w * 768.0, 8.0, 6144.0);
+        let slot_z_base = s * 32u;
 
-        // 3x3x3 soft splat kernel around particle voxel
-        for (var dz = -1; dz <= 1; dz = dz + 1) {
-            let z = gc.z + dz;
-            if (z < 0 || z >= 32) { continue; }
-            for (var dy = -1; dy <= 1; dy = dy + 1) {
-                let y = gc.y + dy;
-                if (y < 0 || y >= 32) { continue; }
-                for (var dx = -1; dx <= 1; dx = dx + 1) {
-                    let x = gc.x + dx;
-                    if (x < 0 || x >= 32) { continue; }
-                    let dist2 = dx * dx + dy * dy + dz * dz;
-                    let w = select(weight_fixed >> 2u, select(weight_fixed >> 1u, weight_fixed, dist2 == 0), dist2 <= 1);
-                    let flat = ((s * 32u + u32(z)) * 32u + u32(y)) * 32u + u32(x);
-                    atomicAdd(&mpm_accum[flat], w);
+        for (var dz = 0u; dz < 2u; dz = dz + 1u) {
+            let wz = select(1.0 - frac.z, frac.z, dz != 0u);
+            let z_off = (slot_z_base + base.z + dz) * 1024u;
+            for (var dy = 0u; dy < 2u; dy = dy + 1u) {
+                let wyz = wz * select(1.0 - frac.y, frac.y, dy != 0u);
+                let yz_off = z_off + (base.y + dy) * 32u;
+                for (var dx = 0u; dx < 2u; dx = dx + 1u) {
+                    let w_f = wyz * select(1.0 - frac.x, frac.x, dx != 0u) * weight_total;
+                    let w = u32(w_f);
+                    if (w > 0u) {
+                        atomicAdd(&mpm_accum[yz_off + base.x + dx], w);
+                    }
                 }
             }
         }

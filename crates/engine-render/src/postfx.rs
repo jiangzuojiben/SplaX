@@ -1,7 +1,7 @@
 use bytemuck::{Pod, Zeroable};
 use engine_core::render_settings::{
-    ColorManagementSettings, GlyphAsciiSettings, PainterlyMedium, PainterlyReliefLightMode,
-    PainterlySettings, PostProcessSettings, RenderSettings,
+    ColorManagementSettings, CustomLutDomain, GlyphAsciiSettings, PainterlyMedium,
+    PainterlyReliefLightMode, PainterlySettings, PostProcessSettings, RenderSettings,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
@@ -51,10 +51,23 @@ pub struct CombineLutUniform {
 
 impl CombineLutUniform {
     pub fn from_settings(c: &ColorManagementSettings) -> Self {
+        Self::from_settings_with_ext(c, !c.custom_lut_uri.trim().is_empty())
+    }
+
+    pub fn from_settings_with_ext(c: &ColorManagementSettings, has_ext_lut: bool) -> Self {
         let shadows_max = c.shadows_max.clamp(0.01, 0.9);
         let highlights_min = c.highlights_min.clamp(shadows_max, 2.0);
+        let ext_intensity = c.custom_lut_intensity.clamp(0.0, 1.0);
+        let ext_mode = if has_ext_lut && ext_intensity > 1e-4 {
+            match c.custom_lut_domain {
+                CustomLutDomain::SrgbDisplay => 1u32,
+                CustomLutDomain::LinearWorking => 2u32,
+            }
+        } else {
+            0u32
+        };
         Self {
-            flags: [c.working_space as u32, c.tonemapper as u32, 0, 0],
+            flags: [c.working_space as u32, c.tonemapper as u32, ext_mode, 0],
             film_a: [
                 c.film.slope.clamp(0.1, 3.0),
                 c.film.toe.clamp(0.05, 1.0),
@@ -65,7 +78,7 @@ impl CombineLutUniform {
                 c.film.white_clip.clamp(0.0, 0.25),
                 c.white_temp_k.clamp(1000.0, 15000.0),
                 c.white_tint.clamp(-1.0, 1.0),
-                0.0,
+                ext_intensity,
             ],
             smh_ranges: [
                 shadows_max,

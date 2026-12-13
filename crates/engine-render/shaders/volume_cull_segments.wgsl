@@ -21,6 +21,12 @@ struct CameraUniform {
 @group(0) @binding(5) var gbuf_depth: texture_2d<f32>;
 
 var<workgroup> wg_max_depth_bits: atomic<u32>;
+// Parallel per-volume intersection intervals computed across lanes 0..31
+var<workgroup> wg_vol_enter: array<f32, 32>;
+var<workgroup> wg_vol_exit: array<f32, 32>;
+// 5 conservative tile rays computed in parallel by lanes 0..4
+var<workgroup> wg_ray_ro: array<vec3<f32>, 5>;
+var<workgroup> wg_ray_rd: array<vec3<f32>, 5>;
 // Up to 4 candidate volumes per tile: (vol_idx, t_enter, t_exit)
 var<workgroup> wg_cand_idx: array<u32, 4>;
 var<workgroup> wg_cand_enter: array<f32, 4>;
@@ -154,15 +160,38 @@ fn cs_cull_segments(
         return;
     }
 
+    let vdims = vec2<u32>(vol_u.dims.x, vol_u.dims.y);
     if (lidx == 0u) {
         atomicStore(&wg_max_depth_bits, 0u);
         wg_cand_count = 0u;
+    }
+    if (lidx < 5u) {
+        let inv_v = vec2<f32>(1.0 / f32(vdims.x), 1.0 / f32(vdims.y));
+        let uv_min = vec2<f32>(f32(wid.x * 8u), f32(wid.y * 8u)) * inv_v;
+        let uv_max = vec2<f32>(f32(min((wid.x + 1u) * 8u, vdims.x)), f32(min((wid.y + 1u) * 8u, vdims.y))) * inv_v;
+        let uv_ctr = (uv_min + uv_max) * 0.5;
+        var r_uv = uv_ctr;
+        if (lidx == 1u) {
+            r_uv = vec2<f32>(uv_min.x, uv_min.y);
+        } else if (lidx == 2u) {
+            r_uv = vec2<f32>(uv_max.x, uv_min.y);
+        } else if (lidx == 3u) {
+            r_uv = vec2<f32>(uv_min.x, uv_max.y);
+        } else if (lidx == 4u) {
+            r_uv = vec2<f32>(uv_max.x, uv_max.y);
+        }
+        let r = compute_camera_ray(r_uv);
+        wg_ray_ro[lidx] = r[0];
+        wg_ray_rd[lidx] = r[1];
+    }
+    if (lidx < 32u) {
+        wg_vol_enter[lidx] = 1e9;
+        wg_vol_exit[lidx] = -1.0;
     }
     workgroupBarrier();
 
     // 1. Reduce max scene depth across the 8x8 virtual pixel tile (float >= 0 preserves bit order!)
     let px = vec2<u32>(wid.x * 8u + lid.x, wid.y * 8u + lid.y);
-    let vdims = vec2<u32>(vol_u.dims.x, vol_u.dims.y);
     let clamped_px = min(px, vdims - vec2<u32>(1u));
     let raw_d = textureLoad(gbuf_depth, vec2<i32>(clamped_px), 0).r;
     let far_plane = max(cam.params.z, 120.0);
@@ -172,13 +201,55 @@ fn cs_cull_segments(
     atomicMax(&wg_max_depth_bits, bitcast<u32>(tile_ray_limit));
     workgroupBarrier();
 
-    if (lidx != 0u) {
+    let vol_count = min(vol_u.counts.x, 32u);
+    let tile_idx = wid.y * tiles_x + wid.x;
+
+    // Uniform early-out across the entire workgroup when there are no volumes
+    if (vol_count == 0u) {
+        if (lidx == 0u) {
+            var empty_seg: TileSegmentGpu;
+            empty_seg.vol_indices = 0xFFFFFFFFu;
+            empty_seg.seg_masks = 0u;
+            empty_seg.seg_depths[0] = 0u;
+            empty_seg.seg_depths[1] = 0u;
+            empty_seg.seg_depths[2] = 0u;
+            empty_seg.seg_depths[3] = 0u;
+            empty_seg._pad0 = 0u;
+            empty_seg._pad1 = 0u;
+            tile_segments[tile_idx] = empty_seg;
+        }
         return;
     }
 
+    // 2. Parallel per-volume 5-ray OBB + 3D Bitmask DDA test across lanes 0..vol_count-1
     let max_t = bitcast<f32>(atomicLoad(&wg_max_depth_bits));
-    let vol_count = min(vol_u.counts.x, 32u);
-    let tile_idx = wid.y * tiles_x + wid.x;
+    if (lidx < vol_count) {
+        let vol = volumes[lidx];
+        if (vol.albedo_density.w > 1e-5 || vol.blackbody_proc.y > 1e-5 || dot(vol.emissive_absorb.xyz, vec3<f32>(1.0)) > 1e-5) {
+            var t_enter = 1e9;
+            var t_exit = -1.0;
+            for (var ri = 0u; ri < 5u; ri = ri + 1u) {
+                let ro_l = (vol.world_to_local * vec4<f32>(wg_ray_ro[ri], 1.0)).xyz;
+                let rd_l = (vol.world_to_local * vec4<f32>(wg_ray_rd[ri], 0.0)).xyz;
+                let h = vol_ray_unit_box(ro_l, rd_l, max_t);
+                if (h.y > h.x) {
+                    let td = dda_tighten_bitmask(vol, ro_l, rd_l, h.x, h.y);
+                    if (td.y > td.x) {
+                        t_enter = min(t_enter, td.x);
+                        t_exit = max(t_exit, td.y);
+                    }
+                }
+            }
+            wg_vol_enter[lidx] = t_enter;
+            wg_vol_exit[lidx] = t_exit;
+        }
+    }
+    workgroupBarrier();
+
+    // 3. Lane 0 collects top-4 nearest overlapping volumes from LDS and sorts the 8 depth events
+    if (lidx != 0u) {
+        return;
+    }
 
     var out_seg: TileSegmentGpu;
     out_seg.vol_indices = 0xFFFFFFFFu;
@@ -190,88 +261,10 @@ fn cs_cull_segments(
     out_seg._pad0 = 0u;
     out_seg._pad1 = 0u;
 
-    if (vol_count == 0u) {
-        tile_segments[tile_idx] = out_seg;
-        return;
-    }
-
-    // Build 5 conservative sample rays across the 8x8 tile (center + 4 corners)
-    let inv_v = vec2<f32>(1.0 / f32(vdims.x), 1.0 / f32(vdims.y));
-    let uv_min = vec2<f32>(f32(wid.x * 8u), f32(wid.y * 8u)) * inv_v;
-    let uv_max = vec2<f32>(f32(min((wid.x + 1u) * 8u, vdims.x)), f32(min((wid.y + 1u) * 8u, vdims.y))) * inv_v;
-    let uv_ctr = (uv_min + uv_max) * 0.5;
-
-    let r0 = compute_camera_ray(uv_ctr);
-    let r1 = compute_camera_ray(vec2<f32>(uv_min.x, uv_min.y));
-    let r2 = compute_camera_ray(vec2<f32>(uv_max.x, uv_min.y));
-    let r3 = compute_camera_ray(vec2<f32>(uv_min.x, uv_max.y));
-    let r4 = compute_camera_ray(vec2<f32>(uv_max.x, uv_max.y));
-
     var c_count = 0u;
     for (var vi = 0u; vi < vol_count; vi = vi + 1u) {
-        let vol = volumes[vi];
-        if (vol.albedo_density.w <= 1e-5 && vol.blackbody_proc.y <= 1e-5 && dot(vol.emissive_absorb.xyz, vec3<f32>(1.0)) <= 1e-5) {
-            continue;
-        }
-        var t_enter = 1e9;
-        var t_exit = -1.0;
-
-        // Test all 5 tile rays against volume OBB (+ Occupancy Bitmask DDA on center ray)
-        let ro0 = (vol.world_to_local * vec4<f32>(r0[0], 1.0)).xyz;
-        let rd0 = (vol.world_to_local * vec4<f32>(r0[1], 0.0)).xyz;
-        let h0 = vol_ray_unit_box(ro0, rd0, max_t);
-        if (h0.y > h0.x) {
-            let td0 = dda_tighten_bitmask(vol, ro0, rd0, h0.x, h0.y);
-            if (td0.y > td0.x) {
-                t_enter = min(t_enter, td0.x);
-                t_exit = max(t_exit, td0.y);
-            }
-        }
-
-        let ro1 = (vol.world_to_local * vec4<f32>(r1[0], 1.0)).xyz;
-        let rd1 = (vol.world_to_local * vec4<f32>(r1[1], 0.0)).xyz;
-        let h1 = vol_ray_unit_box(ro1, rd1, max_t);
-        if (h1.y > h1.x) {
-            let td1 = dda_tighten_bitmask(vol, ro1, rd1, h1.x, h1.y);
-            if (td1.y > td1.x) {
-                t_enter = min(t_enter, td1.x);
-                t_exit = max(t_exit, td1.y);
-            }
-        }
-
-        let ro2 = (vol.world_to_local * vec4<f32>(r2[0], 1.0)).xyz;
-        let rd2 = (vol.world_to_local * vec4<f32>(r2[1], 0.0)).xyz;
-        let h2 = vol_ray_unit_box(ro2, rd2, max_t);
-        if (h2.y > h2.x) {
-            let td2 = dda_tighten_bitmask(vol, ro2, rd2, h2.x, h2.y);
-            if (td2.y > td2.x) {
-                t_enter = min(t_enter, td2.x);
-                t_exit = max(t_exit, td2.y);
-            }
-        }
-
-        let ro3 = (vol.world_to_local * vec4<f32>(r3[0], 1.0)).xyz;
-        let rd3 = (vol.world_to_local * vec4<f32>(r3[1], 0.0)).xyz;
-        let h3 = vol_ray_unit_box(ro3, rd3, max_t);
-        if (h3.y > h3.x) {
-            let td3 = dda_tighten_bitmask(vol, ro3, rd3, h3.x, h3.y);
-            if (td3.y > td3.x) {
-                t_enter = min(t_enter, td3.x);
-                t_exit = max(t_exit, td3.y);
-            }
-        }
-
-        let ro4 = (vol.world_to_local * vec4<f32>(r4[0], 1.0)).xyz;
-        let rd4 = (vol.world_to_local * vec4<f32>(r4[1], 0.0)).xyz;
-        let h4 = vol_ray_unit_box(ro4, rd4, max_t);
-        if (h4.y > h4.x) {
-            let td4 = dda_tighten_bitmask(vol, ro4, rd4, h4.x, h4.y);
-            if (td4.y > td4.x) {
-                t_enter = min(t_enter, td4.x);
-                t_exit = max(t_exit, td4.y);
-            }
-        }
-
+        let t_enter = wg_vol_enter[vi];
+        let t_exit = wg_vol_exit[vi];
         if (t_exit > t_enter) {
             if (c_count < 4u) {
                 wg_cand_idx[c_count] = vi;

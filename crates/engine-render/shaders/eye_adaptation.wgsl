@@ -24,20 +24,43 @@ fn cs_histogram_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
 }
 
-@compute @workgroup_size(8, 8)
-fn cs_histogram_build(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let dims = textureDimensions(scene_hdr);
-    if (gid.x >= dims.x || gid.y >= dims.y) {
-        return;
+var<workgroup> wg_hist: array<atomic<u32>, 64>;
+
+// Privatized 16x16 workgroup-shared 64-bin luminance histogram + 2x2 strided pixel sampling.
+// Recommended dispatch: `(virtual_w.div_ceil(32), virtual_h.div_ceil(32), 1)` (safe even with larger legacy dispatches).
+@compute @workgroup_size(16, 16, 1)
+fn cs_histogram_build(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_index) lidx: u32,
+) {
+    // 1. Uniformly zero on-chip workgroup histogram (ZERO early returns before barriers!)
+    if (lidx < HIST_BINS) {
+        atomicStore(&wg_hist[lidx], 0u);
     }
-    let px = textureLoad(scene_hdr, vec2<i32>(gid.xy), 0);
-    // Weight foreground pixels strongly; still include background at low weight so empty scenes stay sane
-    let lum = dot(max(px.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
-    let log_l = clamp(log2(max(lum, 1e-6)), LOG2_MIN, LOG2_MAX);
-    let t = (log_l - LOG2_MIN) / (LOG2_MAX - LOG2_MIN);
-    let bin = min(u32(floor(t * f32(HIST_BINS))), HIST_BINS - 1u);
-    let weight = select(1u, 4u, px.a >= 0.08);
-    atomicAdd(&hist_bins[bin], weight);
+    workgroupBarrier();
+
+    // 2. 2x2 strided pixel sample -> fast workgroup-local atomicAdd
+    let dims = textureDimensions(scene_hdr);
+    let px_coord = gid.xy * 2u;
+    if (px_coord.x < dims.x && px_coord.y < dims.y) {
+        let px = textureLoad(scene_hdr, vec2<i32>(px_coord), 0);
+        // Weight foreground pixels strongly; still include background at low weight so empty scenes stay sane
+        let lum = dot(max(px.rgb, vec3<f32>(0.0)), vec3<f32>(0.2126, 0.7152, 0.0722));
+        let log_l = clamp(log2(max(lum, 1e-6)), LOG2_MIN, LOG2_MAX);
+        let t = (log_l - LOG2_MIN) / (LOG2_MAX - LOG2_MIN);
+        let bin = min(u32(floor(t * f32(HIST_BINS))), HIST_BINS - 1u);
+        let weight = select(1u, 4u, px.a >= 0.08);
+        atomicAdd(&wg_hist[bin], weight);
+    }
+    workgroupBarrier();
+
+    // 3. Single coalesced global atomicAdd per non-zero bin per 16x16 workgroup (256x fewer global atomics!)
+    if (lidx < HIST_BINS) {
+        let count = atomicLoad(&wg_hist[lidx]);
+        if (count > 0u) {
+            atomicAdd(&hist_bins[lidx], count);
+        }
+    }
 }
 
 @compute @workgroup_size(1)

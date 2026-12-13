@@ -187,7 +187,9 @@ fn cs_seed_vote(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cols0 = stroke_draw.grid_l01.x;
         let t0 = (cand.ipx.y / TILE_L0) * cols0 + (cand.ipx.x / TILE_L0);
         if (t0 < stroke_draw.caps.x && t0 < tile_len) {
-            atomicMin(&tile_min_hash[t0], cand.hash_val);
+            if (cand.hash_val < atomicLoad(&tile_min_hash[t0])) {
+                atomicMin(&tile_min_hash[t0], cand.hash_val);
+            }
         }
     }
     if (cand.allow_l1) {
@@ -196,7 +198,9 @@ fn cs_seed_vote(@builtin(global_invocation_id) gid: vec3<u32>) {
         let local1 = (cand.ipx.y / TILE_L1) * cols1 + (cand.ipx.x / TILE_L1);
         let t1 = off1 + local1;
         if (local1 < stroke_draw.caps.y && t1 < tile_len) {
-            atomicMin(&tile_min_hash[t1], cand.hash_val);
+            if (cand.hash_val < atomicLoad(&tile_min_hash[t1])) {
+                atomicMin(&tile_min_hash[t1], cand.hash_val);
+            }
         }
     }
     if (cand.allow_l2) {
@@ -205,7 +209,9 @@ fn cs_seed_vote(@builtin(global_invocation_id) gid: vec3<u32>) {
         let local2 = (cand.ipx.y / TILE_L2) * cols2 + (cand.ipx.x / TILE_L2);
         let t2 = off2 + local2;
         if (local2 < stroke_draw.caps.z && t2 < tile_len) {
-            atomicMin(&tile_min_hash[t2], cand.hash_val);
+            if (cand.hash_val < atomicLoad(&tile_min_hash[t2])) {
+                atomicMin(&tile_min_hash[t2], cand.hash_val);
+            }
         }
     }
 }
@@ -223,7 +229,7 @@ fn cs_seed_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (cand.allow_l0) {
         let cols0 = stroke_draw.grid_l01.x;
         let t0 = (cand.ipx.y / TILE_L0) * cols0 + (cand.ipx.x / TILE_L0);
-        if (t0 < stroke_draw.caps.x && t0 < tile_len) {
+        if (t0 < stroke_draw.caps.x && t0 < tile_len && atomicLoad(&tile_min_hash[t0]) == cand.hash_val) {
             let ex = atomicCompareExchangeWeak(&tile_min_hash[t0], cand.hash_val, 0xFFFFFFFFu);
             if (ex.exchanged) {
                 let slot = atomicAdd(&stroke_draw.draw_l0.instance_count, 1u);
@@ -238,7 +244,7 @@ fn cs_seed_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         let off1 = stroke_draw.grid_l2.z;
         let local1 = (cand.ipx.y / TILE_L1) * cols1 + (cand.ipx.x / TILE_L1);
         let t1 = off1 + local1;
-        if (local1 < stroke_draw.caps.y && t1 < tile_len) {
+        if (local1 < stroke_draw.caps.y && t1 < tile_len && atomicLoad(&tile_min_hash[t1]) == cand.hash_val) {
             let ex = atomicCompareExchangeWeak(&tile_min_hash[t1], cand.hash_val, 0xFFFFFFFFu);
             if (ex.exchanged) {
                 let slot = atomicAdd(&stroke_draw.draw_l1.instance_count, 1u);
@@ -254,7 +260,7 @@ fn cs_seed_emit(@builtin(global_invocation_id) gid: vec3<u32>) {
         let off2 = stroke_draw.grid_l2.w;
         let local2 = (cand.ipx.y / TILE_L2) * cols2 + (cand.ipx.x / TILE_L2);
         let t2 = off2 + local2;
-        if (local2 < stroke_draw.caps.z && t2 < tile_len) {
+        if (local2 < stroke_draw.caps.z && t2 < tile_len && atomicLoad(&tile_min_hash[t2]) == cand.hash_val) {
             let ex = atomicCompareExchangeWeak(&tile_min_hash[t2], cand.hash_val, 0xFFFFFFFFu);
             if (ex.exchanged) {
                 let slot = atomicAdd(&stroke_draw.draw_l2.instance_count, 1u);

@@ -41,10 +41,12 @@ struct ProjectedSplat {
 struct VsOut {
     @invariant @builtin(position) clip_pos: vec4<f32>,
     @location(0) px_offset: vec2<f32>,
-    @location(1) conic_opacity: vec4<f32>,
-    @location(2) inv_axes: vec4<f32>,
-    @location(3) @interpolate(flat) meta_bits: u32,
-    @location(4) @interpolate(flat) flags_bits: u32,
+    @location(1) @interpolate(flat) conic_opacity: vec4<f32>,
+    @location(2) local_uv: vec2<f32>,
+    @location(3) @interpolate(flat) eigen_axes: vec4<f32>,
+    @location(4) @interpolate(flat) eigen_sigmas: vec2<f32>,
+    @location(5) @interpolate(flat) meta_bits: u32,
+    @location(6) @interpolate(flat) flags_bits: u32,
 };
 
 const QUAD_CORNERS = array<vec2<f32>, 6>(
@@ -99,11 +101,16 @@ fn vs_main(
     let ndc_x = (px.x / vw) * 2.0 - 1.0;
     let ndc_y = 1.0 - (px.y / vh) * 2.0;
     let hw_z = compute_splat_hw_z(p.center_depth_radius.z, cam.params.y, cam.params.z, splat_idx);
+    let s1 = 1.0 / max(1.85 * len1, 1e-4);
+    let s2 = 1.0 / max(1.85 * len2, 1e-4);
+    let local_uv = vec2<f32>(dot(offset_px, p.inv_axes.xy), dot(offset_px, p.inv_axes.zw));
 
     out.clip_pos = vec4<f32>(ndc_x, ndc_y, hw_z, 1.0);
     out.px_offset = offset_px;
     out.conic_opacity = p.conic_opacity;
-    out.inv_axes = p.inv_axes;
+    out.local_uv = local_uv;
+    out.eigen_axes = vec4<f32>(u1.x, u1.y, u2.x, u2.y);
+    out.eigen_sigmas = vec2<f32>(s1, s2);
     out.meta_bits = bitcast<u32>(p.normal_meta.w);
     out.flags_bits = p.entity_meta.w;
     return out;
@@ -138,13 +145,13 @@ fn fs_main(in: VsOut) {
     var alpha = 0.0;
     if (footprint_id == 0u) {
         if (analytic_cell) {
-            let len1 = length(in.inv_axes.xy);
-            let len2 = length(in.inv_axes.zw);
-            let u1 = select(vec2<f32>(1.0, 0.0), in.inv_axes.xy / max(len1, 1e-6), len1 > 1e-6);
-            let u2 = select(vec2<f32>(0.0, 1.0), in.inv_axes.zw / max(len2, 1e-6), len2 > 1e-6);
-            let s1 = 1.0 / max(1.85 * len1, 1e-4);
-            let s2 = 1.0 / max(1.85 * len2, 1e-4);
-            let cov = eval_elongated_gaussian_cell_cov(d, u1, u2, s1, s2);
+            let cov = eval_elongated_gaussian_cell_cov(
+                d,
+                in.eigen_axes.xy,
+                in.eigen_axes.zw,
+                in.eigen_sigmas.x,
+                in.eigen_sigmas.y,
+            );
             if (cov <= 1e-3) {
                 discard;
             }
@@ -157,19 +164,22 @@ fn fs_main(in: VsOut) {
             alpha = opacity * exp(power);
         }
     } else {
-        let u_local = vec2<f32>(
-            dot(d, in.inv_axes.xy),
-            dot(d, in.inv_axes.zw)
-        );
+        let u_local = in.local_uv;
         if (abs(u_local.x) > 1.2 || abs(u_local.y) > 1.2) {
             discard;
         }
-        let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
-        let col = f32(footprint_id);
-        let row = f32(seed & 3u);
-        let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
-        let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
-        let sdf_d = (enc_d - 0.5) * 2.0;
+        var sdf_d: f32;
+        if (footprint_id == 1u) {
+            // Analytical HardDisc fast-path (exact match to `footprint_atlas.rs`: `length(p) - 0.88`, zero tex fetch!)
+            sdf_d = length(u_local) - 0.88;
+        } else {
+            let tile_uv = clamp(u_local / 2.5 + vec2<f32>(0.5, 0.5), vec2<f32>(0.02), vec2<f32>(0.98));
+            let col = f32(footprint_id);
+            let row = f32(seed & 3u);
+            let atlas_uv = vec2<f32>((col + tile_uv.x) / 8.0, (row + tile_uv.y) / 4.0);
+            let enc_d = textureSampleLevel(footprint_atlas, atlas_sampler, atlas_uv, 0.0).r;
+            sdf_d = (enc_d - 0.5) * 2.0;
+        }
 
         let softness = max(style.splat_params.z, 0.01);
         let fw = fwidth(sdf_d);

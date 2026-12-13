@@ -286,19 +286,23 @@ fn cs_bloom_kernel_vfft_normalize(
 // PER-FRAME 3-DISPATCH FUSED FFT CONVOLUTION (`bloom_pass`)
 // ═══════════════════════════════════════════════════════════════════════════
 
-// P1: Exposure + 4-Tap Karis Prefilter + Soft Threshold / Boost + Isotropic ROI Zero-Pad + Horiz R2C FFT
-// Dispatch: (1, FFT_N, 1)
+// P1: Exposure + 4-Tap Karis Prefilter + Soft Threshold / Boost + Active ROI Horiz R2C FFT
+// Dispatch: (1, roi_h, 1) — skips padded top/bottom rows completely (safe even if dispatched as (1, FFT_N, 1))!
 @compute @workgroup_size(WG_SIZE)
 fn cs_bloom_prefilter_hfft(
     @builtin(workgroup_id) wg_id: vec3<u32>,
     @builtin(local_invocation_id) lid: vec3<u32>,
 ) {
-    let y = wg_id.y;
+    let ry = wg_id.y;
     let tid = lid.x;
     let roi_w = bloom_u.dims_a.y;
     let roi_h = bloom_u.dims_a.z;
+    if (ry >= roi_h) {
+        return;
+    }
     let pad_x = bloom_u.dims_a.w & 0xFFFFu;
     let pad_y = (bloom_u.dims_a.w >> 16u) & 0xFFFFu;
+    let y = pad_y + ry;
 
     let src_dims = max(vec2<f32>(textureDimensions(scene_hdr, 0)), vec2<f32>(1.0));
     let texel = vec2<f32>(1.0) / src_dims;
@@ -307,14 +311,13 @@ fn cs_bloom_prefilter_hfft(
     let knee = bloom_u.params_a.y;
     let clamp_max = bloom_u.params_b.w;
 
-    let in_y = (y >= pad_y) && (y < pad_y + roi_h);
-    let v = (f32(i32(y) - i32(pad_y)) + 0.5) / max(f32(roi_h), 1.0);
+    let v = (f32(ry) + 0.5) / max(f32(roi_h), 1.0);
 
     var b_vals: array<f32, ELEMS_PER_THREAD>;
     for (var i: u32 = 0u; i < ELEMS_PER_THREAD; i = i + 1u) {
         let x = tid + i * WG_SIZE;
         var col = vec3<f32>(0.0);
-        if (in_y && x >= pad_x && x < pad_x + roi_w) {
+        if (x >= pad_x && x < pad_x + roi_w) {
             let u = (f32(x - pad_x) + 0.5) / max(f32(roi_w), 1.0);
             let uv = vec2<f32>(u, v);
 
@@ -356,6 +359,7 @@ fn cs_bloom_prefilter_hfft(
 }
 
 // P2: Fused Vertical Forward C2C FFT + Spectral Complex Kernel Multiply + Vertical Inverse C2C FFT
+// Zero-fills padded rows outside `[pad_y, pad_y + roi_h)` directly in LDS (zero VRAM reads/writes for padded rows!)
 // Dispatch: (FFT_HALF, 3, 1) — each workgroup exclusively owns column (k, ch) in-place!
 @compute @workgroup_size(WG_SIZE)
 fn cs_bloom_vfft_convolve_vifft(
@@ -366,10 +370,17 @@ fn cs_bloom_vfft_convolve_vifft(
     let ch = wg_id.y;
     let tid = lid.x;
     let plane_base = ch * PLANE_STRIDE + k;
+    let roi_h = bloom_u.dims_a.z;
+    let pad_y = (bloom_u.dims_a.w >> 16u) & 0xFFFFu;
+    let y_end = pad_y + roi_h;
 
     for (var i: u32 = 0u; i < ELEMS_PER_THREAD; i = i + 1u) {
         let y = tid + i * WG_SIZE;
-        smem[bit_reverse(y)] = freq_rw[plane_base + y * FFT_HALF];
+        var val = vec2<f32>(0.0);
+        if (y >= pad_y && y < y_end) {
+            val = freq_rw[plane_base + y * FFT_HALF];
+        }
+        smem[bit_reverse(y)] = val;
     }
     workgroupBarrier();
 
@@ -421,7 +432,9 @@ fn cs_bloom_vfft_convolve_vifft(
 
     for (var i: u32 = 0u; i < ELEMS_PER_THREAD; i = i + 1u) {
         let y = tid + i * WG_SIZE;
-        freq_rw[plane_base + y * FFT_HALF] = smem[y];
+        if (y >= pad_y && y < y_end) {
+            freq_rw[plane_base + y * FFT_HALF] = smem[y];
+        }
     }
 }
 

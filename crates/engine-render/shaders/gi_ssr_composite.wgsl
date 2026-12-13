@@ -390,8 +390,37 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let mat_ao = f32(pbr_u.b) / 255.0;
 
     let ao_dims = vec2<i32>(textureDimensions(ao_bent_tex));
-    let ao_px = clamp(vec2<i32>(floor(in.uv * vec2<f32>(ao_dims))), vec2<i32>(0), ao_dims - vec2<i32>(1));
-    let ao_bent = textureLoad(ao_bent_tex, ao_px, 0);
+    var ao_bent: vec4<f32>;
+    if (ao_dims.x == dims.x && ao_dims.y == dims.y) {
+        ao_bent = textureLoad(ao_bent_tex, px, 0);
+    } else {
+        // Joint depth-aware 2x2 bilateral upsample for half-resolution `hybrid_ao_bent`
+        // (uses `textureLoad` to stay 100% compatible with unfilterable BGL binding 5 while keeping razor-sharp silhouettes!)
+        let fcoord = in.uv * vec2<f32>(ao_dims) - vec2<f32>(0.5);
+        let base = vec2<i32>(floor(fcoord));
+        let frac = clamp(fcoord - vec2<f32>(base), vec2<f32>(0.0), vec2<f32>(1.0));
+        let inv_ao_dims = vec2<f32>(1.0) / vec2<f32>(ao_dims);
+        let dims_f = vec2<f32>(dims);
+        let depth_sigma = max(depth * 0.08, 0.12);
+        var sum_val = vec4<f32>(0.0);
+        var sum_w = 0.0;
+        for (var dy = 0; dy < 2; dy = dy + 1) {
+            let wy = select(1.0 - frac.y, frac.y, dy != 0);
+            for (var dx = 0; dx < 2; dx = dx + 1) {
+                let wx = select(1.0 - frac.x, frac.x, dx != 0);
+                let np = clamp(base + vec2<i32>(dx, dy), vec2<i32>(0), ao_dims - vec2<i32>(1));
+                let sample_uv = (vec2<f32>(np) + vec2<f32>(0.5)) * inv_ao_dims;
+                let gpx = clamp(vec2<i32>(floor(sample_uv * dims_f)), vec2<i32>(0), dims - vec2<i32>(1));
+                let nd = textureLoad(gbuf_depth, gpx, 0).r;
+                let d_diff = abs(nd - depth) / depth_sigma;
+                let dw = exp(-d_diff * d_diff);
+                let w = wx * wy * max(dw, 1e-3);
+                sum_val = sum_val + textureLoad(ao_bent_tex, np, 0) * w;
+                sum_w = sum_w + w;
+            }
+        }
+        ao_bent = sum_val / max(sum_w, 1e-4);
+    }
     let combined_ao = select(1.0, clamp(mat_ao * ao_bent.w, 0.05, 1.0), show_ao);
     let bent_n = select(n, normalize(ao_bent.xyz), show_ao && dot(ao_bent.xyz, ao_bent.xyz) > 1e-4);
 
@@ -450,11 +479,11 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         let d3 = normalize(n * 0.5 + onb[1] * 0.866);
         let d4 = normalize(n * 0.5 - onb[1] * 0.866);
 
-        let c0 = trace_surfel_cone(cone_origin, d0, local_vox, 0.577, 14);
-        let c1 = trace_surfel_cone(cone_origin, d1, local_vox, 0.577, 12);
-        let c2 = trace_surfel_cone(cone_origin, d2, local_vox, 0.577, 12);
-        let c3 = trace_surfel_cone(cone_origin, d3, local_vox, 0.577, 12);
-        let c4 = trace_surfel_cone(cone_origin, d4, local_vox, 0.577, 12);
+        let c0 = trace_surfel_cone(cone_origin, d0, local_vox, 0.577, 10);
+        let c1 = trace_surfel_cone(cone_origin, d1, local_vox, 0.577, 9);
+        let c2 = trace_surfel_cone(cone_origin, d2, local_vox, 0.577, 9);
+        let c3 = trace_surfel_cone(cone_origin, d3, local_vox, 0.577, 9);
+        let c4 = trace_surfel_cone(cone_origin, d4, local_vox, 0.577, 9);
 
         let vct_diff = (c0.rgb * 0.28 + (c1.rgb + c2.rgb + c3.rgb + c4.rgb) * 0.18) * light_u.gi_weights.x;
         let vct_occ = clamp(c0.a * 0.28 + (c1.a + c2.a + c3.a + c4.a) * 0.18, 0.0, 1.0);
@@ -468,32 +497,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         indirect_diff = vct_combined_diff;
     }
 
-    // ─── 3-Band Specular Reflections: Hi-Z SSR -> Aniso VCT Spec (eff_rough < 0.65) -> Rough RC / Occluded Sky ─
+    // ─── 3-Band Specular Reflections: Evaluate Hi-Z SSR FIRST -> Skip 12-Step VCT Spec when ssr_blend >= 0.98 ─
     let eff_rough = select(surf.roughness, min(surf.roughness, surf.clear_coat_roughness), surf.shading_model == SHADING_CLEAR_COAT);
     let ssr_max_rough = clamp(light_u.rc_gi_params.x, 0.05, 0.75);
     let wrc_sky_occ = select(0.0, (1.0 - wrc_sample.sky_t) * wrc_cov, wrc_valid);
 
-    if (wrc_valid && wrc_cov > 0.98 && eff_rough >= 0.65) {
-        // Rough specular: direct World RC directional Geomerics lookup skips VCT specular cone
-        let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
-        indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), rough_rc_spec, wrc_cov);
-    } else if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
-        let spec_aperture = clamp(mix(0.08, 0.65, eff_rough * eff_rough), 0.08, 0.65);
-        let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, local_vox, spec_aperture, 12);
-        let vct_spec = vct_spec_c.rgb * light_u.gi_weights.x;
-        let spec_sky_occ = max(max(vct_sky_occ, wrc_sky_occ), clamp(vct_spec_c.a / 0.90, 0.0, 1.0));
-        let vct_or_sky = mix(sky_spec * (1.0 - spec_sky_occ), vct_spec, clamp(vct_spec_c.a, 0.0, 1.0));
-        if (wrc_valid && eff_rough >= 0.65) {
-            let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
-            indirect_spec = mix(vct_or_sky, rough_rc_spec, wrc_cov);
-        } else {
-            indirect_spec = vct_or_sky;
-        }
-        vct_only_col = vct_only_col + vct_spec * clamp(vct_spec_c.a, 0.0, 1.0) * 0.35;
-    } else if (wrc_valid) {
-        indirect_spec = sky_spec * (1.0 - wrc_sky_occ);
-    }
-
+    var ssr_hit_rad = vec3<f32>(0.0);
+    var ssr_blend = 0.0;
     if (gi_tier >= 2u && show_ssr && light_u.gi_weights.z > 0.001 && eff_rough < ssr_max_rough) {
         let px_w = hiz_px_world_size(cam.viewport_focal, cam.params, depth, dims);
         let ssr_max_dist = clamp(light_u.surfel_bounds.w * 0.55, 3.0, 16.0);
@@ -514,12 +524,41 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
             let hlpx = clamp(vec2<i32>(floor(ssr_hit.xy * vec2<f32>(ldims))), vec2<i32>(0), ldims - vec2<i32>(1));
             let hit_n = decode_octahedral_normal(textureLoad(gbuf_normal, hpx, 0).xy);
             let back_w = smoothstep(-0.35, 0.15, -dot(hit_n, r_vec));
-            let hit_rad = karis_clamp(textureLoad(direct_hdr, hlpx, 0).rgb, 6.0);
+            ssr_hit_rad = karis_clamp(textureLoad(direct_hdr, hlpx, 0).rgb, 6.0);
             let rough_fade = clamp((ssr_max_rough - eff_rough) / max(min(0.12, ssr_max_rough * 0.45), 1e-4), 0.0, 1.0);
             let grazing_fade = clamp(0.65 + 0.35 * (1.0 - NoV), 0.0, 1.0);
-            let ssr_blend = clamp(ssr_hit.w * rough_fade * grazing_fade * mix(0.35, 1.0, back_w) * light_u.gi_weights.z, 0.0, 0.96);
-            indirect_spec = mix(indirect_spec, hit_rad, ssr_blend);
-            ssr_only_col = hit_rad * ssr_blend;
+            ssr_blend = clamp(ssr_hit.w * rough_fade * grazing_fade * mix(0.35, 1.0, back_w) * light_u.gi_weights.z, 0.0, 1.0);
+            ssr_only_col = ssr_hit_rad * ssr_blend;
+        }
+    }
+
+    if (ssr_blend >= 0.90 && debug_mode != 25u) {
+        indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), ssr_hit_rad, ssr_blend);
+    } else {
+        let use_rough_rc_spec = eff_rough >= 0.60 || (eff_rough >= 0.48 && surf.metallic < 0.15);
+        if (wrc_valid && wrc_cov > 0.98 && use_rough_rc_spec) {
+            // Rough / matte dielectric specular: direct World RC directional Geomerics lookup skips VCT specular cone
+            let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
+            indirect_spec = mix(sky_spec * (1.0 - wrc_sky_occ), rough_rc_spec, wrc_cov);
+        } else if (show_vct && gi_tier >= 1u && light_u.gi_weights.x > 0.001) {
+            let spec_aperture = clamp(mix(0.08, 0.65, eff_rough * eff_rough), 0.08, 0.65);
+            let vct_spec_c = trace_surfel_cone(cone_origin, r_vec, local_vox, spec_aperture, 9);
+            let vct_spec = vct_spec_c.rgb * light_u.gi_weights.x;
+            let spec_sky_occ = max(max(vct_sky_occ, wrc_sky_occ), clamp(vct_spec_c.a / 0.90, 0.0, 1.0));
+            let vct_or_sky = mix(sky_spec * (1.0 - spec_sky_occ), vct_spec, clamp(vct_spec_c.a, 0.0, 1.0));
+            if (wrc_valid && use_rough_rc_spec) {
+                let rough_rc_spec = eval_geomerics_l1(wrc_sample.sh, r_vec).rgb;
+                indirect_spec = mix(vct_or_sky, rough_rc_spec, wrc_cov);
+            } else {
+                indirect_spec = vct_or_sky;
+            }
+            vct_only_col = vct_only_col + vct_spec * clamp(vct_spec_c.a, 0.0, 1.0) * 0.35;
+        } else if (wrc_valid) {
+            indirect_spec = sky_spec * (1.0 - wrc_sky_occ);
+        }
+
+        if (ssr_blend > 0.0) {
+            indirect_spec = mix(indirect_spec, ssr_hit_rad, ssr_blend);
         }
     }
 

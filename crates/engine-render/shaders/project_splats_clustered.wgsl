@@ -100,31 +100,30 @@ fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
     return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
 }
 
-@compute @workgroup_size(256)
-fn cs_project_clusters(
-    @builtin(workgroup_id) wg_id: vec3<u32>,
-    @builtin(local_invocation_id) lid_v: vec3<u32>
-) {
-    let phase = draw_indirect.cluster_state.w;
-    let base_cluster = select(0u, draw_indirect.cluster_state.x, phase != 0u);
-    let c_slot = base_cluster + wg_id.x;
-    let lid = lid_v.x;
-    let slot = c_slot * 256u + lid;
+const PROJ_FLAG_HAS_SPLAT_ANIM: u32 = 1u << 22u;
+const PROJ_FLAG_WORLD_LIVE: u32 = 1u << 23u;
 
-    sort_keys[slot] = 0xFFFFFFFFu;
-    sort_vals[slot] = 0u;
+var<workgroup> wg_cluster: SplatClusterGpu;
+var<workgroup> wg_inst: GpuInstance;
+var<workgroup> wg_n_mat: mat3x3<f32>;
+var<workgroup> wg_m_va: mat3x3<f32>;
+var<workgroup> wg_m_va_t: mat3x3<f32>;
+var<workgroup> wg_cnt_earlyz: atomic<u32>;
+var<workgroup> wg_cnt_translucent: atomic<u32>;
+var<workgroup> wg_cnt_vol: atomic<u32>;
 
-    let cluster = vis_clusters[c_slot];
-    let count = cluster.count_opacity_flags & 0x1FFu;
-    if (lid >= count) {
-        return;
-    }
-
-    let idx = cluster.first_splat + lid;
-    if (idx >= style.counts_debug.x) {
-        return;
-    }
-
+// Returns: 0u = culled, 1u = opaque_earlyz, 2u = translucent/sorted, 3u = vol_media
+fn project_cluster_splat(
+    idx: u32,
+    slot: u32,
+    lid: u32,
+    count: u32,
+    cluster: SplatClusterGpu,
+    inst: GpuInstance,
+    n_mat: mat3x3<f32>,
+    m_va: mat3x3<f32>,
+    m_va_t: mat3x3<f32>,
+) -> u32 {
     // Phase 4B + M5: Deterministic In-Cluster Prefix LOD:
     // - Boundary-ordered SPXG v2 clusters (`CLUSTER_FLAG_BOUNDARY_ORDERED`, bit 4) preserve
     //   outer silhouettes & high-contrast creases first via direct importance rank `lid`.
@@ -136,24 +135,24 @@ fn cs_project_clusters(
         let rank = select(reverseBits(lid) >> 24u, lid, is_boundary_ordered);
         if (f32(rank) >= lod_k) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
         let fade = clamp(lod_k - f32(rank), 0.0, 1.0);
         lod_scale_boost = clamp(sqrt(f32(count) / max(lod_k, 1.0)), 1.0, 2.5) * smoothstep(0.0, 1.0, fade);
         if (lod_scale_boost < 0.05) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
+    }
+
+    let inst_flags = inst.entity_id_flags.z;
+    if ((inst_flags & 1u) == 0u) {
+        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+        return 0u;
     }
 
     let s = raw_splats[idx];
     let inst_idx = cluster.instance_idx;
-    let inst = instances[inst_idx];
-    let inst_flags = inst.entity_id_flags.z;
-    if ((inst_flags & 1u) == 0u) {
-        projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
-    }
 
     var meta_bits = bitcast<u32>(s.cov1_kind.w);
     var mat_id = inst.entity_id_flags.w;
@@ -192,7 +191,7 @@ fn cs_project_clusters(
     }
     if (!(opacity > 0.001)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let normal_anim_bits = bitcast<u32>(s.anim_extra.w);
@@ -212,20 +211,10 @@ fn cs_project_clusters(
 
     let is_world_live = (inst_flags & 2u) != 0u;
     var world_pos = s.pos_density.xyz;
-    let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
     if (!is_world_live) {
         world_pos = (inst.model * vec4<f32>(world_pos, 1.0)).xyz;
         if (!is_vol_media) {
-            let cof0 = cross(a_mat[1], a_mat[2]);
-            let cof1 = cross(a_mat[2], a_mat[0]);
-            let cof2 = cross(a_mat[0], a_mat[1]);
-            let det_a = dot(a_mat[0], cof0);
-            var wn: vec3<f32>;
-            if (abs(det_a) > 1e-12) {
-                wn = (mat3x3<f32>(cof0, cof1, cof2) * normal) / det_a;
-            } else {
-                wn = a_mat * normal;
-            }
+            let wn = n_mat * normal;
             if (dot(wn, wn) > 1e-12) {
                 normal = normalize(wn);
             } else {
@@ -244,19 +233,19 @@ fn cs_project_clusters(
     let far = cam.params.z;
     if (!(depth > near && depth < far)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let clip = cam.proj * view_pos;
     if (abs(clip.w) < 1e-6) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
     let ndc = clip.xyz / clip.w;
     let ndc_lim = select(1.35, 1.85, is_vol_media);
     if (ndc.x < -ndc_lim || ndc.x > ndc_lim || ndc.y < -ndc_lim || ndc.y > ndc_lim || ndc.z < 0.0 || ndc.z > 1.0) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let vw = cam.viewport_focal.x;
@@ -272,18 +261,13 @@ fn cs_project_clusters(
     }
     let s2 = scale_mult * scale_mult;
 
-    var sigma = mat3x3<f32>(
+    let sigma = mat3x3<f32>(
         vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
         vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
         vec3<f32>(s.cov0_color.z, s.cov1_kind.y,  s.cov1_kind.z)
     );
-    if (!is_world_live) {
-        sigma = a_mat * sigma * transpose(a_mat);
-    }
-    sigma = sigma * s2;
-
-    let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-    let cov_view = w_rot * sigma * transpose(w_rot);
+    // Uses workgroup-hoisted `m_va = select(w_rot * a_mat, w_rot, is_world_live)` (saves 2 mat3 multiplies/splat!)
+    let cov_view = (m_va * sigma * m_va_t) * s2;
 
     var j0: vec3<f32>;
     var j1: vec3<f32>;
@@ -333,10 +317,12 @@ fn cs_project_clusters(
         let cull_min = select(0.10, 0.025, bayer_alpha);
         if (eff_peak < cull_min) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
         let eig_theta = 0.5 * atan2(2.0 * b, a0 - c0);
-        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c0 > a0), abs(b) <= 1e-6 && abs(a0 - c0) <= 1e-6);
+        let cov_tr0 = max(a0 + c0, 1e-6);
+        let eig_iso0 = abs(b) <= 1e-4 * cov_tr0 && abs(a0 - c0) <= 1e-4 * cov_tr0;
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), vec2<f32>(1.0, 0.0), eig_iso0);
         let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
         let inv_s1 = 1.0 / max(1.85 * s1_raw, 1e-3);
@@ -358,14 +344,14 @@ fn cs_project_clusters(
         let det = a * c - b * b;
         if (det <= 1e-6) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
         if (!is_vol_media && !bayer_alpha) {
             let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
             opacity = opacity * mip_comp;
             if (opacity < 0.14) {
                 projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-                return;
+                return 0u;
             }
         }
 
@@ -388,7 +374,9 @@ fn cs_project_clusters(
         }
 
         let eig_theta = 0.5 * atan2(2.0 * b, a - c);
-        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
+        let cov_tr = max(a + c, 1e-6);
+        let eig_iso = abs(b) <= 1e-4 * cov_tr && abs(a - c) <= 1e-4 * cov_tr;
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), vec2<f32>(1.0, 0.0), eig_iso);
         let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
         let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
@@ -407,7 +395,7 @@ fn cs_project_clusters(
     if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
         center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let col_bits = bitcast<u32>(s.cov0_color.w);
@@ -483,8 +471,7 @@ fn cs_project_clusters(
 
         sort_keys[slot] = encode_back_to_front_depth_key(depth, true);
         sort_vals[slot] = idx;
-        atomicAdd(&draw_indirect.vol.instance_count, 1u);
-        return;
+        return 3u;
     }
 
     let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (seed_row << 24u);
@@ -498,7 +485,16 @@ fn cs_project_clusters(
     let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
     let analytic_flag = select(0u, 1u << 21u, analytic_cell);
-    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag | analytic_flag;
+    let has_splat_anim = ((style.counts_debug.w & 1u) != 0u) && (anim_mode != 0u) && (anim_mode < 64u);
+    let anim_flag = select(0u, PROJ_FLAG_HAS_SPLAT_ANIM, has_splat_anim);
+    let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
+    let outline_flags = (outline_group_u & 0x7FFFu)
+        | (palette_mode << 16u)
+        | (pixel_override << 18u)
+        | tint_flag
+        | analytic_flag
+        | anim_flag
+        | world_live_flag;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
     projected[idx] = ProjectedSplat(
@@ -515,13 +511,117 @@ fn cs_project_clusters(
     if (is_opaque_earlyz) {
         sort_keys[slot] = 0xFFFFFFFEu;
         sort_vals[slot] = idx;
-        atomicAdd(&draw_indirect.opaque_earlyz.instance_count, 1u);
-        if (phase != 0u) {
-            atomicAdd(&draw_indirect.opaque_earlyz_p2.instance_count, 1u);
-        }
+        return 1u;
     } else {
         sort_keys[slot] = encode_back_to_front_depth_key(depth, false);
         sort_vals[slot] = idx;
-        atomicAdd(&draw_indirect.opaque.instance_count, 1u);
+        return 2u;
+    }
+}
+
+@compute @workgroup_size(256)
+fn cs_project_clusters(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let phase = draw_indirect.cluster_state.w;
+    let base_cluster = select(0u, draw_indirect.cluster_state.x, phase != 0u);
+    let c_slot = base_cluster + wg_id.x;
+    let lid = lid_v.x;
+    let slot = c_slot * 256u + lid;
+
+    sort_keys[slot] = 0xFFFFFFFFu;
+    sort_vals[slot] = 0u;
+
+    // Uniformly hoist cluster metadata, owning instance, normal cofactor matrix & `w_rot * a_mat`
+    // ONCE per 256-splat workgroup, and initialize workgroup-local atomic counters.
+    if (lid == 0u) {
+        atomicStore(&wg_cnt_earlyz, 0u);
+        atomicStore(&wg_cnt_translucent, 0u);
+        atomicStore(&wg_cnt_vol, 0u);
+
+        let c = vis_clusters[c_slot];
+        wg_cluster = c;
+        let inst_len = arrayLength(&instances);
+        let safe_inst_idx = select(0u, c.instance_idx, c.instance_idx < inst_len);
+        let inst = instances[safe_inst_idx];
+        wg_inst = inst;
+
+        let inst_flags = inst.entity_id_flags.z;
+        let is_world_live = (inst_flags & 2u) != 0u;
+        let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
+        if ((inst_flags & 1u) != 0u && !is_world_live) {
+            let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+            let cof0 = cross(a_mat[1], a_mat[2]);
+            let cof1 = cross(a_mat[2], a_mat[0]);
+            let cof2 = cross(a_mat[0], a_mat[1]);
+            let det_a = dot(a_mat[0], cof0);
+            if (abs(det_a) > 1e-12) {
+                let max_cof = max(max(length(cof0), length(cof1)), max(length(cof2), 1e-20));
+                let sgn = select(1.0, -1.0, det_a < 0.0);
+                wg_n_mat = mat3x3<f32>(cof0, cof1, cof2) * (sgn / max_cof);
+            } else {
+                wg_n_mat = a_mat;
+            }
+            let m_va = w_rot * a_mat;
+            wg_m_va = m_va;
+            wg_m_va_t = transpose(m_va);
+        } else {
+            wg_n_mat = mat3x3<f32>(
+                vec3<f32>(1.0, 0.0, 0.0),
+                vec3<f32>(0.0, 1.0, 0.0),
+                vec3<f32>(0.0, 0.0, 1.0)
+            );
+            wg_m_va = w_rot;
+            wg_m_va_t = transpose(w_rot);
+        }
+    }
+    workgroupBarrier();
+
+    let cluster = wg_cluster;
+    let count = cluster.count_opacity_flags & 0x1FFu;
+    let idx = cluster.first_splat + lid;
+    var kind = 0u;
+    if (lid < count && idx < style.counts_debug.x) {
+        kind = project_cluster_splat(
+            idx,
+            slot,
+            lid,
+            count,
+            cluster,
+            wg_inst,
+            wg_n_mat,
+            wg_m_va,
+            wg_m_va_t,
+        );
+    }
+
+    if (kind == 1u) {
+        atomicAdd(&wg_cnt_earlyz, 1u);
+    } else if (kind == 2u) {
+        atomicAdd(&wg_cnt_translucent, 1u);
+    } else if (kind == 3u) {
+        atomicAdd(&wg_cnt_vol, 1u);
+    }
+
+    workgroupBarrier();
+
+    // Flush aggregated counters ONCE per workgroup (256x less global atomic contention!)
+    if (lid == 0u) {
+        let n_ez = atomicLoad(&wg_cnt_earlyz);
+        if (n_ez > 0u) {
+            atomicAdd(&draw_indirect.opaque_earlyz.instance_count, n_ez);
+            if (phase != 0u) {
+                atomicAdd(&draw_indirect.opaque_earlyz_p2.instance_count, n_ez);
+            }
+        }
+        let n_tr = atomicLoad(&wg_cnt_translucent);
+        if (n_tr > 0u) {
+            atomicAdd(&draw_indirect.opaque.instance_count, n_tr);
+        }
+        let n_vol = atomicLoad(&wg_cnt_vol);
+        if (n_vol > 0u) {
+            atomicAdd(&draw_indirect.vol.instance_count, n_vol);
+        }
     }
 }

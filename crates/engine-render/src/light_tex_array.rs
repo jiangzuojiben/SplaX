@@ -150,6 +150,8 @@ pub struct LightTextureArray {
     array_view: wgpu::TextureView,
     array_view_id: PhysicalId,
     mip_views: Vec<Vec<wgpu::TextureView>>, // [layer][mip]
+    /// Pre-created immutable mip-downsample bind groups `[layer][mip - 1]` for `mip in 1..LIGHT_TEX_MIPS`.
+    mip_down_bgs: Vec<Vec<wgpu::BindGroup>>,
     bgl: wgpu::BindGroupLayout,
     blit_pipeline: wgpu::RenderPipeline,
     mip_down_pipeline: wgpu::RenderPipeline,
@@ -284,11 +286,34 @@ impl LightTextureArray {
             ..Default::default()
         });
 
+        let mut mip_down_bgs = Vec::with_capacity(MAX_LIGHT_TEX_LAYERS);
+        for layer in 0..MAX_LIGHT_TEX_LAYERS {
+            let mut layer_bgs = Vec::with_capacity((LIGHT_TEX_MIPS as usize).saturating_sub(1));
+            for mip in 1..(LIGHT_TEX_MIPS as usize) {
+                layer_bgs.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("light_tex_mip_down_bg"),
+                    layout: &bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: wgpu::BindingResource::TextureView(&mip_views[layer][mip - 1]),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::Sampler(&linear_sampler),
+                        },
+                    ],
+                }));
+            }
+            mip_down_bgs.push(layer_bgs);
+        }
+
         Self {
             _texture: texture,
             array_view,
             array_view_id: PhysicalId::next(),
             mip_views,
+            mip_down_bgs,
             bgl,
             blit_pipeline,
             mip_down_pipeline,
@@ -357,22 +382,9 @@ impl LightTextureArray {
                 rpass.draw(0..3, 0..1);
             }
 
-            // Passes 1..9: 9-tap tent/Gaussian downsample mip `m-1` -> mip `m`
+            // Passes 1..9: 9-tap tent/Gaussian downsample mip `m-1` -> mip `m` (pre-created bind groups)
             for mip in 1..(LIGHT_TEX_MIPS as usize) {
-                let down_bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("light_tex_mip_down_bg"),
-                    layout: &self.bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: wgpu::BindingResource::TextureView(&self.mip_views[layer][mip - 1]),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::Sampler(&self.linear_sampler),
-                        },
-                    ],
-                });
+                let down_bg = &self.mip_down_bgs[layer][mip - 1];
                 let mut rpass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
                     label: Some("light_tex_mip_down"),
                     color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -388,7 +400,7 @@ impl LightTextureArray {
                     occlusion_query_set: None,
                 });
                 rpass.set_pipeline(&self.mip_down_pipeline);
-                rpass.set_bind_group(0, &down_bg, &[]);
+                rpass.set_bind_group(0, down_bg, &[]);
                 rpass.draw(0..3, 0..1);
             }
         }

@@ -66,6 +66,7 @@ const SURFEL_DIM: u32 = 32u;
 const SURFEL_CASCADES: u32 = 4u;
 const SURFEL_FACES: u32 = 6u;
 const SURFEL_VOXELS_PER_FACE: u32 = 32768u;
+const SURFEL_U32S_PER_CASCADE: u32 = SURFEL_FACES * SURFEL_VOXELS_PER_FACE * 4u; // 786432
 const SURFEL_TOTAL_DIRECTED: u32 = 786432u;
 const FIXED_SCALE: f32 = 256.0;
 
@@ -76,8 +77,7 @@ const FIXED_SCALE: f32 = 256.0;
 @group(0) @binding(4) var<storage, read> splat_instance_ids: array<u32>;
 @group(0) @binding(5) var<storage, read> materials: array<MaterialGpu>;
 @group(0) @binding(6) var<storage, read_write> surfel_accum: array<atomic<u32>>;
-@group(0) @binding(7) var dir_shadow_map: texture_depth_2d;
-@group(0) @binding(8) var shadow_cmp_sampler: sampler_comparison;
+@group(0) @binding(7) var<storage, read> bvh_nodes: array<ShadowBvhNodeGpu>;
 @group(0) @binding(9) var surfel_vol_prev: texture_3d<f32>;
 @group(0) @binding(10) var linear_sampler: sampler;
 @group(0) @binding(11) var surfel_vol_dst: texture_storage_3d<rgba16float, write>;
@@ -131,38 +131,78 @@ fn eval_sky_sh_diffuse_gi(n: vec3<f32>) -> vec3<f32> {
     return max(rgb, vec3<f32>(0.0));
 }
 
-fn sample_dir_shadow_surfel(world_pos: vec3<f32>, normal: vec3<f32>) -> f32 {
-    if (light_u.shadow_flags.x == 0u) {
+fn sample_dir_shadow_surfel(world_pos: vec3<f32>, normal: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if ((light_u.shadow_flags.x & 2u) == 0u) {
         return 1.0;
     }
-    let biased = world_pos + normal * max(light_u.shadow_params.y * 2.0, 0.03);
-    let clip0 = light_u.dir_shadow_vp[0] * vec4<f32>(biased, 1.0);
-    let ndc0 = clip0.xyz / max(abs(clip0.w), 1e-5);
-    let uv0 = vec2<f32>(ndc0.x * 0.5 + 0.5, 0.5 - ndc0.y * 0.5);
-    if (uv0.x >= 0.02 && uv0.x <= 0.98 && uv0.y >= 0.02 && uv0.y <= 0.98 && ndc0.z >= 0.0 && ndc0.z <= 1.0) {
-        let atlas_uv = vec2<f32>(uv0.x * 0.5, uv0.y);
-        return textureSampleCompareLevel(
-            dir_shadow_map,
-            shadow_cmp_sampler,
-            atlas_uv,
-            clamp(ndc0.z - light_u.shadow_params.x * 1.5, 0.0, 1.0)
-        );
+    let node_count = u32(max(light_u.dir_shadow_splits.x, 0.0));
+    if (node_count == 0u) {
+        return 1.0;
     }
-    if (light_u.shadow_flags.z > 1u) {
-        let clip1 = light_u.dir_shadow_vp[1] * vec4<f32>(biased, 1.0);
-        let ndc1 = clip1.xyz / max(abs(clip1.w), 1e-5);
-        let uv1 = vec2<f32>(ndc1.x * 0.5 + 0.5, 0.5 - ndc1.y * 0.5);
-        if (uv1.x >= 0.02 && uv1.x <= 0.98 && uv1.y >= 0.02 && uv1.y <= 0.98 && ndc1.z >= 0.0 && ndc1.z <= 1.0) {
-            let atlas_uv = vec2<f32>(0.5 + uv1.x * 0.5, uv1.y);
-            return textureSampleCompareLevel(
-                dir_shadow_map,
-                shadow_cmp_sampler,
-                atlas_uv,
-                clamp(ndc1.z - light_u.shadow_params.x * 2.0, 0.0, 1.0)
-            );
+    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let ro = world_pos + normal * max(local_vox * 0.55, 0.05);
+    let inv_rd = safe_inv_dir(sun_dir);
+    let t_max = 96.0;
+
+    var stack: array<u32, 32>;
+    var sp = 0u;
+    let root = bvh_nodes[0u];
+    let root_hit = ray_aabb_slab(ro, inv_rd, root.aabb_min, root.aabb_max, 0.0, t_max);
+    if (root_hit.x <= root_hit.y) {
+        stack[0u] = 0u;
+        sp = 1u;
+    }
+
+    var trans = 1.0;
+    while (sp > 0u) {
+        sp = sp - 1u;
+        let idx = stack[sp];
+        if (idx >= node_count) {
+            continue;
+        }
+        let node = bvh_nodes[idx];
+        let is_leaf = (node.node_meta & 0x80000000u) != 0u;
+        if (is_leaf) {
+            let hit = ray_aabb_slab(ro, inv_rd, node.aabb_min, node.aabb_max, 0.0, t_max);
+            // Skip self-containing cluster AABB (`hit.x <= 1e-3`) so walls do not self-occlude bounce GI
+            if (hit.x <= hit.y && hit.x > 0.02) {
+                let max_op = f32(node.node_meta & 0xFFu) / 255.0;
+                trans = trans * (1.0 - clamp(max_op * 1.05, 0.0, 1.0));
+                if (trans < 0.04) {
+                    return 0.0;
+                }
+            }
+        } else {
+            let left_idx = node.left_or_cluster;
+            let right_idx = left_idx + 1u;
+            var hit_l = vec2<f32>(1.0, 0.0);
+            var hit_r = vec2<f32>(1.0, 0.0);
+            if (left_idx < node_count) {
+                let nl = bvh_nodes[left_idx];
+                hit_l = ray_aabb_slab(ro, inv_rd, nl.aabb_min, nl.aabb_max, 0.0, t_max);
+            }
+            if (right_idx < node_count) {
+                let nr = bvh_nodes[right_idx];
+                hit_r = ray_aabb_slab(ro, inv_rd, nr.aabb_min, nr.aabb_max, 0.0, t_max);
+            }
+            let ok_l = hit_l.x <= hit_l.y;
+            let ok_r = hit_r.x <= hit_r.y;
+            if (ok_l && ok_r) {
+                if (hit_l.x < hit_r.x) {
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                } else {
+                    if (sp + 1u < 32u) { stack[sp] = left_idx; sp = sp + 1u; }
+                    if (sp + 1u < 32u) { stack[sp] = right_idx; sp = sp + 1u; }
+                }
+            } else if (ok_l && sp + 1u < 32u) {
+                stack[sp] = left_idx; sp = sp + 1u;
+            } else if (ok_r && sp + 1u < 32u) {
+                stack[sp] = right_idx; sp = sp + 1u;
+            }
         }
     }
-    return 1.0;
+    return clamp(trans, 0.0, 1.0);
 }
 
 fn eval_single_local_light_surfel(l: GpuLight, world_pos: vec3<f32>, n: vec3<f32>) -> vec3<f32> {
@@ -237,6 +277,21 @@ fn cs_surfel_clear(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (idx < SURFEL_TOTAL_DIRECTED * 4u) {
         atomicStore(&surfel_accum[idx], 0u);
     }
+}
+
+// Cascade-masked clear entry point (requires `@binding(1) light_u` + `@binding(6) surfel_accum`):
+// Skips inactive cascades in `light_u.surfel_meta.z` so 1-cascade updates touch 25% of memory!
+@compute @workgroup_size(64, 1, 1)
+fn cs_surfel_clear_masked(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= SURFEL_TOTAL_DIRECTED * 4u) {
+        return;
+    }
+    let cascade = idx / SURFEL_U32S_PER_CASCADE;
+    if ((light_u.surfel_meta.z & (1u << cascade)) == 0u) {
+        return;
+    }
+    atomicStore(&surfel_accum[idx], 0u);
 }
 
 fn accum_surfel_face(
@@ -400,10 +455,10 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
     let bounce_albedo = min(diffuse_albedo, vec3<f32>(0.88));
     let emissive = mat.emissive_sss.xyz;
 
-    // 1. Direct Sun + CSM shadow
+    // 1. Direct Sun + Coarse Cluster-BVH Shadow
     let sun_dir = normalize(style.sun_relight.xyz);
     let nol = max(dot(n, sun_dir), 0.0);
-    let shadow_vis = sample_dir_shadow_surfel(world_pos, n);
+    let shadow_vis = sample_dir_shadow_surfel(world_pos, n, sun_dir);
     let sun_rad = style.sun_color.rgb * style.sun_color.w * PI;
     var direct_bounce = diffuse_albedo * INV_PI * sun_rad * nol * shadow_vis;
 
@@ -519,10 +574,10 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
                             let udir = delta / dlen;
                             let p_a = ray_o + delta * 0.35;
                             let p_b = ray_o + delta * 0.72;
-                            var wall_a = sample_surfel_smooth_aniso(surfel_vol_prev, linear_sampler, p_a, -udir, c0_vox, light_u.surfel_prev_cascades).a;
-                            wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol_prev, linear_sampler, p_b, -udir, c0_vox, light_u.surfel_prev_cascades).a);
+                            var wall_a = sample_surfel_fast_aniso(surfel_vol_prev, linear_sampler, p_a, -udir, c0_vox, light_u.surfel_prev_cascades).a;
+                            wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol_prev, linear_sampler, p_b, -udir, c0_vox, light_u.surfel_prev_cascades).a);
                             if (dlen * 0.72 > c0_vox * 1.15) {
-                                wall_a = max(wall_a, sample_surfel_smooth_aniso(surfel_vol_prev, linear_sampler, p_b, udir, c0_vox, light_u.surfel_prev_cascades).a);
+                                wall_a = max(wall_a, sample_surfel_fast_aniso(surfel_vol_prev, linear_sampler, p_b, udir, c0_vox, light_u.surfel_prev_cascades).a);
                             }
                             vis = smoothstep(0.42, 0.10, clamp(wall_a, 0.0, 1.0));
                         }
@@ -685,16 +740,17 @@ fn cs_surfel_inject(@builtin(global_invocation_id) gid: vec3<u32>) {
 
 @compute @workgroup_size(4, 4, 4)
 fn cs_surfel_resolve(@builtin(global_invocation_id) gid: vec3<u32>) {
-    if (gid.x >= SURFEL_DIM * 3u || gid.y >= SURFEL_DIM * 2u || gid.z >= SURFEL_DIM * SURFEL_CASCADES) {
+    // Workgroup-uniform cascade mask early-out BEFORE coordinate math (skips 75% of voxels on 1-cascade frames!)
+    let cascade = gid.z / SURFEL_DIM;
+    if (cascade >= SURFEL_CASCADES || (light_u.surfel_meta.z & (1u << cascade)) == 0u) {
+        return;
+    }
+    if (gid.x >= SURFEL_DIM * 3u || gid.y >= SURFEL_DIM * 2u) {
         return;
     }
     let col = gid.x / SURFEL_DIM;
     let row = gid.y / SURFEL_DIM;
     let face = row * 3u + col;
-    let cascade = gid.z / SURFEL_DIM;
-    if ((light_u.surfel_meta.z & (1u << cascade)) == 0u) {
-        return;
-    }
     let vx = gid.x % SURFEL_DIM;
     let vy = gid.y % SURFEL_DIM;
     let vz = gid.z % SURFEL_DIM;

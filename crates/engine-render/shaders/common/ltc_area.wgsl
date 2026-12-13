@@ -28,6 +28,7 @@ struct AreaLightRepPoint {
     dir: vec3<f32>,
     facing: f32,
     window_atten: f32,
+    barn_atten: f32,
 };
 
 // Shared closest/representative point + smooth radius window + barn-door attenuation
@@ -49,6 +50,7 @@ fn eval_area_light_rep_point(al: GpuAreaLight, world_pos: vec3<f32>) -> AreaLigh
 
     var rep_pos = l_pos;
     var facing = 1.0;
+    var barn_atten = 1.0;
 
     if (shape == AREA_SHAPE_TUBE) {
         let proj = clamp(dot(rel, l_r), -hw, hw);
@@ -57,10 +59,12 @@ fn eval_area_light_rep_point(al: GpuAreaLight, world_pos: vec3<f32>) -> AreaLigh
     } else {
         let plane_d = dot(rel, l_n);
         if (!two_sided && plane_d <= 1e-4) {
-            return AreaLightRepPoint(l_pos, l_pos - world_pos, 1e6, l_n, 0.0, 0.0);
+            return AreaLightRepPoint(l_pos, l_pos - world_pos, 1e6, l_n, 0.0, 0.0, 0.0);
         }
-        var lx = dot(rel, l_r);
-        var ly = dot(rel, l_u);
+        let raw_lx = dot(rel, l_r);
+        let raw_ly = dot(rel, l_u);
+        var lx = raw_lx;
+        var ly = raw_ly;
         if (shape == AREA_SHAPE_DISK) {
             let nx = lx / max(hw, 1e-4);
             let ny = ly / max(hh, 1e-4);
@@ -80,22 +84,22 @@ fn eval_area_light_rep_point(al: GpuAreaLight, world_pos: vec3<f32>) -> AreaLigh
         let to_c_len = max(length(rel), 1e-4);
         facing = clamp(abs_pd / to_c_len, 0.0, 1.0);
 
-        // Smooth Barn Door angular shaping (UE5 RectLight barn door model)
+        // Smooth Barn Door angular shaping (UE5 RectLight barn door model) — computed ONCE and reused by LTC!
         if (has_barn) {
             let cos_barn = al.area_params.y;
             let barn_len = al.area_params.z;
             let sin_barn = sqrt(max(1.0 - cos_barn * cos_barn, 1e-4));
             let tan_barn = sin_barn / max(cos_barn, 1e-3);
-            // Expand emitter edge along flaps by `barn_len * sin_barn` and forward by `barn_len * cos_barn`
             let eff_d = max(abs_pd - barn_len * cos_barn, 0.0);
             let allowed_x = hw + barn_len * sin_barn + eff_d * tan_barn;
             let allowed_y = hh + barn_len * sin_barn + eff_d * tan_barn;
-            let over_x = max(abs(dot(rel, l_r)) - allowed_x, 0.0);
-            let over_y = max(abs(dot(rel, l_u)) - allowed_y, 0.0);
+            let over_x = max(abs(raw_lx) - allowed_x, 0.0);
+            let over_y = max(abs(raw_ly) - allowed_y, 0.0);
             let fade_w = max(0.15 * max(abs_pd, 0.25), 0.05);
             let bx = 1.0 - smoothstep(0.0, fade_w, over_x);
             let by = 1.0 - smoothstep(0.0, fade_w, over_y);
-            facing = facing * bx * by;
+            barn_atten = bx * by;
+            facing = facing * barn_atten;
         }
     }
 
@@ -107,7 +111,7 @@ fn eval_area_light_rep_point(al: GpuAreaLight, world_pos: vec3<f32>) -> AreaLigh
     let win = clamp(1.0 - ratio_sq * ratio_sq, 0.0, 1.0);
     let window_atten = win * win;
     let dir = to_rep / dist;
-    return AreaLightRepPoint(rep_pos, to_rep, dist, dir, facing, window_atten);
+    return AreaLightRepPoint(rep_pos, to_rep, dist, dir, facing, window_atten, barn_atten);
 }
 
 // ─── LTC Core Math (Heitz et al. 2016) ───────────────────────────────────────
@@ -532,25 +536,78 @@ struct LtcAreaResult {
     spec_tex_rgb: vec3<f32>,
 };
 
-// Unified Area Light LTC Evaluator (Rect / Disk / Tube + Textured LTC Convolution) in Deferred PBR
-fn eval_ltc_area_light(
+// Pixel-constant LTC LUT & tangent basis cache hoisted ONCE before the area-light loop!
+struct LtcSurfaceCache {
+    minv: mat3x3<f32>,
+    w2t: mat3x3<f32>,
+    spec_fresnel: vec3<f32>,
+    roughness: f32,
+};
+
+fn prepare_ltc_surface_cache_with_basis(
     ltc_lut: texture_2d_array<f32>,
-    light_tex_array: texture_2d_array<f32>,
     samp: sampler,
-    al: GpuAreaLight,
-    world_pos: vec3<f32>,
+    w2t: mat3x3<f32>,
+    roughness: f32,
+    f0: vec3<f32>,
+    f90: f32,
+    NoV: f32
+) -> LtcSurfaceCache {
+    let lut_u = sqrt(clamp(1.0 - NoV, 0.0, 1.0));
+    let lut_v = clamp(roughness, 0.04, 1.0);
+    let lut_uv = vec2<f32>(lut_u, lut_v) * LTC_LUT_SCALE + vec2<f32>(LTC_LUT_BIAS);
+    let t1 = textureSampleLevel(ltc_lut, samp, lut_uv, 0, 0.0);
+    let t2 = textureSampleLevel(ltc_lut, samp, lut_uv, 1, 0.0);
+
+    let minv = mat3x3<f32>(
+        vec3<f32>(t1.x, 0.0, t1.z),
+        vec3<f32>(0.0,  1.0, 0.0 ),
+        vec3<f32>(t1.y, 0.0, t1.w)
+    );
+    let spec_fresnel = f0 * t2.x + vec3<f32>(f90) * t2.y;
+    return LtcSurfaceCache(minv, w2t, spec_fresnel, roughness);
+}
+
+fn prepare_ltc_surface_cache(
+    ltc_lut: texture_2d_array<f32>,
+    samp: sampler,
     n: vec3<f32>,
     v: vec3<f32>,
     roughness: f32,
     f0: vec3<f32>,
     f90: f32,
     NoV: f32
+) -> LtcSurfaceCache {
+    // Build orthonormal tangent frame around `n` with `+X` aligned to projected view vector `v`
+    let v_proj = v - n * dot(v, n);
+    let vp_len_sq = dot(v_proj, v_proj);
+    var t_x: vec3<f32>;
+    if (vp_len_sq > 1e-6) {
+        t_x = v_proj * inverseSqrt(vp_len_sq);
+    } else {
+        let up_h = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
+        t_x = normalize(cross(up_h, n));
+    }
+    let t_y = cross(n, t_x);
+    let w2t = transpose(mat3x3<f32>(t_x, t_y, n));
+    return prepare_ltc_surface_cache_with_basis(ltc_lut, samp, w2t, roughness, f0, f90, NoV);
+}
+
+// Hoisted-cache Area Light LTC Evaluator: reuses pre-sampled LUT + tangent frame + rep.barn_atten.
+fn eval_ltc_area_light_cached(
+    ltc_lut: texture_2d_array<f32>,
+    light_tex_array: texture_2d_array<f32>,
+    samp: sampler,
+    al: GpuAreaLight,
+    world_pos: vec3<f32>,
+    cache: LtcSurfaceCache,
+    barn_atten: f32,
+    eval_diffuse: bool
 ) -> LtcAreaResult {
     let packed = bitcast<u32>(al.normal_packed.w);
     let shape = packed & 0xFu;
     let flags = (packed >> 16u) & 0xFFu;
     let two_sided = (flags & 1u) != 0u;
-    let has_barn = (flags & 4u) != 0u;
     let tex_slot = (packed >> 24u) & 0x1Fu;
     let has_tex = tex_slot < 16u;
 
@@ -567,39 +624,18 @@ fn eval_ltc_area_light(
         return LtcAreaResult(0.0, 0.0, vec3<f32>(0.0), vec3<f32>(1.0), vec3<f32>(1.0));
     }
 
-    // Lookup LTC M^{-1} (layer 0) and GGX split-sum Fresnel `[A, B]` (layer 1)
-    let lut_u = sqrt(clamp(1.0 - NoV, 0.0, 1.0));
-    let lut_v = clamp(roughness, 0.04, 1.0);
-    let lut_uv = vec2<f32>(lut_u, lut_v) * LTC_LUT_SCALE + vec2<f32>(LTC_LUT_BIAS);
-    let t1 = textureSampleLevel(ltc_lut, samp, lut_uv, 0, 0.0);
-    let t2 = textureSampleLevel(ltc_lut, samp, lut_uv, 1, 0.0);
-
-    let minv = mat3x3<f32>(
-        vec3<f32>(t1.x, 0.0, t1.z),
-        vec3<f32>(0.0,  1.0, 0.0 ),
-        vec3<f32>(t1.y, 0.0, t1.w)
-    );
-    let spec_fresnel = f0 * t2.x + vec3<f32>(f90) * t2.y;
-
-    // Build orthonormal tangent frame around `n` with `+X` aligned to projected view vector `v`
-    let v_proj = v - n * dot(v, n);
-    let vp_len_sq = dot(v_proj, v_proj);
-    var t_x: vec3<f32>;
-    if (vp_len_sq > 1e-6) {
-        t_x = v_proj * inverseSqrt(vp_len_sq);
-    } else {
-        let up_h = select(vec3<f32>(1.0, 0.0, 0.0), vec3<f32>(0.0, 1.0, 0.0), abs(n.y) < 0.96);
-        t_x = normalize(cross(up_h, n));
-    }
-    let t_y = cross(n, t_x);
-    // World -> Tangent matrix (rows = t_x, t_y, n)
-    let w2t = transpose(mat3x3<f32>(t_x, t_y, n));
+    let minv = cache.minv;
+    let w2t = cache.w2t;
 
     var diff_ff = 0.0;
     var spec_ff = 0.0;
     var diff_tex_rgb = vec3<f32>(1.0);
     var spec_tex_rgb = vec3<f32>(1.0);
     let uv_scale = al.vis_tex_params.zw;
+
+    let reuse_diff_as_spec = eval_diffuse
+        && cache.roughness >= 0.90
+        && dot(cache.spec_fresnel, vec3<f32>(1.0)) <= 0.18;
 
     if (shape == AREA_SHAPE_RECT) {
         let ex = l_r * hw;
@@ -613,42 +649,73 @@ fn eval_ltc_area_light(
         let q2 = c_t + ex_t + ey_t; // top-right (u=1, v=0)
         let q3 = c_t - ex_t + ey_t; // top-left (u=0, v=0)
 
-        let m0 = minv * q0;
-        let m1 = minv * q1;
-        let m2 = minv * q2;
-        let m3 = minv * q3;
+        // Exact upper-hemisphere horizon cull: if all 4 corners lie below the surface plane, form factor is 0.
+        if (q0.z <= 0.0 && q1.z <= 0.0 && q2.z <= 0.0 && q3.z <= 0.0) {
+            return LtcAreaResult(0.0, 0.0, cache.spec_fresnel, vec3<f32>(1.0), vec3<f32>(1.0));
+        }
 
-        diff_ff = ltc_eval_quad_form_factor(q0, q1, q2, q3);
-        spec_ff = ltc_eval_quad_form_factor(m0, m1, m2, m3);
-        if (has_tex) {
-            if (diff_ff > 1e-5) {
+        if (eval_diffuse) {
+            diff_ff = ltc_eval_quad_form_factor(q0, q1, q2, q3);
+        }
+        if (reuse_diff_as_spec) {
+            spec_ff = diff_ff;
+            if (has_tex && diff_ff > 1e-5) {
                 diff_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, q3, q2, q0);
+                spec_tex_rgb = diff_tex_rgb;
             }
-            if (spec_ff > 1e-5) {
-                spec_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, m3, m2, m0);
+        } else {
+            let m0 = minv * q0;
+            let m1 = minv * q1;
+            let m2 = minv * q2;
+            let m3 = minv * q3;
+            spec_ff = ltc_eval_quad_form_factor(m0, m1, m2, m3);
+            if (has_tex) {
+                if (eval_diffuse && diff_ff > 1e-5) {
+                    diff_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, q3, q2, q0);
+                }
+                if (spec_ff > 1e-5) {
+                    spec_tex_rgb = ltc_fetch_filtered_polygon_tex(light_tex_array, samp, tex_slot, uv_scale, m3, m2, m0);
+                }
             }
         }
     } else if (shape == AREA_SHAPE_DISK) {
         let c_t = w2t * (l_pos - world_pos);
         let v1_t = w2t * (l_r * hw);
         let v2_t = w2t * (l_u * hh);
-        let mc = minv * c_t;
-        let mv1 = minv * v1_t;
-        let mv2 = minv * v2_t;
-        diff_ff = ltc_eval_disk_form_factor(ltc_lut, samp, c_t, v1_t, v2_t);
-        spec_ff = ltc_eval_disk_form_factor(ltc_lut, samp, mc, mv1, mv2);
-        if (has_tex) {
-            if (diff_ff > 1e-5) {
+        // Exact bounding-box upper-hemisphere horizon cull for elliptical disk
+        if (c_t.z + abs(v1_t.z) + abs(v2_t.z) <= 0.0) {
+            return LtcAreaResult(0.0, 0.0, cache.spec_fresnel, vec3<f32>(1.0), vec3<f32>(1.0));
+        }
+        if (eval_diffuse) {
+            diff_ff = ltc_eval_disk_form_factor(ltc_lut, samp, c_t, v1_t, v2_t);
+        }
+        if (reuse_diff_as_spec) {
+            spec_ff = diff_ff;
+            if (has_tex && diff_ff > 1e-5) {
                 diff_tex_rgb = ltc_fetch_filtered_polygon_tex(
                     light_tex_array, samp, tex_slot, uv_scale,
                     c_t - v1_t + v2_t, c_t + v1_t + v2_t, c_t - v1_t - v2_t
                 );
+                spec_tex_rgb = diff_tex_rgb;
             }
-            if (spec_ff > 1e-5) {
-                spec_tex_rgb = ltc_fetch_filtered_polygon_tex(
-                    light_tex_array, samp, tex_slot, uv_scale,
-                    mc - mv1 + mv2, mc + mv1 + mv2, mc - mv1 - mv2
-                );
+        } else {
+            let mc = minv * c_t;
+            let mv1 = minv * v1_t;
+            let mv2 = minv * v2_t;
+            spec_ff = ltc_eval_disk_form_factor(ltc_lut, samp, mc, mv1, mv2);
+            if (has_tex) {
+                if (eval_diffuse && diff_ff > 1e-5) {
+                    diff_tex_rgb = ltc_fetch_filtered_polygon_tex(
+                        light_tex_array, samp, tex_slot, uv_scale,
+                        c_t - v1_t + v2_t, c_t + v1_t + v2_t, c_t - v1_t - v2_t
+                    );
+                }
+                if (spec_ff > 1e-5) {
+                    spec_tex_rgb = ltc_fetch_filtered_polygon_tex(
+                        light_tex_array, samp, tex_slot, uv_scale,
+                        mc - mv1 + mv2, mc + mv1 + mv2, mc - mv1 - mv2
+                    );
+                }
             }
         }
     } else {
@@ -657,47 +724,64 @@ fn eval_ltc_area_light(
         let tube_r = al.area_params.x;
         let p1_t = w2t * ((l_pos - half_seg) - world_pos);
         let p2_t = w2t * ((l_pos + half_seg) - world_pos);
-        diff_ff = ltc_eval_tube_form_factor(p1_t, p2_t, tube_r);
+        // Exact upper-hemisphere horizon cull for capsule/tube
+        if (p1_t.z <= -tube_r && p2_t.z <= -tube_r) {
+            return LtcAreaResult(0.0, 0.0, cache.spec_fresnel, vec3<f32>(1.0), vec3<f32>(1.0));
+        }
+        if (eval_diffuse) {
+            diff_ff = ltc_eval_tube_form_factor(p1_t, p2_t, tube_r);
+        }
 
-        // Anisotropic transverse radius scale under `minv`
-        let seg_t = p2_t - p1_t;
-        let mid_t = 0.5 * (p1_t + p2_t);
-        let ortho_raw = cross(seg_t, mid_t);
-        let ortho_len_sq = dot(ortho_raw, ortho_raw);
-        let ortho_dir = select(vec3<f32>(0.0, 1.0, 0.0), ortho_raw * inverseSqrt(ortho_len_sq), ortho_len_sq > 1e-6);
-        let r_scale = clamp(length(minv * ortho_dir), 0.1, 16.0);
-        spec_ff = ltc_eval_tube_form_factor(minv * p1_t, minv * p2_t, tube_r * r_scale);
+        if (reuse_diff_as_spec) {
+            spec_ff = diff_ff;
+        } else {
+            // Anisotropic transverse radius scale under `minv`
+            let seg_t = p2_t - p1_t;
+            let mid_t = 0.5 * (p1_t + p2_t);
+            let ortho_raw = cross(seg_t, mid_t);
+            let ortho_len_sq = dot(ortho_raw, ortho_raw);
+            let ortho_dir = select(vec3<f32>(0.0, 1.0, 0.0), ortho_raw * inverseSqrt(ortho_len_sq), ortho_len_sq > 1e-6);
+            let r_scale = clamp(length(minv * ortho_dir), 0.1, 16.0);
+            spec_ff = ltc_eval_tube_form_factor(minv * p1_t, minv * p2_t, tube_r * r_scale);
+        }
 
         if (has_tex) {
             let proj = clamp(dot(rel_from_light, l_r) / max(2.0 * hw, 1e-4) + 0.5, 0.0, 1.0);
             let tube_uv = apply_area_tex_uv_scale(vec2<f32>(proj, 0.5), uv_scale);
-            if (diff_ff > 1e-5) {
+            if (eval_diffuse && diff_ff > 1e-5) {
                 diff_tex_rgb = textureSampleLevel(light_tex_array, samp, tube_uv, i32(tex_slot), 5.0).rgb;
             }
             if (spec_ff > 1e-5) {
-                let s_lod = clamp(roughness * 6.0, 0.0, LIGHT_TEX_MAX_MIP_F);
-                spec_tex_rgb = textureSampleLevel(light_tex_array, samp, tube_uv, i32(tex_slot), s_lod).rgb;
+                if (reuse_diff_as_spec && eval_diffuse && diff_ff > 1e-5) {
+                    spec_tex_rgb = diff_tex_rgb;
+                } else {
+                    let s_lod = clamp(cache.roughness * 6.0, 0.0, LIGHT_TEX_MAX_MIP_F);
+                    spec_tex_rgb = textureSampleLevel(light_tex_array, samp, tube_uv, i32(tex_slot), s_lod).rgb;
+                }
             }
         }
     }
 
-    // Apply Barn Door directional shaping if enabled (Rect / Disk)
-    if (has_barn && shape != AREA_SHAPE_TUBE) {
-        let abs_pd = abs(dot(rel_from_light, l_n));
-        let cos_barn = al.area_params.y;
-        let barn_len = al.area_params.z;
-        let sin_barn = sqrt(max(1.0 - cos_barn * cos_barn, 1e-4));
-        let tan_barn = sin_barn / max(cos_barn, 1e-3);
-        let eff_d = max(abs_pd - barn_len * cos_barn, 0.0);
-        let allowed_x = hw + barn_len * sin_barn + eff_d * tan_barn;
-        let allowed_y = hh + barn_len * sin_barn + eff_d * tan_barn;
-        let over_x = max(abs(dot(rel_from_light, l_r)) - allowed_x, 0.0);
-        let over_y = max(abs(dot(rel_from_light, l_u)) - allowed_y, 0.0);
-        let fade_w = max(0.15 * max(abs_pd, 0.25), 0.05);
-        let barn_atten = (1.0 - smoothstep(0.0, fade_w, over_x)) * (1.0 - smoothstep(0.0, fade_w, over_y));
-        diff_ff = diff_ff * barn_atten;
-        spec_ff = spec_ff * barn_atten;
-    }
+    diff_ff = diff_ff * barn_atten;
+    spec_ff = spec_ff * barn_atten;
+    return LtcAreaResult(diff_ff, spec_ff, cache.spec_fresnel, diff_tex_rgb, spec_tex_rgb);
+}
 
-    return LtcAreaResult(diff_ff, spec_ff, spec_fresnel, diff_tex_rgb, spec_tex_rgb);
+// Unified Area Light LTC Evaluator (retained for standalone callers; hot loops use `eval_ltc_area_light_cached`)
+fn eval_ltc_area_light(
+    ltc_lut: texture_2d_array<f32>,
+    light_tex_array: texture_2d_array<f32>,
+    samp: sampler,
+    al: GpuAreaLight,
+    world_pos: vec3<f32>,
+    n: vec3<f32>,
+    v: vec3<f32>,
+    roughness: f32,
+    f0: vec3<f32>,
+    f90: f32,
+    NoV: f32
+) -> LtcAreaResult {
+    let cache = prepare_ltc_surface_cache(ltc_lut, samp, n, v, roughness, f0, f90, NoV);
+    let rep = eval_area_light_rep_point(al, world_pos);
+    return eval_ltc_area_light_cached(ltc_lut, light_tex_array, samp, al, world_pos, cache, rep.barn_atten, true);
 }

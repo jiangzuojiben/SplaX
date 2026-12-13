@@ -97,11 +97,15 @@ fn build_onb_ao(n: vec3<f32>) -> mat3x3<f32> {
 }
 
 // Short-range wide-aperture anisotropic voxel cone occlusion in [0, 1].
+// Uses fast C0 known-cascade path when the pixel & sample point stay inside Cascade 0.
 fn trace_vcao_cone(
     origin: vec3<f32>,
     dir: vec3<f32>,
     local_vox: f32,
-    max_dist: f32
+    max_dist: f32,
+    origin_in_c0: bool,
+    c0_bounds: vec4<f32>,
+    inv_c0_w: f32
 ) -> f32 {
     let tan_half = 0.58;
     var dist = local_vox * 0.45;
@@ -118,14 +122,41 @@ fn trace_vcao_cone(
             break;
         }
         let sp = origin + dir * (dist + 0.5 * dt);
-        let s = sample_surfel_smooth_aniso(
-            surfel_vol,
-            linear_sampler,
-            sp,
-            face_dir,
-            diam,
-            light_u.surfel_cascades
-        );
+        var s: vec4<f32>;
+        if (origin_in_c0) {
+            let uvw_sp = (sp - c0_bounds.xyz) * inv_c0_w;
+            if (all(uvw_sp >= vec3<f32>(0.02)) && all(uvw_sp <= vec3<f32>(0.98))) {
+                s = sample_surfel_smooth_aniso_known_cascade(
+                    surfel_vol,
+                    linear_sampler,
+                    sp,
+                    uvw_sp,
+                    0u,
+                    face_dir,
+                    diam,
+                    3.0,
+                    light_u.surfel_cascades
+                );
+            } else {
+                s = sample_surfel_smooth_aniso(
+                    surfel_vol,
+                    linear_sampler,
+                    sp,
+                    face_dir,
+                    diam,
+                    light_u.surfel_cascades
+                );
+            }
+        } else {
+            s = sample_surfel_smooth_aniso(
+                surfel_vol,
+                linear_sampler,
+                sp,
+                face_dir,
+                diam,
+                light_u.surfel_cascades
+            );
+        }
         let raw_a = clamp(s.a, 0.0, 0.995);
         let step_occ = 1.0 - pow(max(1.0 - raw_a, 1e-4), 2.6 * (dt / max(diam, local_vox)));
         // Smooth radial falloff so distant macro geometry does not darken local surfaces harshly
@@ -156,9 +187,14 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(n_world, 1.0);
     }
 
+    // Resolution-independent UV -> G-Buffer mapping (works seamlessly at full-res or half-res AO!)
     let px_uv = (vec2<f32>(px) + vec2<f32>(0.5)) / vec2<f32>(dims);
     let world_pos = reconstruct_world_pos_ao(px_uv, depth);
     let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let c0_bounds = light_u.surfel_cascades[0];
+    let inv_c0_w = 1.0 / max(c0_bounds.w, 1.0);
+    let uvw_o = (world_pos - c0_bounds.xyz) * inv_c0_w;
+    let origin_in_c0 = all(uvw_o >= vec3<f32>(0.02)) && all(uvw_o <= vec3<f32>(0.98));
 
     let ao_radius = clamp(light_u.ao_gi_params.x, 0.15, 4.0);
     let max_dist = max(ao_radius, local_vox * 2.5);
@@ -177,13 +213,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let d5 = normalize(n_world * 0.40 + (-t * 0.5 - b * 0.8660254) * 0.9165);
     let d6 = normalize(n_world * 0.40 + (t * 0.5 - b * 0.8660254) * 0.9165);
 
-    let o0 = trace_vcao_cone(origin, d0, local_vox, max_dist);
-    let o1 = trace_vcao_cone(origin, d1, local_vox, max_dist);
-    let o2 = trace_vcao_cone(origin, d2, local_vox, max_dist);
-    let o3 = trace_vcao_cone(origin, d3, local_vox, max_dist);
-    let o4 = trace_vcao_cone(origin, d4, local_vox, max_dist);
-    let o5 = trace_vcao_cone(origin, d5, local_vox, max_dist);
-    let o6 = trace_vcao_cone(origin, d6, local_vox, max_dist);
+    let o0 = trace_vcao_cone(origin, d0, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o1 = trace_vcao_cone(origin, d1, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o2 = trace_vcao_cone(origin, d2, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o3 = trace_vcao_cone(origin, d3, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o4 = trace_vcao_cone(origin, d4, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o5 = trace_vcao_cone(origin, d5, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
+    let o6 = trace_vcao_cone(origin, d6, local_vox, max_dist, origin_in_c0, c0_bounds, inv_c0_w);
 
     let w_n = 0.22;
     let w_s = 0.13; // 0.22 + 6 * 0.13 = 1.0

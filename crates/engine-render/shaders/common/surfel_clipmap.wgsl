@@ -129,6 +129,60 @@ fn sample_surfel_aniso(
     return sample_surfel_cascade_aniso(vol, samp, sel.xyz, sample_dir, u32(sel.w + 0.5), mip);
 }
 
+// Fast single-cascade anisotropic clipmap sample (no cascade-edge blend; 1-3 fetches vs up to 6).
+// Ideal for soft area-light voxel cone shadows where penumbra width hides cascade transitions.
+fn sample_surfel_fast_aniso(
+    vol: texture_3d<f32>,
+    samp: sampler,
+    world_pos: vec3<f32>,
+    sample_dir: vec3<f32>,
+    diam: f32,
+    cascades: array<vec4<f32>, 4>
+) -> vec4<f32> {
+    let sel = surfel_select_cascade(world_pos, cascades, 0u);
+    if (sel.w < 0.0) {
+        return vec4<f32>(0.0);
+    }
+    let c = u32(sel.w + 0.5);
+    let vox = surfel_voxel_size(c, cascades);
+    let mip = clamp(log2(max(diam, vox) / vox), 0.0, 3.0);
+    return sample_surfel_cascade_aniso(vol, samp, sel.xyz, sample_dir, c, mip);
+}
+
+// Smoothly cascade-blended anisotropic sample when cascade index `c` and its local `uvw_c` are already known.
+fn sample_surfel_smooth_aniso_known_cascade(
+    vol: texture_3d<f32>,
+    samp: sampler,
+    world_pos: vec3<f32>,
+    uvw_c: vec3<f32>,
+    c: u32,
+    sample_dir: vec3<f32>,
+    diam: f32,
+    max_l0_mip: f32,
+    cascades: array<vec4<f32>, 4>
+) -> vec4<f32> {
+    let vox = surfel_voxel_size(c, cascades);
+    let max_mip = select(3.0, max_l0_mip, c == 0u);
+    let mip = clamp(log2(max(diam, vox) / vox), 0.0, max_mip);
+    let s0 = sample_surfel_cascade_aniso(vol, samp, uvw_c, sample_dir, c, mip);
+    if (c + 1u < SURFEL_CLIP_CASCADES) {
+        let edge = min(min(uvw_c.x, 1.0 - uvw_c.x), min(min(uvw_c.y, 1.0 - uvw_c.y), min(uvw_c.z, 1.0 - uvw_c.z)));
+        if (edge < 0.12) {
+            let sel_next = surfel_select_cascade(world_pos, cascades, c + 1u);
+            if (sel_next.w >= 0.0) {
+                let cn = u32(sel_next.w + 0.5);
+                let vox_n = surfel_voxel_size(cn, cascades);
+                let max_mip_n = select(3.0, max_l0_mip, cn == 0u);
+                let mip_n = clamp(log2(max(diam, vox_n) / vox_n), 0.0, max_mip_n);
+                let sn = sample_surfel_cascade_aniso(vol, samp, sel_next.xyz, sample_dir, cn, mip_n);
+                let blend_t = smoothstep(0.02, 0.12, edge);
+                return mix(sn, s0, blend_t);
+            }
+        }
+    }
+    return s0;
+}
+
 // Smoothly cascade-blended anisotropic clipmap sample with configurable L0 mip ceiling.
 fn sample_surfel_smooth_aniso_clamped(
     vol: texture_3d<f32>,
@@ -144,27 +198,9 @@ fn sample_surfel_smooth_aniso_clamped(
         return vec4<f32>(0.0);
     }
     let c = u32(sel.w + 0.5);
-    let vox = surfel_voxel_size(c, cascades);
-    let max_mip = select(3.0, max_l0_mip, c == 0u);
-    let mip = clamp(log2(max(diam, vox) / vox), 0.0, max_mip);
-    let s0 = sample_surfel_cascade_aniso(vol, samp, sel.xyz, sample_dir, c, mip);
-    if (c + 1u < SURFEL_CLIP_CASCADES) {
-        let uvw = sel.xyz;
-        let edge = min(min(uvw.x, 1.0 - uvw.x), min(min(uvw.y, 1.0 - uvw.y), min(uvw.z, 1.0 - uvw.z)));
-        if (edge < 0.12) {
-            let sel_next = surfel_select_cascade(world_pos, cascades, c + 1u);
-            if (sel_next.w >= 0.0) {
-                let cn = u32(sel_next.w + 0.5);
-                let vox_n = surfel_voxel_size(cn, cascades);
-                let max_mip_n = select(3.0, max_l0_mip, cn == 0u);
-                let mip_n = clamp(log2(max(diam, vox_n) / vox_n), 0.0, max_mip_n);
-                let sn = sample_surfel_cascade_aniso(vol, samp, sel_next.xyz, sample_dir, cn, mip_n);
-                let blend_t = smoothstep(0.02, 0.12, edge);
-                return mix(sn, s0, blend_t);
-            }
-        }
-    }
-    return s0;
+    return sample_surfel_smooth_aniso_known_cascade(
+        vol, samp, world_pos, sel.xyz, c, sample_dir, diam, max_l0_mip, cascades
+    );
 }
 
 // Smoothly cascade-blended anisotropic clipmap sample utilizing all 4 mips [0, 3].
@@ -225,7 +261,14 @@ fn trace_aniso_surfel_interval(
         }
 
         let sp = origin + ray_dir * (t + 0.5 * dt);
-        let s = sample_surfel_smooth_aniso_clamped(vol, samp, sp, face_dir, diam, 1.0, cascades);
+        let cb = cascades[c];
+        let uvw_sp = (sp - cb.xyz) / max(cb.w, 1.0);
+        var s: vec4<f32>;
+        if (all(uvw_sp >= vec3<f32>(0.02)) && all(uvw_sp <= vec3<f32>(0.98))) {
+            s = sample_surfel_smooth_aniso_known_cascade(vol, samp, sp, uvw_sp, c, face_dir, diam, 1.0, cascades);
+        } else {
+            s = sample_surfel_smooth_aniso_clamped(vol, samp, sp, face_dir, diam, 1.0, cascades);
+        }
         let raw_a = clamp(s.a, 0.0, 0.999);
         let eff_a = clamp(1.0 - pow(max(1.0 - raw_a, 1e-4), 3.0 * (dt / max(mip_vox, vox))), 0.0, 1.0);
         let unpremul_rad = select(vec3<f32>(0.0), max(s.rgb, vec3<f32>(0.0)) / max(raw_a, 1e-4), raw_a > 1e-4);
@@ -276,7 +319,14 @@ fn trace_aniso_surfel_cone(
         }
 
         let mid_sp = origin + ray_dir * (dist + 0.5 * dt);
-        let s = sample_surfel_smooth_aniso(vol, samp, mid_sp, face_dir, diam, cascades);
+        let cb = cascades[c];
+        let uvw_mid = (mid_sp - cb.xyz) / max(cb.w, 1.0);
+        var s: vec4<f32>;
+        if (all(uvw_mid >= vec3<f32>(0.02)) && all(uvw_mid <= vec3<f32>(0.98))) {
+            s = sample_surfel_smooth_aniso_known_cascade(vol, samp, mid_sp, uvw_mid, c, face_dir, diam, 3.0, cascades);
+        } else {
+            s = sample_surfel_smooth_aniso(vol, samp, mid_sp, face_dir, diam, cascades);
+        }
         let raw_a = clamp(s.a, 0.0, 0.999);
         let eff_a = clamp(1.0 - pow(max(1.0 - raw_a, 1e-4), 2.6 * (dt / max(diam, vox))), 0.0, 1.0);
         let unpremul_rad = select(vec3<f32>(0.0), max(s.rgb, vec3<f32>(0.0)) / max(raw_a, 1e-4), raw_a > 1e-4);
@@ -320,13 +370,9 @@ fn sample_surfel_l1_fog(
     var avg_occ = 0.0;
 
     for (var f = 0u; f < 6u; f = f + 1u) {
-        let s = sample_surfel_cascade_aniso(
-            vol,
-            samp,
-            sel.xyz,
-            SURFEL_FACE_NORMALS[f],
-            c,
-            mip
+        let s = max(
+            textureSampleLevel(vol, samp, surfel_face_atlas_uvw(sel.xyz, f, c, mip), mip),
+            vec4<f32>(0.0)
         );
         // Un-premultiply cautiously so local bounce remains visible cleanly in fog air
         let rad = max(s.rgb, vec3<f32>(0.0));
@@ -334,8 +380,9 @@ fn sample_surfel_l1_fog(
         sum_rad = sum_rad + rad;
         // Dominant incident light comes from opposite of emitting wall face normal
         sum_dir = sum_dir - SURFEL_FACE_NORMALS[f] * lum;
-        max_occ = max(max_occ, clamp(s.a, 0.0, 1.0));
-        avg_occ = avg_occ + clamp(s.a, 0.0, 1.0);
+        let sa = clamp(s.a, 0.0, 1.0);
+        max_occ = max(max_occ, sa);
+        avg_occ = avg_occ + sa;
     }
 
     out_l1.irrad_dc = sum_rad * (1.0 / 6.0);

@@ -85,31 +85,30 @@ struct DualDrawIndirectArgs {
 @group(0) @binding(11) var<storage, read> vol_shadow_slots: array<VolShadowSlotGpu>;
 @group(0) @binding(12) var<uniform> area_lights: array<GpuAreaLight, 128>;
 
-// Group 1: 5/16 Sampled Textures + 2 Samplers
+// Group 1: 4/16 Sampled Textures + 1 Sampler
 @group(1) @binding(0) var surfel_vol: texture_3d<f32>;
 @group(1) @binding(1) var vol_shadow_m0_atlas: texture_2d<f32>;
 @group(1) @binding(2) var vol_shadow_m14_atlas: texture_2d<f32>;
 @group(1) @binding(3) var volfog_integrated_3d: texture_3d<f32>;
-@group(1) @binding(4) var dir_shadow_tex: texture_depth_2d;
 @group(1) @binding(5) var linear_sampler: sampler;
-@group(1) @binding(6) var shadow_cmp_sampler: sampler_comparison;
 
-fn eval_sky_ambient_vs(world_pos: vec3<f32>) -> vec3<f32> {
-    if ((light_u.debug_flags.x & 4u) == 0u || light_u.sky_zenith.w <= 1e-4) {
+// Unified Sky L2 SH + Surfel L1 GI evaluation: single `sample_surfel_l1_fog` at mip 1.5 (6 fetches vs 18!)
+fn eval_vol_splat_indirect_gi(world_pos: vec3<f32>) -> vec3<f32> {
+    let want_sky = (light_u.debug_flags.x & 4u) != 0u && light_u.sky_zenith.w > 1e-4;
+    let want_gi = light_u.gi_flags.y != 0u && (light_u.debug_flags.x & 8u) != 0u;
+    if (!want_sky && !want_gi) {
         return vec3<f32>(0.0);
     }
-    let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
     let l1_gi = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.5, light_u.surfel_cascades);
-    return sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
-}
-
-fn eval_surfel_gi_vs(world_pos: vec3<f32>) -> vec3<f32> {
-    if (light_u.gi_flags.y == 0u || (light_u.debug_flags.x & 8u) == 0u) {
-        return vec3<f32>(0.0);
+    var total = vec3<f32>(0.0);
+    if (want_sky) {
+        let sky_dc = max(vec3<f32>(light_u.sky_sh[0].w, light_u.sky_sh[1].w, light_u.sky_sh[2].w), vec3<f32>(0.0));
+        total = total + sky_dc * clamp(1.0 - l1_gi.sky_occ, 0.0, 1.0);
     }
-    let l1_a = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 1.0, light_u.surfel_cascades);
-    let l1_b = sample_surfel_l1_fog(surfel_vol, linear_sampler, world_pos, 2.0, light_u.surfel_cascades);
-    return (l1_a.irrad_dc * 0.6 + l1_b.irrad_dc * 0.4) * light_u.gi_weights.x;
+    if (want_gi) {
+        total = total + l1_gi.irrad_dc * light_u.gi_weights.x;
+    }
+    return total;
 }
 
 fn cluster_index_for_vs(uv: vec2<f32>, lin_z: f32) -> u32 {
@@ -130,72 +129,102 @@ fn cluster_index_for_vs(uv: vec2<f32>, lin_z: f32) -> u32 {
     return (cz * ny + cy) * nx + cx;
 }
 
-fn sample_dir_csm_shadow_vs(world_pos: vec3<f32>, lin_z: f32) -> f32 {
-    if ((light_u.shadow_flags.x & 1u) == 0u) {
+// 6-step anisotropic Surfel Clipmap voxel-cone directional shadow (0 extra storage buffers!).
+fn sample_dir_voxel_shadow_vs(world_pos: vec3<f32>, sun_dir: vec3<f32>) -> f32 {
+    if ((light_u.shadow_flags.x & 2u) == 0u) {
         return 1.0;
     }
-    let c0_end = light_u.dir_shadow_splits.x;
-    let c_idx = select(0u, 1u, lin_z > c0_end && light_u.shadow_flags.z > 1u);
-    let clip = light_u.dir_shadow_vp[c_idx] * vec4<f32>(world_pos, 1.0);
-    if (abs(clip.w) < 1e-5) {
-        return 1.0;
+    let local_vox = surfel_local_voxel_size(world_pos, light_u.surfel_cascades);
+    let tan_half = 0.22;
+    let max_dist = local_vox * 18.0;
+    var dist = local_vox * 1.25;
+    var occ = 0.0;
+
+    for (var step_i = 0; step_i < 6; step_i = step_i + 1) {
+        if (occ > 0.96 || dist >= max_dist) {
+            break;
+        }
+        let diam = max(2.0 * dist * tan_half, local_vox);
+        let dt = min(clamp(diam * 0.85, local_vox * 0.9, max_dist * 0.35), max_dist - dist);
+        if (dt <= 1e-4) {
+            break;
+        }
+        let sp = world_pos + sun_dir * (dist + 0.5 * dt);
+        let s = sample_surfel_smooth_aniso(
+            surfel_vol,
+            linear_sampler,
+            sp,
+            -sun_dir,
+            diam,
+            light_u.surfel_cascades
+        );
+        let raw_a = clamp(s.a, 0.0, 0.99);
+        let step_occ = 1.0 - pow(max(1.0 - raw_a, 1e-4), 1.15 * (dt / max(diam, local_vox)));
+        occ = occ + (1.0 - occ) * step_occ;
+        dist = dist + dt;
     }
-    let ndc = clip.xyz / clip.w;
-    let uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-    if (uv.x <= 0.01 || uv.x >= 0.99 || uv.y <= 0.01 || uv.y >= 0.99 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-        return 1.0;
-    }
-    let atlas_uv = vec2<f32>((f32(c_idx) + uv.x) * 0.5, uv.y);
-    let cmp_z = clamp(ndc.z - light_u.shadow_params.x * 1.5, 0.0, 1.0);
-    return textureSampleCompareLevel(dir_shadow_tex, shadow_cmp_sampler, atlas_uv, cmp_z);
+    return clamp(1.0 - smoothstep(0.05, 0.92, occ), 0.0, 1.0);
 }
 
-fn sample_mboit_vol_shadow_vs(light_idx: u32, world_pos: vec3<f32>) -> f32 {
-    if ((vol_u.counts.z & 4u) == 0u) {
+// O(1) direct MBOIT Volumetric Shadow lookup by packed `vol_slot` (0..13)
+fn sample_mboit_vol_shadow_slot_direct_vs(vol_slot: u32, world_pos: vec3<f32>) -> f32 {
+    if (vol_slot >= 15u || (vol_u.counts.z & 4u) == 0u) {
         return 1.0;
     }
     let slot_count = arrayLength(&vol_shadow_slots);
-    for (var i = 0u; i < min(slot_count, 14u); i = i + 1u) {
-        let sl = vol_shadow_slots[i];
-        if (sl.slot_meta.z == 0u || sl.slot_meta.x != light_idx) {
-            continue;
-        }
-        var uv = vec2<f32>(0.0);
-        var depth01 = 0.0;
-        if (sl.slot_meta.y == 2u) {
-            let dvec = world_pos - sl.light_pos_range.xyz;
-            let dist = length(dvec);
-            let range = max(sl.light_pos_range.w, 0.1);
-            if (dist >= range || dist < 1e-4) {
-                return 1.0;
-            }
-            uv = vol_oct_encode(dvec / dist);
-            depth01 = clamp(dist / range, 0.0, 1.0);
-        } else {
-            let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
-            if (abs(clip.w) < 1e-5) {
-                return 1.0;
-            }
-            let ndc = clip.xyz / clip.w;
-            uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
-            if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
-                continue;
-            }
-            depth01 = clamp(ndc.z, 0.0, 1.0);
-        }
-        let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
-        let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
-        let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
-        if (m0.r < 1e-4 || depth01 <= m0.g) {
+    if (vol_slot >= slot_count) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[vol_slot];
+    if (sl.slot_meta.z == 0u) {
+        return 1.0;
+    }
+    var uv = vec2<f32>(0.0);
+    var depth01 = 0.0;
+    if (sl.slot_meta.y == 2u) {
+        let dvec = world_pos - sl.light_pos_range.xyz;
+        let dist = length(dvec);
+        let range = max(sl.light_pos_range.w, 0.1);
+        if (dist >= range || dist < 1e-4) {
             return 1.0;
         }
-        if (depth01 >= m0.b) {
-            return exp(-m0.r);
+        uv = vol_oct_encode(dvec / dist);
+        depth01 = clamp(dist / range, 0.0, 1.0);
+    } else {
+        let clip = sl.view_proj * vec4<f32>(world_pos, 1.0);
+        if (abs(clip.w) < 1e-5) {
+            return 1.0;
         }
-        let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
-        return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+        let ndc = clip.xyz / clip.w;
+        uv = vec2<f32>(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+        if (uv.x <= 0.005 || uv.x >= 0.995 || uv.y <= 0.005 || uv.y >= 0.995 || ndc.z <= 0.0 || ndc.z >= 1.0) {
+            return 1.0;
+        }
+        depth01 = clamp(ndc.z, 0.0, 1.0);
     }
-    return 1.0;
+    let pad = 0.5 / max(f32(sl.slot_meta.w), 16.0);
+    let atlas_uv = sl.atlas_rect.xy + clamp(uv, vec2<f32>(pad), vec2<f32>(1.0 - pad)) * sl.atlas_rect.zw;
+    let m0 = textureSampleLevel(vol_shadow_m0_atlas, linear_sampler, atlas_uv, 0.0);
+    if (m0.r < 1e-4 || depth01 <= m0.g) {
+        return 1.0;
+    }
+    if (depth01 >= m0.b) {
+        return exp(-m0.r);
+    }
+    let m14 = textureSampleLevel(vol_shadow_m14_atlas, linear_sampler, atlas_uv, 0.0);
+    return vol_reconstruct_mboit_transmittance(m0, m14, depth01);
+}
+
+// O(1) fast-path Sun MBOIT Volumetric Shadow lookup (Sun Ortho slot is always index 0 with meta.x == 0xFFFFu)
+fn sample_mboit_sun_vol_shadow_vs(world_pos: vec3<f32>) -> f32 {
+    if ((vol_u.counts.z & 4u) == 0u || arrayLength(&vol_shadow_slots) == 0u) {
+        return 1.0;
+    }
+    let sl = vol_shadow_slots[0u];
+    if (sl.slot_meta.z == 0u || sl.slot_meta.x != 0xFFFFu) {
+        return 1.0;
+    }
+    return sample_mboit_vol_shadow_slot_direct_vs(0u, world_pos);
 }
 
 @compute @workgroup_size(256)
@@ -290,7 +319,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             let p2 = mix(p1, 1.0 / (4.0 * VOL_PI), 0.65);
             var vis = 1.0;
             if (receive_shadows) {
-                vis = sample_dir_csm_shadow_vs(world_pos, lin_z) * sample_mboit_vol_shadow_vs(0xFFFFu, world_pos);
+                vis = sample_dir_voxel_shadow_vs(world_pos, sun_dir_w) * sample_mboit_sun_vol_shadow_vs(world_pos);
             }
             let energy = vis * p1 + pow(max(vis, 0.0), 0.35) * p2 * (multi_scatter * 0.65);
             in_scatter = in_scatter + sun_l.color_intensity.rgb * energy;
@@ -340,7 +369,7 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
             var vis_l = 1.0;
             let vol_slot = (packed_lt >> 12u) & 0xFu;
             if (receive_shadows && vol_slot < 15u) {
-                vis_l = sample_mboit_vol_shadow_vs(li, world_pos);
+                vis_l = sample_mboit_vol_shadow_slot_direct_vs(vol_slot, world_pos);
             }
             let cos_tl = dot(rd, l_dir);
             let p_l = mix(vol_eval_dual_lobe_phase(cos_tl, phase), 1.0 / (4.0 * VOL_PI), multi_scatter * 0.45);
@@ -380,8 +409,8 @@ fn cs_vol_splat_shade(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
     }
 
-    // 3. Indirect GI: 32^3 4-Mip Surfel Radiance Volume + Sky L2 SH
-    let indirect = (eval_surfel_gi_vs(world_pos) + eval_sky_ambient_vs(world_pos)) * vol_u.params_b.x;
+    // 3. Unified Indirect GI: single 6-face L1 Surfel fetch + Sky L2 SH
+    let indirect = eval_vol_splat_indirect_gi(world_pos) * vol_u.params_b.x;
     in_scatter = in_scatter + indirect;
 
     // 4. Physical Planck Blackbody + Emissive

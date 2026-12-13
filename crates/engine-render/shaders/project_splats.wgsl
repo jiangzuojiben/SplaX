@@ -97,22 +97,15 @@ fn encode_back_to_front_depth_key(depth: f32, is_vol_media: bool) -> u32 {
     return select(inv_depth_31, 0x80000000u | inv_depth_31, is_vol_media);
 }
 
-@compute @workgroup_size(256)
-fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    let padded_n = style.counts_debug.y;
-    if (idx >= padded_n) {
-        return;
-    }
+const PROJ_FLAG_HAS_SPLAT_ANIM: u32 = 1u << 22u;
+const PROJ_FLAG_WORLD_LIVE: u32 = 1u << 23u;
 
-    let total_n = style.counts_debug.x;
-    sort_keys[idx] = 0xFFFFFFFFu;
-    sort_vals[idx] = idx;
+var<workgroup> wg_cnt_earlyz: atomic<u32>;
+var<workgroup> wg_cnt_translucent: atomic<u32>;
+var<workgroup> wg_cnt_vol: atomic<u32>;
 
-    if (idx >= total_n) {
-        return;
-    }
-
+// Returns: 0u = culled, 1u = opaque_earlyz, 2u = translucent/sorted, 3u = vol_media
+fn project_one_splat(idx: u32) -> u32 {
     let s = raw_splats[idx];
     let inst_idx = splat_instance_ids[idx];
     let inst = instances[inst_idx];
@@ -120,7 +113,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     // Bit 0: INSTANCE_FLAG_ACTIVE
     if ((inst_flags & 1u) == 0u) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     // Resolve MaterialGpu slot once per splat (O(1) live PBR & pixel overrides)
@@ -161,7 +154,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     if (!(opacity > 0.001)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let normal_anim_bits = bitcast<u32>(s.anim_extra.w);
@@ -213,19 +206,19 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let far = cam.params.z;
     if (!(depth > near && depth < far)) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let clip = cam.proj * view_pos;
     if (abs(clip.w) < 1e-6) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
     let ndc = clip.xyz / clip.w;
     let ndc_lim = select(1.35, 1.85, is_vol_media);
     if (ndc.x < -ndc_lim || ndc.x > ndc_lim || ndc.y < -ndc_lim || ndc.y > ndc_lim || ndc.z < 0.0 || ndc.z > 1.0) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     let vw = cam.viewport_focal.x;
@@ -241,18 +234,17 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     }
     let s2 = scale_mult * scale_mult;
 
-    var sigma = mat3x3<f32>(
+    let sigma = mat3x3<f32>(
         vec3<f32>(s.cov0_color.x, s.cov0_color.y, s.cov0_color.z),
         vec3<f32>(s.cov0_color.y, s.cov1_kind.x,  s.cov1_kind.y),
         vec3<f32>(s.cov0_color.z, s.cov1_kind.y,  s.cov1_kind.z)
     );
-    if (!is_world_live) {
-        sigma = a_mat * sigma * transpose(a_mat);
-    }
-    sigma = sigma * s2;
-
     let w_rot = mat3x3<f32>(cam.view[0].xyz, cam.view[1].xyz, cam.view[2].xyz);
-    let cov_view = w_rot * sigma * transpose(w_rot);
+    var m_va = w_rot;
+    if (!is_world_live) {
+        m_va = w_rot * a_mat;
+    }
+    let cov_view = (m_va * sigma * transpose(m_va)) * s2;
 
     var j0: vec3<f32>;
     var j1: vec3<f32>;
@@ -304,10 +296,12 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let cull_min = select(0.10, 0.025, bayer_alpha);
         if (eff_peak < cull_min) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
         let eig_theta = 0.5 * atan2(2.0 * b, a0 - c0);
-        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c0 > a0), abs(b) <= 1e-6 && abs(a0 - c0) <= 1e-6);
+        let cov_tr0 = max(a0 + c0, 1e-6);
+        let eig_iso0 = abs(b) <= 1e-4 * cov_tr0 && abs(a0 - c0) <= 1e-4 * cov_tr0;
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), vec2<f32>(1.0, 0.0), eig_iso0);
         let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
         let inv_s1 = 1.0 / max(1.85 * s1_raw, 1e-3);
@@ -332,7 +326,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         let det = a * c - b * b;
         if (det <= 1e-6) {
             projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-            return;
+            return 0u;
         }
         if (!is_vol_media && !bayer_alpha) {
             let mip_comp = sqrt(clamp(det_raw / max(det, 1e-6), 0.05, 1.0));
@@ -340,7 +334,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
             // Exact lossless cull: splat_raster discards all fragments with alpha < 0.14
             if (opacity < 0.14) {
                 projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-                return;
+                return 0u;
             }
         }
 
@@ -365,7 +359,9 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         }
 
         let eig_theta = 0.5 * atan2(2.0 * b, a - c);
-        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), select(vec2<f32>(1.0, 0.0), vec2<f32>(0.0, 1.0), c > a), abs(b) <= 1e-6 && abs(a - c) <= 1e-6);
+        let cov_tr = max(a + c, 1e-6);
+        let eig_iso = abs(b) <= 1e-4 * cov_tr && abs(a - c) <= 1e-4 * cov_tr;
+        let eig_v1 = select(vec2<f32>(cos(eig_theta), sin(eig_theta)), vec2<f32>(1.0, 0.0), eig_iso);
         let eig_v2 = vec2<f32>(-eig_v1.y, eig_v1.x);
 
         let inv_s1 = 1.0 / max(1.85 * sqrt(lambda1), 0.5);
@@ -384,7 +380,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (center_px.x + radius_px < 0.0 || center_px.x - radius_px > vw ||
         center_px.y + radius_px < 0.0 || center_px.y - radius_px > vh) {
         projected[idx].center_depth_radius = vec4<f32>(0.0, 0.0, 0.0, 0.0);
-        return;
+        return 0u;
     }
 
     // Unpack baked sRGB color + ramp_id, then apply live MaterialGpu / instance overrides
@@ -465,8 +461,7 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
         // Bit 31 = 1 partitions VolumetricMedia splats after all opaque splats in a single 32-bit Radix Sort!
         sort_keys[idx] = encode_back_to_front_depth_key(depth, true);
         sort_vals[idx] = idx;
-        atomicAdd(&draw_indirect.vol.instance_count, 1u);
-        return;
+        return 3u;
     }
 
     let packed_raster_meta = (outline_group_u & 0x7FFFu) | (footprint_u << 16u) | (seed_row << 24u);
@@ -481,7 +476,16 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     let tint_overridden = ((inst_flags & 4u) != 0u) || mat_tint_override;
     let tint_flag = select(0u, PROJ_FLAG_TINT_OVERRIDDEN, tint_overridden);
     let analytic_flag = select(0u, 1u << 21u, analytic_cell);
-    let outline_flags = (outline_group_u & 0x7FFFu) | (palette_mode << 16u) | (pixel_override << 18u) | tint_flag | analytic_flag;
+    let has_splat_anim = ((style.counts_debug.w & 1u) != 0u) && (anim_mode != 0u) && (anim_mode < 64u);
+    let anim_flag = select(0u, PROJ_FLAG_HAS_SPLAT_ANIM, has_splat_anim);
+    let world_live_flag = select(0u, PROJ_FLAG_WORLD_LIVE, is_world_live);
+    let outline_flags = (outline_group_u & 0x7FFFu)
+        | (palette_mode << 16u)
+        | (pixel_override << 18u)
+        | tint_flag
+        | analytic_flag
+        | anim_flag
+        | world_live_flag;
 
     let crisp_nrm_bit = select(0u, 0x40000000u, (inst_flags & 64u) != 0u);
     projected[idx] = ProjectedSplat(
@@ -502,10 +506,60 @@ fn cs_main(@builtin(global_invocation_id) gid: vec3<u32>) {
     if (is_opaque_earlyz) {
         sort_keys[idx] = 0xFFFFFFFEu;
         sort_vals[idx] = idx;
-        atomicAdd(&draw_indirect.opaque_earlyz.instance_count, 1u);
+        return 1u;
     } else {
         sort_keys[idx] = encode_back_to_front_depth_key(depth, false);
         sort_vals[idx] = idx;
-        atomicAdd(&draw_indirect.opaque.instance_count, 1u);
+        return 2u;
+    }
+}
+
+@compute @workgroup_size(256)
+fn cs_main(
+    @builtin(global_invocation_id) gid: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>
+) {
+    let lid = lid_v.x;
+    if (lid == 0u) {
+        atomicStore(&wg_cnt_earlyz, 0u);
+        atomicStore(&wg_cnt_translucent, 0u);
+        atomicStore(&wg_cnt_vol, 0u);
+    }
+    workgroupBarrier();
+
+    let idx = gid.x;
+    let padded_n = style.counts_debug.y;
+    var kind = 0u;
+    if (idx < padded_n) {
+        sort_keys[idx] = 0xFFFFFFFFu;
+        sort_vals[idx] = idx;
+        if (idx < style.counts_debug.x) {
+            kind = project_one_splat(idx);
+        }
+    }
+
+    if (kind == 1u) {
+        atomicAdd(&wg_cnt_earlyz, 1u);
+    } else if (kind == 2u) {
+        atomicAdd(&wg_cnt_translucent, 1u);
+    } else if (kind == 3u) {
+        atomicAdd(&wg_cnt_vol, 1u);
+    }
+
+    workgroupBarrier();
+
+    if (lid == 0u) {
+        let n_ez = atomicLoad(&wg_cnt_earlyz);
+        if (n_ez > 0u) {
+            atomicAdd(&draw_indirect.opaque_earlyz.instance_count, n_ez);
+        }
+        let n_tr = atomicLoad(&wg_cnt_translucent);
+        if (n_tr > 0u) {
+            atomicAdd(&draw_indirect.opaque.instance_count, n_tr);
+        }
+        let n_vol = atomicLoad(&wg_cnt_vol);
+        if (n_vol > 0u) {
+            atomicAdd(&draw_indirect.vol.instance_count, n_vol);
+        }
     }
 }

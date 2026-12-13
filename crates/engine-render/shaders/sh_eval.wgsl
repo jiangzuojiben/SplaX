@@ -45,15 +45,28 @@ struct ProjectedSplat {
     entity_meta: vec4<u32>,
 };
 
+struct SplatClusterGpu {
+    aabb_min: vec3<f32>,
+    max_scale: f32,
+    aabb_max: vec3<f32>,
+    instance_idx: u32,
+    first_splat: u32,
+    count_opacity_flags: u32,
+    sphere_radius: f32,
+    lod_budget: f32,
+};
+
 @group(0) @binding(0) var<uniform> cam: CameraUniform;
 @group(0) @binding(1) var<uniform> sh_u: ShEvalUniform;
-// 6/8 storage buffers
+// 6/8 storage buffers for `cs_sh_eval` (bindings 2..7), and 6/8 storage buffers for
+// `cs_sh_eval_clustered` (bindings 2, 3, 5, 6, 7, 8 — replaces `splat_instance_ids` with `vis_clusters`).
 @group(0) @binding(2) var<storage, read> raw_splats: array<SplatGpu>;
 @group(0) @binding(3) var<storage, read> instances: array<GpuInstance>;
 @group(0) @binding(4) var<storage, read> splat_instance_ids: array<u32>;
 @group(0) @binding(5) var<storage, read> sh_instance_meta: array<ShInstanceMetaGpu>;
 @group(0) @binding(6) var<storage, read> sh_coeffs: array<u32>;
 @group(0) @binding(7) var<storage, read_write> projected: array<ProjectedSplat>;
+@group(0) @binding(8) var<storage, read> vis_clusters: array<SplatClusterGpu>;
 
 fn srgb_to_linear_scalar(s: f32) -> f32 {
     if (s <= 0.04045) {
@@ -62,18 +75,46 @@ fn srgb_to_linear_scalar(s: f32) -> f32 {
     return pow((s + 0.055) / 1.055, 2.4);
 }
 
-fn read_sh_u8(byte_idx: u32) -> u32 {
-    let word = sh_coeffs[byte_idx >> 2u];
-    let shift = (byte_idx & 3u) * 8u;
-    return (word >> shift) & 0xFFu;
+// Realign consecutive packed u32 words to byte offset `rem = sh_r / 8` without any out-of-range shift.
+fn sh_align_word(lo: u32, hi: u32, sh_r: u32, sh_l: u32) -> u32 {
+    let hi_part = select(hi << (sh_l & 31u), 0u, sh_r == 0u);
+    return (lo >> sh_r) | hi_part;
 }
 
-fn read_sh_rgb(base_byte: u32, coeff_idx: u32, scale: f32) -> vec3<f32> {
-    let off = base_byte + coeff_idx * 3u;
-    let r = (f32(read_sh_u8(off)) - 128.0) / 128.0 * scale;
-    let g = (f32(read_sh_u8(off + 1u)) - 128.0) / 128.0 * scale;
-    let b = (f32(read_sh_u8(off + 2u)) - 128.0) / 128.0 * scale;
-    return vec3<f32>(r, g, b);
+fn sh_u8_centered(w: u32, shift: u32) -> f32 {
+    return f32((w >> shift) & 0xFFu) - 128.0;
+}
+
+fn sh_rgb_from_word0(w: u32) -> vec3<f32> {
+    return vec3<f32>(
+        sh_u8_centered(w, 0u),
+        sh_u8_centered(w, 8u),
+        sh_u8_centered(w, 16u),
+    );
+}
+
+fn sh_rgb_from_word8(w: u32) -> vec3<f32> {
+    return vec3<f32>(
+        sh_u8_centered(w, 8u),
+        sh_u8_centered(w, 16u),
+        sh_u8_centered(w, 24u),
+    );
+}
+
+fn sh_rgb_split_1_2(w_lo: u32, w_hi: u32) -> vec3<f32> {
+    return vec3<f32>(
+        sh_u8_centered(w_lo, 24u),
+        sh_u8_centered(w_hi, 0u),
+        sh_u8_centered(w_hi, 8u),
+    );
+}
+
+fn sh_rgb_split_2_1(w_lo: u32, w_hi: u32) -> vec3<f32> {
+    return vec3<f32>(
+        sh_u8_centered(w_lo, 16u),
+        sh_u8_centered(w_lo, 24u),
+        sh_u8_centered(w_hi, 0u),
+    );
 }
 
 const SH_C1: f32 = 0.4886025119;
@@ -90,12 +131,14 @@ const SH_C3_4: f32 = -0.45704579946;
 const SH_C3_5: f32 = 1.44530572132;
 const SH_C3_6: f32 = -0.59004358993;
 
-@compute @workgroup_size(256, 1, 1)
-fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
-    let idx = gid.x;
-    if (idx >= sh_u.counts.x) {
-        return;
-    }
+fn eval_sh_for_splat(
+    idx: u32,
+    inst: GpuInstance,
+    sh_meta: ShInstanceMetaGpu,
+    deg: u32,
+    use_precomp_cof: bool,
+    precomp_cof: mat3x3<f32>,
+) {
     let proj_meta = projected[idx];
     if (proj_meta.center_depth_radius.w <= 0.0) {
         return;
@@ -106,17 +149,7 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
     if ((meta_flags & ((1u << 19u) | (1u << 20u))) != 0u || shading_model != 0u) {
         return;
     }
-    let inst_idx = splat_instance_ids[idx];
-    if (inst_idx >= arrayLength(&sh_instance_meta)) {
-        return;
-    }
-    let sh_meta = sh_instance_meta[inst_idx];
-    let deg = min(sh_meta.degree, sh_u.counts.y);
-    if (deg == 0u) {
-        return;
-    }
 
-    let inst = instances[inst_idx];
     let inst_flags = inst.entity_id_flags.z;
     // Skip when instance uses flat tint override
     if ((inst_flags & 4u) != 0u) {
@@ -139,13 +172,22 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
 
     var d = view_world;
     if (!is_world_live) {
-        let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
-        let c0 = cross(a_mat[1], a_mat[2]);
-        let c1 = cross(a_mat[2], a_mat[0]);
-        let c2 = cross(a_mat[0], a_mat[1]);
-        let det = dot(a_mat[0], c0);
-        let sign_det = select(1.0, -1.0, det < 0.0);
-        let d_local = vec3<f32>(dot(c0, view_world), dot(c1, view_world), dot(c2, view_world)) * sign_det;
+        var d_local: vec3<f32>;
+        if (use_precomp_cof) {
+            d_local = vec3<f32>(
+                dot(precomp_cof[0], view_world),
+                dot(precomp_cof[1], view_world),
+                dot(precomp_cof[2], view_world),
+            );
+        } else {
+            let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+            let c0 = cross(a_mat[1], a_mat[2]);
+            let c1 = cross(a_mat[2], a_mat[0]);
+            let c2 = cross(a_mat[0], a_mat[1]);
+            let det = dot(a_mat[0], c0);
+            let sign_det = select(1.0, -1.0, det < 0.0);
+            d_local = vec3<f32>(dot(c0, view_world), dot(c1, view_world), dot(c2, view_world)) * sign_det;
+        }
         let d_len_sq = dot(d_local, d_local);
         if (d_len_sq > 1e-10) {
             d = d_local * inverseSqrt(d_len_sq);
@@ -155,19 +197,43 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
     let local_idx = idx - sh_meta.base_splat;
     let bps = select(select(9u, 24u, sh_meta.degree == 2u), 45u, sh_meta.degree >= 3u);
     let base_byte = sh_meta.byte_offset + local_idx * bps;
-    let sc = sh_meta.scale;
+    let wbase = base_byte >> 2u;
+    let rem = base_byte & 3u;
+    let sh_r = rem * 8u;
+    let sh_l = 32u - sh_r;
 
     let x = d.x;
     let y = d.y;
     let z = d.z;
 
+    // Packed word-aligned SH loads: 3 words (deg 1), 6-7 words (deg 2), 12 words (deg 3)
+    // instead of 9 / 24 / 45 separate byte loads!
+    let w0 = sh_coeffs[wbase];
+    let w1 = sh_coeffs[wbase + 1u];
+    let w2 = sh_coeffs[wbase + 2u];
+    let a0 = sh_align_word(w0, w1, sh_r, sh_l);
+    let a1 = sh_align_word(w1, w2, sh_r, sh_l);
+    let a2_lo = w2 >> sh_r;
+
     var delta = SH_C1 * (
-        -y * read_sh_rgb(base_byte, 0u, sc)
-        + z * read_sh_rgb(base_byte, 1u, sc)
-        - x * read_sh_rgb(base_byte, 2u, sc)
+        -y * sh_rgb_from_word0(a0)
+        + z * sh_rgb_split_1_2(a0, a1)
+        - x * sh_rgb_split_2_1(a1, a2_lo)
     );
 
     if (deg >= 2u) {
+        let w3 = sh_coeffs[wbase + 3u];
+        let w4 = sh_coeffs[wbase + 4u];
+        let w5 = sh_coeffs[wbase + 5u];
+        var w6 = 0u;
+        if (rem != 0u || deg >= 3u) {
+            w6 = sh_coeffs[wbase + 6u];
+        }
+        let a2 = sh_align_word(w2, w3, sh_r, sh_l);
+        let a3 = sh_align_word(w3, w4, sh_r, sh_l);
+        let a4 = sh_align_word(w4, w5, sh_r, sh_l);
+        let a5 = sh_align_word(w5, w6, sh_r, sh_l);
+
         let xx = x * x;
         let yy = y * y;
         let zz = z * z;
@@ -175,23 +241,37 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
         let yz = y * z;
         let xz = x * z;
         delta = delta
-            + SH_C2_0 * xy * read_sh_rgb(base_byte, 3u, sc)
-            + SH_C2_1 * yz * read_sh_rgb(base_byte, 4u, sc)
-            + SH_C2_2 * (2.0 * zz - xx - yy) * read_sh_rgb(base_byte, 5u, sc)
-            + SH_C2_3 * xz * read_sh_rgb(base_byte, 6u, sc)
-            + SH_C2_4 * (xx - yy) * read_sh_rgb(base_byte, 7u, sc);
+            + SH_C2_0 * xy * sh_rgb_from_word8(a2)
+            + SH_C2_1 * yz * sh_rgb_from_word0(a3)
+            + SH_C2_2 * (2.0 * zz - xx - yy) * sh_rgb_split_1_2(a3, a4)
+            + SH_C2_3 * xz * sh_rgb_split_2_1(a4, a5)
+            + SH_C2_4 * (xx - yy) * sh_rgb_from_word8(a5);
 
         if (deg >= 3u) {
+            let w7 = sh_coeffs[wbase + 7u];
+            let w8 = sh_coeffs[wbase + 8u];
+            let w9 = sh_coeffs[wbase + 9u];
+            let w10 = sh_coeffs[wbase + 10u];
+            let w11 = sh_coeffs[wbase + 11u];
+            let a6 = sh_align_word(w6, w7, sh_r, sh_l);
+            let a7 = sh_align_word(w7, w8, sh_r, sh_l);
+            let a8 = sh_align_word(w8, w9, sh_r, sh_l);
+            let a9 = sh_align_word(w9, w10, sh_r, sh_l);
+            let a10 = sh_align_word(w10, w11, sh_r, sh_l);
+            let a11_lo = w11 >> sh_r;
+
             delta = delta
-                + SH_C3_0 * y * (3.0 * xx - yy) * read_sh_rgb(base_byte, 8u, sc)
-                + SH_C3_1 * xy * z * read_sh_rgb(base_byte, 9u, sc)
-                + SH_C3_2 * y * (4.0 * zz - xx - yy) * read_sh_rgb(base_byte, 10u, sc)
-                + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * read_sh_rgb(base_byte, 11u, sc)
-                + SH_C3_4 * x * (4.0 * zz - xx - yy) * read_sh_rgb(base_byte, 12u, sc)
-                + SH_C3_5 * z * (xx - yy) * read_sh_rgb(base_byte, 13u, sc)
-                + SH_C3_6 * x * (xx - 3.0 * yy) * read_sh_rgb(base_byte, 14u, sc);
+                + SH_C3_0 * y * (3.0 * xx - yy) * sh_rgb_from_word0(a6)
+                + SH_C3_1 * xy * z * sh_rgb_split_1_2(a6, a7)
+                + SH_C3_2 * y * (4.0 * zz - xx - yy) * sh_rgb_split_2_1(a7, a8)
+                + SH_C3_3 * z * (2.0 * zz - 3.0 * xx - 3.0 * yy) * sh_rgb_from_word8(a8)
+                + SH_C3_4 * x * (4.0 * zz - xx - yy) * sh_rgb_from_word0(a9)
+                + SH_C3_5 * z * (xx - yy) * sh_rgb_split_1_2(a9, a10)
+                + SH_C3_6 * x * (xx - 3.0 * yy) * sh_rgb_split_2_1(a10, a11_lo);
         }
     }
+
+    delta = delta * (sh_meta.scale * (1.0 / 128.0));
 
     let col_bits = bitcast<u32>(s.cov0_color.w);
     let dc_srgb = vec3<f32>(
@@ -203,4 +283,91 @@ fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
     projected[idx].color_ramp.x = srgb_to_linear_scalar(sh_srgb.x);
     projected[idx].color_ramp.y = srgb_to_linear_scalar(sh_srgb.y);
     projected[idx].color_ramp.z = srgb_to_linear_scalar(sh_srgb.z);
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn cs_sh_eval(@builtin(global_invocation_id) gid: vec3<u32>) {
+    let idx = gid.x;
+    if (idx >= sh_u.counts.x) {
+        return;
+    }
+    if (projected[idx].center_depth_radius.w <= 0.0) {
+        return;
+    }
+    let inst_idx = splat_instance_ids[idx];
+    if (inst_idx >= arrayLength(&sh_instance_meta)) {
+        return;
+    }
+    let sh_meta = sh_instance_meta[inst_idx];
+    let deg = min(sh_meta.degree, sh_u.counts.y);
+    if (deg == 0u) {
+        return;
+    }
+    let inst = instances[inst_idx];
+    let dummy_cof = mat3x3<f32>(
+        vec3<f32>(1.0, 0.0, 0.0),
+        vec3<f32>(0.0, 1.0, 0.0),
+        vec3<f32>(0.0, 0.0, 1.0),
+    );
+    eval_sh_for_splat(idx, inst, sh_meta, deg, false, dummy_cof);
+}
+
+var<workgroup> wg_sh_cluster: SplatClusterGpu;
+var<workgroup> wg_sh_inst: GpuInstance;
+var<workgroup> wg_sh_meta: ShInstanceMetaGpu;
+var<workgroup> wg_sh_cof: mat3x3<f32>;
+var<workgroup> wg_sh_deg: u32;
+
+// Cluster-indirect SH evaluation pass: dispatched via `cull_meta_buf` offset 32 (`total_dispatch`)
+// over ONLY surviving visible clusters (6/8 storage buffers: bindings 2, 3, 5, 6, 7, 8).
+@compute @workgroup_size(256, 1, 1)
+fn cs_sh_eval_clustered(
+    @builtin(workgroup_id) wg_id: vec3<u32>,
+    @builtin(local_invocation_id) lid_v: vec3<u32>,
+) {
+    let lid = lid_v.x;
+    if (lid == 0u) {
+        let c = vis_clusters[wg_id.x];
+        wg_sh_cluster = c;
+        let sh_len = arrayLength(&sh_instance_meta);
+        let inst_len = arrayLength(&instances);
+        var deg = 0u;
+        var sh_meta = ShInstanceMetaGpu(0u, 0u, 0.0, 0u);
+        if (c.instance_idx < sh_len && c.instance_idx < inst_len) {
+            sh_meta = sh_instance_meta[c.instance_idx];
+            let inst = instances[c.instance_idx];
+            wg_sh_inst = inst;
+            let inst_flags = inst.entity_id_flags.z;
+            if ((inst_flags & 4u) == 0u) {
+                deg = min(sh_meta.degree, sh_u.counts.y);
+                if (deg > 0u && (inst_flags & 2u) == 0u) {
+                    let a_mat = mat3x3<f32>(inst.model[0].xyz, inst.model[1].xyz, inst.model[2].xyz);
+                    let c0 = cross(a_mat[1], a_mat[2]);
+                    let c1 = cross(a_mat[2], a_mat[0]);
+                    let c2 = cross(a_mat[0], a_mat[1]);
+                    let det = dot(a_mat[0], c0);
+                    let sign_det = select(1.0, -1.0, det < 0.0);
+                    wg_sh_cof = mat3x3<f32>(c0 * sign_det, c1 * sign_det, c2 * sign_det);
+                }
+            }
+        }
+        wg_sh_meta = sh_meta;
+        wg_sh_deg = deg;
+    }
+    workgroupBarrier();
+
+    let deg = wg_sh_deg;
+    if (deg == 0u) {
+        return;
+    }
+    let c = wg_sh_cluster;
+    let count = c.count_opacity_flags & 0x1FFu;
+    if (lid >= count) {
+        return;
+    }
+    let idx = c.first_splat + lid;
+    if (idx >= sh_u.counts.x) {
+        return;
+    }
+    eval_sh_for_splat(idx, wg_sh_inst, wg_sh_meta, deg, true, wg_sh_cof);
 }

@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Maximum timed pass scopes per frame (`MAX_SCOPES * 2` timestamp slots).
-const MAX_SCOPES: u32 = 64;
+const MAX_SCOPES: u32 = 256;
 const MAX_QUERIES: u32 = MAX_SCOPES * 2;
 const RING_SLOTS: usize = 3;
 

@@ -404,6 +404,11 @@ pub struct GpuRadixSorter {
     prep_bg: Option<wgpu::BindGroup>,
     prep_cluster_bg: Option<wgpu::BindGroup>,
     range_prep_bgs: [Option<wgpu::BindGroup>; 3],
+    bound_keys_a: Option<wgpu::Buffer>,
+    bound_vals_a: Option<wgpu::Buffer>,
+    bound_cull_meta: Option<wgpu::Buffer>,
+    bound_draw_indirect: Option<wgpu::Buffer>,
+    last_uniform_padded_n: u32,
     capacity_padded: u32,
 }
 
@@ -658,8 +663,86 @@ impl GpuRadixSorter {
             prep_bg: None,
             prep_cluster_bg: None,
             range_prep_bgs: [None, None, None],
+            bound_keys_a: None,
+            bound_vals_a: None,
+            bound_cull_meta: None,
+            bound_draw_indirect: None,
+            last_uniform_padded_n: 0,
             capacity_padded: 0,
         }
+    }
+
+    /// Pre-allocate radix sorter GPU scratch buffers up to `min_padded` elements so incremental
+    /// SPXG v2 streaming never triggers mid-stream GPU buffer reallocations or bind-group rebuilds.
+    pub fn ensure_capacity(&mut self, device: &wgpu::Device, min_padded: u32) -> bool {
+        let actual_padded = min_padded.max(RADIX_BLOCK_SIZE);
+        if actual_padded <= self.capacity_padded {
+            return false;
+        }
+        let max_by_binding =
+            ((device.limits().max_storage_buffer_binding_size / 4) as u32 / RADIX_BLOCK_SIZE)
+                * RADIX_BLOCK_SIZE;
+        let new_cap = actual_padded
+            .checked_next_power_of_two()
+            .unwrap_or(actual_padded)
+            .max(RADIX_BLOCK_SIZE)
+            .min(max_by_binding.max(actual_padded));
+        let cap_blocks = (new_cap / RADIX_BLOCK_SIZE).max(1);
+        let cap_hist_len = 256 * cap_blocks;
+        let cap_chunks = cap_hist_len.div_ceil(RADIX_BLOCK_SIZE);
+        let cap_l2 = cap_chunks.div_ceil(RADIX_BLOCK_SIZE).max(1);
+
+        let elem_bytes = (new_cap as u64) * 4;
+        let hist_bytes = (cap_hist_len as u64) * 4;
+        let sums_bytes = (cap_chunks.max(1) as u64) * 4;
+        let l2_bytes = (cap_l2 as u64) * 4;
+
+        self.keys_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_keys_b"),
+            size: elem_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.vals_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_vals_b"),
+            size: elem_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.opaque_vals_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_opaque_vals"),
+            size: elem_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        self.opaque_vals_gen = self.opaque_vals_gen.wrapping_add(1).max(1);
+        self.block_hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_block_hist"),
+            size: hist_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.block_sums_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_block_sums"),
+            size: sums_bytes,
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.l2_sums_buf = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("radix_l2_sums"),
+            size: l2_bytes.max(256),
+            usage: wgpu::BufferUsages::STORAGE,
+            mapped_at_creation: false,
+        });
+        self.capacity_padded = new_cap;
+        self.prep_bg = None;
+        self.prep_cluster_bg = None;
+        self.bg_passes = None;
+        self.bg_opaque_compact = None;
+        self.bg_cluster_opaque = None;
+        self.bg_cluster_sortable = None;
+        self.last_uniform_padded_n = 0;
+        true
     }
 
     pub fn prepare(
@@ -671,56 +754,13 @@ impl GpuRadixSorter {
         padded_n: u32,
         draw_indirect: Option<&wgpu::Buffer>,
     ) {
-        let num_blocks = (padded_n / RADIX_BLOCK_SIZE).max(1);
+        let actual_padded = padded_n.max(RADIX_BLOCK_SIZE);
+        let num_blocks = (actual_padded / RADIX_BLOCK_SIZE).max(1);
         let hist_len = 256 * num_blocks;
         let num_chunks = hist_len.div_ceil(RADIX_BLOCK_SIZE);
         let num_l2 = num_chunks.div_ceil(RADIX_BLOCK_SIZE).max(1);
 
-        if padded_n > self.capacity_padded || self.bg_passes.is_none() {
-            let elem_bytes = (padded_n as u64) * 4;
-            let hist_bytes = (hist_len as u64) * 4;
-            let sums_bytes = (num_chunks.max(1) as u64) * 4;
-            let l2_bytes = (num_l2 as u64) * 4;
-
-            self.keys_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_keys_b"),
-                size: elem_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            self.vals_b_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_vals_b"),
-                size: elem_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            self.opaque_vals_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_opaque_vals"),
-                size: elem_bytes,
-                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
-                mapped_at_creation: false,
-            });
-            self.opaque_vals_gen = self.opaque_vals_gen.wrapping_add(1).max(1);
-            self.block_hist_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_block_hist"),
-                size: hist_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            self.block_sums_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_block_sums"),
-                size: sums_bytes,
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            self.l2_sums_buf = device.create_buffer(&wgpu::BufferDescriptor {
-                label: Some("radix_l2_sums"),
-                size: l2_bytes.max(256),
-                usage: wgpu::BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            });
-            self.capacity_padded = padded_n;
-        }
+        let reallocated = self.ensure_capacity(device, actual_padded);
 
         const SHIFTS: [u32; 4] = [0, 8, 16, 24];
         const BG_LABELS: [&str; 4] = [
@@ -730,64 +770,67 @@ impl GpuRadixSorter {
             "radix_bg_pass3",
         ];
 
-        for (i, &shift) in SHIFTS.iter().enumerate() {
-            let p = SortPassUniform {
-                shift,
+        let compact_l2 = num_blocks.div_ceil(RADIX_BLOCK_SIZE).max(1);
+        if padded_n != self.last_uniform_padded_n || reallocated {
+            for (i, &shift) in SHIFTS.iter().enumerate() {
+                let p = SortPassUniform {
+                    shift,
+                    max_elements: padded_n,
+                    _pad0: 0,
+                    _pad1: 0,
+                };
+                queue.write_buffer(&self.params_pass_bufs[i], 0, bytemuck::bytes_of(&p));
+            }
+            let op_compact_p = SortPassUniform {
+                shift: 0,
                 max_elements: padded_n,
-                _pad0: 0,
+                _pad0: 1, // mode = 1u: compact Opaque-EarlyZ (key == 0xFFFFFFFEu)
                 _pad1: 0,
             };
-            queue.write_buffer(&self.params_pass_bufs[i], 0, bytemuck::bytes_of(&p));
-        }
-        let op_compact_p = SortPassUniform {
-            shift: 0,
-            max_elements: padded_n,
-            _pad0: 1, // mode = 1u: compact Opaque-EarlyZ (key == 0xFFFFFFFEu)
-            _pad1: 0,
-        };
-        queue.write_buffer(
-            &self.params_opaque_compact_buf,
-            0,
-            bytemuck::bytes_of(&op_compact_p),
-        );
-        let cl_op_p = SortPassUniform {
-            shift: 0,
-            max_elements: padded_n,
-            _pad0: 3, // mode = 3u: opaque_only | indirect_range
-            _pad1: 0,
-        };
-        queue.write_buffer(
-            &self.params_cluster_opaque_buf,
-            0,
-            bytemuck::bytes_of(&cl_op_p),
-        );
-        let cl_sort_p = SortPassUniform {
-            shift: 0,
-            max_elements: padded_n,
-            _pad0: 2, // mode = 2u: sortable | indirect_range
-            _pad1: 0,
-        };
-        queue.write_buffer(
-            &self.params_cluster_sortable_buf,
-            0,
-            bytemuck::bytes_of(&cl_sort_p),
-        );
+            queue.write_buffer(
+                &self.params_opaque_compact_buf,
+                0,
+                bytemuck::bytes_of(&op_compact_p),
+            );
+            let cl_op_p = SortPassUniform {
+                shift: 0,
+                max_elements: padded_n,
+                _pad0: 3, // mode = 3u: opaque_only | indirect_range
+                _pad1: 0,
+            };
+            queue.write_buffer(
+                &self.params_cluster_opaque_buf,
+                0,
+                bytemuck::bytes_of(&cl_op_p),
+            );
+            let cl_sort_p = SortPassUniform {
+                shift: 0,
+                max_elements: padded_n,
+                _pad0: 2, // mode = 2u: sortable | indirect_range
+                _pad1: 0,
+            };
+            queue.write_buffer(
+                &self.params_cluster_sortable_buf,
+                0,
+                bytemuck::bytes_of(&cl_sort_p),
+            );
 
-        let compact_l2 = num_blocks.div_ceil(RADIX_BLOCK_SIZE).max(1);
-        let prep_u = SortPassUniform {
-            shift: padded_n,
-            max_elements: num_blocks,
-            _pad0: compact_l2,
-            _pad1: 0,
-        };
-        queue.write_buffer(&self.prep_uniform_buf, 0, bytemuck::bytes_of(&prep_u));
-        let prep_cl_u = SortPassUniform {
-            shift: padded_n,
-            max_elements: num_blocks,
-            _pad0: compact_l2,
-            _pad1: 1, // use_dynamic_l2 = 1u
-        };
-        queue.write_buffer(&self.prep_cluster_uniform_buf, 0, bytemuck::bytes_of(&prep_cl_u));
+            let prep_u = SortPassUniform {
+                shift: padded_n,
+                max_elements: num_blocks,
+                _pad0: compact_l2,
+                _pad1: 0,
+            };
+            queue.write_buffer(&self.prep_uniform_buf, 0, bytemuck::bytes_of(&prep_u));
+            let prep_cl_u = SortPassUniform {
+                shift: padded_n,
+                max_elements: num_blocks,
+                _pad0: compact_l2,
+                _pad1: 1, // use_dynamic_l2 = 1u
+            };
+            queue.write_buffer(&self.prep_cluster_uniform_buf, 0, bytemuck::bytes_of(&prep_cl_u));
+            self.last_uniform_padded_n = padded_n;
+        }
 
         // Seed `sort_meta_buf` & `indirect_args_buf` for direct (non-compacted) `encode_sort` callers
         let meta = SortMeta {
@@ -810,120 +853,128 @@ impl GpuRadixSorter {
         queue.write_buffer(&self.indirect_args_buf, 0, bytemuck::cast_slice(&ind_words));
 
         let _ = draw_indirect;
-        self.prep_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_compact_spine_bg"),
-            layout: &self.prep_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.prep_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.l2_sums_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.sort_meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.indirect_args_buf.as_entire_binding(),
-                },
-            ],
-        }));
-        self.prep_cluster_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_compact_cluster_spine_bg"),
-            layout: &self.prep_bgl,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.prep_cluster_uniform_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: self.l2_sums_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: self.sort_meta_buf.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: self.indirect_args_buf.as_entire_binding(),
-                },
-            ],
-        }));
+        if reallocated || self.prep_bg.is_none() {
+            self.prep_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("radix_compact_spine_bg"),
+                layout: &self.prep_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.prep_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.l2_sums_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.sort_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.indirect_args_buf.as_entire_binding(),
+                    },
+                ],
+            }));
+            self.prep_cluster_bg = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("radix_compact_cluster_spine_bg"),
+                layout: &self.prep_bgl,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.prep_cluster_uniform_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: self.l2_sums_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: self.sort_meta_buf.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
+                        resource: self.indirect_args_buf.as_entire_binding(),
+                    },
+                ],
+            }));
+        }
 
-        // Ping-pong: pass 0 (A->B), pass 1 (B->A), pass 2 (A->B), pass 3 (B->A) -> final output in A!
-        let bgs = std::array::from_fn(|i| {
-            let (k_in, v_in, k_out, v_out) = if i % 2 == 0 {
-                (keys_a, vals_a, &self.keys_b_buf, &self.vals_b_buf)
-            } else {
-                (&self.keys_b_buf, &self.vals_b_buf, keys_a, vals_a)
-            };
-            device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some(BG_LABELS[i]),
+        let bufs_changed = self.bound_keys_a.as_ref() != Some(keys_a)
+            || self.bound_vals_a.as_ref() != Some(vals_a);
+        if reallocated || bufs_changed || self.bg_passes.is_none() {
+            // Ping-pong: pass 0 (A->B), pass 1 (B->A), pass 2 (A->B), pass 3 (B->A) -> final output in A!
+            let bgs = std::array::from_fn(|i| {
+                let (k_in, v_in, k_out, v_out) = if i % 2 == 0 {
+                    (keys_a, vals_a, &self.keys_b_buf, &self.vals_b_buf)
+                } else {
+                    (&self.keys_b_buf, &self.vals_b_buf, keys_a, vals_a)
+                };
+                device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some(BG_LABELS[i]),
+                    layout: &self.bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry { binding: 0, resource: self.params_pass_bufs[i].as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 1, resource: k_in.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 2, resource: v_in.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 3, resource: k_out.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 4, resource: v_out.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
+                        wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
+                    ],
+                })
+            });
+            self.bg_opaque_compact = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("radix_bg_opaque_compact"),
                 layout: &self.bgl,
                 entries: &[
-                    wgpu::BindGroupEntry { binding: 0, resource: self.params_pass_bufs[i].as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 1, resource: k_in.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 2, resource: v_in.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 3, resource: k_out.as_entire_binding() },
-                    wgpu::BindGroupEntry { binding: 4, resource: v_out.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params_opaque_compact_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.opaque_vals_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
                     wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
                 ],
-            })
-        });
-        self.bg_opaque_compact = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_bg_opaque_compact"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params_opaque_compact_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.opaque_vals_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
-            ],
-        }));
-        self.bg_cluster_opaque = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_bg_cluster_opaque"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params_cluster_opaque_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.opaque_vals_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
-            ],
-        }));
-        self.bg_cluster_sortable = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("radix_bg_cluster_sortable"),
-            layout: &self.bgl,
-            entries: &[
-                wgpu::BindGroupEntry { binding: 0, resource: self.params_cluster_sortable_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 4, resource: self.vals_b_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
-                wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
-            ],
-        }));
-        self.bg_passes = Some(bgs);
+            }));
+            self.bg_cluster_opaque = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("radix_bg_cluster_opaque"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params_cluster_opaque_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.opaque_vals_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
+                ],
+            }));
+            self.bg_cluster_sortable = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("radix_bg_cluster_sortable"),
+                layout: &self.bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: self.params_cluster_sortable_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: keys_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 2, resource: vals_a.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 3, resource: self.keys_b_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 4, resource: self.vals_b_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 5, resource: self.block_hist_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 6, resource: self.block_sums_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 7, resource: self.l2_sums_buf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 8, resource: self.sort_meta_buf.as_entire_binding() },
+                ],
+            }));
+            self.bg_passes = Some(bgs);
+            self.bound_keys_a = Some(keys_a.clone());
+            self.bound_vals_a = Some(vals_a.clone());
+        }
     }
 
     /// Bind cluster culling metadata & draw_indirect buffers for indirect P1/P2/Total compaction.
@@ -933,6 +984,12 @@ impl GpuRadixSorter {
         cull_meta_buf: &wgpu::Buffer,
         draw_indirect_buf: &wgpu::Buffer,
     ) {
+        if self.bound_cull_meta.as_ref() == Some(cull_meta_buf)
+            && self.bound_draw_indirect.as_ref() == Some(draw_indirect_buf)
+            && self.range_prep_bgs[0].is_some()
+        {
+            return;
+        }
         for m in 0..3 {
             self.range_prep_bgs[m] = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(&format!("radix_range_prep_bg_{m}")),
@@ -946,6 +1003,8 @@ impl GpuRadixSorter {
                 ],
             }));
         }
+        self.bound_cull_meta = Some(cull_meta_buf.clone());
+        self.bound_draw_indirect = Some(draw_indirect_buf.clone());
     }
 
     /// Indirectly compact ONLY the surviving P1 (`phase == 0`) or P2 (`phase == 1`) opaque splats
@@ -1041,33 +1100,35 @@ impl GpuRadixSorter {
             pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
         }
 
-        for bg in bgs.iter() {
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("radix_sort_pass"),
                 timestamp_writes: profiler.and_then(|p| p.compute_writes("radix_sort")),
             });
-            pass.set_bind_group(0, bg, &[]);
+            for bg in bgs.iter() {
+                pass.set_bind_group(0, bg, &[]);
 
-            pass.set_pipeline(&self.histogram_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+                pass.set_pipeline(&self.histogram_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
-            pass.set_pipeline(&self.scan_blocks_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
+                pass.set_pipeline(&self.scan_blocks_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
 
-            pass.set_pipeline(&self.scan_l2_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
+                pass.set_pipeline(&self.scan_l2_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
-            pass.set_pipeline(&self.scan_l2_spine_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
+                pass.set_pipeline(&self.scan_l2_spine_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
 
-            pass.set_pipeline(&self.add_l2_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
+                pass.set_pipeline(&self.add_l2_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
-            pass.set_pipeline(&self.add_spine_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
+                pass.set_pipeline(&self.add_spine_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
 
-            pass.set_pipeline(&self.scatter_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+                pass.set_pipeline(&self.scatter_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+            }
         }
     }
 
@@ -1149,33 +1210,35 @@ impl GpuRadixSorter {
             }
         }
 
-        for bg in bgs.iter() {
+        {
             let mut pass = encoder.begin_compute_pass(&wgpu::ComputePassDescriptor {
                 label: Some("radix_sort_pass"),
                 timestamp_writes: profiler.and_then(|p| p.compute_writes("radix_sort")),
             });
-            pass.set_bind_group(0, bg, &[]);
+            for bg in bgs.iter() {
+                pass.set_bind_group(0, bg, &[]);
 
-            pass.set_pipeline(&self.histogram_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+                pass.set_pipeline(&self.histogram_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
 
-            pass.set_pipeline(&self.scan_blocks_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
+                pass.set_pipeline(&self.scan_blocks_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
 
-            pass.set_pipeline(&self.scan_l2_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
+                pass.set_pipeline(&self.scan_l2_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
-            pass.set_pipeline(&self.scan_l2_spine_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
+                pass.set_pipeline(&self.scan_l2_spine_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 48);
 
-            pass.set_pipeline(&self.add_l2_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
+                pass.set_pipeline(&self.add_l2_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 32);
 
-            pass.set_pipeline(&self.add_spine_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
+                pass.set_pipeline(&self.add_spine_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 16);
 
-            pass.set_pipeline(&self.scatter_pipeline);
-            pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+                pass.set_pipeline(&self.scatter_pipeline);
+                pass.dispatch_workgroups_indirect(&self.indirect_args_buf, 0);
+            }
         }
     }
 }

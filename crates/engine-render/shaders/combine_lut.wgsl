@@ -7,9 +7,9 @@
 // - Tonemappers: 0=ACES Filmic (UE 5.9 FilmToneMap), 1=AgX, 2=Khronos PBR Neutral, 3=None
 
 struct CombineLutUniform {
-    flags: vec4<u32>,      // x = working_space (0=LinSRGB, 1=ACEScg), y = tonemapper (0=ACES,1=AgX,2=PBRNeutral,3=None)
+    flags: vec4<u32>,      // x = working_space (0=LinSRGB, 1=ACEScg), y = tonemapper (0=ACES,1=AgX,2=PBRNeutral,3=None), z = ext_lut_mode (0=Off,1=SrgbDisplay,2=LinearWorking)
     film_a: vec4<f32>,     // x = slope, y = toe, z = shoulder, w = black_clip
-    film_b: vec4<f32>,     // x = white_clip, y = white_temp_k, z = white_tint
+    film_b: vec4<f32>,     // x = white_clip, y = white_temp_k, z = white_tint, w = custom_lut_intensity
     smh_ranges: vec4<f32>, // x = shadows_max, y = highlights_min, z = highlights_max
 
     global_sat: vec4<f32>,
@@ -39,6 +39,8 @@ struct CombineLutUniform {
 
 @group(0) @binding(0) var<uniform> lut_u: CombineLutUniform;
 @group(0) @binding(1) var lut_3d_dst: texture_storage_3d<rgba16float, write>;
+@group(0) @binding(2) var ext_lut_3d: texture_3d<f32>;
+@group(0) @binding(3) var ext_lut_sampler: sampler;
 
 const LUT_LOG_GREY: f32 = 444.0 / 1023.0;
 const LUT_STOPS: f32 = 14.0;
@@ -304,6 +306,27 @@ fn srgb_to_linear_vec3(s: vec3<f32>) -> vec3<f32> {
     );
 }
 
+fn linear_to_srgb_channel(l: f32) -> f32 {
+    let x = clamp(l, 0.0, 1.0);
+    if (x <= 0.0031308) {
+        return x * 12.92;
+    }
+    return 1.055 * pow(x, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb_vec3(l: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_channel(l.r),
+        linear_to_srgb_channel(l.g),
+        linear_to_srgb_channel(l.b)
+    );
+}
+
+fn sample_ext_lut_32(rgb: vec3<f32>) -> vec3<f32> {
+    let uvw = (vec3<f32>(0.5) + clamp(rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * 31.0) / 32.0;
+    return textureSampleLevel(ext_lut_3d, ext_lut_sampler, uvw, 0.0).rgb;
+}
+
 fn agx_tonemap_srgb(lin_srgb: vec3<f32>) -> vec3<f32> {
     let min_ev = -12.47393;
     let max_ev = 4.026069;
@@ -358,6 +381,15 @@ fn cs_combine_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
         graded_ap1 = max(SRGB_TO_AP1 * graded_srgb, vec3<f32>(0.0));
     }
 
+    // 2B. Optional pre-tonemap working-space external .cube 3D LUT (flags.z == 2u)
+    let ext_mode = lut_u.flags.z;
+    let ext_intensity = clamp(lut_u.film_b.w, 0.0, 1.0);
+    if (ext_mode == 2u && ext_intensity > 1e-4) {
+        let sampled_lin = sample_ext_lut_32(graded_srgb);
+        graded_srgb = max(mix(graded_srgb, sampled_lin, ext_intensity), vec3<f32>(0.0));
+        graded_ap1 = max(SRGB_TO_AP1 * graded_srgb, vec3<f32>(0.0));
+    }
+
     // 3. Selected Tonemapper -> Linear sRGB (Rgba16Float LUT preserves HDR for None)
     var out_lin_srgb: vec3<f32>;
     switch (lut_u.flags.y) {
@@ -374,6 +406,14 @@ fn cs_combine_lut(@builtin(global_invocation_id) gid: vec3<u32>) {
         default: {
             out_lin_srgb = max(graded_srgb, vec3<f32>(0.0));
         }
+    }
+
+    // 4. Optional post-tonemap display-referred sRGB external .cube 3D LUT (flags.z == 1u)
+    if (ext_mode == 1u && ext_intensity > 1e-4) {
+        let srgb = linear_to_srgb_vec3(out_lin_srgb);
+        let sampled_srgb = sample_ext_lut_32(srgb);
+        let mixed_srgb = clamp(mix(srgb, sampled_srgb, ext_intensity), vec3<f32>(0.0), vec3<f32>(1.0));
+        out_lin_srgb = srgb_to_linear_vec3(mixed_srgb);
     }
 
     textureStore(lut_3d_dst, vec3<i32>(gid), vec4<f32>(out_lin_srgb, 1.0));
