@@ -1002,6 +1002,11 @@ impl EngineHost {
         let duration = asset.duration.max(dt);
         let frame_count = ((duration * fps).ceil() as u32).max(1);
 
+        let capture_audio = opts.audio_wav.is_some();
+        if capture_audio {
+            self.audio.begin_offline_capture();
+        }
+
         // Enter Play mode cleanly for deterministic isolated rendering
         self.enter_play();
         if let Some(ref mut pw) = self.play_world {
@@ -1040,9 +1045,11 @@ impl EngineHost {
         }
 
         let sample_rate = self.audio.mix_rate().max(22_050);
-        let samples_per_frame = ((sample_rate as f32) * dt).round().max(1.0) as usize;
-        let mut all_audio_frames: Vec<engine_audio::AudioFrame> = if opts.audio_wav.is_some() {
-            Vec::with_capacity(samples_per_frame * frame_count as usize)
+        let total_audio_est = (((frame_count as f64) * (sample_rate as f64)) / (fps as f64))
+            .round()
+            .max(1.0) as usize;
+        let mut all_audio_frames: Vec<engine_audio::AudioFrame> = if capture_audio {
+            Vec::with_capacity(total_audio_est)
         } else {
             Vec::new()
         };
@@ -1050,65 +1057,79 @@ impl EngineHost {
         let mut rendered_frames: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         let mut manifest_frames: Vec<SequenceManifestFrame> = Vec::with_capacity(frame_count as usize);
 
-        for f in 0..frame_count {
-            let ev_start = self.cinematics_events.len();
-            self.step_sim(1, Some(dt));
-            self.flush_pending_gpu_state(device, queue);
+        let loop_res: Result<(), String> = (|| {
+            for f in 0..frame_count {
+                let ev_start = self.cinematics_events.len();
+                self.step_sim(1, Some(dt));
+                self.flush_pending_gpu_state(device, queue);
 
-            // Mix exact synchronized offline audio block for this frame when `--audio-wav` is requested
-            if opts.audio_wav.is_some() {
-                let mut block = vec![engine_audio::AudioFrame::ZERO; samples_per_frame];
-                if let Ok(mut core) = self.audio.core.lock() {
-                    core.mix_block(&mut block);
+                // Mix exact synchronized offline audio block for this frame when `--audio-wav` is requested
+                if capture_audio {
+                    let target_total =
+                        (((f as u64 + 1) as f64) * (sample_rate as f64) / (fps as f64)).round()
+                            as usize;
+                    let block_len = target_total.saturating_sub(all_audio_frames.len()).max(1);
+                    let start = all_audio_frames.len();
+                    all_audio_frames.resize(start + block_len, engine_audio::AudioFrame::ZERO);
+                    if let Ok(mut core) = self.audio.core.lock() {
+                        core.mix_block(&mut all_audio_frames[start..start + block_len]);
+                    }
                 }
-                all_audio_frames.extend_from_slice(&block);
-            }
 
-            let eff_cam = self.effective_camera();
-            let eff_settings = self.effective_render_settings();
-            self.sync_scene_lighting(&eff_settings);
-            let (rw, rh, rgba) = self.renderer.render_frame_to_rgba8(
-                device,
-                queue,
-                &self.pool,
-                &self.pool_splats_cpu,
-                &eff_cam,
-                &eff_settings,
-                self.clock.sim_time,
-                2,
-            );
-            let fname = format!("frame_{:06}.png", f + 1);
-            if opts.write_frames {
-                let fpath = opts.out_dir.join(&fname);
-                let img = image::RgbaImage::from_raw(rw, rh, rgba.clone())
-                    .ok_or_else(|| "Invalid RGBA buffer size".to_string())?;
-                img.save(&fpath)
-                    .map_err(|e| format!("Failed saving {}: {e}", fpath.display()))?;
-            }
-            if opts.sheet_cols.is_some() {
-                rendered_frames.push((rw, rh, rgba));
-            }
+                let eff_cam = self.effective_camera();
+                let eff_settings = self.effective_render_settings();
+                self.sync_scene_lighting(&eff_settings);
+                let (rw, rh, rgba) = self.renderer.render_frame_to_rgba8(
+                    device,
+                    queue,
+                    &self.pool,
+                    &self.pool_splats_cpu,
+                    &eff_cam,
+                    &eff_settings,
+                    self.clock.sim_time,
+                    2,
+                );
+                let fname = format!("frame_{:06}.png", f + 1);
+                if opts.write_frames {
+                    let fpath = opts.out_dir.join(&fname);
+                    let img = image::RgbaImage::from_raw(rw, rh, rgba.clone())
+                        .ok_or_else(|| "Invalid RGBA buffer size".to_string())?;
+                    img.save(&fpath)
+                        .map_err(|e| format!("Failed saving {}: {e}", fpath.display()))?;
+                }
+                if opts.sheet_cols.is_some() {
+                    rendered_frames.push((rw, rh, rgba));
+                }
 
-            let frame_events = self.cinematics_events[ev_start..].to_vec();
-            let pose_clip = self
-                .camera_brain
-                .current_pose
-                .as_ref()
-                .map(|p| p.spring_arm_clipped)
-                .unwrap_or(false);
-            manifest_frames.push(SequenceManifestFrame {
-                frame: f + 1,
-                time: (f as f32) * dt,
-                file: fname,
-                active_camera: self.camera_brain.active_vcam,
-                camera_eye: eff_cam.eye_position().to_array(),
-                camera_target: eff_cam.target.to_array(),
-                fov_y_deg: eff_cam.fov_y_deg,
-                roll_deg: eff_cam.roll_rad.to_degrees(),
-                spring_arm_clipped: pose_clip,
-                events: frame_events,
-            });
+                let frame_events = self.cinematics_events[ev_start..].to_vec();
+                let pose_clip = self
+                    .camera_brain
+                    .current_pose
+                    .as_ref()
+                    .map(|p| p.spring_arm_clipped)
+                    .unwrap_or(false);
+                manifest_frames.push(SequenceManifestFrame {
+                    frame: f + 1,
+                    time: (f as f32) * dt,
+                    file: fname,
+                    active_camera: self.camera_brain.active_vcam,
+                    camera_eye: eff_cam.eye_position().to_array(),
+                    camera_target: eff_cam.target.to_array(),
+                    fov_y_deg: eff_cam.fov_y_deg,
+                    roll_deg: eff_cam.roll_rad.to_degrees(),
+                    spring_arm_clipped: pose_clip,
+                    events: frame_events,
+                });
+            }
+            Ok(())
+        })();
+
+        // Always restore Play state before resuming hardware audio, even if frame I/O failed
+        self.stop_play();
+        if capture_audio {
+            self.audio.end_offline_capture();
         }
+        loop_res?;
 
         // Stitch Contact Sheet PNG if `--sheet-cols` is specified
         let mut contact_sheet_path = None;
@@ -1146,8 +1167,6 @@ impl EngineHost {
             engine_audio::codec::write_wav_file(wav_path, &all_audio_frames, sample_rate)?;
             wav_out_str = Some(wav_path.to_string_lossy().to_string());
         }
-
-        self.stop_play();
 
         let manifest = SequenceManifest {
             sequence_name: asset.name.clone(),

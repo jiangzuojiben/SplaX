@@ -382,6 +382,11 @@ impl EngineHost {
                 .ensure_virtual_size(device, target_w, target_h, sc);
         }
 
+        let capture_audio = opts.audio_wav.is_some();
+        if capture_audio {
+            self.audio.begin_offline_capture();
+        }
+
         let entered_temp_play = opts.play && !was_playing;
         if entered_temp_play {
             self.enter_play();
@@ -409,9 +414,11 @@ impl EngineHost {
 
         // Synchronized offline audio capture setup
         let sample_rate = self.audio.mix_rate().max(22_050);
-        let samples_per_frame = ((sample_rate as f32) * dt).round().max(1.0) as usize;
-        let mut all_audio_frames: Vec<engine_audio::AudioFrame> = if opts.audio_wav.is_some() {
-            Vec::with_capacity(samples_per_frame * frame_count as usize)
+        let total_audio_est = (((frame_count as f64) * (sample_rate as f64)) / (fps as f64))
+            .round()
+            .max(1.0) as usize;
+        let mut all_audio_frames: Vec<engine_audio::AudioFrame> = if capture_audio {
+            Vec::with_capacity(total_audio_est)
         } else {
             Vec::new()
         };
@@ -428,12 +435,16 @@ impl EngineHost {
                 self.elapsed_anim += dt;
             }
 
-            if opts.audio_wav.is_some() {
-                let mut block = vec![engine_audio::AudioFrame::ZERO; samples_per_frame];
+            if capture_audio {
+                let target_total =
+                    (((f as u64 + 1) as f64) * (sample_rate as f64) / (fps as f64)).round()
+                        as usize;
+                let block_len = target_total.saturating_sub(all_audio_frames.len()).max(1);
+                let start = all_audio_frames.len();
+                all_audio_frames.resize(start + block_len, engine_audio::AudioFrame::ZERO);
                 if let Ok(mut core) = self.audio.core.lock() {
-                    core.mix_block(&mut block);
+                    core.mix_block(&mut all_audio_frames[start..start + block_len]);
                 }
-                all_audio_frames.extend_from_slice(&block);
             }
 
             if orbit_rad.abs() > 1e-5 {
@@ -471,9 +482,12 @@ impl EngineHost {
             });
         }
 
-        // Restore host state cleanly before encoding
+        // Restore host state cleanly before resuming hardware audio and encoding
         if entered_temp_play {
             self.stop_play();
+        }
+        if capture_audio {
+            self.audio.end_offline_capture();
         }
         self.state.camera = old_camera;
         self.state.settings.debug_view = old_view;
@@ -674,5 +688,144 @@ mod tests {
             .expect("status after stop");
         assert_eq!(final_status["active"].as_bool(), Some(false));
         assert_eq!(final_status["state"].as_str(), Some("completed"));
+    }
+
+    #[test]
+    fn record_clip_deterministic_wav_exact_speed_and_continuity() {
+        let Ok(gpu) = GpuContext::new_headless() else {
+            return;
+        };
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_recorder_audio_continuity_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Build a 1.5s 48,000 Hz stereo 220 Hz sine WAV source file
+        let src_sr = 48_000u32;
+        let freq = 220.0_f32;
+        let amp = 0.5_f32;
+        let src_frames: Vec<engine_audio::AudioFrame> = (0..(src_sr as usize * 3 / 2))
+            .map(|i| {
+                let s = amp
+                    * (2.0 * std::f32::consts::PI * freq * (i as f32) / (src_sr as f32)).sin();
+                engine_audio::AudioFrame::new(s, s)
+            })
+            .collect();
+        let src_wav = tmp.join("source_220hz.wav");
+        engine_audio::codec::write_wav_file(&src_wav, &src_frames, src_sr).unwrap();
+
+        for (idx, mode) in [
+            engine_audio::AudioDriverMode::CaptureOffline,
+            engine_audio::AudioDriverMode::HardwareOrNull,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let proj = engine_vfs::ProjectContext::open_dir(&tmp).unwrap();
+            let mut host = EngineHost::new_with_project_and_audio_mode(
+                &gpu.device,
+                &gpu.queue,
+                wgpu::TextureFormat::Rgba8UnormSrgb,
+                160,
+                96,
+                proj,
+                None,
+                Some(mode),
+            );
+            let mut src_comp = engine_audio::AudioSourceComp::default();
+            src_comp.stream = engine_audio::AudioStreamSource::File {
+                uri: src_wav.display().to_string(),
+            };
+            src_comp.is_3d = false;
+            src_comp.play_on_start = true;
+            src_comp.looping = false;
+            src_comp.volume_db = 0.0;
+            src_comp.bus = engine_audio::MASTER_BUS_NAME.to_string();
+            let bp = engine_ecs::world::EntityBlueprint {
+                name: "SineSource".into(),
+                ..Default::default()
+            }
+            .with_comp("audio_source", &src_comp);
+            host.state.world.spawn_blueprint(bp);
+            host.state.dirty.full_asset_rebuild = true;
+            host.flush_pending_gpu_state(&gpu.device, &gpu.queue);
+
+            let sr = host.audio.mix_rate();
+            let gif_out = tmp.join(format!("clip_{idx}.gif"));
+            let wav_out = tmp.join(format!("clip_{idx}.wav"));
+            let opts = ClipRecordOptions {
+                out: gif_out,
+                format: Some(RecordingFormat::Gif),
+                fps: 24.0,
+                frames: Some(24),
+                duration: None,
+                width: Some(160),
+                height: Some(96),
+                scale: Some(1),
+                pass: None,
+                play: true,
+                warmup: 2,
+                orbit_deg: 0.0,
+                keep_frames: false,
+                sheet_cols: None,
+                audio_wav: Some(wav_out.clone()),
+                ffmpeg_bin: None,
+            };
+            let manifest = host
+                .record_clip_deterministic(&gpu.device, &gpu.queue, &opts)
+                .expect("record_clip_deterministic should succeed");
+            assert_eq!(manifest.frame_count, 24);
+
+            let decoded = engine_audio::decode_audio_file(&wav_out, sr).expect("decode wav_out");
+            assert_eq!(decoded.sample_rate, sr);
+            assert_eq!(
+                decoded.frames.len(),
+                sr as usize,
+                "mode={mode:?}: 24 frames @ 24 fps must yield exact 1.000s ({sr} samples)"
+            );
+
+            // Check 24 Hz frame-boundary continuity (no 14x jump at block_len boundaries)
+            let block_len = (sr as usize) / 24;
+            let mut boundary_sum = 0.0_f64;
+            let mut boundary_cnt = 0usize;
+            let mut interior_sum = 0.0_f64;
+            let mut interior_cnt = 0usize;
+            for i in 1..decoded.frames.len() {
+                let d = (decoded.frames[i].left - decoded.frames[i - 1].left).abs() as f64;
+                if i % block_len == 0 {
+                    boundary_sum += d;
+                    boundary_cnt += 1;
+                } else {
+                    interior_sum += d;
+                    interior_cnt += 1;
+                }
+            }
+            let boundary_mean = boundary_sum / (boundary_cnt.max(1) as f64);
+            let interior_mean = interior_sum / (interior_cnt.max(1) as f64);
+            let jump_ratio = boundary_mean / interior_mean.max(1e-9);
+            assert!(
+                jump_ratio < 1.5,
+                "mode={mode:?}: 24 Hz boundary jump ratio too high: {jump_ratio:.2}x (boundary={boundary_mean:.5}, interior={interior_mean:.5})"
+            );
+
+            // Verify exact 1.00x playback speed against ideal 220 Hz sine wave
+            let mut sq_err = 0.0_f64;
+            for (i, f) in decoded.frames.iter().enumerate() {
+                let expected =
+                    (amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin())
+                        as f64;
+                let err = (f.left as f64) - expected;
+                sq_err += err * err;
+            }
+            let rmse = (sq_err / (decoded.frames.len() as f64)).sqrt();
+            assert!(
+                rmse < 0.02,
+                "mode={mode:?}: WAV speed/phase mismatch against 1.00x reference (rmse={rmse:.5})"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

@@ -289,13 +289,18 @@ pub fn run_seq_offline(
             };
             let gpu = GpuContext::new_headless()
                 .map_err(|e| CliErr::internal(format!("Headless GPU init failed: {e}")))?;
-            let mut host = EngineHost::new(
+            let proj = engine_vfs::ProjectContext::discover(scene).unwrap_or_else(|_| {
+                engine_vfs::ProjectContext::open_dir(Path::new(".")).expect("cwd project")
+            });
+            let mut host = EngineHost::new_with_project_and_audio_mode(
                 &gpu.device,
                 &gpu.queue,
                 wgpu::TextureFormat::Rgba8UnormSrgb,
                 *width,
                 *height,
+                proj,
                 None,
+                Some(engine_audio::AudioDriverMode::Null),
             );
             host.state = state;
             host.state.dirty.full_asset_rebuild = true;

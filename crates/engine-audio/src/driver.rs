@@ -1,5 +1,6 @@
 use crate::types::{AudioFrame, DEFAULT_MIX_RATE};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 /// Low-level hardware / offline audio driver abstraction (mirrors Godot `servers/audio/audio_driver.h`).
@@ -7,6 +8,10 @@ pub trait AudioDriver: Send {
     fn mix_rate(&self) -> u32;
     fn is_hardware(&self) -> bool;
     fn device_name(&self) -> &str;
+    /// Pause real-time audio callbacks (e.g. during deterministic offline WAV capture).
+    fn pause(&mut self) -> Result<(), String> {
+        Ok(())
+    }
     /// Resume playback after browser autoplay unlock (first user gesture) or mobile focus resume.
     fn resume(&mut self) -> Result<(), String> {
         Ok(())
@@ -118,6 +123,8 @@ impl AudioDriver for CaptureAudioDriver {
 pub struct CpalAudioDriver {
     mix_rate: u32,
     device_name: String,
+    paused: Arc<AtomicBool>,
+    mixer: MixCallback,
     _stream: cpal::Stream,
 }
 
@@ -148,16 +155,23 @@ impl CpalAudioDriver {
             log::warn!("cpal audio stream error: {err}");
         };
 
+        let paused = Arc::new(AtomicBool::new(false));
         let stream = match sample_format {
             cpal::SampleFormat::F32 => {
                 let mut scratch = Vec::<AudioFrame>::new();
+                let paused_cb = Arc::clone(&paused);
+                let mixer_cb = Arc::clone(&mixer);
                 device.build_output_stream(
                     &config,
                     move |data: &mut [f32], _| {
+                        if paused_cb.load(Ordering::Acquire) {
+                            data.fill(0.0);
+                            return;
+                        }
                         let frames = data.len() / channels;
                         scratch.resize(frames, AudioFrame::ZERO);
                         scratch.fill(AudioFrame::ZERO);
-                        if let Ok(mut cb) = mixer.try_lock() {
+                        if let Ok(mut cb) = mixer_cb.try_lock() {
                             cb(&mut scratch);
                         }
                         for (i, frame) in scratch.iter().enumerate() {
@@ -179,13 +193,19 @@ impl CpalAudioDriver {
             }
             cpal::SampleFormat::I16 => {
                 let mut scratch = Vec::<AudioFrame>::new();
+                let paused_cb = Arc::clone(&paused);
+                let mixer_cb = Arc::clone(&mixer);
                 device.build_output_stream(
                     &config,
                     move |data: &mut [i16], _| {
+                        if paused_cb.load(Ordering::Acquire) {
+                            data.fill(0);
+                            return;
+                        }
                         let frames = data.len() / channels;
                         scratch.resize(frames, AudioFrame::ZERO);
                         scratch.fill(AudioFrame::ZERO);
-                        if let Ok(mut cb) = mixer.try_lock() {
+                        if let Ok(mut cb) = mixer_cb.try_lock() {
                             cb(&mut scratch);
                         }
                         for (i, frame) in scratch.iter().enumerate() {
@@ -209,13 +229,19 @@ impl CpalAudioDriver {
             }
             cpal::SampleFormat::U16 => {
                 let mut scratch = Vec::<AudioFrame>::new();
+                let paused_cb = Arc::clone(&paused);
+                let mixer_cb = Arc::clone(&mixer);
                 device.build_output_stream(
                     &config,
                     move |data: &mut [u16], _| {
+                        if paused_cb.load(Ordering::Acquire) {
+                            data.fill(32768);
+                            return;
+                        }
                         let frames = data.len() / channels;
                         scratch.resize(frames, AudioFrame::ZERO);
                         scratch.fill(AudioFrame::ZERO);
-                        if let Ok(mut cb) = mixer.try_lock() {
+                        if let Ok(mut cb) = mixer_cb.try_lock() {
                             cb(&mut scratch);
                         }
                         for (i, frame) in scratch.iter().enumerate() {
@@ -251,6 +277,8 @@ impl CpalAudioDriver {
         Ok(Self {
             mix_rate,
             device_name: format!("cpal ({device_name}, {mix_rate} Hz)"),
+            paused,
+            mixer,
             _stream: stream,
         })
     }
@@ -269,7 +297,19 @@ impl AudioDriver for CpalAudioDriver {
         &self.device_name
     }
 
+    fn pause(&mut self) -> Result<(), String> {
+        self.paused.store(true, Ordering::SeqCst);
+        // Synchronization barrier: wait for any in-flight callback that passed the atomic check
+        // before `store(true)` to exit `mixer`, then drop the lock BEFORE pausing the OS stream.
+        let _barrier = self.mixer.lock();
+        drop(_barrier);
+        self._stream
+            .pause()
+            .map_err(|e| format!("Failed to pause cpal audio stream: {e}"))
+    }
+
     fn resume(&mut self) -> Result<(), String> {
+        self.paused.store(false, Ordering::SeqCst);
         self._stream
             .play()
             .map_err(|e| format!("Failed to resume cpal audio stream: {e}"))

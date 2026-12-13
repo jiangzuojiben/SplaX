@@ -435,6 +435,30 @@ impl EngineHost {
         project: ProjectContext,
         initial_scene: Option<&Path>,
     ) -> Self {
+        Self::new_with_project_and_audio_mode(
+            device,
+            queue,
+            output_format,
+            width,
+            height,
+            project,
+            initial_scene,
+            None,
+        )
+    }
+
+    /// Construct an `EngineHost` bound to an explicit `ProjectContext` and optional default `AudioDriverMode`
+    /// (headless CLI uses `Some(AudioDriverMode::Null)` unless `SPLAX_AUDIO_DRIVER` overrides it).
+    pub fn new_with_project_and_audio_mode(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        output_format: wgpu::TextureFormat,
+        width: u32,
+        height: u32,
+        project: ProjectContext,
+        initial_scene: Option<&Path>,
+        audio_mode_override: Option<AudioDriverMode>,
+    ) -> Self {
         engine_scene::plugins::ensure_builtin_components_registered();
         let plugins = engine_scene::plugins::standard_plugin_registry();
         let mut resources = Resources::new();
@@ -625,8 +649,11 @@ impl EngineHost {
             "capture" => AudioDriverMode::CaptureOffline,
             "null" | "silent" => AudioDriverMode::Null,
             "hardware" => AudioDriverMode::HardwareOrNull,
-            _ if cfg!(test) => AudioDriverMode::CaptureOffline,
-            _ => AudioDriverMode::HardwareOrNull,
+            _ => audio_mode_override.unwrap_or(if cfg!(test) {
+                AudioDriverMode::CaptureOffline
+            } else {
+                AudioDriverMode::HardwareOrNull
+            }),
         };
         let mut audio = AudioEngine::new(AudioBackendKind::Auto, driver_mode);
         apply_manifest_audio_config(&mut audio, &project.manifest.audio);

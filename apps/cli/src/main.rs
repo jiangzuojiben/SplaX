@@ -4844,7 +4844,7 @@ fn dispatch_offline(cli: &Cli) -> Result<serde_json::Value, CliErr> {
         Commands::Render { action }
             if !matches!(
                 action,
-                RenderAction::Diff { .. } | RenderAction::DebugSheet { .. }
+                RenderAction::Diff { .. } | RenderAction::Record { .. }
             ) =>
         {
             dispatch_offline_part2(cli, &mut bus)
@@ -6133,28 +6133,25 @@ fn dispatch_offline_part1(cli: &Cli, bus: &mut CommandBus) -> Result<serde_json:
                 let h = height.unwrap_or(360).clamp(64, 2160);
                 let sc = scale.unwrap_or(2).clamp(1, 8);
                 let gpu = GpuContext::new_headless().map_err(CliErr::internal)?;
-                let mut host = if let Some(ref proj_dir) = cli.project {
-                    let proj = engine_vfs::ProjectContext::discover(Some(proj_dir))
-                        .map_err(CliErr::validation)?;
-                    engine_runtime::host::EngineHost::new_with_project(
-                        &gpu.device,
-                        &gpu.queue,
-                        wgpu::TextureFormat::Rgba8UnormSrgb,
-                        w,
-                        h,
-                        proj,
-                        None,
-                    )
-                } else {
-                    engine_runtime::host::EngineHost::new(
-                        &gpu.device,
-                        &gpu.queue,
-                        wgpu::TextureFormat::Rgba8UnormSrgb,
-                        w,
-                        h,
-                        None,
-                    )
-                };
+                let proj = resolve_offline_project_context(
+                    cli.project.as_deref(),
+                    cli.scene.as_deref(),
+                )?
+                .unwrap_or_else(|| {
+                    engine_vfs::ProjectContext::discover(cli.scene.as_deref()).unwrap_or_else(|_| {
+                        engine_vfs::ProjectContext::open_dir(Path::new(".")).expect("cwd project")
+                    })
+                });
+                let mut host = engine_runtime::host::EngineHost::new_with_project_and_audio_mode(
+                    &gpu.device,
+                    &gpu.queue,
+                    wgpu::TextureFormat::Rgba8UnormSrgb,
+                    w,
+                    h,
+                    proj,
+                    None,
+                    Some(AudioDriverMode::Null),
+                );
 
                 if cli.scene.is_some() || cli.preset.is_some() || cli.project.is_none() {
                     let state = load_offline_state_with_project(

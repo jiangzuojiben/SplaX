@@ -81,6 +81,7 @@ pub struct AudioEngine {
     pub driver_mode: AudioDriverMode,
     pub core: Arc<Mutex<AudioServerCore>>,
     driver: Box<dyn AudioDriver>,
+    offline_capture_depth: u32,
     pub wwise: Option<WwiseDynamicBridge>,
     pub manifest: WwiseManifest,
     pub event_map: HashMap<String, NativeEventMapping>,
@@ -140,6 +141,7 @@ impl AudioEngine {
             driver_mode,
             core,
             driver,
+            offline_capture_depth: 0,
             wwise: None,
             manifest: WwiseManifest::default(),
             event_map: HashMap::new(),
@@ -162,7 +164,38 @@ impl AudioEngine {
 
     /// Resume audio output after browser autoplay unlock (first user gesture) or mobile focus resume.
     pub fn resume_hardware(&mut self) -> Result<(), String> {
+        if self.offline_capture_depth > 0 {
+            return Ok(());
+        }
         self.driver.resume()
+    }
+
+    /// Enter deterministic offline capture mode: pauses real-time hardware callbacks and prevents
+    /// `tick_frame` from advancing non-hardware drivers so callers can pull exact frame blocks.
+    pub fn begin_offline_capture(&mut self) {
+        if self.offline_capture_depth == 0 {
+            if let Err(err) = self.driver.pause() {
+                log::debug!("Audio pause during offline capture: {err}");
+            }
+        }
+        self.offline_capture_depth = self.offline_capture_depth.saturating_add(1);
+    }
+
+    /// Exit deterministic offline capture mode and resume real-time hardware playback when depth hits 0.
+    pub fn end_offline_capture(&mut self) {
+        if self.offline_capture_depth == 0 {
+            return;
+        }
+        self.offline_capture_depth -= 1;
+        if self.offline_capture_depth == 0 {
+            if let Err(err) = self.driver.resume() {
+                log::debug!("Audio resume after offline capture: {err}");
+            }
+        }
+    }
+
+    pub fn is_offline_capturing(&self) -> bool {
+        self.offline_capture_depth > 0
     }
 
     /// Replace active data-driven RTPC modulation rules (typically populated from `ProjectManifest`).
@@ -835,7 +868,7 @@ impl AudioEngine {
                 );
             }
         }
-        if !self.driver.is_hardware() {
+        if !self.driver.is_hardware() && self.offline_capture_depth == 0 {
             let dt_clamped = safe_f32(dt, 1.0 / 60.0).clamp(1e-4, 0.25);
             let samples = ((self.driver.mix_rate() as f32) * dt_clamped).round() as usize;
             self.driver.step_offline(samples.max(1));

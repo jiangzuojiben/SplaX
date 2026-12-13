@@ -496,4 +496,144 @@ mod tests {
             "Emulated Wwise Play_Footstep must render audible PCM!"
         );
     }
+
+    #[test]
+    fn offline_capture_prevents_double_advance_and_maintains_waveform_continuity() {
+        let sr = DEFAULT_MIX_RATE;
+        let freq = 440.0_f32;
+        let amp = 0.5_f32;
+        let total_src = sr as usize * 2;
+        let frames: Vec<AudioFrame> = (0..total_src)
+            .map(|i| {
+                let s = amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin();
+                AudioFrame::new(s, s)
+            })
+            .collect();
+        let wav_bytes = encode_wav_pcm16(&frames, sr);
+        let tmp = std::env::temp_dir().join(format!(
+            "splax_audio_offline_capture_test_{}.wav",
+            std::process::id()
+        ));
+        std::fs::write(&tmp, &wav_bytes).expect("write temp sine wav");
+
+        for mode in [AudioDriverMode::CaptureOffline, AudioDriverMode::Null] {
+            let mut eng = AudioEngine::new(AudioBackendKind::Native, mode);
+            eng.begin_offline_capture();
+            assert!(eng.is_offline_capturing());
+            let _pid = eng
+                .play_native(PlayVoiceRequest {
+                    entity_id: Some(1),
+                    label: "Sine440".into(),
+                    source: AudioStreamSource::File {
+                        uri: tmp.display().to_string(),
+                    },
+                    bus: MASTER_BUS_NAME.into(),
+                    volume_db: 0.0,
+                    pitch_scale: 1.0,
+                    looping: false,
+                    spatial: VoiceSpatialParams::default(),
+                })
+                .expect("play_native");
+
+            let block_len = 2_000usize;
+            let mut captured = Vec::with_capacity(block_len * 24);
+            for _ in 0..24 {
+                // Simulates `step_play_audio_tick` calling `tick_frame` before the recorder pulls `mix_block`
+                eng.tick_frame(1.0 / 24.0);
+                let start = captured.len();
+                captured.resize(start + block_len, AudioFrame::ZERO);
+                eng.core
+                    .lock()
+                    .unwrap()
+                    .mix_block(&mut captured[start..start + block_len]);
+            }
+            eng.end_offline_capture();
+            assert!(!eng.is_offline_capturing());
+
+            assert_eq!(captured.len(), 48_000);
+            let mut max_err = 0.0_f32;
+            for (i, &frame) in captured.iter().enumerate() {
+                let expected =
+                    amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin();
+                max_err = max_err.max((frame.left - expected).abs());
+            }
+            assert!(
+                max_err < 1e-3,
+                "mode={mode:?}: expected exact 1.000x sine match without double-advance, max_err={max_err}"
+            );
+
+            // Verify `tick_frame` resumes advancing the cursor after `end_offline_capture()`
+            eng.tick_frame(1.0 / 24.0);
+            let mut after = vec![AudioFrame::ZERO; 64];
+            eng.core.lock().unwrap().mix_block(&mut after);
+            let expected_after =
+                amp * (2.0 * std::f32::consts::PI * freq * (50_000.0 / (sr as f32))).sin();
+            assert!(
+                (after[0].left - expected_after).abs() < 1e-3,
+                "mode={mode:?}: expected cursor to advance to sample 50,000 after end_offline_capture (got {}, expected {})",
+                after[0].left,
+                expected_after
+            );
+        }
+
+        let _ = std::fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cpal_driver_pause_stops_background_cursor_advancement() {
+        let mut eng = AudioEngine::new(AudioBackendKind::Native, AudioDriverMode::HardwareOrNull);
+        let snap = eng.inspect_snapshot();
+        if !snap.driver_name.starts_with("cpal") {
+            return;
+        }
+        let sr = eng.mix_rate().max(8_000);
+        let freq = 220.0_f32;
+        let amp = 0.5_f32;
+        let src_frames: Vec<AudioFrame> = (0..(sr as usize * 2))
+            .map(|i| {
+                let s = amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin();
+                AudioFrame::new(s, s)
+            })
+            .collect();
+        let uri = "mem://cpal_pause_test_sine.wav".to_string();
+        eng.core.lock().unwrap().insert_cached_file(
+            uri.clone(),
+            std::sync::Arc::new(AudioBuffer {
+                sample_rate: sr,
+                frames: src_frames,
+                looping_hint: false,
+            }),
+        );
+
+        eng.begin_offline_capture();
+        let _pid = eng
+            .play_native(PlayVoiceRequest {
+                entity_id: Some(7),
+                label: "CpalPauseSine".into(),
+                source: AudioStreamSource::File { uri },
+                bus: MASTER_BUS_NAME.into(),
+                volume_db: 0.0,
+                pitch_scale: 1.0,
+                looping: false,
+                spatial: VoiceSpatialParams::default(),
+            })
+            .expect("play_native");
+
+        std::thread::sleep(std::time::Duration::from_millis(120));
+
+        let mut block = vec![AudioFrame::ZERO; 2_000];
+        eng.core.lock().unwrap().mix_block(&mut block);
+        eng.end_offline_capture();
+
+        let mut max_err = 0.0_f32;
+        for (i, &frame) in block.iter().enumerate() {
+            let expected =
+                amp * (2.0 * std::f32::consts::PI * freq * (i as f32) / (sr as f32)).sin();
+            max_err = max_err.max((frame.left - expected).abs());
+        }
+        assert!(
+            max_err < 1e-3,
+            "cpal callback must consume 0 samples while paused (max_err={max_err})"
+        );
+    }
 }
